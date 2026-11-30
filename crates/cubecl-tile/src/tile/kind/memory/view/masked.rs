@@ -1,23 +1,38 @@
 use cubecl::prelude::*;
 use cubecl_std::tensor::{View, ViewMut, layout::Coordinates};
 
-/// A [`View`] plus a comptime `check` flag: reads past the overhang zero, writes skip.
+/// A [`View`] plus a comptime `check` flag: reads past the overhang return its fill, zero unless
+/// one is given ([`Boundary::Identity`](crate::Boundary::Identity)), writes skip.
 #[derive(CubeType)]
 pub struct Masked<'a, T: CubePrimitive, C: Coordinates + 'a> {
     view: View<'a, T, C>,
     #[cube(comptime)]
-    pub(crate) check: bool,
+    check: bool,
+    fill: ComptimeOption<T>,
 }
 
 #[cube]
 impl<'a, T: CubePrimitive, C: Coordinates + 'a> Masked<'a, T, C> {
     pub fn new(view: View<'a, T, C>, #[comptime] check: bool) -> Self {
-        Masked::<'a, T, C> { view, check }
+        Masked::<'a, T, C> {
+            view,
+            check,
+            fill: ComptimeOption::new_None(),
+        }
+    }
+
+    /// [`new`](Self::new), reads past the overhang returning `fill` instead of zero.
+    pub fn filled(view: View<'a, T, C>, #[comptime] check: bool, fill: T) -> Self {
+        Masked::<'a, T, C> {
+            view,
+            check,
+            fill: ComptimeOption::new_Some(fill),
+        }
     }
 
     pub fn read(&self, pos: C) -> T {
         if comptime!(self.check) {
-            self.view.read_checked(pos)
+            self.read_masked(pos)
         } else {
             // `check == false`: the launch proved this access in-bounds.
             self.view.read_unchecked(pos)
@@ -39,19 +54,35 @@ impl<'a, T: CubePrimitive, C: Coordinates + 'a> Masked<'a, T, C> {
         }
     }
 
-    /// Whether the non-empty box at `pos` with `extent` is wholly in bounds.
-    pub(crate) fn block_in_bounds(&self, pos: C, extent: C) -> bool {
-        if comptime!(self.check) {
-            let one = C::from_int(pos.clone(), 1i64);
-            let far = C::sub(C::add(pos, extent), one);
-            self.view.is_in_bounds(far)
+    pub fn shape(&self) -> C {
+        self.view.shape()
+    }
+}
+
+#[cube]
+impl<'a, T: CubePrimitive, C: Coordinates + 'a> Masked<'a, T, C> {
+    /// The value at `pos`, or past the overhang the fill: the one given, or zero.
+    fn read_masked(&self, pos: C) -> T {
+        if comptime!(self.fill.is_some()) {
+            self.view.read_masked(pos, self.fill.unwrap())
         } else {
-            true.runtime()
+            self.view.read_checked(pos)
         }
     }
 
-    pub fn shape(&self) -> C {
-        self.view.shape()
+    /// Whether the launch proved every access in bounds, so a read tests nothing and an address is
+    /// the value's.
+    pub(crate) fn reads_unmasked(&self) -> comptime_type!(bool) {
+        comptime!(!self.check)
+    }
+
+    /// Whether the non-empty box at `pos` with `extent` is wholly in bounds.
+    pub(crate) fn block_in_bounds(&self, pos: C, extent: C) -> bool {
+        if comptime!(self.check) {
+            self.view.is_in_bounds(far_corner::<C>(pos, extent))
+        } else {
+            true.runtime()
+        }
     }
 }
 
@@ -82,11 +113,23 @@ impl<'a, T: CubePrimitive, C: Coordinates + 'static> Masked<'a, T, C> {
             .slice_unchecked(pos.clone(), one)
             .as_linear_slice();
         if comptime!(self.check) {
-            let len = select(self.view.is_in_bounds(pos), 1usize, 0usize);
-            &run[0..len]
+            &run[0..select(self.view.is_in_bounds(pos), 1usize, 0usize)]
         } else {
             run
         }
+    }
+}
+
+#[cube]
+impl<'a, T: CubePrimitive, C: Coordinates + 'a> Masked<'a, T, C> {
+    pub(crate) fn check(&self) -> comptime_type!(bool) {
+        comptime!(self.check)
+    }
+}
+
+impl<'a, T: CubePrimitive, C: Coordinates + 'a> MaskedExpand<'a, T, C> {
+    pub(crate) fn check(&self) -> bool {
+        self.check
     }
 }
 
@@ -95,7 +138,7 @@ impl<'a, T: CubePrimitive, C: Coordinates + 'static> Masked<'a, T, C> {
 pub struct MaskedMut<'a, T: CubePrimitive, C: Coordinates + 'a> {
     view: ViewMut<'a, T, C>,
     #[cube(comptime)]
-    pub(crate) check: bool,
+    check: bool,
 }
 
 #[cube]
@@ -120,18 +163,39 @@ impl<'a, T: CubePrimitive, C: Coordinates + 'a> MaskedMut<'a, T, C> {
         }
     }
 
+    pub fn shape(&self) -> C {
+        self.view.shape()
+    }
+}
+
+#[cube]
+impl<'a, T: CubePrimitive, C: Coordinates + 'a> MaskedMut<'a, T, C> {
     /// Mutable counterpart to [`Masked::block_in_bounds`].
     pub(crate) fn block_in_bounds(&self, pos: C, extent: C) -> bool {
         if comptime!(self.check) {
-            let one = C::from_int(pos.clone(), 1i64);
-            let far = C::sub(C::add(pos, extent), one);
-            self.view.is_in_bounds(far)
+            self.view.is_in_bounds(far_corner::<C>(pos, extent))
         } else {
             true.runtime()
         }
     }
+}
 
-    pub fn shape(&self) -> C {
-        self.view.shape()
+#[cube]
+impl<'a, T: CubePrimitive, C: Coordinates + 'a> MaskedMut<'a, T, C> {
+    pub(crate) fn check(&self) -> comptime_type!(bool) {
+        comptime!(self.check)
     }
+}
+
+impl<'a, T: CubePrimitive, C: Coordinates + 'a> MaskedMutExpand<'a, T, C> {
+    pub(crate) fn check(&self) -> bool {
+        self.check
+    }
+}
+
+/// The last position of the non-empty box at `pos` with `extent`.
+#[cube]
+fn far_corner<C: Coordinates>(pos: C, extent: C) -> C {
+    let one = C::from_int(pos.clone(), 1i64);
+    C::sub(C::add(pos, extent), one)
 }
