@@ -128,14 +128,6 @@ class PhysicalCandidate:
         return result
 
 
-def tile_catalog():
-    """Row sums on cubecl-tile loops, one row per 32x16 cube, at each vector width."""
-    return tuple(
-        PhysicalCandidate("tile_row_sum", (32, 16, 1), width, plane_width=32)
-        for width in (1, 4, 8)
-    )
-
-
 def welford_catalog():
     """Plans offered to Welford kernels only, after the shared catalog.
 
@@ -291,9 +283,6 @@ def catalog():
                 "coalesced_columns", (32, size // 32, 1), outputs_per_workgroup=32
             )
         )
-    # Tile plans (cubecl-tile-stage-1): legality offers each only on the classes
-    # measured in Triton's band.
-    result.extend(tile_catalog())
     return tuple(result)
 
 
