@@ -104,3 +104,53 @@ be investigated or reported later (any one can be exported with `git format-patc
 - **CubeCL's autotuner times single launches with CUDA events**, so microsecond kernels read
   50-80 us and its picks change between runs on this machine (docs/research/zah.11). Not changed
   yet.
+
+## Upstream audit (2026-11-30)
+
+Audited upstream **CubeCL** (`15135eec` → `74f0fe63`, 161 commits, `0.12.0-pre.3`) and **CubeK**
+(`74921bf4` → `94873a15`, 112 commits, `0.4.0-pre.3`) before upgrading.
+
+### Disposition of local `sources/cubecl` modifications
+
+| Change | Disposition | Evidence at `74f0fe63` |
+| --- | --- | --- |
+| `fp`: float zero/self folds & int `% 1` / `mul_hi` folds | **Already upstream** | Fixed in `cubecl#2105` (`4655fdb`) and upstream `cubecl-ir/src/dialect/math.rs`. |
+| `fp`: `inst_combine` unrequested FMA contraction | **Already upstream** | Fixed via per-kernel `FloatContraction` in `cubecl#2138` (`139228c`). |
+| `fp`: `FMulRnOp`/`FDivRnOp`, `FmaOp` single-rounding fold, `RoundOp` ties-to-even fold, `LoadOp` `evict_first`/`evict_last`, `cubecl-llvm` `redirect_frem` | **Still necessary** | Absent upstream (`FmaOp` still folds `a*b+c`, `RoundOp` folds `.round()`, no `_rn` ops/cache hints/NVPTX `frem` libdevice redirect). |
+| `fp`: deterministic shared-memory order & `-0.0` C++ literal | **Still necessary (temporary)** | Open upstream PRs `#2287` (`#1878`) and `#2168` are unmerged. |
+| `bridge`: `FpCompilation` contraction (`--fmad`) | **Superseded upstream** | Replaced by `cubecl#2138` `FloatContraction` across all backends. |
+| `bridge`: `FpCompilation` division (`--prec-div`) | **Still necessary** | Upstream `#2138` covers contraction only; shrink to a `prec_div` sibling. |
+| `bridge`: calling-thread transport, bound streams, external GPU memory, caller allocator, `words.rs` capture metadata, `CompilationObserver`, `format_cpp` non-mutation | **Still necessary (rebase onto `#2317`)** | `#2319` imports host memory only; `#1749` (GPU external handles) is still open; `#2165` disables NCCL only; `artifact.rs` still mutates `lowered.source` on `format_cpp`. Rebase onto `#2317`'s cleaner `memory_management` (inline `Taint`). |
+| `bridge`: lazy `connect_element` (bead `wcx`) | **Still necessary** | `cubecl-cuda/src/compute/context.rs` still allocates `connect_element` eagerly. |
+| `plane-dim`: `PLANE_DIM` → `32` | **Still necessary** | `cubecl-cpp/src/shared/builtin.rs` still emits runtime `warpSize`. |
+| `static-sizes`: `with_static_sizes` + const div/rem-by-zero guard | **Still necessary (re-measure `StaticSizes`)** | `cubecl-ir/src/dialect/math.rs` still panics on const int div/rem by zero. Re-measure `StaticSizes` on tile-stack `cubek-reduce` before keeping full launcher plumbing. |
+| `cubecl-tile`: `Procedural::within`, safe checked reads, lined recipes, `with_sizes`/`with_levels`/`accumulated`/`first_line` | **Incompatible (`#2360`) / Retire with legacy `tile_row_sum`** | Upstream refactored `cubecl-tile` into facades (`#2360`) and `Axis`→`Dimension`, while `Procedural` still has both bugs. Only legacy `native/src/reduction/tile.rs` uses these; fused reductions move to `TileOperand` + `ErasedTensor`. |
+
+### Disposition of local `sources/cubek` modifications
+
+Upstream replaced the entire pre-tile `cubek-reduce` (`ReduceArgs`, `reduce_kernel_virtual`,
+`components/global/cube.rs`, `components/instructions/*`) with the tile-stack rewrite
+(`cubek#1091`, `#1109`, `#1211`, `#1213`, `#1249`, `#1289`, `#1293`, `#1294`), plus new
+`cubek-rms-norm` (`HeldRow`) and `cubek-swiglu` crates. All 6 local CubeK commits touch deleted
+files and must be evaluated conceptually against `cubek-microkernel::reduce`:
+
+| Change | Disposition | Evidence at `94873a15` |
+| --- | --- | --- |
+| `forced-planes` | **No longer needed** | Old `BlueprintStrategy::Forced` validation path was removed. |
+| `layout-planning` | **Already upstream (superseded)** | Replaced by `ReduceTensors::unbound` (`Geometry`) + `ReduceCandidate::launch_unbound<I: TileOperand>` (`cubek#1211`, `#1260`). |
+| `lanes-first` & `folded-plane-sum` | **Potentially necessary, pending qualification** | `unit_carrier_write_microkernel` still folds vector lanes at write time via `C::one_row`/`Monoid::reduce`, but do not re-implement before measuring unmodified tile-stack routines against Triton's band and `ncu`. |
+| `plane-tree` | **Potentially necessary, pending qualification** | `merged_partials` (`cube/strided.rs`) still loops sequentially over `0..planes` in plane 0; qualify on the new routines first before re-implementing. |
+| `unit-elements` | **Potentially necessary, pending qualification** | `CubeStagedReduceMicrokernelSettings::PLANE_COUNTS` is `[4, 8]`; qualify the new routines (including `HypercubeLastArrival` where appropriate) first. Not every candidate needs to match Triton's speed—we need competitive qualified realizations and reliable selection. |
+
+**Remaining upstream fusion gap:** `cubek-reduce` supports fused prologues via `TileOperand`
+(`ErasedTensor<E, ReadOnly>`), but still takes a concrete `TensorBinding` output rather than
+`cubecl-tile`'s `Destination` (`ErasedTensor<E, WriteOnly>`, already used by `cubek-matmul`,
+`cubek-rms-norm`, and `cubek-swiglu`). Wiring `Destination` into `sources/cubek/crates/cubek-reduce`
+gives one uniform prologue + epilogue seam.
+
+**Upstream issues status (2026-11-30):** `#1749` (open, active Nov 16), `#1878` (open; PR `#2287`
+open), `#1812` (open; partially fixed by `#2105` and float zero-fold removals), `cubecl-tile`
+`Procedural` bugs (unfixed), `PLANE_DIM` `warpSize` (unfixed), `connect_element` eager alloc
+(unfixed), CubeCL autotuner single-launch event timing (still `ProfileWindow` in `sample_once`,
+though `#2322`/`#2348`–`#2354` added L2 `Evictor`, patience, `KernelEstimate` ranking, spill
+rejection `#2349`, and portable tunes `#2351`).
