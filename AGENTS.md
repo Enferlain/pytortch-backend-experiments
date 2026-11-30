@@ -1,6 +1,15 @@
-# Agent Instructions
+# Project Instructions for AI Agents
+
+This file provides instructions and context for AI coding agents working on this project.
 
 Run Python that imports torch or the backend with `stage0/.venv/bin/python` (isolated free-threaded 3.14t, no Triton, pinned PyTorch). The Triton reference runs use `/home/imi/Projects/sd-scripts/.venv-wsl/bin/python`.
+
+## Tools and subagents
+
+- A native subagent can be used for review. For Codex it should be gpt 6.2 sol medium, for Antigravity it should be Hydrogen medium.
+- Fetch relevant skills when one sounds like it would fit the task at hand.
+- Search with `rg`. `.stage0-sources` is gitignored, so pass its path (`rg pattern .stage0-sources/triton`) or use `-uu`; `sources/` is tracked and searched normally.
+- gh for Github use is available. Use it to interact with remote upstream repos.
 
 ## Folders
 
@@ -41,16 +50,6 @@ Details and commands are in [`cubecl_torch/README.md`](cubecl_torch/README.md) (
 - Compute Sanitizer — CUDA memory, race, initialization and synchronization correctness checks.
 
 Linux-native Nsight tools should be preferred for WSL processes. Windows CUDA 13.1 `ptxas`, `nvdisasm`, and `cuobjdump` are also available through WSL interop for offline diagnostics; production compilation remains CUDA 13.0 NVRTC.
-
-## Subagents
-
-- Not allowed by default, outside of the review-mcp tool (undergoing work so currently not available). When review-mcp is down, then a native subagent can be used for review.
-
-## Tool usage
-
-- Fetch relevant skills when one sounds like it would fit the task at hand
-- Search with `rg`. `.stage0-sources` is gitignored, so pass its path (`rg pattern .stage0-sources/triton`) or use `-uu`; `sources/` is tracked and searched normally.
-- gh for Github use is available. Use it to interact with remote upstream repos.
 
 ## Disk space
 
