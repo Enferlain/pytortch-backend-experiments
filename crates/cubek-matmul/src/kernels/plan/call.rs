@@ -1,11 +1,10 @@
-use crate::kernels::indexed::routed::RoutedMatmulTensors;
-use crate::kernels::tensor::{PlainTensor, StoredTensor};
-use crate::kernels::tune::key::{MatmulTuneKey, create_key};
+use crate::kernels::tensor::{PlainTensor, StoredRead, StoredTensor};
+use crate::kernels::{MatmulTuneKey, Product, create_key};
 use cubecl::CubeTuneId;
 use cubecl::client::Client;
 use cubecl::ir::ElemType;
 use cubecl::std::tensor::TensorHandle;
-use cubecl::tile::launch::Refusal;
+use cubecl::tile::launch::Decline;
 use cubecl::zspace::metadata::Metadata;
 use cubek_std::Hardware;
 use cubek_std::plan::BoxedPlan;
@@ -26,21 +25,15 @@ pub struct MatmulCall {
     pub rhs: MatmulCallInput,
     /// The element the product is written in.
     pub out: ElemType,
-    /// Where each lhs row reads the slabs of a stacked rhs its routes name: the routed product
-    /// they state, read as stored once for every candidate of an autotune.
-    pub routes: Option<RoutedMatmulTensors>,
     /// The buffer the product is written into, where the caller allocated it at the product's
     /// shape; a launch allocates one otherwise.
     pub destination: Option<TensorHandle>,
 }
 
 impl MatmulCall {
-    /// The key an autotune measures the product under: its extents, the element it is written in,
+    /// The key a caller measures the product under: its extents, the element it is written in,
     /// and each input as it lies.
     pub fn key(&self) -> MatmulTuneKey {
-        if let Some(routes) = &self.routes {
-            return routes.key();
-        }
         create_key(
             self.out,
             (&self.lhs.meta, self.lhs.tensor.kind()),
@@ -48,35 +41,46 @@ impl MatmulCall {
         )
     }
 
-    /// Whether either input is packed: what a candidate listed for float inputs declines, and one
-    /// listed for packed inputs serves.
-    pub fn is_packed(&self) -> bool {
-        [&self.lhs, &self.rhs]
-            .iter()
-            .any(|input| matches!(input.tensor, StoredTensor::Packed(_)))
+    /// The kind of product its inputs make: what a candidate listed for the other kind declines.
+    pub(crate) fn product(&self) -> Product {
+        Product::of([self.lhs.tensor.kind(), self.rhs.tensor.kind()])
     }
 
-    /// What a tuning round measures for `key`: the call's rhs, and a zero float lhs as many rows
-    /// as the key's bucket stands for, or the call's lhs where none can be laid out alike. A routed
-    /// product is measured on the call's own operands: its rows ride the batches, and its routes
-    /// are what the call's are.
-    pub fn representative(key: &MatmulTuneKey, call: &Self) -> Self {
-        let grown = match (&call.routes, &call.lhs.tensor) {
-            // The rows lie along the lhs's second-to-last axis.
-            (None, StoredTensor::Plain(lhs)) => (lhs.binding.shape.len().checked_sub(2))
-                .and_then(|rows| lhs.zeros_grown(&call.client, rows, key.m)),
-            _ => None,
-        };
-        // A grown lhs makes a product of another shape than the caller's buffer, so the round's
-        // launches allocate their own.
-        match grown {
-            Some(lhs) => Self {
-                lhs: MatmulCallInput::plain(lhs),
-                destination: None,
-                ..call.clone()
-            },
-            None => call.clone(),
+    /// This call writing into its destination, allocated here at the product's shape where the
+    /// caller gave none: a float product in its inputs' element, a packed one in the call's. What an
+    /// autotune measures on, so every candidate and the winner write the one buffer the call
+    /// returns.
+    pub fn with_destination(mut self) -> Self {
+        if self.destination.is_some() {
+            return self;
         }
+        let float = [&self.lhs.tensor, &self.rhs.tensor]
+            .iter()
+            .all(|input| input.read() == StoredRead::Float);
+        let elem = match float {
+            true => self.lhs.tensor.values().elem,
+            false => self.out,
+        };
+        let (handle, _) = PlainTensor::empty(&self.client, self.product_shape().into(), elem);
+        self.destination = Some(handle);
+        self
+    }
+
+    /// The product's shape: the inputs' broadcast batch dimensions, then the lhs's rows and the
+    /// rhs's columns, read off their logical shapes.
+    fn product_shape(&self) -> Vec<usize> {
+        let logical = |input: &MatmulCallInput| {
+            input
+                .meta
+                .logical_shape()
+                .expect("a tensor's tiling describes its own rank")
+        };
+        let (lhs, rhs) = (logical(&self.lhs), logical(&self.rhs));
+        let rank = lhs.rank();
+        (0..rank - 2)
+            .map(|dim| lhs[dim].max(rhs[dim]))
+            .chain([lhs[rank - 2], rhs[rank - 1]])
+            .collect()
     }
 }
 
@@ -95,14 +99,14 @@ pub struct MatmulCallInput {
 }
 
 /// The framework's dequantize of one packed input, into the element the product is written in.
-pub type FrameworkDequantize = Arc<dyn Fn() -> Result<PlainTensor, Refusal> + Send + Sync>;
+pub type FrameworkDequantize = Arc<dyn Fn() -> Result<PlainTensor, Decline> + Send + Sync>;
 
 impl MatmulCallInput {
     /// A float input, which no dequantize is asked about.
     pub fn plain(tensor: PlainTensor) -> Self {
         Self {
             meta: tensor.meta(),
-            tensor: StoredTensor::Plain(tensor),
+            tensor: StoredTensor::plain(tensor),
             framework_dequantize: None,
         }
     }

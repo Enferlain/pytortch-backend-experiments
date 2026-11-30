@@ -1,10 +1,10 @@
 use super::kernel::unit_attention_kernel;
 use crate::kernels::{
-    ATTENTION_PACKED_UNREAD, AttentionBinding, AttentionBlueprint, AttentionCacheLayout,
-    AttentionPartitioning, AttentionRoutine, AttentionRoutineProblem, AttentionTensors,
+    ATTENTION_PACKED_UNREAD, AttentionBlueprint, AttentionCacheLayout, AttentionPartitioning,
+    AttentionRoutine, AttentionRoutineProblem, AttentionTensors, PACKED_QUERIES_UNREAD,
 };
 use core::num::NonZeroUsize;
-use cubecl::tile::launch::{Refusal, Vectorization};
+use cubecl::tile::launch::{Decline, Vectorization};
 use cubecl::tile::space::UnitCube;
 use cubek_microkernel::attention::unit::{
     UnitAttentionMicrokernel, UnitAttentionMicrokernelSettings,
@@ -62,7 +62,7 @@ impl Routine for UnitAttentionRoutine {
 
     /// Its microkernel's settings ([`UnitAttentionMicrokernel::settings`]), each at the routine's
     /// default, then a cube as full as the device holds ([`Hardware::full_cube_planes`]).
-    fn settings(&self, hw: &Hardware) -> Vec<Self::Settings> {
+    fn settings(hw: &Hardware) -> Vec<Self::Settings> {
         let lead = UnitAttentionRoutineSettings::DEFAULT;
         let full = Self::Settings {
             planes: NonZeroUsize::new(hw.full_cube_planes()).unwrap(),
@@ -80,7 +80,6 @@ impl Routine for UnitAttentionRoutine {
 
     /// Nothing of its own: it walks the launch's units, and its microkernel makes every access.
     fn vectorize(
-        &self,
         microkernel: &UnitAttentionMicrokernel,
         partitioning: &AttentionPartitioning,
         vectorization: &mut Vectorization<AttentionOperand>,
@@ -92,7 +91,6 @@ impl Routine for UnitAttentionRoutine {
     /// value of the walk, straight from global memory — each unit of the cube reading them again —
     /// and writes its rows once. Then its microkernel, for the work.
     fn estimate(
-        &self,
         problem: &AttentionRoutineProblem,
         blueprint: &UnitAttentionRoutineBlueprint,
         grid: &Grid,
@@ -128,13 +126,15 @@ impl Routine for UnitAttentionRoutine {
     /// device dispatches one and no wider than the cube's unit budget leaves for each: any width
     /// is correct. The width sizes the grid and the cubes the units are grouped in.
     fn prepare(
-        &self,
         hw: &Hardware,
         problem: &AttentionRoutineProblem,
         settings: &Self::Settings,
-    ) -> Result<(Self::Blueprint, Grid), Refusal> {
+    ) -> Result<(Self::Blueprint, Grid), Decline> {
         if let AttentionCacheLayout::Packed(_) = problem.cache {
             return Err(ATTENTION_PACKED_UNREAD);
+        }
+        if problem.packed_queries {
+            return Err(PACKED_QUERIES_UNREAD);
         }
         let microkernel =
             UnitAttentionMicrokernel::best(hw, &problem.work_item(), &settings.microkernel)?;
@@ -156,7 +156,7 @@ impl Routine for UnitAttentionRoutine {
         };
         let grid = Grid::new(hw, partitioning.as_tile(), cube)?;
         let mut vectorization = Vectorization::new();
-        self.vectorize(&microkernel, &partitioning, &mut vectorization);
+        Self::vectorize(&microkernel, &partitioning, &mut vectorization);
         let blueprint =
             AttentionBlueprint::new(hw, problem, microkernel, partitioning, vectorization, ());
         Ok((blueprint, grid))
@@ -167,29 +167,31 @@ impl AttentionRoutine<UnitAttentionMicrokernel> for UnitAttentionRoutine {
     fn dispatch(
         &self,
         tensors: &AttentionTensors,
-        binding: AttentionBinding,
         blueprint: UnitAttentionRoutineBlueprint,
         grid: Grid,
-    ) {
+    ) -> Result<(), Decline> {
+        let binding = tensors.bind(&blueprint, &grid)?;
         let problem = tensors.problem();
-        let (key, value) = binding.cache.into_tiles();
-        // SAFETY: every operand is bound through the launcher, which masks the reads and writes
-        // of a tile the problem's edge cuts short, the keys and values are read no further than
-        // the attended length, and the kernel indexes no buffer but through its tiles and the
-        // length's first element.
+        let (key, value) = binding.cache.into_tiles()?;
+        // SAFETY: every operand is bound through the launcher, which masks the reads and writes of
+        // a tile the problem's edge cuts short, the keys and values are read no further than the
+        // attended length, capped at the keys the launch is given, the problem's positions the
+        // buffers or their table reach, and the kernel indexes no buffer but through its tiles and
+        // each sequence's entry of the lengths.
         unsafe {
             unit_attention_kernel::launch_unchecked(
                 tensors.client(),
                 grid.launch.cube_count,
                 grid.launch.cube_dim,
-                binding.query.arg(),
+                binding.query,
                 key,
                 value,
-                binding.out.arg(),
-                binding.logsumexp.map(|logsumexp| logsumexp.arg()).into(),
-                binding.mask.map(|mask| mask.arg()).into(),
+                binding.out,
+                binding.logsumexp.into(),
+                binding.mask.into(),
                 binding.lengths,
                 problem.seq_q as u32,
+                problem.seq_kv as u32,
                 tensors.scale(),
                 binding.launcher.partitioning_arg(),
                 blueprint.microkernel,
@@ -197,6 +199,7 @@ impl AttentionRoutine<UnitAttentionMicrokernel> for UnitAttentionRoutine {
                 problem.work_item().sum,
             );
         }
+        Ok(())
     }
 }
 
@@ -224,7 +227,7 @@ mod tests {
     }
 
     /// A decode step, a prompt whose queries divide nothing, a wide group over a long cache, and
-    /// a head dim of 128 in `f32`, the widest the leads are held to.
+    /// a head dim of 128 in `f32`, the widest the leads are checked at.
     fn problems() -> [AttentionRoutineProblem; 4] {
         [
             AttentionRoutineProblem::dense((1, 32, 8), (1, 2048), (128, 128), F16),
@@ -245,10 +248,10 @@ mod tests {
             devices::cpu_12(),
             offering(devices::m2_pro(), 8),
         ] {
-            for (position, settings) in UnitAttentionRoutine.settings(&hw).iter().enumerate() {
+            for (position, settings) in UnitAttentionRoutine::settings(&hw).iter().enumerate() {
                 for problem in problems() {
-                    let prepared = UnitAttentionRoutine.prepare(&hw, &problem, settings);
-                    let outgrown = matches!(prepared, Err(Refusal::CubePastDevice { .. }));
+                    let prepared = UnitAttentionRoutine::prepare(&hw, &problem, settings);
+                    let outgrown = matches!(prepared, Err(Decline::CubePastDevice { .. }));
                     assert!(
                         prepared.is_ok() || (position > 0 && outgrown),
                         "{settings} on {hw:?}: {prepared:?}"
@@ -265,9 +268,12 @@ mod tests {
     fn every_operand_binds_wider_than_one_element() {
         for hw in [devices::rdna_range(), devices::cpu_12()] {
             for problem in problems() {
-                let (blueprint, _) = UnitAttentionRoutine
-                    .prepare(&hw, &problem, &UnitAttentionRoutineSettings::DEFAULT)
-                    .expect("the floor prepares everywhere");
+                let (blueprint, _) = UnitAttentionRoutine::prepare(
+                    &hw,
+                    &problem,
+                    &UnitAttentionRoutineSettings::DEFAULT,
+                )
+                .expect("the floor prepares everywhere");
                 let widths = blueprint.widths;
                 assert!(widths.key > 1, "{hw:?}: {widths:?}");
                 assert_eq!(widths.key, widths.query);
@@ -283,14 +289,12 @@ mod tests {
     #[test]
     fn a_decode_step_fills_a_cube_with_heads() {
         let hw = devices::cpu_12();
-        let full = UnitAttentionRoutine
-            .settings(&hw)
+        let full = UnitAttentionRoutine::settings(&hw)
             .into_iter()
             .find(|settings| settings.planes.get() == 12)
             .expect("a cube on every core is listed");
         let problem = AttentionRoutineProblem::dense((1, 16, 8), (1, 512), (128, 128), F16);
-        let (_, grid) = UnitAttentionRoutine
-            .prepare(&hw, &problem, &full)
+        let (_, grid) = UnitAttentionRoutine::prepare(&hw, &problem, &full)
             .expect("the floor prepares everywhere");
         assert_eq!(grid.planes().count, 12);
         assert_eq!(grid.cubes(), Some(2));

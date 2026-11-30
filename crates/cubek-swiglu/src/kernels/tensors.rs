@@ -5,20 +5,33 @@ use cubecl::client::Client;
 use cubecl::ir::ElemType;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::TileTensorLaunch;
-use cubecl::tile::launch::Refusal;
+use cubecl::tile::launch::Decline;
 use cubecl::tile::{Launcher, launch::Bound};
 use cubecl::zspace::metadata::Metadata;
 use cubek_matmul::kernels::tensor::{
-    ELEMENT_NOT_ON_DEVICE, PackedRows, PackedTensor, Placement, PlainTensor, TiledRows,
+    ELEMENT_NOT_ON_DEVICE, EncodedRows, Placement, PlainTensor, StoredTensor, TiledRows,
 };
 use cubek_microkernel::row_store::RowStore;
 use cubek_microkernel::swiglu::{D, H, R, SwigluOperands};
 use cubek_std::Hardware;
-use cubek_std::routine::{ADMITTED_PLAN_RUNS, Grid};
+use cubek_std::layout::is_dense;
+use cubek_std::routine::{ADMITTED_PLAN_RUNS, Breakable, Grid};
 
 /// What a launch of this kind declines before preparing anything: rows that are not floats.
-pub const SWIGLU_ELEMENT_UNVERIFIED: Refusal = Refusal::Declined {
+pub const SWIGLU_ELEMENT_UNVERIFIED: Decline = Decline::Unserved {
     why: "the microkernel SwiGLU gates float rows",
+};
+
+/// What a launch of this kind declines before preparing anything: an input of no dim, or whose
+/// last dim is odd, which holds no fused row of two halves.
+pub const SWIGLU_ROW_NOT_TWO_HALVES: Decline = Decline::Unserved {
+    why: "a fused gate/up row is the last dim of the input, of an even width",
+};
+
+/// What a launch into a buffer its caller allocated declines: an output of another shape or
+/// element than the gate's, or not dense.
+pub const SWIGLU_OUTPUT_UNREAD: Decline = Decline::Unserved {
+    why: "the output takes the input's element and shape at half its width, laid densely",
 };
 
 /// The tensors of one gate, its output among them, and the problem they state.
@@ -32,7 +45,7 @@ pub const SWIGLU_ELEMENT_UNVERIFIED: Refusal = Refusal::Declined {
 /// width a tuning key prepares its candidates at.
 ///
 /// The output is `Out`: a [`SwigluOutputBuffer`] the launch allocates, dense in the input's shape
-/// at half its width, or a [`PackedRows`] or a [`TiledRows`] the caller allocates, which the
+/// at half its width, or a [`EncodedRows`] or a [`TiledRows`] the caller allocates, which the
 /// launch encodes the gated rows into or writes them into the tiles of.
 ///
 /// [`SwigluWorkItem::width`]: cubek_microkernel::swiglu::SwigluWorkItem::width
@@ -75,23 +88,15 @@ impl SwigluTensors {
     ///
     /// # Errors
     ///
-    /// [`SWIGLU_ELEMENT_UNVERIFIED`], what the routines decline whatever the device, and
-    /// [`ELEMENT_NOT_ON_DEVICE`]: an element this device's runtime does not run.
-    ///
-    /// # Panics
-    ///
-    /// On an odd last dim: no fused row of two halves.
-    pub fn new(client: &Client, both: PlainTensor) -> Result<Self, Refusal> {
-        let input = SwigluInput::new(client, both)?;
-        let (handle, tensor) =
+    /// [`SWIGLU_ELEMENT_UNVERIFIED`] and [`SWIGLU_ROW_NOT_TWO_HALVES`], what the routines decline
+    /// whatever the device, and [`ELEMENT_NOT_ON_DEVICE`]: an element this device's runtime does
+    /// not run.
+    pub fn new(client: &Client, both: PlainTensor) -> Result<Self, Decline> {
+        let shape = SwigluInput::admit(client, &both)?;
+        let input = SwigluInput::new(client, both, shape);
+        let (out, _) =
             PlainTensor::empty_contiguous(client, input.shape.clone().into(), input.fused.elem);
-        let rows = tensor.viewed(Metadata::new([input.rows, input.dim], [input.dim, 1]));
-        let placement = Placement::from(&rows);
-        Ok(input.with_out(
-            SwigluOutputBuffer { handle, rows },
-            placement,
-            RowStore::Plain,
-        ))
+        Ok(input.into_contiguous(out))
     }
 
     /// The output, in the input's shape at half its width.
@@ -101,55 +106,98 @@ impl SwigluTensors {
 
     /// The two operands bound as `blueprint` states them, on `grid`: under its partitioning, at
     /// its width.
-    pub fn bind<M>(&self, blueprint: &SwigluBlueprint<M>, grid: &Grid) -> SwigluBinding<Bound> {
-        let (launcher, input) = self.bind_input(blueprint, grid);
-        let out = launcher
-            .arg(self.out.rows.binding.clone(), self.problem.element)
-            .axes(&[R, D])
-            .vectorize(blueprint.width)
-            .build()
-            .expect(ADMITTED_PLAN_RUNS);
-        SwigluBinding {
-            launcher,
-            input,
-            out,
-        }
-    }
-}
-
-impl SwigluTensors<PackedRows> {
-    /// The gate of `both`, encoded into `out`, a packed `[rows, d]` matrix over a product's lhs
-    /// axes the caller allocated under one level of block scales along each row. The gated rows are
-    /// staged in each cube's shared memory, dense, and encoded from there.
     ///
     /// # Errors
     ///
-    /// As [`SwigluTensors::new`], and what [`PackedRows::new`] declines of `out`.
-    ///
-    /// # Panics
-    ///
-    /// As [`SwigluTensors::new`], and on an `out` not shaped `[rows, d]`.
-    pub fn packed(client: &Client, both: PlainTensor, out: PackedTensor) -> Result<Self, Refusal> {
-        let input = SwigluInput::new(client, both)?;
-        let out = PackedRows::new(out, input.rows, input.dim)?;
-        let (placement, store) = (Placement::dense_rows(input.dim), out.store());
-        Ok(input.with_out(out, placement, store))
-    }
-
-    /// The input bound as `blueprint` states it, on `grid`, and the output as one tile of its
-    /// words under their scales ([`PackedRows::bind`]).
+    /// [`Decline::Broken`] where the tile engine refuses what the routine prepared.
     pub fn bind<M>(
         &self,
         blueprint: &SwigluBlueprint<M>,
         grid: &Grid,
-    ) -> SwigluBinding<TileTensorLaunch> {
-        let (launcher, input) = self.bind_input(blueprint, grid);
-        let out = self.out.bind(&launcher, blueprint.width);
-        SwigluBinding {
+    ) -> Result<SwigluBinding<Bound>, Decline> {
+        let (launcher, input) = self.bind_input(blueprint, grid)?;
+        let out = launcher
+            .arg(self.out.rows.binding.clone(), self.problem.element)
+            .dimensions(&[R, D])
+            .vectorize(blueprint.width)
+            .build()
+            .or_broken(ADMITTED_PLAN_RUNS)?;
+        Ok(SwigluBinding {
             launcher,
             input,
             out,
+        })
+    }
+}
+
+impl SwigluTensors {
+    /// A contiguous output for the gate of `both`: the input's shape at half its width.
+    ///
+    /// # Errors
+    ///
+    /// [`SWIGLU_ROW_NOT_TWO_HALVES`].
+    pub fn allocate_out(client: &Client, both: &PlainTensor) -> Result<TensorHandle, Decline> {
+        let shape = gated_shape(both)?;
+        let (handle, _) = PlainTensor::empty_contiguous(client, shape.into(), both.elem);
+        Ok(handle)
+    }
+
+    /// [`SwigluTensors::new`] into `out`, a contiguous buffer the caller allocated
+    /// ([`allocate_out`](Self::allocate_out)): what every candidate of a race writes into.
+    ///
+    /// # Errors
+    ///
+    /// As [`SwigluTensors::new`], and [`SWIGLU_OUTPUT_UNREAD`].
+    pub(crate) fn contiguous(
+        client: &Client,
+        both: PlainTensor,
+        out: TensorHandle,
+    ) -> Result<Self, Decline> {
+        let shape = SwigluInput::admit(client, &both)?;
+        let dense = is_dense(out.shape(), out.strides());
+        if !out.shape().iter().eq(shape.iter()) || out.dtype != both.elem || !dense {
+            return Err(SWIGLU_OUTPUT_UNREAD);
         }
+        Ok(SwigluInput::new(client, both, shape).into_contiguous(out))
+    }
+}
+
+impl SwigluTensors<EncodedRows> {
+    /// The gate of `both`, encoded into `out`, a quantized `[rows, d]` matrix over a product's lhs
+    /// dimensions the caller allocated, packed under one level of block scales along each row or
+    /// 8-bit floats under one scale a row. The gated rows are staged in each cube's shared
+    /// memory, dense, and encoded from there.
+    ///
+    /// # Errors
+    ///
+    /// As [`SwigluTensors::new`], and what [`EncodedRows::new`] declines of `out`.
+    pub fn encoded(client: &Client, both: PlainTensor, out: StoredTensor) -> Result<Self, Decline> {
+        let shape = SwigluInput::admit(client, &both)?;
+        let [rows, dim] = rows_and_dim(&shape);
+        let out = EncodedRows::new(out, rows, dim)?;
+        let input = SwigluInput::new(client, both, shape);
+        let (placement, store) = (Placement::dense_rows(input.dim), out.store());
+        Ok(input.with_out(out, placement, store))
+    }
+
+    /// The input bound as `blueprint` states it, on `grid`, and the output under its scales
+    /// ([`EncodedRows::bind`]).
+    ///
+    /// # Errors
+    ///
+    /// As the `bind` of the tensors writing into a buffer.
+    pub fn bind<M>(
+        &self,
+        blueprint: &SwigluBlueprint<M>,
+        grid: &Grid,
+    ) -> Result<SwigluBinding<TileTensorLaunch>, Decline> {
+        let (launcher, input) = self.bind_input(blueprint, grid)?;
+        let out = self.out.bind(&launcher, blueprint.width)?;
+        Ok(SwigluBinding {
+            launcher,
+            input,
+            out,
+        })
     }
 }
 
@@ -161,28 +209,33 @@ impl SwigluTensors<TiledRows> {
     /// # Errors
     ///
     /// As [`SwigluTensors::new`], and what [`TiledRows::new`] declines of `out`.
-    ///
-    /// # Panics
-    ///
-    /// As [`SwigluTensors::new`].
-    pub fn tiled(client: &Client, both: PlainTensor, out: PlainTensor) -> Result<Self, Refusal> {
-        let input = SwigluInput::new(client, both)?;
-        let element = input.fused.elem;
-        let out = TiledRows::new(out, input.rows, input.dim, element)?;
+    pub fn tiled(client: &Client, both: PlainTensor, out: PlainTensor) -> Result<Self, Decline> {
+        let shape = SwigluInput::admit(client, &both)?;
+        let [rows, dim] = rows_and_dim(&shape);
+        let out = TiledRows::new(out, rows, dim, both.elem)?;
+        let input = SwigluInput::new(client, both, shape);
         let placement = Placement::from(&out);
         Ok(input.with_out(out, placement, RowStore::Plain))
     }
 
     /// The input bound as `blueprint` states it, on `grid`, and the output over the rows and the
     /// width, through the tiles its binding states.
-    pub fn bind<M>(&self, blueprint: &SwigluBlueprint<M>, grid: &Grid) -> SwigluBinding<Bound> {
-        let (launcher, input) = self.bind_input(blueprint, grid);
-        let out = self.out.bind(&launcher, blueprint.width);
-        SwigluBinding {
+    ///
+    /// # Errors
+    ///
+    /// As the `bind` of the tensors writing into a buffer.
+    pub fn bind<M>(
+        &self,
+        blueprint: &SwigluBlueprint<M>,
+        grid: &Grid,
+    ) -> Result<SwigluBinding<Bound>, Decline> {
+        let (launcher, input) = self.bind_input(blueprint, grid)?;
+        let out = self.out.bind(&launcher, blueprint.width)?;
+        Ok(SwigluBinding {
             launcher,
             input,
             out,
-        }
+        })
     }
 }
 
@@ -199,7 +252,11 @@ impl<Out> SwigluTensors<Out> {
 
     /// The launcher of `blueprint`'s partitioning on `grid`, and the fused rows bound under it at
     /// its width, as the store states the rows: what every output binds beside.
-    fn bind_input<M>(&self, blueprint: &SwigluBlueprint<M>, grid: &Grid) -> (Launcher, Bound) {
+    fn bind_input<M>(
+        &self,
+        blueprint: &SwigluBlueprint<M>,
+        grid: &Grid,
+    ) -> Result<(Launcher, Bound), Decline> {
         let partitioning = &blueprint.partitioning;
         // The grid's launcher, settled over the extents on its first launch and cloned after.
         let launcher = grid.launcher(self.client(), || {
@@ -207,15 +264,15 @@ impl<Out> SwigluTensors<Out> {
                 partitioning.kernel(),
                 partitioning.as_tile().space().clone(),
             )
-        });
-        let (meta, axes) = self.problem.store.restated(&self.input.meta(), &[R, H]);
+        })?;
+        let (meta, dimensions) = self.problem.store.restated(&self.input.meta(), &[R, H]);
         let input = launcher
             .arg(self.input.bound_as(meta), self.problem.element)
-            .axes(&axes)
+            .dimensions(&dimensions)
             .vectorize(blueprint.width)
             .build()
-            .expect(ADMITTED_PLAN_RUNS);
-        (launcher, input)
+            .or_broken(ADMITTED_PLAN_RUNS)?;
+        Ok((launcher, input))
     }
 }
 
@@ -231,6 +288,30 @@ impl<Out> SwigluBinding<Out> {
 }
 
 /// The fused rows as every launch reads them, before the output is decided.
+/// The shape of the gate of `both`: its shape at half its width.
+///
+/// # Errors
+///
+/// [`SWIGLU_ROW_NOT_TWO_HALVES`].
+fn gated_shape(both: &PlainTensor) -> Result<Vec<usize>, Decline> {
+    let mut shape = both.binding.shape.to_vec();
+    match shape.last_mut() {
+        Some(last) if last.is_multiple_of(2) => *last /= 2,
+        _ => return Err(SWIGLU_ROW_NOT_TWO_HALVES),
+    }
+    Ok(shape)
+}
+
+/// The rows and the dim of a gate of `shape`, `[rows, dim]`.
+///
+/// # Assumptions
+///
+/// `shape` has a last dim, as a gated shape does.
+fn rows_and_dim(shape: &[usize]) -> [usize; 2] {
+    let (dim, rows) = shape.split_last().expect("a gated shape has a last dim");
+    [rows.iter().product(), *dim]
+}
+
 struct SwigluInput {
     client: Client,
     /// `[r, h, d]` over the dense fused rows.
@@ -245,35 +326,53 @@ impl SwigluInput {
     /// The fused rows of `both`, `(..., 2 · d)` laid out `[gate | up]`, as dense rows starting on
     /// a whole read, bound as `[r, h, d]`.
     ///
+    /// # Assumptions
+    ///
+    /// `shape` is what [`admit`](Self::admit) returned for `both`.
+    fn new(client: &Client, both: PlainTensor, shape: Vec<usize>) -> Self {
+        let [rows, dim] = rows_and_dim(&shape);
+        let read_bytes = Hardware::from_client(client).properties.io_width() as u64 / 8;
+        let both = both.into_dense_at(client, read_bytes);
+        let fused = both.viewed(Metadata::new([rows, 2, dim], [2 * dim, dim, 1]));
+        Self {
+            client: client.clone(),
+            fused,
+            shape,
+            rows,
+            dim,
+        }
+    }
+
+    /// The gate's shape of `both`, checked from its shape and element alone, before any copy.
+    ///
     /// # Errors
     ///
     /// As [`SwigluTensors::new`].
-    fn new(client: &Client, both: PlainTensor) -> Result<Self, Refusal> {
+    fn admit(client: &Client, both: &PlainTensor) -> Result<Vec<usize>, Decline> {
         if !matches!(both.elem, ElemType::Float(_)) {
             return Err(SWIGLU_ELEMENT_UNVERIFIED);
         }
         if !both.runs_on(client) {
             return Err(ELEMENT_NOT_ON_DEVICE);
         }
-        let mut shape = both.binding.shape.to_vec();
-        let last = shape.last_mut().expect("a tensor has a last dimension");
-        assert!(
-            last.is_multiple_of(2),
-            "a fused gate/up row has an even width, got {last}"
-        );
-        *last /= 2;
-        let dim = *last;
-        let rows = shape[..shape.len() - 1].iter().product();
-        let read_bytes = Hardware::from_client(client).properties.io_width() as u64 / 8;
-        let both = both.into_dense_at(client, read_bytes);
-        let fused = both.viewed(Metadata::new([rows, 2, dim], [2 * dim, dim, 1]));
-        Ok(Self {
-            client: client.clone(),
-            fused,
-            shape,
-            rows,
-            dim,
-        })
+        gated_shape(both)
+    }
+
+    /// The tensors of the gate of these rows into `out`, a contiguous buffer in the input's shape
+    /// at half its width.
+    ///
+    /// # Assumptions
+    ///
+    /// `out` takes the gate's shape and the input's element.
+    fn into_contiguous(self, out: TensorHandle) -> SwigluTensors {
+        let rows = PlainTensor::of_handle(out.clone())
+            .viewed(Metadata::new([self.rows, self.dim], [self.dim, 1]));
+        let placement = Placement::from(&rows);
+        self.with_out(
+            SwigluOutputBuffer { handle: out, rows },
+            placement,
+            RowStore::Plain,
+        )
     }
 
     /// The tensors of the gate of these rows into `out`, which lies at `placement` and stores its
@@ -306,5 +405,55 @@ impl SwigluInput {
             },
             store,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cubecl::ir::FloatKind;
+    use cubek_test_utils::client;
+
+    const F32: ElemType = ElemType::Float(FloatKind::F32);
+
+    /// Zeros of `shape` in `f32`.
+    fn zeros(shape: &[usize]) -> PlainTensor {
+        PlainTensor::of_handle(TensorHandle::zeros(&client(), shape.to_vec(), F32))
+    }
+
+    #[test]
+    fn an_odd_fused_row_declines() {
+        let declined = SwigluTensors::new(&client(), zeros(&[4, 7])).err();
+
+        assert_eq!(declined, Some(SWIGLU_ROW_NOT_TWO_HALVES));
+    }
+
+    #[test]
+    fn a_dense_output_whose_lone_axis_carries_any_stride_is_served() {
+        let mut out = TensorHandle::zeros(&client(), vec![1, 4, 4], F32);
+        out.metadata = Box::new(Metadata::new(vec![1, 4, 4], vec![4, 4, 1]));
+
+        let served = SwigluTensors::contiguous(&client(), zeros(&[1, 4, 8]), out);
+
+        assert!(served.is_ok());
+    }
+
+    #[test]
+    fn a_strided_output_declines() {
+        let mut out = TensorHandle::zeros(&client(), vec![4, 4], F32);
+        out.metadata = Box::new(Metadata::new(vec![4, 4], vec![1, 4]));
+
+        let declined = SwigluTensors::contiguous(&client(), zeros(&[4, 8]), out).err();
+
+        assert_eq!(declined, Some(SWIGLU_OUTPUT_UNREAD));
+    }
+
+    #[test]
+    fn an_output_of_another_shape_declines() {
+        let out = TensorHandle::zeros(&client(), vec![4, 8], F32);
+
+        let declined = SwigluTensors::contiguous(&client(), zeros(&[4, 8]), out).err();
+
+        assert_eq!(declined, Some(SWIGLU_OUTPUT_UNREAD));
     }
 }

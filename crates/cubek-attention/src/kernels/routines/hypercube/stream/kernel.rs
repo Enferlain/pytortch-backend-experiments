@@ -16,14 +16,22 @@ use cubek_microkernel::attention::{AttentionVisibility, S, VisibleKeys};
 /// rows do not see, past a shorter sequence's keys or under a causal mask, are walked by no one,
 /// so every run but the last holds the same steps whatever the keys. A cube whose run is empty
 /// touches no box and leaves at once.
+///
+/// - `query`, `key`, `value`, `out`, `logsumexp`, `mask`, `len`, `queries`, `keys`, `scale`: as
+///   `unit_attention_kernel`'s.
+/// - `slot_out`, `slot_max`, `slot_sum`, `arrivals`: as `hypercube_attention_arrival_kernel`'s.
+#[allow(
+    clippy::extra_unused_type_parameters,
+    reason = "the query and keys' stage element is defined from them at launch, which the kernel \
+              is compiled for"
+)]
 #[cube(launch_unchecked)]
-#[allow(clippy::too_many_arguments)]
-pub fn hypercube_stream_fragment_attention_kernel<EA: Float, E: Float, ES: Float>(
+pub fn hypercube_stream_fragment_attention_kernel<EA: Float, E: Float, ES: Float, EV: Float>(
     query: &TileTensor<'_>,
     key: &TileTensor<'_>,
     value: &TileTensor<'_>,
-    out: &TileTensor<'_>,
-    logsumexp: ComptimeOption<&TileTensor<'static>>,
+    out: &mut TileTensor<'_>,
+    logsumexp: ComptimeOption<&mut TileTensor<'static>>,
     slot_out: &mut Tensor<Vector<EA, Const<1>>>,
     slot_max: &mut Tensor<EA>,
     slot_sum: &mut Tensor<EA>,
@@ -31,20 +39,24 @@ pub fn hypercube_stream_fragment_attention_kernel<EA: Float, E: Float, ES: Float
     mask: ComptimeOption<&TileTensor<'static>>,
     len: &Tensor<u32>,
     queries: u32,
+    keys: u32,
     scale: f32,
     partitioning: Partitioning,
     #[comptime] microkernel: HypercubeAttentionMicrokernel,
     #[comptime] splits: usize,
     #[comptime] visibility: AttentionVisibility,
     #[comptime] storage: StageStorage,
-    #[define(EA, E, ES)] _elements: [ElemType; 3],
+    #[define(EA, E, ES, EV)] _elements: [ElemType; 4],
 ) {
     let mask = mask.map(|mask| mask.tile(&partitioning));
+
     let q = query.tile(&partitioning);
     let key = key.tile(&partitioning);
     let value = value.tile(&partitioning);
-    let o = out.tile(&partitioning);
-    let lse: ComptimeOption<Tile> = logsumexp.map(|logsumexp| logsumexp.tile(&partitioning));
+
+    let o = out.tile_mut(&partitioning);
+    let lse: ComptimeOption<Tile> = logsumexp.map(|logsumexp| logsumexp.tile_mut(&partitioning));
+
     let keys_per_step = microkernel.cube.seq_kv();
 
     // The longest sequence's attended steps, a box's share of the line; one at least, so a box of
@@ -52,16 +64,26 @@ pub fn hypercube_stream_fragment_attention_kernel<EA: Float, E: Float, ES: Float
     let mut longest = 1usize;
 
     for b in 0..len.shape(0) {
-        longest = longest.max((len[b * len.stride(0)] as usize).div_ceil(keys_per_step));
+        let attended = VisibleKeys::attended_length(len, b, keys) as usize;
+        longest = longest.max(attended.div_ceil(keys_per_step));
     }
 
     let portion = partitioning.walk().portion_of(longest);
 
     for i in 0..portion.touched() {
         let cube = portion.region(i);
-        let (from, steps) = portion.steps(i);
-        let (first, holders) = portion.holders(i);
-        let visible = VisibleKeys::new(len, &cube, queries, &mask, visibility);
+        let (from, steps) = portion.nth_steps(i);
+        let (first, holders) = portion.nth_holders(i);
+
+        let visible = VisibleKeys::new(
+            len,
+            &ComptimeOption::new_None(),
+            &cube,
+            queries,
+            keys,
+            &mask,
+            visibility,
+        );
         let k = key.within(S, 0, visible.attended as usize);
         let v = value.within(S, 0, visible.attended as usize);
         let bias = visible.step_bias::<EA>(&partitioning, &cube);
@@ -75,7 +97,7 @@ pub fn hypercube_stream_fragment_attention_kernel<EA: Float, E: Float, ES: Float
         }
 
         let run = cube.walk().range(from, taken);
-        cube_staged_attention_shared_microkernel::<EA, ES, E>(
+        cube_staged_attention_shared_microkernel::<EA, EV, E>(
             &cube,
             from,
             taken,
@@ -91,7 +113,7 @@ pub fn hypercube_stream_fragment_attention_kernel<EA: Float, E: Float, ES: Float
             slot_max,
             slot_sum,
             arrivals,
-            portion.index(i),
+            portion.nth_index(i),
             portion.run() - first,
             holders,
             microkernel.cube,

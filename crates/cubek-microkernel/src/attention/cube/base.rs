@@ -2,16 +2,16 @@ use crate::attention::cube::{
     CubeAttentionMicrokernelSettings, CubeAttentionPlane, CubePlaneLayout, CubePlaneReads,
 };
 use crate::attention::{
-    AttentionMicrokernel, AttentionOperand, AttentionOperands, AttentionStagingCount,
-    AttentionWorkItem, G, Q, S,
+    AttentionCacheKind, AttentionMicrokernel, AttentionOperand, AttentionOperands,
+    AttentionStagingCount, AttentionWorkItem, CacheOrder, G, Q, S,
 };
-use crate::matmul::cube::{CubeStagedAsyncCopyRefusal, CubeStagedDelivery};
+use crate::matmul::cube::CubeStagedDelivery;
 use crate::split_keys_merge::SlotShape;
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{Delivery, Vectorization};
-use cubecl::tile::{Axis, Levels, Space, StageStorage};
+use cubecl::tile::{Dimension, Levels, Space, StageStorage};
 use cubek_std::Hardware;
-use cubek_std::layout::BindingOrder;
+use cubek_std::layout::stored::OuterScale;
 use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel, StageRing, StagedOperand};
 
 /// A box of queries of some heads of the group a cube owns: its planes each take the rows of one
@@ -52,8 +52,8 @@ impl CubeAttentionMicrokernel {
     /// walking steps.
     pub(crate) fn over_pages(self, item: &AttentionWorkItem) -> Self {
         let keys = self.seq_kv();
-        let page_steps = match (self.plane.reads(), item.page_size) {
-            (CubePlaneReads::Global, Some(page_size))
+        let page_steps = match (self.plane.reads(), item.cache) {
+            (CubePlaneReads::Global, AttentionCacheKind::Pages { page_size })
                 if page_size > keys && page_size.is_multiple_of(keys) =>
             {
                 NonZeroUsize::new(page_size / keys)
@@ -75,9 +75,9 @@ impl CubeAttentionMicrokernel {
         self.plane.tiling().planes(&self.planes())
     }
 
-    /// Its planes along each axis of its box: a plane for every head it holds, along every plane
-    /// of a head's queries, along every plane of the same rows' keys.
-    pub fn planes(&self) -> Vec<(Axis, usize)> {
+    /// Its planes along each dimension of its box: a plane for every head it holds, along every
+    /// plane of a head's queries, along every plane of the same rows' keys.
+    pub fn planes(&self) -> Vec<(Dimension, usize)> {
         vec![
             (G, self.heads),
             (Q, self.settings.planes_along_queries.get()),
@@ -116,9 +116,10 @@ impl CubeAttentionMicrokernel {
     }
 
     /// The storage a stage of keys and values over `stage` is held in: as the settings lay it
-    /// out, blocked as its planes read it.
+    /// out, blocked and arranged as its planes read it and its delivery fills it.
     pub fn stage_storage(&self, stage: &Space) -> StageStorage {
-        self.plane.stage_storage(self.settings.layout, stage)
+        self.plane
+            .stage_storage(self.settings.layout, self.delivery.fills(), stage)
     }
 
     /// The settings' delivery as `hw` moves its stages over `ring`: the copy engine where it was
@@ -129,7 +130,9 @@ impl CubeAttentionMicrokernel {
         let staged = self.plane.reads() == CubePlaneReads::Stage;
         match self.settings.delivery {
             CubeStagedDelivery::AsyncCopy
-                if staged && CubeStagedAsyncCopyRefusal::new(hw, ring).is_none() =>
+                if staged
+                    && Delivery::AsyncPerUnit.runs_on(&hw.properties).is_ok()
+                    && Delivery::AsyncPerUnit.holds(ring.prefetch).is_ok() =>
             {
                 CubeStagedDelivery::AsyncCopy
             }
@@ -140,9 +143,10 @@ impl CubeAttentionMicrokernel {
     }
 
     /// The storage its query, staged once over `stage`, is held in: as the settings lay out the
-    /// stages of keys and values, blocked as its planes read it.
+    /// stages of keys and values, blocked and arranged as its planes read it.
     pub fn query_storage(&self, stage: &Space) -> StageStorage {
-        self.plane.query_storage(self.settings.layout, stage)
+        self.plane
+            .query_storage(self.settings.layout, self.delivery.fills(), stage)
     }
 
     /// The query as it stages it once for its walk: its heads' rows over the whole head dim.
@@ -188,10 +192,15 @@ impl CubeAttentionMicrokernel {
         let planes = self.layout().planes() * self.plane.window_bytes(item);
         let (query, ring) = match self.plane.reads() {
             CubePlaneReads::Stage => {
-                let query = self.staged_query(item);
-                let query = query.bytes(hw, &self.query_storage(&query.space));
+                let query = match self.plane.stages_query() {
+                    true => {
+                        let query = self.staged_query(item);
+                        query.bytes(hw, &self.query_storage(&query.space))
+                    }
+                    false => 0,
+                };
                 let stage: usize = item
-                    .stage(self.seq_kv(), self.key_order())
+                    .stage(self.seq_kv(), self.cache_order())
                     .iter()
                     .map(|operand| operand.bytes(hw, storage))
                     .sum();
@@ -250,13 +259,13 @@ impl Microkernel for CubeAttentionMicrokernel {
 
     /// The cube's settings over each kind of plane, fragments then shuffles, each list led by its
     /// kind's lead ([`CubeAttentionMicrokernelSettings::listed`]).
-    fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
+    fn settings(hw: &Hardware) -> Vec<Self::Settings> {
         [
             CubeAttentionMicrokernelSettings::FRAGMENT,
             CubeAttentionMicrokernelSettings::SHUFFLE,
         ]
         .into_iter()
-        .flat_map(CubeAttentionMicrokernelSettings::listed)
+        .flat_map(|lead| lead.listed(hw))
         .collect()
     }
 
@@ -286,7 +295,7 @@ impl Microkernel for CubeAttentionMicrokernel {
                     hw,
                     &requested
                         .served(item)
-                        .stage(requested.seq_kv(), requested.key_order()),
+                        .stage(requested.seq_kv(), requested.cache_order()),
                     requested.layout().planes() * requested.units,
                 );
                 let delivery = requested.resolve_delivery(hw, &ring);
@@ -320,13 +329,43 @@ impl Microkernel for CubeAttentionMicrokernel {
     ) {
         self.plane.estimate(item, cube_space, planes, estimate);
         self.staging(item).count(item, cube_space, estimate);
+        self.count_shared(estimate);
+    }
+}
+
+impl CubeAttentionMicrokernel {
+    /// Set the shared-memory traffic of `estimate`'s staging where the cube stages its keys and
+    /// values: it writes every one of them once, and each group of planes holding different rows
+    /// reads all of them. Where it stages its query too, it writes its box of it once before the
+    /// walk, and every plane reads its own rows of it on every stage. Planes reading their own
+    /// keys from global memory stage nothing.
+    fn count_shared(&self, estimate: &mut KernelEstimate) {
+        let Some(staging) = estimate.staging.as_mut() else {
+            return;
+        };
+        if !matches!(self.plane.reads(), CubePlaneReads::Stage) {
+            return;
+        }
+        let staged: u64 = staging.reads[1..].iter().map(|stream| stream.bytes).sum();
+        let query = match self.plane.stages_query() {
+            true => staging.reads[0].bytes,
+            false => 0,
+        };
+        let query_reads = staging.stages * self.layout().planes_along_keys as u64 * query;
+        staging.shared_writes = staged + query;
+        staging.shared_reads = self.layout().row_groups() as u64 * staged + query_reads;
     }
 }
 
 impl AttentionMicrokernel for CubeAttentionMicrokernel {
     /// Its planes' microkernel's.
-    fn key_order(&self) -> BindingOrder {
-        self.plane.key_order()
+    fn cache_order(&self) -> CacheOrder {
+        self.plane.cache_order()
+    }
+
+    /// Its planes' microkernel's.
+    fn values_outer_scale(&self) -> OuterScale {
+        self.plane.values_outer_scale()
     }
 
     /// Its planes' microkernel's.
@@ -334,21 +373,38 @@ impl AttentionMicrokernel for CubeAttentionMicrokernel {
         self.plane.served(item)
     }
 
-    /// Its resolved delivery, the copy engine's only where the keys' and the values' lines at
-    /// `widths` are 4, 8 or 16 bytes, the only copies it makes.
+    /// Its resolved delivery, the copy engine's only where it copies the keys' and the values'
+    /// lines at `widths` whole ([`Delivery::moves_lines`]).
     fn delivery(&self, widths: &AttentionOperands<usize>, item: &AttentionWorkItem) -> Delivery {
         let served = self.served(item).elements;
         let copied = [AttentionOperand::Key, AttentionOperand::Value]
             .into_iter()
             .all(|operand| {
-                let bytes = widths.get(operand) * served.get(operand).size();
-                matches!(bytes, 4 | 8 | 16)
+                // Bits rather than bytes: an `e2m1` value is half of one.
+                let bits = widths.get(operand) * served.get(operand).size_bits();
+                Delivery::AsyncPerUnit.moves_lines(bits).is_ok()
             });
         match self.delivery {
             CubeStagedDelivery::AsyncCopy if copied => CubeStagedDelivery::AsyncCopy.bound(),
             CubeStagedDelivery::AsyncCopy | CubeStagedDelivery::Copy | CubeStagedDelivery::Tma => {
                 CubeStagedDelivery::Copy.bound()
             }
+        }
+    }
+
+    /// The keys and values' ([`delivery`](Self::delivery)) where the settings ask for it
+    /// ([`query_as_keys`](CubeAttentionMicrokernelSettings::query_as_keys)) and the copy engine
+    /// takes the query's lines too, else its units'.
+    fn query_delivery(
+        &self,
+        widths: &AttentionOperands<usize>,
+        item: &AttentionWorkItem,
+    ) -> Delivery {
+        let bits = widths.query * self.served(item).elements.query.size_bits();
+        let copied = Delivery::AsyncPerUnit.moves_lines(bits).is_ok();
+        match self.settings.query_as_keys && copied {
+            true => self.delivery(widths, item),
+            false => Delivery::SyncPerUnit,
         }
     }
 }

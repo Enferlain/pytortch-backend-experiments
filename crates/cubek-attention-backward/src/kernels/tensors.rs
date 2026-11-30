@@ -1,22 +1,22 @@
 //! The tensors of one backward pass, and how a walk binds them.
 
 use crate::kernels::{
-    AttentionBackwardBinding, AttentionBackwardGradients, AttentionBackwardMicrokernel,
-    AttentionBackwardProblem, AttentionBackwardWalk,
+    AttentionBackwardBinding, AttentionBackwardGradients, AttentionBackwardProblem,
+    AttentionBackwardWalk,
 };
 use cubecl::client::Client;
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::Launcher;
-use cubecl::tile::launch::{Bound, Grid as LaunchGrid, Refusal};
+use cubecl::tile::launch::{Bound, Decline, Grid as LaunchGrid};
 use cubecl::zspace::metadata::Metadata;
 use cubek_matmul::kernels::tensor::{ELEMENT_NOT_ON_DEVICE, PlainTensor};
-use cubek_microkernel::attention::AttentionVisibility;
+use cubek_microkernel::attention::{AttentionVisibility, G};
 use cubek_microkernel::attention_backward::{AttentionBackwardOperand, AttentionBackwardOperands};
-use cubek_std::routine::ADMITTED_PLAN_RUNS;
+use cubek_std::routine::{ADMITTED_PLAN_RUNS, Breakable};
 
 /// What a backward pass declines before preparing anything: an element the routines do not
 /// take, inputs of two elements, or a logsumexp not stored in `f32`.
-pub const ATTENTION_BACKWARD_ELEMENT_UNVERIFIED: Refusal = Refusal::Declined {
+pub const ATTENTION_BACKWARD_ELEMENT_UNVERIFIED: Decline = Decline::Unserved {
     why: "attention's backward pass takes f32, f16 and bf16 inputs of one element, and an f32 \
           logsumexp",
 };
@@ -52,13 +52,6 @@ impl core::fmt::Debug for AttentionBackwardTensors {
 }
 
 impl AttentionBackwardTensors {
-    /// The elements the routines are verified at.
-    pub(crate) const VERIFIED: [ElemType; 3] = [
-        ElemType::Float(FloatKind::F32),
-        ElemType::Float(FloatKind::F16),
-        ElemType::Float(FloatKind::BF16),
-    ];
-
     /// The backward pass of the attention of `query` (`[b, h, q, d]`) over `key` (`[b, kv, s, d]`)
     /// and `value` (`[b, kv, s, dv]`), the queries the last `q` positions of the keys, each seeing
     /// them as `visibility` says, each score taking `scale`: `out` (`[b, h, q, dv]`) and
@@ -87,7 +80,7 @@ impl AttentionBackwardTensors {
         logsumexp: PlainTensor,
         scale: f32,
         visibility: AttentionVisibility,
-    ) -> Result<Self, Refusal> {
+    ) -> Result<Self, Decline> {
         let element = query.elem;
         let inputs = [&key, &value, &out, &out_gradient];
         if !Self::VERIFIED.contains(&element)
@@ -161,19 +154,8 @@ impl AttentionBackwardTensors {
         })
     }
 
-    /// `tensor`'s heads, its second dim, split into `group` heads a key head over the same buffer:
-    /// `[b, h, ·]` viewed as `[b, h / group, group, ·]`.
-    fn grouped(tensor: &PlainTensor, group: usize) -> PlainTensor {
-        let (shape, strides) = (&tensor.binding.shape, &tensor.binding.strides);
-        let mut view_shape = vec![shape[0], shape[1] / group, group];
-        let mut view_strides = vec![strides[0], strides[1] * group, strides[1]];
-        view_shape.extend(shape.iter().skip(2));
-        view_strides.extend(strides.iter().skip(2));
-        tensor.viewed(Metadata::new(view_shape, view_strides))
-    }
-
     /// The problem the tensors state.
-    pub(crate) fn problem(&self) -> AttentionBackwardProblem {
+    pub fn problem(&self) -> AttentionBackwardProblem {
         let views = &self.views;
         let [batch, kv_heads, group, queries, head] = views.query.shape().dims::<5>();
         let [_, _, keys, value] = views.value.shape().dims::<4>();
@@ -193,8 +175,35 @@ impl AttentionBackwardTensors {
     }
 
     /// The client the operands live on, which a launch submits to.
-    pub(crate) fn client(&self) -> &Client {
+    pub fn client(&self) -> &Client {
         &self.client
+    }
+
+    /// The gradients, once both walks are launched.
+    pub fn into_gradients(self) -> AttentionBackwardGradients {
+        self.gradients
+    }
+}
+
+impl AttentionBackwardTensors {
+    /// The elements the routines are verified at.
+    pub(crate) const VERIFIED: [ElemType; 3] = [
+        ElemType::Float(FloatKind::F32),
+        ElemType::Float(FloatKind::F16),
+        ElemType::Float(FloatKind::BF16),
+    ];
+}
+
+impl AttentionBackwardTensors {
+    /// `tensor`'s heads, its second dim, split into `group` heads a key head over the same buffer:
+    /// `[b, h, ·]` viewed as `[b, h / group, group, ·]`.
+    fn grouped(tensor: &PlainTensor, group: usize) -> PlainTensor {
+        let (shape, strides) = (&tensor.binding.shape, &tensor.binding.strides);
+        let mut view_shape = vec![shape[0], shape[1] / group, group];
+        let mut view_strides = vec![strides[0], strides[1] * group, strides[1]];
+        view_shape.extend(shape.iter().skip(2));
+        view_strides.extend(strides.iter().skip(2));
+        tensor.viewed(Metadata::new(view_shape, view_strides))
     }
 
     /// The scale each dot product takes before the softmax.
@@ -202,20 +211,16 @@ impl AttentionBackwardTensors {
         self.scale
     }
 
-    /// The gradients, once both walks are launched.
-    pub(crate) fn into_gradients(self) -> AttentionBackwardGradients {
-        self.gradients
-    }
-
     /// Every operand bound as `walk` states it: under its partitioning, at its widths, on its
     /// grid. A walk passes its kernel the ones it reads and writes.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::Broken`] where the tile engine refuses what the routine prepared.
     pub(crate) fn bind<M, SM>(
         &self,
         walk: &AttentionBackwardWalk<M, SM>,
-    ) -> AttentionBackwardBinding
-    where
-        M: AttentionBackwardMicrokernel,
-    {
+    ) -> Result<AttentionBackwardBinding, Decline> {
         let launcher = Launcher::new(
             &self.client,
             walk.kernel_partitioning(),
@@ -225,38 +230,42 @@ impl AttentionBackwardTensors {
                 cube_dim: walk.grid.launch.cube_dim,
             },
         )
-        .expect(ADMITTED_PLAN_RUNS);
-        let operands = self.views.map(|operand, view| {
+        .or_broken(ADMITTED_PLAN_RUNS)?;
+        let operands = self.views.try_map(|operand, view| {
             launcher
                 .arg(view.binding.clone(), view.elem)
-                .axes(operand.axes())
+                .dimensions(operand.dimensions())
                 .vectorize(walk.widths.get(operand))
                 .build()
-                .expect(ADMITTED_PLAN_RUNS)
-        });
-        AttentionBackwardBinding { launcher, operands }
+                .or_broken(ADMITTED_PLAN_RUNS)
+        })?;
+        Ok(AttentionBackwardBinding { launcher, operands })
     }
 
-    /// `tensor`, `[b, h, q, ·]` like the query's gradient, bound under `binding`'s launcher as
-    /// `operand` is under `walk`: a buffer a routine allocates beside the pass's own, such as a sum
-    /// it adds into.
+    /// `tensor`, shaped as `operand` is (`[b, h, q, ·]` like the query's gradient, `[b, kv, s, ·]`
+    /// like the keys'), bound under `binding`'s launcher as `operand` is under `walk`: a buffer a
+    /// routine allocates beside the pass's own, such as a sum it adds into.
+    ///
+    /// # Errors
+    ///
+    /// As [`bind`](Self::bind).
     pub(crate) fn bind_beside<M, SM>(
         &self,
         binding: &AttentionBackwardBinding,
         walk: &AttentionBackwardWalk<M, SM>,
         tensor: &PlainTensor,
         operand: AttentionBackwardOperand,
-    ) -> Bound
-    where
-        M: AttentionBackwardMicrokernel,
-    {
-        let view = Self::grouped(tensor, self.problem().group);
+    ) -> Result<Bound, Decline> {
+        let view = match operand.dimensions().contains(&G) {
+            true => Self::grouped(tensor, self.problem().group),
+            false => tensor.clone(),
+        };
         binding
             .launcher
             .arg(view.binding.clone(), view.elem)
-            .axes(operand.axes())
+            .dimensions(operand.dimensions())
             .vectorize(walk.widths.get(operand))
             .build()
-            .expect(ADMITTED_PLAN_RUNS)
+            .or_broken(ADMITTED_PLAN_RUNS)
     }
 }

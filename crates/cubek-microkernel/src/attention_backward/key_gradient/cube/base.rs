@@ -1,3 +1,4 @@
+use crate::attention::plane::ScoreHolder;
 use crate::attention::{G, Q, S};
 use crate::attention_backward::key_gradient::plane::{
     PlaneKeyGradientMicrokernel, PlaneKeyGradientMicrokernelSettings,
@@ -5,7 +6,7 @@ use crate::attention_backward::key_gradient::plane::{
 use crate::attention_backward::{AttentionBackwardOperand, AttentionBackwardWorkItem};
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::Vectorization;
-use cubecl::tile::{Axis, Level, Levels, Partitioning};
+use cubecl::tile::{Dimension, Level, Levels, Partitioning};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel};
 
@@ -30,6 +31,11 @@ pub struct CubeKeyGradientMicrokernelSettings {
 }
 
 impl CubeKeyGradientMicrokernelSettings {
+    /// Whether its planes keep their score in fragments, on the manual `mma`.
+    pub fn holds_its_score(&self) -> bool {
+        self.plane.score == ScoreHolder::Fragments
+    }
+
     /// The plane microkernel's default, two planes along the keys.
     pub const DEFAULT: Self = Self {
         plane: PlaneKeyGradientMicrokernelSettings::DEFAULT,
@@ -89,7 +95,7 @@ impl CubeKeyGradientMicrokernel {
     }
 
     /// Its planes along the keys.
-    fn planes(&self) -> [(Axis, usize); 1] {
+    fn planes(&self) -> [(Dimension, usize); 1] {
         [(S, self.settings.planes_along_keys.get())]
     }
 }
@@ -121,11 +127,26 @@ impl Microkernel for CubeKeyGradientMicrokernel {
             planes_along_keys: NonZeroUsize::new(planes).unwrap(),
             ..lead
         });
+        // A fragment of keys a plane, held, on two, four and eight planes: a cube's box as wide as
+        // two fragments a plane's, each plane's gradients half as many registers; and stages of
+        // eight query fragments, which four planes still share in whole rows of the instruction.
+        let narrow =
+            [(2, 4), (2, 8), (4, 4), (4, 8), (8, 2), (8, 4), (8, 8)].map(|(queries, planes)| {
+                Self::Settings {
+                    plane: PlaneKeyGradientMicrokernelSettings::fragments(1, queries)
+                        .score_in_fragments(),
+                    planes_along_keys: NonZeroUsize::new(planes).unwrap(),
+                }
+            });
         let planes = PlaneKeyGradientMicrokernel::settings(hw)
             .into_iter()
             .skip(1)
             .map(|plane| Self::Settings { plane, ..lead });
-        core::iter::once(lead).chain(cubes).chain(planes).collect()
+        core::iter::once(lead)
+            .chain(cubes)
+            .chain(planes)
+            .chain(narrow)
+            .collect()
     }
 
     /// The plane microkernel's candidates, a plane each along the cube's keys.

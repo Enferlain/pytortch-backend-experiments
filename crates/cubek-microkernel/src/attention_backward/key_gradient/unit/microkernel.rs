@@ -16,7 +16,6 @@ use cubecl::{self as cubecl, cube, prelude::*};
 /// queries; every tile is already windowed to it. The bias is where the masking lies, read at each
 /// score's own coordinates.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 pub fn unit_key_gradient_microkernel<EA: Float>(
     keys: &Region,
     key_gradient: &Tile,
@@ -32,34 +31,41 @@ pub fn unit_key_gradient_microkernel<EA: Float>(
     scale: EA,
     #[comptime] microkernel: UnitKeyGradientMicrokernel,
 ) {
-    let mut key_sum = key_gradient.accumulator::<EA>(
+    let mut key_sum = key_gradient.register_accumulator::<EA>(
         bias,
         query,
-        microkernel.key_gradient.tile_instruction(),
-        Semiring::SUM_PROD,
+        microkernel.key_gradient.software_matmul(),
+        Semiring::SumProd,
     );
 
     key_sum.zero();
-    let mut value_sum = value_gradient.accumulator::<EA>(
+    let mut value_sum = value_gradient.register_accumulator::<EA>(
         bias,
         out_gradient,
-        microkernel.value_gradient.tile_instruction(),
-        Semiring::SUM_PROD,
+        microkernel.value_gradient.software_matmul(),
+        Semiring::SumProd,
     );
 
     value_sum.zero();
     for head in keys.walk() {
         let queries = head.walk();
-        let steps = queries.total();
-        for step in queries.range(first_step, steps) {
+
+        // The queries from `first_step` to the head's last: a range takes its count of steps, so
+        // the steps before the first are not walked past the end. A key past every query takes
+        // none.
+        let first = first_step.min(queries.total());
+        let steps = queries.total() - first;
+
+        for step in queries.range(first, steps) {
             let (query, key, value) = (query.at(&step), key.at(&step), value.at(&step));
             let (out_gradient, bias) = (out_gradient.at(&step), bias.at(&step));
             let (logsumexp, delta) = (logsumexp.at(&step), delta.at(&step));
-            let mut score = bias.accumulator::<EA>(
+
+            let mut score = bias.register_accumulator::<EA>(
                 &key,
                 &query,
-                microkernel.score.tile_instruction(),
-                Semiring::SUM_PROD,
+                microkernel.score.software_matmul(),
+                Semiring::SumProd,
             );
 
             score.zero();
@@ -68,16 +74,17 @@ pub fn unit_key_gradient_microkernel<EA: Float>(
             }
 
             score.along(Q).probabilities::<EA>(scale, &bias, &logsumexp);
+
             let step_value_sum = value_sum.at(&step);
             for depth in step.walk() {
                 unit_registers_microkernel(&depth, &step_value_sum, &score, &out_gradient);
             }
 
-            let mut gradient = bias.accumulator::<EA>(
+            let mut gradient = bias.register_accumulator::<EA>(
                 &value,
                 &out_gradient,
-                microkernel.score_gradient.tile_instruction(),
-                Semiring::SUM_PROD,
+                microkernel.score_gradient.software_matmul(),
+                Semiring::SumProd,
             );
 
             gradient.zero();
@@ -88,6 +95,7 @@ pub fn unit_key_gradient_microkernel<EA: Float>(
             gradient
                 .along(Q)
                 .softmax_gradient::<EA>(&score.along(Q), &delta);
+
             let step_key_sum = key_sum.at(&step);
             for depth in step.walk() {
                 unit_registers_microkernel(&depth, &step_key_sum, &gradient, &query);

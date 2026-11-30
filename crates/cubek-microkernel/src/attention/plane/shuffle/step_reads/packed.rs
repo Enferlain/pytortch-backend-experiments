@@ -44,6 +44,7 @@ impl<N: Size> StepReads<N> for PackedStepReads {
 
         let (read, fixup) = (window.decoded::<f32, N>(), fixup.decoded::<f32, N>());
         let half = comptime!(if qjl { lines / 2 } else { lines });
+
         let first_key = step.origin(S);
         let (teams, keys_in_flight) = comptime!((walk.teams, walk.keys_in_flight));
         let units_per_key = comptime!(walk.units_per_key);
@@ -86,14 +87,22 @@ impl<N: Size> StepReads<N> for PackedStepReads {
         loaded
     }
 
-    fn read_page_entry(&self, _region: &Region) -> PageEntry {
-        PageEntry::unlisted()
+    /// A packed cache is read under the norms it stores, and no scale besides.
+    fn per_tensor_scale(&self) -> f32 {
+        1.0
     }
 
-    fn with_page_entry(&self, _entry: &PageEntry) -> PackedStepReads {
+    fn read_page_entry(&self, region: &Region) -> PageEntry {
+        self.tile.read_page_entry(region)
+    }
+
+    /// The entry places the words only, the keys' and the fix-up's, which are the keys' words
+    /// read through the same table. The norms and the fix-up's residual lengths are scales the
+    /// entry leaves alone: each of their reads looks its page up in the table.
+    fn with_page_entry(&self, entry: &PageEntry) -> PackedStepReads {
         PackedStepReads {
-            tile: self.tile.clone(),
-            fixup: self.fixup.clone(),
+            tile: self.tile.with_page_entry(entry),
+            fixup: self.fixup.clone().map(|fixup| fixup.with_page_entry(entry)),
         }
     }
 

@@ -5,12 +5,12 @@ use cubecl::client::Client;
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::zspace::Shape;
-use cubek_attention_backward::kernels::AttentionBackwardRoutine;
+use cubek_attention_backward::kernels::AttentionBackwardLaunch;
 use cubek_attention_backward::{AttentionBackwardGradients, AttentionBackwardTensors};
 use cubek_matmul::kernels::tensor::PlainTensor;
 use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
 use cubek_std::Hardware;
-use cubek_test_utils::{HostData, HostDataType, TestInput};
+use cubek_test_utils::{HostData, HostDataType, TestInput, TestOutcome, ValidationResult};
 
 /// The shape of one backward pass, and how its queries see its keys.
 #[derive(Debug, Clone, Copy)]
@@ -36,7 +36,7 @@ impl Case {
     /// Whether query `i` of head `h` in sequence `b` sees key `j`: the queries sit among the
     /// keys as the visibility places them, the last positions or the first, and the mask hides
     /// what it hides.
-    fn sees(&self, b: usize, h: usize, i: usize, j: usize) -> bool {
+    pub fn sees(&self, b: usize, h: usize, i: usize, j: usize) -> bool {
         let (queries, keys) = (self.seq_q, self.seq_kv);
         let queries_end = match self.visibility.queries() {
             Some(QueryPlacement::First) => queries,
@@ -59,17 +59,14 @@ impl Case {
     }
 }
 
-/// A case's inputs on the device, at `element`, and every tensor of both passes on the host.
+/// A case's inputs on the device, at `element`, and the gradients the backward pass must find,
+/// from a forward computed on the host.
 pub struct Reference {
     pub tensors: AttentionBackwardTensors,
     /// The forward's inputs on the device, `[query, key, value]`, and the loss's gradient against
     /// its output.
     pub inputs: [TensorHandle; 3],
     pub out_gradient: TensorHandle,
-    /// The forward's output, `[b, h, q, dv]`.
-    pub out: Vec<f64>,
-    /// `[b, h, q]`.
-    pub logsumexp: Vec<f64>,
     /// `[b, h, q, d]`.
     pub query_gradient: Vec<f64>,
     /// `[b, kv, s, d]`.
@@ -80,7 +77,8 @@ pub struct Reference {
 
 impl Reference {
     /// `case`'s inputs on `client` at `element`, the forward's output and logsumexp computed on the
-    /// host from the values the device holds, and the gradients the backward pass must find.
+    /// host from the values the device holds and bound beside them, and the gradients the backward
+    /// pass must find.
     pub fn new(client: &Client, case: Case, element: ElemType) -> Self {
         let Case {
             batch,
@@ -203,30 +201,39 @@ impl Reference {
             tensors,
             inputs: [query, key, value],
             out_gradient,
-            out,
-            logsumexp,
             query_gradient,
             key_gradient,
             value_gradient,
         }
     }
 
-    /// `routine` at `settings`, or at its lead, on `case` in `element`, against the host within
-    /// `tolerance`; skipped, and said so, where the device declines it.
-    pub fn run<R: AttentionBackwardRoutine>(
-        routine: R,
+    /// `strategy` at `settings`, or at its lead, on `case` in `element`, against the host within
+    /// `tolerance`; skipped, and said so, where the device declines it. A launch that fails on the
+    /// device fails the check: its gradients would be whatever their buffers hold, which a buffer
+    /// handed back by the memory pool can make look right.
+    pub fn run<S: AttentionBackwardLaunch>(
+        strategy: S,
         case: Case,
         element: ElemType,
         tolerance: f64,
-        settings: Option<R::Settings>,
+        settings: Option<S::Settings>,
     ) {
         let client: Client = cubecl::test_device().client();
         let reference = Reference::new(&client, case, element);
         let hw = Hardware::from_client(&client);
-        let settings = settings.unwrap_or_else(|| routine.lead(&hw));
-        match routine.launch_on(&hw, reference.tensors.clone(), &settings) {
-            Ok(gradients) => reference.check(&client, gradients, tolerance),
-            Err(refusal) => eprintln!("{settings}: declined on this device, {refusal:?}"),
+        let settings = settings.unwrap_or_else(|| strategy.lead(&hw));
+        match strategy.launch_on(&hw, reference.tensors.clone(), &settings) {
+            Ok(gradients) => {
+                if let Err(error) = cubecl::future::block_on(client.sync()) {
+                    panic!("{settings}: the launch failed on the device: {error:?}");
+                }
+                reference.check(&client, gradients, tolerance)
+            }
+            Err(broken) if broken.is_broken() => panic!("{settings}: {broken}"),
+            Err(decline) => TestOutcome::Validated(ValidationResult::Skipped(format!(
+                "{settings}: declined on this device, {decline}"
+            )))
+            .enforce(),
         }
     }
 
