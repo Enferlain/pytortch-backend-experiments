@@ -49,8 +49,8 @@ clock warm-up, and confirm important numbers on the 3090.
 
 ## 5. Records
 
-- [ ] 5.1 Draft the cubecl#1749 write-up: the use case, the ordering problem, the four mechanisms with their platform table, and the measurements. Verify: draft in `docs/research/zah.2/upstream-1749.md` for the user to review and post; nothing is posted by us.
-- [ ] 5.2 Update beads (`zah`, `zah.2`, `17v`) and memory with what the bridge established and what the family migration needs next. Verify: `bd show` on each.
+- [x] 5.1 Draft the cubecl#1749 write-up: the use case, the ordering problem, the four mechanisms with their platform table, and the measurements. Verify: draft in `docs/research/zah.2/upstream-1749.md` for the user to review and post; nothing is posted by us.
+- [x] 5.2 Update beads (`zah`, `zah.2`, `17v`) and memory with what the bridge established and what the family migration needs next. Verify: `bd show` on each.
 
 ## Workflow follow-up
 
