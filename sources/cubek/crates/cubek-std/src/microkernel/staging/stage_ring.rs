@@ -1,7 +1,6 @@
 use crate::Hardware;
-use crate::microkernel::StagedOperand;
+use crate::microkernel::{StageFill, StagedOperand};
 use core::num::NonZeroUsize;
-use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::stage::Prefetch;
 
 /// How a walk through shared memory holds its stages: a staged cube's, or each plane's own,
@@ -55,6 +54,14 @@ impl StageRing {
         prefetch: Prefetch::InRegisters,
     };
 
+    /// This ring with the next stage waiting in its own slot.
+    pub fn in_slots(self) -> Self {
+        Self {
+            prefetch: Prefetch::InSlots,
+            ..self
+        }
+    }
+
     /// Bytes of shared memory the ring holds, one stage holding `stage_bytes`.
     pub fn bytes(&self, stage_bytes: usize) -> usize {
         self.stages_in_flight.get() * stage_bytes
@@ -72,41 +79,35 @@ impl StageRing {
 
     /// The ring that fills stages of `operands` on a cube of `units` units: this one, prefetching
     /// into its slots where the tile DSL would refuse to hold the next stage in registers. A
-    /// refusal is made at expansion, where it is a launch that writes nothing; so every setting
+    /// decline is made at expansion, where it is a launch that writes nothing; so every setting
     /// runs on every problem, and where it resolves to another's ring it compiles that one's
     /// launch.
     ///
     /// Asked before the operands' widths are settled, so each operand's share is its most over
     /// every width it could bind at: the powers of two up to the widest line `hw` reads.
     ///
-    /// An operand of an element no buffer stores, e2m1 or tf32, is read from words: the register
-    /// prefetch, which reads a plain source at its own width, does not carry it, and its ring
-    /// prefetches into its slots.
+    /// An operand whose fill converts it ([`StageFill::Converted`]) is not carried by the register
+    /// prefetch: its ring prefetches into its slots. One whose fill decodes a packed input
+    /// ([`StageFill::Decoded`]) is, counted as the packed words and scale words the tile DSL
+    /// holds of it.
     ///
     /// The tile DSL holds one stage ahead in registers, so a ring of more than two stages would
-    /// leave the slots past the second idle; and it holds at most [`Prefetch::fits`] scalars a unit
-    /// of every operand's stage ([`StagedOperand::most_prefetched`]).
+    /// leave the slots past the second idle; and it holds at most [`Prefetch::fits_registers`] registers a
+    /// unit of every operand's stage ([`StagedOperand::most_prefetched`]).
     pub fn resolve(self, hw: &Hardware, operands: &[StagedOperand], units: usize) -> Self {
-        let words = [FloatKind::E2M1, FloatKind::TF32].map(ElemType::Float);
         if operands
             .iter()
-            .any(|operand| words.contains(&operand.element))
+            .any(|operand| operand.fill == StageFill::Converted)
         {
-            return Self {
-                prefetch: Prefetch::InSlots,
-                ..self
-            };
+            return self.in_slots();
         }
         let held = operands
             .iter()
             .map(|operand| operand.most_prefetched(hw, units))
             .sum();
-        let admitted = self.stages_in_flight.get() <= 2 && Prefetch::fits(held);
+        let admitted = self.stages_in_flight.get() <= 2 && Prefetch::fits_registers(held);
         match (self.prefetch, admitted) {
-            (Prefetch::InRegisters, false) => Self {
-                prefetch: Prefetch::InSlots,
-                ..self
-            },
+            (Prefetch::InRegisters, false) => self.in_slots(),
             (Prefetch::InRegisters, true) | (Prefetch::InSlots, _) => self,
         }
     }
@@ -130,22 +131,73 @@ impl core::fmt::Display for StageRing {
 mod tests {
     use super::*;
     use crate::devices;
-    use crate::matmul_axes::{K, M, N};
+    use crate::matmul_dimensions::{K, M, N};
     use cubecl::ir::{ElemType, FloatKind};
-    use cubecl::tile::{Axis, Space};
+    use cubecl::tile::{Dimension, Space};
 
     /// A small stage of both operands of a product in `f16`, which fits in registers.
     fn small_stage() -> [StagedOperand; 2] {
-        let operand = |axes: [(Axis, usize); 2]| StagedOperand {
+        let operand = |dimensions: [(Dimension, usize); 2]| StagedOperand {
             element: ElemType::Float(FloatKind::F16),
-            space: Space::new(&axes),
-            innermost: axes[1].0,
+            space: Space::new(&dimensions),
+            innermost: dimensions[1].0,
+            fill: StageFill::AsStored,
+            contraction: None,
         };
         [operand([(M, 16), (K, 16)]), operand([(K, 16), (N, 16)])]
     }
 
+    /// The register prefetch does not carry an operand its fill converts, so its ring keeps the
+    /// slots.
+    #[test]
+    fn an_operand_converted_by_its_fill_prefetches_into_its_slots() {
+        let [lhs, rhs] = small_stage();
+        let converted = [
+            StagedOperand {
+                fill: StageFill::Converted,
+                ..lhs
+            },
+            rhs,
+        ];
+        assert_eq!(
+            StageRing::DOUBLE_THROUGH_REGISTERS.resolve(&devices::m2_pro(), &converted, 128),
+            StageRing::DOUBLE
+        );
+    }
+
+    /// The register prefetch carries an operand its fill decodes, so its ring keeps the registers,
+    /// on a GPU of each plane width and on a CPU.
+    #[test]
+    fn an_operand_decoded_by_its_fill_prefetches_in_registers() {
+        let [lhs, rhs] = small_stage();
+        let decoded = [lhs, rhs.decoded_by_fill(4)];
+        for hw in [
+            devices::m2_pro(),
+            devices::strix_halo(),
+            devices::cdna_wave64(),
+            devices::h100(),
+            devices::cpu_12(),
+        ] {
+            assert_eq!(
+                StageRing::DOUBLE_THROUGH_REGISTERS.resolve(&hw, &decoded, 128),
+                StageRing::DOUBLE_THROUGH_REGISTERS,
+                "{hw:?}"
+            );
+        }
+    }
+
+    /// A decoded operand counts its packed words and a scale word a line, as the tile DSL holds
+    /// them: far less than the values it is decoded into.
+    #[test]
+    fn a_decoded_operand_counts_its_words_and_scale_words() {
+        let [_, rhs] = small_stage();
+        let hw = devices::strix_halo();
+        let decoded = rhs.clone().decoded_by_fill(4);
+        assert!(decoded.most_prefetched(&hw, 32) < rhs.most_prefetched(&hw, 32));
+    }
+
     /// The tile DSL holds one stage ahead in registers and refuses a deeper ring at expansion,
-    /// where the refusal is a launch that writes nothing: a deeper ring keeps its depth and
+    /// where the decline is a launch that writes nothing: a deeper ring keeps its depth and
     /// prefetches into its slots instead.
     #[test]
     fn a_ring_deeper_than_two_prefetches_into_its_slots() {

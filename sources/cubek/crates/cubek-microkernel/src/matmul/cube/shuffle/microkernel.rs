@@ -1,42 +1,39 @@
 use super::base::CubeMeet;
 use crate::matmul::plane::plane_shuffle_microkernel;
 use crate::matmul::{MatmulOperands, MatmulRead};
-use cubecl::tile::{Axis, Instruction, Region, Semiring, Tile};
+use cubecl::tile::launch::{ServedDestination, ServedDestinationExpand};
+use cubecl::tile::{Dimension, Region, Semiring, SoftwareMatmul, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 
 /// One cube's run of the output: `c = a · b` over `cube`, its planes each summing their slice of
 /// every step in `EA`, adding their partials into one accumulator in shared memory as `meet` says,
-/// and the sum copied into `c` once the cube has synchronized, so a half-precision cell rounds
-/// once. What `factor` takes out of the operands, nothing for operands decoded as they are read,
+/// and the total handed to `dest` at `cube` once the cube has synchronized, so a half-precision
+/// cell rounds once. What `factor` takes out of the operands, nothing for operands decoded as they are read,
 /// is applied as each plane adds its partial.
 ///
 /// Two levels under the cube: its `planes` planes, each walking its run of the steps along
 /// `split`, then their units. Each plane's drain merges its units' partials across the plane,
 /// then adds into the accumulator. The units read each operand as `reads` says.
 #[cube]
-#[allow(clippy::too_many_arguments)]
-pub fn cube_shuffle_microkernel<EA: Numeric>(
+pub fn cube_shuffle_microkernel<EA: Numeric, D: ServedDestination>(
     cube: &Region,
-    c: &Tile,
+    dest: &D,
     a: &Tile,
     b: &Tile,
-    #[comptime] instruction: Instruction,
+    #[comptime] block: Option<SoftwareMatmul>,
     #[comptime] meet: CubeMeet,
-    #[comptime] split: Axis,
+    #[comptime] split: Dimension,
     #[comptime] planes: usize,
     #[comptime] reads: MatmulOperands<MatmulRead>,
 ) {
-    let mut c = c.clone();
-    let (a, a_factor) = a.factor(c.space(), instruction);
-    let (b, b_factor) = b.factor(c.space(), instruction);
+    let c = dest.tile().at(cube);
+    let (a, a_scale) = a.factor();
+    let (b, b_scale) = b.factor();
 
     match meet {
         CubeMeet::Atomic => {
             let mut accumulator = c.smem_accumulation::<EA>();
-            let mut sum =
-                accumulator
-                    .sink
-                    .accumulator::<EA>(&a, &b, instruction, Semiring::SUM_PROD);
+            let mut sum = open_sum::<EA>(accumulator.sink(), &a, &b, block);
             sum.zero();
 
             for step in cube {
@@ -44,15 +41,16 @@ pub fn cube_shuffle_microkernel<EA: Numeric>(
             }
 
             accumulator
-                .sink
-                .dequantize_from(&sum.scaled(&a_factor).scaled(&b_factor));
+                .sink_mut()
+                .dequantize_from(&sum.mul(&a_scale).mul(&b_scale));
+
             sync_cube();
 
-            c.copy_from(&accumulator.source);
+            accumulator.source().consumed_by::<D>(dest, cube);
         }
         CubeMeet::InSlots => {
             let accumulator = c.smem_slots_accumulation::<EA>(planes);
-            let mut sum = c.accumulator::<EA>(&a, &b, instruction, Semiring::SUM_PROD);
+            let mut sum = open_sum::<EA>(&c, &a, &b, block);
             sum.zero();
 
             let steps = cube.walk();
@@ -63,8 +61,23 @@ pub fn cube_shuffle_microkernel<EA: Numeric>(
                 plane_shuffle_microkernel(&step, &sum, &a, &b, reads);
             }
 
-            accumulator.drain(&sum.scaled(&a_factor).scaled(&b_factor), writer);
-            c.copy_from(&accumulator.source);
+            accumulator.drain(&sum.mul(&a_scale).mul(&b_scale), writer);
+            accumulator.source().consumed_by::<D>(dest, cube);
         }
+    }
+}
+
+/// The sum `over` opens for `a · b`: the register block `block` names, or the plane's fragments
+/// where it names none.
+#[cube]
+fn open_sum<EA: Numeric>(
+    over: &Tile,
+    a: &Tile,
+    b: &Tile,
+    #[comptime] block: Option<SoftwareMatmul>,
+) -> Tile {
+    match block {
+        Some(block) => over.register_accumulator::<EA>(a, b, block, Semiring::SumProd),
+        None => over.accumulator::<EA>(a, b, Semiring::SumProd),
     }
 }

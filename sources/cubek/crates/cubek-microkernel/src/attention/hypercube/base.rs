@@ -1,7 +1,7 @@
 use crate::attention::cube::{CubeAttentionMicrokernel, CubePlaneReads};
 use crate::attention::hypercube::HypercubeAttentionMicrokernelSettings;
 use crate::attention::{
-    AttentionMicrokernel, AttentionOperand, AttentionOperands, AttentionWorkItem, G, Q,
+    AttentionMicrokernel, AttentionOperand, AttentionOperands, AttentionWorkItem, CacheOrder, G, Q,
 };
 use crate::split_keys_merge::SlotShape;
 use crate::split_keys_merge::hypercube::HypercubeMergeShape;
@@ -9,7 +9,7 @@ use core::num::NonZeroUsize;
 use cubecl::tile::launch::{Delivery, Vectorization};
 use cubecl::tile::{Space, StageStorage};
 use cubek_std::Hardware;
-use cubek_std::layout::BindingOrder;
+use cubek_std::layout::stored::OuterScale;
 use cubek_std::microkernel::{CubePlanes, GlobalStream, KernelEstimate, Microkernel};
 
 /// A box of queries of one head several cubes own together: every cube walks its own run of the
@@ -18,10 +18,10 @@ use cubek_std::microkernel::{CubePlanes, GlobalStream, KernelEstimate, Microkern
 /// partials meet.
 ///
 /// The keys are cut across cubes, and inside each cube across its planes: they are the contracted
-/// axis of `p · value` and the columns of `query · keyᵀ`, so each plane scores only its part of its
-/// cube's run, and the rows' running max and sum are what let the planes' sums add. No cube waits
-/// on another: a cube spinning on a counter another cube moves holds the device until that cube
-/// runs, which, where cubes are not preempted, as on Metal, can be never.
+/// dimension of `p · value` and the columns of `query · keyᵀ`, so each plane scores only its part
+/// of its cube's run, and the rows' running max and sum are what let the planes' sums add. No cube
+/// waits on another: a cube spinning on a counter another cube moves holds the device until that
+/// cube runs, which, where cubes are not preempted, as on Metal, can be never.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HypercubeAttentionMicrokernel {
     /// What each of its cubes runs on its run of the keys; the plane that merges a box's slots
@@ -41,13 +41,13 @@ impl Microkernel for HypercubeAttentionMicrokernel {
 
     /// The hypercube's settings over plane fragments, then over plane shuffles
     /// ([`HypercubeAttentionMicrokernelSettings::listed`]).
-    fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
+    fn settings(hw: &Hardware) -> Vec<Self::Settings> {
         [
             HypercubeAttentionMicrokernelSettings::FRAGMENT,
             HypercubeAttentionMicrokernelSettings::SHUFFLE,
         ]
         .into_iter()
-        .flat_map(HypercubeAttentionMicrokernelSettings::listed)
+        .flat_map(|lead| lead.listed(hw))
         .collect()
     }
 
@@ -150,8 +150,13 @@ impl core::fmt::Display for HypercubeAttentionMicrokernel {
 
 impl AttentionMicrokernel for HypercubeAttentionMicrokernel {
     /// Its cube's.
-    fn key_order(&self) -> BindingOrder {
-        self.cube.key_order()
+    fn cache_order(&self) -> CacheOrder {
+        self.cube.cache_order()
+    }
+
+    /// Its cube's.
+    fn values_outer_scale(&self) -> OuterScale {
+        self.cube.values_outer_scale()
     }
 
     /// Its cube's.
@@ -162,5 +167,14 @@ impl AttentionMicrokernel for HypercubeAttentionMicrokernel {
     /// Its cube's.
     fn delivery(&self, widths: &AttentionOperands<usize>, item: &AttentionWorkItem) -> Delivery {
         self.cube.delivery(widths, item)
+    }
+
+    /// Its cube's.
+    fn query_delivery(
+        &self,
+        widths: &AttentionOperands<usize>,
+        item: &AttentionWorkItem,
+    ) -> Delivery {
+        self.cube.query_delivery(widths, item)
     }
 }

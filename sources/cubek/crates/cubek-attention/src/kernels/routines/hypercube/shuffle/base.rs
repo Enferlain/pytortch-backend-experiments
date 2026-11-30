@@ -1,12 +1,15 @@
 use crate::kernels::{
-    AttentionBinding, AttentionBlueprint, AttentionCacheBinding, AttentionPartitioning,
-    AttentionRoutine, AttentionRoutineProblem, AttentionTensors, HypercubeMerge, QueryOrder,
+    AttentionBinding, AttentionBlueprint, AttentionCacheBinding, AttentionCacheLayout,
+    AttentionPartitioning, AttentionRoutineProblem, AttentionSplitSlots, AttentionTensors,
+    HypercubeMerge, PACKED_QUERIES_UNREAD, PLANE_SHUFFLE_ONE_WIDTH, QueryOrder,
 };
 use core::marker::PhantomData;
 use core::num::NonZeroUsize;
-use cubecl::tile::StageStorage;
-use cubecl::tile::launch::{Refusal, Vectorization};
-use cubek_microkernel::attention::AttentionOperand;
+use cubecl::client::Client;
+use cubecl::ir::ElemType;
+use cubecl::prelude::{CubeCount, CubeDim, TensorArg};
+use cubecl::tile::launch::{Decline, Vectorization};
+use cubecl::tile::{Launcher, StageStorage, TileTensorLaunch};
 use cubek_microkernel::attention::cube::{
     CubeAttentionMicrokernelSettings, CubeAttentionPlaneSettings,
 };
@@ -14,16 +17,18 @@ use cubek_microkernel::attention::hypercube::{
     HypercubeAttentionMicrokernel, HypercubeAttentionMicrokernelSettings,
 };
 use cubek_microkernel::attention::plane::PlaneShuffleAttentionMicrokernelSettings;
+use cubek_microkernel::attention::{AttentionOperand, AttentionVisibility};
 use cubek_microkernel::split_keys_merge::hypercube::HypercubeMergeShape;
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
-use cubek_std::routine::{CubeResources, Grid, Routine};
+use cubek_std::routine::{Breakable, CubeResources, Grid, Routine};
 
 /// Attention with several cubes owning every box of queries, every cube walking its own run of the
 /// keys: the hypercube microkernel runs a cube of plane shuffles over a cube's run, its planes
-/// along the run, each plane leaves its queries' partial in a slot of its own, and the slots are
-/// merged into the output where `M` says ([`HypercubeShuffleMerge`]). The cubes cover the queries,
-/// the heads and the runs, one batch and key head each.
+/// along the run, and each plane leaves its queries' partial in a slot of its own. Where `M` says
+/// ([`HypercubeShuffleMerge`]), the last cube of a box merges the slots into the output, or the
+/// routine stops at the slots, for the split-keys merge launched after it. The cubes cover the
+/// queries, the heads and the runs, one batch and key head each.
 ///
 /// What few queries against many keys want, a decode step's above all: a box's queries leave the
 /// device idle where only one cube walks their keys, and the cubes sharing the box read no key
@@ -33,32 +38,74 @@ pub struct HypercubeShuffleAttentionRoutine<M> {
     merge: PhantomData<M>,
 }
 
-/// Where a hypercube shuffle's partials meet: what its two routines differ in, each merge owning
-/// the kernels that leave and merge its partials.
+/// Where a hypercube shuffle's partials meet: what its two routines differ in, each owning the
+/// kernel it launches.
 pub trait HypercubeShuffleMerge: core::fmt::Debug + Copy + Eq + core::hash::Hash {
     const MERGE: HypercubeMerge;
+    /// What a report calls the routine, in kebab-case.
+    const NAME: &'static str;
+}
 
-    /// Why `hw` cannot merge `problem`'s slots, shaped `shape`, this way, beyond what the merge
-    /// asks of the device ([`HypercubeMerge::admits`]).
-    ///
-    /// # Errors
-    ///
-    /// A merge the device cannot launch.
-    fn validate(
-        hw: &Hardware,
-        problem: &AttentionRoutineProblem,
-        shape: HypercubeMergeShape,
-    ) -> Result<(), Refusal>;
+/// What a hypercube shuffle's kernel takes alike whether it reads its keys and values as tiles or
+/// decodes a packed cache, each built once: the launch's grid, the operands bound beside the cache
+/// under their launcher, the slots, and the problem's scalars.
+pub(crate) struct HypercubeShuffleLaunch<'a> {
+    pub client: &'a Client,
+    pub cube_count: CubeCount,
+    pub cube_dim: CubeDim,
+    /// Scalars a vector of every operand holds: the plane shuffle lines every one alike.
+    pub width_scalars: usize,
+    pub launcher: Launcher,
+    pub query: TileTensorLaunch,
+    pub mask: Option<TileTensorLaunch>,
+    pub lengths: TensorArg,
+    pub slots: [TensorArg; 3],
+    pub query_count: u32,
+    pub key_count: u32,
+    pub scale: f32,
+    pub microkernel: HypercubeAttentionMicrokernel,
+    pub shape: HypercubeMergeShape,
+    pub visibility: AttentionVisibility,
+    /// The elements a kernel over tiles reads each operand in.
+    pub operand_elements: [ElemType; 5],
+    /// The elements a kernel over a packed cache computes in.
+    pub kernel_elements: [ElemType; 2],
+}
 
-    /// Launches the cubes over `binding`'s tiles or packed cache, and the merge of their slots,
-    /// shaped `shape`, into the output.
-    fn dispatch(
-        tensors: &AttentionTensors,
+impl<'a> HypercubeShuffleLaunch<'a> {
+    /// The launch `blueprint` prepared on `grid` over `tensors`, bound as `binding`, its cubes
+    /// leaving their partials in `slots` laid out as `shape`; and the cache, which each kernel
+    /// reads its own way.
+    pub(crate) fn new(
+        tensors: &'a AttentionTensors,
         binding: AttentionBinding,
-        blueprint: HypercubeShuffleAttentionRoutineBlueprint,
+        blueprint: &HypercubeShuffleAttentionRoutineBlueprint,
         grid: Grid,
         shape: HypercubeMergeShape,
-    );
+        slots: &AttentionSplitSlots,
+    ) -> (Self, AttentionCacheBinding) {
+        let problem = tensors.problem();
+        let launch = Self {
+            client: tensors.client(),
+            cube_count: grid.launch.cube_count,
+            cube_dim: grid.launch.cube_dim,
+            width_scalars: blueprint.widths.query,
+            launcher: binding.launcher,
+            query: binding.query,
+            mask: binding.mask,
+            lengths: binding.lengths,
+            slots: slots.to_args(),
+            query_count: problem.seq_q as u32,
+            key_count: problem.seq_kv as u32,
+            scale: tensors.scale(),
+            microkernel: blueprint.microkernel,
+            shape,
+            visibility: problem.visibility,
+            operand_elements: problem.work_item().operand_elements(),
+            kernel_elements: problem.work_item().kernel_elements(),
+        };
+        (launch, binding.cache)
+    }
 }
 
 pub type HypercubeShuffleAttentionRoutineBlueprint =
@@ -99,8 +146,8 @@ impl<M: HypercubeShuffleMerge> core::fmt::Display for HypercubeShuffleAttentionR
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
-            "hypercube-{}-shuffle-attention {} cubes_along_keys={}",
-            M::MERGE,
+            "{} {} cubes_along_keys={}",
+            M::NAME,
             self.microkernel,
             self.cubes_along_keys
         )
@@ -126,7 +173,7 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
     /// key. A step spans one key a team to thirty-two a plane.
     ///
     /// Nothing where the device cannot merge this way, where every one of them declines.
-    fn settings(&self, hw: &Hardware) -> Vec<Self::Settings> {
+    fn settings(hw: &Hardware) -> Vec<Self::Settings> {
         if M::MERGE.admits(hw).is_err() {
             return Vec::new();
         }
@@ -136,7 +183,7 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
             .into_iter()
             .flat_map(|cubes| {
                 HypercubeAttentionMicrokernelSettings::SHUFFLE
-                    .listed()
+                    .listed(hw)
                     .into_iter()
                     .map(move |microkernel| Self::Settings {
                         microkernel,
@@ -184,7 +231,6 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
     /// Nothing of its own: it only distributes the cubes, and their microkernel makes every
     /// access.
     fn vectorize(
-        &self,
         microkernel: &HypercubeAttentionMicrokernel,
         partitioning: &AttentionPartitioning,
         vectorization: &mut Vectorization<AttentionOperand>,
@@ -195,7 +241,6 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
     /// Nothing of its own: its cubes' microkernel walks each cube's run of the keys and counts
     /// each cube's partial.
     fn estimate(
-        &self,
         problem: &AttentionRoutineProblem,
         blueprint: &HypercubeShuffleAttentionRoutineBlueprint,
         grid: &Grid,
@@ -214,12 +259,15 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
     /// ([`AttentionPartitioning::new`]). Declines where the device cannot merge this way, and
     /// serves a cache of any length, at any device fill: neither is a call's to decline, since an
     /// autotune key prepares its candidates at one representative for every call of its bucket.
+    /// A second launch's merge is prepared by the strategy that launches it.
     fn prepare(
-        &self,
         hw: &Hardware,
         problem: &AttentionRoutineProblem,
         settings: &Self::Settings,
-    ) -> Result<(Self::Blueprint, Grid), Refusal> {
+    ) -> Result<(Self::Blueprint, Grid), Decline> {
+        if problem.packed_queries {
+            return Err(PACKED_QUERIES_UNREAD);
+        }
         M::MERGE.admits(hw)?;
         let item = problem.work_item();
         let microkernel = HypercubeAttentionMicrokernel::best(hw, &item, &settings.microkernel)?;
@@ -237,17 +285,8 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
                 + M::MERGE.shared_memory(),
         };
         let grid = Grid::new(hw, partitioning.as_tile(), cube)?;
-        M::validate(
-            hw,
-            problem,
-            microkernel.merge_shape(
-                &item,
-                partitioning.cubes_along_keys(),
-                M::MERGE.seq_q(&microkernel),
-            ),
-        )?;
         let mut vectorization = Vectorization::new();
-        self.vectorize(&microkernel, &partitioning, &mut vectorization);
+        Self::vectorize(&microkernel, &partitioning, &mut vectorization);
         let blueprint = AttentionBlueprint::new(
             hw,
             problem,
@@ -256,36 +295,29 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
             vectorization,
             storage,
         );
+        // The plane shuffle lines every operand alike, so its tiles share one width; a packed cache
+        // binds no tile.
+        let widths = &blueprint.widths;
+        let packed = matches!(problem.cache, AttentionCacheLayout::Packed(_));
+        if !packed && [widths.key, widths.value] != [widths.query; 2] {
+            return Result::broken(PLANE_SHUFFLE_ONE_WIDTH);
+        }
         Ok((blueprint, grid))
     }
 }
 
-impl<M: HypercubeShuffleMerge> AttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
-    for HypercubeShuffleAttentionRoutine<M>
-{
-    /// The cubes' launch and the merge `M` holds. The keys and values are tiles, or a packed cache
-    /// decoded as the planes read it.
-    fn dispatch(
+impl<M: HypercubeShuffleMerge> HypercubeShuffleAttentionRoutine<M> {
+    /// How `blueprint` lays out the slots its cubes leave for `problem`, as its merge reads them.
+    pub(crate) fn merge_shape(
         &self,
-        tensors: &AttentionTensors,
-        binding: AttentionBinding,
-        blueprint: HypercubeShuffleAttentionRoutineBlueprint,
-        grid: Grid,
-    ) {
-        // The plane shuffle lines every operand alike, and the kernels bind its tiles at one width.
-        if let AttentionCacheBinding::Tiles { .. } = binding.cache {
-            assert!(
-                blueprint.widths.key == blueprint.widths.query
-                    && blueprint.widths.value == blueprint.widths.query,
-                "the plane shuffle's operands share one width"
-            );
-        }
-        let shape = blueprint.microkernel.merge_shape(
-            &tensors.problem().work_item(),
+        problem: &AttentionRoutineProblem,
+        blueprint: &HypercubeShuffleAttentionRoutineBlueprint,
+    ) -> HypercubeMergeShape {
+        blueprint.microkernel.merge_shape(
+            &problem.work_item(),
             blueprint.partitioning.cubes_along_keys(),
             M::MERGE.seq_q(&blueprint.microkernel),
-        );
-        M::dispatch(tensors, binding, blueprint, grid, shape);
+        )
     }
 }
 
@@ -294,7 +326,7 @@ mod tests {
     use super::*;
     use crate::kernels::{
         AttentionCacheLayout, HYPERCUBE_CUBES_UNMET, HypercubeLastArrivalShuffleAttentionRoutine,
-        HypercubeSecondLaunchShuffleAttentionRoutine,
+        HypercubeShufflePartialAttentionRoutine,
     };
     use cubecl::ir::{ElemType, FloatKind};
     use cubek_microkernel::attention::{Q, S};
@@ -321,33 +353,33 @@ mod tests {
         }
     }
 
-    /// Every setting `routine` lists on each of `devices` prepares.
-    fn assert_every_setting_prepares<M: HypercubeShuffleMerge>(
-        routine: HypercubeShuffleAttentionRoutine<M>,
+    /// Every setting `R` lists on each of `devices` prepares.
+    fn assert_every_setting_prepares<R: Routine<Problem = AttentionRoutineProblem>>(
         devices: &[Hardware],
     ) {
         for hw in devices {
-            let settings = routine.settings(hw);
+            let settings = R::settings(hw);
             assert!(!settings.is_empty());
             for settings in settings {
                 for problem in problems() {
-                    let prepared = routine.prepare(hw, &problem, &settings);
+                    let prepared = R::prepare(hw, &problem, &settings);
                     assert!(prepared.is_ok(), "{settings} on {hw:?}: {prepared:?}");
                 }
             }
         }
     }
 
-    /// Every setting of either merge prepares, a second launch on a device whose cubes cannot meet
-    /// within a launch too.
+    /// Every setting of either routine prepares, the partial one on a device whose cubes cannot
+    /// meet within a launch too.
     #[test]
     fn every_setting_prepares() {
         let devices = [devices::m2_pro(), devices::h100()];
-        assert_every_setting_prepares(HypercubeLastArrivalShuffleAttentionRoutine::new(), &devices);
-        assert_every_setting_prepares(
-            HypercubeSecondLaunchShuffleAttentionRoutine::new(),
-            &[devices::m2_pro(), devices::h100(), unmet(devices::m2_pro())],
-        );
+        assert_every_setting_prepares::<HypercubeLastArrivalShuffleAttentionRoutine>(&devices);
+        assert_every_setting_prepares::<HypercubeShufflePartialAttentionRoutine>(&[
+            devices::m2_pro(),
+            devices::h100(),
+            unmet(devices::m2_pro()),
+        ]);
     }
 
     /// Every setting serves a cache of any length, down to one key, and a prompt whose boxes of
@@ -356,10 +388,9 @@ mod tests {
     #[test]
     fn every_setting_serves_any_cache_length_and_fill() {
         let hw = devices::h100();
-        let routine = HypercubeSecondLaunchShuffleAttentionRoutine::new();
         let decode = |keys| AttentionRoutineProblem::dense((1, 32, 8), (1, keys), (128, 128), F16);
         let prompt = AttentionRoutineProblem::dense((1, 32, 32), (4096, 4096), (128, 128), F16);
-        for settings in routine.settings(&hw) {
+        for settings in HypercubeShufflePartialAttentionRoutine::settings(&hw) {
             for problem in [
                 decode(1),
                 decode(5),
@@ -367,7 +398,8 @@ mod tests {
                 decode(1500),
                 prompt.clone(),
             ] {
-                let prepared = routine.prepare(&hw, &problem, &settings);
+                let prepared =
+                    HypercubeShufflePartialAttentionRoutine::prepare(&hw, &problem, &settings);
                 assert!(prepared.is_ok(), "{settings}: {:?}", prepared.err());
             }
         }
@@ -377,18 +409,18 @@ mod tests {
     /// on lanes it would misread.
     #[test]
     fn every_setting_declines_without_a_plane_width() {
-        fn declines<M: HypercubeShuffleMerge>(routine: HypercubeShuffleAttentionRoutine<M>) {
+        fn declines<R: Routine<Problem = AttentionRoutineProblem>>() {
             for hw in [devices::wgpu_no_subgroups(), devices::rdna_range()] {
-                for settings in routine.settings(&devices::m2_pro()) {
+                for settings in R::settings(&devices::m2_pro()) {
                     for problem in problems() {
-                        let declined = routine.prepare(&hw, &problem, &settings);
+                        let declined = R::prepare(&hw, &problem, &settings);
                         assert!(declined.is_err(), "{settings} on {hw:?}: {declined:?}");
                     }
                 }
             }
         }
-        declines(HypercubeLastArrivalShuffleAttentionRoutine::new());
-        declines(HypercubeSecondLaunchShuffleAttentionRoutine::new());
+        declines::<HypercubeLastArrivalShuffleAttentionRoutine>();
+        declines::<HypercubeShufflePartialAttentionRoutine>();
     }
 
     /// The last arrival's last cube reads the others' slots within the launch, so where one cube's
@@ -396,10 +428,9 @@ mod tests {
     #[test]
     fn the_last_arrival_declines_where_cubes_cannot_meet() {
         let hw = unmet(devices::m2_pro());
-        let routine = HypercubeLastArrivalShuffleAttentionRoutine::new();
-        assert!(routine.settings(&hw).is_empty());
+        assert!(HypercubeLastArrivalShuffleAttentionRoutine::settings(&hw).is_empty());
         let [problem, _] = problems();
-        let declined = routine.prepare(
+        let declined = HypercubeLastArrivalShuffleAttentionRoutine::prepare(
             &hw,
             &problem,
             &HypercubeShuffleAttentionRoutineSettings::DEFAULT,
@@ -413,13 +444,12 @@ mod tests {
     #[test]
     fn the_cubes_share_a_box_along_the_keys() {
         let [problem, _] = problems();
-        let (blueprint, grid) = HypercubeLastArrivalShuffleAttentionRoutine::new()
-            .prepare(
-                &devices::m2_pro(),
-                &problem,
-                &HypercubeShuffleAttentionRoutineSettings::DEFAULT,
-            )
-            .expect("the default prepares on the M2");
+        let (blueprint, grid) = HypercubeLastArrivalShuffleAttentionRoutine::prepare(
+            &devices::m2_pro(),
+            &problem,
+            &HypercubeShuffleAttentionRoutineSettings::DEFAULT,
+        )
+        .expect("the default prepares on the M2");
         let partitioning = &blueprint.partitioning;
         assert_eq!(partitioning.cubes_along_keys().get(), 32);
         assert_eq!(partitioning.stage().extent(S), 4);
@@ -439,13 +469,12 @@ mod tests {
             cache: AttentionCacheLayout::Pages { page_size: 64 },
             ..decode
         };
-        let (blueprint, _) = HypercubeLastArrivalShuffleAttentionRoutine::new()
-            .prepare(
-                &devices::m2_pro(),
-                &paged,
-                &HypercubeShuffleAttentionRoutineSettings::DEFAULT,
-            )
-            .expect("the default prepares on the M2");
+        let (blueprint, _) = HypercubeLastArrivalShuffleAttentionRoutine::prepare(
+            &devices::m2_pro(),
+            &paged,
+            &HypercubeShuffleAttentionRoutineSettings::DEFAULT,
+        )
+        .expect("the default prepares on the M2");
         let partitioning = &blueprint.partitioning;
         assert_eq!(
             blueprint

@@ -1,5 +1,5 @@
 use crate::attention::{B, D, DV, G, KV, Q, S};
-use cubecl::tile::Axis;
+use cubecl::tile::Dimension;
 
 /// One of the tensors of attention's backward pass: the forward's operands and its output, the
 /// output's gradient, what each query's softmax leaves, and the three gradients it computes.
@@ -43,8 +43,8 @@ impl AttentionBackwardOperand {
         Self::ValueGradient,
     ];
 
-    /// The axes this operand is bound along, outermost first, as each variant states them.
-    pub fn axes(self) -> &'static [Axis] {
+    /// The dimensions this operand is bound along, outermost first, as each variant states them.
+    pub fn dimensions(self) -> &'static [Dimension] {
         match self {
             Self::Query | Self::QueryGradient => &[B, KV, G, Q, D],
             Self::Key | Self::KeyGradient => &[B, KV, S, D],
@@ -54,10 +54,10 @@ impl AttentionBackwardOperand {
         }
     }
 
-    /// The axis this operand is bound innermost along: the one its lines run along.
-    pub fn innermost(self) -> Axis {
-        let axes = self.axes();
-        axes[axes.len() - 1]
+    /// The dimension this operand is bound innermost along: the one its lines run along.
+    pub fn innermost(self) -> Dimension {
+        let dimensions = self.dimensions();
+        dimensions[dimensions.len() - 1]
     }
 }
 
@@ -117,18 +117,33 @@ impl<T> AttentionBackwardOperands<T> {
         &self,
         f: impl Fn(AttentionBackwardOperand, &T) -> U,
     ) -> AttentionBackwardOperands<U> {
+        let Ok(mapped) =
+            self.try_map(|operand, value| Ok::<_, core::convert::Infallible>(f(operand, value)));
+        mapped
+    }
+
+    /// A value per operand, computed from each operand and its value here, or the first error `f`
+    /// gives.
+    ///
+    /// # Errors
+    ///
+    /// What `f` errs with.
+    pub fn try_map<U, E>(
+        &self,
+        f: impl Fn(AttentionBackwardOperand, &T) -> Result<U, E>,
+    ) -> Result<AttentionBackwardOperands<U>, E> {
         use AttentionBackwardOperand as Operand;
-        AttentionBackwardOperands {
-            query: f(Operand::Query, &self.query),
-            key: f(Operand::Key, &self.key),
-            value: f(Operand::Value, &self.value),
-            out: f(Operand::Out, &self.out),
-            out_gradient: f(Operand::OutGradient, &self.out_gradient),
-            logsumexp: f(Operand::Logsumexp, &self.logsumexp),
-            delta: f(Operand::Delta, &self.delta),
-            query_gradient: f(Operand::QueryGradient, &self.query_gradient),
-            key_gradient: f(Operand::KeyGradient, &self.key_gradient),
-            value_gradient: f(Operand::ValueGradient, &self.value_gradient),
-        }
+        Ok(AttentionBackwardOperands {
+            query: f(Operand::Query, &self.query)?,
+            key: f(Operand::Key, &self.key)?,
+            value: f(Operand::Value, &self.value)?,
+            out: f(Operand::Out, &self.out)?,
+            out_gradient: f(Operand::OutGradient, &self.out_gradient)?,
+            logsumexp: f(Operand::Logsumexp, &self.logsumexp)?,
+            delta: f(Operand::Delta, &self.delta)?,
+            query_gradient: f(Operand::QueryGradient, &self.query_gradient)?,
+            key_gradient: f(Operand::KeyGradient, &self.key_gradient)?,
+            value_gradient: f(Operand::ValueGradient, &self.value_gradient)?,
+        })
     }
 }

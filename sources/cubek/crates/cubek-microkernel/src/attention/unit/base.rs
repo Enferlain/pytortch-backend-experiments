@@ -1,11 +1,12 @@
-use crate::attention::{AttentionMicrokernel, AttentionOperand, AttentionWorkItem, D, DV, G, Q, S};
+use crate::attention::{
+    AttentionMicrokernel, AttentionOperand, AttentionWorkItem, CacheOrder, D, DV, G, Q, S,
+};
 use crate::matmul::unit::{UnitRegistersMicrokernel, UnitRegistersMicrokernelSettings};
 use crate::matmul::{MatmulMicrokernel, MatmulOperand, MatmulWorkItem};
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::Vectorization;
 use cubecl::tile::{Levels, Space};
 use cubek_std::Hardware;
-use cubek_std::layout::BindingOrder;
 use cubek_std::microkernel::{
     ArithmeticInstruction, CubePlanes, KernelEstimate, Microkernel, UnitWork,
 };
@@ -121,7 +122,8 @@ impl Microkernel for UnitAttentionMicrokernel {
     type Operand = AttentionOperand;
     type CubeSpace = Space;
 
-    const DECLINE: &'static str = "the unit microkernel asks nothing of the hardware";
+    const DECLINE: &'static str = "the unit microkernel asks nothing of the hardware, and computes \
+         in its operands' one element";
 
     /// The default, then two rows a unit against eight keys, and a row a unit against four and
     /// sixteen.
@@ -140,7 +142,9 @@ impl Microkernel for UnitAttentionMicrokernel {
         settings: &Self::Settings,
     ) -> impl Iterator<Item = Self> {
         let settings = *settings;
-        let dims = NonZeroUsize::new(item.head_dim).zip(NonZeroUsize::new(item.val_dim));
+        let dims = NonZeroUsize::new(item.head_dim)
+            .zip(NonZeroUsize::new(item.val_dim))
+            .filter(|_| item.in_one_element());
         let multiplications = dims.and_then(|(head, value)| {
             let score = UnitRegistersMicrokernelSettings {
                 rows: settings.seq_q,
@@ -212,8 +216,12 @@ impl Microkernel for UnitAttentionMicrokernel {
 }
 
 impl AttentionMicrokernel for UnitAttentionMicrokernel {
-    /// The score's: a register block reads the keys in their buffer's order, along `D`.
-    fn key_order(&self) -> BindingOrder {
-        self.score.orders().rhs
+    /// The keys in the lines its score's register blocks read them in, the values as they are
+    /// stored.
+    fn cache_order(&self) -> CacheOrder {
+        CacheOrder {
+            key: self.score.orders().rhs.into(),
+            ..CacheOrder::AS_STORED
+        }
     }
 }

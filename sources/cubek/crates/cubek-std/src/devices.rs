@@ -3,12 +3,13 @@
 
 use std::sync::Arc;
 
+use cubecl::cmma::MatrixLayout;
 use cubecl::features::{
     AtomicUsage, Features, MmaConfig, Plane, ScaledMmaConfig, Tma, WgmmaConfig,
 };
 use cubecl::ir::{
     DeviceIdentity, DeviceProperties, ElemType, FloatKind, HardwareProperties,
-    MemoryDeviceProperties, OpaqueType, Type,
+    MemoryDeviceProperties, OpaqueType, TargetProperties, Type,
 };
 use cubecl::profile::TimingMethod;
 
@@ -106,10 +107,7 @@ pub fn h100() -> Hardware {
     device.features.types.opaque.insert(OpaqueType::Barrier);
     f32_atomic_add(&mut device);
     shared_f32_atomic_add(&mut device);
-    Hardware {
-        accumulator_as_a: true,
-        ..hardware(device)
-    }
+    on(device, cuda_target())
 }
 
 /// The RTX PRO 6000 (Blackwell, `sm_120`), as cubecl's CUDA runtime reports it: 188 SMs, 99 KiB
@@ -133,10 +131,7 @@ pub fn rtx_pro_6000() -> Hardware {
     device.features.types.opaque.insert(OpaqueType::Barrier);
     f32_atomic_add(&mut device);
     shared_f32_atomic_add(&mut device);
-    Hardware {
-        accumulator_as_a: true,
-        ..hardware(device)
-    }
+    on(device, cuda_target())
 }
 
 /// A 12-core CPU runtime, as cubecl's `CpuRuntime` reports it: single-unit planes with no
@@ -149,6 +144,7 @@ pub fn cpu_12() -> Hardware {
         max_units_per_cube: 12,
         max_cube_dim: (12, 12, 12),
         num_cpu_cores: Some(12),
+        num_cpu_physical_cores: None,
         last_level_cache_size: Some(32 * 1024 * 1024),
         max_vector_size: usize::MAX,
         ..gpu(1, 64 * 1024)
@@ -157,6 +153,16 @@ pub fn cpu_12() -> Hardware {
     f32_atomic_add(&mut device);
     shared_f32_atomic_add(&mut device);
     hardware(device)
+}
+
+/// `hw` with no planes, no stores reaching other cubes within a launch, and no atomics: what a
+/// Routine's test prepares on to check it declines for want of each.
+pub fn lacking_every_feature(mut hw: Hardware) -> Hardware {
+    let features = features(&mut hw);
+    features.plane.clear();
+    features.device_memory_scope = false;
+    features.types.atomic.clear();
+    hw
 }
 
 /// `hw` offering exactly `shapes` through the vendor's fragment API (`cmma`).
@@ -245,7 +251,7 @@ pub fn offering_block_scaled(hw: Hardware) -> Hardware {
     offering_scaled_mma(hw, eight_bit.chain(four_bit))
 }
 
-/// `hw` offering exactly `forms` as warpgroup MMAs.
+/// `hw` offering exactly `forms` as plane group MMAs.
 pub fn offering_wgmma(mut hw: Hardware, forms: impl IntoIterator<Item = WgmmaConfig>) -> Hardware {
     features(&mut hw).matmul.wgmma = forms.into_iter().collect();
     hw
@@ -275,6 +281,7 @@ fn gpu(plane_size: u32, shared_memory: usize) -> HardwareProperties {
         max_cube_dim: (1024, 1024, 1024),
         num_streaming_multiprocessors: None,
         num_cpu_cores: None,
+        num_cpu_physical_cores: None,
         last_level_cache_size: None,
         num_tensor_cores: None,
         min_tensor_cores_dim: None,
@@ -298,11 +305,32 @@ fn device(hardware: HardwareProperties) -> DeviceProperties {
     )
 }
 
-fn hardware(device: DeviceProperties) -> Hardware {
-    Hardware {
-        properties: Arc::new(device),
-        accumulator_as_a: false,
-    }
+/// `device` as a test states it, compiling for [`rdna_target`]: what a test asks of a device it
+/// states no target for.
+pub(crate) fn hardware(device: DeviceProperties) -> Hardware {
+    on(device, rdna_target())
+}
+
+/// `device` compiling for `target`.
+fn on(device: DeviceProperties, target: TargetProperties) -> Hardware {
+    Hardware::new(Arc::new(device), &target)
+}
+
+/// The target cubecl's CUDA compiler lays matrix fragments for: an `mma` accumulator holds its
+/// cells where the `A` of the next product holds them ([`Hardware::accumulator_as_a`]).
+fn cuda_target() -> TargetProperties {
+    let mut target = TargetProperties::default();
+    target.mma.register_layout_a = target.mma.register_layout_acc;
+    target.mma.register_copy_count_a = target.mma.register_copy_count_acc;
+    target
+}
+
+/// A target whose `mma` lays `A` along its rows against an accumulator down its columns, as
+/// RDNA's does: an accumulator is not the next product's `A`.
+fn rdna_target() -> TargetProperties {
+    let mut target = TargetProperties::default();
+    target.mma.register_layout_a = MatrixLayout::ColMajor;
+    target
 }
 
 fn f32_atomic_add(device: &mut DeviceProperties) {

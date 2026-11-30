@@ -1,18 +1,17 @@
+use crate::matmul::MatmulBlocks;
 use crate::matmul::cube::{
     CubeStagedDrain, CubeStagedMicrokernel, CubeStagedMicrokernelSettings, MatmulCubeSpace,
     MatmulPlaneLayout,
 };
 use crate::matmul::plane::PlaneFragmentMicrokernelSettings;
-use crate::matmul::{
-    MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulRowsKind, MatmulWorkItem,
-};
+use crate::matmul::{MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulWorkItem};
 use cubecl::ir::ElemType;
-use cubecl::tile::Scratch;
-use cubecl::tile::launch::{Delivery, Refusal, Vectorization};
+use cubecl::tile::launch::{Decline, Delivery, Vectorization};
+use cubecl::tile::{Levels, Scratch};
 use cubek_std::Hardware;
 use cubek_std::layout::BindingOrder;
-use cubek_std::layout::stored::BlockScales;
-use cubek_std::matmul_axes::{M, N};
+use cubek_std::layout::stored::{BlockScales, OuterScale};
+use cubek_std::matmul_dimensions::{M, N};
 use cubek_std::microkernel::{
     CubePlanes, GlobalStream, KernelEstimate, Microkernel, StageLayout, StageRing,
 };
@@ -52,10 +51,11 @@ impl HypercubeStagedMicrokernelSettings {
         Self::boxed(PlaneFragmentMicrokernelSettings::grid(4, 4, 2), (2, 4));
 
     /// Eight by two fragments two steps deep on each of two by two planes.
-    pub const SQUARE: Self = Self::boxed(PlaneFragmentMicrokernelSettings::grid(8, 2, 2), (2, 2));
+    pub(crate) const SQUARE: Self =
+        Self::boxed(PlaneFragmentMicrokernelSettings::grid(8, 2, 2), (2, 2));
 
     /// The default plane's grid two steps deep on four planes along `m`.
-    pub const DEEP_ALONG_M: Self =
+    pub(crate) const DEEP_ALONG_M: Self =
         Self::boxed(PlaneFragmentMicrokernelSettings::grid(4, 4, 2), (4, 1));
 
     /// `plane` on each of `planes` (along `m` by along `n`), the cube's other settings
@@ -96,7 +96,7 @@ impl HypercubeStagedMicrokernelSettings {
     pub const fn rows_in_order(self) -> Self {
         Self {
             cube: CubeStagedMicrokernelSettings {
-                stage_layout: Some(StageLayout::Blocks),
+                stage_layout: StageLayout::Blocks,
                 ..self.cube
             },
         }
@@ -155,7 +155,7 @@ impl Microkernel for HypercubeStagedMicrokernel {
     }
 
     /// Its cubes' items.
-    fn admits(item: &MatmulWorkItem) -> Result<(), Refusal> {
+    fn admits(item: &MatmulWorkItem) -> Result<(), Decline> {
         CubeStagedMicrokernel::admits(item)
     }
 
@@ -219,8 +219,10 @@ impl core::fmt::Display for HypercubeStagedMicrokernel {
 }
 
 impl MatmulMicrokernel for HypercubeStagedMicrokernel {
-    /// Its cubes own a box of the rows together.
-    const ROWS_KIND: MatmulRowsKind = MatmulRowsKind::Tiled;
+    /// Its cube's levels: each cube of the hypercube runs one cube microkernel's box.
+    fn tiling(&self) -> Levels {
+        self.cube.tiling()
+    }
 
     /// Its cubes' order: their planes read the rhs's tiles out of their stages.
     fn orders(&self) -> MatmulOperands<BindingOrder> {
@@ -236,49 +238,79 @@ impl MatmulMicrokernel for HypercubeStagedMicrokernel {
         self.cube.block_scales()
     }
 
+    /// Its cubes': where the scale a whole packed input shares is multiplied in.
+    fn outer_scale(&self) -> OuterScale {
+        self.cube.outer_scale()
+    }
+
     /// Its cubes': the element their fill decodes their inputs into.
     fn decoded_stage(&self) -> Option<ElemType> {
         self.cube.decoded_stage()
+    }
+
+    /// Its cubes': the space they planned on.
+    fn planned_space(&self) -> Option<MatmulBlocks> {
+        self.cube.planned_space()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::matmul::{MatmulAxes, MatmulDestination, MatmulLayout, MatmulReading, MatmulRows};
+    use crate::matmul::{
+        MatmulBlocks, MatmulDestination, MatmulDimensions, MatmulLayout, MatmulReading, MatmulRows,
+    };
     use cubecl::features::MmaConfig;
     use cubecl::ir::FloatKind;
     use cubek_std::devices;
+    use cubek_std::layout::stored::{Operand, Packing};
+    use cubek_std::layout::tile_order;
+    use cubek_std::matmul_dimensions::K;
 
-    /// An `f32` product read rounded stages its inputs decoded from their words, as each of its
-    /// cubes reads them: bound as they lie, the cubes' tf32 instruction never expands and the
-    /// launch leaves the output unwritten.
+    /// A packed input stages decoded, as each of its cubes reads it: bound as it lies, the cubes'
+    /// instruction never expands and the launch leaves the output unwritten.
     #[test]
-    fn a_rounded_f32_product_binds_its_inputs_as_its_cubes_decode_them() {
-        let (f32, tf32) = (
+    fn a_decoded_input_is_bound_as_its_cubes_decode_it() {
+        let (f16, f32) = (
+            ElemType::Float(FloatKind::F16),
             ElemType::Float(FloatKind::F32),
-            ElemType::Float(FloatKind::TF32),
         );
-        let hw = devices::offering_mma(
+        let hw = devices::offering_cmma(
             devices::h100(),
             [MmaConfig {
-                a_type: tf32,
-                b_type: tf32,
+                a_type: f16,
+                b_type: f16,
                 cd_type: f32,
                 m: 16,
-                n: 8,
-                k: 8,
+                n: 16,
+                k: 16,
             }],
         );
+        let packings = MatmulOperands {
+            rhs: Some(Packing {
+                operand: Operand::packed(K, 8, K, cubek_std::NVFP4_BLOCK, 4),
+                scheme: tile_order::nvfp4_scheme(),
+            }),
+            ..MatmulOperands::all(None)
+        };
         let item = MatmulWorkItem {
-            elements: MatmulOperands::all(f32),
+            elements: MatmulOperands {
+                lhs: f16,
+                rhs: ElemType::Float(FloatKind::E2M1),
+                out: f16,
+            },
             sum: f32,
             layouts: MatmulOperands::all(MatmulLayout::Row),
-            blocks: None,
+            blocks: Some(MatmulBlocks {
+                packings,
+                m: 512,
+                n: 4096,
+                k: 4096,
+            }),
             rows: MatmulRows::Tiled,
             destination: MatmulDestination::Buffer,
-            axes: MatmulAxes::MNK,
-            reading: MatmulReading::Rounded,
+            dimensions: MatmulDimensions::INSIDE_BLOCKS,
+            reading: MatmulReading::AsStored,
         };
         let hypercube = HypercubeStagedMicrokernel::best(
             &hw,
@@ -286,7 +318,7 @@ mod tests {
             &HypercubeStagedMicrokernelSettings::DEFAULT,
         )
         .unwrap();
-        assert_eq!(hypercube.decoded_stage(), Some(tf32));
+        assert_eq!(hypercube.decoded_stage(), Some(f16));
         assert_eq!(hypercube.words_delivery(), hypercube.cube.words_delivery());
         assert_eq!(hypercube.block_scales(), hypercube.cube.block_scales());
     }

@@ -20,14 +20,18 @@ std = ["cubecl/std", "cubek-std/std"]
 matmul = []
 attention = ["matmul"]
 attention-backward = ["attention"]
+random = []
+reduce = []
+# The host's answer to each reduce operation, for the tests that check the reduce microkernels and
+# kernels against it.
+cpu-reference = ["reduce"]
+zero = []
 rms-norm = ["row-store"]
 swiglu = ["row-store"]
-gated-delta = []
+interpolate = []
+pool = []
 # Where a producer of rows writes them, as computed or packed for a product's lhs.
 row-store = []
-# A launch of one microkernel on one work item, for tests: what a routine adds around it,
-# kept to the least that runs it.
-testing = []
 
 [dependencies]
 cubek-std = { workspace = true }
@@ -36,8 +40,7 @@ cubecl = { workspace = true, features = ["stdlib", "tile"] }
 serde = { workspace = true }
 
 [dev-dependencies]
+# Enable the reduce reference for tests without publishing a versioned self-dependency.
+cubek-microkernel = { path = ".", default-features = false, features = ["cpu-reference"] }
 cubek-test-utils = { workspace = true }
-
-[[test]]
-name = "testing"
-required-features = ["testing"]
+half = { workspace = true }

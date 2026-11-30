@@ -5,7 +5,6 @@ pub use cubek_convolution::eval::benchmarks as conv2d;
 pub use cubek_convolution::eval::benchmarks::depthwise;
 pub use cubek_convolution::eval::benchmarks::direct as direct_conv;
 pub use cubek_fft::eval::benchmarks as fft;
-pub use cubek_gated_delta::eval::benchmarks as gated_delta_walk;
 pub use cubek_interpolate::eval::benchmarks as interpolate;
 pub use cubek_matmul::eval::benchmarks::gemm;
 pub use cubek_matmul::eval::benchmarks::gemm_cpu;
@@ -34,7 +33,6 @@ pub fn all() -> &'static [&'static dyn BenchmarkCategory] {
         &crate::conv2d::Category,
         &crate::depthwise::Category,
         &crate::fft::Category,
-        &crate::gated_delta_walk::Category,
         &crate::gemm::Category,
         &crate::gemm_cpu::Category,
         &crate::gemv::Category,
@@ -44,7 +42,7 @@ pub fn all() -> &'static [&'static dyn BenchmarkCategory] {
         &crate::pool::Category,
         &crate::quantized_matmul::Category,
         &crate::random::Category,
-        &crate::reduce::Category,
+        &crate::reduce::ReduceCategory,
         &crate::split_cubes::Category,
         &crate::split_k::Category,
         &crate::tile_quant_stage::Category,
@@ -194,12 +192,16 @@ pub fn run_category(category: &dyn BenchmarkCategory) {
 }
 
 /// Generate the `fn main()` for a per-category bench file. Pass the category
-/// module name (e.g. `gemm`); the macro resolves to `$crate::gemm::Category`.
+/// module name (e.g. `gemm`); the macro resolves to `$crate::gemm::Category`, or to
+/// `$crate::reduce::ReduceCategory` given the type after the module (`reduce, ReduceCategory`).
 #[macro_export]
 macro_rules! run_bench {
     ($category:ident) => {
+        $crate::run_bench!($category, Category);
+    };
+    ($category:ident, $ty:ident) => {
         fn main() {
-            $crate::run_category(&$crate::$category::Category);
+            $crate::run_category(&$crate::$category::$ty);
         }
     };
 }

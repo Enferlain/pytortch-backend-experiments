@@ -1,41 +1,42 @@
-use crate::attention::plane::{InstructionShape, PlaneFragmentAttentionMicrokernelSettings};
+use crate::attention::plane::{
+    PlaneFragmentAttentionMicrokernelSettings, QueryHolder, ScoreHolder,
+};
 use crate::attention::{
-    AttentionMicrokernel, AttentionOperand, AttentionWorkItem, B, D, DV, G, KV, Q, S,
+    AttentionMicrokernel, AttentionOperand, AttentionOperands, AttentionRead, AttentionWorkItem, B,
+    CacheLines, CacheOrder, D, DV, G, KV, Q, S,
 };
-use crate::matmul::plane::{
-    PlaneFragmentDepth, PlaneFragmentDrain, PlaneFragmentInstruction, PlaneFragmentMicrokernel,
-    PlaneFragmentMicrokernelSettings, PlaneFragmentTransport,
-};
+use crate::matmul::plane::{PlaneFragmentMicrokernel, PlaneFragmentMicrokernelSettings};
 use crate::matmul::{MatmulDim, MatmulMicrokernel, MatmulOperand, MatmulWorkItem};
-use core::num::NonZeroUsize;
-use cubecl::features::MmaConfig;
-use cubecl::ir::ElemType;
-use cubecl::tile::launch::{Refusal, VectorRequirement, Vectorization};
-use cubecl::tile::{Axis, Instruction, Level, Levels, Space};
-use cubek_std::layout::BindingOrder;
+use cubecl::cmma::MatrixLayout;
+use cubecl::ir::{ElemType, FloatKind};
+use cubecl::tile::launch::{Decline, Delivery, VectorRequirement, Vectorization};
+use cubecl::tile::{Dimension, FragmentSource, Level, Levels, Space, StageStorage};
+use cubek_std::Hardware;
+use cubek_std::layout::stored::OuterScale;
 use cubek_std::microkernel::{
-    ArithmeticInstruction, CubePlanes, KernelEstimate, Microkernel, SWIZZLED_STAGE_UNREAD,
-    StageLayout, UnitWork,
+    ArithmeticInstruction, CubePlanes, KernelEstimate, Microkernel, StageLayout, UnitWork,
 };
-use cubek_std::{Hardware, manual_mma};
 
-/// A box of rows of one head a plane owns: their scores against a stage of keys in the fragments
+/// The rows of one head a plane owns: their scores against a stage of keys in the fragments
 /// of a matrix instruction, the softmax taken where the plane keeps the score, and their outputs
 /// over the whole value dim in fragments held across the walk.
 ///
 /// Its two multiplications are the shared plane fragment microkernel's: the score, `query · keyᵀ`,
-/// fragments of its rows by the stage's keys walking the head dim, and the value,
-/// `probabilities · value`, fragments of its rows by the value dim walking the stage's keys. The
-/// keys are the columns of the one and the contracted axis of the other, cut by the score's `n` in
-/// the one and by the value's `k` in the other. Where the plane keeps the score between them is
-/// the score's [`ScoreHolder`], which also says whether the two cuts are one grid.
+/// fragments of its rows by the stage's keys walking the head dim, and the value, `probabilities ·
+/// value`, fragments of its rows by the value dim walking the stage's keys. The keys are the
+/// columns of the one and the contracted dimension of the other, cut by the score's `n` in the one
+/// and by the value's `k` in the other. Where the plane keeps the score between them is the score's
+/// [`ScoreHolder`], which also says whether the two cuts are one grid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PlaneFragmentAttentionMicrokernel {
     pub settings: PlaneFragmentAttentionMicrokernelSettings,
-    /// The element its query, keys and values reach the instruction in: as stored where the
-    /// device has an instruction for it, else tf32 for `f32`
-    /// ([`readings`](AttentionWorkItem::readings)).
-    pub read: ElemType,
+    /// The elements its query and keys reach the score's instruction in and its values the
+    /// value's ([`readings`](AttentionWorkItem::readings)): each as stored, or converted as its
+    /// stage is filled.
+    pub read: AttentionRead,
+    /// The element a stage of its keys and values decodes into where one of them is converted:
+    /// the values' read element where they are, else the score's.
+    pub cache_stage: ElemType,
     /// The score's fragments: its rows by a stage's keys, walking the whole head dim.
     pub score: PlaneFragmentMicrokernel,
     /// The value's fragments: its rows by the whole value dim, walking a stage's keys.
@@ -44,7 +45,7 @@ pub struct PlaneFragmentAttentionMicrokernel {
 
 /// What a routine whose planes' rows merge with another holder's declines where a plane keeps its
 /// score in fragments, each unit holding the state of its own rows.
-pub const ROW_STATE_HELD_BY_UNIT: Refusal = Refusal::Declined {
+pub const ROW_STATE_HELD_BY_UNIT: Decline = Decline::Unserved {
     why: "planes whose rows merge with another holder's read the score through their \
               windows: a score kept in fragments leaves each unit its own rows' state",
 };
@@ -52,32 +53,45 @@ pub const ROW_STATE_HELD_BY_UNIT: Refusal = Refusal::Declined {
 /// The bytes a row of a stage block spans at least, where the dim holds them: a cache line.
 pub const BLOCK_ROW_BYTES: usize = 128;
 
-/// Where a plane keeps a stage's score between its two multiplications.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ScoreHolder {
-    /// The plane's windows of shared memory: the score drained into one, the softmax read there,
-    /// the probabilities cast into the other and loaded again as fragments. What a cmma fragment,
-    /// whose cells lie where the instruction keeps them, is read through.
-    Window,
-    /// The score's own manual-mma fragments: the softmax reads them where the plane's units hold
-    /// them, and the value contracts them, cast, in the same registers. Each unit keeps the state
-    /// of the rows it holds cells of, so the plane's state merges with no other holder's.
-    Fragments,
-}
+/// The octaves of headroom a plane's softmax keeps at a 16-bit element or wider: `f16` reaches
+/// `2^15`, one octave past a probability's largest.
+const HALF_HEADROOM_OCTAVES: u32 = 14;
+
+/// The octaves of headroom a plane's softmax keeps at `e4m3`, whose largest value is 448, `2^8.8`.
+const E4M3_HEADROOM_OCTAVES: u32 = 8;
 
 impl PlaneFragmentAttentionMicrokernel {
-    /// Where the plane keeps the score: in its fragments where the instruction lays them out for
-    /// the program to read, through its windows otherwise.
-    ///
-    /// The score's fragments are the value's `A` only where they are one grid, the value's `k` a
-    /// run of the score's `n`: [`candidates`](Microkernel::candidates) pairs a manual mma only so.
-    /// Windows decouple the two, so a cmma instruction of any shape runs both products.
+    /// Where the plane keeps the score: its settings', which the tile picked its instructions for.
+    /// Kept in fragments, the score is the value's `A`, read in runs of its cells; windows
+    /// decouple the two products.
     pub fn score_holder(&self) -> ScoreHolder {
-        match self.score.instruction {
-            PlaneFragmentInstruction::Mma { .. } => ScoreHolder::Fragments,
-            PlaneFragmentInstruction::Cmma { .. }
-            | PlaneFragmentInstruction::Registers { .. }
-            | PlaneFragmentInstruction::Wgmma { .. } => ScoreHolder::Window,
+        self.settings.score
+    }
+
+    /// Where the plane keeps its query across the walk: its settings', which
+    /// [`holds_query`](Self::holds_query) says the plane can.
+    pub fn query_holder(&self) -> QueryHolder {
+        self.settings.query
+    }
+
+    /// Whether a plane keeps `item`'s query, read in `read`, in `holder`: registers load it from its
+    /// values as they are stored, so not from a wide query bound as its words.
+    fn holds_query(holder: QueryHolder, item: &AttentionWorkItem, read: AttentionRead) -> bool {
+        let stored = item.elements.query;
+        match holder {
+            QueryHolder::Stage => true,
+            QueryHolder::Registers => stored == read.score || stored.size() < 4,
+        }
+    }
+
+    /// Whether a stage of `item`'s values, read in `read`, lies in `lines`. Along the keys it is
+    /// filled by a stride over the buffer, a value at a time: values bound as their words to be
+    /// decoded have none, where a word holds several.
+    fn lays_values(lines: CacheLines, item: &AttentionWorkItem, read: AttentionRead) -> bool {
+        let stored = item.elements.value;
+        match lines {
+            CacheLines::AsStored => true,
+            CacheLines::AlongKeys => stored == read.value || stored.size() >= 4,
         }
     }
 
@@ -86,27 +100,32 @@ impl PlaneFragmentAttentionMicrokernel {
         self.value.leaf_extent(MatmulDim::N)
     }
 
-    /// The value's instruction as the tile DSL runs it, which the plane's sum is opened in.
-    pub fn tile_instruction(&self) -> Instruction {
-        self.value.tile_instruction()
+    /// The score's own levels where the plane reads it through its windows, which its accumulator
+    /// is placed in: the walker's level of planes, `planes` its counts, and below it the plane's
+    /// score, its queries by the stage's keys by the whole head dim, which the tile cuts and walks.
+    /// The counts are what index the accumulator's scratch, a window for every plane of the cube.
+    pub fn score_levels(&self, planes: &[(Dimension, usize)]) -> Vec<Level> {
+        Levels::leaf(&[
+            (Q, self.score.tile_extent(Q)),
+            (S, self.score.tile_extent(S)),
+            (D, self.score.tile_extent(D)),
+        ])
+        .planes(planes)
+        .build()
     }
 
-    /// The score's own levels where the plane reads it through its windows, which its accumulator
-    /// is placed in: the walker's level of planes, `planes` its counts, and below it the score's
-    /// fragments, its rows by the stage's keys by the steps of the head dim. The counts are what
-    /// index the accumulator's scratch, a window for every plane of the cube; the steps keep the
-    /// plane's box the whole head dim, as the query's and the keys' windows are.
-    pub fn score_levels(&self, planes: &[(Axis, usize)]) -> Vec<Level> {
-        let [(_, m), (_, n), (_, k)] = self.score.instruction.shape();
-        let settings = self.score.settings;
-        Levels::leaf(&[(Q, m), (S, n), (D, k)])
-            .walk(&[
-                (Q, settings.along_m.get()),
-                (S, settings.along_n.get()),
-                (D, settings.depth.get()),
-            ])
-            .planes(planes)
-            .build()
+    /// Octaves a row's scores may rise above its softmax's max before the max follows them
+    /// ([`OnlineSoftmax::with_headroom`](cubecl::tile::ops::softmax::OnlineSoftmax::with_headroom)):
+    /// the whole octaves below the largest value of the values' element, which the probabilities
+    /// are cast to, are its to spend. An element not named here has none.
+    pub fn softmax_headroom(&self) -> u32 {
+        match self.read.value {
+            ElemType::Float(
+                FloatKind::F16 | FloatKind::BF16 | FloatKind::TF32 | FloatKind::F32,
+            ) => HALF_HEADROOM_OCTAVES,
+            ElemType::Float(FloatKind::E4M3) => E4M3_HEADROOM_OCTAVES,
+            _ => 0,
+        }
     }
 
     /// 32-bit registers one unit keeps the softmax's running max and sum in, beside its share of
@@ -115,146 +134,109 @@ impl PlaneFragmentAttentionMicrokernel {
         (2 * self.seq_q() * item.sum.size()).div_ceil(4) as u32
     }
 
+    /// 32-bit registers one unit keeps its part of the query in: a row of its head dim a lane's
+    /// fragment holds, none where the query is staged.
+    fn query_registers(&self, item: &AttentionWorkItem, units: usize) -> u32 {
+        match self.query_holder() {
+            QueryHolder::Stage => 0,
+            QueryHolder::Registers => {
+                let bytes = self.seq_q() * item.head_dim * self.read.score.size();
+                bytes.div_ceil(units * 4) as u32
+            }
+        }
+    }
+
     /// The score as the shared microkernel is handed it: summed into the plane's window.
     fn score_item(item: &AttentionWorkItem) -> MatmulWorkItem {
         item.score(item.sum)
     }
 
     /// The value as the shared microkernel is handed it: out of probabilities cast to the
-    /// operands' element, which its fragments load beside the values.
+    /// values' element, which its fragments load beside the values.
     fn value_item(item: &AttentionWorkItem) -> MatmulWorkItem {
-        item.value(item.elements.query)
+        item.value(item.elements.value)
     }
 
-    /// [`candidates`](Microkernel::candidates) with the operands read in `read`.
+    /// [`candidates`](Microkernel::candidates) with the operands read in `read`: for each place
+    /// the plane may keep its score, the tile's picks for both products over the plane's tile.
+    ///
+    /// The plane's tile is its queries by a stage's keys, counted in the device's matrix unit for
+    /// the score's operands, by the whole head dim, and its queries by the whole value dim. The tile
+    /// picks each product's instruction from the sources its kernel opens the sum on, cuts the
+    /// tile into its calls and walks the contracted dim in their steps: a score in windows is a
+    /// sum drained there, from the query and the keys; a score in fragments a sum contracted
+    /// again, which the value reads in runs of its cells as it lies
+    /// ([`ScoreHolder::sum_pick`], [`ScoreHolder::reader_pick`]). Where the tile picks no product
+    /// for a holder, the plane keeps its score nowhere else.
     fn reading(
         hw: &Hardware,
         item: &AttentionWorkItem,
-        read: ElemType,
+        read: AttentionRead,
         settings: PlaneFragmentAttentionMicrokernelSettings,
     ) -> Vec<Self> {
+        // A stage of the cache decodes a side that lies packed, or that it reads at another
+        // element, as an `f32` read at tf32 or `e4m3` values read at `f16` are: its fragments load
+        // the values it decodes, and the kernel opens its sums on them as decoded. Both sides
+        // decoded are decoded to one element alike.
+        if !Self::holds_query(settings.query, item, read)
+            || !Self::lays_values(settings.value_lines, item, read)
+        {
+            return Vec::new();
+        }
+        let [keys, values] = item.stage_sources(read);
+        if keys == FragmentSource::Decoded
+            && values == FragmentSource::Decoded
+            && read.score != read.value
+        {
+            return Vec::new();
+        }
+        let cache_stage = match values {
+            FragmentSource::Decoded => read.value,
+            _ => read.score,
+        };
         let item = &item.read_as(read);
-        let (head, value) = (item.head_dim, item.val_dim);
-
-        // The grids and walks are sized once the instruction is named, from its shape.
-        let unsized_grid = PlaneFragmentMicrokernelSettings {
+        let (score_item, value_item) = (Self::score_item(item), Self::value_item(item));
+        let grid = PlaneFragmentMicrokernelSettings {
             along_m: settings.seq_q,
             along_n: settings.seq_kv,
-            transport: settings.transport,
             ..PlaneFragmentMicrokernelSettings::DEFAULT
         };
-        let value_item = Self::value_item(item);
-        let mut scores: Vec<_> =
-            PlaneFragmentMicrokernel::candidates(hw, &Self::score_item(item), &unsized_grid)
-                .collect();
-        scores.sort_by_key(|score| Self::deferred(settings, score.instruction));
-        scores
-            .into_iter()
-            .filter_map(move |score| {
-                let [_, (_, keys), (_, depth)] = score.instruction.shape();
-                let plane_keys = settings.seq_kv.get() * keys;
-                let value_instruction = Self::value_instruction(hw, score.instruction, plane_keys)?;
-                let [_, (_, width), (_, value_depth)] = value_instruction.shape();
-                let head_steps = Self::steps(head, depth)?;
-                let value_steps = Self::steps(value, width)?;
-                let key_steps = Self::steps(plane_keys, value_depth)?;
-                // Only the manual `mma` holds a fragment deeper than its instruction.
-                let whole_head = settings.score_depth == PlaneFragmentDepth::Stage;
-                let manual = matches!(score.instruction, PlaneFragmentInstruction::Mma { .. });
-                if whole_head && !manual {
-                    return None;
-                }
+        let Some([queries, keys]) = PlaneFragmentMicrokernel::unit_tile(hw, &score_item, &grid)
+        else {
+            return Vec::new();
+        };
+        let score_tile = [queries, keys, item.head_dim];
+        let value_tile = [queries, item.val_dim, keys];
+        let holders: &[ScoreHolder] = match settings.score {
+            ScoreHolder::Fragments => &[ScoreHolder::Fragments, ScoreHolder::Window],
+            ScoreHolder::Window => &[ScoreHolder::Window],
+        };
+        holders
+            .iter()
+            .filter_map(|&holder| {
+                let score = match settings.query {
+                    QueryHolder::Stage => holder.sum_plane(hw, &score_item, grid, score_tile),
+                    QueryHolder::Registers => {
+                        holder.held_lhs_sum_plane(hw, &score_item, grid, score_tile)
+                    }
+                }?;
+                let value = holder.rescaled_reader_plane(
+                    hw,
+                    &score,
+                    &value_item,
+                    values,
+                    grid,
+                    value_tile,
+                )?;
                 Some(Self {
-                    settings,
+                    settings: settings.held_in(holder),
                     read,
-                    score: PlaneFragmentMicrokernel {
-                        settings: PlaneFragmentMicrokernelSettings {
-                            depth: head_steps,
-                            fragment_depth: settings.score_depth,
-                            ..score.settings
-                        },
-                        ..score
-                    },
-                    value: PlaneFragmentMicrokernel {
-                        instruction: value_instruction,
-                        orders: value_instruction.orders(value_item.layouts),
-                        settings: PlaneFragmentMicrokernelSettings {
-                            along_n: value_steps,
-                            depth: key_steps,
-                            ..unsized_grid
-                        },
-                        axes: value_item.axes,
-                        blocks: None,
-                        k_stated: crate::matmul::plane::PlaneFragmentKStatement::Caller,
-                    },
+                    cache_stage,
+                    score,
+                    value,
                 })
             })
             .collect()
-    }
-
-    /// The value's instruction beside `score`, where the device offers it: the score's own
-    /// instruction where it is a cmma one, of any shape, read through the windows; else the
-    /// deepest manual `mma` a whole number of the score's fragments deep that the plane's `keys`
-    /// a stage divide into, which reads that run of the score's fragments in their registers as
-    /// its `A`, on 16-bit operands, where the device's `A` lays its cells where the accumulator
-    /// does ([`Hardware::accumulator_as_a`]; a `tf32` `A` never does). The deepest contracts the
-    /// keys in the fewest calls, and a shallower call takes as long: on an RTX PRO 6000 an
-    /// `m16n8k8` runs at half the rate of an `m16n8k16`.
-    fn value_instruction(
-        hw: &Hardware,
-        score: PlaneFragmentInstruction,
-        keys: usize,
-    ) -> Option<PlaneFragmentInstruction> {
-        match score {
-            PlaneFragmentInstruction::Cmma { .. } => Some(score),
-            PlaneFragmentInstruction::Mma { shape, .. } if shape.a_type.size() == 2 => {
-                // The score's tile and elements, a whole number of its fragments deep.
-                let run = |value: &MmaConfig| {
-                    MmaConfig {
-                        k: shape.k,
-                        ..*value
-                    } == shape
-                        && value.k.is_multiple_of(shape.n)
-                        && keys.is_multiple_of(value.k as usize)
-                };
-
-                hw.accumulator_as_a
-                    .then(|| manual_mma(hw).filter(run).max_by_key(|value| value.k))
-                    .flatten()
-                    .map(PlaneFragmentInstruction::mma)
-            }
-
-            PlaneFragmentInstruction::Mma { .. }
-            | PlaneFragmentInstruction::Registers { .. }
-            | PlaneFragmentInstruction::Wgmma { .. } => None,
-        }
-    }
-
-    /// Whether `score` comes after another of the settings' preference: one through the other
-    /// transport, or a cmma one of the other shape. The shared microkernel already lists the
-    /// settings' transport first.
-    fn deferred(
-        settings: PlaneFragmentAttentionMicrokernelSettings,
-        score: PlaneFragmentInstruction,
-    ) -> (bool, bool) {
-        match score {
-            PlaneFragmentInstruction::Cmma { .. } => (
-                settings.transport != PlaneFragmentTransport::Cmma,
-                !settings.shape.holds(score),
-            ),
-            PlaneFragmentInstruction::Mma { .. } => {
-                (settings.transport != PlaneFragmentTransport::Mma, false)
-            }
-            PlaneFragmentInstruction::Wgmma { .. } => {
-                (settings.transport != PlaneFragmentTransport::Wgmma, false)
-            }
-            PlaneFragmentInstruction::Registers { .. } => (true, false),
-        }
-    }
-
-    /// `extent` in steps of `step`, where they divide it.
-    fn steps(extent: usize, step: usize) -> Option<NonZeroUsize> {
-        NonZeroUsize::new(extent / step).filter(|_| extent.is_multiple_of(step))
     }
 }
 
@@ -271,15 +253,15 @@ impl Microkernel for PlaneFragmentAttentionMicrokernel {
     type Operand = AttentionOperand;
     type CubeSpace = Space;
 
-    const DECLINE: &'static str = "the plane microkernel runs on a cmma instruction, or a 16-bit \
-         manual mma whose accumulator the device lays out as its A operand, beside one a whole \
+    const DECLINE: &'static str = "the plane microkernel runs on a cmma instruction, or a 16-bit or \
+         e4m3 manual mma whose accumulator the device lays out as its A operand, beside one a whole \
          number of its fragments deep that the plane's keys divide into, of the operands' element \
          summing in f32, \
          whose k divides the head dim and whose n divides the value dim and the stage's keys, on a \
          device that commits to one plane width";
 
-    /// A star off the default: each other box of fragments, the whole grid bounced at once, and
-    /// the score read through the windows on a square and on a rectangular cmma instruction.
+    /// A star off the default: each other tile shape, the whole grid bounced at once, the score
+    /// read through the windows, and the query held in registers.
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
         vec![
             Self::Settings::DEFAULT,
@@ -287,18 +269,16 @@ impl Microkernel for PlaneFragmentAttentionMicrokernel {
             Self::Settings::fragments(4, 2),
             Self::Settings::fragments(2, 4),
             Self::Settings::WHOLE_GRID,
-            Self::Settings::through_windows(InstructionShape::Square),
-            Self::Settings::through_windows(InstructionShape::Rectangular),
+            Self::Settings::THROUGH_WINDOWS,
+            Self::Settings::HELD_QUERY,
         ]
     }
 
-    /// The shared plane fragment microkernel's candidates for the score, at each element the
-    /// operands may be read in, the exact one first ([`readings`](AttentionWorkItem::readings));
-    /// within one, through the settings' transport first and, among cmma ones, of the settings'
-    /// shape first, that have a value instruction beside them (`value_instruction`), whose depth
-    /// divides the head dim, and whose value's width divides the value dim and depth the stage's
-    /// keys. Their fragment grids and the steps each walks follow from the settings and the
-    /// shapes.
+    /// Its planes at each element the operands may be read in, the exact one first
+    /// ([`readings`](AttentionWorkItem::readings)). Within one reading, a score kept in its
+    /// fragments comes first where the settings ask for it, and through the windows where the
+    /// tile picks nothing to keep it in; a score the settings read through the windows is read
+    /// nowhere else.
     fn candidates(
         hw: &Hardware,
         item: &AttentionWorkItem,
@@ -306,7 +286,11 @@ impl Microkernel for PlaneFragmentAttentionMicrokernel {
     ) -> impl Iterator<Item = Self> {
         let candidates: Vec<_> = item
             .readings()
-            .flat_map(|read| Self::reading(hw, item, read, *settings))
+            .flat_map(|read| {
+                let mut reading = Self::reading(hw, item, read, *settings);
+                reading.sort_by_key(|candidate| candidate.score_holder() != settings.score);
+                reading
+            })
             .collect();
         candidates.into_iter()
     }
@@ -337,12 +321,12 @@ impl Microkernel for PlaneFragmentAttentionMicrokernel {
             elements: self.out_edge(),
         });
 
-        // A manual fragment drains one cell at a time, wherever its unit holds it.
-        if self.value.instruction.drain() == PlaneFragmentDrain::CellByCell {
-            vectorization.require(VectorRequirement::Elementwise {
-                operand: AttentionOperand::Out,
-            });
-        }
+        // The value's sum drains in the lines the tile writes it in, along the output's rows.
+        vectorization.require(
+            self.value
+                .cost
+                .line_requirement(AttentionOperand::Out, MatrixLayout::RowMajor),
+        );
     }
 
     /// Each multiplication's shared microkernel sets the work of its fragments; the plane's units
@@ -362,7 +346,7 @@ impl Microkernel for PlaneFragmentAttentionMicrokernel {
             .estimate(&Self::value_item(item), &(), planes, estimate);
         let softmax = UnitWork {
             instruction: ArithmeticInstruction::Matrix,
-            registers: self.softmax_registers(item),
+            registers: self.softmax_registers(item) + self.query_registers(item, planes.width),
         };
 
         estimate.work = score
@@ -372,14 +356,33 @@ impl Microkernel for PlaneFragmentAttentionMicrokernel {
 }
 
 impl AttentionMicrokernel for PlaneFragmentAttentionMicrokernel {
-    /// The score's: a fragment loads a block of keys col-major where it lies.
-    fn key_order(&self) -> BindingOrder {
-        self.score.orders().rhs
+    /// The keys in the lines its score's instruction reads them in, the values in its settings'.
+    fn cache_order(&self) -> CacheOrder {
+        CacheOrder {
+            key: self.score.orders().rhs.into(),
+            value: self.settings.value_lines,
+        }
     }
 
-    /// Its operands in the element its instruction reads them in.
+    /// Its output's sum's.
+    fn values_outer_scale(&self) -> OuterScale {
+        self.value.outer_scale()
+    }
+
+    /// Its operands in the element its instruction reads them in, a query held in registers as it
+    /// is stored: its planes cast it as they load it, where a staged one is converted ahead.
     fn served(&self, item: &AttentionWorkItem) -> AttentionWorkItem {
-        item.read_as(self.read)
+        let read = item.read_as(self.read);
+        match self.query_holder() {
+            QueryHolder::Stage => read,
+            QueryHolder::Registers => AttentionWorkItem {
+                elements: AttentionOperands {
+                    query: item.elements.query,
+                    ..read.elements
+                },
+                ..read
+            },
+        }
     }
 }
 
@@ -388,60 +391,45 @@ impl PlaneFragmentAttentionMicrokernel {
     /// What the routines whose cubes hold it are named after.
     pub const NAME: &'static str = "fragment";
 
-    /// The element its instruction reads: an `f32` operand read at tf32 is bound as its words,
-    /// and a stage of it at `f32` would be fragments the device does not offer.
+    /// The element a stage of its query decodes into where the query is converted: the score's,
+    /// as an `f16` query multiplied with `e4m3` keys on the FP8 instruction, or an `f32` one read
+    /// at tf32, whose stage at `f32` would be fragments the device does not offer.
+    pub fn decoded_query(&self) -> Option<ElemType> {
+        Some(self.read.score)
+    }
+
+    /// The element a stage of its keys and values decodes into where either is converted
+    /// ([`cache_stage`](Self::cache_stage)); one bound as stored is staged as it lies.
     pub fn decoded_stage(&self) -> Option<ElemType> {
-        Some(self.read)
+        Some(self.cache_stage)
     }
 
-    /// Its fragments, as its [`ScoreHolder`] cuts them. Where the score is kept in fragments they
-    /// are one grid of both multiplications: its rows along the queries of one head, its keys, and
-    /// the head and value dims whole. Each multiplication steps along the axis it contracts alone,
-    /// the cells it sums into one level below: the head dim outermost, then the keys, then the
-    /// rows by the value dim. The score's step is a slice of the head dim over every row and key,
-    /// the value's a step of the keys over every row and value: each step loads its operands'
-    /// fragments once for all its cells, neighbours of a grid two at a time. The keys step by the
-    /// value's `k`, a run of the score's fragments below each step: the score contracts each
-    /// fragment of the run, the value the run at once. Where it is read
-    /// through windows, the value's fragments, its rows by the value dim and the steps of the
-    /// stage's keys it contracts, each spanning the head dim whole: the score
-    /// states its own grid below the plane ([`score_levels`](Self::score_levels)). The walk
-    /// through `S` is its walker's: the plane routine's under each plane, the cube microkernel's
-    /// above its planes.
+    /// The tile one plane holds: its queries of one head, a stage's keys, and the
+    /// head and value dims whole. The tile cuts each product's part of it into the calls of the
+    /// instruction it picks and walks the dim each contracts: the score the head dim, the value
+    /// the keys, a run of the score's cells a call where it keeps them. The shared microkernel
+    /// steps the level below a stage, so the tile states one step there, and each product is one
+    /// call a stage. The walk through `S` is its walker's: the plane routine's under each plane,
+    /// the cube microkernel's above its planes.
     pub fn tiling(&self) -> Levels {
+        Levels::leaf(&[
+            (Q, self.score.tile_extent(Q)),
+            (G, 1),
+            (S, self.score.tile_extent(S)),
+            (D, self.score.tile_extent(D)),
+            (DV, self.value.tile_extent(DV)),
+        ])
+        .walk(&[(D, 1)])
+    }
+
+    /// Whether the value contracts a stage's keys in more than one call, a run of the score's
+    /// cells each, where the plane keeps its score in fragments. Never where it reads the score
+    /// through its windows.
+    pub fn reads_keys_in_runs(&self) -> bool {
         match self.score_holder() {
-            ScoreHolder::Fragments => Levels::leaf(&[
-                (Q, self.score.leaf_extent(MatmulDim::M)),
-                (G, 1),
-                (S, self.score.leaf_extent(MatmulDim::N)),
-                (D, self.score.leaf_extent(MatmulDim::K)),
-                (DV, self.out_edge()),
-            ])
-            .walk(&[(S, self.score_run())])
-            .walk(&[
-                (Q, self.settings.seq_q.get()),
-                (DV, self.value.settings.along_n.get()),
-            ])
-            .walk(&[(S, self.settings.seq_kv.get() / self.score_run())])
-            .walk(&[(D, self.head_steps())]),
-            ScoreHolder::Window => self
-                .value
-                .tiling_holding(&[(G, 1), (D, self.score.tile_extent(D))]),
+            ScoreHolder::Fragments => self.value.leaf_extent(MatmulDim::K) < self.seq_kv(),
+            ScoreHolder::Window => false,
         }
-    }
-
-    /// The steps a plane walks the head dim in: each step of the score's instruction, or one, where
-    /// its fragments already span the head dim whole.
-    fn head_steps(&self) -> usize {
-        match self.score.settings.fragment_depth {
-            PlaneFragmentDepth::Instruction => self.score.settings.depth.get(),
-            PlaneFragmentDepth::Stage => 1,
-        }
-    }
-
-    /// The score's fragments along the keys one call of the value contracts as its `A`.
-    fn score_run(&self) -> usize {
-        self.value.leaf_extent(MatmulDim::K) / self.score.leaf_extent(MatmulDim::N)
     }
 
     pub fn seq_q(&self) -> usize {
@@ -463,12 +451,12 @@ impl PlaneFragmentAttentionMicrokernel {
         let bounced = self
             .value
             .scratch_bytes(&Self::value_item(item), self.settings.scratch);
-        cells * (item.sum.size() + item.elements.query.size()) + bounced
+        cells * (item.sum.size() + item.elements.value.size()) + bounced
     }
 
     /// The tile one fragment of the score reads of the staged query: one batch, one head of keys
     /// and one of its queries, the score's rows by its depth along the head dim.
-    pub fn query_tile(&self) -> Vec<(Axis, usize)> {
+    pub fn query_tile(&self) -> Vec<(Dimension, usize)> {
         vec![
             (B, 1),
             (KV, 1),
@@ -482,7 +470,7 @@ impl PlaneFragmentAttentionMicrokernel {
     /// keys' rows by the score's `n` and the value's `k`, whichever is longer, and along the head
     /// and value dims a run of the steps the score and the value take along them
     /// (`block_edge`).
-    pub fn stage_tile(&self) -> Vec<(Axis, usize)> {
+    pub fn stage_tile(&self) -> Vec<(Dimension, usize)> {
         vec![
             (B, 1),
             (KV, 1),
@@ -496,30 +484,33 @@ impl PlaneFragmentAttentionMicrokernel {
                 D,
                 self.block_edge(
                     self.score.leaf_extent(MatmulDim::K),
-                    self.score.settings.depth.get(),
+                    self.score.tile_extent(D),
+                    self.read.score,
                 ),
             ),
             (
                 DV,
-                self.block_edge(self.out_edge(), self.value.settings.along_n.get()),
+                self.block_edge(self.out_edge(), self.value.tile_extent(DV), self.read.value),
             ),
         ]
     }
 
-    /// A stage block's edge along a dim its fragments take `steps` steps of `step` elements along:
-    /// the fewest steps whose row spans [`BLOCK_ROW_BYTES`], else the whole dim. A block one
-    /// fragment wide holds a sliver of each source row, which the copy brings a few bytes at a
-    /// time, splitting sectors and lines; a whole line a row is fetched in whole sectors, and a
-    /// swizzle permutes its chunks within it. On an RTX PRO 6000, a 6016 by 8192 causal `f16`
-    /// prompt (32/8 heads, head dim 128) on eight planes a cube takes 2392 µs with 32-byte rows and
-    /// 2047 µs with 128 on two-by-four boxes, 2143 and 1884 µs on one-by-four boxes.
-    fn block_edge(&self, step: usize, steps: usize) -> usize {
-        let row = step * self.read.size();
-        (1..=steps)
-            .filter(|count| steps.is_multiple_of(*count))
-            .find(|count| count * row >= BLOCK_ROW_BYTES)
-            .unwrap_or(steps)
-            * step
+    /// A stage block's edge along a dim of `extent` its fragments take steps of `step` elements
+    /// of `element` along: the fewest whole steps that cut the dim and whose row spans
+    /// [`BLOCK_ROW_BYTES`], else the whole dim.
+    /// A block one fragment wide holds a sliver of each source row, which the copy brings a few
+    /// bytes at a time, splitting sectors and lines; a whole line a row is fetched in whole
+    /// sectors, and a swizzle permutes its chunks within it. On an RTX PRO 6000, a 6016 by 8192
+    /// causal `f16` prompt (32/8 heads, head dim 128) on eight planes a cube takes 2392 µs with
+    /// 32-byte rows and 2047 µs with 128 on two-by-four tiles, 2143 and 1884 µs on one-by-four
+    /// tiles.
+    fn block_edge(&self, step: usize, extent: usize, element: ElemType) -> usize {
+        (1..)
+            .map(|count| count * step)
+            .take_while(|edge| *edge <= extent)
+            .filter(|edge| extent.is_multiple_of(*edge))
+            .find(|edge| edge * element.size() >= BLOCK_ROW_BYTES)
+            .unwrap_or(extent)
     }
 
     /// Whether its rows' softmax state merges with another plane's of the same rows, as planes that
@@ -528,31 +519,40 @@ impl PlaneFragmentAttentionMicrokernel {
     /// # Errors
     ///
     /// Where it keeps the score in its fragments, each unit holding the state of its own rows:
-    /// the routine reads the score through windows instead, with the cmma transport.
-    pub fn merges_rows(&self) -> Result<(), Refusal> {
+    /// the routine keeps the score in windows instead ([`ScoreHolder::Window`]).
+    pub fn merges_rows(&self) -> Result<(), Decline> {
         match self.score_holder() {
             ScoreHolder::Window => Ok(()),
             ScoreHolder::Fragments => Err(ROW_STATE_HELD_BY_UNIT),
         }
     }
 
-    /// Whether its fragments read a stage laid out as `layout`.
-    ///
-    /// # Errors
-    ///
-    /// Swizzled tiles where it reads the score through its windows: a cmma fragment loads a tile
-    /// off a pointer and a stride, which a swizzled row does not have.
-    pub fn reads_stage(&self, layout: StageLayout) -> Result<(), Refusal> {
-        match (layout, self.score_holder()) {
-            (StageLayout::SwizzledBlocks, ScoreHolder::Window) => Err(SWIZZLED_STAGE_UNREAD),
-            (
-                StageLayout::Strided
-                | StageLayout::PaddedRows
-                | StageLayout::Blocks
-                | StageLayout::PaddedBlocks
-                | StageLayout::SwizzledBlocks,
-                _,
-            ) => Ok(()),
-        }
+    /// The storage a stage of keys and values over `stage` is held in, laid out as `layout` in
+    /// its stage blocks ([`stage_tile`](Self::stage_tile)) and filled by `delivery`: its rows
+    /// arranged as both products' instructions read them, the score's loading the keys and the
+    /// value's the values ([`PlaneFragmentMicrokernel::read_by`]). A swizzle a cmma fragment
+    /// cannot read is padded instead.
+    pub fn stage_storage(
+        &self,
+        layout: StageLayout,
+        delivery: Delivery,
+        stage: &Space,
+    ) -> StageStorage {
+        let stated = layout.storage(stage, self.stage_tile());
+        self.value
+            .read_by(self.score.read_by(stated, delivery), delivery)
+    }
+
+    /// The storage its query, staged once over `stage`, is held in, laid out as `layout` in the
+    /// tiles a fragment of the score reads ([`query_tile`](Self::query_tile)) and filled by
+    /// `delivery`: its rows arranged as the score's instruction reads them.
+    pub fn query_storage(
+        &self,
+        layout: StageLayout,
+        delivery: Delivery,
+        stage: &Space,
+    ) -> StageStorage {
+        self.score
+            .read_by(layout.storage(stage, self.query_tile()), delivery)
     }
 }

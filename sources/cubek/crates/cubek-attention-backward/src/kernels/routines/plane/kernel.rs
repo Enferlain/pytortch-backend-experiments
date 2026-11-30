@@ -2,6 +2,7 @@ use cubecl::ir::ElemType;
 use cubecl::tile::{Partitioning, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::attention::{AttentionVisibility, VisibleKeys};
+use cubek_microkernel::attention_backward::delta::plane::plane_delta_microkernel;
 use cubek_microkernel::attention_backward::key_gradient::plane::{
     PlaneKeyGradientMicrokernel, plane_fragment_key_gradient_microkernel,
 };
@@ -13,7 +14,6 @@ use cubek_std::microkernel::StageRing;
 /// Every plane of the launch running its queries through stages of its own: their dot product of
 /// the output with its gradient, and their gradient, over the keys they see.
 #[cube(launch_unchecked)]
-#[allow(clippy::too_many_arguments)]
 pub fn plane_fragment_query_gradient_kernel<EA: Float, ES: Float>(
     query: &TileTensor<'_>,
     key: &TileTensor<'_>,
@@ -21,8 +21,8 @@ pub fn plane_fragment_query_gradient_kernel<EA: Float, ES: Float>(
     out: &TileTensor<'_>,
     out_gradient: &TileTensor<'_>,
     logsumexp: &TileTensor<'_>,
-    delta: &TileTensor<'_>,
-    query_gradient: &TileTensor<'_>,
+    delta: &mut TileTensor<'_>,
+    query_gradient: &mut TileTensor<'_>,
     queries: u32,
     keys: u32,
     scale: f32,
@@ -39,8 +39,9 @@ pub fn plane_fragment_query_gradient_kernel<EA: Float, ES: Float>(
         value.tile(&partitioning),
     );
     let (o, d_o) = (out.tile(&partitioning), out_gradient.tile(&partitioning));
-    let (lse, delta) = (logsumexp.tile(&partitioning), delta.tile(&partitioning));
-    let d_q = query_gradient.tile(&partitioning);
+    let (lse, delta) = (logsumexp.tile(&partitioning), delta.tile_mut(&partitioning));
+    let d_q = query_gradient.tile_mut(&partitioning);
+
     let visible = VisibleKeys::of_keys(keys, queries, visibility);
     let bias = visible.bias::<EA>(&partitioning);
 
@@ -70,7 +71,6 @@ pub fn plane_fragment_query_gradient_kernel<EA: Float, ES: Float>(
 /// Every plane of the launch running its keys through stages of its own: their gradient and
 /// their values', over every query of the group's heads that sees them.
 #[cube(launch_unchecked)]
-#[allow(clippy::too_many_arguments)]
 pub fn plane_fragment_key_gradient_kernel<EA: Float, ES: Float>(
     query: &TileTensor<'_>,
     key: &TileTensor<'_>,
@@ -78,8 +78,8 @@ pub fn plane_fragment_key_gradient_kernel<EA: Float, ES: Float>(
     out_gradient: &TileTensor<'_>,
     logsumexp: &TileTensor<'_>,
     delta: &TileTensor<'_>,
-    key_gradient: &TileTensor<'_>,
-    value_gradient: &TileTensor<'_>,
+    key_gradient: &mut TileTensor<'_>,
+    value_gradient: &mut TileTensor<'_>,
     queries: u32,
     keys: u32,
     scale: f32,
@@ -98,9 +98,10 @@ pub fn plane_fragment_key_gradient_kernel<EA: Float, ES: Float>(
     let d_o = out_gradient.tile(&partitioning);
     let (lse, delta) = (logsumexp.tile(&partitioning), delta.tile(&partitioning));
     let (d_k, d_v) = (
-        key_gradient.tile(&partitioning),
-        value_gradient.tile(&partitioning),
+        key_gradient.tile_mut(&partitioning),
+        value_gradient.tile_mut(&partitioning),
     );
+
     let visible = VisibleKeys::of_keys(keys, queries, visibility);
     let bias = visible.keys_first_bias::<EA>(&partitioning);
 
@@ -123,5 +124,22 @@ pub fn plane_fragment_key_gradient_kernel<EA: Float, ES: Float>(
             ring,
             planes,
         );
+    }
+}
+
+/// Every plane of the launch writing its queries' dot product of the output with its gradient.
+#[cube(launch_unchecked)]
+pub fn plane_delta_kernel<EA: Float>(
+    out: &TileTensor<'_>,
+    out_gradient: &TileTensor<'_>,
+    delta: &mut TileTensor<'_>,
+    partitioning: Partitioning,
+    #[define(EA)] _sum: ElemType,
+) {
+    let (o, d_o) = (out.tile(&partitioning), out_gradient.tile(&partitioning));
+    let delta = delta.tile_mut(&partitioning);
+
+    for plane in &partitioning {
+        plane_delta_microkernel::<EA>(&plane, &delta.at(&plane), &d_o.at(&plane), &o.at(&plane));
     }
 }

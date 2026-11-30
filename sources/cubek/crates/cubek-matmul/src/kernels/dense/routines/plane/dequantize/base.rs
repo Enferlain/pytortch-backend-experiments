@@ -1,33 +1,39 @@
 use super::kernel::plane_dequantize_kernel;
-use crate::kernels::tensor::{PackedTensor, PlainTensor};
+use crate::kernels::tensor::{PlainTensor, StoredTensor};
 use crate::kernels::{
     MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED, MatmulBlueprint, MatmulDequantizeBinding, MatmulInputs,
     MatmulPartitioning, MatmulRoutineProblem, MatmulView, PlaneShuffleMatmulRoutineSettings,
     PlaneShufflePackedPlacement,
 };
+use crate::kernels::{MatmulRoutine, PlaneShuffleMatmulRoutine};
 use cubecl::client::Client;
 use cubecl::ir::ElemType;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::kind::Write;
-use cubecl::tile::launch::{Buffered, DestinationLaunch, Refusal, Vectorization};
+use cubecl::tile::launch::{Buffered, Decline, DestinationLaunch, Vectorization};
 use cubecl::tile::space::CubeOrder;
 use cubecl::zspace::metadata::Metadata;
+use cubek_microkernel::matmul::MatmulMicrokernel;
 use cubek_microkernel::matmul::plane::PlaneShuffleMicrokernel;
 use cubek_microkernel::matmul::{MatmulOperand, MatmulOperands};
 use cubek_std::Hardware;
-use cubek_std::matmul_axes::{K, N};
+use cubek_std::matmul_dimensions::{K, N};
 use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid, Routine};
 
-/// A packed input decoded into a float one, in dense rows of the axis its words do not run along:
-/// the first launch of a product that then runs the float routine. It places the plane shuffle
-/// routine's microkernel over the packed input alone, as the `[k, n]` input of a product of one
-/// row, so each unit holds whole reads of the words and whole words of the scales, and each unit
-/// copies its reads into the float input as it decodes them. Unlike that routine, it walks cubes: a
-/// copy is filled by every unit of its cube, so each cube copies its planes' box.
+/// Why a problem the decode prepared has a packed `[k, n]` input: its placement
+/// ([`PlaneShufflePackedPlacement::new`]) declines a float one.
+const PACKED_INPUT_PLACED: &str = "a problem the decode prepared has a packed [k, n] input";
+
+/// A packed input decoded into a float one, in dense rows of the dimension its words do not run
+/// along: the first launch of a product that then runs the float routine. It places the plane
+/// shuffle routine's microkernel over the packed input alone, as the `[k, n]` input of a product of
+/// one row, so each unit holds whole reads of the words and whole words of the scales, and each
+/// unit copies its reads into the float input as it decodes them. Unlike that routine, it walks
+/// cubes: a copy is filled by every unit of its cube, so each cube copies its planes' box.
 ///
-/// Which input of a product it decodes does not matter: it names a packed matrix's axes `K` and
-/// `N`, and a packed `[m, k]` input is bound with its rows as `N`.
+/// Which input of a product it decodes does not matter: it names a packed matrix's dimensions `K`
+/// and `N`, and a packed `[m, k]` input is bound with its rows as `N`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PlaneDequantizeMatmulRoutine;
 
@@ -50,58 +56,58 @@ impl PlaneDequantizeMatmulRoutine {
 
     /// `packed`, a packed matrix over `K` and `N` in rows or in the tiles it is stored in, decoded
     /// into a float matrix of `element` on `client`'s device, prepared for `hw`: `[k, n]` in dense
-    /// rows of the axis its words do not run along. The first launch of every product that then
-    /// runs a float routine on it.
+    /// rows of the dimension its words do not run along. The first launch of every product that
+    /// then runs a float routine on it.
     ///
     /// # Errors
     ///
     /// [`MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED`] for an `element` the packed routines are not
-    /// verified at, and why `hw` cannot place the decode.
+    /// verified at, and why `hw` cannot place the decode. As [`MatmulDequantizeBinding::new`],
+    /// and [`Decline::Broken`] where the device refuses the grid `prepare` admitted.
     pub fn launch_on(
         &self,
         hw: &Hardware,
         client: &Client,
-        packed: PackedTensor,
+        packed: StoredTensor,
         element: ElemType,
         settings: &PlaneShuffleMatmulRoutineSettings,
-    ) -> Result<TensorHandle, Refusal> {
+    ) -> Result<TensorHandle, Decline> {
         if !MatmulInputs::FLOATS.contains(&element) {
             return Err(MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED);
         }
+        let Some(packing) = packed.packing() else {
+            return Err(MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED);
+        };
         let problem = &MatmulRoutineProblem::packed(
             1,
-            packed.extent(N),
-            packed.extent(K),
+            packed.matrix_extent(N),
+            packed.matrix_extent(K),
             element,
             MatmulOperands {
-                rhs: Some(packed.packing()),
+                rhs: Some(packing),
                 ..MatmulOperands::all(None)
             },
         );
-        let (blueprint, grid) = self.prepare(hw, problem, settings)?;
-        let packing = problem.packings.rhs.as_ref().expect(MatmulView::PREPARED);
+        let (blueprint, grid) = PlaneDequantizeMatmulRoutine::prepare(hw, problem, settings)?;
         let lined = packing.operand.lined();
-        // Rows of the axis the words do not run along, a line of the axis they do in each.
+        // Rows of the dimension the words do not run along, a line of the dimension they do in
+        // each.
         let rows = match lined == K {
             true => [problem.n, problem.k],
             false => [problem.k, problem.n],
         };
+        let launcher = grid.launcher(client, || {
+            (
+                blueprint.partitioning.kernel(),
+                blueprint.partitioning.as_tile().space().clone(),
+            )
+        })?;
         let (mut into, into_plain) = PlainTensor::empty(client, rows.to_vec().into(), element);
         let MatmulDequantizeBinding {
             launcher,
             packed,
             out,
-        } = MatmulDequantizeBinding::new(
-            &packed,
-            &into_plain,
-            grid.launcher(client, || {
-                (
-                    blueprint.partitioning.kernel(),
-                    blueprint.partitioning.as_tile().space().clone(),
-                )
-            }),
-            blueprint.widths.rhs,
-        );
+        } = MatmulDequantizeBinding::new(&packed, &into_plain, launcher, blueprint.widths.rhs)?;
         // SAFETY: every operand is bound through the launcher, which masks the reads and writes
         // of a tile the problem's edge cuts short, and the kernel indexes no buffer but through
         // its tiles; it holds no shared memory.
@@ -117,10 +123,12 @@ impl PlaneDequantizeMatmulRoutine {
                 element,
             );
         }
-        // A `[n, k]` buffer read as the `[k, n]` matrix it holds, `k` its contiguous axis.
+        // A `[n, k]` buffer read as the `[k, n]` matrix it holds, `k` its contiguous dimension.
         if lined == K {
-            let step = into.strides()[0];
-            into.metadata = Box::new(Metadata::new(vec![problem.k, problem.n], vec![1, step]));
+            into.metadata = Box::new(Metadata::new(
+                vec![problem.k, problem.n],
+                vec![1, into.strides()[0]],
+            ));
         }
         Ok(into)
     }
@@ -134,13 +142,12 @@ impl Routine for PlaneDequantizeMatmulRoutine {
     type Partitioning = MatmulPartitioning;
 
     /// [`SETTINGS`](Self::SETTINGS) alone.
-    fn settings(&self, _hw: &Hardware) -> Vec<Self::Settings> {
+    fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
         vec![Self::SETTINGS]
     }
 
     /// Nothing of its own: it walks cubes and planes, and its microkernel makes every access.
     fn vectorize(
-        &self,
         microkernel: &PlaneShuffleMicrokernel,
         _: &MatmulPartitioning,
         vectorization: &mut Vectorization<MatmulOperand>,
@@ -151,15 +158,14 @@ impl Routine for PlaneDequantizeMatmulRoutine {
     /// Each cube reads the words and scales of its columns once, and writes them decoded, a
     /// value of the decoded element each. Then its microkernel, for the work.
     fn estimate(
-        &self,
         problem: &MatmulRoutineProblem,
         blueprint: &PlaneDequantizeMatmulRoutineBlueprint,
         grid: &Grid,
         estimate: &mut KernelEstimate,
     ) {
-        let packing = problem.packings.rhs.as_ref().expect(MatmulView::PREPARED);
+        let packing = &problem.inputs.rhs.packing().expect(PACKED_INPUT_PLACED);
         let alone = Self::alone(problem);
-        let item = MatmulView::of::<PlaneShuffleMicrokernel>(&alone)
+        let item = MatmulView::new(&alone, PlaneShuffleMatmulRoutine::ROWS_KIND)
             .expect(MatmulView::PREPARED)
             .work_item();
         let columns = blueprint.partitioning.columns();
@@ -167,6 +173,8 @@ impl Routine for PlaneDequantizeMatmulRoutine {
         let read = packing.bytes(problem.k * columns as usize) as u64;
         let element = item.elements.get(MatmulOperand::Lhs).size() as u64;
         estimate.staging = Some(CubeStaging {
+            shared_reads: 0,
+            shared_writes: 0,
             operations: (columns * k) as f64,
             reads: vec![GlobalStream {
                 bytes: read,
@@ -189,24 +197,24 @@ impl Routine for PlaneDequantizeMatmulRoutine {
     /// (`PlaneShufflePackedPlacement`): the same microkernel and planes over the same space, one
     /// row, the planes in cubes.
     fn prepare(
-        &self,
         hw: &Hardware,
         problem: &MatmulRoutineProblem,
         settings: &Self::Settings,
-    ) -> Result<(Self::Blueprint, Grid), Refusal> {
+    ) -> Result<(Self::Blueprint, Grid), Decline> {
         let alone = Self::alone(problem);
         let PlaneShufflePackedPlacement {
             microkernel,
             columns,
             planes,
         } = PlaneShufflePackedPlacement::new(hw, &alone, settings)?;
-        let packing = problem.packings.rhs.as_ref().expect(MatmulView::PREPARED);
-        let partitioning = MatmulView::of::<PlaneShuffleMicrokernel>(&alone)?.partitioning(
-            microkernel.tiling().planes(&[(columns, planes)]),
-            &[columns],
-            CubeOrder::RowMajor,
-            MatmulView::ONE_CUBE_A_BOX,
-        );
+        let packing = &problem.inputs.rhs.packing().expect(PACKED_INPUT_PLACED);
+        let partitioning = MatmulView::new(&alone, PlaneShuffleMatmulRoutine::ROWS_KIND)?
+            .partitioning(
+                microkernel.tiling().planes(&[(columns, planes)]),
+                &[columns],
+                CubeOrder::RowMajor,
+                MatmulView::ONE_CUBE_A_BOX,
+            );
         let cube = CubeResources {
             plane_width: microkernel.plane_width() as u32,
             shared_memory: 0,
