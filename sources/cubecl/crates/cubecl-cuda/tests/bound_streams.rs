@@ -229,7 +229,7 @@ fn a_bound_streams_memory_comes_from_its_allocator() {
     let report = held(&client);
     let pools = &report.streams[0].pools;
     assert!(
-        pools.dynamic.iter().all(|pool| pool.pages == 0) && pools.persistent.pages == 0,
+        pools.dynamic.iter().all(|pool| pool.page_count == 0) && pools.persistent.page_count == 0,
         "a bound stream with an allocator pools nothing: {pools:?}"
     );
     assert!(
@@ -239,7 +239,7 @@ fn a_bound_streams_memory_comes_from_its_allocator() {
 
     id.executes(|| client.memory_cleanup()).unwrap();
     let live = counting.live.lock().unwrap().len();
-    let dedicated = held(&client).streams[0].pools.dedicated.pages;
+    let dedicated = held(&client).streams[0].pools.dedicated.page_count;
     assert_eq!(
         live as u64, dedicated,
         "every allocation the server still holds is one the allocator handed out, and nothing else is live"

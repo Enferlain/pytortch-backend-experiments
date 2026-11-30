@@ -7,9 +7,9 @@
 //! another process — a server's, reached over the network — is refused rather
 //! than confused with a local one of the same name.
 
-use alloc::string::String;
+use alloc::string::{String, ToString};
 
-use crate::bytes::Bytes;
+use super::EnvironmentBundle;
 
 /// Names an environment in the storage that keeps it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -23,15 +23,6 @@ pub struct EnvironmentId {
     /// made: the id keeps naming that environment after the root changes or a
     /// file is mounted.
     pub location: String,
-}
-
-/// An environment serialized whole: what [`EnvironmentId::save`] answers and
-/// an [`EnvironmentOrigin::Bundle`] is created from. The bytes are a
-/// [`BundleFormat::Sqlite`](crate::bundle::BundleFormat) bundle.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct EnvironmentBundle {
-    /// The serialized environment.
-    pub bytes: Bytes,
 }
 
 /// What a new environment holds, or what a merge brings into one.
@@ -64,6 +55,13 @@ pub enum EnvironmentError {
         /// The environment's name.
         name: String,
     },
+    /// A save of the tunes the work used would hold none: the
+    /// work used none in the environment, its tuners persist nothing, or the
+    /// tunes it used are gone.
+    NoTunesUsed {
+        /// The environment's name.
+        name: String,
+    },
     /// The storage refused a read or a write.
     Storage {
         /// Why, in the storage's words.
@@ -87,6 +85,9 @@ impl core::fmt::Display for EnvironmentError {
             Self::SelfFork { name } => {
                 write!(f, "the environment {name} cannot be forked into itself")
             }
+            Self::NoTunesUsed { name } => {
+                write!(f, "the work used no tune of the environment {name}")
+            }
             Self::Storage { reason } => write!(f, "the environment storage failed: {reason}"),
         }
     }
@@ -94,13 +95,28 @@ impl core::fmt::Display for EnvironmentError {
 
 impl core::error::Error for EnvironmentError {}
 
+impl EnvironmentError {
+    /// The storage refused a read or a write, for the reason `error` gives.
+    #[cfg_attr(not(native_cache), allow(dead_code))]
+    pub(crate) fn storage(error: impl ToString) -> Self {
+        Self::Storage {
+            reason: error.to_string(),
+        }
+    }
+}
+
 #[cfg(native_cache)]
 mod storage {
     use super::*;
     use crate::bundle::{BundleFormat, ExportOptions, SqliteBundle, export, import_into};
-    use crate::environment::{activate, active, file_name, load, path, root, sanitize};
-    use crate::persistence::turso::same_file;
-    use crate::persistence::{Access, Database, Storage, TursoStorage};
+    use crate::bytes::{Bytes, Reader};
+    use crate::environment::scratch_file::ScratchFile;
+    use crate::environment::{
+        BuildStamp, EnvironmentSummary, RecordedUses, SaveOptions, SavedContent, activate, active,
+        active_namespaces, file_name, load, path, root, sanitize,
+    };
+    use crate::persistence::database::same_file;
+    use crate::persistence::{Access, Database, DatabaseStorage, Storage};
     use crate::sync::LazyLock;
     use alloc::boxed::Box;
     use alloc::string::ToString;
@@ -111,15 +127,16 @@ mod storage {
 
     impl EnvironmentId {
         /// The environment active in this process: the file mounted by
-        /// [`load`](super::super::load), named after it, or the named one.
+        /// [`load`](crate::environment::load), named after it, or the named one.
         pub fn active() -> Self {
             let location = path();
             let named = active();
-            let name = match location == root().join(file_name(&named)) {
-                true => named.to_string(),
-                false => location
+            let name = if location == root().join(file_name(&named)) {
+                named.to_string()
+            } else {
+                location
                     .file_stem()
-                    .map_or_else(|| named.to_string(), |stem| stem.to_string_lossy().into()),
+                    .map_or_else(|| named.to_string(), |stem| stem.to_string_lossy().into())
             };
             Self::local(name, &location)
         }
@@ -131,8 +148,8 @@ mod storage {
         /// process keeps one connection per database for its whole life, so a
         /// file replaced under it would leave that connection writing into one
         /// nothing reads. Everything that could refuse is checked first, and
-        /// the replacement is one transaction, so a failure leaves the
-        /// environment as it was.
+        /// the replacement lands as a whole ([`Database::replace_with`]), so a
+        /// failure leaves the environment as it was.
         ///
         /// # Errors
         ///
@@ -149,19 +166,19 @@ mod storage {
             if let Incoming::Itself = incoming {
                 return Err(EnvironmentError::SelfFork { name: id.name });
             }
-            std::fs::create_dir_all(root()).map_err(storage_error)?;
+            std::fs::create_dir_all(root()).map_err(EnvironmentError::storage)?;
             let scratch = ScratchFile::new(&id.path());
             let source = incoming.open(&scratch)?;
             id.open(Access::ReadWrite)?
                 .replace_with(source.as_ref())
-                .map_err(|reason| EnvironmentError::Storage { reason })?;
+                .map_err(EnvironmentError::storage)?;
             Ok(id)
         }
 
         /// Makes this the active environment of the process, answering the one
-        /// it replaces; see [`activate`](super::super::activate). An
+        /// it replaces; see [`activate`](crate::environment::activate). An
         /// environment outside the current root, or one that was mounted, is
-        /// mounted again with [`load`](super::super::load).
+        /// mounted again with [`load`](crate::environment::load).
         ///
         /// # Errors
         ///
@@ -169,9 +186,10 @@ mod storage {
         pub fn activate(&self) -> Result<Self, EnvironmentError> {
             self.check_local()?;
             let previous = Self::active();
-            match self.path() == root().join(file_name(&self.name)) {
-                true => activate(&self.name),
-                false => load(self.path()),
+            if self.path() == root().join(file_name(&self.name)) {
+                activate(&self.name);
+            } else {
+                load(self.path());
             }
             Ok(previous)
         }
@@ -211,8 +229,11 @@ mod storage {
             // are few.
             let open = |namespace: &str| -> Result<Box<dyn Storage>, EnvironmentError> {
                 let database = Database::open_at(&path, Access::ReadWrite)
-                    .map_err(|reason| EnvironmentError::Storage { reason })?;
-                Ok(Box::new(TursoStorage::new(database, namespace.to_string())))
+                    .map_err(EnvironmentError::storage)?;
+                Ok(Box::new(DatabaseStorage::new(
+                    database,
+                    namespace.to_string(),
+                )))
             };
             match import_into(&source, open)?.failed {
                 0 => Ok(()),
@@ -222,25 +243,54 @@ mod storage {
             }
         }
 
-        /// The environment serialized whole.
+        /// The environment serialized, holding the content `options` says
+        /// under the name it gives it, and stamped with this executable as the
+        /// one that saved it.
         ///
         /// # Errors
         ///
-        /// The environment lives in another process's storage, or the storage
-        /// refused the read.
-        pub fn save(&self) -> Result<EnvironmentBundle, EnvironmentError> {
+        /// - [`NoTunesUsed`](EnvironmentError::NoTunesUsed): a save of
+        ///   the [used tunes](SavedContent::UsedTunes) would hold none.
+        /// - The environment lives in another process's storage, or the
+        ///   storage refused the read.
+        pub fn save(&self, options: SaveOptions) -> Result<EnvironmentBundle, EnvironmentError> {
             self.check_local()?;
+            let SaveOptions { name, content } = options;
             let scratch = ScratchFile::new(&self.path());
             let options = ExportOptions {
-                name: self.name.clone(),
+                name: name.unwrap_or_else(|| self.name.clone()),
+                namespaces: content.exported_roots(),
                 format: BundleFormat::Sqlite,
                 ..Default::default()
             };
-            export(&[self.path()], scratch.path(), &options).map_err(storage_error)?;
-            let saved = std::fs::read(scratch.path()).map_err(storage_error)?;
+            export(&[self.path()], scratch.path(), &options).map_err(EnvironmentError::storage)?;
+            self.select(&content, scratch.path())?;
+            let saved = std::fs::read(scratch.path()).map_err(EnvironmentError::storage)?;
             Ok(EnvironmentBundle {
                 bytes: Bytes::from_bytes_vec(saved),
             })
+        }
+
+        /// What the environment holds now, counted without saving it: cheap
+        /// enough to ask after every step of a build.
+        ///
+        /// The active environment is counted where its stores write, which
+        /// is memory when its database would not open.
+        ///
+        /// # Errors
+        ///
+        /// The environment lives in another process's storage, or its
+        /// database does not open or refuses the count.
+        pub fn summary(&self) -> Result<EnvironmentSummary, EnvironmentError> {
+            self.check_local()?;
+            let namespaces = if same_file(&path(), &self.path()) {
+                active_namespaces()
+            } else {
+                self.open(Access::ReadOnly)?.summary()
+            };
+            Ok(EnvironmentSummary::new(
+                &namespaces.map_err(EnvironmentError::storage)?,
+            ))
         }
 
         fn local(name: String, location: &Path) -> Self {
@@ -252,17 +302,52 @@ mod storage {
         }
 
         fn check_local(&self) -> Result<(), EnvironmentError> {
-            match self.storage == *STORAGE {
-                true => Ok(()),
-                false => Err(EnvironmentError::IncompatibleStorage {
+            if self.storage == *STORAGE {
+                Ok(())
+            } else {
+                Err(EnvironmentError::IncompatibleStorage {
                     name: self.name.clone(),
-                }),
+                })
             }
         }
 
+        /// The database the environment lives in, opened with `access`: for
+        /// a runtime that edits what it stored there, as a prune removes what
+        /// no workload loads.
+        ///
+        /// # Errors
+        ///
+        /// The environment lives in another process's storage, or the
+        /// database does not open.
+        pub fn database(&self, access: Access) -> Result<Database, EnvironmentError> {
+            self.check_local()?;
+            self.open(access)
+        }
+
+        /// Leave in the bundle exported to `path` only what `content` says.
+        fn select(&self, content: &SavedContent, path: &Path) -> Result<(), EnvironmentError> {
+            match content {
+                SavedContent::Everything => Ok(()),
+                SavedContent::UsedTunes => self.keep_only_used_tunes(path),
+            }
+        }
+
+        /// Leave in the bundle exported to `path` only the tunes
+        /// this executable's work used in the environment.
+        fn keep_only_used_tunes(&self, path: &Path) -> Result<(), EnvironmentError> {
+            let uses = RecordedUses::read(&self.open(Access::ReadOnly)?, BuildStamp::current());
+            let bundle =
+                Database::open_at(path, Access::ReadWrite).map_err(EnvironmentError::storage)?;
+            if uses.keep_only_used_tunes(&bundle) == 0 {
+                return Err(EnvironmentError::NoTunesUsed {
+                    name: self.name.clone(),
+                });
+            }
+            bundle.into_standalone().map_err(EnvironmentError::storage)
+        }
+
         fn open(&self, access: Access) -> Result<Database, EnvironmentError> {
-            Database::open_at(&self.path(), access)
-                .map_err(|reason| EnvironmentError::Storage { reason })
+            Database::open_at(&self.path(), access).map_err(EnvironmentError::storage)
         }
 
         fn path(&self) -> PathBuf {
@@ -300,9 +385,10 @@ mod storage {
                 EnvironmentOrigin::Empty => Self::Nothing,
                 EnvironmentOrigin::Fork(source) => {
                     source.check_local()?;
-                    match same_file(&source.path(), &target.path()) {
-                        true => Self::Itself,
-                        false => Self::Fork(source),
+                    if same_file(&source.path(), &target.path()) {
+                        Self::Itself
+                    } else {
+                        Self::Fork(source)
                     }
                 }
                 EnvironmentOrigin::Bundle(bundle) => Self::Bundle(bundle),
@@ -317,54 +403,23 @@ mod storage {
                 Self::Nothing | Self::Itself => None,
                 Self::Fork(source) => Some(source.open(Access::ReadOnly)?),
                 Self::Bundle(bundle) => {
-                    std::fs::write(scratch.path(), &*bundle.bytes).map_err(storage_error)?;
+                    let bytes = bundle
+                        .bytes
+                        .read(Reader::new())
+                        .map_err(EnvironmentError::storage)?;
+                    std::fs::write(scratch.path(), bytes).map_err(EnvironmentError::storage)?;
                     // Validates the manifest; the entries are then read as an
                     // environment's, since a bundle file is one.
-                    drop(SqliteBundle::open(scratch.path()).map_err(storage_error)?);
+                    drop(SqliteBundle::open(scratch.path()).map_err(EnvironmentError::storage)?);
                     Some(
                         Database::open_at(scratch.path(), Access::ReadOnly)
-                            .map_err(|reason| EnvironmentError::Storage { reason })?,
+                            .map_err(EnvironmentError::storage)?,
                     )
                 }
             })
         }
     }
-
-    /// A file beside an environment for one call's intermediate bytes,
-    /// deleted with the files the engine writes beside it when dropped.
-    ///
-    /// The name is drawn at random, so two calls on one environment at once
-    /// never write or delete each other's file.
-    struct ScratchFile {
-        path: PathBuf,
-    }
-
-    impl ScratchFile {
-        fn new(beside: &Path) -> Self {
-            let mut path = beside.to_path_buf();
-            let suffix: u64 = crate::rand::gen_random();
-            path.set_extension(alloc::format!("{suffix:016x}.scratch"));
-            Self { path }
-        }
-
-        fn path(&self) -> &Path {
-            &self.path
-        }
-    }
-
-    impl Drop for ScratchFile {
-        fn drop(&mut self) {
-            for suffix in ["", "-wal", "-shm", "-tshm"] {
-                let mut file = std::ffi::OsString::from(&self.path);
-                file.push(suffix);
-                let _ = std::fs::remove_file(file);
-            }
-        }
-    }
-
-    fn storage_error(error: impl ToString) -> EnvironmentError {
-        EnvironmentError::Storage {
-            reason: error.to_string(),
-        }
-    }
 }
+
+#[cfg(all(test, native_cache))]
+mod medium_tests;

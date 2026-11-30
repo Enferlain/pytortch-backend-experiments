@@ -67,7 +67,6 @@ impl StreamMemory for Stream {
 pub struct CudaStreamBackend {
     mem_props: MemoryDeviceProperties,
     mem_config: MemoryConfiguration,
-    mem_alignment: usize,
     logger: Arc<ServerLogger>,
     priority: StreamPriority,
     /// The device's captures, which every stream this creates takes its capture state from.
@@ -150,14 +149,16 @@ impl CudaStreamBackend {
         bound: bool,
         caller: Option<Arc<dyn StreamAllocator>>,
     ) -> Stream {
+        // SAFETY: neither runtime-created nor caller-owned streams are destroyed
+        // before this storage is dropped.
         let (storage, options) = match caller {
             Some(caller) => (
-                GpuStorage::with_caller_allocator(self.mem_alignment, stream, caller),
+                unsafe { GpuStorage::with_caller_allocator(stream, caller) },
                 MemoryManagementOptions::new("Main GPU Memory (caller allocator)")
                     .mode(MemoryAllocationMode::Dedicated),
             ),
             None => (
-                GpuStorage::new(self.mem_alignment),
+                unsafe { GpuStorage::on_stream(stream) },
                 MemoryManagementOptions::new("Main GPU Memory"),
             ),
         };
@@ -208,16 +209,20 @@ impl EventStreamBackend for CudaStreamBackend {
     }
 
     fn wait_event(stream: &mut Self::Stream, event: Self::Event) -> Result<(), ServerError> {
-        event.wait_async(stream.sys)
+        event.sync_device(stream.sys)
     }
 
     fn wait_event_sync(event: Self::Event) -> Result<(), ServerError> {
-        event.wait_sync()
+        event.sync_host()
+    }
+
+    fn capturing(stream: &mut Self::Stream) -> &mut StreamCapture {
+        &mut stream.capturing
     }
 
     fn handle_cursor(stream: &Self::Stream, binding: &BufferBinding) -> u64 {
         // The slice cursor the sync logic compares against the origin stream's `last_synced`
-        // to decide whether to wait. A freed/reallocated slice falls back to `u64::MAX`,
+        // to decide whether to wait. A binding never placed falls back to `u64::MAX`,
         // which conservatively forces a wait.
         stream
             .memory_management_gpu

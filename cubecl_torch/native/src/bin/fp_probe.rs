@@ -30,7 +30,8 @@ fn build(case: &str, storage: ElemType, name: &str) -> KernelDefinition {
         ExecutionMode::Unchecked,
         AddressType::U64,
     )
-    .kernel_name(name);
+    .kernel_name(name)
+    .no_contraction();
     let mut b = KernelBuilder::new(settings);
     let ty = storage.to_type(b.ctx());
     let arrays = [b.buffer(ty), b.buffer(ty), b.buffer(ty)];

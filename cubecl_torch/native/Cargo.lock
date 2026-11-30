@@ -677,7 +677,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-common"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "bytemuck",
  "cfg_aliases",
@@ -700,7 +700,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-core"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "bitflags",
  "bytemuck",
@@ -729,7 +729,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-cpp"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "bytemuck",
  "cubecl-common",
@@ -750,11 +750,12 @@ dependencies = [
 
 [[package]]
 name = "cubecl-environment"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "async-channel",
  "backtrace",
  "branches",
+ "buildid",
  "bytemuck",
  "cfg-if",
  "cfg_aliases",
@@ -782,11 +783,12 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
  "web-time",
+ "xxhash-rust",
 ]
 
 [[package]]
 name = "cubecl-ir"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "bumpalo",
  "cubecl-common",
@@ -815,7 +817,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-llvm"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "cc",
  "cubecl-core",
@@ -834,7 +836,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-macros"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "darling",
  "derive-new",
@@ -850,7 +852,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-macros-internal"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "darling",
  "inflections",
@@ -861,7 +863,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-monitoring"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "cfg_aliases",
  "cubecl-ir",
@@ -869,10 +871,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl-opt"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "cubecl-common",
- "cubecl-core",
  "cubecl-environment",
  "cubecl-ir",
  "derive-new",
@@ -890,9 +891,8 @@ dependencies = [
 
 [[package]]
 name = "cubecl-runtime"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
- "buildid",
  "bytemuck",
  "cfg-if",
  "cfg_aliases",
@@ -909,6 +909,7 @@ dependencies = [
  "itertools 0.15.0",
  "log",
  "md-5",
+ "num-traits",
  "pliron",
  "serde",
  "serde_json",
@@ -936,7 +937,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-std"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "cubecl-common",
  "cubecl-core",
@@ -952,9 +953,8 @@ dependencies = [
 
 [[package]]
 name = "cubecl-zspace"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
- "derive-new",
  "serde",
  "smallvec",
 ]

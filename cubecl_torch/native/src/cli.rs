@@ -39,7 +39,8 @@ fn build() -> cubecl_runtime::kernel::KernelDefinition {
         ExecutionMode::Unchecked,
         AddressType::U64,
     )
-    .kernel_name("cubecl_sin_add");
+    .kernel_name("cubecl_sin_add")
+    .no_contraction();
     let mut b = KernelBuilder::new(settings);
     let f32_ty = Float32Type::get(b.ctx()).to_handle();
     let x = b.buffer(f32_ty);
@@ -278,7 +279,9 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     for _ in 0..buffer_count {
-        info.metadata.register_buffer(257, AddressType::U64);
+        info.metadata
+            .register_buffer(257, AddressType::U64)
+            .expect("u64 buffer length fits");
     }
     let words = info.finish(AddressType::U64).data;
     std::fs::write(out.join("metadata-257.bin"), bytemuck::cast_slice(&words))?;

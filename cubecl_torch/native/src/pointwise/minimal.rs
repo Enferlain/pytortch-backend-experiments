@@ -46,7 +46,8 @@ pub fn build(
             ExecutionMode::Unchecked,
             AddressType::U64,
         )
-        .kernel_name(entry),
+        .kernel_name(entry)
+        .no_contraction(),
     );
     let ty = Float32Type::get(b.ctx()).to_handle();
     let arrays: Vec<_> = buffers.iter().map(|_| b.buffer(ty)).collect();

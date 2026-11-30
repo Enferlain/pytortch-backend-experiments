@@ -19,8 +19,12 @@ const MAX_BUFFERS: usize = 16;
 
 pub fn metadata(n: u64) -> Vec<u64> {
     let mut info = InfoBuilder::default();
-    info.metadata.register_buffer(n, AddressType::U64);
-    info.metadata.register_buffer(n, AddressType::U64);
+    info.metadata
+        .register_buffer(n, AddressType::U64)
+        .expect("u64 buffer length fits");
+    info.metadata
+        .register_buffer(n, AddressType::U64)
+        .expect("u64 buffer length fits");
     info.finish(AddressType::U64).data
 }
 
@@ -56,7 +60,9 @@ pub unsafe extern "C" fn stage1_metadata(
     let Ok(data) = std::panic::catch_unwind(|| {
         let mut info = InfoBuilder::default();
         for _ in 0..buffers {
-            info.metadata.register_buffer(n, AddressType::U64);
+            info.metadata
+                .register_buffer(n, AddressType::U64)
+                .expect("u64 buffer length fits");
         }
         info.finish(AddressType::U64).data
     }) else {
@@ -121,7 +127,9 @@ unsafe fn serialize_metadata(
             info.scalars.push(*v);
         }
         for n in lengths {
-            info.metadata.register_buffer(*n, AddressType::U64);
+            info.metadata
+                .register_buffer(*n, AddressType::U64)
+                .expect("u64 buffer length fits");
         }
         info.finish(AddressType::U64).data
     }) else {
@@ -165,7 +173,9 @@ pub unsafe extern "C" fn cubecl_torch_metadata(
             }
         }
         for n in lengths {
-            info.metadata.register_buffer(*n, AddressType::U64);
+            info.metadata
+                .register_buffer(*n, AddressType::U64)
+                .expect("u64 buffer length fits");
         }
         info.finish(AddressType::U64).data
     }) else {

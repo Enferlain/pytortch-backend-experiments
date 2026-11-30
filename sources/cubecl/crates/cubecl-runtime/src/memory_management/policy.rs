@@ -9,7 +9,7 @@
 /// deciding again.
 pub const EXCLUSIVE_MEMORY_ONLY: bool = cfg!(exclusive_memory_only);
 
-/// High level configuration of memory management.
+/// How a stream's dynamic pools are laid out on device pages.
 #[derive(Clone, Debug)]
 pub enum MemoryConfiguration {
     /// One page per allocation, in exponentially spaced size buckets: what a
@@ -41,7 +41,7 @@ impl Default for MemoryConfiguration {
 }
 
 #[derive(Default, Clone, Copy, Debug)]
-/// The mode of allocation used.
+/// Which pools serve an allocation.
 pub enum MemoryAllocationMode {
     /// Use the automatic memory management strategy for allocation.
     #[default]
@@ -69,8 +69,14 @@ pub const PERSISTENT_POOL_POS: u8 = u8::MAX;
 #[doc(hidden)]
 pub const DEDICATED_POOL_POS: u8 = u8::MAX - 1;
 
+/// The pool position stamped on imported host memory
+/// ([`HostRange`](crate::storage::HostRange)), a fixed sentinel for the same reason as
+/// [`PERSISTENT_POOL_POS`].
+#[doc(hidden)]
+pub const IMPORTED_POOL_POS: u8 = u8::MAX - 2;
+
 /// The pool position stamped on external memory, which a caller owns and
 /// registers (`Server::register_external`): no pool holds it, so claim checks,
 /// cursors and page guards find nothing for it, while it counts as allocated.
 #[doc(hidden)]
-pub const EXTERNAL_POOL_POS: u8 = u8::MAX - 2;
+pub const EXTERNAL_POOL_POS: u8 = u8::MAX - 3;

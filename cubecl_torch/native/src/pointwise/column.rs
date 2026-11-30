@@ -67,7 +67,8 @@ pub fn build(
             ExecutionMode::Unchecked,
             AddressType::U64,
         )
-        .kernel_name(entry),
+        .kernel_name(entry)
+        .no_contraction(),
     );
     let arrays: Vec<_> = buffers
         .iter()
