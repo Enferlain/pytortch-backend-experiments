@@ -224,10 +224,21 @@ def _stream(device):
     return stream
 
 
+_LAUNCH_COUNT = 0
+_LAUNCH_COUNT_LOCK = threading.Lock()
+
+
+def launch_count():
+    """Process-wide count of successful bridged CubeK kernel launches."""
+    with _LAUNCH_COUNT_LOCK:
+        return _LAUNCH_COUNT
+
+
 def _launch(code, lib, stream, tensors, record_stream):
     """Raises the bridge's error for a failed call and, if ``record_stream``
     (``None``: ``RECORD_STREAM``), records the tensors on the stream the call
     ran on."""
+    global _LAUNCH_COUNT
     # Recorded whether or not the call failed: a launch that failed its check
     # may still have been enqueued.
     if RECORD_STREAM if record_stream is None else record_stream:
@@ -236,6 +247,8 @@ def _launch(code, lib, stream, tensors, record_stream):
                 tensor.record_stream(stream)
     if code:
         raise BridgeError(lib.bridge_last_error().decode(errors="replace"))
+    with _LAUNCH_COUNT_LOCK:
+        _LAUNCH_COUNT += 1
 
 
 def _device(*tensors):
@@ -753,21 +766,35 @@ def fused_reduce(
     contraction=True,
     exact_division=False,
     record_stream=None,
+    _prepared=None,
 ):
     """Runs the schema-3 reduction ``semantic`` inside CubeK's reduce via
     ``TileOperand`` + ``DestinationLaunch`` using opaque ``candidate`` name,
     over ``layout`` (``operand_layout.operand_layout``). ``tensors`` are the
     descriptor's buffers in order."""
-    declared = [b["dtype"] for b in semantic["buffers"]]
-    given = [_dtype_name(t.dtype) for t in tensors]
-    if declared != given:
-        raise BridgeError(f"buffers {given} for the descriptor's {declared}")
+    if _prepared is None:
+        declared = [b["dtype"] for b in semantic["buffers"]]
+        given = [_dtype_name(t.dtype) for t in tensors]
+        if declared != given:
+            raise BridgeError(f"buffers {given} for the descriptor's {declared}")
+        semantic_json = json.dumps(semantic, sort_keys=True, separators=(",", ":"))
+        layout_json = json.dumps(layout, sort_keys=True, separators=(",", ":"))
+        sem_bytes = semantic_json.encode()
+        lay_bytes = layout_json.encode()
+        cand_bytes = candidate.encode()
+    else:
+        declared, semantic_json, layout_json, sem_bytes, lay_bytes, cand_bytes = (
+            _prepared
+        )
+        if len(tensors) != len(declared) or any(
+            _dtype_name(t.dtype) != d for t, d in zip(tensors, declared, strict=True)
+        ):
+            given = [_dtype_name(t.dtype) for t in tensors]
+            raise BridgeError(f"buffers {given} for the descriptor's {declared}")
     lib = _LIBRARY or library()
     device = _device(*tensors)
     _observe(lib, device)
     stream = _stream(device)
-    semantic_json = json.dumps(semantic, sort_keys=True, separators=(",", ":"))
-    layout_json = json.dumps(layout, sort_keys=True, separators=(",", ":"))
     info = _fused_reduce_candidates_cached(device, semantic_json, layout_json)
     ws_p_ptr, ws_p_bytes, ws_i_ptr, ws_i_bytes, ws_a_ptr, ws_a_bytes, ws_tensors = (
         _workspace_args(device, info, candidate, workspace)
@@ -778,12 +805,12 @@ def fused_reduce(
     code = lib.bridge_fused_reduce(
         device,
         stream.cuda_stream,
-        semantic_json.encode(),
-        layout_json.encode(),
+        sem_bytes,
+        lay_bytes,
         pointers,
         sizes,
         count,
-        candidate.encode(),
+        cand_bytes,
         ws_p_ptr,
         ws_p_bytes,
         ws_i_ptr,

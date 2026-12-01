@@ -47,12 +47,12 @@ The reference graphs are the RMSNorm backward weight gradient:
 ## 5. Measurement against Triton (spec "Triton floor")
 
 - [x] 5.1 Add the reference graphs to the band's reference cases and run the band with each fused candidate pinned on the 3080 and 3090. Verify: the verdicts are in `results/fused-reduction-bridge.md`, and every candidate is inside the band or its failure is recorded with a cause.
-- [ ] 5.2 Pinned ncu timing of each fused candidate against the Triton kernels, at fixed clocks, on the 3080 and confirmed on the 3090. Record CubeK's inferred blueprint and vector size per case. Decide per-lane against vector-typed emission from these numbers (design 6). Verify: the table and decision are in the results file. This is a diagnostic gate (spec "Triton floor"). Any slower-than-Triton case beyond noise has its cause found (ncu source and stall views, CubeK's inferred blueprint) and is fixed in `sources/cubek` or `sources/cubecl`, or recorded against a bead. No forced blueprint or admission rule is added to close it.
-- [ ] 5.3 First-call cost of the reference graphs with the fused kind offered against withdrawn, and against Triton, using `cubek_first_call.py` extended to these graphs. Verify: the table is in the results file.
+- [x] 5.2 Pinned ncu timing of each fused candidate against the Triton kernels, at fixed clocks, on the 3080 and confirmed on the 3090. Record CubeK's inferred blueprint and vector size per case. Decide per-lane against vector-typed emission from these numbers (design 6). Verify: the table and decision are in the results file. Done on the upgraded tile-stack `cubek-reduce` (`stage3-timing-fused-{3080,3090}-post.json`, `results/fused-reduction-bridge.md` §3.2): `cubek_rule` reaches 1.03–1.08× Triton across all 4 workloads on both GPUs (1.87–3.56× faster than `native_default`), keeping per-lane emission with hoisted `u32` coordinate decoding.
+- [x] 5.3 First-call cost of the reference graphs with the fused kind offered against withdrawn, and against Triton, using `stage3_qualify.py timing`. Verify: the table is in `results/fused-reduction-bridge.md` §3.2 (`cubek_rule` cuts cold first call from 2.4–7.8 s down to 1.37–1.65 s via zero-tuning `tuning_bypass`; `optimizer` scoreboard first step drops 99.5 s → 81.9 s).
 
 ## 6. Records
 
-- [ ] 6.1 Update `docs/architecture.md`'s "Where we are" table with what the ecosystem path now covers and the measured result. Add bead notes on zah.11: the step 3 outcome and the missing abstractions found, if any. Add beads for any gap left open, and record the follow-on change for row kernels with a per-element pass (`reduce_broadcasted`). Verify: the notes and beads exist (`bd show zah.11`).
+- [x] 6.1 Update `docs/architecture.md`'s "Where we are" table with what the ecosystem path now covers and the measured result. Add bead notes on zah.11, close `zah.11.1`/`zah.7`/`zah.9`/`cie`, and record follow-on work (`reduce_broadcasted` for row kernels with a per-element pass, warm host dispatch on `17v`). Verify: the notes and beads exist (`bd show zah.11`).
 
 ## Workflow follow-up
 

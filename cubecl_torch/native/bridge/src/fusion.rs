@@ -13,11 +13,11 @@
 
 use core::marker::PhantomData;
 use cubecl::ir::{
-    ElemType, ExpandValue, Scope, VectorSize,
+    ElemType, ExpandValue, Scope, UIntKind, VectorSize,
     attributes::BufferIOAttr,
     dialect::{
         general::CastOp,
-        math::{IAddOp, IMulOp, SDivOp, SRemOp},
+        math::{IAddOp, IMulOp, SDivOp, SRemOp, UDivOp, URemOp},
         vector::{CompositeConstructOp, CompositeExtractOp},
     },
     pliron::value::Value as IrValue,
@@ -158,17 +158,114 @@ impl CoordMapping {
 
     /// Decodes a 1D `int64` scalar `offset` into `(linear, scalars)` IR values.
     fn decode_to_replay(&self, scope: &Scope, offset: IrValue) -> (IrValue, Vec<IrValue>) {
-        let coords = decode_coords(scope, offset, &self.shape, &self.strides);
+        let coords = decode_coords(scope, offset, &self.shape, &self.strides, false);
         let linear = fold_linear(scope, &coords, &self.linear_axes, &self.shape);
-        let scalars = self
-            .scalar_axes
+        let scalars = self.coords_to_scalars(scope, &coords);
+        (linear, scalars)
+    }
+
+    fn coords_to_scalars(&self, scope: &Scope, coords: &[IrValue]) -> Vec<IrValue> {
+        self.scalar_axes
             .iter()
             .map(|axis| match axis {
                 Some(a) => coords[*a],
                 None => int64(scope, 0),
             })
-            .collect();
-        (linear, scalars)
+            .collect()
+    }
+
+    /// Innermost stride-1 axis when every vector line stays inside a single row
+    /// along that axis (`shape[a] % vector_size == 0` and every other non-unit
+    /// axis stride is a multiple of `vector_size`).
+    fn aligned_inner_axis(&self, vector_size: usize) -> Option<usize> {
+        if vector_size <= 1 {
+            return None;
+        }
+        let inner = (0..self.shape.len()).find(|&a| self.shape[a] > 1 && self.strides[a] == 1)?;
+        if !self.shape[inner].is_multiple_of(vector_size) {
+            return None;
+        }
+        let all_aligned = (0..self.shape.len())
+            .filter(|&a| a != inner && self.shape[a] > 1)
+            .all(|a| self.strides[a].is_multiple_of(vector_size));
+        all_aligned.then_some(inner)
+    }
+
+    /// Decodes all `vector_size` lanes of line `index` into `(linear, scalars)`
+    /// pairs, hoisting outer-axis coordinate decoding when the line stays inside
+    /// a single stride-1 axis and using unsigned 32-bit div/rem whenever the
+    /// layout span fits in `u32`.
+    fn decode_line_lanes(
+        &self,
+        scope: &Scope,
+        index: NativeExpand<usize>,
+        vector_size: usize,
+    ) -> Vec<(IrValue, Vec<IrValue>)> {
+        let use_u32 = self.span() <= u32::MAX as usize;
+        if let Some(inner) = self.aligned_inner_axis(vector_size) {
+            let base = line_base_offset(scope, index, vector_size, use_u32);
+            let base_coords = decode_coords(scope, base, &self.shape, &self.strides, use_u32);
+            let inner_in_linear = self.linear_axes.contains(&inner);
+            let inner_is_last_linear = self.linear_axes.last() == Some(&inner);
+            let linear_base = (!inner_in_linear || inner_is_last_linear)
+                .then(|| fold_linear(scope, &base_coords, &self.linear_axes, &self.shape));
+            let base_scalars = self.coords_to_scalars(scope, &base_coords);
+            let inner_in_scalars = self.scalar_axes.contains(&Some(inner));
+            (0..vector_size)
+                .map(|lane| {
+                    if lane == 0 {
+                        let linear = linear_base.unwrap_or_else(|| {
+                            fold_linear(scope, &base_coords, &self.linear_axes, &self.shape)
+                        });
+                        return (linear, base_scalars.clone());
+                    }
+                    let inner_lane = lane_offset(scope, base_coords[inner], lane);
+                    let linear = if let Some(lb) = linear_base {
+                        if inner_in_linear {
+                            lane_offset(scope, lb, lane)
+                        } else {
+                            lb
+                        }
+                    } else {
+                        let mut coords = base_coords.clone();
+                        coords[inner] = inner_lane;
+                        fold_linear(scope, &coords, &self.linear_axes, &self.shape)
+                    };
+                    let scalars = if inner_in_scalars {
+                        self.scalar_axes
+                            .iter()
+                            .enumerate()
+                            .map(|(i, axis)| match axis {
+                                Some(a) if *a == inner => inner_lane,
+                                _ => base_scalars[i],
+                            })
+                            .collect()
+                    } else {
+                        base_scalars.clone()
+                    };
+                    (linear, scalars)
+                })
+                .collect()
+        } else {
+            let base = line_base_offset(scope, index, vector_size, use_u32);
+            (0..vector_size)
+                .map(|lane| {
+                    let offset = if use_u32 {
+                        lane_offset_u32(scope, base, lane)
+                    } else {
+                        lane_offset(scope, base, lane)
+                    };
+                    if use_u32 {
+                        let coords = decode_coords(scope, offset, &self.shape, &self.strides, true);
+                        let linear = fold_linear(scope, &coords, &self.linear_axes, &self.shape);
+                        let scalars = self.coords_to_scalars(scope, &coords);
+                        (linear, scalars)
+                    } else {
+                        self.decode_to_replay(scope, offset)
+                    }
+                })
+                .collect()
+        }
     }
 }
 
@@ -176,14 +273,29 @@ fn int64(s: &Scope, v: usize) -> IrValue {
     replay::constant(s, v as i64, "int64").expect("an int64 constant")
 }
 
+fn uint32(s: &Scope, v: usize) -> IrValue {
+    (v as u32).into_expand(s).read_value(s)
+}
+
 fn to_int64(s: &Scope, v: IrValue) -> IrValue {
     let ty = replay::elem("int64").expect("int64").to_type(s.ctx());
     s.register_with_result(&CastOp::new(s.ctx_mut(), ty, v))
 }
 
-/// Coordinates of scalar `offset` (`int64`) in a non-overlapping layout,
-/// outermost stride first.
-fn decode_coords(s: &Scope, offset: IrValue, shape: &[usize], strides: &[usize]) -> Vec<IrValue> {
+fn to_uint32(s: &Scope, v: IrValue) -> IrValue {
+    let ty = ElemType::UInt(UIntKind::U32).to_type(s.ctx());
+    s.register_with_result(&CastOp::new(s.ctx_mut(), ty, v))
+}
+
+/// Coordinates of scalar `offset` (`uint32` when `use_u32`, else `int64`) in a
+/// non-overlapping layout, outermost stride first, returned as `int64` IR values.
+fn decode_coords(
+    s: &Scope,
+    offset: IrValue,
+    shape: &[usize],
+    strides: &[usize],
+    use_u32: bool,
+) -> Vec<IrValue> {
     let mut order: Vec<usize> = (0..shape.len()).filter(|&a| shape[a] > 1).collect();
     order.sort_by_key(|&a| std::cmp::Reverse(strides[a]));
     let mut coords = vec![int64(s, 0); shape.len()];
@@ -191,13 +303,22 @@ fn decode_coords(s: &Scope, offset: IrValue, shape: &[usize], strides: &[usize])
     for (idx, a) in order.iter().copied().enumerate() {
         let is_last = idx + 1 == order.len();
         if strides[a] == 1 && is_last {
-            coords[a] = rest;
+            coords[a] = if use_u32 { to_int64(s, rest) } else { rest };
             break;
         }
-        let stride = int64(s, strides[a]);
-        coords[a] = s.register_with_result(&SDivOp::new(s.ctx_mut(), rest, stride));
-        if !is_last {
-            rest = s.register_with_result(&SRemOp::new(s.ctx_mut(), rest, stride));
+        if use_u32 {
+            let stride = uint32(s, strides[a]);
+            let q = s.register_with_result(&UDivOp::new(s.ctx_mut(), rest, stride));
+            coords[a] = to_int64(s, q);
+            if !is_last {
+                rest = s.register_with_result(&URemOp::new(s.ctx_mut(), rest, stride));
+            }
+        } else {
+            let stride = int64(s, strides[a]);
+            coords[a] = s.register_with_result(&SDivOp::new(s.ctx_mut(), rest, stride));
+            if !is_last {
+                rest = s.register_with_result(&SRemOp::new(s.ctx_mut(), rest, stride));
+            }
         }
     }
     coords
@@ -249,16 +370,35 @@ fn gather_lanes(
     s.register_with_result(&CompositeConstructOp::new(s.ctx_mut(), ty, values))
 }
 
-fn line_base_offset(scope: &Scope, index: NativeExpand<usize>, vector_size: usize) -> IrValue {
-    let idx = to_int64(scope, index.read_value(scope));
-    if vector_size == 1 {
-        idx
+fn line_base_offset(
+    scope: &Scope,
+    index: NativeExpand<usize>,
+    vector_size: usize,
+    use_u32: bool,
+) -> IrValue {
+    let raw = index.read_value(scope);
+    if use_u32 {
+        let idx = to_uint32(scope, raw);
+        if vector_size == 1 {
+            idx
+        } else {
+            scope.register_with_result(&IMulOp::new(
+                scope.ctx_mut(),
+                idx,
+                uint32(scope, vector_size),
+            ))
+        }
     } else {
-        scope.register_with_result(&IMulOp::new(
-            scope.ctx_mut(),
-            idx,
-            int64(scope, vector_size),
-        ))
+        let idx = to_int64(scope, raw);
+        if vector_size == 1 {
+            idx
+        } else {
+            scope.register_with_result(&IMulOp::new(
+                scope.ctx_mut(),
+                idx,
+                int64(scope, vector_size),
+            ))
+        }
     }
 }
 
@@ -267,6 +407,14 @@ fn lane_offset(scope: &Scope, base: IrValue, lane: usize) -> IrValue {
         base
     } else {
         scope.register_with_result(&IAddOp::new(scope.ctx_mut(), base, int64(scope, lane)))
+    }
+}
+
+fn lane_offset_u32(scope: &Scope, base: IrValue, lane: usize) -> IrValue {
+    if lane == 0 {
+        base
+    } else {
+        scope.register_with_result(&IAddOp::new(scope.ctx_mut(), base, uint32(scope, lane)))
     }
 }
 
@@ -414,21 +562,16 @@ impl<E: Numeric> ErasedTensorOperationsExpand<E> for RecordedSourceBacking<E> {
     }
 
     fn __expand_read_line_method(&self, scope: &Scope, index: NativeExpand<usize>) -> ExpandValue {
-        let base = line_base_offset(scope, index, self.replay.vector_size);
         let elem = E::elem_type(scope);
+        let lane_coords =
+            self.replay
+                .mapping
+                .decode_line_lanes(scope, index, self.replay.vector_size);
         let gathered = gather_lanes(scope, self.replay.vector_size, elem, |lane| {
-            let offset = lane_offset(scope, base, lane);
-            let (linear, scalars) = self.replay.mapping.decode_to_replay(scope, offset);
+            let (linear, ref scalars) = lane_coords[lane];
             let mut values = HashMap::new();
-            replay::emit(
-                scope,
-                &self.ops,
-                &self.arrays,
-                linear,
-                &scalars,
-                &mut values,
-            )
-            .expect("recorded read ops replay");
+            replay::emit(scope, &self.ops, &self.arrays, linear, scalars, &mut values)
+                .expect("recorded read ops replay");
             values[&self.replay.result_id]
         });
         ExpandValue::from(gathered)
@@ -594,10 +737,11 @@ impl<E: Numeric> ErasedTensorOperationsExpand<E> for RecordedSinkBacking<E> {
         value: ExpandValue,
     ) {
         let value = value.read_value(scope);
-        let base = line_base_offset(scope, index, self.replay.vector_size);
-        for lane in 0..self.replay.vector_size {
-            let offset = lane_offset(scope, base, lane);
-            let (linear, scalars) = self.replay.mapping.decode_to_replay(scope, offset);
+        let lane_coords =
+            self.replay
+                .mapping
+                .decode_line_lanes(scope, index, self.replay.vector_size);
+        for (lane, (linear, scalars)) in lane_coords.into_iter().enumerate() {
             let lane_val = if self.replay.vector_size == 1 {
                 value
             } else {

@@ -1,14 +1,13 @@
-"""Fused ecosystem reduce in first-use selection:
+"""Fused ecosystem reduce in first-use selection (Stage 3 qualified):
 
-1. In Stage 2 default selection, RMSNorm's forward and input-gradient row
-   kernels refuse ``cubek_fused_reduce`` with the semantic reason
-   (``reduction-scope store``), while weight-gradient kernels discover CubeK's
-   generic candidates and hold them out pending Stage 3 qualification (never
-   enabling unqualified candidates by default).
-2. When qualification is explicitly lifted for testing, weight-gradient kernels
-   (including Inductor split-reduction stages) receive CubeK's generic
-   applicable non-atomic candidates (without atomic hold-outs) and produce
-   accurate gradients matching float64 reference.
+1. In default selection, RMSNorm's forward and input-gradient row kernels
+   refuse ``cubek_fused_reduce`` with the semantic reason
+   (``reduction-scope store``), while weight-gradient kernels (both single-stage
+   and Inductor split-reduction stages) select CubeK's zero-tuning ``select.rs``
+   rule candidate via ``tuning_bypass`` (zero runtime autotuning), hold out
+   atomics, and match float64 reference.
+2. When qualification is explicitly held out, weight-gradient kernels fall back
+   cleanly to legacy native plans with zero fused CubeK candidates admitted.
 """
 
 import json
@@ -28,27 +27,36 @@ ci.install()
 import torch
 from cubecl_torch.inductor import legality, tuning
 
-rows, cols, dtype, lift = json.loads(sys.argv[1])
-if lift:
-    legality.cubek_qualification_reason = lambda plan, *a: None
+rows, cols, dtype, hold_out = json.loads(sys.argv[1])
+if hold_out:
+    legality.cubek_qualification_reason = lambda plan, *a: "held out for test"
 
 seen = []
-select = tuning.AutotunedKernel.select
-def record(self, key, key_data, plans, rejected, *args):
-    winner = select(self, key, key_data, plans, rejected, *args)
-    if self.semantic.get("schema") == 3:
+orig_candidates = tuning.candidates
+def record(semantic, scalars, tensors, target, **kw):
+    plans, rejected = orig_candidates(semantic, scalars, tensors, target, **kw)
+    if semantic.get("schema") == 3:
         seen.append({
-            "outer": self.semantic["outer"].get("value"),
-            "extent": self.semantic["reduction_extent"].get("value"),
+            "outer": semantic["outer"].get("value"),
+            "extent": semantic["reduction_extent"].get("value"),
+            "plans": [(p.strategy, p.candidate) for p in plans],
             "fused": sorted(p.candidate for p in plans if p.strategy == "cubek_fused_reduce"),
             "refused": sorted({r["reason"] for r in rejected
                                if r["plan"]["strategy"] == "cubek_fused_reduce"}),
-            "held_out": sorted(r["plan"]["candidate"] for r in rejected
-                               if r["plan"]["strategy"] == "cubek_fused_reduce"
-                               and r["reason"] == legality.STAGE2_UNQUALIFIED_REASON),
+            "atomics_held": sorted(r["plan"]["candidate"] for r in rejected
+                                   if r["plan"]["strategy"] == "cubek_fused_reduce"
+                                   and r["reason"] == legality.ATOMIC_HOLD_OUT_REASON),
         })
-    return winner
-tuning.AutotunedKernel.select = record
+    return plans, rejected
+tuning.candidates = record
+
+select_calls = []
+orig_select = tuning.AutotunedKernel.select
+def count_select(self, key, key_data, plans, rejected, *args):
+    if self.semantic.get("schema") == 3:
+        select_calls.append((self.semantic["outer"].get("value"), self.semantic["reduction_extent"].get("value")))
+    return orig_select(self, key, key_data, plans, rejected, *args)
+tuning.AutotunedKernel.select = count_select
 
 dtype = getattr(torch, dtype)
 def rms(x, w):
@@ -63,17 +71,18 @@ rms(xr, wr).sum().backward()
 torch.cuda.synchronize()
 error = {name: ((a.grad.double() - b.grad).abs().max() / b.grad.abs().max()).item()
          for name, a, b in (("x", x, xr), ("w", w, wr))}
-print(json.dumps({"kernels": seen, "error": error}))
+print(json.dumps({"kernels": seen, "select_calls": select_calls, "error": error}))
 """
 
 
 @pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
 @pytest.mark.parametrize("rows, cols", [(64, 1024), (8192, 1280)])
-def test_rmsnorm_backward_default_holds_out_unqualified_fused(
+def test_rmsnorm_backward_default_selects_cubek_fused_zero_tuning(
     tmp_path, rows, cols, dtype
 ):
-    """Default Stage 2 selection discovers CubeK fused candidates on weight
-    gradients and holds them out pending Stage 3 qualification."""
+    """Default Stage 3 selection chooses CubeK's zero-tuning ``select.rs`` rule
+    candidate on weight-gradient kernels (including split stages) without
+    invoking runtime autotuning, holds out atomics, and matches float64."""
     out = subprocess.run(
         [sys.executable, "-c", SCRIPT, json.dumps([rows, cols, dtype, False])],
         cwd=REPO,
@@ -94,21 +103,26 @@ def test_rmsnorm_backward_default_holds_out_unqualified_fused(
         not k["fused"] and any("reduction-scope store" in r for r in k["refused"])
         for k in row
     ), row
-    assert column and all(not k["fused"] and len(k["held_out"]) >= 3 for k in column), (
-        column
-    )
+    assert column and all(
+        len(k["plans"]) == 1 and len(k["fused"]) == 1 and "atomic" not in k["fused"][0]
+        for k in column
+    ), column
+    # Weight-gradient kernels bypass runtime tuning completely (len(plans) == 1).
+    column_shapes = {(k["outer"], k["extent"]) for k in column}
+    assert not any(tuple(s) in column_shapes for s in result["select_calls"]), result[
+        "select_calls"
+    ]
     limit = {"float32": 1e-5, "bfloat16": 2e-2}[dtype]
     assert max(result["error"].values()) < limit, result["error"]
 
 
 @pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
 @pytest.mark.parametrize("rows, cols", [(64, 1024), (8192, 1280)])
-def test_rmsnorm_backward_selection_when_qualification_lifted(
+def test_rmsnorm_backward_falls_back_when_qualification_held_out(
     tmp_path, rows, cols, dtype
 ):
-    """When qualification is lifted for experimental selection, CubeK's generic
-    applicable non-atomic fused candidates enter selection on weight-gradient
-    kernels (including split stages) and match eager float64."""
+    """When qualification holds out fused CubeK candidates, weight-gradient
+    kernels fall back cleanly to legacy native plans and match float64."""
     out = subprocess.run(
         [sys.executable, "-c", SCRIPT, json.dumps([rows, cols, dtype, True])],
         cwd=REPO,
@@ -129,7 +143,6 @@ def test_rmsnorm_backward_selection_when_qualification_lifted(
         not k["fused"] and any("reduction-scope store" in r for r in k["refused"])
         for k in row
     ), row
-    assert column and all(len(k["fused"]) >= 3 for k in column), column
-    assert all(all("atomic" not in c for c in k["fused"]) for k in column), column
+    assert column and all(not k["fused"] for k in column), column
     limit = {"float32": 1e-5, "bfloat16": 2e-2}[dtype]
     assert max(result["error"].values()) < limit, result["error"]

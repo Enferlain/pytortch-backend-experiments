@@ -134,3 +134,110 @@ measured mean error to three digits.
 
 Both open cases are CubeK's summation order for these blueprints. Under the spec they are not
 closed with a forced blueprint or an admission rule. They are recorded on bead zah.11.1.
+
+## 3. Stage 3 qualification on CubeCL `51e73bf4` + CubeK `dcda23c6` tile-stack (2026-12-01)
+
+Migrated `cubecl_torch` from pre-tile `ReduceArgs` / `reduce_kernel_virtual` to CubeK's tile-stack
+`cubek-reduce` over `TileOperand` + `DestinationLaunch`, consuming `ReduceCandidate::list` and
+`select.rs` generically with zero project-local routine catalogs (`migrate/cubecl-cubek-tile-reduce`).
+Qualification harness: `cubecl_torch/testing/stage3_qualify.py`.
+
+### 3.1 Unmodified tile-stack baseline vs post-fix accuracy bands (RTX 3080 & RTX 3090)
+
+Every distinct prepared non-atomic configuration (`14` unmodified → `18` after adding `planes=16`;
+6 `hypercube-atomic-reduce` held out by policy) was qualified independently per stage for fused
+`weight_gradient` (6 cases: `{f32, f16, bf16} × {64×1024, 8192×1280}`) and across 20 plain
+`row_sum` cases (`64×31`, `7×2049`, `300×4096`, `2048×4099`, `2048×8192`, `256×32768`, normal &
+offset, `{f32, f16, bf16}`).
+
+- **Unmodified tile-stack findings (RTX 3080, `stage3-band-{fused,plain}-3080.json`):**
+  - All 16-bit (`f16`/`bf16`) plain and fused cases passed `14/14` candidates (`ratio = 1.0`).
+  - `wgrad-f32-64x1024`: `cube-staged planes=4` (`cubek_selected`) passed (`0.9874`); `planes=8`
+    failed (`1.0519`) due to sequential `for plane in 0..8` in `merged_partials`.
+  - `wgrad-f32-8192x1280` Stage 0 (`40960×256`): `cube-staged` (`0.820–0.874`) and `hypercube`
+    (`0.793–0.831`) passed, but `select.rs` (`unit_keeps_up` unconditionally `true` for `BATCH`)
+    picked `unit-direct-reduce` (`2.1899` FAIL, `9.8%` warp occupancy, `2.42×` slower on bf16).
+  - Plain `f32` long & offset rows: `0/14` passed `offset` (`300×4096` 1.20×, `2048×4099` 1.37×,
+    `2048×8192` 1.19–1.29×, `256×32768` 1.11–1.57×) and `0/14` passed `2048×4099-normal` /
+    `2048×8192-normal`.
+- **Post-fix verdicts under CubeK's zero-tuning `select.rs` rule (`stage3-band-{fused,plain}-{3080,3090}-post.json`):**
+  - After applying the upstream fixes recorded in `sources/NOTES.md` (pairwise `Monoid::reduce`,
+    lanes-first `across_row`, balanced plane-0 shuffle/pairwise trees, `planes=16`, 4-acc
+    unvectorized `UnitStrided`, cooperative plane-0 hypercube merge, and `select.rs` fixes):
+  - **RTX 3080:** **6/6 fused cases PASS end-to-end** (`wgrad-f32-64x1024` `0.994`,
+    `wgrad-f32-8192x1280` `0.8086`, all 16-bit `1.000`) and **20/20 plain cases PASS**
+    (`64×31` `0.998`/`0.977`, `7×2049` `0.900`/`0.973`, `300×4096` `0.987`/`1.006`,
+    `2048×4099` `0.986`/`1.026`, `2048×8192` `0.982`/`0.986`, `256×32768` `1.056`/`1.013`,
+    all 16-bit `1.000`).
+  - **RTX 3090 confirmation:** **6/6 fused cases PASS end-to-end** (`wgrad-f32-64x1024` `0.994`,
+    `wgrad-f32-8192x1280` `0.8986` on 64-split, all 16-bit `1.000`) and **10/10 confirmed plain
+    cases PASS** (identical ratios).
+
+### 3.2 Timing: kernel-only (`ncu`), complete device (CUPTI), warm host, and cold first call
+
+Measurements from `stage3-timing-{fused,plain}-{3080,3090}-post.json` comparing Inductor+Triton,
+legacy `native_default` (first-use autotuning), and CubeK's zero-tuning `select.rs` rule (`cubek_rule`).
+All `cubek_rule` runs below require `0.0 µs` workspace memset.
+
+#### Fused RMSNorm `weight_gradient`
+
+| Case | GPU | Triton `ncu` / comp (µs) | `native_default` `ncu` (µs) | `cubek_rule` `ncu` (µs) | vs Triton | `cubek_rule` comp (µs) | Warm host: Triton / CubeK (µs) | Cold 1st call: Triton / native / CubeK (ms) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `f32 64×1024` | 3080 | 3.78 / 2.12 | 4.32 | **4.06** | **1.08×** | 2.32 | 102 / 315 | 627 / 2726 / **1512** |
+| `f32 8192×1280` | 3080 | 121.63 / 119.62 | 234.02 | **125.15** | **1.03×** | 123.15 | 213 / 479 | 590 / 7796 / **1522** |
+| `bf16 64×1024` | 3080 | 3.52 / 2.18 | 4.03 | **3.62** | **1.03×** | 2.23 | 158 / 298 | 591 / 2924 / **1459** |
+| `bf16 8192×1280` | 3080 | 63.81 / 62.20 | 237.47 | **67.01** | **1.05×** | 65.02 | 121 / 524 | 592 / 7693 / **1608** |
+| `f32 64×1024` | 3090 | 3.74 / 2.11 | 4.19 | **4.03** | **1.08×** | 2.31 | 105 / 303 | 610 / 2439 / **1369** |
+| `f32 8192×1280` | 3090 | 100.03 / 98.32 | 195.97 | **103.94** | **1.04×** | 102.15 | 158 / 524 | 597 / 6905 / **1610** |
+| `bf16 64×1024` | 3090 | 3.58 / 2.20 | 4.16 | **3.74** | **1.04×** | 2.25 | 166 / 306 | 589 / 3073 / **1452** |
+| `bf16 8192×1280` | 3090 | 53.98 / 51.63 | 200.64 | **56.42** | **1.05×** | 54.72 | 119 / 481 | 597 / 7177 / **1649** |
+
+**Per-lane vs vector-typed replay decision (design 6):** Hoisting outer-axis coordinate decoding once
+per vector line using `u32` unsigned `UDivOp`/`URemOp` in `fusion.rs` (`CoordMapping::decode_line_lanes`)
+keeps per-lane replay emission while achieving `93.5%` DRAM throughput on `f32 8192×1280` (`1.03×`
+Triton) and `89.5%` on `bf16 8192×1280` (`1.05×` Triton, Stage 1 regs `40` vs `62` before). Full
+vector-typed IR replay is not needed for Triton parity. Caching parsed `FusedBody` in Rust
+(`FUSED_CACHE`) and pre-encoded JSON in `FusedKernel` halved warm fused host dispatch (`573–1113 µs`
+→ `298–524 µs`). Remaining host overhead vs Triton (`~180–260 µs` shared with `AutotunedKernel`)
+is tracked on bead `17v`.
+
+#### Plain `row_sum`
+
+| Case | GPU | Triton `ncu` / comp (µs) | `native_default` `ncu` (µs) | `cubek_rule` `ncu` (µs) | vs Triton | `cubek_rule` comp (µs) | Cold 1st call: Triton / native / CubeK (ms) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `f32 64×31` | 3080 | 2.62 / 1.39 | 2.59 | **2.82** | **1.07×** | 1.62 | 608 / 2187 / **1486** |
+| `f32 7×2049` | 3080 | 2.91 / 1.71 | 3.81 | **3.10** | **1.07×** | 1.94 | 575 / 1606 / **1507** |
+| `f32 300×4096` | 3080 | 9.60 / 5.62 | 10.66 | **10.11** | **1.05×** | 4.85 | 573 / 1612 / **1492** |
+| `f32 2048×4099` | 3080 | 49.47 / 48.47 | 50.91 | **50.46** | **1.02×** | 48.88 | 584 / 1751 / **1500** |
+| `f32 2048×8192` | 3080 | 95.23 / 94.07 | 97.12 | **96.26** | **1.01×** | 94.92 | 605 / 1910 / **1490** |
+| `f32 256×32768` | 3080 | 49.25 / 48.36 | 50.88 | **51.58** | **1.05×** | 49.67 | 572 / 1719 / **1481** |
+| `bf16 300×4096` | 3080 | 6.37 / 3.37 | 6.62 | **6.50** | **1.02×** | 3.84 | 595 / 3226 / **1520** |
+| `bf16 2048×8192` | 3080 | 49.09 / 48.14 | 50.21 | **50.02** | **1.02×** | 48.77 | 586 / 4246 / **1582** |
+| `f32 2048×4099` | 3090 | 40.74 / 39.70 | 42.37 | **41.44** | **1.02×** | 40.11 | 573 / 1652 / **1326** |
+| `f32 2048×8192` | 3090 | 77.92 / 76.74 | 79.81 | **78.78** | **1.01×** | 77.50 | 590 / 1823 / **1334** |
+| `f32 256×32768` | 3090 | 41.09 / 39.82 | 42.62 | **41.82** | **1.02×** | 41.78 | 566 / 1704 / **1353** |
+| `bf16 300×4096` | 3090 | 5.70 / 4.28 | 6.18 | **5.86** | **1.03×** | 3.59 | 598 / 3069 / **1334** |
+| `bf16 2048×8192` | 3090 | 40.51 / 39.41 | 41.34 | **41.34** | **1.02×** | 40.06 | 570 / 3849 / **1398** |
+
+### 3.3 Dynamic-shape legality & selection cache, matched scoreboard, and test accounting
+
+- **Dynamic-shape cache resolution:** Static plain/fused reductions admit the concrete opaque
+  `cubek_selected` name (`len(plans) == 1` → zero-tuning `tuning_bypass`). Dynamic-shape plain
+  `CUBEK_REDUCE` admits the `CUBEK_RULE` sentinel so `AutotunedKernel._legality` never aliases a
+  shape-specific routine across dynamic shapes; `BridgedKernel._launch` resolves `select.rs` per
+  runtime `(rows, cols)` (LRU-cached) and allocates workspace dynamically when hypercube is picked.
+  Verified by `test_dynamic_shape_cubek_rule_resolves_per_shape_without_cache_aliasing`.
+- **Matched scoreboard coverage (RTX 3090, `--on-reject record` vs `multi-output-inventory`):**
+  - `anima`: 1 region, 0 graph breaks, identical 7 rejection reasons (`status=ok`, `GIL=off`).
+  - `sdxl`: 18 regions, 0 graph breaks, identical 13 rejection reasons (`status=ok`, `GIL=off`).
+  - `optimizer`: 5 regions (3 CubeCL, 2 rejected on `effects`), identical `3.1e-06` output relative
+    error, 7 reduction kernels executed through CubeK, cold first-step dropped **99.5 s → 81.9 s**.
+- **Test delta accounting (Stage 0 `635 passed` → Stage 3):**
+  - Retired `test_tile_legality.py` and `test_tile_route.py` (~60 legacy `tile_row_sum` tests).
+  - Consolidated old hardcoded per-blueprint parametrized tests in `test_bridge.py` /
+    `test_cubek_legality.py` into generic candidate-enumeration loops covering all distinct prepared
+    non-atomic candidates.
+  - Added 5 `ReduceWorkspace` lifecycle contract tests (self-reset, async back-to-back, concurrent
+    streams, PyTorch allocator accounting, repeated CUDA graph replay), `test_cubek_legality`
+    generic layer & static/dynamic tests, `test_fused_reduce_selection` zero-tuning tests, and
+    `test_dynamic_shape_cubek_rule_resolves_per_shape_without_cache_aliasing`.

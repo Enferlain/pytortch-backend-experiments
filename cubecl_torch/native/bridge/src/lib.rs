@@ -516,7 +516,10 @@ fn query_reduce_candidates(
             }
         }
     }
+    let hw = Hardware::from_client(&bridged.client);
+    let cubek_selected = ReduceCandidate::select_by_rule(&hw, &problem);
     Ok(json!({
+        "cubek_selected": cubek_selected,
         "workspace_bytes": {
             "partials": ws_bytes.partials_bytes,
             "partial_indices": ws_bytes.partial_indices_bytes,
@@ -794,6 +797,55 @@ pub unsafe extern "C" fn bridge_reduce_launch(
     })
 }
 
+struct ParsedFused {
+    body: fused::FusedBody,
+    elements: ReduceElements,
+    elems: Vec<ElemType>,
+}
+
+type FusedCache = RwLock<HashMap<String, HashMap<String, Arc<ParsedFused>>>>;
+
+static FUSED_CACHE: OnceLock<FusedCache> = OnceLock::new();
+
+fn parsed_fused(desc_str: &str, layout_str: &str) -> Result<Arc<ParsedFused>, String> {
+    let cache = FUSED_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Some(hit) = cache
+        .read()
+        .expect("fused cache lock poisoned")
+        .get(desc_str)
+        .and_then(|by_layout| by_layout.get(layout_str))
+        .cloned()
+    {
+        return Ok(hit);
+    }
+    let descriptor: Value =
+        serde_json::from_str(desc_str).map_err(|e| format!("descriptor: {e}"))?;
+    let layout: Value = serde_json::from_str(layout_str).map_err(|e| format!("layout: {e}"))?;
+    let body = fused::FusedBody::new(&descriptor, &layout).map_err(|e| e.to_string())?;
+    let elements = fused::elements(&descriptor, &body).map_err(|e| e.to_string())?;
+    let declared = descriptor["buffers"].as_array().ok_or("buffers missing")?;
+    let elems = declared
+        .iter()
+        .map(|b| {
+            cubecl_stage0::replay::elem(b["dtype"].as_str().unwrap_or_default())
+                .map_err(|e| e.to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let entry = Arc::new(ParsedFused {
+        body,
+        elements,
+        elems,
+    });
+    let mut map = cache.write().expect("fused cache lock poisoned");
+    if map.values().map(HashMap::len).sum::<usize>() >= 1024 {
+        map.clear();
+    }
+    map.entry(desc_str.to_owned())
+        .or_default()
+        .insert(layout_str.to_owned(), entry.clone());
+    Ok(entry)
+}
+
 /// Launches a fused prologue+epilogue reduction over `cubek-reduce`'s
 /// `TileOperand` + `DestinationLaunch` seam using opaque `candidate_name`.
 ///
@@ -822,26 +874,16 @@ pub unsafe extern "C" fn bridge_fused_reduce(
     precise_division: i32,
 ) -> i32 {
     guarded(|| {
-        let parse_json = |p: *const c_char, label: &str| -> Result<Value, String> {
-            let s = unsafe { read_cstr(p, label)? };
-            serde_json::from_str(s).map_err(|e| format!("{label}: {e}"))
-        };
-        let descriptor = parse_json(descriptor, "descriptor")?;
-        let layout = parse_json(layout, "layout")?;
+        let desc_str = unsafe { read_cstr(descriptor, "descriptor")? };
+        let layout_str = unsafe { read_cstr(layout, "layout")? };
         let cname = unsafe { read_cstr(candidate_name, "candidate_name")? };
-        let body = fused::FusedBody::new(&descriptor, &layout).map_err(|e| e.to_string())?;
-        let elements = fused::elements(&descriptor, &body).map_err(|e| e.to_string())?;
-        let declared = descriptor["buffers"].as_array().ok_or("buffers missing")?;
-        if declared.len() != count as usize {
-            return Err(format!("{count} buffers for {} declared", declared.len()));
+        let parsed = parsed_fused(desc_str, layout_str)?;
+        if parsed.elems.len() != count as usize {
+            return Err(format!(
+                "{count} buffers for {} declared",
+                parsed.elems.len()
+            ));
         }
-        let elems = declared
-            .iter()
-            .map(|b| {
-                cubecl_stage0::replay::elem(b["dtype"].as_str().unwrap_or_default())
-                    .map_err(|e| e.to_string())
-            })
-            .collect::<Result<Vec<_>, _>>()?;
         let bridged = device(device_index)?;
         let candidate = bridged.candidate(cname)?;
         let has_ws =
@@ -874,7 +916,7 @@ pub unsafe extern "C" fn bridge_fused_reduce(
             |client, handles| {
                 let buffers: Vec<(Handle, ElemType, usize)> = handles[..count]
                     .iter()
-                    .zip(&elems)
+                    .zip(&parsed.elems)
                     .zip(&memory[..count])
                     .map(|((handle, elem), (_, size))| {
                         let len = *size as usize / elem.size();
@@ -886,7 +928,14 @@ pub unsafe extern "C" fn bridge_fused_reduce(
                     partial_indices: handles[count + 1].clone(),
                     arrivals: handles[count + 2].clone(),
                 });
-                fused::launch(client, candidate, body, elements, &buffers, workspace)
+                fused::launch(
+                    client,
+                    candidate,
+                    parsed.body.clone(),
+                    parsed.elements,
+                    &buffers,
+                    workspace,
+                )
             },
         )
     })

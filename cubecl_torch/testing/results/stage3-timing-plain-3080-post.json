@@ -1,0 +1,735 @@
+{
+  "gpu": "3080",
+  "device": "NVIDIA GeForce RTX 3080",
+  "mode": "plain",
+  "workloads": {
+    "plain-float32-64x31": {
+      "dtype": "float32",
+      "shape": [
+        64,
+        31
+      ],
+      "triton": {
+        "ncu": {
+          "status": "ok",
+          "kernel_only_us": 2.624,
+          "launches": [
+            {
+              "us": 2.624,
+              "grid": 64,
+              "block": 64,
+              "regs": 16,
+              "dram_pct": 0.6,
+              "warps_pct": 4.1
+            }
+          ]
+        },
+        "complete": {
+          "status": "ok",
+          "first_call_ms": 608.0,
+          "complete_device_us": 1.391,
+          "cupti_kernel_us": 1.391,
+          "cupti_memset_us": 0.0,
+          "cupti_other_us": 0.0,
+          "kernels_per_call": 1.0,
+          "memsets_per_call": 0.0,
+          "warm_host_us": 122.29
+        }
+      },
+      "cubecl": {
+        "native_default": {
+          "ncu": {
+            "status": "ok",
+            "kernel_only_us": 2.592,
+            "launches": [
+              {
+                "us": 2.592,
+                "grid": 16,
+                "block": 128,
+                "regs": 16,
+                "dram_pct": 0.6,
+                "warps_pct": 8.3
+              }
+            ]
+          },
+          "complete": {
+            "status": "ok",
+            "first_call_ms": 2186.7,
+            "complete_device_us": 1.377,
+            "cupti_kernel_us": 1.377,
+            "cupti_memset_us": 0.0,
+            "cupti_other_us": 0.0,
+            "kernels_per_call": 1.0,
+            "memsets_per_call": 0.0,
+            "warm_host_us": 212.13
+          }
+        },
+        "cubek_rule": {
+          "ncu": {
+            "status": "ok",
+            "kernel_only_us": 2.816,
+            "launches": [
+              {
+                "us": 2.816,
+                "grid": 64,
+                "block": 256,
+                "regs": 24,
+                "dram_pct": 0.6,
+                "warps_pct": 16.4
+              }
+            ]
+          },
+          "complete": {
+            "status": "ok",
+            "first_call_ms": 1485.6,
+            "complete_device_us": 1.622,
+            "cupti_kernel_us": 1.622,
+            "cupti_memset_us": 0.0,
+            "cupti_other_us": 0.0,
+            "kernels_per_call": 1.0,
+            "memsets_per_call": 0.0,
+            "warm_host_us": 261.1
+          }
+        }
+      },
+      "cubek_selected": "cube-staged-reduce planes=8 lane_slots=32"
+    },
+    "plain-float32-7x2049": {
+      "dtype": "float32",
+      "shape": [
+        7,
+        2049
+      ],
+      "triton": {
+        "ncu": {
+          "status": "ok",
+          "kernel_only_us": 2.912,
+          "launches": [
+            {
+              "us": 2.912,
+              "grid": 7,
+              "block": 512,
+              "regs": 21,
+              "dram_pct": 2.9,
+              "warps_pct": 32.0
+            }
+          ]
+        },
+        "complete": {
+          "status": "ok",
+          "first_call_ms": 575.1,
+          "complete_device_us": 1.714,
+          "cupti_kernel_us": 1.714,
+          "cupti_memset_us": 0.0,
+          "cupti_other_us": 0.0,
+          "kernels_per_call": 1.0,
+          "memsets_per_call": 0.0,
+          "warm_host_us": 108.55
+        }
+      },
+      "cubecl": {
+        "native_default": {
+          "ncu": {
+            "status": "ok",
+            "kernel_only_us": 3.808,
+            "launches": [
+              {
+                "us": 3.808,
+                "grid": 7,
+                "block": 256,
+                "regs": 20,
+                "dram_pct": 2.4,
+                "warps_pct": 16.4
+              }
+            ]
+          },
+          "complete": {
+            "status": "ok",
+            "first_call_ms": 1606.3,
+            "complete_device_us": 2.453,
+            "cupti_kernel_us": 2.453,
+            "cupti_memset_us": 0.0,
+            "cupti_other_us": 0.0,
+            "kernels_per_call": 1.0,
+            "memsets_per_call": 0.0,
+            "warm_host_us": 217.44
+          }
+        },
+        "cubek_rule": {
+          "ncu": {
+            "status": "ok",
+            "kernel_only_us": 3.104,
+            "launches": [
+              {
+                "us": 3.104,
+                "grid": 7,
+                "block": 512,
+                "regs": 24,
+                "dram_pct": 2.8,
+                "warps_pct": 32.6
+              }
+            ]
+          },
+          "complete": {
+            "status": "ok",
+            "first_call_ms": 1507.0,
+            "complete_device_us": 1.936,
+            "cupti_kernel_us": 1.936,
+            "cupti_memset_us": 0.0,
+            "cupti_other_us": 0.0,
+            "kernels_per_call": 1.0,
+            "memsets_per_call": 0.0,
+            "warm_host_us": 271.52
+          }
+        }
+      },
+      "cubek_selected": "cube-staged-reduce planes=16 lane_slots=32"
+    },
+    "plain-float32-300x4096": {
+      "dtype": "float32",
+      "shape": [
+        300,
+        4096
+      ],
+      "triton": {
+        "ncu": {
+          "status": "ok",
+          "kernel_only_us": 9.6,
+          "launches": [
+            {
+              "us": 9.6,
+              "grid": 300,
+              "block": 512,
+              "regs": 19,
+              "dram_pct": 69.4,
+              "warps_pct": 83.4
+            }
+          ]
+        },
+        "complete": {
+          "status": "ok",
+          "first_call_ms": 573.3,
+          "complete_device_us": 5.618,
+          "cupti_kernel_us": 5.618,
+          "cupti_memset_us": 0.0,
+          "cupti_other_us": 0.0,
+          "kernels_per_call": 1.0,
+          "memsets_per_call": 0.0,
+          "warm_host_us": 91.81
+        }
+      },
+      "cubecl": {
+        "native_default": {
+          "ncu": {
+            "status": "ok",
+            "kernel_only_us": 10.656,
+            "launches": [
+              {
+                "us": 10.656,
+                "grid": 300,
+                "block": 256,
+                "regs": 19,
+                "dram_pct": 64.0,
+                "warps_pct": 68.8
+              }
+            ]
+          },
+          "complete": {
+            "status": "ok",
+            "first_call_ms": 1612.4,
+            "complete_device_us": 5.08,
+            "cupti_kernel_us": 5.08,
+            "cupti_memset_us": 0.0,
+            "cupti_other_us": 0.0,
+            "kernels_per_call": 1.0,
+            "memsets_per_call": 0.0,
+            "warm_host_us": 227.3
+          }
+        },
+        "cubek_rule": {
+          "ncu": {
+            "status": "ok",
+            "kernel_only_us": 10.112,
+            "launches": [
+              {
+                "us": 10.112,
+                "grid": 300,
+                "block": 512,
+                "regs": 24,
+                "dram_pct": 68.3,
+                "warps_pct": 84.5
+              }
+            ]
+          },
+          "complete": {
+            "status": "ok",
+            "first_call_ms": 1492.1,
+            "complete_device_us": 4.851,
+            "cupti_kernel_us": 4.851,
+            "cupti_memset_us": 0.0,
+            "cupti_other_us": 0.0,
+            "kernels_per_call": 1.0,
+            "memsets_per_call": 0.0,
+            "warm_host_us": 294.22
+          }
+        }
+      },
+      "cubek_selected": "cube-staged-reduce planes=16 lane_slots=32"
+    },
+    "plain-float32-2048x4099": {
+      "dtype": "float32",
+      "shape": [
+        2048,
+        4099
+      ],
+      "triton": {
+        "ncu": {
+          "status": "ok",
+          "kernel_only_us": 49.472,
+          "launches": [
+            {
+              "us": 49.472,
+              "grid": 2048,
+              "block": 512,
+              "regs": 22,
+              "dram_pct": 91.9,
+              "warps_pct": 94.7
+            }
+          ]
+        },
+        "complete": {
+          "status": "ok",
+          "first_call_ms": 583.6,
+          "complete_device_us": 48.471,
+          "cupti_kernel_us": 48.471,
+          "cupti_memset_us": 0.0,
+          "cupti_other_us": 0.0,
+          "kernels_per_call": 1.0,
+          "memsets_per_call": 0.0,
+          "warm_host_us": 107.88
+        }
+      },
+      "cubecl": {
+        "native_default": {
+          "ncu": {
+            "status": "ok",
+            "kernel_only_us": 50.912,
+            "launches": [
+              {
+                "us": 50.912,
+                "grid": 2048,
+                "block": 256,
+                "regs": 20,
+                "dram_pct": 90.2,
+                "warps_pct": 95.3
+              }
+            ]
+          },
+          "complete": {
+            "status": "ok",
+            "first_call_ms": 1751.3,
+            "complete_device_us": 49.662,
+            "cupti_kernel_us": 49.662,
+            "cupti_memset_us": 0.0,
+            "cupti_other_us": 0.0,
+            "kernels_per_call": 1.0,
+            "memsets_per_call": 0.0,
+            "warm_host_us": 215.62
+          }
+        },
+        "cubek_rule": {
+          "ncu": {
+            "status": "ok",
+            "kernel_only_us": 50.464,
+            "launches": [
+              {
+                "us": 50.464,
+                "grid": 2048,
+                "block": 512,
+                "regs": 26,
+                "dram_pct": 91.3,
+                "warps_pct": 94.9
+              }
+            ]
+          },
+          "complete": {
+            "status": "ok",
+            "first_call_ms": 1499.6,
+            "complete_device_us": 48.88,
+            "cupti_kernel_us": 48.88,
+            "cupti_memset_us": 0.0,
+            "cupti_other_us": 0.0,
+            "kernels_per_call": 1.0,
+            "memsets_per_call": 0.0,
+            "warm_host_us": 293.38
+          }
+        }
+      },
+      "cubek_selected": "cube-staged-reduce planes=16 lane_slots=32"
+    },
+    "plain-float32-2048x8192": {
+      "dtype": "float32",
+      "shape": [
+        2048,
+        8192
+      ],
+      "triton": {
+        "ncu": {
+          "status": "ok",
+          "kernel_only_us": 95.232,
+          "launches": [
+            {
+              "us": 95.232,
+              "grid": 2048,
+              "block": 512,
+              "regs": 25,
+              "dram_pct": 95.4,
+              "warps_pct": 95.1
+            }
+          ]
+        },
+        "complete": {
+          "status": "ok",
+          "first_call_ms": 604.5,
+          "complete_device_us": 94.069,
+          "cupti_kernel_us": 94.069,
+          "cupti_memset_us": 0.0,
+          "cupti_other_us": 0.0,
+          "kernels_per_call": 1.0,
+          "memsets_per_call": 0.0,
+          "warm_host_us": 132.12
+        }
+      },
+      "cubecl": {
+        "native_default": {
+          "ncu": {
+            "status": "ok",
+            "kernel_only_us": 97.12,
+            "launches": [
+              {
+                "us": 97.12,
+                "grid": 2048,
+                "block": 512,
+                "regs": 19,
+                "dram_pct": 93.9,
+                "warps_pct": 96.6
+              }
+            ]
+          },
+          "complete": {
+            "status": "ok",
+            "first_call_ms": 1910.3,
+            "complete_device_us": 95.74,
+            "cupti_kernel_us": 95.74,
+            "cupti_memset_us": 0.0,
+            "cupti_other_us": 0.0,
+            "kernels_per_call": 1.0,
+            "memsets_per_call": 0.0,
+            "warm_host_us": 256.59
+          }
+        },
+        "cubek_rule": {
+          "ncu": {
+            "status": "ok",
+            "kernel_only_us": 96.256,
+            "launches": [
+              {
+                "us": 96.256,
+                "grid": 2048,
+                "block": 512,
+                "regs": 30,
+                "dram_pct": 94.8,
+                "warps_pct": 96.3
+              }
+            ]
+          },
+          "complete": {
+            "status": "ok",
+            "first_call_ms": 1490.1,
+            "complete_device_us": 94.921,
+            "cupti_kernel_us": 94.921,
+            "cupti_memset_us": 0.0,
+            "cupti_other_us": 0.0,
+            "kernels_per_call": 1.0,
+            "memsets_per_call": 0.0,
+            "warm_host_us": 262.32
+          }
+        }
+      },
+      "cubek_selected": "cube-staged-reduce planes=16 lane_slots=32"
+    },
+    "plain-float32-256x32768": {
+      "dtype": "float32",
+      "shape": [
+        256,
+        32768
+      ],
+      "triton": {
+        "ncu": {
+          "status": "ok",
+          "kernel_only_us": 49.248,
+          "launches": [
+            {
+              "us": 49.248,
+              "grid": 256,
+              "block": 512,
+              "regs": 40,
+              "dram_pct": 92.2,
+              "warps_pct": 88.5
+            }
+          ]
+        },
+        "complete": {
+          "status": "ok",
+          "first_call_ms": 571.6,
+          "complete_device_us": 48.361,
+          "cupti_kernel_us": 48.361,
+          "cupti_memset_us": 0.0,
+          "cupti_other_us": 0.0,
+          "kernels_per_call": 1.0,
+          "memsets_per_call": 0.0,
+          "warm_host_us": 137.03
+        }
+      },
+      "cubecl": {
+        "native_default": {
+          "ncu": {
+            "status": "ok",
+            "kernel_only_us": 50.88,
+            "launches": [
+              {
+                "us": 50.88,
+                "grid": 256,
+                "block": 256,
+                "regs": 34,
+                "dram_pct": 90.0,
+                "warps_pct": 61.0
+              }
+            ]
+          },
+          "complete": {
+            "status": "ok",
+            "first_call_ms": 1718.7,
+            "complete_device_us": 49.455,
+            "cupti_kernel_us": 49.455,
+            "cupti_memset_us": 0.0,
+            "cupti_other_us": 0.0,
+            "kernels_per_call": 1.0,
+            "memsets_per_call": 0.0,
+            "warm_host_us": 236.27
+          }
+        },
+        "cubek_rule": {
+          "ncu": {
+            "status": "ok",
+            "kernel_only_us": 51.584,
+            "launches": [
+              {
+                "us": 51.584,
+                "grid": 256,
+                "block": 512,
+                "regs": 75,
+                "dram_pct": 88.9,
+                "warps_pct": 33.2
+              }
+            ]
+          },
+          "complete": {
+            "status": "ok",
+            "first_call_ms": 1480.9,
+            "complete_device_us": 49.671,
+            "cupti_kernel_us": 49.671,
+            "cupti_memset_us": 0.0,
+            "cupti_other_us": 0.0,
+            "kernels_per_call": 1.0,
+            "memsets_per_call": 0.0,
+            "warm_host_us": 262.05
+          }
+        }
+      },
+      "cubek_selected": "cube-staged-reduce planes=16 lane_slots=32"
+    },
+    "plain-bfloat16-300x4096": {
+      "dtype": "bfloat16",
+      "shape": [
+        300,
+        4096
+      ],
+      "triton": {
+        "ncu": {
+          "status": "ok",
+          "kernel_only_us": 6.368,
+          "launches": [
+            {
+              "us": 6.368,
+              "grid": 300,
+              "block": 512,
+              "regs": 17,
+              "dram_pct": 52.5,
+              "warps_pct": 86.8
+            }
+          ]
+        },
+        "complete": {
+          "status": "ok",
+          "first_call_ms": 594.9,
+          "complete_device_us": 3.372,
+          "cupti_kernel_us": 3.372,
+          "cupti_memset_us": 0.0,
+          "cupti_other_us": 0.0,
+          "kernels_per_call": 1.0,
+          "memsets_per_call": 0.0,
+          "warm_host_us": 98.24
+        }
+      },
+      "cubecl": {
+        "native_default": {
+          "ncu": {
+            "status": "ok",
+            "kernel_only_us": 6.624,
+            "launches": [
+              {
+                "us": 6.624,
+                "grid": 300,
+                "block": 128,
+                "regs": 16,
+                "dram_pct": 50.6,
+                "warps_pct": 34.4
+              }
+            ]
+          },
+          "complete": {
+            "status": "ok",
+            "first_call_ms": 3226.3,
+            "complete_device_us": 3.276,
+            "cupti_kernel_us": 3.276,
+            "cupti_memset_us": 0.0,
+            "cupti_other_us": 0.0,
+            "kernels_per_call": 1.0,
+            "memsets_per_call": 0.0,
+            "warm_host_us": 321.31
+          }
+        },
+        "cubek_rule": {
+          "ncu": {
+            "status": "ok",
+            "kernel_only_us": 6.496,
+            "launches": [
+              {
+                "us": 6.496,
+                "grid": 300,
+                "block": 512,
+                "regs": 24,
+                "dram_pct": 51.4,
+                "warps_pct": 87.7
+              }
+            ]
+          },
+          "complete": {
+            "status": "ok",
+            "first_call_ms": 1519.6,
+            "complete_device_us": 3.837,
+            "cupti_kernel_us": 3.837,
+            "cupti_memset_us": 0.0,
+            "cupti_other_us": 0.0,
+            "kernels_per_call": 1.0,
+            "memsets_per_call": 0.0,
+            "warm_host_us": 299.4
+          }
+        }
+      },
+      "cubek_selected": "cube-staged-reduce planes=16 lane_slots=32"
+    },
+    "plain-bfloat16-2048x8192": {
+      "dtype": "bfloat16",
+      "shape": [
+        2048,
+        8192
+      ],
+      "triton": {
+        "ncu": {
+          "status": "ok",
+          "kernel_only_us": 49.088,
+          "launches": [
+            {
+              "us": 49.088,
+              "grid": 2048,
+              "block": 512,
+              "regs": 20,
+              "dram_pct": 92.5,
+              "warps_pct": 94.3
+            }
+          ]
+        },
+        "complete": {
+          "status": "ok",
+          "first_call_ms": 585.5,
+          "complete_device_us": 48.141,
+          "cupti_kernel_us": 48.141,
+          "cupti_memset_us": 0.0,
+          "cupti_other_us": 0.0,
+          "kernels_per_call": 1.0,
+          "memsets_per_call": 0.0,
+          "warm_host_us": 91.35
+        }
+      },
+      "cubecl": {
+        "native_default": {
+          "ncu": {
+            "status": "ok",
+            "kernel_only_us": 50.208,
+            "launches": [
+              {
+                "us": 50.208,
+                "grid": 2048,
+                "block": 128,
+                "regs": 20,
+                "dram_pct": 91.3,
+                "warps_pct": 89.8
+              }
+            ]
+          },
+          "complete": {
+            "status": "ok",
+            "first_call_ms": 4245.5,
+            "complete_device_us": 48.744,
+            "cupti_kernel_us": 48.744,
+            "cupti_memset_us": 0.0,
+            "cupti_other_us": 0.0,
+            "kernels_per_call": 1.0,
+            "memsets_per_call": 0.0,
+            "warm_host_us": 319.14
+          }
+        },
+        "cubek_rule": {
+          "ncu": {
+            "status": "ok",
+            "kernel_only_us": 50.016,
+            "launches": [
+              {
+                "us": 50.016,
+                "grid": 2048,
+                "block": 512,
+                "regs": 26,
+                "dram_pct": 91.8,
+                "warps_pct": 94.7
+              }
+            ]
+          },
+          "complete": {
+            "status": "ok",
+            "first_call_ms": 1581.9,
+            "complete_device_us": 48.769,
+            "cupti_kernel_us": 48.769,
+            "cupti_memset_us": 0.0,
+            "cupti_other_us": 0.0,
+            "kernels_per_call": 1.0,
+            "memsets_per_call": 0.0,
+            "warm_host_us": 287.71
+          }
+        }
+      },
+      "cubek_selected": "cube-staged-reduce planes=16 lane_slots=32"
+    }
+  }
+}

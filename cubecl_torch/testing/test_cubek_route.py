@@ -33,14 +33,16 @@ from cubecl_torch.inductor import tuning
 from cubecl_torch.testing.cubek_band import pin
 from cubecl_torch.testing.welford_band import plan_label
 
-# First check that default selection admits NO unqualified tile-stack candidates.
+# First check that default Stage 3 selection chooses CubeK's ``select.rs`` rule
+# candidate with zero runtime tuning.
 x0 = torch.randn(64, 1024, device="cuda")
 f0 = torch.compile(lambda t: t.sum(-1), backend=ci.compile_backend, dynamic=False)
 y0 = f0(x0)
 torch.cuda.synchronize()
 (k0,) = [k for k in tuning.CACHE.values() if k.semantic["schema"] == 3]
 default_selected = sorted({plan_label(p) for p in k0.selections.values()})
-assert not any(s.startswith("cubek_") for s in default_selected), default_selected
+info0 = bridge.reduce_candidates(0, (64, 1024), (1024, 1), (64, 1), (1, 1), 1, "float32", "float32", "float32")
+assert default_selected == [f"cubek_reduce/{info0['cubek_selected']}"], (default_selected, info0["cubek_selected"])
 
 # Discover one representative applicable non-atomic candidate per routine prefix.
 info = bridge.reduce_candidates(0, (300, 4096), (4096, 1), (300, 1), (1, 1), 1, "float32", "float32", "float32")

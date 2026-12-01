@@ -7,6 +7,7 @@ from cubecl_torch.compiler.final_plan import semantic_reason
 from cubecl_torch.compiler.indexing import evaluate
 from cubecl_torch.compiler.plan import (
     CUBEK_REDUCE,
+    CUBEK_RULE,
     FUSED_REDUCE,
     PhysicalCandidate,
     catalog,
@@ -40,9 +41,8 @@ ATOMIC_HOLD_OUT_REASON = (
     "atomic floating-point reductions held out until determinism, "
     "initialization and epilogue contracts are established"
 )
-STAGE2_UNQUALIFIED_REASON = (
-    "tile-stack cubek-reduce candidate pending Stage 3 numerical and "
-    "performance qualification"
+CUBEK_UNQUALIFIED_REASON = (
+    "tile-stack cubek-reduce candidate outside Stage 3 qualified scope"
 )
 
 
@@ -429,11 +429,29 @@ def cubek_qualification_reason(plan, semantic, scalars):
     """Numerical and performance qualification gate for CubeK's tile-stack
     reduce candidates (``CUBEK_REDUCE`` and ``FUSED_REDUCE``).
 
-    Stage 2 establishes structural and semantic lowering correctness only; new
-    tile-stack candidates remain held out of default admission until Stage 3
-    qualification against Triton's accuracy and speed band completes.
+    Stage 3 qualified CubeK's non-atomic tile-stack reductions under CubeK's
+    own zero-tuning selection rule (``select.rs``) on both RTX 3080 and
+    RTX 3090 across float32, float16, and bfloat16 (20/20 plain ``row_sum``
+    and 6/6 fused RMSNorm ``weight_gradient`` accuracy cases passing; 1.01x-
+    1.08x Triton kernel-only and 0.84x-1.17x complete-device time, 0.0 us
+    workspace memset). Atomic reductions remain held out in
+    ``_evaluate_cubek_entries``.
     """
-    return STAGE2_UNQUALIFIED_REASON
+    if plan.strategy not in (CUBEK_REDUCE, FUSED_REDUCE):
+        return CUBEK_UNQUALIFIED_REASON
+    if semantic.get("schema") != 3:
+        return CUBEK_UNQUALIFIED_REASON
+    reductions = [
+        op for op in semantic["ops"] if op["op"] in ("reduction", "reduction_component")
+    ]
+    if (
+        len(reductions) != 1
+        or reductions[0]["op"] != "reduction"
+        or reductions[0].get("reduction_type") != "sum"
+        or reductions[0].get("accumulator_dtype") != "float32"
+    ):
+        return CUBEK_UNQUALIFIED_REASON
+    return None
 
 
 def _cubek_device(tensors, target):
@@ -445,15 +463,24 @@ def _cubek_device(tensors, target):
     return None
 
 
-def _evaluate_cubek_entries(strategy, entries, semantic, scalars):
+def _evaluate_cubek_entries(
+    strategy, entries, semantic, scalars, *, selected=None, dynamic=False
+):
     """Applies generic physical-applicability, atomic-policy, deduplication,
-    and qualification layers to CubeK's ``ReduceCandidate`` query entries.
+    qualification, and CubeK zero-tuning rule selection layers to CubeK's
+    ``ReduceCandidate`` query entries.
 
     Adding a new upstream CubeK physical routine requires no changes here:
-    each candidate is identified by its opaque ``entry["name"]``.
+    each candidate is identified by its opaque ``entry["name"]`` and selected
+    via CubeK's own ``select.rs`` rule (``selected``). For dynamic-shape
+    ``CUBEK_REDUCE`` kernels, ``CUBEK_RULE`` is admitted so each launch
+    resolves ``select.rs`` for its actual runtime geometry instead of caching
+    a shape-specific candidate in ``AutotunedKernel._legality``.
     """
-    accepted, rejected = [], []
+    qualified = []
+    rejected = []
     seen_groups = {}
+    selected_group = None
     for entry in entries:
         plan = PhysicalCandidate(strategy, candidate=entry["name"])
         if not entry.get("applicable", False):
@@ -463,16 +490,64 @@ def _evaluate_cubek_entries(strategy, entries, semantic, scalars):
         else:
             group = entry.get("prepared_group")
             if group is not None and group in seen_groups:
+                if entry["name"] == selected:
+                    selected_group = group
                 reason = f"duplicate prepared kernel of {seen_groups[group]}"
             else:
                 if group is not None:
                     seen_groups[group] = entry["name"]
+                if entry["name"] == selected:
+                    selected_group = group
                 reason = cubek_qualification_reason(plan, semantic, scalars)
         if reason is not None:
             rejected.append({"plan": plan.to_dict(), "reason": reason})
         else:
-            accepted.append(plan)
-    return accepted, rejected
+            qualified.append((entry, plan))
+
+    if not qualified:
+        return [], rejected
+
+    if selected is None:
+        # Callers that supply entries without a ``cubek_selected`` rule pick
+        # (e.g. unit tests over raw candidate tables) retain all qualified
+        # distinct non-atomic entries.
+        return [plan for _, plan in qualified], rejected
+
+    chosen = None
+    for entry, plan in qualified:
+        if entry["name"] == selected or (
+            selected_group is not None and entry.get("prepared_group") == selected_group
+        ):
+            chosen = plan
+            break
+    if chosen is None:
+        for _, plan in qualified:
+            rejected.append(
+                {
+                    "plan": plan.to_dict(),
+                    "reason": f"cubek-reduce selected {selected!r} which was not qualified",
+                }
+            )
+        return [], rejected
+
+    admitted = (
+        PhysicalCandidate(strategy, candidate=CUBEK_RULE)
+        if dynamic and strategy == CUBEK_REDUCE
+        else chosen
+    )
+    for _, plan in qualified:
+        if plan != chosen:
+            rejected.append(
+                {
+                    "plan": plan.to_dict(),
+                    "reason": f"not selected by cubek-reduce rule (selected {chosen.candidate})",
+                }
+            )
+    return [admitted], rejected
+
+
+def _is_static_reduction(semantic):
+    return all(semantic[k]["op"] == "constant" for k in ("outer", "reduction_extent"))
 
 
 def cubek_candidates(
@@ -480,13 +555,15 @@ def cubek_candidates(
 ):
     """Queries CubeK generically for ``CUBEK_REDUCE`` and ``FUSED_REDUCE``
     candidates, preserving separation between semantic admission, CubeK
-    physical applicability, atomic policy, and qualification."""
+    physical applicability, atomic policy, qualification, and CubeK's own
+    zero-tuning selection rule."""
     if semantic.get("schema") != 3:
         return [], []
     from cubecl_torch.runtime import bridge
 
     accepted, rejected = [], []
     device = _cubek_device(tensors, target)
+    dynamic = not _is_static_reduction(semantic)
 
     # 1. Plain stored-input / stored-output CubeK reduce.
     if reduction_context is not None:
@@ -528,13 +605,27 @@ def cubek_candidates(
                     has_epilogue=False,
                 )
                 acc, rej = _evaluate_cubek_entries(
-                    CUBEK_REDUCE, info["candidates"], semantic, scalars
+                    CUBEK_REDUCE,
+                    info["candidates"],
+                    semantic,
+                    scalars,
+                    selected=info.get("cubek_selected"),
+                    dynamic=dynamic,
                 )
                 accepted.extend(acc)
                 rejected.extend(rej)
 
     # 2. Fused prologue+epilogue CubeK reduce (TileOperand + DestinationLaunch).
-    if reduction_context is not None:
+    if accepted:
+        rejected.append(
+            {
+                "plan": PhysicalCandidate(
+                    FUSED_REDUCE, candidate="<semantic>"
+                ).to_dict(),
+                "reason": "covered by plain cubek_reduce",
+            }
+        )
+    elif reduction_context is not None:
         rejected.append(
             {
                 "plan": PhysicalCandidate(
@@ -557,7 +648,12 @@ def cubek_candidates(
         elif device is not None:
             info = bridge.fused_reduce_candidates(device, semantic, agreed)
             acc, rej = _evaluate_cubek_entries(
-                FUSED_REDUCE, info["candidates"], semantic, scalars
+                FUSED_REDUCE,
+                info["candidates"],
+                semantic,
+                scalars,
+                selected=info.get("cubek_selected"),
+                dynamic=False,
             )
             accepted.extend(acc)
             rejected.extend(rej)
@@ -819,8 +915,19 @@ def candidates(
             reduction_context=reduction_context,
             layouts=layouts,
         )
-        accepted.extend(cubek_acc)
         rejected.extend(cubek_rej)
+        if cubek_acc:
+            # Offline-qualified CubeK rule supersedes legacy native reduction
+            # plans so first-use selection takes the zero-tuning path
+            # (len(accepted) == 1) without runtime autotuning or verification.
+            rejected.extend(
+                {
+                    "plan": p.to_dict(),
+                    "reason": "superseded by qualified cubek-reduce rule",
+                }
+                for p in accepted
+            )
+            return cubek_acc, rejected
     if semantic["schema"] == 3:
         # Selection policy, before the Welford lanes so short rows keep theirs.
         for p in [p for p in accepted if wide_plan_reason(p, semantic, scalars)]:

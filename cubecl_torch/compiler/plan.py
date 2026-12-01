@@ -168,6 +168,10 @@ def welford_catalog():
 
 CUBEK_REDUCE = "cubek_reduce"
 FUSED_REDUCE = "cubek_fused_reduce"
+# Opaque sentinel candidate for dynamic-shape ``CUBEK_REDUCE`` kernels:
+# resolved per runtime geometry through CubeK's own ``select.rs`` rule so the
+# legality/selection cache never aliases a shape-specific routine across shapes.
+CUBEK_RULE = "cubek_rule"
 BRIDGED_STRATEGIES = frozenset({CUBEK_REDUCE, FUSED_REDUCE})
 
 

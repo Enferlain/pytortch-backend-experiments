@@ -41,11 +41,17 @@ pub struct FusedBody {
     epilogue_buffers: Vec<(usize, bool)>,
     /// Output dimensions, outermost first, as Inductor's `xindex` decomposes.
     outer: Vec<usize>,
-    /// The input: the output dimensions then the reduction's, with strides.
+    /// Canonical physical input layout (unit dims first, then non-unit dims by
+    /// descending stride so the contiguous stride-1 axis is innermost for
+    /// CubeK's tile vectorization).
     input_shape: Vec<usize>,
     input_strides: Vec<usize>,
-    /// The output: the output dimensions then a unit dimension, dense in the
-    /// input's memory order.
+    /// Position of the reduction axis inside `input_shape`.
+    reduce_axis: usize,
+    /// Positions of Inductor's `outer` axes inside `input_shape`, in `outer`
+    /// order.
+    outer_axes: Vec<usize>,
+    /// Dense row-major output strides for `output_shape()` (unit at `reduce_axis`).
     output_strides: Vec<usize>,
 }
 
@@ -188,25 +194,35 @@ impl FusedBody {
         let ([extent], [step]) = (&reduction_dims[..], &reduction_strides[..]) else {
             return Err("fused reduce: one reduction dimension".into());
         };
-        let input_shape: Vec<usize> = outer.iter().copied().chain([*extent]).collect();
-        let input_strides: Vec<usize> = outer_strides.iter().copied().chain([*step]).collect();
+        let raw_shape: Vec<usize> = outer.iter().copied().chain([*extent]).collect();
+        let raw_strides: Vec<usize> = outer_strides.iter().copied().chain([*step]).collect();
         // Decoding an offset needs dimensions that don't overlap in memory.
-        let mut order: Vec<usize> = (0..input_shape.len()).collect();
-        order.sort_by_key(|&a| input_strides[a]);
+        let mut asc: Vec<usize> = (0..raw_shape.len()).collect();
+        asc.sort_by_key(|&a| raw_strides[a]);
         let mut span = 1;
-        for &a in &order {
-            if input_shape[a] > 1 && input_strides[a] < span {
+        for &a in &asc {
+            if raw_shape[a] > 1 && raw_strides[a] < span {
                 return Err("fused reduce: the layout's dimensions overlap".into());
             }
-            span = span.max(input_strides[a] * input_shape[a]);
+            span = span.max(raw_strides[a] * raw_shape[a]);
         }
-        let mut output_strides = vec![0; input_shape.len()];
-        let mut size = 1;
-        for &a in order.iter().filter(|&&a| a != input_shape.len() - 1) {
-            output_strides[a] = size;
-            size *= input_shape[a];
+        // Order physical axes so non-unit axes run coarsest-stride-first with
+        // the stride-1 axis innermost (last), matching CubeK's
+        // `ReduceRoutineProblem::stated` vectorization contract for both row
+        // and strided column reductions.
+        let mut perm: Vec<usize> = (0..raw_shape.len()).collect();
+        perm.sort_by_key(|&a| (raw_shape[a] > 1, std::cmp::Reverse(raw_strides[a]), a));
+        let input_shape: Vec<usize> = perm.iter().map(|&a| raw_shape[a]).collect();
+        let input_strides: Vec<usize> = perm.iter().map(|&a| raw_strides[a]).collect();
+        let mut inv = vec![0usize; raw_shape.len()];
+        for (new_pos, &orig) in perm.iter().enumerate() {
+            inv[orig] = new_pos;
         }
-        *output_strides.last_mut().unwrap() = size;
+        let reduce_axis = inv[outer.len()];
+        let outer_axes: Vec<usize> = (0..outer.len()).map(|i| inv[i]).collect();
+        let mut out_shape = input_shape.clone();
+        out_shape[reduce_axis] = 1;
+        let output_strides = Geometry::row_major(&out_shape).strides().to_vec();
         Ok(Self {
             prologue: Value::Array(replay::bind_reduction(&prologue, 0)).to_string(),
             epilogue: Value::Array(replay::bind_reduction(&epilogue, 0)).to_string(),
@@ -218,6 +234,8 @@ impl FusedBody {
             outer,
             input_shape,
             input_strides,
+            reduce_axis,
+            outer_axes,
             output_strides,
         })
     }
@@ -227,8 +245,8 @@ impl FusedBody {
     }
 
     pub fn output_layout(&self) -> (Vec<usize>, Vec<usize>) {
-        let mut shape = self.outer.clone();
-        shape.push(1);
+        let mut shape = self.input_shape.clone();
+        shape[self.reduce_axis] = 1;
         (shape, self.output_strides.clone())
     }
 
@@ -249,26 +267,24 @@ impl FusedBody {
     }
 
     pub fn axis(&self) -> usize {
-        self.input_shape.len() - 1
+        self.reduce_axis
     }
 
     fn read_mapping(&self) -> CoordMapping {
-        let rank = self.outer.len();
         CoordMapping {
             shape: self.input_shape.clone(),
             strides: self.input_strides.clone(),
-            linear_axes: (0..rank).collect(),
-            scalar_axes: vec![Some(rank)],
+            linear_axes: self.outer_axes.clone(),
+            scalar_axes: vec![Some(self.reduce_axis)],
         }
     }
 
     fn write_mapping(&self) -> CoordMapping {
-        let rank = self.outer.len();
         let (shape, strides) = self.output_layout();
         CoordMapping {
             shape,
             strides,
-            linear_axes: (0..rank).collect(),
+            linear_axes: self.outer_axes.clone(),
             scalar_axes: vec![None],
         }
     }

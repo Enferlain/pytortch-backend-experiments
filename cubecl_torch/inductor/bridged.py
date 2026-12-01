@@ -17,6 +17,7 @@ from types import SimpleNamespace
 import torch
 
 from cubecl_torch.compiler.indexing import evaluate
+from cubecl_torch.compiler.plan import CUBEK_RULE
 from cubecl_torch.inductor.legality import bridged_rows
 from cubecl_torch.runtime import bridge
 from cubecl_torch.runtime.launch import LaunchContractError
@@ -68,16 +69,54 @@ class BridgedKernel:
     def geometry(self, scalars):
         return self.contract.geometry(scalars)
 
+    def _resolve_candidate(self, tensors, rows, cols):
+        """Resolves the concrete CubeK opaque candidate name for this launch.
+
+        Static bridged plans carry their concrete candidate name directly.
+        Dynamic bridged plans (``CUBEK_RULE``) query CubeK's own ``select.rs``
+        rule for the actual runtime ``(rows, cols)`` via the LRU-cached
+        ``bridge.reduce_candidates`` so different dynamic shapes never share a
+        stale geometry-specific routine.
+        """
+        if self._candidate != CUBEK_RULE:
+            return self._candidate
+        inp = tensors[self._input]
+        out = tensors[self._output]
+        info = bridge.reduce_candidates(
+            inp.get_device(),
+            (rows, cols),
+            (cols, 1),
+            (rows, 1),
+            (1, 1),
+            1,
+            inp.dtype,
+            "float32",
+            out.dtype,
+            has_epilogue=False,
+        )
+        cname = info.get("cubek_selected")
+        if cname is None:
+            return None
+        entry = next((c for c in info["candidates"] if c["name"] == cname), None)
+        if entry is None or not entry["applicable"] or entry["is_atomic"]:
+            return None
+        return cname
+
     def _launch(self, scalars, tensors):
         rows = evaluate(self._outer, scalars)
         if rows:
             cols = evaluate(self._extent, scalars)
+            cname = self._resolve_candidate(tensors, rows, cols)
+            if cname is None:
+                raise bridge.BridgeError(
+                    f"no qualified non-atomic CubeK candidate for ({rows}, {cols})"
+                )
             bridge.sum_rows_unchecked(
                 tensors[self._input],
                 tensors[self._output],
                 rows,
                 cols,
-                self._candidate,
+                cname,
                 **self._options,
             )
         return rows
@@ -224,6 +263,19 @@ class FusedKernel(BridgedKernel):
         if reason is not None:
             raise ValueError(reason)
         self._candidate = plan.candidate
+        import json
+
+        declared = tuple(b["dtype"] for b in semantic["buffers"])
+        sem_json = json.dumps(semantic, sort_keys=True, separators=(",", ":"))
+        lay_json = json.dumps(self._layout, sort_keys=True, separators=(",", ":"))
+        self._prepared_bridge = (
+            declared,
+            sem_json,
+            lay_json,
+            sem_json.encode(),
+            lay_json.encode(),
+            self._candidate.encode(),
+        )
         self._numerics = {
             "contraction": numerics.fp_contract,
             "exact_division": numerics.exact_division,
@@ -242,6 +294,7 @@ class FusedKernel(BridgedKernel):
                 self._layout,
                 tensors,
                 self._candidate,
+                _prepared=self._prepared_bridge,
                 **self._numerics,
             )
         return rows

@@ -244,12 +244,24 @@ def test_direct_calls_check_the_runtime_facts():
 
 REFUSAL = """
 import glob, os
+from cubecl_torch.compiler.plan import CUBEK_REDUCE, PhysicalCandidate
 from cubecl_torch.inductor import legality
 from cubecl_torch.runtime import bridge
-legality.cubek_qualification_reason = lambda plan, *a: None
 info = bridge.reduce_candidates(0, (64, 4096), (4096, 1), (64, 1), (1, 1), 1, "float32", "float32", "float32")
 applicable = [c["name"] for c in info["candidates"] if c["applicable"] and not c["is_atomic"]]
 first_name = applicable[0]
+second_name = next(n for n in applicable[1:] if n != first_name)
+orig_candidates = tuning.candidates
+def offer_both(semantic, scalars, tensors, target, **kw):
+    accepted, rejected = orig_candidates(semantic, scalars, tensors, target, **kw)
+    baseline = PhysicalCandidate("shared_tree_reduction_baseline")
+    extras = [
+        baseline,
+        PhysicalCandidate(CUBEK_REDUCE, candidate=first_name),
+        PhysicalCandidate(CUBEK_REDUCE, candidate=second_name),
+    ]
+    return extras, rejected
+tuning.candidates = offer_both
 unchecked = bridge.sum_rows_unchecked
 def refusing(*args, **kw):
     if args[4] == first_name:
@@ -289,3 +301,71 @@ def test_cubek_refusal_excludes_the_candidate(tmp_path):
     assert result["refused"] == [result["expected_refused"]]
     assert result["reasons"] == ["CubeK refused: injected refusal"]
     assert result["timed_count"] >= 1
+
+
+DYNAMIC_RULE = """
+from cubecl_torch.compiler.plan import CUBEK_REDUCE
+from cubecl_torch.inductor import tuning
+from cubecl_torch.runtime import bridge
+from cubecl_torch.testing.fixtures import captured
+
+launched = []
+orig_sum = bridge.sum_rows_unchecked
+def spy(*args, **kw):
+    launched.append((args[2], args[3], args[4]))
+    return orig_sum(*args, **kw)
+bridge.sum_rows_unchecked = spy
+
+# One single dynamic AutotunedKernel reused across shapes that have distinct
+# CubeK select.rs picks (including workspace-backed hypercube) and unaligned
+# inputs that must fall back to native plans.
+kernel = tuning.compile_kernel(captured("row_sum-float32"), 0)
+shapes = [(64, 31), (64, 32), (2048, 8192), (2, 16384)]
+ok = []
+for rows, cols in shapes:
+    x = torch.randn(rows, cols, device="cuda")
+    y = torch.empty(rows, device="cuda")
+    kernel((cols, rows), x, y)
+    torch.cuda.synchronize()
+    ok.append(bool(torch.allclose(y, x.sum(-1), rtol=1e-4, atol=1e-4)))
+
+selected_candidates = sorted({
+    p.candidate for p in kernel.selections.values() if p.strategy == CUBEK_REDUCE
+})
+
+# Unaligned dynamic input on the SAME AutotunedKernel must NOT reuse the
+# bridged cache entry.
+raw = torch.randn(64 * 128 + 1, device="cuda")
+unaligned = raw[1:].view(64, 128)
+y_unaligned = torch.empty(64, device="cuda")
+before_unaligned = len(launched)
+kernel((128, 64), unaligned, y_unaligned)
+torch.cuda.synchronize()
+unaligned_bridged = len(launched) - before_unaligned
+unaligned_ok = bool(torch.allclose(y_unaligned, unaligned.sum(-1), rtol=1e-4, atol=1e-4))
+
+print(json.dumps({
+    "ok": ok,
+    "launched": launched,
+    "selected_candidates": selected_candidates,
+    "unaligned_ok": unaligned_ok,
+    "unaligned_bridged": unaligned_bridged,
+}))
+"""
+
+
+def test_dynamic_shape_cubek_rule_resolves_per_shape_without_cache_aliasing(tmp_path):
+    """A single dynamic-shape compiled reduction caches ``CUBEK_RULE`` (never
+    a shape-specific CubeK candidate), resolves distinct CubeK ``select.rs``
+    routines per runtime shape (including workspace-backed hypercube on
+    2x16384), and falls back to native plans on unaligned inputs."""
+    from cubecl_torch.testing.fixtures import run_python
+
+    result = run_python(DYNAMIC_RULE, tmp_path)
+    assert all(result["ok"]), result
+    assert result["selected_candidates"] == ["cubek_rule"], result
+    assert result["unaligned_ok"] and result["unaligned_bridged"] == 0, result
+    by_shape = {(r, c): name for r, c, name in result["launched"]}
+    assert len(set(by_shape.values())) >= 3, by_shape
+    assert "hypercube-last-arrival" in by_shape[(2, 16384)], by_shape
+    assert "planes=16" in by_shape[(2048, 8192)], by_shape

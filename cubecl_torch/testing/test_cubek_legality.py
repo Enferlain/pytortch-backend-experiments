@@ -309,28 +309,35 @@ def test_generic_candidate_layers_and_stage2_holdout(monkeypatch):
     monkeypatch.setattr(
         bridge,
         "reduce_candidates",
-        lambda *a, **kw: {"workspace_bytes": {}, "candidates": synthetic_entries},
+        lambda *a, **kw: {
+            "workspace_bytes": {},
+            "cubek_selected": "future-routine-a mode=1",
+            "candidates": synthetic_entries,
+        },
     )
     semantic = row_sum()
     target = TARGET | {"device_index": 0}
     accepted, rejected = legality.candidates(
         semantic, (ROWS, EXTENT), tensors(semantic), target
     )
-    # Default Stage 2: no unqualified CubeK candidates are admitted.
-    assert not [p for p in accepted if p.strategy == CUBEK_REDUCE]
+    # Stage 3 default on dynamic-shape row_sum(): admits CUBEK_RULE (superseding
+    # legacy native plans for zero-tuning selection) while preserving generic
+    # deduplication, atomic hold-out, and decline reasons.
+    assert [p.to_dict() for p in accepted] == [
+        PhysicalCandidate(CUBEK_REDUCE, candidate="cubek_rule").to_dict()
+    ]
     cubek_rej = {
         r["plan"]["candidate"]: r["reason"]
         for r in rejected
         if r["plan"]["strategy"] == CUBEK_REDUCE
     }
-    assert cubek_rej["future-routine-a mode=1"] == legality.STAGE2_UNQUALIFIED_REASON
     assert (
         cubek_rej["future-routine-a mode=2"]
         == "duplicate prepared kernel of future-routine-a mode=1"
     )
     assert (
         cubek_rej["hypercube-last-arrival-reduce unit_lines=8"]
-        == legality.STAGE2_UNQUALIFIED_REASON
+        == "not selected by cubek-reduce rule (selected future-routine-a mode=1)"
     )
     assert (
         cubek_rej["hypercube-atomic-reduce unit_lines=8"]
@@ -338,18 +345,33 @@ def test_generic_candidate_layers_and_stage2_holdout(monkeypatch):
     )
     assert cubek_rej["declined-routine"] == "too few elements per part"
 
-    # When qualification is lifted (Stage 3 / experimental pin), all applicable
-    # non-atomic deduplicated candidates — including unknown future routines and
-    # hypercube-last-arrival — are admitted, while atomics remain held out.
-    monkeypatch.setattr(legality, "cubek_qualification_reason", lambda *a: None)
+    # On static shapes, the concrete opaque ``cubek_selected`` name is admitted.
+    static_sem = row_sum()
+    static_sem["outer"] = {"op": "constant", "value": ROWS}
+    static_sem["reduction_extent"] = {"op": "constant", "value": EXTENT}
+    static_sem["scalars"] = []
+    static_sem["ops"][0]["index"] = {
+        "op": "add",
+        "args": [
+            {"op": "reduction"},
+            {
+                "op": "mul",
+                "args": [{"op": "constant", "value": EXTENT}, {"op": "linear"}],
+            },
+        ],
+    }
+    accepted_static, _ = legality.candidates(static_sem, (), tensors(semantic), target)
+    assert [p.candidate for p in accepted_static] == ["future-routine-a mode=1"]
+
+    # When qualification holds out a candidate, legacy native plans remain legal
+    # and no CubeK candidate is admitted.
+    monkeypatch.setattr(
+        legality, "cubek_qualification_reason", lambda *a: "held out for test"
+    )
     accepted2, rejected2 = legality.candidates(
         semantic, (ROWS, EXTENT), tensors(semantic), target
     )
-    admitted_names = [p.candidate for p in accepted2 if p.strategy == CUBEK_REDUCE]
-    assert admitted_names == [
-        "future-routine-a mode=1",
-        "hypercube-last-arrival-reduce unit_lines=8",
-    ]
+    assert not [p for p in accepted2 if p.strategy == CUBEK_REDUCE]
     atomic_rej = [
         r
         for r in rejected2

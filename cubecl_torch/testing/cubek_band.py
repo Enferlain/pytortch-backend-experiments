@@ -12,8 +12,8 @@ from pathlib import Path
 
 
 def _is_pinnable_rejection(reason, legality):
-    return reason == legality.STAGE2_UNQUALIFIED_REASON or reason.startswith(
-        "duplicate prepared kernel of "
+    return reason == legality.CUBEK_UNQUALIFIED_REASON or reason.startswith(
+        ("duplicate prepared kernel of ", "not selected by cubek-reduce rule ")
     )
 
 
