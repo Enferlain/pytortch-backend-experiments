@@ -23,10 +23,14 @@ and a digest of uncommitted changes) next to the binaries it builds. Artifact pr
 that record, and the runtime refuses a build whose sources have changed since: rebuild after an
 edit.
 
-## What we changed, and why
+## What we changed, and why (historical pre-migration baseline, 2026-11-04)
 
-The changes as they stood when the patch stacks became commits (2026-11-04, bead `zah.12`); each
-is one commit in this repository's history. Later changes are found with `git log -- sources/`.
+> **Superseded by the 2026-12-01 migration below.** The tables in this section record the original
+> pre-tile-stack delta when the patch stacks became commits (2026-11-04, bead `zah.12`, against
+> CubeCL `15135eec` and CubeK `74921bf4`). For the **current** live delta on CubeCL `51e73bf4` and
+> CubeK `dcda23c6`, see [`## Migration to CubeCL 51e73bf4 & CubeK dcda23c6`](#migration-to-cubecl-51e73bf4--cubek-dcda23c6-2026-12-01-stages-12)
+> and [`## Stage 3 qualification fixes`](#stage-3-qualification-fixes-2026-12-01) below. Later changes
+> are found with `git log -- sources/`.
 
 ### CubeCL
 

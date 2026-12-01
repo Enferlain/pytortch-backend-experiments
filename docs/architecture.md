@@ -1,10 +1,11 @@
 # cubecl_torch: target architecture
 
-Status: **draft for review** (2026-11-04). It settles how we approach the project, so that later
-changes are measured against one statement instead of fragments in memories, beads and reviews.
-Sources: the discussion of 2026-11-04 (bead zah.11), the external review
-[`external_pilot_110426.md`](external_pilot_110426.md), and the bd memories `settled-approach`,
-`work-direction-2026-11-04`, `decision-verification-is-a-diagnostic`,
+Status: **active reference** (drafted 2026-11-04; updated 2026-12-01 after the CubeCL `51e73bf4` /
+CubeK `dcda23c6` tile-stack migration and `fused-reduction-bridge` archive). It settles how we
+approach the project, so that later changes are measured against one statement instead of fragments
+in memories, beads and reviews. Sources: the discussion of 2026-11-04 (bead `zah.11`), the external
+review [`external_pilot_110426.md`](external_pilot_110426.md), and the bd memories
+`settled-approach`, `work-direction-2026-12-01`, `decision-verification-is-a-diagnostic`,
 `feedback-fix-the-system-not-route-around`, `upstream-changes-are-fine` and
 `pre-consolidation-is-history`. The module tables in
 [`cubecl_torch/README.md`](../cubecl_torch/README.md) describe the code as it is; this document
@@ -99,14 +100,19 @@ order, launch shape); that belongs downstream. Real fused kernels have several r
 
 Mechanisms, most native first:
 
-1. **CubeK reduce with the body in its read and write hooks.** CubeK's `ReduceArgs` lets the
-   caller define how operands are read and results written; Burn's `FusedReduceArgs`
-   (`.stage0-sources/burn/crates/burn-cubecl-fusion/src/optim/reduce/args.rs`) runs fused code
-   there and calls `reduce_kernel_virtual` (`sources/cubek/crates/cubek-reduce/src/launch/base.rs`).
-   For us the body is what `CubeCLKernel` already records from Inductor.
-2. **Elementwise and reduction blocks composed**, as Burn's `reduce_broadcasted`
-   (`burn-cubecl-fusion/src/optim/reduce_broadcasted`).
-3. **CubeK matmul and attention; cubecl-tile.**
+1. **CubeK tile-stack reduce with the body in its read/write hooks (`TileOperand` and
+   `DestinationLaunch`).** `sources/cubek/crates/cubek-reduce` exposes generic
+   `ReduceCandidate::list(hw)` and `launch_unbound_to::<I, O>`; `cubecl_torch/native/bridge/src/fusion.rs`
+   replays Inductor's recorded schema-3 prologue/epilogue inside `RecordedReadOperand` and
+   `RecordedWriteDestination` without materializing intermediates.
+2. **Composed reductions with per-element consumers** (one or more reductions coupled with
+   reduction-scope consumer passes and optional outer-scope stores). Built by generalizing CubeK's
+   tile-stack cooperative row-ownership (`Plane`, `Cube`, `CubeGroups`), register retention
+   (`HeldRow`), streaming fallback, and `RowStore`/`DestinationLaunch` primitives in `sources/cubek`
+   (active OpenSpec proposal: `openspec/changes/composed-reduction-bridge/`). Burn's legacy
+   `reduce_broadcasted` (`.stage0-sources/burn/.../reduce_broadcasted/launch.rs`) was audited and
+   rejected because it only runs pre-tile-stack `UnitRoutine` (one thread per row).
+3. **CubeK matmul and attention; `cubecl-tile` primitives.**
 4. **Plain CubeCL kernels** for pointwise work.
 5. **None fits:** extend the ecosystem in `sources/`, as deeply as needed. A new local physical
    strategy is the last resort and is classified like any other rule.
@@ -132,12 +138,13 @@ So:
 - **Selection is the ecosystem's, and how it selects is open.** It can be blueprint inference,
   tuning, cached tuning, a hybrid, or something better we build into CubeK/CubeCL; what is fixed
   is that it lives in the ecosystem and meets Triton's floor, including first-call cost.
-- **For now, the default is CubeK's blueprint inference,** a rule applied at compile time, as
-  Triton's heuristic is, because the tuner does not yet meet the first-call floor. This is the
-  current migration state, not a permanent rule. Where inference falls short of the accuracy
-  floor, a blueprint forced from Inductor's config is the stopgap (`mapping="inductor"`), and the
-  fix goes into CubeK's inference (bead zah.10). The mapped cube showed what inference needs:
-  enough partials per row, merged as trees.
+- **For now, the default is CubeK's zero-tuning selection rule (`select.rs`),** a compile-time
+  rule applied per geometry (and resolved dynamically per launch via `CUBEK_RULE` for dynamic
+  shapes), as Triton's heuristic is, because CubeCL's autotuner does not yet meet the first-call
+  floor. This is the current migration state, not a permanent rule; where the rule falls short on
+  accuracy or speed, the fix goes directly into `sources/cubek` (as done in Stage 3 for pairwise
+  trees, 16-plane cubes, and the hypercube crossover). The temporary `mapping="inductor"` stopgap
+  has been retired.
 - **No runtime verification or costly measurement by default.** The per-candidate output check and
   CUPTI multi-round timing are development diagnostics. Offline qualification
   (`testing/qualification.py`, `testing/results/qualification-<gpu>.json`) replaces the runtime
@@ -170,8 +177,8 @@ Every project-local rule is one of three kinds, recorded where it lives:
 | Kind | Where it lives | Examples today |
 | --- | --- | --- |
 | **PyTorch contract** | stays in `cubecl_torch` | bridged launches don't `record_stream` by default, as PyTorch ops don't (memory `bridge-record-stream-decision`); bridged launches refuse misaligned addresses a vectorized load would fault on (`inductor/bridged.py`) |
-| **Physical policy** | moves to CubeK/CubeCL | which blueprint a reduction gets; lanes-first, plane-tree and unit elements already moved (`sources/NOTES.md`) |
-| **Triton-parity experiment** | temporary, with a deletion criterion | `mapping="inductor"` (`bridged._inductor_blueprint`): deleted when CubeK's inference offers an in-band structure (zah.10); `legality.cubek_speed_reason`: deleted per plan when it qualifies; the uncompensated native plans refused for float32 sums over 2048+ elements (`legality.LEGACY_FLOAT32_SUM_MIN`, from the plan qualification): a restriction on the frozen legacy path, deleted with those families; Welford's use of Inductor's persistent heuristic (`inductor/codegen.py:863`): physical policy in our semantic layer, to classify |
+| **Physical policy** | moves to CubeK/CubeCL | which routine/configuration a reduction gets (`sources/cubek/crates/cubek-reduce/src/kernels/select.rs`); balanced pairwise trees, 16-plane cubes, and hypercube thresholds live in `sources/cubek` (`sources/NOTES.md`) |
+| **Triton-parity experiment** | temporary, with a deletion criterion | `legality.cubek_qualification_reason`: offline-qualification gate over opaque CubeK candidates (retired per capability as CubeK families qualify); atomic fp32 hold-out in `_evaluate_cubek_entries`; the uncompensated native plans refused for float32 sums over 2048+ elements (`legality.LEGACY_FLOAT32_SUM_MIN`): a restriction on the frozen legacy path, deleted with those families; Welford's use of Inductor's persistent heuristic (`inductor/codegen.py:863`): physical policy in our semantic layer, to classify |
 
 The full sweep of `inductor/legality.py`, `inductor/reduction_policy.py`, `inductor/tuning.py` and
 `native/src/plan.rs` has not been done yet.
@@ -232,12 +239,13 @@ In order; the corpus manifest, the suite and the Triton band gate each step.
    tile-stack `TileOperand` / `DestinationLaunch` hooks (`native/bridge/src/fusion.rs`) with
    zero-tuning `select.rs` admission across plain and fused single-`sum` reductions (including
    split RMSNorm `wgrad` and varied non-RMSNorm fused prologues/epilogues).
-4. **Reductions with a per-element pass (next capability expansion).** Generalize from
-   prologue → reduction → per-output epilogue to kernels that combine a reduction with a
-   per-element pass over the reduced row (e.g., RMSNorm forward/backward input gradient, LayerNorm,
-   softmax), investigating CubeCL's tile-stack composition mechanisms (`HeldRow`, `TileOperand`,
-   `Destination`) and upstream `cubek-rms-norm` / `cubek-microkernel` row-store implementations
-   rather than adding model-specific kernels.
+4. **Reductions with a per-element pass (next capability expansion — proposed in
+   `openspec/changes/composed-reduction-bridge/`).** Generalize from prologue → reduction →
+   per-output epilogue to generic reduction composition (Milestone 1: single `sum` reduction +
+   per-element consumers and optional outer-scope stores, derived directly from Inductor's
+   schema-3 SSA DAG), generalizing CubeK's tile-stack `HeldRow`, cooperative row ownership
+   (`Plane`, `Cube`, `CubeGroups`), streaming fallback, and `fusion.rs` replay rather than
+   wrapping RMSNorm-specific kernels or Burn's legacy `reduce_broadcasted`.
 5. **Classify every rule** (table above), moving remaining physical policy into `sources/`.
 6. **Expand by semantic capability:** several reductions (softmax, LayerNorm), Welford, multiple
    outputs, argmax ties, masks, split and cooperative reductions; CubeCL/CubeK tile-stack and Burn
@@ -249,9 +257,6 @@ In order; the corpus manifest, the suite and the Triton band gate each step.
 
 ## Open questions
 
-- How much of the native descriptor compiler (`native/src/semantic.rs`) survives as the translator
-  from Inductor's body into the hooks, and how much CubeCL's own expansion replaces? Step 3
-  answers it.
 - Which `BackendFeature`s and fusion limits do we declare to Inductor once routing is by
   capability, and do they change what Inductor schedules?
 - What is the fallback when no mechanism fits and the native catalog has retired?

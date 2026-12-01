@@ -2,8 +2,8 @@
 
 The live CubeCL backend for PyTorch: a `torch.compile` backend built on Inductor, and
 `torch.library` custom ops, both on one kernel runtime. It replaces the `stage5.backend`
-subclass chain. The `stage*/` and `fp_hardening/` directories are frozen history and the
-equivalence reference: **fixes go only into this package**.
+subclass chain. The `stage*/` and `fp_hardening/` directories are frozen history (Stage 5
+equivalence retired 2026-10-25): **fixes go only into this package**.
 
 ## Layers
 
@@ -11,12 +11,12 @@ Dependencies point downwards only; `testing/test_layers.py` enforces it.
 
 | Layer | Contents |
 | --- | --- |
-| `runtime/` | `KernelArtifact` contract, contract-driven validation, launch on the current stream, integrity-checked artifact cache, provenance check, opt-in tracing, GIL/Triton guard |
+| `runtime/` | `KernelArtifact` contract, contract-driven validation, launch on the current stream, integrity-checked artifact cache, provenance check, opt-in tracing, GIL/Triton guard, and the in-process CubeCL/CubeK runtime bridge (`bridge.py`) |
 | `compiler/` | descriptor validation, schema-5 packets, indexing model, physical plans, Rust/NVRTC adapter, descriptor-to-contract binding, the sources' recorded state (`source.py`) |
-| `inductor/` | `install()` (pinned overlay) and `compile_backend` (`backend`); admission at backend selection, pre-fusion and fusion with the shared op table (`admission`); the Inductor kernel, ops handler and scheduling (`codegen`); candidate legality, reduction policy, reference512 and final/column plans, first-use tuning |
+| `inductor/` | `install()` (pinned overlay) and `compile_backend` (`backend`); admission at backend selection, pre-fusion and fusion with the shared op table (`admission`); the Inductor kernel, ops handler and scheduling (`codegen`); generic CubeK candidate integration (`bridged.py`, `operand_layout.py`); candidate legality, reduction policy, legacy plans, first-use tuning |
 | `ops/` | `torch.library` registration over artifacts; proof op `cubecl_torch::sin_plus_one` |
-| `native/` | Rust descriptor compiler (`cubecl-stage0`), CUDA driver launcher, runtime bridge; built from `sources/cubecl` and `sources/cubek` |
-| `testing/` | tests, corpus runner (`equivalence.py`), structural manifest, gate contract inventory |
+| `native/` | Rust descriptor compiler (`cubecl-stage0`), CUDA driver launcher, and in-process runtime bridge (`native/bridge/`, driving tile-stack `cubek-reduce` via generic `ReduceCandidate` + `fusion.rs`); built from `sources/cubecl` and `sources/cubek` |
+| `testing/` | tests, corpus runner (`equivalence.py`), structural manifest, gate contract inventory, and tile-stack qualification harness (`stage3_qualify.py`) |
 
 The descriptor compiler in `native/src/`. The JSON `schema` numbers (1–5) are data-format
 versions; `main.rs` dispatches on them.
@@ -167,7 +167,9 @@ default lint set with warnings as errors). They take seconds and need no GPU:
 ```bash
 ruff format --check . && ruff check .
 cargo fmt --manifest-path cubecl_torch/native/Cargo.toml --check
+cargo fmt --manifest-path cubecl_torch/native/bridge/Cargo.toml --check
 cargo clippy --manifest-path cubecl_torch/native/Cargo.toml --all-targets --locked -- -D warnings
+cargo clippy --manifest-path cubecl_torch/native/bridge/Cargo.toml --all-targets --locked -- -D warnings
 ```
 
 `ty check` is configured in `pyproject.toml` too, but is not a gate until its findings are
