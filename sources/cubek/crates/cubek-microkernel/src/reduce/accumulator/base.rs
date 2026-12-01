@@ -1,3 +1,4 @@
+use cubecl::tile::space::UnitShare;
 use cubecl::tile::{Carrier, Monoid};
 use cubecl::{self as cubecl, cube, prelude::*};
 
@@ -56,4 +57,16 @@ pub trait Accumulable<Acc: Numeric, N: Size>:
     /// `acc`, whose lanes hold one row, its lanes combined under `monoid` into the row's own
     /// carrier, the same in every lane: what a row along the reduced dimension writes.
     fn one_row(acc: Self, #[comptime] monoid: Monoid) -> Self;
+
+    /// `acc` combined across the holders described by `share` under `monoid`, knowing that
+    /// `row_lanes` lanes of `acc` belong to one row (`> 1` along the reduced dimension, `1` across
+    /// rows). Carriers whose lanes are plain values may fold their lanes pairwise first and share
+    /// a single scalar across `share`, placing the total in lane 0 and the monoid's identity in
+    /// the remaining lanes so a later `combine` and `one_row` stay exact.
+    fn across_row(
+        acc: Self,
+        #[comptime] share: UnitShare,
+        #[comptime] monoid: Monoid,
+        #[comptime] row_lanes: usize,
+    ) -> Self;
 }

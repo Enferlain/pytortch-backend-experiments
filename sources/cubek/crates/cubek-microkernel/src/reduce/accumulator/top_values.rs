@@ -1,6 +1,7 @@
 //! The `K` best values without their indices: a top-k that writes only its values.
 
 use crate::reduce::{Accumulable, ReduceCarrierFamily, unrolls_a_walk_of_count};
+use cubecl::tile::space::UnitShare;
 use cubecl::tile::{Carrier, Monoid, TopValues};
 use cubecl::{self as cubecl, cube, prelude::*};
 
@@ -54,6 +55,15 @@ impl<Acc: Numeric, N: Size, K: Size> Accumulable<Acc, N> for TopValues<Acc, N, K
             kept_values[slot] = Vector::new(best.value(slot).extract(0usize));
         }
         TopValues::<Acc, N, K>::new(kept_values)
+    }
+
+    fn across_row(
+        acc: Self,
+        #[comptime] share: UnitShare,
+        #[comptime] monoid: Monoid,
+        #[comptime] _row_lanes: usize,
+    ) -> Self {
+        Self::across(acc, share, monoid)
     }
 }
 

@@ -1,6 +1,7 @@
 //! The `K` best values with their indices: the top-k.
 
 use crate::reduce::{Accumulable, ReduceCarrierFamily, lane_indices, unrolls_a_walk_of_count};
+use cubecl::tile::space::UnitShare;
 use cubecl::tile::{Carrier, Monoid, TopK};
 use cubecl::{self as cubecl, cube, prelude::*};
 
@@ -61,6 +62,15 @@ impl<Acc: Numeric, N: Size, K: Size> Accumulable<Acc, N> for TopK<Acc, N, K> {
             kept_indices[slot] = Vector::new(best.index(slot).extract(0usize));
         }
         TopK::<Acc, N, K>::new(kept_values, kept_indices)
+    }
+
+    fn across_row(
+        acc: Self,
+        #[comptime] share: UnitShare,
+        #[comptime] monoid: Monoid,
+        #[comptime] _row_lanes: usize,
+    ) -> Self {
+        Self::across(acc, share, monoid)
     }
 }
 

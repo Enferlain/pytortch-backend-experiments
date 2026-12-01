@@ -172,8 +172,8 @@ pub struct CubeStagedReduceMicrokernelSettings {
 }
 
 impl CubeStagedReduceMicrokernelSettings {
-    /// The planes worth trying: a cube of four, then of eight.
-    pub const PLANE_COUNTS: [usize; 2] = [4, 8];
+    /// The planes worth trying: a cube of four, eight, or sixteen (512 units on 32-lane GPUs).
+    pub const PLANE_COUNTS: [usize; 3] = [4, 8, 16];
 }
 
 impl CubeStagedReduceMicrokernel {

@@ -193,3 +193,47 @@ dcda23c633053eb21f074c1935eab3eaa6a0d549`, recorded in `sources/LOCK.toml`).
   - Added generic candidate inspection methods: `ReduceRoutineProblem::with_unbounded_scratch`,
     `ReduceCandidate::{try_prepare_problem, estimate_problem, requires_workspace, is_atomic}` so the
     bridge enumerates, prepares, estimates, and launches CubeK candidates strictly by opaque name.
+
+## Stage 3 qualification fixes (2026-12-01)
+
+Every change below was justified directly by Stage 3 accuracy-band, `ncu`, generated-CUDA, and host
+measurements on the unmodified tile-stack microkernels (results in
+`cubecl_torch/testing/results/fused-reduction-bridge.md` and `stage3-*.json`):
+
+### `sources/cubecl` (`cubecl-tile`)
+- **Balanced pairwise `Monoid::reduce`** (`crates/cubecl-tile/src/algebra/monoid.rs`): replaced
+  left-to-right sequential lane folding (`for j in 0..width`) with a comptime balanced binary tree
+  (`reduce_tree`), fixing sequential lane rounding and improving ILP.
+
+### `sources/cubek` (`cubek-microkernel` & `cubek-reduce`)
+- **Lanes-first fold before plane shuffle (`Accumulable::across_row`)**
+  (`cubek-microkernel/src/reduce/accumulator/{base,values,indexed,top_k,top_values}.rs`,
+  `cube/strided.rs`, `plane/line.rs`): for `Values` carriers along `REDUCED` (`row_lanes > 1`),
+  folds the `N` vector lanes pairwise per unit first, runs a single scalar `Acc::across(..., Plane)`,
+  and places the total in lane 0 with identity in lanes `1..N`. Cuts warp shuffles `4×` (`f32`) /
+  `8×` (`bf16`) and fixes offset-data float32 rounding.
+- **Balanced across-planes merge with O(1) registers** (`cubek-microkernel/src/reduce/cube/strided.rs`):
+  - 1-column `Values` along `REDUCED` (`across_planes_scalar`): stages 1 scalar per plane and merges
+    `0..planes` in plane 0 via a `log2(planes)` `UnitShare::Group` butterfly shuffle tree (dropped
+    `bf16 300×4096` from `68 regs / 32% occ / 8.13 µs` to `1.02× Triton / 6.50 µs`).
+  - Other 1-column single-slot carriers (`across_planes_shuffle`): stages per plane and merges in
+    plane 0 via `UnitShare::Group` shuffle tree.
+  - Multi-column carriers (`CubeColumnsReduceMicrokernel`, e.g., RMSNorm `wgrad`): replaced
+    sequential `for plane in 0..planes` in `merged_partials` with balanced pairwise
+    `merged_partials_tree` (flipped `wgrad-f32-64x1024` `planes=8` from `1.052` fail to `0.994` pass).
+- **16-plane cube support** (`cubek-microkernel/src/reduce/cube/base.rs`): expanded
+  `CubeStagedReduceMicrokernelSettings::PLANE_COUNTS` from `[4, 8]` to `[4, 8, 16]` (512 units on
+  32-lane GPUs, matching Triton's 512-thread block on rows ≥ 2048).
+- **4-accumulator unvectorized `UnitStridedReduceMicrokernel`** (`cubek-microkernel/src/reduce/read/strided.rs`):
+  for unvectorized `N == 1` contiguous `Values` rows (`lines_along == REDUCED`), accumulates into 4
+  interleaved accumulators combined pairwise (restoring 2048 accumulators on odd-length rows like
+  `2048×4099`, flipping normal `1.042 → 0.986` and offset `1.033 → 1.026` to pass).
+- **Cooperative plane-0 hypercube partial merge** (`cubek-microkernel/src/reduce/hypercube/base.rs`):
+  for single-slot `Values` carriers, plane 0 of the last-arriving cube reduces `0..parts` strided
+  across its lanes and merges via `C::across_row`, replacing serial `UNIT_POS == 0` accumulation.
+- **Zero-tuning selection rule (`select.rs` + `candidate.rs`)** (`cubek-reduce/src/kernels/select.rs`):
+  exposed `ReduceCandidate::select_by_rule`, bounded `unit_keeps_up` for `BATCH` (strided)
+  reductions (`reduced_extent <= lanes`), added `plane_keeps_up` so long rows prefer multi-plane
+  `cube-staged`, added `MIN_HYPERCUBE_EXTENT = 8192` so tiny few-row shapes like `7×2049` avoid
+  cross-cube atomic overhead (`5.76 → 2.98 µs`), and added `preferred_cube_staged` (`planes=16` for
+  contiguous rows ≥ 2048, `planes=8` for ≥ 64, `planes=4` below).

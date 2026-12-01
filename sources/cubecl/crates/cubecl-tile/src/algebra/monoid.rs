@@ -35,18 +35,36 @@ impl Monoid {
         }
     }
 
-    /// A vector's first `width` components combined into one value.
+    /// A vector's first `width` components combined into one value using a
+    /// balanced pairwise binary tree.
     pub fn reduce<E: Numeric, N: Size>(
         v: Vector<E, N>,
         #[comptime] width: usize,
         #[comptime] monoid: Monoid,
     ) -> E {
-        let mut acc = Monoid::identity::<E>(monoid);
-        #[unroll]
-        for j in 0..width {
-            acc = monoid.combine::<E>(acc, v.extract(j));
+        if comptime!(width == 0) {
+            Monoid::identity::<E>(monoid)
+        } else {
+            reduce_tree::<E, N>(v, 0usize, width, monoid)
         }
-        acc
+    }
+}
+
+/// Balanced pairwise binary-tree reduction over `v[lo..hi]` (`lo < hi`).
+#[cube]
+fn reduce_tree<E: Numeric, N: Size>(
+    v: Vector<E, N>,
+    #[comptime] lo: usize,
+    #[comptime] hi: usize,
+    #[comptime] monoid: Monoid,
+) -> E {
+    if comptime!(hi - lo == 1) {
+        v.extract(lo)
+    } else {
+        let mid = comptime!(lo + (hi - lo) / 2);
+        let left = reduce_tree::<E, N>(v, lo, mid, monoid);
+        let right = reduce_tree::<E, N>(v, mid, hi, monoid);
+        monoid.combine::<E>(left, right)
     }
 }
 

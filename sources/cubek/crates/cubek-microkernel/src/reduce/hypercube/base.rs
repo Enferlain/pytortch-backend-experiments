@@ -3,9 +3,11 @@ use crate::reduce::cube::{
     cube_partial_reduce_microkernel,
 };
 use crate::reduce::read::{UnitPartialsReduceMicrokernel, unit_partials_reduce_microkernel};
+use crate::reduce::write::{UnitCarrierWriteMicrokernel, unit_carrier_write_microkernel};
 use crate::reduce::{Accumulable, REDUCED, ReduceOperand, ReduceWorkItem};
 use cubecl::tile::Tile;
 use cubecl::tile::launch::{Decline, Vectorization};
+use cubecl::tile::space::UnitShare;
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel};
@@ -239,7 +241,41 @@ pub(crate) fn hypercube_last_arrival_reduce_microkernel<
     let load = input.vector_tile();
     let row_lanes = comptime!(load.extent_along(REDUCED));
     let merges = last && UNIT_POS == 0;
-    if merges {
+    let plane_merges_values = comptime!(
+        cube.item().operation.written_per_row() == 1
+            && !cube.item().operation.carrier().carries_indices()
+    );
+    if comptime!(plane_merges_values) {
+        if last && PLANE_POS == 0 {
+            let item = cube.item();
+            let monoid = item.operation.monoid();
+            let stride = cube.lanes();
+            let value_lines = partials.flat::<Acc, N>();
+            let mut acc = C::identity(monoid);
+            let mut part = UNIT_POS_PLANE as usize;
+            while part < parts {
+                let mut stored = C::identity(monoid);
+                C::set_line(
+                    &mut stored,
+                    0usize,
+                    value_lines.read(part),
+                    Vector::new(0u32),
+                );
+                acc = C::combine(acc, stored, monoid);
+                part += stride;
+            }
+            let total = C::across_row(acc, UnitShare::Plane, monoid, row_lanes);
+            if UNIT_POS_PLANE == 0 {
+                unit_carrier_write_microkernel::<Out, Idx, Acc, N, C>(
+                    total,
+                    out,
+                    indices,
+                    values,
+                    comptime!(UnitCarrierWriteMicrokernel::new(item, row_lanes)),
+                );
+            }
+        }
+    } else if merges {
         unit_partials_reduce_microkernel::<Out, Idx, Acc, N, C>(
             &*partials,
             partial_indices,

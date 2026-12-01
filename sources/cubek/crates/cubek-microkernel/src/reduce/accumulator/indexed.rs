@@ -1,6 +1,7 @@
 //! A value with the index it was read at: the argmax and the argmin.
 
 use crate::reduce::{Accumulable, OneIndexed, ReduceCarrierFamily, lane_indices};
+use cubecl::tile::space::UnitShare;
 use cubecl::tile::{Carrier, Indexed, Monoid};
 use cubecl::{self as cubecl, cube, prelude::*};
 
@@ -55,6 +56,15 @@ impl<Acc: Numeric, N: Size> Accumulable<Acc, N> for Indexed<Acc, N> {
             value: Vector::new(best.value.extract(0usize)),
             index: Vector::new(best.index.extract(0usize)),
         }
+    }
+
+    fn across_row(
+        acc: Self,
+        #[comptime] share: UnitShare,
+        #[comptime] monoid: Monoid,
+        #[comptime] _row_lanes: usize,
+    ) -> Self {
+        Self::across(acc, share, monoid)
     }
 }
 

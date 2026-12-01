@@ -71,16 +71,134 @@ pub(crate) fn unit_strided_reduce_microkernel<
     let count = lines.shape();
     let load = input.vector_tile();
     let row_lanes = comptime!(load.extent_along(REDUCED));
-    let mut acc = C::identity(item.operation.monoid());
-    let full_steps = count / stride;
-    for step in 0..full_steps {
-        let line = first + step * stride;
-        accumulate_read::<In, Acc, N, C>(&mut acc, lines.read(line), offset, line, row_lanes, item);
-    }
+    let width = N::value();
+    let multi_acc = comptime!(
+        width == 1
+            && item.lines_along == REDUCED
+            && item.operation.written_per_row() == 1
+            && !item.operation.carrier().carries_indices()
+    );
+    let monoid = item.operation.monoid();
+    let mut acc = C::identity(monoid);
+    if comptime!(multi_acc) {
+        let mut acc0 = C::identity(monoid);
+        let mut acc1 = C::identity(monoid);
+        let mut acc2 = C::identity(monoid);
+        let mut acc3 = C::identity(monoid);
+        let quad_stride = stride * 4;
+        let full_quads = count / quad_stride;
+        for quad in 0..full_quads {
+            let base = first + quad * quad_stride;
+            accumulate_read::<In, Acc, N, C>(
+                &mut acc0,
+                lines.read(base),
+                offset,
+                base,
+                row_lanes,
+                item,
+            );
+            let l1 = base + stride;
+            accumulate_read::<In, Acc, N, C>(
+                &mut acc1,
+                lines.read(l1),
+                offset,
+                l1,
+                row_lanes,
+                item,
+            );
+            let l2 = base + stride * 2;
+            accumulate_read::<In, Acc, N, C>(
+                &mut acc2,
+                lines.read(l2),
+                offset,
+                l2,
+                row_lanes,
+                item,
+            );
+            let l3 = base + stride * 3;
+            accumulate_read::<In, Acc, N, C>(
+                &mut acc3,
+                lines.read(l3),
+                offset,
+                l3,
+                row_lanes,
+                item,
+            );
+        }
+        let rem_base = first + full_quads * quad_stride;
+        if rem_base < count {
+            accumulate_read::<In, Acc, N, C>(
+                &mut acc0,
+                lines.read(rem_base),
+                offset,
+                rem_base,
+                row_lanes,
+                item,
+            );
+            let l1 = rem_base + stride;
+            if l1 < count {
+                accumulate_read::<In, Acc, N, C>(
+                    &mut acc1,
+                    lines.read(l1),
+                    offset,
+                    l1,
+                    row_lanes,
+                    item,
+                );
+                let l2 = rem_base + stride * 2;
+                if l2 < count {
+                    accumulate_read::<In, Acc, N, C>(
+                        &mut acc2,
+                        lines.read(l2),
+                        offset,
+                        l2,
+                        row_lanes,
+                        item,
+                    );
+                    let l3 = rem_base + stride * 3;
+                    if l3 < count {
+                        accumulate_read::<In, Acc, N, C>(
+                            &mut acc3,
+                            lines.read(l3),
+                            offset,
+                            l3,
+                            row_lanes,
+                            item,
+                        );
+                    }
+                }
+            }
+        }
+        acc = C::combine(
+            C::combine(acc0, acc1, monoid),
+            C::combine(acc2, acc3, monoid),
+            monoid,
+        );
+    } else {
+        let full_steps = count / stride;
+        for step in 0..full_steps {
+            let line = first + step * stride;
+            accumulate_read::<In, Acc, N, C>(
+                &mut acc,
+                lines.read(line),
+                offset,
+                line,
+                row_lanes,
+                item,
+            );
+        }
 
-    let last = first + full_steps * stride;
-    if last < count {
-        accumulate_read::<In, Acc, N, C>(&mut acc, lines.read(last), offset, last, row_lanes, item);
+        let last = first + full_steps * stride;
+        if last < count {
+            accumulate_read::<In, Acc, N, C>(
+                &mut acc,
+                lines.read(last),
+                offset,
+                last,
+                row_lanes,
+                item,
+            );
+        }
     }
     RowsRead::<C> {
         carrier: acc,

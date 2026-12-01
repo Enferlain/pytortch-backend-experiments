@@ -42,6 +42,12 @@ impl ReduceCandidate {
             .collect()
     }
 
+    /// The opaque name of the candidate that CubeK's built-in heuristic rule (`select.rs`) picks
+    /// for `problem` on `hw`, without runtime measurement.
+    pub fn select_by_rule(hw: &Hardware, problem: &ReduceRoutineProblem) -> Option<String> {
+        crate::kernels::select::select_candidate_name(hw, problem)
+    }
+
     /// The routine's prefix and its setting, which a tuning cache is keyed by.
     pub fn name(&self) -> &String {
         self.launcher.name()
@@ -134,7 +140,8 @@ impl ReduceCandidate {
         input: impl FnOnce(Unbound) -> <I::Arg as LaunchArg>::RuntimeArg,
         output: impl FnOnce(Unbound) -> O::Operand,
     ) -> Result<(), Decline> {
-        self.launcher.launch_unbound_to::<I, O>(tensors, input, output)
+        self.launcher
+            .launch_unbound_to::<I, O>(tensors, input, output)
     }
 }
 
@@ -189,7 +196,8 @@ impl ReduceCandidateLauncher {
 
     /// The launch the candidate prepares for `key`, its blueprint tagged with its routine.
     pub fn prepared(&self, key: &ReduceKey) -> Option<ReducePrepared> {
-        self.try_prepare_problem(&ReduceRoutineProblem::from(key)).ok()
+        self.try_prepare_problem(&ReduceRoutineProblem::from(key))
+            .ok()
     }
 
     /// The launch the candidate prepares for `problem`, or the [`Decline`] reason.
@@ -198,35 +206,35 @@ impl ReduceCandidateLauncher {
         problem: &ReduceRoutineProblem,
     ) -> Result<ReducePrepared, Decline> {
         match &self.dispatch {
-            ReduceCandidateLauncherDispatch::UnitDirect(candidate) => {
-                candidate.try_prepare_problem(problem).map(|(blueprint, grid)| {
+            ReduceCandidateLauncherDispatch::UnitDirect(candidate) => candidate
+                .try_prepare_problem(problem)
+                .map(|(blueprint, grid)| {
                     ReducePrepared::new(ReduceRoutineBlueprint::UnitDirect, blueprint, grid)
-                })
-            }
-            ReduceCandidateLauncherDispatch::PlaneShuffle(candidate) => {
-                candidate.try_prepare_problem(problem).map(|(blueprint, grid)| {
+                }),
+            ReduceCandidateLauncherDispatch::PlaneShuffle(candidate) => candidate
+                .try_prepare_problem(problem)
+                .map(|(blueprint, grid)| {
                     ReducePrepared::new(ReduceRoutineBlueprint::PlaneShuffle, blueprint, grid)
-                })
-            }
-            ReduceCandidateLauncherDispatch::CubeStaged(candidate) => {
-                candidate.try_prepare_problem(problem).map(|(blueprint, grid)| {
+                }),
+            ReduceCandidateLauncherDispatch::CubeStaged(candidate) => candidate
+                .try_prepare_problem(problem)
+                .map(|(blueprint, grid)| {
                     ReducePrepared::new(ReduceRoutineBlueprint::CubeStaged, blueprint, grid)
-                })
-            }
-            ReduceCandidateLauncherDispatch::HypercubeLastArrival(candidate) => {
-                candidate.try_prepare_problem(problem).map(|(blueprint, grid)| {
+                }),
+            ReduceCandidateLauncherDispatch::HypercubeLastArrival(candidate) => candidate
+                .try_prepare_problem(problem)
+                .map(|(blueprint, grid)| {
                     ReducePrepared::new(
                         ReduceRoutineBlueprint::HypercubeLastArrival,
                         blueprint,
                         grid,
                     )
-                })
-            }
-            ReduceCandidateLauncherDispatch::HypercubeAtomic(candidate) => {
-                candidate.try_prepare_problem(problem).map(|(blueprint, grid)| {
+                }),
+            ReduceCandidateLauncherDispatch::HypercubeAtomic(candidate) => candidate
+                .try_prepare_problem(problem)
+                .map(|(blueprint, grid)| {
                     ReducePrepared::new(ReduceRoutineBlueprint::HypercubeAtomic, blueprint, grid)
-                })
-            }
+                }),
         }
     }
 

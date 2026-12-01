@@ -1,7 +1,8 @@
 //! The values themselves, pointwise on the line: a sum, a product, a max, a mean.
 
 use crate::reduce::{Accumulable, ReduceCarrierFamily};
-use cubecl::tile::Monoid;
+use cubecl::tile::space::UnitShare;
+use cubecl::tile::{Carrier, Monoid};
 use cubecl::{self as cubecl, cube, prelude::*};
 
 /// [`ReduceCarrier::Values`](crate::reduce::ReduceCarrier::Values): its carrier is [`Vector`].
@@ -37,6 +38,24 @@ impl<Acc: Numeric, N: Size> Accumulable<Acc, N> for Vector<Acc, N> {
 
     fn one_row(acc: Self, #[comptime] monoid: Monoid) -> Self {
         Vector::new(Monoid::reduce::<Acc, N>(acc, N::value(), monoid))
+    }
+
+    fn across_row(
+        acc: Self,
+        #[comptime] share: UnitShare,
+        #[comptime] monoid: Monoid,
+        #[comptime] row_lanes: usize,
+    ) -> Self {
+        let lanes = N::value();
+        if comptime!(row_lanes > 1 && lanes > 1) {
+            let folded = Monoid::reduce::<Acc, N>(acc, lanes, monoid);
+            let shared = Acc::across(folded, share, monoid);
+            let mut out = Vector::new(Monoid::identity::<Acc>(monoid));
+            out.insert(0usize, shared);
+            out
+        } else {
+            Self::across(acc, share, monoid)
+        }
     }
 }
 

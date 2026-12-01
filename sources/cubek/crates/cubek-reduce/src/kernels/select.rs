@@ -1,10 +1,10 @@
 //! The reduce family's rule: which routine runs a problem when nothing is measured.
 
 use crate::kernels::{
-    BATCH, CubeStagedReduceRoutine, HypercubeLastArrivalReduceRoutine,
-    HypercubeLastArrivalReduceSettings, PlaneShuffleReduceRoutine, ReduceBlueprint, ReduceKernel,
-    ReduceRoutine, ReduceRoutineProblem, ReduceSplitExtents, ReduceTensors,
-    UnitDirectReduceRoutine, launch_kernel,
+    BATCH, CubeStagedReduceBlueprint, CubeStagedReduceRoutine, CubeStagedReduceSettings,
+    HypercubeLastArrivalReduceRoutine, HypercubeLastArrivalReduceSettings,
+    PlaneShuffleReduceRoutine, ReduceBlueprint, ReduceKernel, ReduceRoutine, ReduceRoutineProblem,
+    ReduceSplitExtents, ReduceTensors, UnitDirectReduceRoutine, launch_kernel,
 };
 use cubecl::tile::launch::Decline;
 use cubek_microkernel::reduce::ReduceCarrier;
@@ -29,7 +29,8 @@ use cubek_std::routine::{Grid, Routine};
 /// A [`Decline::Broken`] of the routine that ran, and otherwise why the unit routine cannot run
 /// the problem here, which no device refuses.
 pub(crate) fn select(hw: &Hardware, tensors: &ReduceTensors) -> Result<(), Decline> {
-    let keyed = tensors.problem().keyed();
+    let problem = tensors.problem();
+    let keyed = problem.keyed();
     if let Some((settings, blueprint)) =
         filling_the_device::<UnitDirectReduceRoutine, _>(hw, &keyed)
         && unit_keeps_up(hw, &keyed, blueprint.lane_count)
@@ -37,17 +38,20 @@ pub(crate) fn select(hw: &Hardware, tensors: &ReduceTensors) -> Result<(), Decli
     {
         return Ok(());
     }
-    if let Some((settings, _)) = filling_the_device::<PlaneShuffleReduceRoutine, _>(hw, &keyed)
+    if let Some((settings, blueprint)) =
+        filling_the_device::<PlaneShuffleReduceRoutine, _>(hw, &keyed)
+        && plane_keeps_up(hw, &keyed, blueprint.lane_count)
         && launched::<PlaneShuffleReduceRoutine, _>(hw, tensors, &settings)?
     {
         return Ok(());
     }
-    if let Some(settings) = hypercube_filling_the_device(hw, &keyed)
+    if problem.reduced_extent() >= MIN_HYPERCUBE_EXTENT
+        && let Some(settings) = hypercube_filling_the_device(hw, &keyed)
         && launched::<HypercubeLastArrivalReduceRoutine, _>(hw, tensors, &settings)?
     {
         return Ok(());
     }
-    if let Some((settings, _, _)) = first_served::<CubeStagedReduceRoutine, _>(hw, &keyed)
+    if let Some((settings, _, _)) = preferred_cube_staged(hw, problem)
         && launched::<CubeStagedReduceRoutine, _>(hw, tensors, &settings)?
     {
         return Ok(());
@@ -55,18 +59,109 @@ pub(crate) fn select(hw: &Hardware, tensors: &ReduceTensors) -> Result<(), Decli
     launch_kernel(ReduceKernel::Unit, hw, tensors)
 }
 
-/// Whether a unit reading a row alone, `lane_count` values a line, keeps up with a plane reading it
-/// together. Across the reduced dim it does: neighbouring units read neighbouring rows, so their
-/// reads meet. Along it, a unit walks its row line after line where a plane takes a line a lane,
-/// so it keeps up only while the row holds no more lines than a plane has lanes, or where the
-/// device runs no plane routine.
-fn unit_keeps_up(hw: &Hardware, problem: &ReduceRoutineProblem, lane_count: usize) -> bool {
-    if problem.lines_along() == BATCH {
-        return true;
+/// The name of the [`ReduceCandidate`](crate::kernels::ReduceCandidate) that [`select`] picks for
+/// `problem` on `hw` without measuring, matching `select`'s exact top-to-bottom rule order.
+pub(crate) fn select_candidate_name(
+    hw: &Hardware,
+    problem: &ReduceRoutineProblem,
+) -> Option<String> {
+    let keyed = problem.keyed();
+    if let Some((settings, blueprint)) =
+        filling_the_device::<UnitDirectReduceRoutine, _>(hw, &keyed)
+        && unit_keeps_up(hw, &keyed, blueprint.lane_count)
+        && UnitDirectReduceRoutine::prepare(hw, problem, &settings).is_ok()
+    {
+        return Some(format!("{} {settings}", UnitDirectReduceRoutine::NAME));
     }
+    if let Some((settings, blueprint)) =
+        filling_the_device::<PlaneShuffleReduceRoutine, _>(hw, &keyed)
+        && plane_keeps_up(hw, &keyed, blueprint.lane_count)
+        && PlaneShuffleReduceRoutine::prepare(hw, problem, &settings).is_ok()
+    {
+        return Some(format!("{} {settings}", PlaneShuffleReduceRoutine::NAME));
+    }
+    if problem.reduced_extent() >= MIN_HYPERCUBE_EXTENT
+        && let Some(settings) = hypercube_filling_the_device(hw, &keyed)
+        && HypercubeLastArrivalReduceRoutine::prepare(hw, problem, &settings).is_ok()
+    {
+        return Some(format!(
+            "{} {settings}",
+            HypercubeLastArrivalReduceRoutine::NAME
+        ));
+    }
+    if let Some((settings, _, _)) = preferred_cube_staged(hw, problem) {
+        return Some(format!("{} {settings}", CubeStagedReduceRoutine::NAME));
+    }
+    first_served::<UnitDirectReduceRoutine, _>(hw, problem)
+        .map(|(settings, _, _)| format!("{} {settings}", UnitDirectReduceRoutine::NAME))
+}
+
+/// Minimum reduced extent before splitting a row across cubes with last-arrival
+/// synchronization pays off over a single cube-staged reduction.
+const MIN_HYPERCUBE_EXTENT: usize = 8192;
+
+/// Whether a unit reading a row alone, `lane_count` values a line, keeps up with a plane reading it
+/// together. Along the reduced dim a unit walks line after line so it keeps up only while the row
+/// holds no more lines than a plane has lanes. Across the reduced dim neighbouring units coalesce
+/// across rows, but a single unit still walks the reduced extent sequentially, so it only keeps up
+/// while the reduced extent fits within a plane's lane width (avoiding long serial chains that
+/// hurt both occupancy and float32 accuracy).
+fn unit_keeps_up(hw: &Hardware, problem: &ReduceRoutineProblem, lane_count: usize) -> bool {
+    let steps = if problem.lines_along() == BATCH {
+        problem.reduced_extent()
+    } else {
+        problem.reduced_extent().div_ceil(lane_count)
+    };
     hw.plane_dim()
         .ok()
-        .is_none_or(|lanes| problem.reduced_extent().div_ceil(lane_count) <= lanes as usize)
+        .is_none_or(|lanes| steps <= lanes as usize)
+}
+
+/// Whether one plane reducing a row keeps up with a multi-plane cube.
+///
+/// Along the reduced dim, one plane keeps up for short rows (at most 4 lines per lane); longer
+/// rows benefit from a multi-plane cube's wider reduction tree and higher occupancy. Across the
+/// reduced dim, a plane splits its lanes across `lines_across` columns, so only short reduced
+/// extents keep each lane's serial chain small.
+fn plane_keeps_up(hw: &Hardware, problem: &ReduceRoutineProblem, lane_count: usize) -> bool {
+    let Ok(lanes) = hw.plane_dim() else {
+        return true;
+    };
+    let lanes = lanes as usize;
+    if problem.lines_along() == BATCH {
+        problem.reduced_extent() <= lanes * 2
+    } else {
+        problem.reduced_extent().div_ceil(lane_count) <= lanes * 4
+    }
+}
+
+/// Preferred [`CubeStagedReduceRoutine`] setting for `problem` on `hw`:
+/// - Long contiguous rows (`>= 2048` elements) prefer 16 planes (512 units on 32-lane GPUs),
+///   matching wide tree reductions and reducing per-thread unroll pressure.
+/// - Medium rows or strided column reductions (`>= 64` elements) prefer 8 planes (256 units).
+/// - Short rows prefer 4 planes (128 units).
+/// Falls back to [`first_served`] if the preferred plane count is declined on `hw`.
+fn preferred_cube_staged(
+    hw: &Hardware,
+    problem: &ReduceRoutineProblem,
+) -> Option<(CubeStagedReduceSettings, CubeStagedReduceBlueprint, Grid)> {
+    let extent = problem.reduced_extent();
+    let target_planes = if problem.lines_along() != BATCH && extent >= 2048 {
+        16
+    } else if extent >= 64 {
+        8
+    } else {
+        4
+    };
+    CubeStagedReduceRoutine::settings(hw)
+        .into_iter()
+        .filter(|s| s.microkernel.plane_count == target_planes)
+        .find_map(|settings| {
+            CubeStagedReduceRoutine::prepare(hw, problem, &settings)
+                .ok()
+                .map(|(blueprint, grid)| (settings, blueprint, grid))
+        })
+        .or_else(|| first_served::<CubeStagedReduceRoutine, _>(hw, problem))
 }
 
 /// The setting of the hypercube's launch where a box of rows a cube leaves the device idle and
@@ -80,6 +175,9 @@ fn hypercube_filling_the_device(
     hw: &Hardware,
     problem: &ReduceRoutineProblem,
 ) -> Option<HypercubeLastArrivalReduceSettings> {
+    if problem.reduced_extent() < MIN_HYPERCUBE_EXTENT {
+        return None;
+    }
     let mut most_cubes = None;
     let most_lines_only = matches!(
         problem.operation.carrier(),
@@ -172,11 +270,18 @@ mod tests {
     use cubek_test_utils::ScopeChecker;
     use std::sync::Arc;
 
-    /// Across the reduced axis a unit always keeps up: each lane its own row.
+    /// Across the reduced axis a unit keeps up when the reduced extent fits in a plane's lanes.
     #[test]
-    fn a_unit_keeps_up_across_the_reduced_axis() {
-        let problem = ReduceRoutineProblem::dense(&[100_000, 8], 0, ReduceOperation::Sum);
+    fn a_unit_keeps_up_across_a_short_reduced_axis() {
+        let problem = ReduceRoutineProblem::dense(&[16, 100_000], 0, ReduceOperation::Sum);
         assert!(unit_keeps_up(&devices::m2_pro(), &problem, 1));
+    }
+
+    /// Across the reduced axis a unit falls behind on a long reduced extent.
+    #[test]
+    fn a_unit_falls_behind_across_a_long_reduced_axis() {
+        let problem = ReduceRoutineProblem::dense(&[256, 40_960], 0, ReduceOperation::Sum);
+        assert!(!unit_keeps_up(&devices::m2_pro(), &problem, 1));
     }
 
     /// Values a line holds.

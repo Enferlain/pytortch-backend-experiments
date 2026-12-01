@@ -91,7 +91,12 @@ pub(crate) fn plane_line_reduce_microkernel<
         0,
         comptime!(UnitStridedReduceMicrokernel::new(item, microkernel.lanes)),
     );
-    let total = C::across(read.carrier, UnitShare::Plane, item.operation.monoid());
+    let total = C::across_row(
+        read.carrier,
+        UnitShare::Plane,
+        item.operation.monoid(),
+        read.row_lane_count,
+    );
     unit_region_write_microkernel::<Out, Idx, Acc, N, C>(
         plane,
         total,
