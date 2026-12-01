@@ -154,3 +154,42 @@ open), `#1812` (open; partially fixed by `#2105` and float zero-fold removals), 
 (unfixed), CubeCL autotuner single-launch event timing (still `ProfileWindow` in `sample_once`,
 though `#2322`/`#2348`–`#2354` added L2 `Evictor`, patience, `KernelEstimate` ranking, spill
 rejection `#2349`, and portable tunes `#2351`).
+
+## Migration to CubeCL `51e73bf4` & CubeK `dcda23c6` (2026-12-01, Stages 1–2)
+
+Upgraded on branch `migrate/cubecl-cubek-tile-reduce` to the exact upstream-matched pair pinned by
+CubeK (`CubeCL 0.12.0-pre.3 @ 51e73bf4b9d12ac0c468a9d4b666e861c331c4b9`, `CubeK 0.4.0-pre.3 @
+dcda23c633053eb21f074c1935eab3eaa6a0d549`, recorded in `sources/LOCK.toml`).
+
+### Surviving `sources/cubecl` delta (52 files vs `51e73bf4`)
+
+- **Dropped:** all 10 locally patched `cubecl-tile` files (retired with legacy `tile_row_sum`),
+  `#2105` float zero/self folds and int `% 1` / `mul_hi` folds, and local `inst_combine`
+  contraction patches (adopted upstream `#2138` `FloatContraction`).
+- **Kept / rebased:**
+  - `fp`: `FMulRnOp`/`FDivRnOp`, single-rounding `FmaOp` fold, ties-to-even `RoundOp` fold,
+    `LoadOp` `evict_first`/`evict_last`, `cubecl-llvm` `redirect_frem`, deterministic shared-memory
+    allocation order, `-0.0` C++ literal, const int div/rem-by-zero fold guards.
+  - `bridge`: rebased onto `#2317` `MemoryReserver` (`EXTERNAL_POOL_POS = u8::MAX - 3` below
+    upstream `IMPORTED_POOL_POS = u8::MAX - 2`, non-panicking `External` lookup/failure handling),
+    calling-thread transport, bound streams + caller allocator, `words.rs` capture metadata,
+    `CompilationObserver`, lazy `connect_element`, and `precise_division: Option<bool>` sibling to
+    upstream `FloatContraction` (`// --prec-div=` appended at end of source so line-1
+    `#pragma STDC FP_CONTRACT OFF` is preserved).
+  - `plane-dim` (`PLANE_DIM` -> 32) and `static-sizes` (`StaticSizes` in `cubecl-runtime/src/id/kernel.rs`).
+
+### Surviving `sources/cubek` delta (10 files in `cubek-reduce` vs `dcda23c6`)
+
+- **Dropped (all 6 pre-tile patches):** `forced-planes` and `layout-planning` are obsolete/upstreamed;
+  `lanes-first`, `folded-plane-sum`, `plane-tree`, and `unit-elements` are NOT pre-applied and remain
+  hypotheses to test in Stage 3 qualification on the unmodified tile-stack microkernels.
+- **Added (`DestinationLaunch` output seam & generic candidate inspection):**
+  - Parameterized `reduce_kernel!` on `O: Destination` (plus `OutV: Size` carrying
+    `problem.box_row_count_at_lane_count(blueprint.lane_count)` so strided column reductions pass
+    the true output vector width to `Destination::serve`), added `StoredTileDestination`,
+    `ReduceRoutine::{dispatch_to, dispatch_carrier_to, launch_to, launch_unbound_to}`,
+    `ReduceTensors::{unbound_io, unbound_out}`, and `ReduceCandidate::{launch_to, launch_unbound_to}`.
+    `HypercubeAtomicReduceRoutine` returns `Err(Decline::Unserved)` for fused destinations.
+  - Added generic candidate inspection methods: `ReduceRoutineProblem::with_unbounded_scratch`,
+    `ReduceCandidate::{try_prepare_problem, estimate_problem, requires_workspace, is_atomic}` so the
+    bridge enumerates, prepares, estimates, and launches CubeK candidates strictly by opaque name.

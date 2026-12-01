@@ -189,3 +189,31 @@ kernels where it is offered; that diff is reviewed before re-recording.
 - Should the bridge also reach CubeK's `shared_sum` or split routines for the weight gradient's
   second stage (a plain column sum over 32)? Answered by measurement; it doesn't change the
   mechanism.
+
+## Amendment (2026-12-01, CubeCL `51e73bf4` / CubeK `dcda23c6` Migration)
+
+Decisions 1, 4, 6, and 7 are updated for CubeK `0.4.0-pre.3`'s tile-stack rewrite:
+
+- **Reusable `TileOperand` + `DestinationLaunch` fusion seam (`bridge/src/fusion.rs`):**
+  Replaced pre-tile `VirtualTensor` / `reduce_kernel_virtual` with `RecordedReadOperand`
+  (`TileOperand` over `GlobalOperand::source` + `ErasedTensor<E, ReadOnly>`) and
+  `RecordedWriteDestination` (`Destination` / `DestinationLaunch` over `GlobalOperand::sink` +
+  `ErasedTensor<E, WriteOnly>`), backed by multi-dtype `RecordedBuffer` with `BufferArg::alias`
+  deduplication across prologue/epilogue (preventing duplicate `__restrict__` pointers) and exact
+  `BufferIOAttr::ReadOnly` / `ReadWrite` declarations. Reduction-specific coordinate mapping stays
+  in `fused.rs` via `CoordMapping`; `fusion.rs` contains no reduction assumptions.
+- **Generic `ReduceCandidate` consumption (no Python routine catalog):**
+  Replaced hardcoded Python `bridge_catalog()` / `fused_catalog()` and `ROUTINES` codes with
+  `bridge.reduce_candidates` / `bridge.fused_reduce_candidates` backed by `ReduceCandidate::list(hw)`,
+  `try_prepare_problem`, `estimate_problem`, `requires_workspace`, and `is_atomic`. `PhysicalCandidate`
+  carries CubeK's opaque `candidate` string; adding an upstream CubeK routine requires no Python changes.
+- **`ReduceWorkspace` contract & split reductions:**
+  Cross-cube `HypercubeLastArrival` reductions are NOT categorically excluded from Inductor
+  split-reduction stages. Workspaces are allocated per launch from PyTorch's stream-ordered CUDA
+  caching allocator (`partials`/`partial_indices` via `torch.empty`, `arrivals` via `torch.zeros`),
+  and verified for arrival-counter self-reset, async back-to-back lifetime, concurrent multi-stream
+  isolation, allocator accounting, and repeated CUDA graph replay. `HypercubeAtomic` remains held out
+  by policy (`ATOMIC_HOLD_OUT_REASON`) and declines fused destinations (`Decline::Unserved`).
+- **Stage 2 qualification boundary:**
+  New tile-stack CubeK candidates are held out of default selection (`STAGE2_UNQUALIFIED_REASON`)
+  until Stage 3 numerical and performance qualification (tasks 5.1–5.3 re-run on the tile stack).

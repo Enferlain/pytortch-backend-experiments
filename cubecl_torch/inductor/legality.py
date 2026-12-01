@@ -8,9 +8,8 @@ from cubecl_torch.compiler.indexing import evaluate
 from cubecl_torch.compiler.plan import (
     CUBEK_REDUCE,
     FUSED_REDUCE,
-    bridge_catalog,
+    PhysicalCandidate,
     catalog,
-    fused_catalog,
     welford_catalog,
 )
 
@@ -26,20 +25,25 @@ LEGACY_FLOAT32_SUM_MIN = 2048
 REDUCTION_TYPES = frozenset({"sum", "max", "min", "welford_reduce", "welford_combine"})
 EXACT_REDUCTION_TYPES = frozenset({"max", "min"})
 SUM_ONLY_STRATEGIES = frozenset(
-    {"shared_tree_compensated", "plane_shared_reference512", FINAL9, CUBEK_REDUCE}
+    {
+        "shared_tree_compensated",
+        "plane_shared_reference512",
+        FINAL9,
+        CUBEK_REDUCE,
+        FUSED_REDUCE,
+    }
 )
 # CubeK vectorizes by shape and strides alone (runtime/bridge.py ALIGNMENT).
 CUBEK_ALIGNMENT = 16
 BRIDGE_FLOATS = ("float32", "float16", "bfloat16")
-# Inductor reduces contiguous rows up to this length persistently
-# (``choices.should_use_persistent_reduction``, the INNER threshold), with a
-# config autotuned or chosen by row count; longer rows take its one fixed
-# looped config, the one the "inductor" bridged mapping follows.
-INDUCTOR_PERSISTENT_INNER = 1024
-# The longest rows the bridged plans were measured on in Triton's band
-# (torch-runtime-bridge 4.2): float32 and 16-bit.
-CUBEK_MAX_FLOAT32_EXTENT = 32768
-CUBEK_MAX_16_BIT_EXTENT = 8192
+ATOMIC_HOLD_OUT_REASON = (
+    "atomic floating-point reductions held out until determinism, "
+    "initialization and epilogue contracts are established"
+)
+STAGE2_UNQUALIFIED_REASON = (
+    "tile-stack cubek-reduce candidate pending Stage 3 numerical and "
+    "performance qualification"
+)
 
 
 def exact_reduction(semantic):
@@ -156,18 +160,9 @@ def structural_reason(plan, semantic, scalars, tensors, target):
         if plan.strategy != "scalar_pointwise_baseline":
             return "effectful/checked-indirect automatic tuning stays frozen"
     if plan.strategy == CUBEK_REDUCE:
-        reason = cubek_reason(semantic, scalars, tensors)
-        if (
-            reason is None
-            and plan.mapping == "inductor"
-            and evaluate(semantic["reduction_extent"], scalars)
-            <= INDUCTOR_PERSISTENT_INNER
-        ):
-            return (
-                "cubek_reduce's inductor mapping takes rows over 1024 elements, "
-                "which Inductor loops over with one fixed config"
-            )
-        return reason
+        return cubek_reason(semantic, scalars, tensors)
+    if plan.strategy == FUSED_REDUCE:
+        return "fused reduce structural check requires operand layouts"
     if reduction and plan.strategy == "coalesced_columns":
         try:
             loads = [
@@ -430,56 +425,151 @@ def bridged_rows(semantic, scalars):
         return False
 
 
-def cubek_numerical_reason(plan, semantic, scalars):
-    """The classes measured in Triton's band (torch-runtime-bridge 4.2), for
-    a body ``cubek_reason`` admitted: the cube with Inductor's mapping, which
-    reduces a row as Triton does, for float32 and 16-bit sums; Burn's grid for
-    16-bit values stored as loaded only, since its float32 sums (unit, plane,
-    and the cube with CubeK's inferred blueprint) were outside the band (bead
-    zah.7). Rows past the measured ones are unmeasured."""
-    extent = evaluate(semantic["reduction_extent"], scalars)
-    load = next(memory_ops(semantic["ops"], "load"))["dtype"]
-    store = next(memory_ops(semantic["ops"], "store"))["dtype"]
-    if load in ("float16", "bfloat16"):
-        if store != load:
-            return "cubek_reduce 16-bit sums were measured stored as loaded only"
-        if extent > CUBEK_MAX_16_BIT_EXTENT:
-            return "cubek_reduce 16-bit rows past 8192 are unmeasured in Triton's band"
-        return None
-    if plan.mapping != "inductor":
-        return (
-            "cubek_reduce float32 sums are in Triton's band only with Inductor's "
-            "mapping (CubeK's inferred blueprints merge too few partials)"
-        )
-    if extent > CUBEK_MAX_FLOAT32_EXTENT:
-        return "cubek_reduce float32 rows past 32768 are unmeasured in Triton's band"
+def cubek_qualification_reason(plan, semantic, scalars):
+    """Numerical and performance qualification gate for CubeK's tile-stack
+    reduce candidates (``CUBEK_REDUCE`` and ``FUSED_REDUCE``).
+
+    Stage 2 establishes structural and semantic lowering correctness only; new
+    tile-stack candidates remain held out of default admission until Stage 3
+    qualification against Triton's accuracy and speed band completes.
+    """
+    return STAGE2_UNQUALIFIED_REASON
+
+
+def _cubek_device(tensors, target):
+    for tensor in tensors or ():
+        if hasattr(tensor, "is_cuda") and tensor.is_cuda:
+            return tensor.get_device()
+    if isinstance(target, dict) and target.get("device_index") is not None:
+        return target["device_index"]
     return None
 
 
-def cubek_speed_reason(plan):
-    """Burn's grid is held out wherever the band admits it (torch-runtime-bridge
-    4.5, results/torch-runtime-bridge.md): its unit plans are 3-31x Triton's
-    time, its plane plans up to 5.3x, and its cube plans no faster than the
-    mapped cube beyond noise, while each plan offered costs a compile and its
-    first-use timing on every first call. Kept in the catalog and pinnable for
-    diagnostics; the mapped cube is the stand-in until CubeK offers such
-    candidates itself (bead zah.10)."""
-    if plan.mapping:
-        return None
-    return (
-        "cubek_reduce Burn's grid is held out: no faster than the mapped cube or "
-        "a native plan beyond noise, at a first-call compile and timing each"
-    )
+def _evaluate_cubek_entries(strategy, entries, semantic, scalars):
+    """Applies generic physical-applicability, atomic-policy, deduplication,
+    and qualification layers to CubeK's ``ReduceCandidate`` query entries.
+
+    Adding a new upstream CubeK physical routine requires no changes here:
+    each candidate is identified by its opaque ``entry["name"]``.
+    """
+    accepted, rejected = [], []
+    seen_groups = {}
+    for entry in entries:
+        plan = PhysicalCandidate(strategy, candidate=entry["name"])
+        if not entry.get("applicable", False):
+            reason = entry.get("decline_reason") or "declined by cubek-reduce"
+        elif entry.get("is_atomic", False):
+            reason = ATOMIC_HOLD_OUT_REASON
+        else:
+            group = entry.get("prepared_group")
+            if group is not None and group in seen_groups:
+                reason = f"duplicate prepared kernel of {seen_groups[group]}"
+            else:
+                if group is not None:
+                    seen_groups[group] = entry["name"]
+                reason = cubek_qualification_reason(plan, semantic, scalars)
+        if reason is not None:
+            rejected.append({"plan": plan.to_dict(), "reason": reason})
+        else:
+            accepted.append(plan)
+    return accepted, rejected
+
+
+def cubek_candidates(
+    semantic, scalars, tensors, target, *, reduction_context=None, layouts=None
+):
+    """Queries CubeK generically for ``CUBEK_REDUCE`` and ``FUSED_REDUCE``
+    candidates, preserving separation between semantic admission, CubeK
+    physical applicability, atomic policy, and qualification."""
+    if semantic.get("schema") != 3:
+        return [], []
+    from cubecl_torch.runtime import bridge
+
+    accepted, rejected = [], []
+    device = _cubek_device(tensors, target)
+
+    # 1. Plain stored-input / stored-output CubeK reduce.
+    if reduction_context is not None:
+        rejected.append(
+            {
+                "plan": PhysicalCandidate(
+                    CUBEK_REDUCE, candidate="<semantic>"
+                ).to_dict(),
+                "reason": "reference512 split pairs are not bridged kernels",
+            }
+        )
+    else:
+        plain_why = cubek_reason(semantic, scalars, tensors)
+        if plain_why is not None:
+            rejected.append(
+                {
+                    "plan": PhysicalCandidate(
+                        CUBEK_REDUCE, candidate="<semantic>"
+                    ).to_dict(),
+                    "reason": plain_why,
+                }
+            )
+        elif device is not None:
+            rows = evaluate(semantic["outer"], scalars)
+            cols = evaluate(semantic["reduction_extent"], scalars)
+            if rows > 0:
+                load_dtype = next(memory_ops(semantic["ops"], "load"))["dtype"]
+                store_dtype = next(memory_ops(semantic["ops"], "store"))["dtype"]
+                info = bridge.reduce_candidates(
+                    device,
+                    (rows, cols),
+                    (cols, 1),
+                    (rows, 1),
+                    (1, 1),
+                    1,
+                    load_dtype,
+                    "float32",
+                    store_dtype,
+                    has_epilogue=False,
+                )
+                acc, rej = _evaluate_cubek_entries(
+                    CUBEK_REDUCE, info["candidates"], semantic, scalars
+                )
+                accepted.extend(acc)
+                rejected.extend(rej)
+
+    # 2. Fused prologue+epilogue CubeK reduce (TileOperand + DestinationLaunch).
+    if reduction_context is not None:
+        rejected.append(
+            {
+                "plan": PhysicalCandidate(
+                    FUSED_REDUCE, candidate="<semantic>"
+                ).to_dict(),
+                "reason": "reference512 split pairs are not bridged kernels",
+            }
+        )
+    else:
+        agreed, fused_why = fused_operand(semantic, layouts)
+        if fused_why is not None:
+            rejected.append(
+                {
+                    "plan": PhysicalCandidate(
+                        FUSED_REDUCE, candidate="<semantic>"
+                    ).to_dict(),
+                    "reason": fused_why,
+                }
+            )
+        elif device is not None:
+            info = bridge.fused_reduce_candidates(device, semantic, agreed)
+            acc, rej = _evaluate_cubek_entries(
+                FUSED_REDUCE, info["candidates"], semantic, scalars
+            )
+            accepted.extend(acc)
+            rejected.extend(rej)
+
+    return accepted, rejected
 
 
 def numerical_reason(plan, semantic, scalars):
     if semantic["schema"] != 3:
         return None
-    if plan.strategy == CUBEK_REDUCE:
-        # Lifted together by the band and timing pins (testing/cubek_band.py).
-        return cubek_numerical_reason(plan, semantic, scalars) or cubek_speed_reason(
-            plan
-        )
+    if plan.strategy in (CUBEK_REDUCE, FUSED_REDUCE):
+        return cubek_qualification_reason(plan, semantic, scalars)
     # The policy below qualifies sum arithmetic. Max/min are exact under any
     # order (NaN-propagating, ordered zeros), so every eligible plan is legal.
     # A kernel that also reduces a sum keeps the sum qualifications.
@@ -698,9 +788,7 @@ def candidates(
     from cubecl_torch.inductor.reference512_plan import STRATEGY, admits
 
     accepted, rejected = [], []
-    plans = (*catalog(), *bridge_catalog())
-    if semantic["schema"] == 3:
-        plans = (*plans, *fused_catalog())
+    plans = catalog()
     if welford_reduction(semantic):
         plans = (*plans, *welford_catalog())
     for p in plans:
@@ -716,22 +804,23 @@ def candidates(
             and p.strategy not in ("shared_tree_reduction_baseline", FINAL9)
         ):
             why = "qualified reference512 pair retains the frozen final arithmetic"
-        elif p.strategy == CUBEK_REDUCE and reduction_context is not None:
-            why = "reference512 split pairs are not bridged kernels"
-        elif p.strategy == FUSED_REDUCE:
-            # The ecosystem's own coverage; Triton's band and speed are its
-            # diagnostic gate (fused-reduction-bridge group 5), not a rule here.
-            why = (
-                "reference512 split pairs are not bridged kernels"
-                if reduction_context is not None
-                else fused_reduce_reason(semantic, layouts)
-            )
         else:
             why = reason(p, semantic, scalars, tensors, target)
         if why:
             rejected.append({"plan": p.to_dict(), "reason": why})
         else:
             accepted.append(p)
+    if semantic["schema"] == 3:
+        cubek_acc, cubek_rej = cubek_candidates(
+            semantic,
+            scalars,
+            tensors,
+            target,
+            reduction_context=reduction_context,
+            layouts=layouts,
+        )
+        accepted.extend(cubek_acc)
+        rejected.extend(cubek_rej)
     if semantic["schema"] == 3:
         # Selection policy, before the Welford lanes so short rows keep theirs.
         for p in [p for p in accepted if wide_plan_reason(p, semantic, scalars)]:
@@ -803,12 +892,8 @@ def signature(semantic, scalars, tensors, *, column_template=None):
         outer <= 1,
         extent > LONG_REDUCTION_THRESHOLD,
         extent >= WIDE_MIN_EXTENT,
-        # Bridged plans: 16-bit band bound, contiguous non-empty rows from the
-        # tensors' addresses, and rows Inductor loops over (the "inductor" mapping).
-        extent > CUBEK_MAX_16_BIT_EXTENT,
+        # Bridged plans: contiguous non-empty rows from the tensors' addresses.
         bridged_rows(semantic, scalars),
-        extent > INDUCTOR_PERSISTENT_INNER,
-        extent > CUBEK_MAX_FLOAT32_EXTENT,
     )
     if welford_reduction(semantic):
         # The Welford plan policy compares the extent with plan lane counts.
