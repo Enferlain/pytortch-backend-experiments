@@ -1,11 +1,13 @@
 //! Values a tile holds apart from the element their type names, each named again where it is
 //! used: a value of a type naming one element ([`Raw`]: a slice, registers, a tensor map) and an
-//! erased call ([`RawCall`]). A cmma fragment and a warpgroup accumulator need neither: they are
+//! erased call ([`RawCall`]). A cmma fragment and a plane group accumulator need neither: they are
 //! kept at [`Held`] and named again with their own `downcast`.
 use std::marker::PhantomData;
 
 use cubecl::define_size;
-use cubecl::frontend::{AsMutExpand, AsRefExpand, CubeDebug, ExpandTypeClone, IntoExpand, IntoMut};
+use cubecl::frontend::{
+    AsMutExpand, AsRefExpand, CubeDebug, ExpandTypeClone, IntoExpand, PlaceExpand,
+};
 use cubecl::ir::{ElemType, ExpandValue, Scope, VectorSize};
 use cubecl::prelude::*;
 use cubecl::unexpanded;
@@ -17,19 +19,19 @@ use cubecl_std::tensor::{
 use crate::Held;
 
 /// Which type a [`Raw`] value is, at whatever element it holds.
-pub(crate) trait RawKind: 'static {
+pub trait RawKind: 'static {
     /// The type at element `T`.
     type At<T: Numeric>: CubeType<ExpandType = NativeExpand<Self::At<T>>>;
 }
 
 /// A slice of a buffer.
-pub(crate) struct Slice;
+pub struct Slice;
 /// A slice of shared memory.
-pub(crate) struct SharedSlice;
+pub struct SharedSlice;
 /// A unit's registers, in lines of `W`.
-pub(crate) struct Registers<W: Size>(PhantomData<W>);
+pub struct Registers<W: Size>(PhantomData<W>);
 /// A TMA tensor map of tiled boxes.
-pub(crate) struct TiledMap;
+pub struct TiledMap;
 
 impl RawKind for Slice {
     type At<T: Numeric> = Box<[T]>;
@@ -48,11 +50,11 @@ impl RawKind for TiledMap {
 }
 
 /// A value of the type `K` names, held as the value and the element it holds.
-pub(crate) struct Raw<K: RawKind> {
+pub struct Raw<K: RawKind> {
     _kind: PhantomData<K>,
 }
 
-pub(crate) struct RawExpand<K: RawKind> {
+pub struct RawExpand<K: RawKind> {
     value: ExpandValue,
     held: ElemType,
     _kind: PhantomData<K>,
@@ -60,24 +62,21 @@ pub(crate) struct RawExpand<K: RawKind> {
 
 impl<K: RawKind> Raw<K> {
     /// `value`, its element kept beside it.
-    pub(crate) fn of<T: Numeric>(_value: K::At<T>) -> Raw<K> {
+    pub fn of<T: Numeric>(_value: K::At<T>) -> Raw<K> {
         unexpanded!()
     }
 
     /// The value, named at `T`, the element it holds.
-    pub(crate) fn at<T: Numeric>(&self) -> &K::At<T> {
+    pub fn at<T: Numeric>(&self) -> &K::At<T> {
         unexpanded!()
     }
 
     /// The mutable twin of [`at`](Self::at).
-    pub(crate) fn at_mut<T: Numeric>(&mut self) -> &mut K::At<T> {
+    pub fn at_mut<T: Numeric>(&mut self) -> &mut K::At<T> {
         unexpanded!()
     }
 
-    pub(crate) fn __expand_of<T: Numeric>(
-        scope: &Scope,
-        value: NativeExpand<K::At<T>>,
-    ) -> RawExpand<K> {
+    pub fn __expand_of<T: Numeric>(scope: &Scope, value: NativeExpand<K::At<T>>) -> RawExpand<K> {
         RawExpand {
             value: value.expand,
             held: T::elem_type(scope),
@@ -87,20 +86,31 @@ impl<K: RawKind> Raw<K> {
 }
 
 impl<K: RawKind> RawExpand<K> {
-    pub(crate) fn __expand_at_method<'a, T: Numeric>(
-        &self,
-        scope: &Scope,
-    ) -> &'a NativeExpand<K::At<T>> {
+    pub fn __expand_at_method<'a, T: Numeric>(&self, scope: &Scope) -> &'a NativeExpand<K::At<T>> {
         scope.create_kernel_ref(self.typed::<T>(scope))
     }
 
-    pub(crate) fn __expand_at_mut_method<'a, T: Numeric>(
+    pub fn __expand_at_mut_method<'a, T: Numeric>(
         &mut self,
         scope: &Scope,
     ) -> &'a mut NativeExpand<K::At<T>> {
         scope.create_kernel_ref(self.typed::<T>(scope))
     }
+}
 
+impl RawExpand<Slice> {
+    pub fn __expand_free_method(&self, scope: &Scope) {
+        // The list a slice is a window of is the same whatever element the slice is named at.
+        let slice: NativeExpand<Box<[u32]>> = self.value.into();
+        let list = slice.__extract_list(scope);
+        scope.register(&cubecl::ir::dialect::general::FreeOp::new(
+            scope.ctx_mut(),
+            list,
+        ));
+    }
+}
+
+impl<K: RawKind> RawExpand<K> {
     /// The value named at `T`, which must be the element it holds.
     fn typed<T: Numeric>(&self, scope: &Scope) -> NativeExpand<K::At<T>> {
         let named = T::elem_type(scope);
@@ -116,29 +126,17 @@ impl<K: RawKind> RawExpand<K> {
 impl Raw<Slice> {
     /// Free the shared memory this slice is a window of, which the allocation traces back to its
     /// declaration.
-    pub(crate) fn free(&self) {
+    pub fn free(&self) {
         unexpanded!()
     }
 }
 
-impl RawExpand<Slice> {
-    pub(crate) fn __expand_free_method(&self, scope: &Scope) {
-        // The list a slice is a window of is the same whatever element the slice is named at.
-        let slice: NativeExpand<Box<[u32]>> = self.value.into();
-        let list = slice.__extract_list(scope);
-        scope.register(&cubecl::ir::dialect::general::FreeOp::new(
-            scope.ctx_mut(),
-            list,
-        ));
-    }
-}
-
 /// An erased call, read from or written to, held apart from its element.
-pub(crate) struct RawCall<IO> {
+pub struct RawCall<IO> {
     _io: PhantomData<IO>,
 }
 
-pub(crate) struct RawCallExpand<IO> {
+pub struct RawCallExpand<IO> {
     call: ErasedTensorExpand<Held, IO>,
     held: ElemType,
 }
@@ -160,21 +158,21 @@ impl<IO> Clone for RawCallExpand<IO> {
 
 impl<IO: RenamedIo> RawCall<IO> {
     /// `call`, its element kept beside it.
-    pub(crate) fn of<T: Numeric>(_call: ErasedTensor<T, IO>) -> RawCall<IO> {
+    pub fn of<T: Numeric>(_call: ErasedTensor<T, IO>) -> RawCall<IO> {
         unexpanded!()
     }
 
     /// The call, named at `T`, the element it holds.
-    pub(crate) fn call_mut<T: Numeric>(&mut self) -> &mut ErasedTensor<T, IO> {
+    pub fn call_mut<T: Numeric>(&mut self) -> &mut ErasedTensor<T, IO> {
         unexpanded!()
     }
 
     /// The read-only twin of [`call_mut`](Self::call_mut).
-    pub(crate) fn call<T: Numeric>(&self) -> &ErasedTensor<T, IO> {
+    pub fn call<T: Numeric>(&self) -> &ErasedTensor<T, IO> {
         unexpanded!()
     }
 
-    pub(crate) fn __expand_of<T: Numeric>(
+    pub fn __expand_of<T: Numeric>(
         scope: &Scope,
         call: ErasedTensorExpand<T, IO>,
     ) -> RawCallExpand<IO> {
@@ -186,20 +184,22 @@ impl<IO: RenamedIo> RawCall<IO> {
 }
 
 impl<IO: RenamedIo> RawCallExpand<IO> {
-    pub(crate) fn __expand_call_mut_method<'a, T: Numeric>(
+    pub fn __expand_call_mut_method<'a, T: Numeric>(
         &mut self,
         scope: &Scope,
     ) -> &'a mut ErasedTensorExpand<T, IO> {
         scope.create_kernel_ref(self.named::<T>(scope))
     }
 
-    pub(crate) fn __expand_call_method<'a, T: Numeric>(
+    pub fn __expand_call_method<'a, T: Numeric>(
         &self,
         scope: &Scope,
     ) -> &'a ErasedTensorExpand<T, IO> {
         scope.create_kernel_ref(self.named::<T>(scope))
     }
+}
 
+impl<IO: RenamedIo> RawCallExpand<IO> {
     /// The call named at `T`, which must be the element it holds.
     fn named<T: Numeric>(&self, scope: &Scope) -> ErasedTensorExpand<T, IO> {
         let named = T::elem_type(scope);
@@ -214,7 +214,7 @@ impl<IO: RenamedIo> RawCallExpand<IO> {
 
 /// The visibilities a [`RawCall`] is read or written at, each renaming a call through the half
 /// of the interface it offers.
-pub(crate) trait RenamedIo: ErasedIo {
+pub trait RenamedIo: ErasedIo {
     /// `call`'s lines, served at `O`: the lines cross untyped, so only the name changes.
     fn renamed<E: Numeric, O: Numeric>(
         call: ErasedTensorExpand<E, Self>,
@@ -322,8 +322,11 @@ macro_rules! expand_value {
                 self.clone()
             }
         }
-        impl$(<$param: $bound>)? IntoMut for $ty {
-            fn into_mut(self, _: &Scope) -> Self {
+        impl$(<$param: $bound>)? PlaceExpand for $ty {
+            fn create_mut_place(self, _: &Scope) -> Self {
+                self
+            }
+            fn read_place(self, _: &Scope) -> Self {
                 self
             }
         }
@@ -346,18 +349,11 @@ expand_value!(RawCallExpand<IO>, IO: 'static);
 
 #[cfg(test)]
 mod tests {
-    use cubecl::ir::{AddressType, settings};
     use half::f16;
 
     use super::*;
 
-    fn test_scope() -> Scope {
-        Scope::root(settings::KernelSettings::new(
-            settings::Dim3::new_single(),
-            settings::ExecutionMode::Checked,
-            AddressType::U32,
-        ))
-    }
+    use crate::test_scope::test_scope;
 
     /// A slice of shared memory held at `H`, then named at `N`.
     #[cube]

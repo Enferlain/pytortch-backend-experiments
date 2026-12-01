@@ -1,9 +1,9 @@
 use crate::kernels::{
-    AttentionKernel, AttentionRoutine, AttentionTensors, CubeShuffleAttentionRoutine,
-    CubeStagedAttentionRoutine,
+    AttentionKernel, AttentionLaunch, AttentionTensors, CubeShuffleAttentionRoutine,
+    CubeStagedAttentionRoutine, DirectAttention,
 };
 use cubecl::std::tensor::TensorHandle;
-use cubecl::tile::launch::Refusal;
+use cubecl::tile::launch::Decline;
 use cubek_std::Hardware;
 use serde::{Deserialize, Serialize};
 
@@ -43,7 +43,7 @@ impl CubeAttentionKernel {
         }
     }
 
-    /// This routine's lead on `tensors` ([`AttentionRoutine::launch_lead_on`]).
+    /// This routine's lead on `tensors` ([`AttentionLaunch::launch_lead_on`]).
     ///
     /// # Errors
     ///
@@ -52,10 +52,14 @@ impl CubeAttentionKernel {
         &self,
         hw: &Hardware,
         tensors: AttentionTensors,
-    ) -> Result<TensorHandle, Refusal> {
+    ) -> Result<TensorHandle, Decline> {
         match self {
-            Self::Fragment => CubeStagedAttentionRoutine.launch_lead_on(hw, tensors),
-            Self::Shuffle => CubeShuffleAttentionRoutine.launch_lead_on(hw, tensors),
+            Self::Fragment => {
+                DirectAttention(CubeStagedAttentionRoutine).launch_lead_on(hw, tensors)
+            }
+            Self::Shuffle => {
+                DirectAttention(CubeShuffleAttentionRoutine).launch_lead_on(hw, tensors)
+            }
         }
     }
 }

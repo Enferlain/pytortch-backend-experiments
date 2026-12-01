@@ -1,10 +1,12 @@
-"""The fused ecosystem reduce as a replay and index check (fused-reduction-bridge
-task 3.2, design 9): each covered kernel's recorded body run inside CubeK's
-reduce, with each CubeK routine (inferred blueprint), on small-integer inputs,
-so every sum is exact in any order. Every output must equal a float64
-evaluation of the recorded ops exactly, and the guard region around each
-output must be untouched. Numerical acceptance is the band (group 5), not
-this test."""
+"""The fused ecosystem reduce over ``cubek-reduce``'s ``TileOperand`` +
+``DestinationLaunch`` seam: every applicable non-atomic CubeK candidate
+(discovered dynamically via ``bridge.fused_reduce_candidates``) is tested on
+small-integer inputs so every sum is exact in any order, with guard-region
+canaries around every output buffer.
+
+Also verifies that atomic candidates decline fused epilogues and that epilogue
+division follows the numerics policy.
+"""
 
 import json
 import os
@@ -56,7 +58,6 @@ def index(v, outer, r):
 
 
 def evaluate(semantic, tensors):
-    # float64 values of the recorded ops over the (output, reduction) grid.
     n, extent = semantic["outer"]["value"], semantic["reduction_extent"]["value"]
     dev = tensors[0].device
     outer = torch.arange(n, device=dev)[:, None]
@@ -86,7 +87,6 @@ def evaluate(semantic, tensors):
 
 
 def guarded(t):
-    # ``t`` inside a buffer with SENTINEL before and after it.
     size, stride = list(t.shape), list(t.stride())
     span = 1 + sum((s - 1) * st for s, st in zip(size, stride)) if t.numel() else 0
     whole = torch.full((span + 2 * GUARD,), SENTINEL, dtype=t.dtype, device=t.device)
@@ -95,7 +95,6 @@ def guarded(t):
 
 case, rows, cols, dtype = json.loads(sys.argv[1])
 dtype = DTYPES[dtype]
-device = next(i for i in range(torch.cuda.device_count()))
 compiled = lambda fn: torch.compile(fn, backend=ci.compile_backend, dynamic=False)
 if case == "rms_backward":
     def rms(x, w):
@@ -110,13 +109,36 @@ elif case == "two_outputs":
         s = x.sum(-1)
         return s, s * 2
     compiled(f)(torch.randn(rows, cols, device="cuda", dtype=dtype))
+elif case == "long_row":
+    compiled(lambda x: (x * 2).sum(-1) + 1)(torch.randn(rows, cols, device="cuda", dtype=dtype))
 torch.cuda.synchronize()
 
 results = []
 g = torch.Generator(device="cuda").manual_seed(0)
+device = torch.cuda.current_device()
 for semantic, layouts in captured:
     loads = [op for op in semantic["ops"] if op["op"] == "load"]
     agreed, reason = operand_layout([layouts.get(op["id"]) for op in loads])
+    info = bridge.fused_reduce_candidates(device, semantic, agreed)
+    # Atomic candidates must decline fused epilogues.
+    atomics = [c for c in info["candidates"] if c["is_atomic"]]
+    assert atomics and all(not c["applicable"] for c in atomics), atomics
+    # Pick one deduplicated representative per applicable routine prefix.
+    selected = []
+    seen_groups = set()
+    seen_prefix = set()
+    for c in info["candidates"]:
+        if not c["applicable"] or c["is_atomic"]:
+            continue
+        if c["prepared_group"] in seen_groups:
+            continue
+        seen_groups.add(c["prepared_group"])
+        prefix = c["name"].split(" ", 1)[0]
+        if prefix in seen_prefix:
+            continue
+        seen_prefix.add(prefix)
+        selected.append(c)
+    assert selected, info["candidates"]
     inputs = []
     for b in semantic["buffers"]:
         size = [s["value"] for s in b["size"]]
@@ -127,13 +149,13 @@ for semantic, layouts in captured:
         inputs.append(t)
     expected = evaluate(semantic, inputs)
     stores = [op for op in semantic["ops"] if op["op"] == "store"]
-    for routine in ("unit", "plane", "cube_unit", "cube"):
+    for c in selected:
         tensors, wholes = [], {}
         for i, (b, t) in enumerate(zip(semantic["buffers"], inputs)):
             if b["access"] == "write":
                 wholes[i], t = guarded(t)
             tensors.append(t)
-        bridge.fused_reduce(semantic, agreed, tensors, routine)
+        bridge.fused_reduce(semantic, agreed, tensors, c["name"])
         torch.cuda.synchronize()
         exact, guard = True, True
         for buffer, (where, value) in expected.items():
@@ -144,10 +166,16 @@ for semantic, layouts in captured:
             exact &= torch.equal(got, want)
             whole = wholes[buffer]
             guard &= bool((whole[:GUARD] == SENTINEL).all() and (whole[-GUARD:] == SENTINEL).all())
-        results.append({"outer": semantic["outer"]["value"],
-                        "extent": semantic["reduction_extent"]["value"],
-                        "stores": len(stores), "routine": routine,
-                        "exact": exact, "guard": guard})
+        results.append({
+            "outer": semantic["outer"]["value"],
+            "extent": semantic["reduction_extent"]["value"],
+            "stores": len(stores),
+            "candidate": c["name"],
+            "prefix": c["name"].split(" ", 1)[0],
+            "requires_workspace": c["requires_workspace"],
+            "exact": exact,
+            "guard": guard,
+        })
 print(json.dumps(results))
 """
 
@@ -172,23 +200,30 @@ def run(case, rows, cols, dtype, tmp_path):
 @pytest.mark.parametrize("rows, cols", [(64, 1024), (8192, 1280)])
 def test_weight_gradient_replays_exactly(tmp_path, rows, cols, dtype):
     results = run("rms_backward", rows, cols, dtype, tmp_path)
-    # Every covered kernel (one, or both split stages) with every routine.
-    assert {r["routine"] for r in results} == {"unit", "plane", "cube_unit", "cube"}
-    assert len(results) in (4, 8), results
+    prefixes = {r["prefix"] for r in results}
+    assert len(prefixes) >= 3, results
+    assert all(r["exact"] and r["guard"] for r in results), results
+
+
+def test_long_row_fused_includes_hypercube_last_arrival(tmp_path):
+    """Long fused row reduction exercises ``hypercube-last-arrival-reduce`` with
+    fused prologue + epilogue and workspace lifecycle."""
+    results = run("long_row", 4, 32768, "float32", tmp_path)
+    prefixes = {r["prefix"] for r in results}
+    assert "hypercube-last-arrival-reduce" in prefixes, results
+    assert any(r["requires_workspace"] for r in results), results
     assert all(r["exact"] and r["guard"] for r in results), results
 
 
 def test_shared_ops_are_replayed_after_the_reduction(tmp_path):
-    """An op after the reduction may read the operand's row-invariant ops (a
-    constant Inductor emits once): covered, and exact."""
+    """An op after the reduction may read the operand's row-invariant ops."""
     results = run("shared", 64, 1024, "float32", tmp_path)
     assert results, "the kernel was not covered"
     assert all(r["exact"] and r["guard"] for r in results), results
 
 
 def test_two_outputs_of_one_reduction(tmp_path):
-    """Both stores of one reduction are written (a row sum: CubeK's parallel
-    vectorization, the reduction axis contiguous)."""
+    """Both stores of one reduction are written through ``RecordedWriteDestination``."""
     results = run("two_outputs", 64, 1024, "float32", tmp_path)
     assert results and all(r["stores"] == 2 for r in results), results
     assert all(r["exact"] and r["guard"] for r in results), results
@@ -219,23 +254,26 @@ torch.cuda.synchronize()
 assert any(op["op"] == "truediv" for op in semantic["ops"]), semantic["ops"]
 loads = [op for op in semantic["ops"] if op["op"] == "load"]
 agreed, _ = operand_layout([layouts.get(op["id"]) for op in loads])
+device = torch.cuda.current_device()
+info = bridge.fused_reduce_candidates(device, semantic, agreed)
+candidate = next(c["name"] for c in info["candidates"] if c["applicable"] and not c["is_atomic"])
 out = {}
 for exact in (True, False):
     before = set(bridge._KERNELS)
     tensors = [torch.empty_strided([s["value"] for s in b["size"]], [s["value"] for s in b["stride"]],
                device="cuda") for b in semantic["buffers"]]
     tensors[0].copy_(x); tensors[1].copy_(y)
-    bridge.fused_reduce(semantic, agreed, tensors, "cube", exact_division=exact)
+    bridge.fused_reduce(semantic, agreed, tensors, candidate, exact_division=exact)
     torch.cuda.synchronize()
-    (device, entry), = set(bridge._KERNELS) - before
-    out[str(exact)] = bridge.compiled_kernel(device, entry)[1].decode(errors="replace")
+    (dev, entry), = set(bridge._KERNELS) - before
+    out[str(exact)] = bridge.compiled_kernel(dev, entry)[1].decode(errors="replace")
 print(json.dumps(out))
 """
 
 
 def test_division_follows_the_numerics_policy(tmp_path):
     """An epilogue division compiles with the policy's precision: ``div.rn``
-    under exact division, the approximate division otherwise (task 3.3)."""
+    under exact division, the approximate division otherwise."""
     out = subprocess.run(
         [sys.executable, "-c", DIVISION],
         cwd=REPO,

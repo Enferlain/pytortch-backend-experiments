@@ -199,14 +199,14 @@ def captured(name):
 
 
 def native_launches():
-    """Process-wide kernel launches counted by the native launcher."""
+    """Process-wide kernel launches counted by the native launcher and CubeK bridge."""
     import ctypes
 
-    from cubecl_torch.runtime import native
+    from cubecl_torch.runtime import bridge, native
 
     lib = native.launcher()
     lib.stage0_kernel_launches.restype = ctypes.c_uint64
-    return lib.stage0_kernel_launches()
+    return lib.stage0_kernel_launches() + bridge.launch_count()
 
 
 def physical(semantic, strategy, *args, **fields):

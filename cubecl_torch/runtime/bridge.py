@@ -16,6 +16,10 @@ Every launch:
   PyTorch's caching allocator on the launch's stream, so allocator statistics
   and graph capture cover it.
 
+CubeK's reduce candidates are consumed generically through
+``reduce_candidates`` / ``fused_reduce_candidates`` (backed by
+``ReduceCandidate::list(hw)``) and launched by their opaque candidate name.
+
 Only PyTorch's own streams (the default stream and pooled streams) are
 accepted: CubeCL keeps a slot for each stream it is given for the life of the
 process, and an external stream can be destroyed under it.
@@ -29,6 +33,7 @@ import json
 import os
 import re
 import threading
+from functools import lru_cache
 from pathlib import Path
 
 import torch
@@ -43,6 +48,10 @@ class BridgeError(RuntimeError):
 # Whether launches record their tensors on the launch stream unless the call
 # says otherwise.
 RECORD_STREAM = os.environ.get("CUBECL_TORCH_BRIDGE_RECORD_STREAM", "") == "1"
+
+# CubeK vectorizes by shape and strides alone, so each stored operand address
+# must be aligned to its widest vector.
+ALIGNMENT = 16
 
 
 def library_path():
@@ -121,6 +130,7 @@ def _load():
     C.CDLL(toolkit.library_path(), mode=C.RTLD_GLOBAL)
     lib = C.CDLL(str(path))
     lib.bridge_last_error.restype = C.c_char_p
+    lib.bridge_free_string.argtypes = [C.c_void_p]
     lib.bridge_set_allocator.argtypes = [_ALLOCATE, _FREE]
     lib.bridge_init.argtypes = [C.c_uint32]
     lib.bridge_set_observer.argtypes = [C.c_uint32, _COMPILED]
@@ -131,11 +141,45 @@ def _load():
         C.c_uint64,
         C.c_uint64,
     ]
-    lib.bridge_sum_rows.argtypes = [
+    lib.bridge_reduce_candidates.argtypes = [
         C.c_uint32,
-        *(C.c_uint64,) * 5,
-        *(C.c_uint32,) * 5,
-        *(C.c_int32,) * 4,
+        C.POINTER(C.c_uint64),
+        C.POINTER(C.c_uint64),
+        C.POINTER(C.c_uint64),
+        C.POINTER(C.c_uint64),
+        C.c_uint32,
+        C.c_uint32,
+        C.c_char_p,
+        C.c_char_p,
+        C.c_char_p,
+        C.c_int32,
+        C.POINTER(C.c_void_p),
+    ]
+    lib.bridge_fused_reduce_candidates.argtypes = [
+        C.c_uint32,
+        C.c_char_p,
+        C.c_char_p,
+        C.POINTER(C.c_void_p),
+    ]
+    lib.bridge_reduce_launch.argtypes = [
+        C.c_uint32,
+        C.c_uint64,
+        C.c_uint64,
+        C.c_uint64,
+        C.c_uint64,
+        C.c_uint64,
+        C.POINTER(C.c_uint64),
+        C.POINTER(C.c_uint64),
+        C.POINTER(C.c_uint64),
+        C.POINTER(C.c_uint64),
+        C.c_uint32,
+        C.c_uint32,
+        C.c_char_p,
+        C.c_char_p,
+        C.c_char_p,
+        C.c_char_p,
+        *(C.c_uint64,) * 6,
+        *(C.c_int32,) * 3,
     ]
     lib.bridge_fused_reduce.argtypes = [
         C.c_uint32,
@@ -144,7 +188,9 @@ def _load():
         C.c_char_p,
         C.POINTER(C.c_uint64),
         C.POINTER(C.c_uint64),
-        *(C.c_uint32,) * 2,
+        C.c_uint32,
+        C.c_char_p,
+        *(C.c_uint64,) * 6,
         *(C.c_int32,) * 2,
     ]
     _check(lib, lib.bridge_set_allocator(*_CALLBACKS))
@@ -178,17 +224,31 @@ def _stream(device):
     return stream
 
 
+_LAUNCH_COUNT = 0
+_LAUNCH_COUNT_LOCK = threading.Lock()
+
+
+def launch_count():
+    """Process-wide count of successful bridged CubeK kernel launches."""
+    with _LAUNCH_COUNT_LOCK:
+        return _LAUNCH_COUNT
+
+
 def _launch(code, lib, stream, tensors, record_stream):
     """Raises the bridge's error for a failed call and, if ``record_stream``
     (``None``: ``RECORD_STREAM``), records the tensors on the stream the call
     ran on."""
+    global _LAUNCH_COUNT
     # Recorded whether or not the call failed: a launch that failed its check
     # may still have been enqueued.
     if RECORD_STREAM if record_stream is None else record_stream:
         for tensor in tensors:
-            tensor.record_stream(stream)
+            if tensor is not None:
+                tensor.record_stream(stream)
     if code:
         raise BridgeError(lib.bridge_last_error().decode(errors="replace"))
+    with _LAUNCH_COUNT_LOCK:
+        _LAUNCH_COUNT += 1
 
 
 def _device(*tensors):
@@ -248,6 +308,25 @@ def _numerics(contraction, exact_division):
     return (1 if contraction else 0, 1 if exact_division else 0)
 
 
+def _dtype_name(dtype):
+    if isinstance(dtype, str):
+        return dtype
+    return str(dtype).removeprefix("torch.")
+
+
+def _u64_array(values):
+    arr = (C.c_uint64 * len(values))(*values)
+    return arr
+
+
+def _read_owned_json(lib, ptr):
+    try:
+        raw = C.cast(ptr, C.c_char_p).value
+        return json.loads(raw.decode())
+    finally:
+        lib.bridge_free_string(ptr)
+
+
 def test_add_one(input, output, *, record_stream=None):
     """``output = input + 1`` for contiguous float32 tensors: the bridge's own
     test kernel."""
@@ -268,103 +347,179 @@ def test_add_one(input, output, *, record_stream=None):
     _launch(code, lib, stream, (input, output), record_stream)
 
 
-FLOAT_CODES = {torch.float32: 0, torch.float16: 1, torch.bfloat16: 2}
-
-# CubeK's reduce routines, each with its inferred blueprint (see the library).
-ROUTINES = {"unit": 0, "plane": 1, "plane_shared": 2, "cube": 3, "cube_unit": 4}
-
-
-# CubeK vectorizes by shape and strides alone, so each address must be aligned
-# to its widest vector.
-ALIGNMENT = 16
-
-
-def sum_rows(
-    input,
-    output,
-    routine,
-    *,
-    parallel_output=False,
-    forced_planes=0,
-    unit_elements=1,
-    static_sizes=False,
-    contraction=True,
-    exact_division=False,
-    record_stream=None,
+@lru_cache(maxsize=512)
+def _reduce_candidates_cached(
+    device,
+    shape,
+    strides,
+    out_shape,
+    out_strides,
+    axis,
+    input_dtype,
+    acc_dtype,
+    output_dtype,
+    has_epilogue,
 ):
-    """``output[r] = input[r, :].sum()`` with CubeK's reduce, accumulated in
-    float32: ``input`` a contiguous matrix, ``output`` a contiguous vector of
-    its rows, both 16-byte aligned. ``parallel_output`` is CubeK's
-    ``parallel_output_vectorization``; ``forced_planes`` forces a cube routine
-    to that many planes per cube instead of CubeK's inference (``cube``: one
-    accumulator per plane, merged by a plane reduction; ``cube_unit``: one per
-    unit, merged as a tree in shared memory), at most the plane size, each unit
-    keeping ``unit_elements`` elements as separate partials (at least one
-    vector). ``static_sizes`` compiles the kernel for this shape, its shape
-    arithmetic folded, as Inductor's static sizes are: one kernel per shape."""
-    if input.dim() != 2 or not input.is_contiguous() or not output.is_contiguous():
-        raise BridgeError("sum_rows takes a contiguous matrix and a contiguous vector")
-    rows, cols = input.shape
-    if output.numel() != rows:
-        raise BridgeError("sum_rows writes one value per row")
-    if input.dtype not in FLOAT_CODES or output.dtype not in FLOAT_CODES:
-        raise BridgeError("sum_rows takes float32, float16 or bfloat16")
-    if input.data_ptr() % ALIGNMENT or output.data_ptr() % ALIGNMENT:
-        raise BridgeError(f"sum_rows takes {ALIGNMENT}-byte aligned tensors")
-    sum_rows_unchecked(
-        input,
-        output,
-        rows,
-        cols,
-        routine,
-        parallel_output=parallel_output,
-        forced_planes=forced_planes,
-        unit_elements=unit_elements,
-        static_sizes=static_sizes,
-        contraction=contraction,
-        exact_division=exact_division,
-        record_stream=record_stream,
-    )
-
-
-def sum_rows_unchecked(
-    input,
-    output,
-    rows,
-    cols,
-    routine,
-    *,
-    parallel_output=False,
-    forced_planes=0,
-    unit_elements=1,
-    static_sizes=False,
-    contraction=True,
-    exact_division=False,
-    record_stream=None,
-):
-    """``sum_rows`` over ``rows x cols`` values from ``input.data_ptr()``, for
-    callers whose own rules proved the layout, dtypes and alignment."""
     lib = _LIBRARY or library()
-    device = _device(input, output)
-    _observe(lib, device)
-    stream = _stream(device)
-    code = lib.bridge_sum_rows(
+    rank = len(shape)
+    out_ptr = C.c_void_p()
+    code = lib.bridge_reduce_candidates(
         device,
-        stream.cuda_stream,
-        input.data_ptr(),
-        output.data_ptr(),
-        rows,
-        cols,
-        FLOAT_CODES[input.dtype],
-        FLOAT_CODES[output.dtype],
-        ROUTINES[routine],
-        forced_planes,
-        unit_elements,
-        1 if static_sizes else 0,
-        1 if parallel_output else 0,
-        *_numerics(contraction, exact_division),
+        _u64_array(shape),
+        _u64_array(strides),
+        _u64_array(out_shape),
+        _u64_array(out_strides),
+        rank,
+        axis,
+        input_dtype.encode(),
+        acc_dtype.encode(),
+        output_dtype.encode(),
+        1 if has_epilogue else 0,
+        C.byref(out_ptr),
     )
-    _launch(code, lib, stream, (input, output), record_stream)
+    _check(lib, code)
+    return _read_owned_json(lib, out_ptr)
+
+
+def _device_index(device):
+    if isinstance(device, torch.device):
+        return (
+            torch.cuda.current_device() if device.index is None else int(device.index)
+        )
+    return int(device)
+
+
+def reduce_candidates(
+    device,
+    shape,
+    strides,
+    out_shape,
+    out_strides,
+    axis,
+    input_dtype,
+    acc_dtype="float32",
+    output_dtype=None,
+    *,
+    has_epilogue=False,
+):
+    """Queries CubeK's generic ``ReduceCandidate::list(hw)`` for a sum
+    reduction problem on ``device``.
+
+    Returns ``{"workspace_bytes": {...}, "candidates": [...]}`` where each
+    candidate entry reports its opaque ``name``, ``applicable``,
+    ``decline_reason``, ``is_atomic``, ``requires_workspace``,
+    ``prepared_group``, ``cube_count``, ``cube_dim``, and ``estimate``.
+    """
+    device = _device_index(device)
+    in_name = _dtype_name(input_dtype)
+    acc_name = _dtype_name(acc_dtype)
+    out_name = in_name if output_dtype is None else _dtype_name(output_dtype)
+    return _reduce_candidates_cached(
+        device,
+        tuple(int(x) for x in shape),
+        tuple(int(x) for x in strides),
+        tuple(int(x) for x in out_shape),
+        tuple(int(x) for x in out_strides),
+        int(axis),
+        in_name,
+        acc_name,
+        out_name,
+        bool(has_epilogue),
+    )
+
+
+@lru_cache(maxsize=512)
+def _fused_reduce_candidates_cached(device, semantic_json, layout_json):
+    lib = _LIBRARY or library()
+    out_ptr = C.c_void_p()
+    code = lib.bridge_fused_reduce_candidates(
+        device,
+        semantic_json.encode(),
+        layout_json.encode(),
+        C.byref(out_ptr),
+    )
+    _check(lib, code)
+    return _read_owned_json(lib, out_ptr)
+
+
+def fused_reduce_candidates(device, semantic, layout):
+    """Queries CubeK's generic ``ReduceCandidate::list(hw)`` for a fused
+    schema-3 reduction descriptor over ``layout`` on ``device``."""
+    return _fused_reduce_candidates_cached(
+        _device_index(device),
+        json.dumps(semantic, sort_keys=True, separators=(",", ":")),
+        json.dumps(layout, sort_keys=True, separators=(",", ":")),
+    )
+
+
+def allocate_workspace(device, workspace_bytes):
+    """Allocates a stream-ordered ``ReduceWorkspace`` from PyTorch's CUDA
+    caching allocator on ``device``'s current stream.
+
+    ``partials`` and ``partial_indices`` are uninitialized (``torch.empty``);
+    ``arrivals`` is zero-initialized on the current stream (``torch.zeros``).
+    Per-launch allocation guarantees non-aliasing across concurrent streams,
+    stream-ordered async lifetime, exact PyTorch allocator accounting, and
+    safe repeated CUDA graph replay.
+    """
+    dev = torch.device("cuda", _device_index(device))
+    partials_n = int(workspace_bytes["partials"])
+    indices_n = int(workspace_bytes["partial_indices"])
+    arrivals_n = int(workspace_bytes["arrivals"])
+    partials = torch.empty(partials_n, dtype=torch.uint8, device=dev)
+    partial_indices = (
+        torch.empty(indices_n, dtype=torch.uint8, device=dev) if indices_n else None
+    )
+    arrivals = torch.zeros(arrivals_n, dtype=torch.uint8, device=dev)
+    return (partials, partial_indices, arrivals)
+
+
+def _validate_workspace_tensor(tensor, device, name):
+    if not isinstance(tensor, torch.Tensor) or not tensor.is_cuda:
+        raise BridgeError(f"workspace {name} must be a CUDA tensor")
+    if tensor.get_device() != device:
+        raise BridgeError(f"workspace {name} must be on cuda:{device}")
+    if not tensor.is_contiguous():
+        raise BridgeError(f"workspace {name} must be contiguous")
+
+
+def _workspace_args(device, info, candidate_name, workspace):
+    if workspace is not None:
+        partials, partial_indices, arrivals = workspace
+        _validate_workspace_tensor(partials, device, "partials")
+        if partial_indices is not None:
+            _validate_workspace_tensor(partial_indices, device, "partial_indices")
+        _validate_workspace_tensor(arrivals, device, "arrivals")
+        return (
+            partials.data_ptr(),
+            partials.numel() * partials.element_size(),
+            partial_indices.data_ptr() if partial_indices is not None else 0,
+            partial_indices.numel() * partial_indices.element_size()
+            if partial_indices is not None
+            else 0,
+            arrivals.data_ptr(),
+            arrivals.numel() * arrivals.element_size(),
+            (partials, partial_indices, arrivals),
+        )
+    entry = next(
+        (c for c in info["candidates"] if c["name"] == candidate_name),
+        None,
+    )
+    if entry is not None and entry["requires_workspace"]:
+        ws = allocate_workspace(device, info["workspace_bytes"])
+        partials, partial_indices, arrivals = ws
+        return (
+            partials.data_ptr(),
+            partials.numel() * partials.element_size(),
+            partial_indices.data_ptr() if partial_indices is not None else 0,
+            partial_indices.numel() * partial_indices.element_size()
+            if partial_indices is not None
+            else 0,
+            arrivals.data_ptr(),
+            arrivals.numel() * arrivals.element_size(),
+            ws,
+        )
+    return (0, 0, 0, 0, 0, 0, ())
 
 
 def _span_bytes(tensor):
@@ -377,43 +532,291 @@ def _span_bytes(tensor):
     return (last + 1) * tensor.element_size()
 
 
-def fused_reduce(
-    semantic,
-    layout,
-    tensors,
-    routine,
+SUPPORTED_FLOATS = frozenset({torch.float32, torch.float16, torch.bfloat16})
+
+
+def reduce_launch(
+    input,
+    output,
+    axis,
+    candidate,
     *,
+    acc_dtype="float32",
+    workspace=None,
+    static_sizes=False,
     contraction=True,
     exact_division=False,
     record_stream=None,
 ):
-    """The schema-3 reduction ``semantic`` run inside CubeK's reduce with
-    ``routine`` and CubeK's inferred blueprint (fused-reduction-bridge 3.2),
-    over the operand ``layout`` (``operand_layout.operand_layout``): its body's
-    loads and per-element ops in CubeK's reads, its per-output ops and stores
-    in CubeK's writes. ``tensors`` are the descriptor's buffers in order; the
-    ops address each from its ``data_ptr()`` as recorded. For callers whose
-    rules proved coverage (``legality.fused_reduce_reason``)."""
-    declared = [b["dtype"] for b in semantic["buffers"]]
-    given = [str(t.dtype).removeprefix("torch.") for t in tensors]
-    if declared != given:
-        raise BridgeError(f"buffers {given} for the descriptor's {declared}")
+    """Launches a stored-input / stored-output CubeK sum reduction by opaque
+    ``candidate`` name along ``axis``.
+
+    ``output`` must match ``input``'s shape with ``axis`` of size 1 (or rank-1
+    reduced shape when ``input.dim() == 2`` and ``output.dim() == 1``, reshaped
+    with a unit axis).
+    """
+    if input.dtype not in SUPPORTED_FLOATS or output.dtype not in SUPPORTED_FLOATS:
+        raise BridgeError("reduce_launch takes float32, float16 or bfloat16")
+    if input.data_ptr() % ALIGNMENT or output.data_ptr() % ALIGNMENT:
+        raise BridgeError(f"reduce_launch takes {ALIGNMENT}-byte aligned tensors")
+    shape = tuple(input.shape)
+    strides = tuple(input.stride())
+    rank = len(shape)
+    axis = axis + rank if axis < 0 else axis
+    if not 0 <= axis < rank:
+        raise BridgeError(f"axis {axis} out of range for rank {rank}")
+    expected_out = list(shape)
+    expected_out[axis] = 1
+    if output.dim() == rank:
+        if list(output.shape) != expected_out:
+            raise BridgeError(
+                f"output shape {tuple(output.shape)} != expected {tuple(expected_out)}"
+            )
+        out_shape = tuple(output.shape)
+        out_strides = tuple(output.stride())
+    elif output.dim() == rank - 1 and output.is_contiguous():
+        squeezed = [s for i, s in enumerate(shape) if i != axis]
+        if list(output.shape) != squeezed:
+            raise BridgeError(
+                f"output shape {tuple(output.shape)} != expected {tuple(squeezed)}"
+            )
+        out_shape = tuple(expected_out)
+        # Insert unit axis stride matching contiguous layout.
+        ost = list(output.stride())
+        ost.insert(axis, 1)
+        out_strides = tuple(ost)
+    else:
+        raise BridgeError(
+            "reduce_launch expects output of input's rank with unit reduced axis "
+            "or contiguous squeezed output"
+        )
+    _reduce_launch_raw(
+        input,
+        output,
+        shape,
+        strides,
+        out_shape,
+        out_strides,
+        axis,
+        candidate,
+        acc_dtype=acc_dtype,
+        workspace=workspace,
+        static_sizes=static_sizes,
+        contraction=contraction,
+        exact_division=exact_division,
+        record_stream=record_stream,
+    )
+
+
+def _reduce_launch_raw(
+    input,
+    output,
+    shape,
+    strides,
+    out_shape,
+    out_strides,
+    axis,
+    candidate,
+    *,
+    acc_dtype="float32",
+    workspace=None,
+    static_sizes=False,
+    contraction=True,
+    exact_division=False,
+    record_stream=None,
+    input_bytes=None,
+    output_bytes=None,
+):
+    lib = _LIBRARY or library()
+    device = _device(input, output)
+    _observe(lib, device)
+    stream = _stream(device)
+    in_dtype = _dtype_name(input.dtype)
+    acc_name = _dtype_name(acc_dtype)
+    out_dtype = _dtype_name(output.dtype)
+    info = _reduce_candidates_cached(
+        device,
+        shape,
+        strides,
+        out_shape,
+        out_strides,
+        axis,
+        in_dtype,
+        acc_name,
+        out_dtype,
+        False,
+    )
+    ws_p_ptr, ws_p_bytes, ws_i_ptr, ws_i_bytes, ws_a_ptr, ws_a_bytes, ws_tensors = (
+        _workspace_args(device, info, candidate, workspace)
+    )
+    in_bytes = _span_bytes(input) if input_bytes is None else input_bytes
+    out_bytes = _span_bytes(output) if output_bytes is None else output_bytes
+    code = lib.bridge_reduce_launch(
+        device,
+        stream.cuda_stream,
+        input.data_ptr(),
+        in_bytes,
+        output.data_ptr(),
+        out_bytes,
+        _u64_array(shape),
+        _u64_array(strides),
+        _u64_array(out_shape),
+        _u64_array(out_strides),
+        len(shape),
+        axis,
+        in_dtype.encode(),
+        acc_name.encode(),
+        out_dtype.encode(),
+        candidate.encode(),
+        ws_p_ptr,
+        ws_p_bytes,
+        ws_i_ptr,
+        ws_i_bytes,
+        ws_a_ptr,
+        ws_a_bytes,
+        1 if static_sizes else 0,
+        *_numerics(contraction, exact_division),
+    )
+    _launch(code, lib, stream, (input, output, *ws_tensors), record_stream)
+
+
+def sum_rows(
+    input,
+    output,
+    candidate,
+    *,
+    acc_dtype="float32",
+    workspace=None,
+    static_sizes=False,
+    contraction=True,
+    exact_division=False,
+    record_stream=None,
+):
+    """``output[r] = input[r, :].sum()`` with CubeK's reduce by opaque
+    ``candidate`` name, accumulated in ``acc_dtype`` (default float32):
+    ``input`` a contiguous matrix, ``output`` a contiguous vector of its rows,
+    both 16-byte aligned."""
+    if input.dim() != 2 or not input.is_contiguous() or not output.is_contiguous():
+        raise BridgeError("sum_rows takes a contiguous matrix and a contiguous vector")
+    rows, cols = input.shape
+    if output.numel() != rows:
+        raise BridgeError("sum_rows writes one value per row")
+    if input.dtype not in SUPPORTED_FLOATS or output.dtype not in SUPPORTED_FLOATS:
+        raise BridgeError("sum_rows takes float32, float16 or bfloat16")
+    if input.data_ptr() % ALIGNMENT or output.data_ptr() % ALIGNMENT:
+        raise BridgeError(f"sum_rows takes {ALIGNMENT}-byte aligned tensors")
+    sum_rows_unchecked(
+        input,
+        output,
+        rows,
+        cols,
+        candidate,
+        acc_dtype=acc_dtype,
+        workspace=workspace,
+        static_sizes=static_sizes,
+        contraction=contraction,
+        exact_division=exact_division,
+        record_stream=record_stream,
+    )
+
+
+def sum_rows_unchecked(
+    input,
+    output,
+    rows,
+    cols,
+    candidate,
+    *,
+    acc_dtype="float32",
+    workspace=None,
+    static_sizes=False,
+    contraction=True,
+    exact_division=False,
+    record_stream=None,
+):
+    """``sum_rows`` over ``rows x cols`` values from ``input.data_ptr()``, for
+    callers whose own rules proved the layout, dtypes and alignment."""
+    _reduce_launch_raw(
+        input,
+        output,
+        (rows, cols),
+        (cols, 1),
+        (rows, 1),
+        (1, 1),
+        1,
+        candidate,
+        acc_dtype=acc_dtype,
+        workspace=workspace,
+        static_sizes=static_sizes,
+        contraction=contraction,
+        exact_division=exact_division,
+        record_stream=record_stream,
+        input_bytes=rows * cols * input.element_size(),
+        output_bytes=rows * output.element_size(),
+    )
+
+
+def fused_reduce(
+    semantic,
+    layout,
+    tensors,
+    candidate,
+    *,
+    workspace=None,
+    contraction=True,
+    exact_division=False,
+    record_stream=None,
+    _prepared=None,
+):
+    """Runs the schema-3 reduction ``semantic`` inside CubeK's reduce via
+    ``TileOperand`` + ``DestinationLaunch`` using opaque ``candidate`` name,
+    over ``layout`` (``operand_layout.operand_layout``). ``tensors`` are the
+    descriptor's buffers in order."""
+    if _prepared is None:
+        declared = [b["dtype"] for b in semantic["buffers"]]
+        given = [_dtype_name(t.dtype) for t in tensors]
+        if declared != given:
+            raise BridgeError(f"buffers {given} for the descriptor's {declared}")
+        semantic_json = json.dumps(semantic, sort_keys=True, separators=(",", ":"))
+        layout_json = json.dumps(layout, sort_keys=True, separators=(",", ":"))
+        sem_bytes = semantic_json.encode()
+        lay_bytes = layout_json.encode()
+        cand_bytes = candidate.encode()
+    else:
+        declared, semantic_json, layout_json, sem_bytes, lay_bytes, cand_bytes = (
+            _prepared
+        )
+        if len(tensors) != len(declared) or any(
+            _dtype_name(t.dtype) != d for t, d in zip(tensors, declared, strict=True)
+        ):
+            given = [_dtype_name(t.dtype) for t in tensors]
+            raise BridgeError(f"buffers {given} for the descriptor's {declared}")
     lib = _LIBRARY or library()
     device = _device(*tensors)
     _observe(lib, device)
     stream = _stream(device)
+    info = _fused_reduce_candidates_cached(device, semantic_json, layout_json)
+    ws_p_ptr, ws_p_bytes, ws_i_ptr, ws_i_bytes, ws_a_ptr, ws_a_bytes, ws_tensors = (
+        _workspace_args(device, info, candidate, workspace)
+    )
     count = len(tensors)
     pointers = (C.c_uint64 * count)(*(t.data_ptr() for t in tensors))
     sizes = (C.c_uint64 * count)(*(_span_bytes(t) for t in tensors))
     code = lib.bridge_fused_reduce(
         device,
         stream.cuda_stream,
-        json.dumps(semantic).encode(),
-        json.dumps(layout).encode(),
+        sem_bytes,
+        lay_bytes,
         pointers,
         sizes,
         count,
-        ROUTINES[routine],
+        cand_bytes,
+        ws_p_ptr,
+        ws_p_bytes,
+        ws_i_ptr,
+        ws_i_bytes,
+        ws_a_ptr,
+        ws_a_bytes,
         *_numerics(contraction, exact_division),
     )
-    _launch(code, lib, stream, tuple(tensors), record_stream)
+    _launch(code, lib, stream, (*tensors, *ws_tensors), record_stream)

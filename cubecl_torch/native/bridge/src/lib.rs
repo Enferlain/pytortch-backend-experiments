@@ -16,28 +16,27 @@
 //! device), as a PyTorch operator does not.
 
 mod fused;
+mod fusion;
 
 use cubecl::cuda::CudaDevice;
 use cubecl::device_handle::{Transport, set_transport};
-use cubecl::ir::{ElemType, FloatKind};
+use cubecl::ir::ElemType;
 use cubecl::prelude::*;
 use cubecl::server::{Handle, StreamAllocator};
+use cubecl::tile::Geometry;
 use cubecl::{CompilationObserver, FpCompilation, with_fp_compilation, with_static_sizes};
 use cubecl_common::device::Device as _;
 use cubecl_environment::stream::StreamId;
-use cubek_reduce::{
-    ReduceDtypes, ReduceStrategy,
-    components::instructions::ReduceOperationConfig,
-    launch::{RoutineStrategy, VectorizationStrategy},
-    routines::{
-        BlueprintStrategy, CubeBlueprint, cube::CubeStrategy, plane::PlaneStrategy,
-        unit::UnitStrategy,
-    },
-    {BoundChecks, IdleMode},
+use cubek_reduce::ReduceOperation;
+use cubek_reduce::kernels::{
+    ReduceCandidate, ReduceElements, ReducePrepared, ReduceRoutineProblem, ReduceTensors,
+    ReduceWorkspace,
 };
+use cubek_std::Hardware;
+use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::ffi::{CString, c_char};
+use std::ffi::{CStr, CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -94,6 +93,20 @@ fn guarded(f: impl FnOnce() -> Result<(), String>) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn bridge_last_error() -> *const c_char {
     LAST_ERROR.with(|e| e.borrow().as_ptr())
+}
+
+/// Frees a C string allocated and returned by a bridge query function.
+///
+/// # Safety
+///
+/// `ptr` must be null or a pointer returned by a bridge function (such as
+/// [`bridge_reduce_candidates`]), freed at most once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bridge_free_string(ptr: *mut c_char) {
+    if !ptr.is_null() {
+        // SAFETY: `ptr` was allocated with `CString::into_raw`.
+        drop(unsafe { CString::from_raw(ptr) });
+    }
 }
 
 /// Device memory from the caller: `allocate(size, stream, device)` returns a
@@ -156,16 +169,13 @@ impl CompilationObserver for CallerObserver {
 /// address is registered for its call only.
 const HANDLE_CACHE: usize = 4096;
 
-/// A device's client, the ids its bound streams were given, and the handles
-/// registered for memory it was given, by stream, address and size.
-///
-/// A handle is only an address mapping: the memory behind an address may be
-/// freed and reallocated by its owner, and the handle then names the new
-/// allocation, which is what a call with that address means. A handle whose
-/// call failed is released, so no failure claim outlives the call.
+/// A device's client, its generic CubeK reduce candidates, the ids its bound
+/// streams were given, and the handles registered for external memory.
 struct Bridged {
     index: u32,
     client: Client,
+    candidates: Vec<ReduceCandidate>,
+    candidate_by_name: HashMap<String, usize>,
     streams: RwLock<HashMap<u64, StreamId>>,
     handles: Mutex<HashMap<(u64, u64, u64), Handle>>,
 }
@@ -190,9 +200,19 @@ fn device(index: u32) -> Result<&'static Bridged, String> {
     set_transport(cuda.to_id(), Transport::CallingThread).map_err(|e| {
         format!("{e}: CubeCL already serves cuda:{index} in this process on another transport")
     })?;
+    let client = cubecl::Device::Cuda(cuda).client();
+    let hw = Hardware::from_client(&client);
+    let candidates = ReduceCandidate::list(&hw);
+    let candidate_by_name = candidates
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.name().clone(), i))
+        .collect();
     let _ = slot.set(Bridged {
         index,
-        client: cubecl::Device::Cuda(cuda).client(),
+        client,
+        candidates,
+        candidate_by_name,
         streams: RwLock::new(HashMap::new()),
         handles: Mutex::new(HashMap::new()),
     });
@@ -200,6 +220,15 @@ fn device(index: u32) -> Result<&'static Bridged, String> {
 }
 
 impl Bridged {
+    /// Looks up a [`ReduceCandidate`] by its opaque CubeK name.
+    fn candidate(&self, name: &str) -> Result<&ReduceCandidate, String> {
+        let &idx = self
+            .candidate_by_name
+            .get(name)
+            .ok_or_else(|| format!("unknown cubek reduce candidate {name:?}"))?;
+        Ok(&self.candidates[idx])
+    }
+
     /// The id of `stream`, bound on first use with the caller's allocator.
     fn stream(&self, stream: u64) -> Result<StreamId, String> {
         if let Some(id) = self.streams.read().map_err(|e| e.to_string())?.get(&stream) {
@@ -344,6 +373,29 @@ fn fp(contraction: i32, precise_division: i32) -> FpCompilation {
     }
 }
 
+unsafe fn read_cstr(ptr: *const c_char, label: &str) -> Result<&str, String> {
+    if ptr.is_null() {
+        return Err(format!("{label} pointer is null"));
+    }
+    // SAFETY: caller guarantees `ptr` is a NUL-terminated UTF-8 C string.
+    unsafe { CStr::from_ptr(ptr) }
+        .to_str()
+        .map_err(|e| format!("{label}: {e}"))
+}
+
+fn parse_elem(ptr: *const c_char, label: &str) -> Result<ElemType, String> {
+    // SAFETY: forwarded from C ABI caller.
+    let name = unsafe { read_cstr(ptr, label)? };
+    cubecl_stage0::replay::elem(name).map_err(|e| format!("{label} {name:?}: {e}"))
+}
+
+fn cube_count_json(count: &CubeCount) -> Value {
+    match count {
+        CubeCount::Static(x, y, z) => json!([x, y, z]),
+        CubeCount::Dynamic(_) => json!(null),
+    }
+}
+
 #[cube(launch_unchecked)]
 fn add_one(input: &[f32], output: &mut [f32]) {
     if ABSOLUTE_POS < output.len() {
@@ -385,179 +437,422 @@ pub extern "C" fn bridge_test_add_one(
     })
 }
 
-/// CubeK's reduce routines, as the caller names them. `forced_planes` > 0
-/// forces a cube routine's blueprint to that many planes of the device's plane
-/// width per cube, instead of CubeK's inference (at most 8 planes): with planes
-/// (code 3) one accumulator per plane, merged by a plane reduction in plane 0;
-/// without (code 4) one per unit, merged as a shared-memory tree. Each unit
-/// keeps `unit_elements` elements as separate partials (at least one vector).
-/// Bounds and idle cubes are masked, which is correct for every shape.
-fn routine(
-    code: u32,
-    forced_planes: u32,
-    unit_elements: u32,
-    plane_size: u32,
-) -> Result<RoutineStrategy, String> {
-    if forced_planes == 0 && unit_elements > 1 {
-        return Err("unit_elements takes a forced blueprint (forced_planes > 0)".into());
+fn query_reduce_candidates(
+    bridged: &Bridged,
+    input_geom: &Geometry,
+    out_geom: &Geometry,
+    axis: usize,
+    elements: ReduceElements,
+    has_epilogue: bool,
+) -> Result<Value, String> {
+    let problem =
+        ReduceRoutineProblem::stated(input_geom, out_geom, axis, ReduceOperation::Sum, elements)
+            .with_unbounded_scratch();
+    let ws_bytes = ReduceWorkspace::bytes_for(
+        &bridged.client,
+        input_geom.shape(),
+        axis,
+        ReduceOperation::Sum,
+        elements,
+        false,
+    );
+
+    let mut prepared_groups: Vec<ReducePrepared> = Vec::new();
+    let mut entries: Vec<Value> = Vec::with_capacity(bridged.candidates.len());
+    for candidate in &bridged.candidates {
+        let is_atomic = candidate.is_atomic();
+        let requires_workspace = candidate.requires_workspace();
+        if has_epilogue && is_atomic {
+            entries.push(json!({
+                "name": candidate.name(),
+                "applicable": false,
+                "decline_reason": "atomic hypercube adds partials across cubes and cannot fuse an output destination",
+                "is_atomic": is_atomic,
+                "requires_workspace": requires_workspace,
+            }));
+            continue;
+        }
+        match candidate.try_prepare_problem(&problem) {
+            Ok(prepared) => {
+                let group = match prepared_groups.iter().position(|p| p == &prepared) {
+                    Some(idx) => idx,
+                    None => {
+                        let idx = prepared_groups.len();
+                        prepared_groups.push(prepared.clone());
+                        idx
+                    }
+                };
+                let launch = prepared.launch();
+                let estimate = candidate.estimate_problem(&problem).map(|est| {
+                    json!({
+                        "cubes": est.cubes,
+                        "units": est.cube.units,
+                        "shared_memory": est.cube.shared_memory,
+                        "demand_bytes": est.demand.as_ref().map(|w| w.bytes),
+                        "demand_ops": est.demand.as_ref().map(|w| w.compute_ops),
+                        "stages": est.staging.as_ref().map(|s| s.stages),
+                    })
+                });
+                entries.push(json!({
+                    "name": candidate.name(),
+                    "applicable": true,
+                    "decline_reason": null,
+                    "is_atomic": is_atomic,
+                    "requires_workspace": requires_workspace,
+                    "prepared_group": group,
+                    "cube_count": cube_count_json(&launch.cube_count),
+                    "cube_dim": [launch.cube_dim.x, launch.cube_dim.y, launch.cube_dim.z],
+                    "estimate": estimate,
+                }));
+            }
+            Err(decline) => {
+                entries.push(json!({
+                    "name": candidate.name(),
+                    "applicable": false,
+                    "decline_reason": format!("{decline}"),
+                    "is_atomic": is_atomic,
+                    "requires_workspace": requires_workspace,
+                }));
+            }
+        }
     }
-    if forced_planes > 0 {
-        let use_planes = match code {
-            3 => true,
-            4 => false,
-            other => return Err(format!("routine {other} takes no forced blueprint")),
-        };
-        let cube_dim = CubeDim::new_2d(plane_size, forced_planes);
-        return Ok(RoutineStrategy::Cube(BlueprintStrategy::Forced((
-            CubeBlueprint {
-                cube_idle: IdleMode::Mask,
-                bound_checks: BoundChecks::Mask,
-                num_shared_accumulators: if use_planes {
-                    forced_planes as usize
-                } else {
-                    cube_dim.num_elems() as usize
-                },
-                use_planes,
-                unit_elements: unit_elements.max(1) as usize,
-            },
-            cube_dim,
-        ))));
-    }
-    Ok(match code {
-        0 => RoutineStrategy::Unit(BlueprintStrategy::Inferred(UnitStrategy)),
-        1 => RoutineStrategy::Plane(BlueprintStrategy::Inferred(PlaneStrategy {
-            independent: true,
-        })),
-        2 => RoutineStrategy::Plane(BlueprintStrategy::Inferred(PlaneStrategy {
-            independent: false,
-        })),
-        3 => RoutineStrategy::Cube(BlueprintStrategy::Inferred(CubeStrategy {
-            use_planes: true,
-        })),
-        4 => RoutineStrategy::Cube(BlueprintStrategy::Inferred(CubeStrategy {
-            use_planes: false,
-        })),
-        other => return Err(format!("unknown reduce routine {other}")),
-    })
+    let hw = Hardware::from_client(&bridged.client);
+    let cubek_selected = ReduceCandidate::select_by_rule(&hw, &problem);
+    Ok(json!({
+        "cubek_selected": cubek_selected,
+        "workspace_bytes": {
+            "partials": ws_bytes.partials_bytes,
+            "partial_indices": ws_bytes.partial_indices_bytes,
+            "arrivals": ws_bytes.arrivals_bytes,
+        },
+        "candidates": entries,
+    }))
 }
 
-fn float(code: u32) -> Result<(ElemType, u64), String> {
-    Ok(match code {
-        0 => (ElemType::Float(FloatKind::F32), 4),
-        1 => (ElemType::Float(FloatKind::F16), 2),
-        2 => (ElemType::Float(FloatKind::BF16), 2),
-        other => return Err(format!("unknown float type {other}")),
-    })
-}
-
-/// Row sums with CubeK's reduce: `output[r] = sum(input[r, :])` for a
-/// contiguous `rows x cols` input, accumulated in float32. `routine` names
-/// the CubeK routine (0 unit; 1, 2 plane with independent accumulators or
-/// not; 3, 4 cube with planes or not), each with CubeK's inferred blueprint.
-/// `forced_planes` (0: CubeK's inference) forces a cube routine's planes per
-/// cube, each unit keeping `unit_elements` elements (0 or 1: one vector) as
-/// separate partials (see [`routine`]).
-/// `static_sizes` (0 or 1) compiles the kernel for this `rows x cols`
-/// (CubeCL's `with_static_sizes`), as Inductor writes static sizes as
-/// literals: one kernel per shape, with its shape arithmetic folded.
-/// `parallel_output` (0 or 1) is CubeK's `parallel_output_vectorization`:
-/// each unit reduces as many rows as its output vector holds. `input_type`
-/// and `output_type` are 0 float32, 1 float16, 2 bfloat16. Both addresses
-/// must be aligned to CubeK's widest vector (16 bytes): CubeCL vectorizes by
-/// shape and strides alone, as for the memory it allocates itself.
+/// Queries CubeK's generic [`ReduceCandidate`] list for a sum reduction problem
+/// on `device_index`, returning a newly allocated JSON string in `*out_json`
+/// (free with [`bridge_free_string`]).
+///
+/// The JSON payload reports:
+/// - `workspace_bytes`: `{partials, partial_indices, arrivals}` from
+///   [`ReduceWorkspace::bytes_for`],
+/// - `candidates`: every candidate from `ReduceCandidate::list(hw)` with its
+///   opaque `name`, `applicable`, `decline_reason`, `is_atomic`,
+///   `requires_workspace`, `prepared_group` (matching equal `ReducePrepared`
+///   compilations), `cube_count`, `cube_dim`, and `estimate`.
+///
+/// # Safety
+///
+/// `shape`, `strides`, `out_shape`, and `out_strides` must point to `rank`
+/// `u64` values each; dtype pointers must be NUL-terminated C strings;
+/// `out_json` must be a valid non-null pointer.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
-pub extern "C" fn bridge_sum_rows(
+pub unsafe extern "C" fn bridge_reduce_candidates(
+    device_index: u32,
+    shape: *const u64,
+    strides: *const u64,
+    out_shape: *const u64,
+    out_strides: *const u64,
+    rank: u32,
+    axis: u32,
+    input_dtype: *const c_char,
+    acc_dtype: *const c_char,
+    output_dtype: *const c_char,
+    has_epilogue: i32,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    guarded(|| {
+        if out_json.is_null() {
+            return Err("out_json pointer is null".into());
+        }
+        let rank = rank as usize;
+        if rank == 0 {
+            return Err("rank must be at least 1".into());
+        }
+        if shape.is_null() || strides.is_null() || out_shape.is_null() || out_strides.is_null() {
+            return Err("shape or strides pointer is null".into());
+        }
+        let axis = axis as usize;
+        if axis >= rank {
+            return Err(format!("axis {axis} out of range for rank {rank}"));
+        }
+        // SAFETY: caller passes `rank` u64 entries in each slice.
+        let in_shape: Vec<usize> = (0..rank)
+            .map(|i| unsafe { *shape.add(i) as usize })
+            .collect();
+        let in_strides: Vec<usize> = (0..rank)
+            .map(|i| unsafe { *strides.add(i) as usize })
+            .collect();
+        let o_shape: Vec<usize> = (0..rank)
+            .map(|i| unsafe { *out_shape.add(i) as usize })
+            .collect();
+        let o_strides: Vec<usize> = (0..rank)
+            .map(|i| unsafe { *out_strides.add(i) as usize })
+            .collect();
+        let elements = ReduceElements {
+            input: parse_elem(input_dtype, "input_dtype")?,
+            accumulator: parse_elem(acc_dtype, "acc_dtype")?,
+            out: parse_elem(output_dtype, "output_dtype")?,
+        };
+        let in_axes: Vec<(usize, usize)> = in_shape
+            .iter()
+            .copied()
+            .zip(in_strides.iter().copied())
+            .collect();
+        let out_axes: Vec<(usize, usize)> = o_shape
+            .iter()
+            .copied()
+            .zip(o_strides.iter().copied())
+            .collect();
+        let input_geom = Geometry::new(&in_axes);
+        let out_geom = Geometry::new(&out_axes);
+        let bridged = device(device_index)?;
+        let payload = query_reduce_candidates(
+            bridged,
+            &input_geom,
+            &out_geom,
+            axis,
+            elements,
+            has_epilogue != 0,
+        )?;
+        let cstr = CString::new(payload.to_string()).map_err(|e| e.to_string())?;
+        // SAFETY: `out_json` is checked non-null above.
+        unsafe { *out_json = cstr.into_raw() };
+        Ok(())
+    })
+}
+
+/// Queries CubeK's generic [`ReduceCandidate`] list for a fused reduction
+/// (`descriptor` + `layout` JSON) on `device_index`, returning a newly
+/// allocated JSON string in `*out_json` (free with [`bridge_free_string`]).
+///
+/// # Safety
+///
+/// `descriptor` and `layout` must be NUL-terminated C strings; `out_json` must
+/// be a valid non-null pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bridge_fused_reduce_candidates(
+    device_index: u32,
+    descriptor: *const c_char,
+    layout: *const c_char,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    guarded(|| {
+        if out_json.is_null() {
+            return Err("out_json pointer is null".into());
+        }
+        let parse_json = |p: *const c_char, label: &str| -> Result<Value, String> {
+            let s = unsafe { read_cstr(p, label)? };
+            serde_json::from_str(s).map_err(|e| format!("{label}: {e}"))
+        };
+        let descriptor = parse_json(descriptor, "descriptor")?;
+        let layout = parse_json(layout, "layout")?;
+        let body = fused::FusedBody::new(&descriptor, &layout).map_err(|e| e.to_string())?;
+        let elements = fused::elements(&descriptor, &body).map_err(|e| e.to_string())?;
+        let bridged = device(device_index)?;
+        let payload = query_reduce_candidates(
+            bridged,
+            &body.input_geometry(),
+            &body.output_geometry(),
+            body.axis(),
+            elements,
+            true,
+        )?;
+        let cstr = CString::new(payload.to_string()).map_err(|e| e.to_string())?;
+        // SAFETY: `out_json` is checked non-null above.
+        unsafe { *out_json = cstr.into_raw() };
+        Ok(())
+    })
+}
+
+/// Launches a plain stored-input / stored-output CubeK sum reduction by opaque
+/// `candidate_name` over arbitrary `(shape, strides)` -> `(out_shape, out_strides)`
+/// along `axis`.
+///
+/// When `candidate.requires_workspace()` is true, `ws_*` provide the caller's
+/// stream-ordered `ReduceWorkspace` buffers (`partials`, `partial_indices`,
+/// `arrivals`); otherwise pass zeros.
+///
+/// # Safety
+///
+/// `shape`, `strides`, `out_shape`, `out_strides` must hold `rank` `u64`
+/// values; `input_dtype`, `acc_dtype`, `output_dtype`, `candidate_name` must
+/// be NUL-terminated C strings.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn bridge_reduce_launch(
     device_index: u32,
     stream: u64,
-    input: u64,
-    output: u64,
-    rows: u64,
-    cols: u64,
-    input_type: u32,
-    output_type: u32,
-    routine_code: u32,
-    forced_planes: u32,
-    unit_elements: u32,
+    input_ptr: u64,
+    input_bytes: u64,
+    out_ptr: u64,
+    out_bytes: u64,
+    shape: *const u64,
+    strides: *const u64,
+    out_shape: *const u64,
+    out_strides: *const u64,
+    rank: u32,
+    axis: u32,
+    input_dtype: *const c_char,
+    acc_dtype: *const c_char,
+    output_dtype: *const c_char,
+    candidate_name: *const c_char,
+    ws_partials_ptr: u64,
+    ws_partials_bytes: u64,
+    ws_partial_indices_ptr: u64,
+    ws_partial_indices_bytes: u64,
+    ws_arrivals_ptr: u64,
+    ws_arrivals_bytes: u64,
     static_sizes: i32,
-    parallel_output: i32,
     contraction: i32,
     precise_division: i32,
 ) -> i32 {
     guarded(|| {
-        let (input_elem, input_size) = float(input_type)?;
-        let (output_elem, output_size) = float(output_type)?;
+        let rank = rank as usize;
+        if rank == 0 {
+            return Err("rank must be at least 1".into());
+        }
+        if shape.is_null() || strides.is_null() || out_shape.is_null() || out_strides.is_null() {
+            return Err("shape or strides pointer is null".into());
+        }
+        let axis = axis as usize;
+        if axis >= rank {
+            return Err(format!("axis {axis} out of range for rank {rank}"));
+        }
+        let in_shape: Vec<usize> = (0..rank)
+            .map(|i| unsafe { *shape.add(i) as usize })
+            .collect();
+        let in_strides: Vec<usize> = (0..rank)
+            .map(|i| unsafe { *strides.add(i) as usize })
+            .collect();
+        let o_shape: Vec<usize> = (0..rank)
+            .map(|i| unsafe { *out_shape.add(i) as usize })
+            .collect();
+        let o_strides: Vec<usize> = (0..rank)
+            .map(|i| unsafe { *out_strides.add(i) as usize })
+            .collect();
+        let elements = ReduceElements {
+            input: parse_elem(input_dtype, "input_dtype")?,
+            accumulator: parse_elem(acc_dtype, "acc_dtype")?,
+            out: parse_elem(output_dtype, "output_dtype")?,
+        };
+        let cname = unsafe { read_cstr(candidate_name, "candidate_name")? };
         let bridged = device(device_index)?;
-        let plane_size = bridged.client.properties().hardware.plane_size_max;
-        let strategy = ReduceStrategy {
-            routine: routine(routine_code, forced_planes, unit_elements, plane_size)?,
-            vectorization: VectorizationStrategy {
-                parallel_output_vectorization: parallel_output != 0,
-            },
-            autotune_level: Default::default(),
-        };
-        let dtypes = ReduceDtypes {
-            input: input_elem,
-            output: output_elem,
-            accumulation: ElemType::Float(FloatKind::F32),
-        };
-        let (r, c) = (rows as usize, cols as usize);
+        let candidate = bridged.candidate(cname)?;
+        let has_ws =
+            candidate.requires_workspace() || ws_partials_bytes > 0 || ws_arrivals_bytes > 0;
+        if has_ws
+            && (ws_partials_ptr == 0
+                || ws_partials_bytes == 0
+                || ws_arrivals_ptr == 0
+                || ws_arrivals_bytes == 0)
+        {
+            return Err(format!("candidate {cname:?} requires a complete workspace"));
+        }
+        let mut memory = vec![(input_ptr, input_bytes), (out_ptr, out_bytes)];
+        if has_ws {
+            memory.push((ws_partials_ptr, ws_partials_bytes));
+            memory.push((ws_partial_indices_ptr, ws_partial_indices_bytes));
+            memory.push((ws_arrivals_ptr, ws_arrivals_bytes));
+        }
         bridged.call(
             stream,
             fp(contraction, precise_division),
-            &[
-                (input, rows * cols * input_size),
-                (output, rows * output_size),
-            ],
+            &memory,
             |client, handles| {
-                // SAFETY: the shapes and strides describe exactly the bytes
-                // each handle covers.
+                // SAFETY: caller guarantees shapes/strides stay within the
+                // registered external buffer bounds.
                 let (input, output) = unsafe {
                     (
                         TensorBinding::from_raw_parts(
                             handles[0].clone(),
-                            [c, 1].into(),
-                            [r, c].into(),
+                            in_strides.clone().into(),
+                            in_shape.clone().into(),
                         ),
                         TensorBinding::from_raw_parts(
                             handles[1].clone(),
-                            [1, 1].into(),
-                            [r, 1].into(),
+                            o_strides.clone().into(),
+                            o_shape.clone().into(),
                         ),
                     )
                 };
-                let launch = || {
-                    cubek_reduce::reduce(
-                        client,
-                        input,
-                        output,
-                        1,
-                        strategy,
-                        ReduceOperationConfig::Sum,
-                        dtypes,
-                    )
-                };
-                match static_sizes {
-                    0 => launch(),
-                    _ => with_static_sizes(launch),
+                let mut tensors =
+                    ReduceTensors::new(client, input, output, axis, ReduceOperation::Sum, elements);
+                if has_ws {
+                    tensors = tensors.with_workspace(ReduceWorkspace {
+                        partials: handles[2].clone(),
+                        partial_indices: handles[3].clone(),
+                        arrivals: handles[4].clone(),
+                    });
                 }
-                .map_err(|e| format!("{e:?}"))
+                let run = || candidate.launch(&tensors);
+                match static_sizes {
+                    0 => run(),
+                    _ => with_static_sizes(run),
+                }
+                .map_err(|e| format!("{e}"))
             },
         )
     })
 }
 
-/// The fused ecosystem reduce (fused-reduction-bridge 3.2): runs the schema-3
-/// reduction `descriptor` (JSON, NUL-terminated) inside CubeK's reduce with
-/// routine `routine_code` (as [`bridge_sum_rows`], CubeK's inferred blueprint),
-/// over the operand `layout` (JSON: `operand_layout.operand_layout`). The
-/// descriptor's buffers are `pointers[i]` of `bytes[i]` bytes each, `count` of
-/// them, in descriptor order; its ops address them as recorded.
+struct ParsedFused {
+    body: fused::FusedBody,
+    elements: ReduceElements,
+    elems: Vec<ElemType>,
+}
+
+type FusedCache = RwLock<HashMap<String, HashMap<String, Arc<ParsedFused>>>>;
+
+static FUSED_CACHE: OnceLock<FusedCache> = OnceLock::new();
+
+fn parsed_fused(desc_str: &str, layout_str: &str) -> Result<Arc<ParsedFused>, String> {
+    let cache = FUSED_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Some(hit) = cache
+        .read()
+        .expect("fused cache lock poisoned")
+        .get(desc_str)
+        .and_then(|by_layout| by_layout.get(layout_str))
+        .cloned()
+    {
+        return Ok(hit);
+    }
+    let descriptor: Value =
+        serde_json::from_str(desc_str).map_err(|e| format!("descriptor: {e}"))?;
+    let layout: Value = serde_json::from_str(layout_str).map_err(|e| format!("layout: {e}"))?;
+    let body = fused::FusedBody::new(&descriptor, &layout).map_err(|e| e.to_string())?;
+    let elements = fused::elements(&descriptor, &body).map_err(|e| e.to_string())?;
+    let declared = descriptor["buffers"].as_array().ok_or("buffers missing")?;
+    let elems = declared
+        .iter()
+        .map(|b| {
+            cubecl_stage0::replay::elem(b["dtype"].as_str().unwrap_or_default())
+                .map_err(|e| e.to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let entry = Arc::new(ParsedFused {
+        body,
+        elements,
+        elems,
+    });
+    let mut map = cache.write().expect("fused cache lock poisoned");
+    if map.values().map(HashMap::len).sum::<usize>() >= 1024 {
+        map.clear();
+    }
+    map.entry(desc_str.to_owned())
+        .or_default()
+        .insert(layout_str.to_owned(), entry.clone());
+    Ok(entry)
+}
+
+/// Launches a fused prologue+epilogue reduction over `cubek-reduce`'s
+/// `TileOperand` + `DestinationLaunch` seam using opaque `candidate_name`.
 ///
 /// # Safety
 ///
-/// `descriptor` and `layout` are NUL-terminated strings, and `pointers` and
-/// `bytes` point to `count` values each.
+/// `descriptor`, `layout`, and `candidate_name` must be NUL-terminated C
+/// strings; `pointers` and `bytes` must point to `count` `u64` values each.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn bridge_fused_reduce(
@@ -568,56 +863,79 @@ pub unsafe extern "C" fn bridge_fused_reduce(
     pointers: *const u64,
     bytes: *const u64,
     count: u32,
-    routine_code: u32,
+    candidate_name: *const c_char,
+    ws_partials_ptr: u64,
+    ws_partials_bytes: u64,
+    ws_partial_indices_ptr: u64,
+    ws_partial_indices_bytes: u64,
+    ws_arrivals_ptr: u64,
+    ws_arrivals_bytes: u64,
     contraction: i32,
     precise_division: i32,
 ) -> i32 {
     guarded(|| {
-        let text = |p: *const c_char| -> Result<serde_json::Value, String> {
-            // SAFETY: the caller passes NUL-terminated strings.
-            let s = unsafe { std::ffi::CStr::from_ptr(p) }
-                .to_str()
-                .map_err(|e| e.to_string())?;
-            serde_json::from_str(s).map_err(|e| e.to_string())
-        };
-        let (descriptor, layout) = (text(descriptor)?, text(layout)?);
-        let body = fused::FusedBody::new(&descriptor, &layout).map_err(|e| e.to_string())?;
-        let dtypes = fused::dtypes(&descriptor, &body).map_err(|e| e.to_string())?;
-        let declared = descriptor["buffers"].as_array().ok_or("buffers missing")?;
-        if declared.len() != count as usize {
-            return Err(format!("{count} buffers for {} declared", declared.len()));
+        let desc_str = unsafe { read_cstr(descriptor, "descriptor")? };
+        let layout_str = unsafe { read_cstr(layout, "layout")? };
+        let cname = unsafe { read_cstr(candidate_name, "candidate_name")? };
+        let parsed = parsed_fused(desc_str, layout_str)?;
+        if parsed.elems.len() != count as usize {
+            return Err(format!(
+                "{count} buffers for {} declared",
+                parsed.elems.len()
+            ));
         }
-        let elems = declared
-            .iter()
-            .map(|b| {
-                cubecl_stage0::replay::elem(b["dtype"].as_str().unwrap_or_default())
-                    .map_err(|e| e.to_string())
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        // SAFETY: the caller passes `count` pointers and sizes.
-        let memory: Vec<(u64, u64)> = (0..count as usize)
+        let bridged = device(device_index)?;
+        let candidate = bridged.candidate(cname)?;
+        let has_ws =
+            candidate.requires_workspace() || ws_partials_bytes > 0 || ws_arrivals_bytes > 0;
+        if has_ws
+            && (ws_partials_ptr == 0
+                || ws_partials_bytes == 0
+                || ws_arrivals_ptr == 0
+                || ws_arrivals_bytes == 0)
+        {
+            return Err(format!("candidate {cname:?} requires a complete workspace"));
+        }
+        let count = count as usize;
+        if count > 0 && (pointers.is_null() || bytes.is_null()) {
+            return Err("pointers or bytes pointer is null".into());
+        }
+        // SAFETY: caller passes `count` pointers and sizes.
+        let mut memory: Vec<(u64, u64)> = (0..count)
             .map(|i| unsafe { (*pointers.add(i), *bytes.add(i)) })
             .collect();
-        let bridged = device(device_index)?;
-        let plane_size = bridged.client.properties().hardware.plane_size_max;
-        let routine = routine(routine_code, 0, 0, plane_size)?;
+        if has_ws {
+            memory.push((ws_partials_ptr, ws_partials_bytes));
+            memory.push((ws_partial_indices_ptr, ws_partial_indices_bytes));
+            memory.push((ws_arrivals_ptr, ws_arrivals_bytes));
+        }
         bridged.call(
             stream,
             fp(contraction, precise_division),
             &memory,
             |client, handles| {
-                let buffers = handles
+                let buffers: Vec<(Handle, ElemType, usize)> = handles[..count]
                     .iter()
-                    .zip(&elems)
-                    .zip(&memory)
+                    .zip(&parsed.elems)
+                    .zip(&memory[..count])
                     .map(|((handle, elem), (_, size))| {
                         let len = *size as usize / elem.size();
-                        // SAFETY: the handle covers `len` elements of `elem`.
-                        let arg = unsafe { BufferArg::from_raw_parts(handle.clone(), len) };
-                        (arg, *elem, len)
+                        (handle.clone(), *elem, len)
                     })
                     .collect();
-                fused::launch(client, body, dtypes, buffers, routine)
+                let workspace = has_ws.then(|| ReduceWorkspace {
+                    partials: handles[count].clone(),
+                    partial_indices: handles[count + 1].clone(),
+                    arrivals: handles[count + 2].clone(),
+                });
+                fused::launch(
+                    client,
+                    candidate,
+                    parsed.body.clone(),
+                    parsed.elements,
+                    &buffers,
+                    workspace,
+                )
             },
         )
     })

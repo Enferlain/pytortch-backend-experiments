@@ -14,7 +14,6 @@ use cubecl::{self as cubecl, cube, prelude::*};
 /// windowed to it. The bias is where the masking lies, read at each score's own coordinates. The
 /// dot product is written before the walk, for the keys' walk to read.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 pub fn unit_query_gradient_microkernel<EA: Float>(
     queries: &Region,
     query_gradient: &Tile,
@@ -33,22 +32,24 @@ pub fn unit_query_gradient_microkernel<EA: Float>(
     // A tile's clone is a handle to the same cells: the dot product lands in `delta`.
     let mut delta = delta.clone();
     delta.dot::<EA>(out_gradient, out);
-    let mut sum = query_gradient.accumulator::<EA>(
+
+    let mut sum = query_gradient.register_accumulator::<EA>(
         bias,
         key,
-        microkernel.query_gradient.tile_instruction(),
-        Semiring::SUM_PROD,
+        microkernel.query_gradient.software_matmul(),
+        Semiring::SumProd,
     );
 
     sum.zero();
     for step in queries.walk().range(0, steps) {
         let (query, key, value) = (query.at(&step), key.at(&step), value.at(&step));
         let (out_gradient, bias) = (out_gradient.at(&step), bias.at(&step));
-        let mut score = bias.accumulator::<EA>(
+
+        let mut score = bias.register_accumulator::<EA>(
             &query,
             &key,
-            microkernel.score.tile_instruction(),
-            Semiring::SUM_PROD,
+            microkernel.score.software_matmul(),
+            Semiring::SumProd,
         );
 
         score.zero();
@@ -57,11 +58,12 @@ pub fn unit_query_gradient_microkernel<EA: Float>(
         }
 
         score.along(S).probabilities::<EA>(scale, &bias, logsumexp);
-        let mut gradient = bias.accumulator::<EA>(
+
+        let mut gradient = bias.register_accumulator::<EA>(
             &out_gradient,
             &value,
-            microkernel.score_gradient.tile_instruction(),
-            Semiring::SUM_PROD,
+            microkernel.score_gradient.software_matmul(),
+            Semiring::SumProd,
         );
 
         gradient.zero();
@@ -72,6 +74,7 @@ pub fn unit_query_gradient_microkernel<EA: Float>(
         gradient
             .along(S)
             .softmax_gradient::<EA>(&score.along(S), &delta);
+
         let step_sum = sum.at(&step);
         for depth in step.walk() {
             unit_registers_microkernel(&depth, &step_sum, &gradient, &key);

@@ -1,6 +1,6 @@
 use cubecl_core::ir::{
     dialect::{math::TanhOp, memory::LoadOp},
-    interfaces::SizedType,
+    interfaces::TypedExt as _,
     prelude::*,
 };
 
@@ -32,7 +32,7 @@ cuda_op_with_out!(LoadOp, |op, ctx| {
         return format!("*{ptr}");
     };
     // Unsized results (bool) and other widths load normally.
-    let size = type_cast::<dyn SizedType>(&*out.get_type(ctx).deref(ctx)).map(|t| t.size(ctx));
+    let size = out.try_size(ctx);
     let (unit, words, ptx) = match size {
         Some(2) => ("unsigned short", 1, "b16 %0"),
         Some(4) => ("unsigned int", 1, "b32 %0"),
@@ -122,6 +122,7 @@ mod tests {
                 num_tensor_cores: None,
                 min_tensor_cores_dim: None,
                 num_cpu_cores: None,
+                num_cpu_physical_cores: None,
                 last_level_cache_size: None,
                 max_vector_size: VectorSize::MAX,
                 cube_mma_reserved_shared_memory: 0,

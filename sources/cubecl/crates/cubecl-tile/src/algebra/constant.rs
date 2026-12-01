@@ -9,7 +9,7 @@ use cubecl::prelude::*;
 use cubecl::unexpanded;
 
 /// Arithmetic on an integer kernel value that a constant survives.
-pub(crate) trait Integer: Sized {
+pub trait Integer: Sized {
     /// `self + rhs`; `x + 0` passes through.
     fn plus(self, _rhs: Self) -> Self {
         unexpanded!()
@@ -53,7 +53,7 @@ impl Integer for usize {}
 impl Integer for i32 {}
 
 /// Constant-keeping sums over the elements at comptime `picks`.
-pub(crate) trait IntegerSeq<C: Int>: Sized {
+pub trait IntegerSeq<C: Int>: Sized {
     /// Sum of the picked elements (empty picks give `0`).
     fn sum(&self, _picks: Vec<usize>) -> C {
         unexpanded!()
@@ -63,7 +63,7 @@ pub(crate) trait IntegerSeq<C: Int>: Sized {
 impl<C: Int + Integer> IntegerSeq<C> for Sequence<C> {}
 
 /// The constant a non-negative integer expand element holds, if any.
-pub(crate) fn constant<C: Int>(e: &NativeExpand<C>) -> Option<u64> {
+pub fn constant<C: Int>(e: &NativeExpand<C>) -> Option<u64> {
     match e.expand.as_const() {
         Some(ConstantValue::UInt(v)) => Some(v),
         Some(ConstantValue::Int(v)) if v >= 0 => Some(v as u64),
@@ -73,17 +73,20 @@ pub(crate) fn constant<C: Int>(e: &NativeExpand<C>) -> Option<u64> {
 
 fn constant_like<C: Int>(scope: &Scope, v: u64, e: &NativeExpand<C>) -> NativeExpand<C> {
     let ty = match e.expand {
-        ExpandValue::Value(val) => {
-            let ctx = scope.ctx();
-            let scalar = val.try_get_scalar_elem_ty(ctx).unwrap().deref(ctx);
-            try_cast_ty!(scalar, ctx, dyn ScalarType).elem_type(ctx)
-        }
+        ExpandValue::Value(val) => value_elem_type(scope, val),
         ExpandValue::Constant { ty, .. } => ty,
     };
     ExpandValue::constant(v.into(), ty).into()
 }
 
-pub(crate) fn simplified_add<C: Int>(
+/// The element type of the scalar value `val`.
+fn value_elem_type(scope: &Scope, val: cubecl::ir::pliron::value::Value) -> ElemType {
+    let ctx = scope.ctx();
+    let scalar = val.try_get_scalar_elem_ty(ctx).unwrap().deref(ctx);
+    try_cast_ty!(scalar, ctx, dyn ScalarType).elem_type(ctx)
+}
+
+pub fn simplified_add<C: Int>(
     scope: &Scope,
     lhs: NativeExpand<C>,
     rhs: NativeExpand<C>,
@@ -108,13 +111,17 @@ fn simplified_sub<C: Int>(
     }
 }
 
-pub(crate) fn simplified_mul<C: Int>(
+pub fn simplified_mul<C: Int>(
     scope: &Scope,
     lhs: NativeExpand<C>,
     rhs: NativeExpand<C>,
 ) -> NativeExpand<C> {
     match (constant(&lhs), constant(&rhs)) {
-        (Some(a), Some(b)) => constant_like(scope, a * b, &lhs),
+        // A wrapped (negative) coefficient is never folded: its product would not wrap. The same
+        // guard keeps positive products within `i32::MAX`, as `C` may be `i32`.
+        (Some(a), Some(b)) if a.checked_mul(b).is_some_and(|p| p <= i32::MAX as u64) => {
+            constant_like(scope, a * b, &lhs)
+        }
         (Some(0), None) | (None, Some(0)) => constant_like(scope, 0, &lhs),
         (Some(1), None) => rhs,
         (None, Some(1)) => lhs,
@@ -171,7 +178,7 @@ fn simplified_max<C: Int>(
 }
 
 /// Expand twin of [`Integer`]; blanket on integer expand elements.
-pub(crate) trait IntegerExpand<C: Int>: Sized {
+pub trait IntegerExpand<C: Int>: Sized {
     fn __expand_plus_method(self, scope: &Scope, rhs: Self) -> Self;
     fn __expand_minus_method(self, scope: &Scope, rhs: Self) -> Self;
     fn __expand_times_method(self, scope: &Scope, rhs: Self) -> Self;
@@ -217,7 +224,7 @@ impl<C: Int> IntegerExpand<C> for NativeExpand<C> {
 }
 
 /// Expand twin of [`IntegerSeq`]; blanket on integer sequences.
-pub(crate) trait IntegerSeqExpand<C: Int>: Sized {
+pub trait IntegerSeqExpand<C: Int>: Sized {
     fn __expand_sum_method(&self, scope: &Scope, picks: Vec<usize>) -> NativeExpand<C>;
 }
 

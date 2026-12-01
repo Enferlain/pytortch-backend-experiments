@@ -2,37 +2,43 @@
 //! its rules are unit-tested with no GPU.
 //!
 //! The selector runs first. What it answers is how the call reads its cache, and then how the
-//! kernel is chosen: by measurement on one of two autotunes, by rule, or by the caller's pin.
-//! Each routine then chooses its own setting, the autotune's candidates being its settings.
+//! kernel is chosen: by the caller's measurement of the call's query positions, by rule, or by the
+//! caller's pin. Each routine then chooses its own setting, a measurement's candidates being its
+//! settings.
 
 use super::problem::{KvKind, QueryPositions};
 use super::{AttentionKernel, AttentionOpStrategy};
 use crate::kernels::plan::{AttentionPlan, CacheRead, KernelLead, Rebuilt};
-use crate::kernels::tune::{AttentionAutotuneGroups, fastest};
 use crate::kernels::{CubeAttentionKernel, HypercubeAttentionKernel};
-use cubecl::tile::launch::Refusal;
+use cubecl::tile::launch::Decline;
 use cubek_std::plan::{InOrder, Then};
 
 /// The kernel a rule runs at one query position, over a float cache or a packed one.
 const ONE_POSITION_RULE: AttentionKernel =
     AttentionKernel::Hypercube(HypercubeAttentionKernel::LastArrivalShuffle);
 
+/// The kernel that reads a packed cache as it lies at many query positions, staging each step of
+/// keys decoded once for every query of its cube.
+const MANY_POSITIONS_PACKED: AttentionKernel = AttentionKernel::Cube(CubeAttentionKernel::Fragment);
+
 /// A pin of a kernel that reads no packed cache, over a packed cache.
-const PACKED_PIN_UNREAD: Refusal = Refusal::Declined {
-    why: "of the microkernel attention routines, only the hypercube shuffles read a packed cache",
+const PACKED_PIN_UNREAD: Decline = Decline::Unserved {
+    why: "of the microkernel attention routines, only the hypercube shuffles and the staged cube read a packed cache",
 };
 
 /// How a call of `queries` positions over a `cache` runs under `strategy`: the plan its launch
-/// tries, the autotunes it names shipping their routines' group at `groups`.
+/// tries, a measured choice of a call of some query positions being the plan `measured` builds
+/// for them.
 ///
-/// A measuring strategy measures: a call of one query position on the one-position autotune, any
-/// other on the many-positions autotune. A rule runs the hypercube shuffle merged on the last
+/// A measuring strategy measures: a call of one query position on the caller's measurement of one
+/// position, any other on its measurement of many, over a float cache. A rule runs the hypercube shuffle merged on the last
 /// arrival at one position, and the cube fragment routine elsewhere, then what each kernel's scope
 /// names where it declines, down to the unit routine. A pin runs its kernel alone.
 ///
-/// A packed cache is decoded inline at one position under every policy, by the hypercube shuffle
-/// by rule, and rebuilt as floats first elsewhere. Of the pins, only the two hypercube shuffles'
-/// read one.
+/// A packed cache is read as it lies under every policy: at one position by the hypercube shuffle
+/// by rule, at many by the staged cube, which decodes each step of keys into its stage once for
+/// every query of the cube. Where either declines, the cache is rebuilt as floats first. Of the
+/// pins, the two hypercube shuffles' and the staged cube's read one.
 ///
 /// # Errors
 ///
@@ -42,10 +48,10 @@ pub fn select(
     strategy: AttentionOpStrategy,
     queries: QueryPositions,
     cache: KvKind,
-    groups: AttentionAutotuneGroups,
-) -> Result<AttentionPlan, Refusal> {
+    measured: &dyn Fn(QueryPositions) -> AttentionPlan,
+) -> Result<AttentionPlan, Decline> {
     let choice = Choice::of(strategy, queries);
-    let float = || choice.plan(queries, CacheRead::Float, groups);
+    let float = || choice.plan(queries, CacheRead::Float, measured);
     match (cache, choice) {
         (KvKind::Float, _) => Ok(float()),
         (KvKind::Packed, Choice::Pin(kernel)) if kernel.reads_packed() => {
@@ -53,17 +59,20 @@ pub fn select(
         }
         (KvKind::Packed, Choice::Pin(_)) => Err(PACKED_PIN_UNREAD),
         (KvKind::Packed, _) if queries == QueryPositions::One => Ok(Box::new(InOrder::new(vec![
-            Choice::Rule(ONE_POSITION_RULE).plan(queries, CacheRead::Packed, groups),
-            rebuilt(Choice::Rule(AttentionKernel::Unit).plan(queries, CacheRead::Float, groups)),
+            Choice::Rule(ONE_POSITION_RULE).plan(queries, CacheRead::Packed, measured),
+            rebuilt(Choice::Rule(AttentionKernel::Unit).plan(queries, CacheRead::Float, measured)),
         ]))),
-        (KvKind::Packed, _) => Ok(rebuilt(float())),
+        (KvKind::Packed, _) => Ok(Box::new(InOrder::new(vec![
+            Box::new(KernelLead::new(MANY_POSITIONS_PACKED, CacheRead::Packed)),
+            rebuilt(float()),
+        ]))),
     }
 }
 
 /// How a kernel is chosen for a call: measured, by rule, or as the caller pinned it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Choice {
-    /// The fastest candidate of the autotune of the call's query positions.
+    /// The caller's measured choice for the call's query positions.
     Measured,
     /// The kernel's lead by rule, then what its scope names where it declines.
     Rule(AttentionKernel),
@@ -84,16 +93,17 @@ impl Choice {
         }
     }
 
-    /// The plan this choice runs over the cache `cache` says.
+    /// The plan this choice runs over the cache `cache` says, a measured choice the plan `measured`
+    /// builds for the call's query positions.
     fn plan(
         self,
         queries: QueryPositions,
         cache: CacheRead,
-        groups: AttentionAutotuneGroups,
+        measured: &dyn Fn(QueryPositions) -> AttentionPlan,
     ) -> AttentionPlan {
         let lead = |kernel| -> AttentionPlan { Box::new(KernelLead::new(kernel, cache)) };
         match self {
-            Self::Measured => fastest(queries, groups.of(queries)),
+            Self::Measured => measured(queries),
             Self::Pin(kernel) => lead(kernel),
             Self::Rule(kernel) => Box::new(InOrder::new(
                 core::iter::successors(Some(kernel), AttentionKernel::instead_by_rule)
@@ -112,7 +122,7 @@ fn rebuilt(plan: AttentionPlan) -> AttentionPlan {
 #[cfg(test)]
 mod tests {
     use crate::kernels::select::selector::*;
-    use crate::kernels::tune::AttentionAutotuneGroups;
+    use crate::kernels::select::stub_measured;
     use crate::kernels::*;
     use AttentionKernelHeuristic as H;
     use AttentionOpStrategy::{Autotune, Heuristic, Specific};
@@ -128,8 +138,8 @@ mod tests {
 
     /// The tile ceiling: over a float cache the hypercube by rule at one query position and the
     /// cube elsewhere; over a packed one the hypercube decoding inline at one position, the unit
-    /// routine after it, and the cache rebuilt before the cube elsewhere. Nothing measured
-    /// anywhere.
+    /// routine after it, and elsewhere the staged cube decoding into its stage, the cache rebuilt
+    /// before the cube after it. Nothing measured anywhere.
     #[test]
     fn the_tile_ceiling_rules() {
         let tile = Heuristic(H::Tile);
@@ -145,7 +155,7 @@ mod tests {
         assert_eq!(plan(tile, One, KvKind::Packed), Ok(packed_by_rule()));
         assert_eq!(
             plan(tile, Many, KvKind::Packed),
-            Ok(rebuilt(rule(CUBE_FRAGMENT, FLOAT)))
+            Ok(packed_many(rule(CUBE_FRAGMENT, FLOAT)))
         );
     }
 
@@ -170,9 +180,9 @@ mod tests {
         assert_eq!(AttentionKernel::Unit.instead_by_rule(), None);
     }
 
-    /// `Autotune` measures every float call, on the autotune of its query positions; a packed call
-    /// of one position has one kernel and nothing to race, and a packed call of many is rebuilt
-    /// and measured as a float one.
+    /// `Autotune` measures every float call, on the caller's measurement of its query positions; a
+    /// packed call of one position has one kernel and nothing to race, and a packed call of many
+    /// is read by the staged cube, or rebuilt and measured as a float one where it declines.
     #[test]
     fn autotune_measures_every_float_call() {
         assert_eq!(
@@ -186,7 +196,7 @@ mod tests {
         assert_eq!(plan(Autotune, One, KvKind::Packed), Ok(packed_by_rule()));
         assert_eq!(
             plan(Autotune, Many, KvKind::Packed),
-            Ok(rebuilt("fastest(prefill)".into()))
+            Ok(packed_many("fastest(prefill)".into()))
         );
     }
 
@@ -206,7 +216,7 @@ mod tests {
     }
 
     /// A routine's pin runs that routine at any query length over a float cache; over a packed
-    /// one only the two hypercube shuffles' run.
+    /// one only the two hypercube shuffles' and the staged cube's run.
     #[test]
     fn a_routine_pin_runs_its_routine() {
         for kernel in AttentionKernel::all() {
@@ -218,7 +228,7 @@ mod tests {
             }
             let packed = plan(Specific(kernel), One, KvKind::Packed);
             match kernel {
-                LAST_ARRIVAL_SHUFFLE | SECOND_LAUNCH_SHUFFLE => {
+                LAST_ARRIVAL_SHUFFLE | SECOND_LAUNCH_SHUFFLE | CUBE_FRAGMENT => {
                     assert_eq!(packed, Ok(lead(kernel, PACKED)))
                 }
                 _ => assert!(packed.is_err(), "{kernel:?}"),
@@ -236,9 +246,8 @@ mod tests {
         strategy: AttentionOpStrategy,
         queries: QueryPositions,
         cache: KvKind,
-    ) -> Result<String, cubecl::tile::launch::Refusal> {
-        select(strategy, queries, cache, AttentionAutotuneGroups::default())
-            .map(|plan| plan.tree().to_string())
+    ) -> Result<String, cubecl::tile::launch::Decline> {
+        select(strategy, queries, cache, &stub_measured).map(|plan| plan.tree().to_string())
     }
 
     /// `kernel` at its lead, reading the cache as `cache` says.
@@ -258,6 +267,16 @@ mod tests {
     /// The packed cache rebuilt as floats, then `plan` over it.
     fn rebuilt(plan: String) -> String {
         format!("rebuilt({plan})")
+    }
+
+    /// What a packed cache of many query positions reads: the staged cube as the cache lies, then
+    /// `float` over the cache rebuilt.
+    fn packed_many(float: String) -> String {
+        format!(
+            "in-order[{}, {}]",
+            lead(CUBE_FRAGMENT, PACKED),
+            rebuilt(float)
+        )
     }
 
     /// What a packed cache of one query position reads under every policy: the hypercube shuffle

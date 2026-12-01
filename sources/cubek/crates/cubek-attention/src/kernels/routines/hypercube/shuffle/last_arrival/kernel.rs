@@ -1,4 +1,3 @@
-use core::marker::PhantomData;
 use cubecl::tile::{Partitioning, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::attention::cube::cube_unstaged_attention_partial_microkernel;
@@ -12,14 +11,30 @@ use cubek_microkernel::split_keys_merge::hypercube::{
 /// Every cube walking its run of its box over the keys its queries see, its planes reading the
 /// keys and values from tiles, leaving its partial in its slot, then counting itself in at the
 /// box, the last merging it ([`hypercube_split_keys_merge_microkernel()`]), with each query's
-/// logsumexp where the launch binds one.
+/// logsumexp where the launch binds one. Each operand is read in its own element and widened into
+/// the sum, `EA`: the query in `EQ`, the keys in `EK`, the values in `EV`; the output is written in
+/// `EO`.
+///
+/// - `query`, `key`, `value`, `logsumexp`, `mask`, `len`, `queries`, `keys`, `scale`: as
+///   `unit_attention_kernel`'s.
+/// - `out`: the output, `[b, kv, g, q, dv]`, written by each box's last arrival.
+/// - `slot_out`, `slot_max`, `slot_sum`: each cube's partial output, running max and running sum, a
+///   slot for every cube sharing its box
+///   ([`AttentionSplitSlots`](crate::kernels::AttentionSplitSlots)).
+/// - `arrivals`: a `u32` counter a box, at zero, where its cubes count themselves in.
 #[cube(launch_unchecked)]
-#[allow(clippy::too_many_arguments)]
-pub fn hypercube_attention_arrival_kernel<EA: Float, E: Float, N: Size>(
+pub fn hypercube_attention_arrival_kernel<
+    EA: Float,
+    EQ: Float,
+    EK: Float,
+    EV: Float,
+    EO: Float,
+    N: Size,
+>(
     query: &TileTensor<'_>,
     key: &TileTensor<'_>,
     value: &TileTensor<'_>,
-    out: &mut Tensor<E>,
+    out: &mut Tensor<EO>,
     logsumexp: ComptimeOption<&mut Tensor<EA>>,
     slot_out: &mut Tensor<Vector<EA, N>>,
     slot_max: &mut Tensor<EA>,
@@ -28,40 +43,45 @@ pub fn hypercube_attention_arrival_kernel<EA: Float, E: Float, N: Size>(
     mask: ComptimeOption<&TileTensor<'static>>,
     len: &Tensor<u32>,
     queries: u32,
+    keys: u32,
     scale: f32,
     partitioning: Partitioning,
     #[comptime] microkernel: HypercubeAttentionMicrokernel,
     #[comptime] merge: HypercubeMergeShape,
     #[comptime] visibility: AttentionVisibility,
-    #[define(EA, E)] _elements: [ElemType; 2],
+    #[define(EA, EQ, EK, EV, EO)] _elements: [ElemType; 5],
 ) {
     let mask = mask.map(|mask| mask.tile(&partitioning));
-    let key = TileStepReads::<E> {
-        tile: key.tile(&partitioning),
-        element: PhantomData,
-    };
-    let value = TileStepReads::<E> {
-        tile: value.tile(&partitioning),
-        element: PhantomData,
-    };
+    let key = TileStepReads::<EK>::new(&key.tile(&partitioning));
+    let value = TileStepReads::<EV>::new(&value.tile(&partitioning));
 
     // The cube level's walk: this cube's run of the steps, or pages, of keys.
     let run = partitioning.walk();
     let first_step = run.region(0);
     let q = query.tile(&partitioning);
-    let visible = VisibleKeys::new(len, &first_step, queries, &mask, visibility);
+
+    let visible = VisibleKeys::new(
+        len,
+        &ComptimeOption::new_None(),
+        &first_step,
+        queries,
+        keys,
+        &mask,
+        visibility,
+    );
     let steps = visible.steps(
         &first_step,
         microkernel.cube.seq_q(),
         microkernel.cube.region_keys(),
         merge.cubes,
     );
+
     let slot_box = cube_unstaged_attention_partial_microkernel::<
         EA,
-        E,
+        EQ,
         N,
-        TileStepReads<E>,
-        TileStepReads<E>,
+        TileStepReads<EK>,
+        TileStepReads<EV>,
     >(
         run,
         // The query spans no key: its box is the first step's.
@@ -79,15 +99,19 @@ pub fn hypercube_attention_arrival_kernel<EA: Float, E: Float, N: Size>(
         merge.slots.val_dim,
     );
 
-    hypercube_split_keys_merge_microkernel::<EA, E, N>(
+    hypercube_split_keys_merge_microkernel::<EA, EO, N>(
         &slot_box, slot_out, slot_max, slot_sum, out, logsumexp, arrivals, merge,
     );
 }
 
 /// [`hypercube_attention_arrival_kernel`] over a packed cache, its planes decoding the keys and
 /// values as they read them ([`PackedStepReads`]).
+///
+/// - `query`, `key`, `value`, `out`, `slot_out`, `slot_max`, `slot_sum`, `arrivals`, `mask`, `len`,
+///   `queries`, `keys`, `scale`: as [`hypercube_attention_arrival_kernel`]'s, the keys and values
+///   packed.
+/// - `key_fixup`: the keys' QJL fix-up, where the cache carries one.
 #[cube(launch_unchecked)]
-#[allow(clippy::too_many_arguments)]
 pub fn hypercube_attention_arrival_packed_kernel<EA: Float, E: Float, N: Size>(
     query: &TileTensor<'_>,
     key: &TileTensor<'_>,
@@ -101,6 +125,7 @@ pub fn hypercube_attention_arrival_packed_kernel<EA: Float, E: Float, N: Size>(
     mask: ComptimeOption<&TileTensor<'static>>,
     len: &Tensor<u32>,
     queries: u32,
+    keys: u32,
     scale: f32,
     partitioning: Partitioning,
     #[comptime] microkernel: HypercubeAttentionMicrokernel,
@@ -122,13 +147,23 @@ pub fn hypercube_attention_arrival_packed_kernel<EA: Float, E: Float, N: Size>(
     let run = partitioning.walk();
     let first_step = run.region(0);
     let q = query.tile(&partitioning);
-    let visible = VisibleKeys::new(len, &first_step, queries, &mask, visibility);
+
+    let visible = VisibleKeys::new(
+        len,
+        &ComptimeOption::new_None(),
+        &first_step,
+        queries,
+        keys,
+        &mask,
+        visibility,
+    );
     let steps = visible.steps(
         &first_step,
         microkernel.cube.seq_q(),
         microkernel.cube.region_keys(),
         merge.cubes,
     );
+
     let slot_box =
         cube_unstaged_attention_partial_microkernel::<EA, E, N, PackedStepReads, PackedStepReads>(
             run,
@@ -146,6 +181,7 @@ pub fn hypercube_attention_arrival_packed_kernel<EA: Float, E: Float, N: Size>(
             merge.slots.splits,
             merge.slots.val_dim,
         );
+
     // A packed cache is read for inference: no backward pass reads its logsumexp.
     hypercube_split_keys_merge_microkernel::<EA, E, N>(
         &slot_box,

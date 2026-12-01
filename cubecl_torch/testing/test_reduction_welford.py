@@ -855,15 +855,10 @@ def test_fused_sum_takes_scalar_welford_lanes():
 
 def test_eight_wide_plans_are_welford_only():
     """Sum, max and min keep their qualified plan sets (no width-8 or
-    Welford-catalog candidate): the shared catalog has none apart from the tile
-    plan, offered on 16-bit sums only (test_tile_legality), and legality refuses
-    them anyway."""
+    Welford-catalog candidate): the shared catalog has none, and legality
+    refuses them anyway."""
     assert not [
-        p
-        for p in catalog()
-        if "pointwise" not in p.strategy
-        and p.vector_width == 8
-        and p.strategy != legality.TILE
+        p for p in catalog() if "pointwise" not in p.strategy and p.vector_width == 8
     ]
     wide = list(welford_catalog())
     assert wide

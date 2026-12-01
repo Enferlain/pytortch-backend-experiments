@@ -1,15 +1,13 @@
 use crate::matmul::cube::{MatmulCubeSpace, MatmulCubeWrite};
-use crate::matmul::{
-    MatmulAxesKind, MatmulBuffers, MatmulDestination, MatmulOperand, MatmulStage, MatmulWorkItem,
-};
+use crate::matmul::{MatmulBuffers, MatmulDestination, MatmulOperand, MatmulStage, MatmulWorkItem};
 use core::num::NonZeroUsize;
-use cubecl::tile::launch::{Delivery, VectorRequirement, Vectorization};
-use cubek_std::matmul_axes::{M, N};
+use cubecl::tile::launch::{Decline, Delivery, VectorRequirement, Vectorization};
+use cubek_std::matmul_dimensions::{MB, NB};
 use cubek_std::{Hardware, TMA_ALIGNMENT_BYTES};
 
-/// Who moves a cube microkernel's box of the output into global memory once its walk ends. A
-/// request the microkernel resolves against the device and the problem
-/// ([`resolve`](Self::resolve)), so every setting runs on every problem.
+/// Who moves a cube microkernel's box of the output into global memory once its walk ends. The
+/// routine's structure, never a setting: each routine stores one way and refuses a problem it
+/// cannot store so.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CubeStagedStore {
     /// Each plane's fragments store their own cells, through a scratch where they cannot land
@@ -21,9 +19,9 @@ pub enum CubeStagedStore {
     Tma,
 }
 
-/// Why a box asked of the TMA engine is stored by the fragments instead.
+/// Why the TMA engine cannot store a cube microkernel's box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CubeStagedTmaStoreRefusal {
+pub enum CubeStagedTmaStoreDecline {
     /// The device offers no bulk tensor copy ([`Hardware::bulk_tensor_copy`]).
     NoBulkTensorCopy,
     /// The output is a sink a caller binds, which has no address for a descriptor to encode.
@@ -42,12 +40,12 @@ pub enum CubeStagedTmaStoreRefusal {
     UnalignedStart,
     /// The box's edge is past what one descriptor's box holds.
     BoxPastDescriptor,
-    /// The product is a packed one's, its box stated in the blocks the packed input's scales cut
-    /// and the positions inside one, where a descriptor's box is the output's rows and columns.
+    /// The product is a packed one's whose scales cut the output's rows or columns into several
+    /// blocks, so its box is stated in more than the two dimensions a descriptor's box moves.
     BlockSplit,
 }
 
-impl CubeStagedTmaStoreRefusal {
+impl CubeStagedTmaStoreDecline {
     /// Why `hw` cannot store the boxes of `item`'s product, over buffers as `buffers` states them,
     /// in the box `cube_space`, its cubes reaching the output as `write` and its planes split
     /// `planes_along_k` ways along `K`, by the TMA engine; `None` where it can.
@@ -71,7 +69,10 @@ impl CubeStagedTmaStoreRefusal {
             Some(Self::SplitAlongK)
         } else if cube_space.batched {
             Some(Self::Batched)
-        } else if cube_space.axes_kind == MatmulAxesKind::BlockSplit {
+        } else if [MB, NB]
+            .into_iter()
+            .any(|blocks| cube_space.space.contains(blocks) && cube_space.space.extent(blocks) > 1)
+        {
             Some(Self::BlockSplit)
         } else if buffers.alignments.get(out).is_stored_piece()
             || !buffers
@@ -87,7 +88,11 @@ impl CubeStagedTmaStoreRefusal {
         {
             Some(Self::UnalignedStart)
         } else if Delivery::Tma
-            .moves(&cube_space.space.subspace(&[M, N]))
+            .moves(
+                &cube_space
+                    .space
+                    .subspace(&cube_space.dimensions_kind.output_dimensions()),
+            )
             .is_err()
         {
             Some(Self::BoxPastDescriptor)
@@ -98,42 +103,15 @@ impl CubeStagedTmaStoreRefusal {
 }
 
 impl CubeStagedStore {
-    /// This store as `hw` runs it for `item` over `buffers`, its cubes handed the box `cube_space`
-    /// and reaching the output as `write`, its planes split `planes_along_k` ways along `K`: the
-    /// TMA engine where nothing refuses it ([`CubeStagedTmaStoreRefusal`]), the fragments
-    /// elsewhere.
-    pub fn resolve(
-        self,
-        hw: &Hardware,
-        item: &MatmulWorkItem,
-        buffers: &MatmulBuffers,
-        cube_space: &MatmulCubeSpace,
-        write: MatmulCubeWrite,
-        planes_along_k: NonZeroUsize,
-    ) -> Self {
-        match self {
-            Self::Tma => match CubeStagedTmaStoreRefusal::new(
-                hw,
-                item,
-                buffers,
-                cube_space,
-                write,
-                planes_along_k,
-            ) {
-                None => Self::Tma,
-                Some(_) => Self::Fragments,
-            },
-            Self::Fragments => Self::Fragments,
-        }
-    }
-
     /// Bytes of shared memory the box it stores through takes, `elem_bytes` a cell, aligned as a
     /// bulk copy's box is: none where the fragments store.
     pub fn box_bytes(self, stage: &MatmulStage, elem_bytes: usize) -> usize {
         match self {
             Self::Fragments => 0,
             Self::Tma => {
-                stage.extent(M) * stage.extent(N) * elem_bytes + Delivery::TMA_STAGE_ALIGNMENT
+                let dimensions = stage.dimensions();
+                stage.extent(dimensions.m) * stage.extent(dimensions.n) * elem_bytes
+                    + Delivery::TMA_STAGE_ALIGNMENT
             }
         }
     }
@@ -149,12 +127,37 @@ impl CubeStagedStore {
     }
 }
 
-/// Nothing for a store by the fragments, so the settings that hold one keep their names.
-impl core::fmt::Display for CubeStagedStore {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::Fragments => Ok(()),
-            Self::Tma => write!(f, " store=tma"),
-        }
+impl From<CubeStagedTmaStoreDecline> for Decline {
+    fn from(decline: CubeStagedTmaStoreDecline) -> Self {
+        let why = match decline {
+            CubeStagedTmaStoreDecline::NoBulkTensorCopy => {
+                "this device offers no bulk tensor copy for the TMA engine to store the box with"
+            }
+            CubeStagedTmaStoreDecline::Sink => {
+                "the output is a sink, which has no address for a descriptor to encode"
+            }
+            CubeStagedTmaStoreDecline::Shared(_) => {
+                "the cubes share their boxes, and their meetings read the output back"
+            }
+            CubeStagedTmaStoreDecline::SplitAlongK => {
+                "the planes split K and merge in shared memory, which the cube copies out itself"
+            }
+            CubeStagedTmaStoreDecline::Batched => {
+                "a descriptor addresses one matrix, and the problem holds several"
+            }
+            CubeStagedTmaStoreDecline::Misaligned => {
+                "the output's rows are not whole 16-byte lines"
+            }
+            CubeStagedTmaStoreDecline::UnalignedStart => {
+                "the output's view starts at an address a descriptor cannot encode"
+            }
+            CubeStagedTmaStoreDecline::BoxPastDescriptor => {
+                "the box's edge is past what one descriptor's box holds"
+            }
+            CubeStagedTmaStoreDecline::BlockSplit => {
+                "the packed inputs' scales cut the output's rows or columns into blocks, and a descriptor's box is its rows and columns"
+            }
+        };
+        Decline::Unserved { why }
     }
 }

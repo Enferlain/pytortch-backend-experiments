@@ -3,9 +3,9 @@
 //! ([`UnitCube`]).
 
 use super::{CubeOrder, Level};
-use crate::{Axis, Space};
+use crate::{Dimension, Space};
 
-/// The most cubes one grid dimension takes on every device a launch may run on.
+/// The most cubes one grid axis takes on every device a launch may run on.
 const CUBES_PER_GRID_DIMENSION: usize = 65_535;
 
 /// The order the planes of a launch take a level's tiles in, where a plane level spans the launch
@@ -25,21 +25,25 @@ const CUBES_PER_GRID_DIMENSION: usize = 65_535;
 /// planes of a cube all reach any barrier one of them meets.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct PlaneOrder {
-    /// Tiles one block holds along each axis it names; along an axis it does not name, one.
-    block: Vec<(Axis, usize)>,
+    /// Tiles one block holds along each dimension it names; along a dimension it does not name,
+    /// one.
+    block: Vec<(Dimension, usize)>,
     block_order: CubeOrder,
     /// The launch's `y`.
     planes_per_cube: usize,
+    /// At most this many cubes, their planes walking the tiles past the launch's grid-stride
+    /// ([`capped`](PlaneOrder::capped)); every block a cube of its own where `None`.
+    cubes: Option<usize>,
 }
 
 impl PlaneOrder {
     /// Blocks of `block` tiles, one tile a plane, taken in `block_order`, one block a cube: what a
     /// cube level holding a plane level of `block` hands out.
-    pub fn new(block: &[(Axis, usize)], block_order: CubeOrder) -> Self {
-        for &(axis, tiles) in block {
+    pub fn new(block: &[(Dimension, usize)], block_order: CubeOrder) -> Self {
+        for &(dimension, tiles) in block {
             assert!(
                 tiles > 0,
-                "PlaneOrder: a block holds no tile along {axis:?}"
+                "PlaneOrder: a block holds no tile along {dimension:?}"
             );
         }
         let block = block.to_vec();
@@ -48,6 +52,27 @@ impl PlaneOrder {
             block,
             block_order: block_order.canonicalize(),
             planes_per_cube,
+            cubes: None,
+        }
+    }
+
+    /// This order launching at most `cubes` cubes: a plane then walks a tile, then the one a whole
+    /// launch of planes further, until it runs past the last, as a persistent kernel's do. Fewer,
+    /// longer-lived planes, where a launch of a plane a tile spends its time starting planes. The
+    /// blocks are one cube's each and span one dimension.
+    pub fn capped(self, cubes: usize) -> Self {
+        assert!(
+            cubes > 0,
+            "PlaneOrder::capped: a launch holds at least one cube"
+        );
+        assert!(
+            self.block.len() == 1,
+            "PlaneOrder::capped: the planes walk the tiles of one dimension grid-stride, not {}",
+            self.block.len()
+        );
+        Self {
+            cubes: Some(cubes),
+            ..self
         }
     }
 
@@ -68,20 +93,27 @@ impl PlaneOrder {
         self.planes_per_cube
     }
 
-    /// Tiles one block holds along `axis`.
-    pub fn block_along(&self, axis: Axis) -> usize {
+    /// Tiles one block holds along `dimension`.
+    pub fn block_along(&self, dimension: Dimension) -> usize {
         self.block
             .iter()
-            .find(|&&(a, _)| a == axis)
+            .find(|&&(a, _)| a == dimension)
             .map_or(1, |&(_, tiles)| tiles)
     }
 
     pub fn block_order(&self) -> CubeOrder {
         self.block_order
     }
+}
 
-    pub(crate) fn block_axes(&self) -> impl Iterator<Item = Axis> + '_ {
-        self.block.iter().map(|&(axis, _)| axis)
+impl PlaneOrder {
+    /// The most cubes the launch holds, where [`capped`](Self::capped).
+    pub(crate) fn cap(&self) -> Option<usize> {
+        self.cubes
+    }
+
+    pub(crate) fn block_dimensions(&self) -> impl Iterator<Item = Dimension> + '_ {
+        self.block.iter().map(|&(dimension, _)| dimension)
     }
 
     /// Planes one block holds, a tile each.
@@ -105,6 +137,7 @@ impl PlaneOrder {
     pub(crate) fn grid(&self, level: &Level, space: &Space) -> (usize, usize) {
         let planes = self.blocks(level, space) * self.block_planes();
         let cubes = planes.div_ceil(self.planes_per_cube).max(1);
+        let cubes = self.cubes.map_or(cubes, |cap| cubes.min(cap));
         if cubes <= CUBES_PER_GRID_DIMENSION {
             return (cubes, 1);
         }
@@ -116,21 +149,31 @@ impl PlaneOrder {
     }
 
     /// Whether some plane the launch spawns for `level` over `space` walks a tile past the last
-    /// along `axis`, so the binding masks it there: where the edge cuts a block short along
-    /// `axis`, or where the grid holds more planes than the blocks do and the blocks past the last
-    /// land past `axis` ([`block_coords`](crate::space::walk::launch_span::block_coords)). `axis` is static; where an extent the grid counts is
-    /// only the launch's, the planes may run past it, and it is masked.
-    pub(crate) fn overruns(&self, level: &Level, space: &Space, axis: Axis) -> bool {
+    /// along `dimension`, so the binding masks it there: where the edge cuts a block short along
+    /// `dimension`, or where the grid holds more planes than the blocks do and the blocks past the
+    /// last land past `dimension`
+    /// ([`block_coords`](crate::space::walk::launch_span::block_coords)). `dimension` is static;
+    /// where an extent the grid counts is only the launch's, the planes may run past it, and it is
+    /// masked.
+    pub(crate) fn overruns(&self, level: &Level, space: &Space, dimension: Dimension) -> bool {
         let ragged = !level
-            .tiles(space, axis)
-            .is_multiple_of(self.block_along(axis));
+            .tiles(space, dimension)
+            .is_multiple_of(self.block_along(dimension));
         if ragged {
             return true;
         }
-        if Self::spare_blocks_land_past(level, self.block_order) != axis {
+        // A capped launch's planes stop at the last tile rather than run past it.
+        if self.cubes.is_some() {
             return false;
         }
-        if level.axes().into_iter().any(|axis| space.is_dynamic(axis)) {
+        if !self.spare_blocks_land_past(level, space, dimension) {
+            return false;
+        }
+        if level
+            .dimensions()
+            .into_iter()
+            .any(|dimension| space.is_dynamic(dimension))
+        {
             return true;
         }
         let (x, y) = self.grid(level, space);
@@ -140,24 +183,54 @@ impl PlaneOrder {
     /// Blocks `level` holds over `space`, the edge's counted.
     fn blocks(&self, level: &Level, space: &Space) -> usize {
         level
-            .axes()
+            .dimensions()
             .into_iter()
-            .map(|axis| level.tiles(space, axis).div_ceil(self.block_along(axis)))
+            .map(|dimension| {
+                level
+                    .tiles(space, dimension)
+                    .div_ceil(self.block_along(dimension))
+            })
             .product()
     }
 
-    /// The axis a block index past the last lands past ([`block_coords`](crate::space::walk::launch_span::block_coords)): the one axis; of two,
-    /// the one `order` runs out along; of more, the outermost, which is never wrapped.
-    fn spare_blocks_land_past(level: &Level, order: CubeOrder) -> Axis {
-        let axes = level.axes();
-        match axes.len() {
-            1 => axes[0],
-            2 => match order.canonicalize() {
-                CubeOrder::SwizzleRow(_) => axes[0],
-                CubeOrder::RowMajor | CubeOrder::SwizzleCol(_) => axes[1],
+    /// Whether a block index past the last can land past `dimension`
+    /// ([`block_coords`](crate::space::walk::launch_span::block_coords)): the one dimension; of
+    /// two, the one the order runs out along, and the other too where the order's strips leave a
+    /// narrower last one, down which the index runs on; of more, the outermost, which is never
+    /// wrapped.
+    fn spare_blocks_land_past(&self, level: &Level, space: &Space, dimension: Dimension) -> bool {
+        let dimensions = level.dimensions();
+        match dimensions.len() {
+            1 => dimension == dimensions[0],
+            2 => match self.block_order.canonicalize() {
+                CubeOrder::RowMajor => dimension == dimensions[1],
+                CubeOrder::SwizzleRow(width) => {
+                    dimension == dimensions[0]
+                        || self.strips_are_ragged(level, space, dimensions[0], width)
+                }
+                CubeOrder::SwizzleCol(width) => {
+                    dimension == dimensions[1]
+                        || self.strips_are_ragged(level, space, dimensions[1], width)
+                }
             },
-            _ => axes[axes.len() - 1],
+            _ => dimension == dimensions[dimensions.len() - 1],
         }
+    }
+
+    /// Whether strips of `width` blocks along `across` leave a narrower last one, or may: the
+    /// launch alone knows a dynamic extent's blocks.
+    fn strips_are_ragged(
+        &self,
+        level: &Level,
+        space: &Space,
+        across: Dimension,
+        width: usize,
+    ) -> bool {
+        space.is_dynamic(across)
+            || !level
+                .tiles(space, across)
+                .div_ceil(self.block_along(across))
+                .is_multiple_of(width)
     }
 }
 
@@ -175,7 +248,9 @@ impl UnitCube {
     pub fn units(&self) -> usize {
         self.plane_width * self.planes
     }
+}
 
+impl UnitCube {
     /// The order the launch's units take a level's tiles in: one tile a unit, the tiles in row
     /// order, [`units`](Self::units) a cube.
     pub(crate) fn order(&self) -> PlaneOrder {
@@ -190,7 +265,7 @@ mod tests {
 
     use crate::{Levels, Partitioning};
 
-    const N: Axis = Axis(0);
+    const N: Dimension = Dimension(0);
 
     /// The grid's `x`, `y` and `z`.
     fn counts(partitioning: &Partitioning) -> (u32, u32, u32) {
@@ -201,7 +276,7 @@ mod tests {
     }
 
     /// One plane a tile of two along `N`, one plane a cube, over `columns`.
-    fn one_plane_a_cube(columns: usize) -> Partitioning {
+    fn one_plane_a_cube_over_columns(columns: usize) -> Partitioning {
         Partitioning::new(
             Space::new(&[(N, columns)]),
             Levels::leaf(&[(N, 2)])
@@ -210,17 +285,46 @@ mod tests {
         )
     }
 
+    /// Over blocks whose last strip is narrower, spare planes run past the strips' far end too.
+    #[test]
+    fn spare_planes_overrun_the_far_end_of_a_ragged_strip() {
+        const M: Dimension = Dimension(1);
+        let partitioning = Partitioning::new(
+            Space::new(&[(M, 1), (N, 3)]),
+            Levels::leaf(&[(M, 1), (N, 1)])
+                .launch_planes(
+                    &[M, N],
+                    PlaneOrder::new(&[], CubeOrder::SwizzleRow(2)).cubes_of(2),
+                )
+                .build(),
+        );
+        assert!(partitioning.overhangs(N));
+    }
+
+    /// A capped launch's planes walk one dimension: two are refused on the host.
+    #[test]
+    #[should_panic(expected = "a capped launch's cubes take a block each")]
+    fn a_capped_launch_over_two_dimensions_is_refused() {
+        const M: Dimension = Dimension(1);
+        Levels::leaf(&[(M, 1), (N, 1)])
+            .launch_planes(
+                &[M, N],
+                PlaneOrder::new(&[(M, 2)], CubeOrder::RowMajor).capped(4),
+            )
+            .build();
+    }
+
     /// More cubes than one dimension takes are laid out exactly where a count one dimension takes
     /// divides them: a vocabulary of columns, two a plane, spills into a second row of the same
     /// width, and no plane runs past the last tile. A count with no such divisor, a prime past
     /// one dimension, still spills into a row it does not fill, and overruns it.
     #[test]
     fn a_spill_divides_the_cubes_where_it_can() {
-        let vocabulary = one_plane_a_cube(151_936);
+        let vocabulary = one_plane_a_cube_over_columns(151_936);
         assert_eq!(counts(&vocabulary), (37_984, 2, 1));
         assert!(!vocabulary.overhangs(N));
 
-        let prime = one_plane_a_cube(2 * 65_537);
+        let prime = one_plane_a_cube_over_columns(2 * 65_537);
         assert_eq!(counts(&prime), (CUBES_PER_GRID_DIMENSION as u32, 2, 1));
         assert!(prime.overhangs(N));
     }
@@ -228,6 +332,9 @@ mod tests {
     /// A grid one dimension holds stays one row.
     #[test]
     fn a_grid_one_dimension_holds_is_one_row() {
-        assert_eq!(counts(&one_plane_a_cube(2 * 1000)), (1000, 1, 1));
+        assert_eq!(
+            counts(&one_plane_a_cube_over_columns(2 * 1000)),
+            (1000, 1, 1)
+        );
     }
 }

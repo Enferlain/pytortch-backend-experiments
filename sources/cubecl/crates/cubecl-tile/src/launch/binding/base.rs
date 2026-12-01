@@ -1,6 +1,8 @@
 //! The [`Arg`] builder, which turns a launched tensor into an operand.
 
+use crate::MAX_RANK;
 use core::marker::PhantomData;
+use std::borrow::Cow;
 
 use cubecl::zspace::{SmallVec, Tiling};
 
@@ -9,79 +11,49 @@ use cubecl::prelude::*;
 
 use super::{boundaries::Boundaries, derivation::Derivation, labels::Labels};
 use crate::BoundaryPolicy;
+use crate::launch::arg::output::{self, OutputArgs};
 use crate::{
-    Axis, Delivery, Extent, Field, Geometry, Launcher, LineMisfit, Packing, Projection, Refusal,
-    Space, Storage, StoragePartitioning, TileSpec, TileTensorLaunch, VectorTile,
+    Boundary, Decline, Delivery, Dimension, Extent, Field, Geometry, Indexing, Launcher,
+    LineMisfit, Packing, Projection, Storage, StoragePartitioning, TileSpec, TileTensorLaunch,
+    VectorTile,
 };
 
-/// Typestate marker: the operand's axes are not yet stated.
+/// Typestate marker: the operand's dimensions are not yet stated.
 pub struct Unlabelled;
-/// Typestate marker: the operand's axes are stated.
+/// Typestate marker: the operand's dimensions are stated.
 pub struct Labelled;
 
 /// What the builder accumulates.
-pub(crate) struct ArgData<'a> {
-    pub(crate) launch: &'a Launcher,
+pub struct ArgData<'a> {
+    pub launch: &'a Launcher,
     /// The tensor this operand is read from and the element its buffer holds; `None` for a
     /// destination with no address.
-    pub(crate) binding: Option<(TensorBinding, ElemType)>,
-    pub(crate) geometry: Geometry,
-    pub(crate) axes: &'a [Axis],
-    pub(crate) batches: &'a [Axis],
-    /// The operand's own affine mapping; `None` derives it from the labelled dims.
-    pub(crate) projection: Option<Projection>,
-    pub(crate) width: usize,
+    pub binding: Option<(TensorBinding, ElemType)>,
+    pub geometry: Geometry,
+    pub dimensions: &'a [Dimension],
+    pub batches: &'a [Dimension],
+    /// The operand's own affine mapping; `None` derives it from the labelled axes.
+    pub projection: Option<Projection>,
+    pub width: usize,
     /// The stated policy; `None` derives one from the overhangs.
-    pub(crate) boundary: Option<BoundaryPolicy>,
-    pub(crate) packing: Packing,
+    pub boundary: Option<BoundaryPolicy>,
+    pub packing: Packing,
     /// Who moves the operand into a stage ([`delivery`](Arg::delivery)).
-    pub(crate) delivery: Delivery,
-    /// Whether the labelled dims bind in stride order ([`in_stride_order`](Arg::in_stride_order)).
-    pub(crate) in_stride_order: bool,
+    pub delivery: Delivery,
+    /// Whether the labelled axes bind in stride order ([`in_stride_order`](Arg::in_stride_order)).
+    pub in_stride_order: bool,
 }
 
-/// One operand of a launch, being described; `S` says whether its axes are stated yet.
+/// One operand of a launch, being described; `S` says whether its dimensions are stated yet.
 pub struct Arg<'a, S> {
     data: ArgData<'a>,
     _state: PhantomData<S>,
 }
 
 impl<'a> Arg<'a, Unlabelled> {
-    pub(crate) fn bound(launch: &'a Launcher, binding: TensorBinding, element: ElemType) -> Self {
-        let geometry = Geometry::from(&binding);
-        Self::over(launch, Some((binding, element)), geometry)
-    }
-
-    pub(crate) fn unbound(launch: &'a Launcher, geometry: &Geometry) -> Self {
-        Self::over(launch, None, geometry.clone())
-    }
-
-    fn over(
-        launch: &'a Launcher,
-        binding: Option<(TensorBinding, ElemType)>,
-        geometry: Geometry,
-    ) -> Self {
-        Arg {
-            data: ArgData {
-                launch,
-                binding,
-                geometry,
-                axes: &[],
-                batches: &[],
-                projection: None,
-                width: 1,
-                boundary: None,
-                packing: Packing::Plain,
-                delivery: Delivery::SyncPerUnit,
-                in_stride_order: false,
-            },
-            _state: PhantomData,
-        }
-    }
-
-    /// The axes the operand's trailing buffer dims carry.
-    pub fn axes(mut self, axes: &'a [Axis]) -> Arg<'a, Labelled> {
-        self.data.axes = axes;
+    /// The dimensions the operand's trailing buffer axes carry.
+    pub fn dimensions(mut self, dimensions: &'a [Dimension]) -> Arg<'a, Labelled> {
+        self.data.dimensions = dimensions;
         self.labelled()
     }
 
@@ -91,29 +63,23 @@ impl<'a> Arg<'a, Unlabelled> {
         self.data.projection = Some(projection);
         self.labelled()
     }
-
-    fn labelled(self) -> Arg<'a, Labelled> {
-        Arg {
-            data: self.data,
-            _state: PhantomData,
-        }
-    }
 }
 
 impl<'a> Arg<'a, Labelled> {
-    /// The batch axes in the output's order, right-aligned to the leading dims (numpy broadcast).
-    pub fn batches(mut self, axes: &'a [Axis]) -> Self {
-        self.data.batches = axes;
+    /// The batch dimensions in the output's order, right-aligned to the leading axes (numpy
+    /// broadcast).
+    pub fn batches(mut self, dimensions: &'a [Dimension]) -> Self {
+        self.data.batches = dimensions;
         self
     }
 
-    /// Bind the labelled dims in the order they step, coarsest first; batch dims stay put.
+    /// Bind the labelled axes in the order they step, coarsest first; batch axes stay put.
     pub fn in_stride_order(mut self) -> Self {
         self.data.in_stride_order = true;
         self
     }
 
-    /// Serve the innermost axis in `width`-wide lines; that axis must be contiguous.
+    /// Serve the innermost dimension in `width`-wide lines; that dimension must be contiguous.
     pub fn vectorize(mut self, width: usize) -> Self {
         self.data.width = width;
         self
@@ -149,13 +115,30 @@ impl<'a> Arg<'a, Labelled> {
         self
     }
 
-    /// The operand, bound, or the [`Refusal`] saying why it cannot be.
-    pub fn build(self) -> Result<Bound, Refusal> {
+    /// The operand, bound, or the [`Decline`] saying why it cannot be.
+    ///
+    /// # Errors
+    ///
+    /// The [`Decline`] of a binding this launch cannot serve.
+    ///
+    /// # Panics
+    ///
+    /// Where a [`gathered`](Arg::gathered) operand also states [`batches`](Arg::batches), or its
+    /// mapping spans a dimension the launched space does not have.
+    pub fn build(self) -> Result<Bound, Decline> {
         self.realize().map(|(bound, _)| bound)
     }
 
     /// [`build`](Self::build) without the tensor argument, for an operand with no address.
-    pub fn build_spec(self) -> Result<Unbound, Refusal> {
+    ///
+    /// # Errors
+    ///
+    /// As [`build`](Self::build).
+    ///
+    /// # Panics
+    ///
+    /// As [`build`](Self::build).
+    pub fn build_spec(self) -> Result<Unbound, Decline> {
         let (bound, geometry) = self.realize()?;
         Ok(Unbound {
             spec: bound.spec,
@@ -163,10 +146,53 @@ impl<'a> Arg<'a, Labelled> {
             geometry,
         })
     }
+}
 
+impl<'a> Arg<'a, Unlabelled> {
+    pub(crate) fn bound(launch: &'a Launcher, binding: TensorBinding, element: ElemType) -> Self {
+        let geometry = Geometry::from(&binding);
+        Self::over(launch, Some((binding, element)), geometry)
+    }
+
+    pub(crate) fn unbound(launch: &'a Launcher, geometry: &Geometry) -> Self {
+        Self::over(launch, None, geometry.clone())
+    }
+
+    fn over(
+        launch: &'a Launcher,
+        binding: Option<(TensorBinding, ElemType)>,
+        geometry: Geometry,
+    ) -> Self {
+        Arg {
+            data: ArgData {
+                launch,
+                binding,
+                geometry,
+                dimensions: &[],
+                batches: &[],
+                projection: None,
+                width: 1,
+                boundary: None,
+                packing: Packing::Plain,
+                delivery: Delivery::SyncPerUnit,
+                in_stride_order: false,
+            },
+            _state: PhantomData,
+        }
+    }
+
+    fn labelled(self) -> Arg<'a, Labelled> {
+        Arg {
+            data: self.data,
+            _state: PhantomData,
+        }
+    }
+}
+
+impl<'a> Arg<'a, Labelled> {
     /// The derivation both builds share, looked up where an earlier launch already made it
     /// ([`Derivation`]): it reads nothing a launch changes but the tensor's address.
-    fn realize(self) -> Result<(Bound, Geometry), Refusal> {
+    fn realize(self) -> Result<(Bound, Geometry), Decline> {
         let packing = self.data.packing.read_on(self.data.launch.client());
         let stored = self
             .data
@@ -177,14 +203,17 @@ impl<'a> Arg<'a, Labelled> {
         let derived = Derivation::view(&self.data, packing, stored)
             .derived(|| self.derive(packing, stored))?;
         let tensor = self.data.binding.map(|(mut binding, element)| {
-            // Its tiling restated over the settled geometry's dims.
+            // Its tiling restated over the settled geometry's axes.
             binding.shape = derived.geometry.shape().into();
             binding.strides = derived.geometry.strides().into();
             binding.tiling = derived.geometry.tiling();
             (binding.into_tensor_arg(), element)
         });
         let bound = Bound {
-            tensor,
+            values: match tensor {
+                Some((tensor, element)) => BoundValues::Tensor(tensor, element),
+                None => BoundValues::Geometry,
+            },
             vector_size: self.data.width,
             spec: derived.spec,
         };
@@ -193,101 +222,160 @@ impl<'a> Arg<'a, Labelled> {
 
     /// The derivation itself, its packing read on the device as `packing` and its buffer stored as
     /// `stored`.
-    fn derive(&self, packing: Packing, stored: Tiling) -> Result<Derived, Refusal> {
+    fn derive(&self, packing: Packing, stored: Tiling) -> Result<Derived, Decline> {
         let data = &self.data;
         let launch = data.launch;
         let width = data.width;
-        let stated = data.projection.is_some() || stored.is_tiled();
-        let (geometry, axes) = match data.in_stride_order {
-            true if stated => return Err(Refusal::StrideOrderOfAStatedLayout),
-            true => data.geometry.clone().in_stride_order(data.axes),
-            false => (data.geometry.clone(), data.axes.to_vec()),
-        };
-        let (storage, stored_tiles) = self.storage(&geometry, &axes);
-        let labels = match data.projection.clone() {
-            Some(projection) => {
-                Labels::stated(&geometry, launch, projection, &axes, data.batches, stored)?
-            }
-            None => Labels::new(&geometry, &axes, data.batches)?,
-        };
+        let (geometry, dimensions) = self.ordered(stored)?;
+        let (storage, stored_tiles) = self.storage(&geometry, &dimensions)?;
         let Labels {
             geometry,
             projection,
             addressed,
-        } = labels;
-        projection.validate(width)?;
+        } = self.labels(&geometry, &dimensions, stored)?;
+        self.check_projection(&projection, stored)?;
         // A stated width is checked here: `stride / width` would truncate silently.
-        // A line runs along the innermost dim's axis; a buffer with no labelled dim has none.
-        let labels = projection.dense_labels();
-        let served = match labels.last() {
-            Some(&axis) => VectorTile::new(&stored_tiles, axis, width)
-                .map_err(LineMisfit::Tile)
-                .and_then(|tile| geometry.serves(tile.extents(), &labels)),
-            None if width == 1 => Ok(()),
-            None => Err(LineMisfit::NoDims),
-        };
-        served.map_err(|why| Refusal::WidthNotServed { width, why })?;
-        let may_overhang;
-        let overhangs = match data.boundary {
-            Some(BoundaryPolicy::AnyExtent(_)) => {
-                may_overhang = launch.may_overhang();
-                &may_overhang
-            }
-            _ => launch.overhangs(),
-        };
+        lines_served(&projection, &geometry, &stored_tiles, width)
+            .map_err(|why| Decline::WidthNotServed { width, why })?;
+        let overhangs = self.overhangs();
         let boundaries = Boundaries::new(
             data.boundary,
             &projection,
             &addressed,
             launch.space(),
-            overhangs,
+            &overhangs,
             width,
         )?;
-        let spec = TileSpec {
+        let spec = TileSpec::derived(
             projection,
-            boundaries: boundaries.modes,
-            units: launch.cube_dim().num_elems() as usize,
+            boundaries.modes,
+            launch.cube_dim().num_elems() as usize,
             packing,
             storage,
             stored_tiles,
-            delivery: Delivery::SyncPerUnit,
-            paging: None,
-        }
-        .delivery(data.delivery);
+            data.delivery,
+        );
+        spec.servable()?;
         Ok(Derived { spec, geometry })
     }
 
-    /// The coarsest level whose windows the operand's storage tiles address with one stride per
-    /// axis (one contiguous run each), every other window walked through the layout; and the stored
-    /// tiles themselves, finest first ([`TileSpec::stored_tiles`]).
-    fn storage(&self, geometry: &Geometry, axes: &[Axis]) -> (Storage, Vec<(Axis, usize)>) {
-        let launch = self.data.launch;
-        if !(self.data.projection.is_none() && geometry.tiling().is_tiled()) {
-            return (Storage::Strided, Vec::new());
+    /// The buffer's geometry and its labelled dimensions, its axes reordered by stride where the
+    /// builder asks, its buffer stored as `stored`.
+    fn ordered(&self, stored: Tiling) -> Result<(Geometry, Vec<Dimension>), Decline> {
+        let data = &self.data;
+        if data.in_stride_order {
+            self.stride_ordered(stored)
+        } else {
+            Ok((data.geometry.clone(), data.dimensions.to_vec()))
         }
-        let labels = geometry.labels(axes);
+    }
+
+    /// The buffer's geometry and its labelled dimensions, its axes reordered by stride, its buffer
+    /// stored as `stored`.
+    fn stride_ordered(&self, stored: Tiling) -> Result<(Geometry, Vec<Dimension>), Decline> {
+        let data = &self.data;
+        if data.projection.is_some() || stored.is_tiled() {
+            return Err(Decline::StrideOrderOfAStatedLayout);
+        }
+        if data.geometry.rank() < data.dimensions.len() {
+            return Err(Decline::RankBelowLabels {
+                rank: data.geometry.rank(),
+                block: data.dimensions.len(),
+            });
+        }
+        Ok(data.geometry.clone().in_stride_order(data.dimensions))
+    }
+
+    /// The labelled reading of `geometry` over `dimensions`: the stated mapping where there is
+    /// one, the labels' own otherwise.
+    fn labels(
+        &self,
+        geometry: &Geometry,
+        dimensions: &[Dimension],
+        stored: Tiling,
+    ) -> Result<Labels, Decline> {
+        let data = &self.data;
+        match data.projection.clone() {
+            Some(projection) => Labels::stated(
+                geometry,
+                data.launch,
+                projection,
+                dimensions,
+                data.batches,
+                stored,
+            ),
+            None => Labels::new(geometry, dimensions, data.batches),
+        }
+    }
+
+    /// Whether `projection` reads lines of the builder's width: a stated mapping of a plain
+    /// buffer names its dimensions in axis order, and every mapping is one a line can follow.
+    fn check_projection(&self, projection: &Projection, stored: Tiling) -> Result<(), Decline> {
+        let width = self.data.width;
+        if self.data.projection.is_some() && !stored.is_tiled() {
+            projection.dimensions_in_axis_order(width)?;
+        }
+        projection.validate(width)
+    }
+
+    /// The dimensions the launch may overhang along: every one it may for an operand that reads
+    /// any extent, those it does otherwise.
+    fn overhangs(&self) -> Cow<'_, [Dimension]> {
+        let launch = self.data.launch;
+        match self.data.boundary {
+            Some(BoundaryPolicy::AnyExtent(_)) => Cow::Owned(launch.may_overhang()),
+            _ => Cow::Borrowed(launch.overhangs()),
+        }
+    }
+
+    /// The coarsest level whose windows the operand's storage tiles address with one stride per
+    /// dimension (one contiguous run each), every other window walked through the layout; and the
+    /// stored tiles themselves, finest first ([`TileSpec::stored_tiles`]).
+    fn storage(
+        &self,
+        geometry: &Geometry,
+        dimensions: &[Dimension],
+    ) -> Result<(Storage, Vec<(Dimension, usize)>), Decline> {
+        if self.data.projection.is_none() && geometry.tiling().is_tiled() {
+            self.tiled_storage(geometry, dimensions)
+        } else {
+            Ok((Storage::Strided, Vec::new()))
+        }
+    }
+
+    /// [`storage`](Self::storage) of a tiled buffer read through its labels.
+    fn tiled_storage(
+        &self,
+        geometry: &Geometry,
+        dimensions: &[Dimension],
+    ) -> Result<(Storage, Vec<(Dimension, usize)>), Decline> {
+        let launch = self.data.launch;
+        let labels = geometry.labels(dimensions)?;
         let partitioning = StoragePartitioning::new(geometry, &labels);
         let stored_tiles = partitioning
             .as_ref()
             .map_or_else(Vec::new, |storage| storage.tiles().to_vec());
-        let tiles = partitioning
+        // A staggered buffer reads back as its dense statement: its strides say where a run ends.
+        let dense_run = geometry.dense_run();
+        let mut tiles = partitioning
             .map(|storage| storage.contiguous_tiles(&geometry.extents(&labels)))
             .unwrap_or_default();
-        // Each level's window along the operand's axes, outermost first: the extent this launch
-        // cuts it to, and whether the kernel hands it down dynamic. A level that cuts an axis gives
-        // it its tile; one that does not passes the window above it down.
+        tiles.retain(|tile| tile.iter().map(|&(_, extent)| extent).product::<usize>() <= dense_run);
+        // Each level's window along the operand's dimensions, outermost first: the extent this
+        // launch cuts it to, and whether the kernel hands it down dynamic. A level that cuts a
+        // dimension gives it its tile; one that does not passes the window above it down.
         let (space, kernel) = (launch.space(), launch.partitioning().space());
-        let mut window: LevelWindow = axes
+        let mut window: LevelWindow = dimensions
             .iter()
-            .map(|&axis| (space.extent_raw(axis), kernel.is_dynamic(axis)))
+            .map(|&dimension| (space.extent_raw(dimension), kernel.is_dynamic(dimension)))
             .collect();
         let windows: SmallVec<[LevelWindow; 8]> = launch
             .partitioning()
             .levels()
             .iter()
             .map(|level| {
-                for (&axis, cut) in axes.iter().zip(window.iter_mut()) {
-                    if let Some(tile) = level.tile(axis) {
+                for (&dimension, cut) in dimensions.iter().zip(window.iter_mut()) {
+                    if let Some(tile) = level.tile(dimension) {
                         *cut = (Extent::Static(tile), false);
                     }
                 }
@@ -296,62 +384,248 @@ impl<'a> Arg<'a, Labelled> {
             .collect();
         // A tile the kernel hands down dynamic is no window a storage tile can be, whatever this
         // launch's extent makes it.
-        let cuts_to = |window: &[(Extent, bool)], tile: &[(Axis, usize)]| {
-            axes.iter().zip(window).all(|(&axis, &(extent, dynamic))| {
-                let stored = tile
-                    .iter()
-                    .find(|&&(a, _)| a == axis)
-                    .map_or(1, |&(_, e)| e);
-                !dynamic && extent == Extent::Static(stored)
-            })
+        let cuts_to = |window: &[(Extent, bool)], tile: &[(Dimension, usize)]| {
+            dimensions
+                .iter()
+                .zip(window)
+                .all(|(&dimension, &(extent, dynamic))| {
+                    let stored = tile
+                        .iter()
+                        .find(|&&(a, _)| a == dimension)
+                        .map_or(1, |&(_, e)| e);
+                    !dynamic && extent == Extent::Static(stored)
+                })
         };
         let level = tiles
             .iter()
             .rev()
             .find_map(|tile| windows.iter().position(|window| cuts_to(window, tile)));
-        (Storage::Tiled(level), stored_tiles)
+        Ok((Storage::Tiled(level), stored_tiles))
+    }
+}
+
+/// Whether `geometry` serves lines of `width` read through `projection`, its buffer stored in
+/// `stored_tiles`: a line runs along the innermost axis's dimension; a buffer with no labelled axis
+/// has none.
+fn lines_served(
+    projection: &Projection,
+    geometry: &Geometry,
+    stored_tiles: &[(Dimension, usize)],
+    width: usize,
+) -> Result<(), LineMisfit> {
+    let labels = projection.dense_labels();
+    match labels.last() {
+        Some(&dimension) => VectorTile::new(stored_tiles, dimension, width)
+            .map_err(LineMisfit::Tile)
+            .and_then(|tile| geometry.serves(tile.extents(), &labels)),
+        None if width == 1 => Ok(()),
+        None => Err(LineMisfit::NoAxes),
     }
 }
 
 /// What [`Arg::realize`] derives from an operand's labels and its launch: the comptime spec and the
 /// geometry the tensor is bound at, stride order settled.
 #[derive(Clone)]
-pub(crate) struct Derived {
-    pub(crate) spec: TileSpec,
-    pub(crate) geometry: Geometry,
+pub struct Derived {
+    pub spec: TileSpec,
+    pub geometry: Geometry,
 }
 
 /// A bound operand: its tensor argument and the element its buffer holds, comptime [`TileSpec`] and
 /// served width.
 pub struct Bound {
-    tensor: Option<(TensorArg, ElemType)>,
+    values: BoundValues,
     /// Served width (values per line); a packed binding is narrower by the packing factor.
-    pub vector_size: usize,
-    pub spec: TileSpec,
+    vector_size: usize,
+    spec: TileSpec,
+}
+
+/// What a [`Bound`] operand reads: its tensor and the element its buffer holds, the launch a table
+/// places it through, or nothing for an operand built over geometry alone.
+enum BoundValues {
+    Tensor(TensorArg, ElemType),
+    Indexed(TileTensorLaunch),
+    Geometry,
 }
 
 impl Bound {
     /// The operand as the kernel's [`TileTensor`](crate::TileTensor) launch argument.
+    ///
+    /// # Assumptions
+    ///
+    /// The operand holds a tensor: an [`Arg`] built with a binding.
+    ///
+    /// # Panics
+    ///
+    /// Where its Assumption is broken.
     pub fn arg(self) -> TileTensorLaunch {
-        let width = self.bound_width();
-        let (tensor, element) = self
-            .tensor
-            .expect("Bound::arg: this operand was built over geometry alone and has no tensor");
-        TileTensorLaunch::new(tensor, element, width, self.spec)
+        launch_arg(self)
     }
 
-    /// The tensor argument itself; panics for an operand built over geometry alone.
+    /// This operand read through `table` under `indexing`, as
+    /// [`TileTensorLaunch::indexed`] states it, so a destination that serves the operand serves
+    /// the indexed one. [`spec`](Self::spec) is then the spec the indexed launch compiles with.
+    ///
+    /// # Assumptions
+    ///
+    /// The operand holds a tensor that no table places yet.
+    ///
+    /// # Errors
+    ///
+    /// As [`TileTensorLaunch::indexed`].
+    ///
+    /// # Panics
+    ///
+    /// Where its Assumption is broken.
+    pub fn indexed(self, table: TileTensorLaunch, indexing: Indexing) -> Result<Self, Decline> {
+        let vector_size = self.vector_size;
+        let launch = self.arg().indexed(table, indexing)?;
+        Ok(Bound {
+            spec: launch.spec().clone(),
+            values: BoundValues::Indexed(launch),
+            vector_size,
+        })
+    }
+
+    /// The tensor argument itself.
+    ///
+    /// # Assumptions
+    ///
+    /// The operand holds a tensor: an [`Arg`] built with a binding, and no table places it.
+    ///
+    /// # Panics
+    ///
+    /// Where its Assumption is broken.
     pub fn tensor(self) -> TensorArg {
-        self.tensor
-            .expect("Bound::tensor: this operand was built over geometry alone and has no tensor")
-            .0
+        tensor_arg(self)
+    }
+
+    /// The comptime spec the kernel compiles this operand with.
+    pub fn spec(&self) -> &TileSpec {
+        &self.spec
+    }
+
+    /// The width it is served at, in values a line; a packed binding is declared narrower
+    /// ([`bound_width`](Self::bound_width)).
+    pub fn vector_size(&self) -> usize {
+        self.vector_size
+    }
+
+    /// This operand with `boundaries` checking its coordinate dimensions, one entry per
+    /// coordinate dimension: a `Some` replaces the mode the launch gave the dimension, and a
+    /// `None` keeps it.
+    ///
+    /// # Assumptions
+    ///
+    /// The operand is not placed by a table, whose launch already holds its spec, and
+    /// `boundaries` holds one entry per coordinate dimension.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::UncheckableVectorEdge`] where it adds a check on the innermost dimension of an
+    /// operand served wider than one value a line, or turns a masking check there into a clamp;
+    /// [`Decline::MixedEdgeFills`] where its masking modes are then of two different monoids;
+    /// and
+    /// [`Decline::IdentityEdgePastDelivery`], [`Decline::IdentityEdgeOfPackedValues`] or
+    /// [`Decline::CheckedInsideStorageTile`] where the edges read through its delivery, packing
+    /// or storage tiles as no launch can serve.
+    ///
+    /// # Panics
+    ///
+    /// For an operand a table places, or where `boundaries` holds a count other than its
+    /// coordinate rank.
+    pub fn with_boundaries(self, boundaries: &[Option<Boundary>]) -> Result<Self, Decline> {
+        added_boundaries(self, boundaries)
     }
 
     /// The width the binding is declared at, narrower than `vector_size` when packed: a packed
     /// binding served fewer values a line than a word holds is still read a whole word at a time.
     pub fn bound_width(&self) -> usize {
-        self.spec.packing.physical(self.vector_size).max(1)
+        self.spec.packing().physical(self.vector_size).max(1)
     }
+
+    /// This operand as an [`Output::Tensor`](crate::launch::Output::Tensor): read and replaced.
+    pub fn output<E: Numeric>(self) -> OutputArgs<'static, E> {
+        output::output::<E>(self)
+    }
+
+    /// This operand as an [`Output::Atomic`](crate::launch::Output::Atomic), which only ever adds.
+    ///
+    /// # Assumptions
+    ///
+    /// The operand holds a tensor: an [`Arg`] built with a binding, and no table places it. Its
+    /// buffer arrives holding zero.
+    ///
+    /// # Panics
+    ///
+    /// Where its Assumption is broken.
+    pub fn atomic<E: Numeric>(self) -> OutputArgs<'static, E> {
+        output::atomic::<E>(self)
+    }
+}
+
+/// [`Bound::tensor`].
+fn tensor_arg(this: Bound) -> TensorArg {
+    match this.values {
+        BoundValues::Tensor(tensor, _) => tensor,
+        BoundValues::Indexed(_) => {
+            panic!("Bound::tensor: a table should not place an operand read as a bare tensor")
+        }
+        BoundValues::Geometry => {
+            panic!("Bound::tensor: the operand should hold a tensor, not geometry alone")
+        }
+    }
+}
+
+/// [`Bound::arg`].
+fn launch_arg(this: Bound) -> TileTensorLaunch {
+    let width = this.bound_width();
+    match this.values {
+        BoundValues::Tensor(tensor, element) => {
+            TileTensorLaunch::new(tensor, element, width, this.spec)
+        }
+        BoundValues::Indexed(launch) => launch,
+        BoundValues::Geometry => {
+            panic!("Bound::arg: the operand should hold a tensor, not geometry alone")
+        }
+    }
+}
+
+/// [`Bound::with_boundaries`].
+fn added_boundaries(mut bound: Bound, boundaries: &[Option<Boundary>]) -> Result<Bound, Decline> {
+    assert!(
+        !matches!(bound.values, BoundValues::Indexed(_)),
+        "Bound::with_boundaries: the spec should not change once a table places the operand"
+    );
+    let rank = bound.spec.projection().coordinate_rank();
+    assert!(
+        boundaries.len() == rank,
+        "Bound::with_boundaries: {} modes stated but the operand has {rank} coordinate dimensions",
+        boundaries.len()
+    );
+    let kept = bound.spec.boundary_modes();
+    let kept_at = |pa: usize| kept.get(pa).copied().flatten();
+    let merged: Vec<Option<Boundary>> = boundaries
+        .iter()
+        .enumerate()
+        .map(|(pa, &stated)| stated.or(kept_at(pa)))
+        .collect();
+    // A line of the innermost dimension is checked whole only where it masks: a check added
+    // there, or one turned into a clamp, could cut a line.
+    let innermost = rank.saturating_sub(1);
+    let (was, now) = (kept_at(innermost), merged.last().copied().flatten());
+    let cuts_a_line = match (was, now) {
+        (None, Some(_)) => true,
+        (Some(before), Some(after)) => before.masks() && !after.masks(),
+        (_, None) => false,
+    };
+    if bound.vector_size > 1 && cuts_a_line {
+        return Err(Decline::UncheckableVectorEdge);
+    }
+    let spec = bound.spec.with_modes(&merged);
+    spec.servable()?;
+    bound.spec = spec;
+    Ok(bound)
 }
 
 /// What [`build_spec`](Arg::build_spec) settles for an operand with no tensor to bind.
@@ -363,6 +637,6 @@ pub struct Unbound {
     pub geometry: Geometry,
 }
 
-/// One level's window along an operand's axes, in their order: the extent the launch cuts each axis
-/// to, and whether the kernel hands it down dynamic.
-type LevelWindow = SmallVec<[(Extent, bool); Space::MAX_RANK]>;
+/// One level's window along an operand's dimensions, in their order: the extent the launch cuts
+/// each dimension to, and whether the kernel hands it down dynamic.
+type LevelWindow = SmallVec<[(Extent, bool); MAX_RANK]>;

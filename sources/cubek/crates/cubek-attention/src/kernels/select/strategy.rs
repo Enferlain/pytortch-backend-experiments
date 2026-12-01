@@ -4,11 +4,11 @@
 //! kernel one resolves to is [`selector`](super::selector)'s.
 
 use crate::kernels::{
-    AttentionRoutine, AttentionTensors, CubeAttentionKernel, HypercubeAttentionKernel,
-    UnitAttentionRoutine,
+    AttentionLaunch, AttentionTensors, CubeAttentionKernel, DirectAttention,
+    HypercubeAttentionKernel, UnitAttentionRoutine,
 };
 use cubecl::std::tensor::TensorHandle;
-use cubecl::tile::launch::Refusal;
+use cubecl::tile::launch::Decline;
 use cubek_std::Hardware;
 use serde::{Deserialize, Serialize};
 
@@ -21,9 +21,12 @@ use serde::{Deserialize, Serialize};
 /// that kernel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum AttentionOpStrategy {
-    /// Pick by measurement. Two autotunes: one for calls of many query positions,
-    /// where the tiled routines race the flash routines ([`forward`](crate::forward)), and one
-    /// for a single position, where they race each other.
+    /// Pick by measurement, measured by the caller: cubek measures nothing, and the
+    /// selector runs the plan the caller builds for a measured choice of the call's
+    /// query positions ([`select`](super::selector::select)). Two measurements: one for
+    /// calls of many query positions, where the tiled routines race the flash routines
+    /// ([`forward`](crate::forward)), and one for a single position, where they race
+    /// each other.
     ///
     /// Every candidate of the single position's autotune launches the same kernel
     /// at every step of a cache, its attended length read on device: the
@@ -146,14 +149,15 @@ impl AttentionKernelHeuristic {
 }
 
 impl AttentionKernel {
-    /// Whether this kernel reads a packed cache as it lies: the hypercube shuffles, either merge.
+    /// Whether this kernel reads a packed cache as it lies: the hypercube shuffles, either merge,
+    /// and the staged cube.
     pub(crate) fn reads_packed(self) -> bool {
         matches!(
             self,
             AttentionKernel::Hypercube(
                 HypercubeAttentionKernel::LastArrivalShuffle
                     | HypercubeAttentionKernel::SecondLaunchShuffle
-            )
+            ) | AttentionKernel::Cube(CubeAttentionKernel::Fragment)
         )
     }
 
@@ -190,7 +194,7 @@ impl AttentionKernel {
         }
     }
 
-    /// The kernel's routine at its lead on `tensors` ([`AttentionRoutine::launch_lead_on`]): what a
+    /// The kernel's routine at its lead on `tensors` ([`AttentionLaunch::launch_lead_on`]): what a
     /// pin of it runs.
     ///
     /// # Errors
@@ -200,9 +204,9 @@ impl AttentionKernel {
         &self,
         hw: &Hardware,
         tensors: AttentionTensors,
-    ) -> Result<TensorHandle, Refusal> {
+    ) -> Result<TensorHandle, Decline> {
         match self {
-            Self::Unit => UnitAttentionRoutine.launch_lead_on(hw, tensors),
+            Self::Unit => DirectAttention(UnitAttentionRoutine).launch_lead_on(hw, tensors),
             Self::Cube(cube) => cube.launch_lead_on(hw, tensors),
             Self::Hypercube(hypercube) => hypercube.launch_lead_on(hw, tensors),
         }

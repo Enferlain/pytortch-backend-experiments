@@ -4,18 +4,18 @@
 use crate::compiler::{CudaBackend, CudaCompilationOptions, CudaCompiler, CudaRepresentation};
 use crate::compute::events::driver_error;
 use crate::install::{cccl_include_path, include_path};
-use cubecl_core::FpCompilation;
 use cubecl_core::ObserverSlot;
 use cubecl_core::{
     ir::{DeviceProperties, settings::DebugInfo},
     prelude::*,
 };
 use cubecl_cpp::cuda::arch::CudaArchitecture;
-use cubecl_cpp::formatter::format_cpp;
+use cubecl_cpp::{formatter::format_cpp, shared::signature::source_forbids_contraction};
 use cubecl_environment::backtrace::BackTrace;
 use cubecl_server::compiler::{
-    ArtifactCompiler, ArtifactId, CompilationError, CompilationRecording,
+    ArtifactCompiler, ArtifactId, CompilationError, CompilationRecording, SpillReport,
 };
+use cubecl_server::config::{CubeClRuntimeConfig, RuntimeConfig};
 use cubecl_server::driver::DriverError;
 use cubecl_server::kernel::{BufferIOAttr, CompiledKernel, CubeKernel, DebugInformation};
 use cubecl_server::logging::ServerLogger;
@@ -91,6 +91,57 @@ pub struct CudaArtifact {
     /// defaulted for entries persisted before the field existed.
     #[serde(default)]
     pub io: Option<Vec<BufferIOAttr>>,
+    /// The verbose `info` log the driver's assembler wrote when it assembled `cubin`, which
+    /// reports what each function spills. Required, so an entry stored before it existed does
+    /// not decode and is compiled again rather than loaded with no report.
+    pub assembler_log: String,
+}
+
+/// The machine code the driver assembled, and the verbose log it wrote doing so.
+#[derive(Debug)]
+pub struct Assembled {
+    pub cubin: Vec<u8>,
+    pub log: String,
+}
+
+/// What the assembler's verbose `log` reports of the spills of the functions it assembled, from
+/// each `N bytes stack frame, N bytes spill stores, N bytes spill loads` line: the spill stores
+/// summed over the functions, and the largest stack frame. `None` when no line reports spill
+/// stores.
+fn report_in_assembler_log(log: &str) -> Option<SpillReport> {
+    log.lines()
+        .filter_map(|line| {
+            Some(SpillReport {
+                spill_store_bytes: bytes_before(line, "bytes spill stores")?,
+                scratch_bytes: bytes_before(line, "bytes stack frame").unwrap_or(0),
+            })
+        })
+        .reduce(|total, function| SpillReport {
+            spill_store_bytes: total
+                .spill_store_bytes
+                .saturating_add(function.spill_store_bytes),
+            scratch_bytes: total.scratch_bytes.max(function.scratch_bytes),
+        })
+}
+
+/// Warns that the assembler's `log` reports no spill, when the configuration refuses spills:
+/// a driver that changed the log's format, or wrote none, never has a kernel refused.
+fn warn_on_unreported_spills(log: &str) {
+    let refusing = CubeClRuntimeConfig::get()
+        .compilation
+        .refuse_register_spills;
+    if refusing && report_in_assembler_log(log).is_none() {
+        log::warn!(
+            "The CUDA assembler's log reports no register spill, so no kernel it assembled is \
+             refused for spilling:\n{log}"
+        );
+    }
+}
+
+/// The number written right before `label` in `line`.
+fn bytes_before(line: &str, label: &str) -> Option<u64> {
+    let before = &line[..line.find(label)?];
+    before.split_whitespace().next_back()?.parse().ok()
 }
 
 impl ArtifactCompiler for CudaArtifactCompiler {
@@ -124,21 +175,21 @@ impl ArtifactCompiler for CudaArtifactCompiler {
             lowered.repr.as_ref().map(|repr| repr.shared_memory_size()),
         )?;
 
-        let fp = id.kernel.fp;
-        if !fp.is_default() {
+        if let Some(precise) = id.kernel.precise_division() {
             if backend_of(&lowered) != CudaBackend::Cpp {
                 return Err(CompilationError::Generic {
                     reason: format!(
-                        "the LLVM backend has no floating-point compilation options; {fp:?} \
-                         needs the C++ backend"
+                        "the LLVM backend has no precise-division compilation option; \
+                         precise_division={precise} needs the C++ backend"
                     ),
                     backtrace: BackTrace::capture(),
                 }
                 .into());
             }
-            // The options are part of what NVRTC compiles, so they lead the
-            // text: PTX kept by source is then never reused across settings.
-            lowered.source = format!("// {}\n{}", fp_options(fp).join(" "), lowered.source);
+            // The option is part of what NVRTC compiles, so it is recorded in
+            // the text (appended so any leading pragma stays on line 1): PTX
+            // kept by source is then never reused across settings.
+            lowered.source.push_str(&format!("\n// --prec-div={precise}\n"));
         }
 
         if logger.compilation_source_activated() {
@@ -191,7 +242,7 @@ impl ArtifactCompiler for CudaArtifactCompiler {
             // from: it declares its shared memory statically, so the launch
             // reserves none.
             (CudaBackend::Cpp, repr) => (
-                self.compile_to_ptx(&lowered.source, id.kernel.fp)?,
+                self.compile_to_ptx(&lowered.source, id.kernel.precise_division())?,
                 repr.as_ref()
                     .map(|repr| repr.shared_memory_size())
                     .unwrap_or(0),
@@ -207,7 +258,7 @@ impl ArtifactCompiler for CudaArtifactCompiler {
             }
         };
 
-        let cubin = self.assemble(&ptx, id.kernel.debug_info != DebugInfo::None)?;
+        let assembled = self.assemble(&ptx, id.kernel.debug_info() != DebugInfo::None)?;
         // SAFETY: `c_char` and `u8` have the same size and alignment.
         let binary = unsafe { core::slice::from_raw_parts(ptx.as_ptr() as *const u8, ptx.len()) };
         self.observer
@@ -216,29 +267,46 @@ impl ArtifactCompiler for CudaArtifactCompiler {
             entrypoint_name: lowered.entrypoint_name,
             shared_mem_bytes,
             ptx,
-            cubin,
+            cubin: assembled.cubin,
             io,
+            assembler_log: assembled.log,
         })
+    }
+
+    /// What the assembler's verbose log, kept with the artifact, reports. Both backends' PTX is
+    /// assembled by the driver, so both report.
+    fn spill_report(artifact: &CudaArtifact) -> Option<SpillReport> {
+        report_in_assembler_log(&artifact.assembler_log)
     }
 }
 
 impl CudaArtifactCompiler {
     /// Assembles `ptx` into the machine code of this context's device, with the line table of
-    /// the PTX's `.loc` directives if `line_info` is set.
+    /// the PTX's `.loc` directives if `line_info` is set, and the assembler's verbose log.
     ///
     /// # Errors
     ///
     /// The driver call that failed, with the assembler's log when it wrote one: PTX the
     /// assembler rejects, or a kernel past the device's limits.
-    fn assemble(&self, ptx: &[c_char], line_info: bool) -> Result<Vec<u8>, CompilationError> {
+    pub fn assemble(&self, ptx: &[c_char], line_info: bool) -> Result<Assembled, CompilationError> {
         let mut log = vec![0u8; ASSEMBLER_LOG_BYTES];
+        let mut info = vec![0u8; ASSEMBLER_LOG_BYTES];
         let mut options = vec![
             CUjit_option::CU_JIT_ERROR_LOG_BUFFER,
             CUjit_option::CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES,
+            CUjit_option::CU_JIT_INFO_LOG_BUFFER,
+            CUjit_option::CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES,
+            CUjit_option::CU_JIT_LOG_VERBOSE,
         ];
         // The driver reads a size or flag option's value as the number itself, not through a
         // pointer.
-        let mut values = vec![log.as_mut_ptr() as *mut c_void, log.len() as *mut c_void];
+        let mut values = vec![
+            log.as_mut_ptr() as *mut c_void,
+            log.len() as *mut c_void,
+            info.as_mut_ptr() as *mut c_void,
+            info.len() as *mut c_void,
+            std::ptr::without_provenance_mut(1),
+        ];
         if line_info {
             options.push(CUjit_option::CU_JIT_GENERATE_LINE_INFO);
             values.push(std::ptr::without_provenance_mut(1));
@@ -265,7 +333,7 @@ impl CudaArtifactCompiler {
             assembled
         };
 
-        assembled.map_err(|err| match CompilationError::from(err) {
+        let cubin = assembled.map_err(|err| match CompilationError::from(err) {
             CompilationError::Generic { reason, backtrace } => {
                 let log = CStr::from_bytes_until_nul(&log).map_or("", |log| {
                     log.to_str().unwrap_or("the assembler's log is not UTF-8")
@@ -276,7 +344,13 @@ impl CudaArtifactCompiler {
                 }
             }
             poisoned => poisoned,
-        })
+        })?;
+        let log = CStr::from_bytes_until_nul(&info)
+            .map(|info| info.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        warn_on_unreported_spills(&log);
+
+        Ok(Assembled { cubin, log })
     }
 
     /// Assembles `ptx` with the link `state`, and copies out the machine code it yields.
@@ -319,7 +393,7 @@ impl CudaArtifactCompiler {
     fn compile_to_ptx(
         &self,
         source: &str,
-        fp: FpCompilation,
+        precise_division: Option<bool>,
     ) -> Result<Vec<c_char>, CompilationError> {
         let arch = if self.arch.version >= 90 {
             format!("--gpu-architecture=sm_{}a", self.arch)
@@ -331,12 +405,15 @@ impl CudaArtifactCompiler {
         let include_option = format!("--include-path={}", include_path.to_str().unwrap());
         let cccl_include_path = cccl_include_path();
         let cccl_include_option = format!("--include-path={}", cccl_include_path.to_str().unwrap());
-        let fp_options = fp_options(fp);
         let mut options = vec![arch.as_str(), include_option.as_str(), "-lineinfo"];
         if cccl_include_path.exists() {
             options.push(&cccl_include_option);
         }
-        options.extend(fp_options.iter().map(String::as_str));
+        // NVRTC fuses multiply-adds by default, whatever the source's pragma says.
+        let contraction = source_forbids_contraction(source).then_some("--fmad=false");
+        options.extend(contraction);
+        let prec_div = precise_division.map(|p| format!("--prec-div={p}"));
+        options.extend(prec_div.as_deref());
 
         // SAFETY: Calling NVRTC FFI to create, compile, and extract PTX from a program.
         // The `CString` source is null-terminated and outlives the program. On compilation
@@ -361,7 +438,8 @@ impl CudaArtifactCompiler {
                     if cccl_include_path.exists() {
                         fallback_opts.push(&cccl_include_option);
                     }
-                    fallback_opts.extend(fp_options.iter().map(String::as_str));
+                    fallback_opts.extend(contraction);
+                    fallback_opts.extend(prec_div.as_deref());
                     let fallback_prog =
                         cudarc::nvrtc::result::create_program(c_source.as_c_str(), None).map_err(
                             |err| CompilationError::Generic {
@@ -422,14 +500,60 @@ fn backend_of(lowered: &CompiledKernel<CudaCompiler>) -> CudaBackend {
     }
 }
 
-/// The NVRTC options for `fp`, none for the defaults it leaves alone.
-fn fp_options(fp: FpCompilation) -> Vec<String> {
-    let mut options = Vec::new();
-    if let Some(contraction) = fp.contraction {
-        options.push(format!("--fmad={contraction}"));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A verbose log in the format ptxas documents, for a kernel past its registers.
+    const SPILLING_LOG: &str = "ptxas info    : Compiling entry function 'kernel' for 'sm_89'\n\
+        ptxas info    : Function properties for kernel\n    \
+        1224 bytes stack frame, 1188 bytes spill stores, 1188 bytes spill loads\n\
+        ptxas info    : Used 255 registers, used 0 barriers, 1224 bytes cumulative stack size";
+
+    #[test]
+    fn spill_stores_are_read_from_the_log() {
+        assert_eq!(
+            report_in_assembler_log(SPILLING_LOG),
+            Some(SpillReport {
+                spill_store_bytes: 1188,
+                scratch_bytes: 1224,
+            })
+        );
     }
-    if let Some(precise) = fp.precise_division {
-        options.push(format!("--prec-div={precise}"));
+
+    /// A local array in local memory makes a stack frame with no spill store.
+    #[test]
+    fn a_stack_frame_without_spill_stores_does_not_spill() {
+        let log = "ptxas info    : Function properties for kernel\n    \
+                   1024 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads";
+
+        let report = report_in_assembler_log(log).expect("the log reports spills");
+
+        assert_eq!(report.scratch_bytes, 1024);
+        assert!(!report.spills());
     }
-    options
+
+    #[test]
+    fn spill_stores_of_every_function_add_up() {
+        let log = "ptxas info    : Function properties for helper\n    \
+                   8 bytes stack frame, 8 bytes spill stores, 8 bytes spill loads\n\
+                   ptxas info    : Function properties for kernel\n    \
+                   64 bytes stack frame, 16 bytes spill stores, 16 bytes spill loads";
+
+        assert_eq!(
+            report_in_assembler_log(log),
+            Some(SpillReport {
+                spill_store_bytes: 24,
+                scratch_bytes: 64,
+            })
+        );
+    }
+
+    #[test]
+    fn a_log_without_function_properties_reports_nothing() {
+        assert_eq!(
+            report_in_assembler_log("ptxas info    : Used 32 registers"),
+            None
+        );
+    }
 }

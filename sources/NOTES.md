@@ -104,6 +104,27 @@ be investigated or reported later (any one can be exported with `git format-patc
 - **CubeCL's autotuner times single launches with CUDA events**, so microsecond kernels read
   50-80 us and its picks change between runs on this machine (docs/research/zah.11). Not changed
   yet.
+- **`cubecl-cpp` `plane_reduce` polyfill reads inactive lanes on non-power-of-two partial warps**
+  (observed at CubeCL `51e73bf4` under `cuda-cpp`; `cubecl-core/src/frontend/polyfills.rs:597-606`
+  and `cubecl-cpp/src/cuda/plane.rs:31-35`): `while offset < plane_dim_checked()` runs
+  `__shfl_xor_sync(__activemask(), acc, offset)` with `offset` stepping through `1, 2, 4, 8, 16`.
+  On a 17-thread partial warp (`CUBE_DIM = 17`), lane 16 shuffles with inactive lane 17 at
+  `offset = 1`, picking up `0` and corrupting `Max all -inf` to `0` at `offset = 16` (full 32-lane
+  warps pass all 9 NaN/inf/-0 cases). Repro:
+  `cargo test --manifest-path sources/cubecl/Cargo.toml -p cubecl-tile --features "cubecl/cuda,cubecl/cuda-cpp" --test lib -- tile::monoid::a_plane_keeps_nan_whole_or_partly_launched`
+  (`Max all -inf over 17 units: got 0, want -inf`). Not changed here (our kernels always launch
+  multiples of 32 threads); tracked on bead `064`.
+- **CubeK `cubek-reduce` `setting_launcher.rs` unit test fails to compile** (observed at CubeK
+  `dcda23c6`; `sources/cubek/crates/cubek-reduce/src/kernels/setting_launcher.rs:183-226`): missing
+  `use crate::kernels::ReduceKey;` and stale `.prepared(&key)` method calls break
+  `cargo test --manifest-path sources/cubek/Cargo.toml -p cubek-reduce --lib`. Not changed here
+  (integration tests `--test lib` compile and pass 835/835).
+- **CubeK `dcda23c6` tile-stack reduction & `select.rs` accuracy/performance gaps**: sequential
+  `Monoid::reduce`, `merged_partials`, `UnitDirectReduceMicrokernel`, and serial `UNIT_POS == 0`
+  `HypercubeLastArrival` merges; 16-plane register spill in `across_planes`; `PLANE_COUNTS` capped
+  at 8 (256 units); unbounded `unit_keeps_up` on `BATCH`; missing `plane_keeps_up`; and `keyed()`
+  power-of-4 bucket distortion on `preferred_cube_staged` and hypercube thresholds. Fixed locally
+  here (see `## Stage 3 qualification fixes` below).
 
 ## Upstream audit (2026-11-30)
 
@@ -154,3 +175,107 @@ open), `#1812` (open; partially fixed by `#2105` and float zero-fold removals), 
 (unfixed), CubeCL autotuner single-launch event timing (still `ProfileWindow` in `sample_once`,
 though `#2322`/`#2348`–`#2354` added L2 `Evictor`, patience, `KernelEstimate` ranking, spill
 rejection `#2349`, and portable tunes `#2351`).
+
+## Migration to CubeCL `51e73bf4` & CubeK `dcda23c6` (2026-12-01, Stages 1–2)
+
+Upgraded on branch `migrate/cubecl-cubek-tile-reduce` to the exact upstream-matched pair pinned by
+CubeK (`CubeCL 0.12.0-pre.3 @ 51e73bf4b9d12ac0c468a9d4b666e861c331c4b9`, `CubeK 0.4.0-pre.3 @
+dcda23c633053eb21f074c1935eab3eaa6a0d549`, recorded in `sources/LOCK.toml`).
+
+### Surviving `sources/cubecl` delta (52 files vs `51e73bf4`)
+
+- **Dropped:** all 10 locally patched `cubecl-tile` files (retired with legacy `tile_row_sum`),
+  `#2105` float zero/self folds and int `% 1` / `mul_hi` folds, and local `inst_combine`
+  contraction patches (adopted upstream `#2138` `FloatContraction`).
+- **Kept / rebased:**
+  - `fp`: `FMulRnOp`/`FDivRnOp`, single-rounding `FmaOp` fold, ties-to-even `RoundOp` fold,
+    `LoadOp` `evict_first`/`evict_last`, `cubecl-llvm` `redirect_frem`, deterministic shared-memory
+    allocation order, `-0.0` C++ literal, const int div/rem-by-zero fold guards.
+  - `bridge`: rebased onto `#2317` `MemoryReserver` (`EXTERNAL_POOL_POS = u8::MAX - 3` below
+    upstream `IMPORTED_POOL_POS = u8::MAX - 2`, non-panicking `External` lookup/failure handling),
+    calling-thread transport, bound streams + caller allocator, `words.rs` capture metadata,
+    `CompilationObserver`, lazy `connect_element`, and `precise_division: Option<bool>` sibling to
+    upstream `FloatContraction` (`// --prec-div=` appended at end of source so line-1
+    `#pragma STDC FP_CONTRACT OFF` is preserved).
+  - `plane-dim` (`PLANE_DIM` -> 32) and `static-sizes` (`StaticSizes` in `cubecl-runtime/src/id/kernel.rs`).
+
+### Surviving `sources/cubek` delta (10 files in `cubek-reduce` vs `dcda23c6`)
+
+- **Dropped (all 6 pre-tile patches):** `forced-planes` and `layout-planning` are obsolete/upstreamed;
+  `lanes-first`, `folded-plane-sum`, `plane-tree`, and `unit-elements` are NOT pre-applied and remain
+  hypotheses to test in Stage 3 qualification on the unmodified tile-stack microkernels.
+- **Added (`DestinationLaunch` output seam & generic candidate inspection):**
+  - Parameterized `reduce_kernel!` on `O: Destination` (plus `OutV: Size` carrying
+    `problem.box_row_count_at_lane_count(blueprint.lane_count)` so strided column reductions pass
+    the true output vector width to `Destination::serve`), added `StoredTileDestination`,
+    `ReduceRoutine::{dispatch_to, dispatch_carrier_to, launch_to, launch_unbound_to}`,
+    `ReduceTensors::{unbound_io, unbound_out}`, and `ReduceCandidate::{launch_to, launch_unbound_to}`.
+    `HypercubeAtomicReduceRoutine` returns `Err(Decline::Unserved)` for fused destinations.
+  - Added generic candidate inspection methods: `ReduceRoutineProblem::with_unbounded_scratch`,
+    `ReduceCandidate::{try_prepare_problem, estimate_problem, requires_workspace, is_atomic}` so the
+    bridge enumerates, prepares, estimates, and launches CubeK candidates strictly by opaque name.
+
+## Stage 3 qualification fixes (2026-12-01)
+
+Every change below was justified directly by Stage 3 accuracy-band, `ncu`, generated-CUDA, and host
+measurements on the unmodified tile-stack microkernels (results in
+`cubecl_torch/testing/results/fused-reduction-bridge.md` and `stage3-*.json`):
+
+### `sources/cubecl` (`cubecl-tile`)
+- **Balanced pairwise `Monoid::reduce`** (`crates/cubecl-tile/src/algebra/monoid.rs`): replaced
+  left-to-right sequential lane folding (`for j in 0..width`) with a comptime balanced binary tree
+  (`reduce_tree`), fixing sequential lane rounding and improving ILP.
+
+### `sources/cubek` (`cubek-microkernel` & `cubek-reduce`)
+- **Lanes-first fold before plane shuffle (`Accumulable::across_row`)**
+  (`cubek-microkernel/src/reduce/accumulator/{base,values,indexed,top_k,top_values}.rs`,
+  `cube/strided.rs`, `plane/line.rs`): for `Values` carriers along `REDUCED` (`row_lanes > 1`),
+  folds the `N` vector lanes pairwise per unit first, runs a single scalar `Acc::across(..., Plane)`,
+  and places the total in lane 0 with identity in lanes `1..N`. Cuts warp shuffles `4×` (`f32`) /
+  `8×` (`bf16`) and fixes offset-data float32 rounding.
+- **Balanced across-planes merge with O(1) registers** (`cubek-microkernel/src/reduce/cube/strided.rs`):
+  - 1-column `Values` along `REDUCED` (`across_planes_scalar`): stages 1 scalar per plane and merges
+    `0..planes` in plane 0 via a `log2(planes)` `UnitShare::Group` butterfly shuffle tree (dropped
+    `bf16 300×4096` from `68 regs / 32% occ / 8.13 µs` to `1.02× Triton / 6.50 µs`).
+  - Other 1-column single-slot carriers (`across_planes_shuffle`): stages per plane and merges in
+    plane 0 via `UnitShare::Group` shuffle tree.
+  - Multi-column carriers (`CubeColumnsReduceMicrokernel`, e.g., RMSNorm `wgrad`): replaced
+    sequential `for plane in 0..planes` in `merged_partials` with balanced pairwise
+    `merged_partials_tree` (flipped `wgrad-f32-64x1024` `planes=8` from `1.052` fail to `0.994` pass).
+- **16-plane cube support** (`cubek-microkernel/src/reduce/cube/base.rs`): expanded
+  `CubeStagedReduceMicrokernelSettings::PLANE_COUNTS` from `[4, 8]` to `[4, 8, 16]` (512 units on
+  32-lane GPUs, matching Triton's 512-thread block on rows ≥ 2048).
+- **4-accumulator unvectorized `UnitStridedReduceMicrokernel`** (`cubek-microkernel/src/reduce/read/strided.rs`):
+  for unvectorized `N == 1` contiguous `Values` rows (`lines_along == REDUCED`), accumulates into 4
+  interleaved accumulators combined pairwise (restoring 2048 accumulators on odd-length rows like
+  `2048×4099`, flipping normal `1.042 → 0.986` and offset `1.033 → 1.026` to pass).
+- **Cooperative plane-0 hypercube partial merge** (`cubek-microkernel/src/reduce/hypercube/base.rs`):
+  for single-slot `Values` carriers, plane 0 of the last-arriving cube reduces `0..parts` strided
+  across its lanes and merges via `C::across_row`, replacing serial `UNIT_POS == 0` accumulation.
+- **Pairwise oct-tree accumulation in `UnitDirectReduceMicrokernel`**
+  (`cubek-microkernel/src/reduce/unit/base.rs`): for single-slot non-indexed `Values` carriers,
+  reduces 8-line octs via a balanced pairwise tree (`q0 = (v0+v1)+(v2+v3)`, `q1 = (v4+v5)+(v6+v7)`,
+  alternating `acc0`/`acc1` + pairwise 4-line remainder), eliminating `UnitDirect`'s float32 serial
+  accumulation bias (`131072×32`: `1.1127 → 1.0037`; `8192×64`: `1.2772 → 0.9975`, both passing
+  Triton's band with zero speed regression).
+- **Zero-tuning selection rule (`select.rs` + `candidate.rs`)** (`cubek-reduce/src/kernels/select.rs`):
+  exposed `ReduceCandidate::select_by_rule`, bounded `unit_keeps_up` for `BATCH` (strided)
+  reductions (`reduced_extent <= lanes`), added `plane_keeps_up` so long rows prefer multi-plane
+  `cube-staged`, set `MIN_HYPERCUBE_EXTENT = 32_768` (checked on unbucketed `problem.reduced_extent()`
+  at the measured crossover between 16-plane `cube-staged` and workspace-backed `hypercube`,
+  avoiding double-splitting Inductor's 8192-wide split stages and unnecessary ~2 µs workspace zeroing),
+  and added `preferred_cube_staged` prepared directly against `problem` (`planes=16` for contiguous
+  rows ≥ 2048, `planes=8` for ≥ 64, `planes=4` below).
+
+### Ecosystem test verification (2026-12-01, CUDA 13.0 `cuda-cpp`)
+- `cubek-microkernel` reduce CUDA tests (all microkernels, carriers, and operations: `Sum`, `Mean`,
+  `Prod`, `Max`, `Min`, `MaxAbs`, `Any`, `All`, `ArgMax`, `ArgMin`, `TopK`, `TopValues`):
+  **680 passed, 0 failed**.
+- `cubek-reduce` integration CUDA tests (`int_mean`, `logical`, `nan_extrema`, `plane_reduction`,
+  `reduce_dim`, `rows_one_value_long`, `strided_output`, `topk_*`, `with_indices_validation`,
+  `argtopk_shared_memory`, `empty_output`, `matrix`, including `rule::`): **835 passed, 0 failed**.
+- `cubecl-tile` CUDA tests (`tile::monoid`, `tile::reduce`, `tile::argmax`, `tile::indexed`,
+  `tile::edge_identity`): **68 passed, 1 failed** (`a_plane_keeps_nan_whole_or_partly_launched` on a
+  17-thread partial warp — pre-existing upstream `cubecl-cpp` `plane_reduce` `__shfl_xor_sync`
+  polyfill reading inactive lane 17, unrelated to local changes; full 32-lane warp passes all 9
+  NaN/inf/-0 cases).

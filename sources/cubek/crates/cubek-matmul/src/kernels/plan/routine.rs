@@ -1,10 +1,10 @@
 use super::MatmulCall;
 use crate::kernels::MatmulRoutine;
 use crate::kernels::MatmulTensors;
-use crate::kernels::tensor::{PlainTensor, StoredTensor};
+use crate::kernels::tensor::{PlainTensor, StoredRead};
 use core::marker::PhantomData;
 use cubecl::std::tensor::TensorHandle;
-use cubecl::tile::launch::Refusal;
+use cubecl::tile::launch::Decline;
 use cubek_microkernel::matmul::MatmulMicrokernel;
 use cubek_std::plan::{Declined, Plan, PlanTree};
 
@@ -43,13 +43,10 @@ impl<R: MatmulRoutine<M, SM>, M: MatmulMicrokernel, SM> RoutinePlan<R, M, SM> {
 
 impl<R: MatmulRoutine<M, SM>, M: MatmulMicrokernel, SM> RoutinePlan<R, M, SM> {
     /// The product into a buffer the launch allocates.
-    fn launch_allocating(&self, call: &MatmulCall) -> Result<TensorHandle, Refusal> {
+    fn launch_allocating(&self, call: &MatmulCall) -> Result<TensorHandle, Decline> {
         let (hw, client) = (&call.hw, &call.client);
         let (lhs, rhs) = (call.lhs.tensor.clone(), call.rhs.tensor.clone());
-        let float = matches!(
-            (&lhs, &rhs),
-            (StoredTensor::Plain(_), StoredTensor::Plain(_))
-        );
+        let float = lhs.read() == StoredRead::Float && rhs.read() == StoredRead::Float;
         match (&self.settings, float) {
             (None, true) => self.routine.launch_first_served_on(hw, client, lhs, rhs),
             (None, false) => self
@@ -64,19 +61,21 @@ impl<R: MatmulRoutine<M, SM>, M: MatmulMicrokernel, SM> RoutinePlan<R, M, SM> {
         &self,
         call: &MatmulCall,
         destination: &TensorHandle,
-    ) -> Result<TensorHandle, Refusal> {
+    ) -> Result<TensorHandle, Decline> {
         let (hw, client) = (&call.hw, &call.client);
-        let tensors = MatmulTensors::writing_into::<M>(
+        let tensors = MatmulTensors::writing_into(
             client,
             call.lhs.tensor.clone(),
             call.rhs.tensor.clone(),
             PlainTensor::of_handle(destination.clone()),
+            R::ROWS_KIND,
         )?;
         let (blueprint, grid) = match &self.settings {
-            None => self.routine.prepare_first_served(hw, &tensors.problem())?,
-            Some(settings) => self.routine.prepare(hw, &tensors.problem(), settings)?,
+            None => R::prepare_first_served(hw, &tensors.problem())?,
+            Some(settings) => R::prepare(hw, &tensors.problem(), settings)?,
         };
-        self.routine.dispatch_into_buffer(&tensors, blueprint, grid);
+        self.routine
+            .dispatch_into_buffer(&tensors, blueprint, grid)?;
         Ok(destination.clone())
     }
 }

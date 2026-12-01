@@ -192,9 +192,11 @@ impl Launch {
             });
 
             #registers
-            // Registration records the sizes a kernel compiled for its sizes
-            // reads as constants: see `StaticSizes`.
-            let __settings = launcher.settings.clone();
+            // Registering the buffers marked the ones small enough for 32-bit byte offsets,
+            // and recorded the sizes when `StaticSizes` is enabled; the kernel compiles with
+            // both and its id names them.
+            __settings.narrow_bindings = launcher.settings.narrow_bindings;
+            __settings.static_sizes = launcher.settings.static_sizes.clone();
         };
 
         (setup, args)
@@ -203,6 +205,7 @@ impl Launch {
     fn configure_settings(&self, mode: ExecutionMode) -> TokenStream {
         let kernel_settings = prelude_type("KernelSettings");
         let addr_ty = prelude_type("AddressType");
+        let float_contraction = prelude_type("FloatContraction");
         let current_fp = prelude_type("current_fp_compilation");
         let address_type = match self.args.address_type {
             AddressType::U32 => quote![#addr_ty::U32],
@@ -212,7 +215,11 @@ impl Launch {
 
         quote! {
             let mut __settings = #kernel_settings::new(__cube_dim.into(), #mode, #address_type);
-            __settings.fp = #current_fp();
+            let __fp = #current_fp();
+            if __fp.contraction == Some(false) {
+                __settings.float_contraction = #float_contraction::Off;
+            }
+            __settings.precise_division = __fp.precise_division;
         }
     }
 

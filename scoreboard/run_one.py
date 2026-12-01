@@ -217,6 +217,11 @@ VENDOR = re.compile(
 def kernel_class(name):
     if name.startswith("cubecl"):
         return "cubecl"
+    if args.path == "cubecl":
+        from cubecl_torch.runtime import bridge
+
+        if bridge.compiled_kernel(torch.cuda.current_device(), name) is not None:
+            return "cubecl"
     if name.startswith("triton_"):
         return "triton_" + name.split("_")[1]
     if ATTENTION.search(name):

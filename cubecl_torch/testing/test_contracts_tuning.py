@@ -367,6 +367,8 @@ def failing(actual, expected, semantic, plan=None):
 tuning.compare = failing
 # The failing plans would win on time.
 tuning.INJECTED_TIMINGS = lambda identity, r: [1.0 if '"plane_shared"' in identity else 10.0] * 5
+from cubecl_torch.inductor import legality
+legality.cubek_qualification_reason = lambda plan, *a: "test legacy tuning exclusion"
 c = tuning.compile_kernel(captured("row_sum-float32"), 0)
 x = torch.randn(64, 1024, device="cuda")
 y = torch.empty(64, device="cuda")

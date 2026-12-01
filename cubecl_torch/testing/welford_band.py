@@ -27,14 +27,10 @@ ALPHA = 0.01
 
 
 def plan_label(p):
-    """A selected plan, as the band records it; a bridged plan by its routine."""
-    if p.routine:
-        planes = f"/{p.planes}planes" if p.planes else ""
-        mapping = f"/{p.mapping}" if p.mapping else ""
-        return (
-            f"{p.strategy}/{p.routine}{planes}{mapping}"
-            f"{'/parallel' if p.parallel_output else ''}"
-        )
+    """A selected plan, as the band records it; a bridged plan by its opaque
+    CubeK candidate name."""
+    if p.candidate:
+        return f"{p.strategy}/{p.candidate}"
     return (
         f"{p.strategy}/{p.workgroup[0]}x{p.private_accumulators}"
         f"v{p.vector_width}/{p.private_merge}"

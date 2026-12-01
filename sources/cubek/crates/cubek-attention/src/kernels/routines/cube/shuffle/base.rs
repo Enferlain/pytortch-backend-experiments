@@ -1,17 +1,18 @@
 use super::kernel::cube_shuffle_attention_kernel;
 use crate::kernels::{
-    ATTENTION_PACKED_UNREAD, AttentionBinding, AttentionBlueprint, AttentionCacheLayout,
-    AttentionPartitioning, AttentionRoutine, AttentionRoutineProblem, AttentionTensors, QueryOrder,
+    ATTENTION_PACKED_UNREAD, AttentionBlueprint, AttentionCacheLayout, AttentionPartitioning,
+    AttentionRoutine, AttentionRoutineProblem, AttentionTensors, PLANE_SHUFFLE_ONE_WIDTH,
+    QueryOrder,
 };
 use cubecl::tile::StageStorage;
-use cubecl::tile::launch::{Refusal, Vectorization};
+use cubecl::tile::launch::{Decline, Vectorization};
 use cubek_microkernel::attention::AttentionOperand;
 use cubek_microkernel::attention::cube::{
     CubeAttentionMicrokernel, CubeAttentionMicrokernelSettings,
 };
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
-use cubek_std::routine::{CubeResources, Grid, Routine};
+use cubek_std::routine::{Breakable, CubeResources, Grid, Routine};
 
 /// Attention with every cube owning a box of queries of some heads of the group, and walking
 /// nothing else: each plane of the cube owns its rows of one head and reads its keys and values
@@ -60,9 +61,9 @@ impl Routine for CubeShuffleAttentionRoutine {
     /// Its microkernel's settings over plane shuffles
     /// ([`CubeAttentionMicrokernelSettings::listed`]) in query order, then its microkernel's lead
     /// with the boxes taken last first.
-    fn settings(&self, _hw: &Hardware) -> Vec<Self::Settings> {
+    fn settings(hw: &Hardware) -> Vec<Self::Settings> {
         CubeAttentionMicrokernelSettings::SHUFFLE
-            .listed()
+            .listed(hw)
             .into_iter()
             .map(|microkernel| Self::Settings {
                 microkernel,
@@ -76,7 +77,6 @@ impl Routine for CubeShuffleAttentionRoutine {
     }
     /// Nothing of its own: it walks cubes, and its microkernel makes every access.
     fn vectorize(
-        &self,
         microkernel: &CubeAttentionMicrokernel,
         partitioning: &AttentionPartitioning,
         vectorization: &mut Vectorization<AttentionOperand>,
@@ -86,7 +86,6 @@ impl Routine for CubeShuffleAttentionRoutine {
 
     /// Nothing of its own: the cube microkernel places the staging and its planes the work.
     fn estimate(
-        &self,
         problem: &AttentionRoutineProblem,
         blueprint: &CubeShuffleAttentionRoutineBlueprint,
         grid: &Grid,
@@ -105,11 +104,10 @@ impl Routine for CubeShuffleAttentionRoutine {
     /// device's plane, and the shared memory the cube microkernel asks for, the cubes taking the
     /// boxes in the settings' order.
     fn prepare(
-        &self,
         hw: &Hardware,
         problem: &AttentionRoutineProblem,
         settings: &Self::Settings,
-    ) -> Result<(Self::Blueprint, Grid), Refusal> {
+    ) -> Result<(Self::Blueprint, Grid), Decline> {
         if let AttentionCacheLayout::Packed(_) = problem.cache {
             return Err(ATTENTION_PACKED_UNREAD);
         }
@@ -129,7 +127,7 @@ impl Routine for CubeShuffleAttentionRoutine {
         };
         let grid = Grid::new(hw, partitioning.as_tile(), cube)?;
         let mut vectorization = Vectorization::new();
-        self.vectorize(&microkernel, &partitioning, &mut vectorization);
+        Self::vectorize(&microkernel, &partitioning, &mut vectorization);
         let blueprint = AttentionBlueprint::new(
             hw,
             problem,
@@ -138,6 +136,11 @@ impl Routine for CubeShuffleAttentionRoutine {
             vectorization,
             storage,
         );
+        // The plane shuffle lines every operand alike, and the kernel binds them at one width.
+        let widths = &blueprint.widths;
+        if [widths.key, widths.value, widths.out] != [widths.query; 3] {
+            return Result::broken(PLANE_SHUFFLE_ONE_WIDTH);
+        }
         Ok((blueprint, grid))
     }
 }
@@ -146,49 +149,43 @@ impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeShuffleAtt
     fn dispatch(
         &self,
         tensors: &AttentionTensors,
-        binding: AttentionBinding,
         blueprint: CubeShuffleAttentionRoutineBlueprint,
         grid: Grid,
-    ) {
+    ) -> Result<(), Decline> {
+        let binding = tensors.bind(&blueprint, &grid)?;
         let problem = tensors.problem();
-        let (key, value) = binding.cache.into_tiles();
-        // The plane shuffle lines every operand alike, and the kernel binds them at one width.
-        assert!(
-            [
-                blueprint.widths.key,
-                blueprint.widths.value,
-                blueprint.widths.out
-            ]
-            .iter()
-            .all(|&width| width == blueprint.widths.query),
-            "the plane shuffle's operands share one width"
-        );
-        // SAFETY: every operand is bound through the launcher, which masks the reads and writes
-        // of a tile the problem's edge cuts short, the keys and values are read no further than
-        // the attended length, and the kernel indexes no buffer but through its tiles and the
-        // length's first element; the slots the planes merge in are the cube's own.
+        let (key, value) = binding.cache.into_tiles()?;
+        // SAFETY: every operand is bound through the launcher, which masks the reads and writes of
+        // a tile the problem's edge cuts short, the keys and values are read no further than the
+        // attended length, capped at the keys the launch is given, the problem's positions the
+        // buffers or their table reach, and the kernel indexes no buffer but through its tiles and
+        // each sequence's entry of the lengths and of the query ends; the slots the planes merge in
+        // are the cube's own.
         unsafe {
             cube_shuffle_attention_kernel::launch_unchecked(
                 tensors.client(),
                 grid.launch.cube_count,
                 grid.launch.cube_dim,
                 blueprint.widths.query,
-                binding.query.arg(),
+                binding.query,
                 key,
                 value,
-                binding.out.arg(),
-                binding.logsumexp.map(|logsumexp| logsumexp.arg()).into(),
-                binding.mask.map(|mask| mask.arg()).into(),
+                binding.out,
+                binding.logsumexp.into(),
+                binding.mask.into(),
                 binding.lengths,
-                problem.seq_q as u32,
+                binding.query_ends.into(),
+                binding.query_count,
+                problem.seq_kv as u32,
                 tensors.scale(),
                 binding.launcher.partitioning_arg(),
                 blueprint.microkernel,
                 problem.val_dim,
                 problem.visibility,
-                problem.work_item().kernel_elements(),
+                problem.work_item().operand_elements(),
             );
         }
+        Ok(())
     }
 }
 
@@ -219,13 +216,15 @@ mod tests {
     #[test]
     fn every_setting_prepares_where_planes_run() {
         for hw in [devices::m2_pro(), devices::h100()] {
-            for (position, settings) in CubeShuffleAttentionRoutine.settings(&hw).iter().enumerate()
+            for (position, settings) in CubeShuffleAttentionRoutine::settings(&hw)
+                .iter()
+                .enumerate()
             {
                 for problem in problems() {
-                    let prepared = CubeShuffleAttentionRoutine.prepare(&hw, &problem, settings);
+                    let prepared = CubeShuffleAttentionRoutine::prepare(&hw, &problem, settings);
                     let outgrown = matches!(
                         prepared,
-                        Err(Refusal::SharedMemoryPastDevice { .. } | Refusal::CubePastDevice { .. })
+                        Err(Decline::SharedMemoryPastDevice { .. } | Decline::CubePastDevice { .. })
                     );
                     assert!(
                         prepared.is_ok() || (position > 0 && outgrown),
@@ -241,9 +240,9 @@ mod tests {
     #[test]
     fn every_setting_declines_without_a_plane_width() {
         for hw in [devices::wgpu_no_subgroups(), devices::rdna_range()] {
-            for settings in CubeShuffleAttentionRoutine.settings(&devices::m2_pro()) {
+            for settings in CubeShuffleAttentionRoutine::settings(&devices::m2_pro()) {
                 for problem in problems() {
-                    let declined = CubeShuffleAttentionRoutine.prepare(&hw, &problem, &settings);
+                    let declined = CubeShuffleAttentionRoutine::prepare(&hw, &problem, &settings);
                     assert!(declined.is_err(), "{settings} on {hw:?}: {declined:?}");
                 }
             }
@@ -259,10 +258,10 @@ mod tests {
             cache: AttentionCacheLayout::Pages { page_size: 64 },
             ..decode
         };
-        let settings = &CubeShuffleAttentionRoutine.settings(&devices::m2_pro())[0];
-        let (blueprint, _) = CubeShuffleAttentionRoutine
-            .prepare(&devices::m2_pro(), &paged, settings)
-            .expect("the lead prepares on the M2");
+        let settings = &CubeShuffleAttentionRoutine::settings(&devices::m2_pro())[0];
+        let (blueprint, _) =
+            CubeShuffleAttentionRoutine::prepare(&devices::m2_pro(), &paged, settings)
+                .expect("the lead prepares on the M2");
         let keys = blueprint.microkernel.seq_kv();
         assert_eq!(
             blueprint.microkernel.page_steps.map(|steps| steps.get()),

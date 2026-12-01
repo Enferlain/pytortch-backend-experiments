@@ -164,75 +164,358 @@ def test_record_stream_default_from_environment():
     assert default({**env, "CUBECL_TORCH_BRIDGE_RECORD_STREAM": "1"}) == "True"
 
 
-@pytest.mark.parametrize("parallel_output", [False, True])
-@pytest.mark.parametrize("routine", sorted(bridge.ROUTINES))
-def test_sum_rows_routines(routine, parallel_output):
-    """Every CubeK routine, with and without parallel output vectorization."""
-    a = torch.randn(300, 4096, device="cuda", dtype=torch.bfloat16)
-    out = torch.empty(300, device="cuda")
-    bridge.sum_rows(a, out, routine, parallel_output=parallel_output)
-    assert_row_sums(out, a)
+def _pick_candidates(
+    shape,
+    strides,
+    out_shape,
+    out_strides,
+    axis,
+    in_dtype,
+    out_dtype,
+    *,
+    require_workspace=None,
+    limit_per_prefix=1,
+):
+    device = torch.cuda.current_device()
+    info = bridge.reduce_candidates(
+        device,
+        shape,
+        strides,
+        out_shape,
+        out_strides,
+        axis,
+        in_dtype,
+        "float32",
+        out_dtype,
+        has_epilogue=False,
+    )
+    seen_groups = set()
+    by_prefix = {}
+    chosen = []
+    for entry in info["candidates"]:
+        if not entry["applicable"] or entry["is_atomic"]:
+            continue
+        if (
+            require_workspace is not None
+            and entry["requires_workspace"] != require_workspace
+        ):
+            continue
+        group = entry["prepared_group"]
+        if group in seen_groups:
+            continue
+        seen_groups.add(group)
+        prefix = entry["name"].split(" ", 1)[0]
+        if limit_per_prefix and by_prefix.get(prefix, 0) >= limit_per_prefix:
+            continue
+        by_prefix[prefix] = by_prefix.get(prefix, 0) + 1
+        chosen.append(entry)
+    return info, chosen
 
 
-@pytest.mark.parametrize("planes", [1, 8, 16, 32])
-@pytest.mark.parametrize("routine", ["cube", "cube_unit"])
-def test_sum_rows_forced_planes(routine, planes):
-    """A forced cube blueprint with any plane count up to the plane size (the
-    CubeK stack's forced-planes.patch: CubeK validated the count against the
-    plane size), merged by plane 0 for ``cube`` (plane-tree.patch)."""
-    for rows, cols in ((300, 4096), (7, 2049), (64, 31)):
-        a = torch.randn(rows, cols, device="cuda")
-        out = torch.full((rows,), float("nan"), device="cuda")
-        bridge.sum_rows(a, out, routine, forced_planes=planes)
-        assert_row_sums(out, a)
+def _any_row_candidate(rows, cols, dtype="float32"):
+    _, chosen = _pick_candidates(
+        (rows, cols),
+        (cols, 1),
+        (rows, 1),
+        (1, 1),
+        1,
+        dtype,
+        dtype,
+        require_workspace=False,
+    )
+    assert chosen
+    return chosen[0]["name"]
 
 
-@pytest.mark.parametrize("elements", [1, 4, 16])
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_sum_rows_unit_elements(dtype, elements):
-    """Each unit keeping several elements as partials (unit-elements.patch),
-    for rows that vectorize and rows that do not."""
-    for rows, cols in ((300, 4096), (17, 4099), (7, 2049), (64, 31)):
+def test_reduce_candidates_lists_generic_families():
+    """CubeK reports generic ``ReduceCandidate`` entries with applicability,
+    workspace bytes, estimates, and atomic metadata."""
+    device = torch.cuda.current_device()
+    info = bridge.reduce_candidates(
+        device,
+        (4, 32768),
+        (32768, 1),
+        (4, 1),
+        (1, 1),
+        1,
+        "float32",
+        "float32",
+        "float32",
+        has_epilogue=False,
+    )
+    assert info["workspace_bytes"]["partials"] > 0
+    assert info["workspace_bytes"]["arrivals"] > 0
+    applicable = [c for c in info["candidates"] if c["applicable"]]
+    prefixes = {c["name"].split(" ", 1)[0] for c in applicable}
+    assert "hypercube-last-arrival-reduce" in prefixes, prefixes
+    assert any(c["is_atomic"] for c in info["candidates"])
+    assert any(c["requires_workspace"] for c in applicable)
+    assert all(c["estimate"] is not None for c in applicable)
+
+
+def test_sum_rows_all_non_atomic_candidates():
+    """Every applicable non-atomic CubeK candidate family sums rows accurately."""
+    for rows, cols, dtype, out_dtype in (
+        (300, 4096, torch.bfloat16, torch.float32),
+        (4, 32768, torch.float32, torch.float32),
+    ):
         a = torch.randn(rows, cols, device="cuda", dtype=dtype)
+        _, chosen = _pick_candidates(
+            (rows, cols),
+            (cols, 1),
+            (rows, 1),
+            (1, 1),
+            1,
+            dtype,
+            out_dtype,
+        )
+        assert len(chosen) >= 3, chosen
+        for entry in chosen:
+            out = torch.full((rows,), float("nan"), device="cuda", dtype=out_dtype)
+            bridge.sum_rows(a, out, entry["name"])
+            assert_row_sums(out, a)
+
+
+def test_reduce_launch_strided_column():
+    """``reduce_launch`` handles strided column reductions (axis=0) across
+    applicable non-atomic CubeK candidates."""
+    rows, cols = 2048, 256
+    a = torch.randn(rows, cols, device="cuda", dtype=torch.bfloat16)
+    _, chosen = _pick_candidates(
+        (rows, cols),
+        (cols, 1),
+        (1, cols),
+        (cols, 1),
+        0,
+        torch.bfloat16,
+        torch.float32,
+    )
+    assert chosen
+    exact = a.double().sum(0)
+    bound = 64 * torch.finfo(torch.float32).eps * a.double().abs().sum(0)
+    for entry in chosen:
+        out = torch.full((1, cols), float("nan"), device="cuda", dtype=torch.float32)
+        bridge.reduce_launch(a, out, 0, entry["name"])
+        assert ((out.squeeze(0).double() - exact).abs() <= bound).all(), entry["name"]
+
+
+def test_workspace_arrivals_self_reset():
+    """``HypercubeLastArrival`` self-resets arrival counters back to zero after
+    every launch so one workspace serves sequential launches without re-zeroing."""
+    rows, cols = 4, 32768
+    info, chosen = _pick_candidates(
+        (rows, cols),
+        (cols, 1),
+        (rows, 1),
+        (1, 1),
+        1,
+        "float32",
+        "float32",
+        require_workspace=True,
+    )
+    assert chosen, "expected an applicable workspace-requiring candidate"
+    cname = chosen[0]["name"]
+    ws = bridge.allocate_workspace(torch.cuda.current_device(), info["workspace_bytes"])
+    _, _, arrivals = ws
+    assert torch.equal(arrivals, torch.zeros_like(arrivals))
+    for seed in range(3):
+        g = torch.Generator(device="cuda").manual_seed(seed)
+        a = torch.randint(-3, 4, (rows, cols), device="cuda", generator=g).float()
         out = torch.full((rows,), float("nan"), device="cuda")
-        bridge.sum_rows(a, out, "cube", forced_planes=16, unit_elements=elements)
-        assert_row_sums(out, a)
+        bridge.sum_rows(a, out, cname, workspace=ws)
+        torch.cuda.synchronize()
+        assert torch.equal(out, a.double().sum(1).float())
+        assert torch.equal(arrivals, torch.zeros_like(arrivals))
 
 
-def test_sum_rows_refuses_unusable_unit_elements():
-    """Elements per unit take a forced blueprint, and a power of two (the
-    unit's accumulators merge as a balanced tree, unit-elements.patch)."""
-    a = torch.randn(300, 4096, device="cuda")
-    out = torch.empty(300, device="cuda")
-    with pytest.raises(bridge.BridgeError, match="forced blueprint"):
-        bridge.sum_rows(a, out, "cube", unit_elements=4)
-    with pytest.raises(bridge.BridgeError, match="power of two"):
-        bridge.sum_rows(a, out, "cube", forced_planes=16, unit_elements=12)
+def test_workspace_async_back_to_back():
+    """Back-to-back workspace-requiring launches without host sync preserve
+    stream-ordered async lifetime and produce exact results."""
+    rows, cols = 4, 32768
+    _, chosen = _pick_candidates(
+        (rows, cols),
+        (cols, 1),
+        (rows, 1),
+        (1, 1),
+        1,
+        "float32",
+        "float32",
+        require_workspace=True,
+    )
+    assert chosen
+    cname = chosen[0]["name"]
+    pairs = []
+    for k in range(20):
+        a = torch.full((rows, cols), float((k % 5) - 2), device="cuda")
+        out = torch.empty(rows, device="cuda")
+        bridge.sum_rows(a, out, cname)
+        pairs.append((a, out))
+    torch.cuda.synchronize()
+    for a, out in pairs:
+        assert torch.equal(out, a.double().sum(1).float())
+
+
+def test_workspace_concurrent_streams():
+    """Concurrent multi-stream launches of a workspace-requiring candidate get
+    independent non-aliasing workspaces and never corrupt each other."""
+    rows, cols = 4, 32768
+    _, chosen = _pick_candidates(
+        (rows, cols),
+        (cols, 1),
+        (rows, 1),
+        (1, 1),
+        1,
+        "float32",
+        "float32",
+        require_workspace=True,
+    )
+    assert chosen
+    cname = chosen[0]["name"]
+    s1, s2 = torch.cuda.Stream(), torch.cuda.Stream()
+    a1 = torch.full((rows, cols), 1.0, device="cuda")
+    a2 = torch.full((rows, cols), -2.0, device="cuda")
+    outs1, outs2 = [], []
+    s1.wait_stream(torch.cuda.current_stream())
+    s2.wait_stream(torch.cuda.current_stream())
+    for _ in range(16):
+        with torch.cuda.stream(s1):
+            o1 = torch.empty(rows, device="cuda")
+            bridge.sum_rows(a1, o1, cname)
+            outs1.append(o1)
+        with torch.cuda.stream(s2):
+            o2 = torch.empty(rows, device="cuda")
+            bridge.sum_rows(a2, o2, cname)
+            outs2.append(o2)
+    torch.cuda.synchronize()
+    want1 = torch.full((rows,), float(cols), device="cuda")
+    want2 = torch.full((rows,), float(-2 * cols), device="cuda")
+    assert all(torch.equal(o, want1) for o in outs1)
+    assert all(torch.equal(o, want2) for o in outs2)
+
+
+def test_workspace_allocator_accounting():
+    """Per-launch workspace allocations are tracked by PyTorch's CUDA caching
+    allocator and released back to baseline once the launch returns."""
+    device = torch.cuda.current_device()
+    rows, cols = 4, 32768
+    _, chosen = _pick_candidates(
+        (rows, cols),
+        (cols, 1),
+        (rows, 1),
+        (1, 1),
+        1,
+        "float32",
+        "float32",
+        require_workspace=True,
+    )
+    assert chosen
+    cname = chosen[0]["name"]
+    a = torch.ones(rows, cols, device="cuda")
+    out = torch.empty(rows, device="cuda")
+    # Warm compilation and metadata caches first.
+    bridge.sum_rows(a, out, cname)
+    torch.cuda.synchronize()
+    before_bytes = torch.cuda.memory_allocated(device)
+    before_allocs = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+    bridge.sum_rows(a, out, cname)
+    torch.cuda.synchronize()
+    after_bytes = torch.cuda.memory_allocated(device)
+    after_allocs = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+    assert after_allocs > before_allocs
+    assert after_bytes == before_bytes
+    assert torch.equal(out, torch.full((rows,), float(cols), device="cuda"))
+
+
+def test_workspace_cuda_graph_repeated_replay():
+    """A workspace-requiring candidate captures into a PyTorch CUDA graph and
+    produces exact results across repeated replays with overwritten inputs."""
+    rows, cols = 4, 32768
+    _, chosen = _pick_candidates(
+        (rows, cols),
+        (cols, 1),
+        (rows, 1),
+        (1, 1),
+        1,
+        "float32",
+        "float32",
+        require_workspace=True,
+    )
+    assert chosen
+    cname = chosen[0]["name"]
+    a = torch.ones(rows, cols, device="cuda")
+    out = torch.empty(rows, device="cuda")
+    capture = torch.cuda.Stream()
+    capture.wait_stream(torch.cuda.current_stream())
+    # Warm compile before capture.
+    with torch.cuda.stream(capture):
+        bridge.sum_rows(a, out, cname)
+    capture.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=capture):
+        bridge.sum_rows(a, out, cname)
+    for k in range(1, 7):
+        a.fill_(float(k))
+        out.zero_()
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(out, torch.full((rows,), float(k * cols), device="cuda"))
+
+
+def test_workspace_validation_refuses_invalid_tensors():
+    """Caller-supplied workspace tensors must be contiguous CUDA tensors on the
+    launch device."""
+    rows, cols = 4, 32768
+    info, chosen = _pick_candidates(
+        (rows, cols),
+        (cols, 1),
+        (rows, 1),
+        (1, 1),
+        1,
+        "float32",
+        "float32",
+        require_workspace=True,
+    )
+    assert chosen
+    cname = chosen[0]["name"]
+    a = torch.ones(rows, cols, device="cuda")
+    out = torch.empty(rows, device="cuda")
+    partials, _, arrivals = bridge.allocate_workspace(
+        torch.cuda.current_device(), info["workspace_bytes"]
+    )
+    with pytest.raises(bridge.BridgeError, match="CUDA tensor"):
+        bridge.sum_rows(a, out, cname, workspace=(partials.cpu(), None, arrivals))
+    with pytest.raises(bridge.BridgeError, match="contiguous"):
+        non_contig = torch.zeros(
+            arrivals.numel() * 2, dtype=torch.uint8, device="cuda"
+        )[::2]
+        bridge.sum_rows(a, out, cname, workspace=(partials, None, non_contig))
 
 
 def test_sum_rows_refuses_misaligned_tensors():
     """CubeK vectorizes by shape and strides alone: an address off its widest
     vector would fault on the device, so the bridge refuses it."""
+    cname = _any_row_candidate(64, 1024)
     a = torch.randn(64 * 1024 + 1, device="cuda")[1:].view(64, 1024)
     with pytest.raises(bridge.BridgeError, match="aligned"):
-        bridge.sum_rows(a, torch.empty(64, device="cuda"), "unit")
+        bridge.sum_rows(a, torch.empty(64, device="cuda"), cname)
     b = torch.randn(64, 1024, device="cuda")
     with pytest.raises(bridge.BridgeError, match="aligned"):
-        bridge.sum_rows(b, torch.empty(65, device="cuda")[1:], "unit")
+        bridge.sum_rows(b, torch.empty(65, device="cuda")[1:], cname)
 
 
 def test_bridge_allocations_are_pytorchs():
-    """Memory the bridge needs for a new shape (the unit routine's launch
-    metadata) comes from PyTorch's caching allocator on the launch's stream."""
+    """Memory the bridge needs for a new shape comes from PyTorch's caching
+    allocator on the launch's stream."""
     device = torch.cuda.current_device()
 
     def allocations():
         return torch.cuda.memory_stats(device)["allocation.all.allocated"]
 
+    cname = _any_row_candidate(301, 4093)
     a = torch.randn(301, 4093, device="cuda")
     out = torch.empty(301, device="cuda")
     before = allocations()
-    bridge.sum_rows(a, out, "unit")
+    bridge.sum_rows(a, out, cname)
     assert allocations() > before
     assert_row_sums(out, a)
 
@@ -242,11 +525,9 @@ def test_bridge_allocations_are_pytorchs():
 )
 def test_capture_and_replay(seen_before):
     """Bridged launches capture into a PyTorch graph and replay against the
-    captured storage: for a shape first seen in the capture and one used
-    eagerly on the capture stream before; with eager use of the same shape on
-    that stream after the capture, before the first replay; and with a second
-    graph of the same shape replayed on its own."""
+    captured storage."""
     rows = 257 if seen_before else 263
+    cname = _any_row_candidate(rows, 4099)
     a = torch.randn(rows, 4099, device="cuda")
     out = torch.empty(rows, device="cuda")
     x = torch.randn(N, device="cuda")
@@ -255,20 +536,20 @@ def test_capture_and_replay(seen_before):
     capture.wait_stream(torch.cuda.current_stream())
     if seen_before:
         with torch.cuda.stream(capture):
-            bridge.sum_rows(a, out, "unit")
+            bridge.sum_rows(a, out, cname)
         capture.synchronize()
 
     def record():
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=capture):
-            bridge.sum_rows(a, out, "unit")
+            bridge.sum_rows(a, out, cname)
             bridge.test_add_one(x, y)
         return graph
 
     first = record()
     with torch.cuda.stream(capture):
         eager = torch.empty(rows, device="cuda")
-        bridge.sum_rows(a, eager, "unit")
+        bridge.sum_rows(a, eager, cname)
     capture.synchronize()
     assert_row_sums(eager, a)
     second = record()
@@ -362,16 +643,14 @@ def test_launch_host_cost_against_triton():
 
 def _launch_new_kernel(cols):
     """Sums rows of a width no other test uses, compiled for its sizes so the
-    width makes the kernel new (a dynamic-size kernel of the same routine is
-    shared with ``test_sum_rows_forced_planes``): its entry, source and PTX as
-    the bridge observed them."""
+    width makes the kernel new: its entry, source and PTX as the bridge
+    observed them."""
     device = torch.cuda.current_device()
     before = set(bridge._KERNELS)
+    cname = _any_row_candidate(37, cols)
     a = torch.randn(37, cols, device="cuda")
     out = torch.empty(37, device="cuda")
-    bridge.sum_rows(
-        a, out, "cube", forced_planes=16, unit_elements=4, static_sizes=True
-    )
+    bridge.sum_rows(a, out, cname, static_sizes=True)
     torch.cuda.synchronize()
     ((_, entry),) = {k for k in set(bridge._KERNELS) - before if k[0] == device}
     source, ptx = bridge.compiled_kernel(device, entry)
@@ -390,7 +669,12 @@ def test_observed_source_is_what_nvrtc_compiled():
     assert entry.encode() in source
     major, minor = torch.cuda.get_device_capability()
     include = os.path.join(os.environ["CUDA_PATH"], "include")
-    first = source.split(b"\n", 1)[0].decode()  # "// --fmad=... --prec-div=..."
+    extra = []
+    if source.startswith(b"#pragma STDC FP_CONTRACT OFF\n"):
+        extra.append("--fmad=false")
+    for line in source.splitlines():
+        if line.startswith(b"// --prec-div="):
+            extra.append(line.decode().removeprefix("// ").strip())
     values = [
         f"--gpu-architecture=sm_{major}{minor}",
         f"--include-path={include}",
@@ -400,7 +684,7 @@ def test_observed_source_is_what_nvrtc_compiled():
             if os.path.isdir(f"{include}/cccl")
             else []
         ),
-        *first.removeprefix("// ").split(),
+        *extra,
     ]
     lib = nvrtc._library()
     program = C.c_void_p()

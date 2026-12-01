@@ -2,7 +2,7 @@
 
 use cubecl::prelude::*;
 
-use crate::{ComputeScope, Coverage, CubeAxis, Level, Region, Walk, WalkExpand};
+use crate::{ComputeScope, Coverage, CubeAxis, Level, Region, Walk};
 
 /// The regions this instance touches and how much of the first and last is its own.
 /// Counted in the level below's joint steps.
@@ -40,14 +40,20 @@ impl Portion {
         self.regions.region(i)
     }
 
+    /// The regions the portion touches, as a walk: for a kernel that walks them as it would a
+    /// level's own tiles, where each instance holds whole regions.
+    pub fn regions(self) -> Walk {
+        self.regions
+    }
+
     /// The `i`-th region the portion touches, in the level's flat index: one for every region of
     /// the level, whichever instance touches it.
-    pub fn index(&self, i: usize) -> usize {
+    pub fn nth_index(&self, i: usize) -> usize {
         self.first + i
     }
 
     /// Start and length of this portion's steps within the `i`-th region's walk below.
-    pub fn steps(&self, i: usize) -> (usize, usize) {
+    pub fn nth_steps(&self, i: usize) -> (usize, usize) {
         let base = (self.first + i) * self.stride;
         let from = select(base < self.start, self.start - base, 0);
         let to = select(self.end < base + self.stride, self.end - base, self.stride);
@@ -56,7 +62,7 @@ impl Portion {
 
     /// The first run holding steps of the `i`-th region the portion touches, and how many runs
     /// hold them. This run is one of them.
-    pub fn holders(&self, i: usize) -> (usize, usize) {
+    pub fn nth_holders(&self, i: usize) -> (usize, usize) {
         let base = (self.first + i) * self.stride;
         let first_run = self.run_holding(base);
         let last_run = self.run_holding(base + self.stride - 1);
@@ -67,8 +73,11 @@ impl Portion {
     pub fn run(&self) -> usize {
         self.run
     }
+}
 
-    /// Whether `run`, one of the [`holders`](Portion::holders) of the `i`-th region the portion
+#[cube]
+impl Portion {
+    /// Whether `run`, one of the [`nth_holders`](Portion::nth_holders) of the `i`-th region the portion
     /// touches, starts there rather than in a region before it.
     pub(crate) fn starts_in(&self, i: usize, run: usize) -> bool {
         run * self.run_length >= (self.first + i) * self.stride
@@ -81,53 +90,43 @@ impl Portion {
 }
 
 #[cube]
-impl Walk {
-    /// This instance's portion of the level's flat index, counted in steps of `below`.
-    pub fn portion(self, #[comptime] below: Level) -> Portion {
-        let stride = self.region(0).over(&below).total();
-        self.portion_of(stride)
-    }
+pub fn portion(this: Walk, #[comptime] below: Level) -> Portion {
+    let stride = this.region(0).over(&below).total();
+    this.portion_of(stride)
+}
 
-    /// [`portion`](Self::portion) of the first `steps` steps of every region, counted in the
-    /// level below's, the rest left out of every run: where a region's steps are a prefix only the
-    /// launch reads, as the attended keys of a longer cache are, the runs share that prefix evenly
-    /// rather than every step the space states.
-    pub fn portion_of(self, steps: usize) -> Portion {
-        let instances = comptime!(
-            self.level
-                .shared_by()
-                .expect("Walk::portion: this level distributes no grid as one; say `shared_by`")
-        );
-        let stride = steps;
-        let steps = self.total() * stride;
-        let run = match comptime!(self.level.coverage()) {
-            Coverage::Distribute(ComputeScope::Cube) => CubeAxis::position(CubeAxis::X),
-            Coverage::Distribute(ComputeScope::Plane) => {
-                ComputeScope::position(ComputeScope::Plane)
-            }
-            Coverage::Distribute(ComputeScope::PlaneGroup { planes }) => {
-                ComputeScope::position(comptime!(ComputeScope::PlaneGroup { planes }))
-            }
-            Coverage::Distribute(ComputeScope::Unit) | Coverage::Walk => {
-                panic!(
-                    "Walk::portion: only cubes, plane groups or planes share a grid as one index"
-                )
-            }
-        };
-        let run_length = steps.div_ceil(instances);
-        let start = (run * run_length).min(steps);
-        let end = (start + run_length).min(steps);
-        let first = start / stride;
-        // `end` is exclusive; an empty portion touches nothing.
-        let touched = select(start < end, (end - 1) / stride + 1 - first, 0);
-        Portion {
-            regions: self.range(first, touched),
-            first,
-            start,
-            end,
-            stride,
-            run_length,
-            run,
+#[cube]
+pub fn portion_of(this: Walk, steps: usize) -> Portion {
+    let instances = comptime!(
+        this.level()
+            .shared_by()
+            .expect("Walk::portion: this level should distribute a grid as one; say `shared_by`")
+    );
+    let stride = steps;
+    let steps = this.total() * stride;
+    let run = match comptime!(this.level().coverage()) {
+        Coverage::Distribute(ComputeScope::Cube) => CubeAxis::position(CubeAxis::X),
+        Coverage::Distribute(ComputeScope::Plane) => ComputeScope::position(ComputeScope::Plane),
+        Coverage::Distribute(ComputeScope::PlaneGroup { planes }) => {
+            ComputeScope::position(comptime!(ComputeScope::PlaneGroup { planes }))
         }
+        Coverage::Distribute(ComputeScope::Unit) | Coverage::Walk => {
+            panic!("Walk::portion: only cubes, plane groups or planes share a grid as one index")
+        }
+    };
+    let run_length = steps.div_ceil(instances);
+    let start = (run * run_length).min(steps);
+    let end = (start + run_length).min(steps);
+    let first = start / stride;
+    // `end` is exclusive; an empty portion touches nothing.
+    let touched = select(start < end, (end - 1) / stride + 1 - first, 0);
+    Portion {
+        regions: this.range(first, touched),
+        first,
+        start,
+        end,
+        stride,
+        run_length,
+        run,
     }
 }

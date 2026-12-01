@@ -1,6 +1,6 @@
 //! Unknown operands expose partial folds that all-constant tests would miss.
 use cubecl_core::ir::{
-    ConstantValue, ElemType, FloatKind,
+    ConstantValue, ContextExt as _, ElemType, FloatKind,
     attributes::FloatAttr,
     interfaces::ConstantAttr,
     pliron::{
@@ -14,12 +14,10 @@ use cubecl_core::ir::{
         result::ExpectOk,
     },
     prelude::*,
+    settings::FloatContraction,
 };
 use cubecl_cpp::shared::CppConstantAttr;
-use cubecl_opt::passes::{
-    inst_combine::{InstCombine, InstCombinePass},
-    sccp::SCCPPass,
-};
+use cubecl_opt::passes::{inst_combine::InstCombinePass, sccp::SCCPPass};
 
 fn run(text: &str, passes: &[&str]) -> (Context, Ptr<Operation>, String) {
     let mut ctx = Context::new();
@@ -30,11 +28,14 @@ fn run(text: &str, passes: &[&str]) -> (Context, Ptr<Operation>, String) {
         match *pass {
             "sccp" => SCCPPass.run(op, &mut ctx, &mut analyses),
             "simplify" => SimplifyOpsPass::default().run(op, &mut ctx, &mut analyses),
-            "combine" => InstCombinePass::default().run(op, &mut ctx, &mut analyses),
-            "contract" => InstCombinePass::new(InstCombine {
-                allow_fp_contraction: true,
-            })
-            .run(op, &mut ctx, &mut analyses),
+            "combine" => {
+                ctx.set_aux_ty(FloatContraction::Off);
+                InstCombinePass::default().run(op, &mut ctx, &mut analyses)
+            }
+            "contract" => {
+                ctx.set_aux_ty(FloatContraction::Allowed);
+                InstCombinePass::default().run(op, &mut ctx, &mut analyses)
+            }
             _ => panic!("unknown test pass"),
         }
         .expect_ok(&ctx);

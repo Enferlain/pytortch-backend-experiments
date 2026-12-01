@@ -1,18 +1,15 @@
 use super::{AttentionBackwardSpec, AttentionBackwardStrategy};
+use crate::kernels::{AttentionBackwardLaunch, AttentionBackwardProblem, AttentionBackwardTensors};
 use crate::kernels::{
-    AttentionBackwardProblem, AttentionBackwardRoutine, AttentionBackwardTensors,
-    attention_backward,
-};
-use crate::kernels::{
-    CubeStagedAttentionBackwardRoutine, HypercubeAttentionBackwardRoutine,
-    PlaneFragmentAttentionBackwardRoutine, UnitAttentionBackwardRoutine,
+    CubeStagedAttentionBackward, HypercubeAttentionBackward, PlaneFragmentAttentionBackward,
+    UnitAttentionBackward,
 };
 use cubecl::benchmark::{Benchmark, ProfileDuration, TimingMethod};
 use cubecl::client::Client;
+use cubecl::future;
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::zspace::Shape;
-use cubecl::{Device, future};
 use cubek_matmul::kernels::tensor::PlainTensor;
 use cubek_std::Hardware;
 use cubek_test_utils::{RunSamples, TestInput};
@@ -23,12 +20,10 @@ pub fn bench(
     spec: &AttentionBackwardSpec,
     num_samples: usize,
 ) -> Result<RunSamples, String> {
-    let device = cubecl::test_device();
     let bench = AttentionBackwardBench {
         spec: *spec,
         strategy: *strategy,
-        client: device.client(),
-        device,
+        client: cubecl::test_device().client(),
         samples: num_samples,
     };
     let durations = bench
@@ -41,7 +36,6 @@ pub fn bench(
 struct AttentionBackwardBench {
     spec: AttentionBackwardSpec,
     strategy: AttentionBackwardStrategy,
-    device: Device,
     client: Client,
     samples: usize,
 }
@@ -84,15 +78,15 @@ impl AttentionBackwardBench {
         .map_err(|why| format!("{why:?}"))
     }
 
-    /// `routine`'s lead setting on `tensors`.
-    fn lead<R: AttentionBackwardRoutine>(
+    /// `strategy`'s lead setting on `tensors`.
+    fn lead<S: AttentionBackwardLaunch>(
         &self,
-        routine: R,
+        strategy: S,
         tensors: AttentionBackwardTensors,
     ) -> Result<(), String> {
         let hw = Hardware::from_client(&self.client);
-        let lead = routine.lead(&hw);
-        routine
+        let lead = strategy.lead(&hw);
+        strategy
             .launch_on(&hw, tensors, &lead)
             .map(|_| ())
             .map_err(|why| format!("{lead} does not serve this problem: {why:?}"))
@@ -121,19 +115,13 @@ impl Benchmark for AttentionBackwardBench {
     fn execute(&self, input: Self::Input) -> Result<(), String> {
         let tensors = self.tensors(input)?;
         match self.strategy {
-            AttentionBackwardStrategy::UnitLead => self.lead(UnitAttentionBackwardRoutine, tensors),
+            AttentionBackwardStrategy::UnitLead => self.lead(UnitAttentionBackward, tensors),
             AttentionBackwardStrategy::PlaneLead => {
-                self.lead(PlaneFragmentAttentionBackwardRoutine, tensors)
+                self.lead(PlaneFragmentAttentionBackward, tensors)
             }
-            AttentionBackwardStrategy::CubeLead => {
-                self.lead(CubeStagedAttentionBackwardRoutine, tensors)
-            }
+            AttentionBackwardStrategy::CubeLead => self.lead(CubeStagedAttentionBackward, tensors),
             AttentionBackwardStrategy::HypercubeLead => {
-                self.lead(HypercubeAttentionBackwardRoutine, tensors)
-            }
-            AttentionBackwardStrategy::Tuned => {
-                attention_backward(&self.device, tensors);
-                Ok(())
+                self.lead(HypercubeAttentionBackward, tensors)
             }
         }
     }

@@ -61,7 +61,10 @@ def qualify_case(actual, reference):
 
 
 def qualified_for_runtime(semantic, plan):
-    # The combined candidate failed a matched held-out element even with the
-    # efficient split graph. It remains explicit diagnostic-only. Existing
-    # compensated sum/epilogue behavior retains its executed regression scope.
-    return semantic["schema"] == 3 and plan.strategy == "shared_tree_compensated"
+    # Stage 3 qualified CubeK tile-stack reductions (CUBEK_REDUCE and
+    # FUSED_REDUCE) alongside the legacy compensated sum baseline.
+    return semantic["schema"] == 3 and plan.strategy in (
+        "shared_tree_compensated",
+        "cubek_reduce",
+        "cubek_fused_reduce",
+    )

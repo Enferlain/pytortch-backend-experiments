@@ -1,8 +1,9 @@
-use crate::matmul::{MatmulOperand, MatmulOperands, MatmulRowsKind, MatmulWorkItem};
+use crate::matmul::{MatmulBlocks, MatmulOperand, MatmulOperands, MatmulWorkItem};
 use cubecl::ir::ElemType;
+use cubecl::tile::Levels;
 use cubecl::tile::launch::Delivery;
 use cubek_std::layout::BindingOrder;
-use cubek_std::layout::stored::BlockScales;
+use cubek_std::layout::stored::{BlockScales, OuterScale};
 use cubek_std::microkernel::Microkernel;
 
 /// A microkernel of every matmul product: handed a [`MatmulWorkItem`], and read by a routine for
@@ -13,9 +14,8 @@ use cubek_std::microkernel::Microkernel;
 pub trait MatmulMicrokernel:
     Microkernel<WorkItem = MatmulWorkItem, Operand = MatmulOperand> + core::fmt::Display + 'static
 {
-    /// How its launches hold a product's rows, which decides how their tensors and their view read
-    /// the problem and what their kernels compile in.
-    const ROWS_KIND: MatmulRowsKind;
+    /// The levels inside one owner, which its routine lays the rest of the partitioning around.
+    fn tiling(&self) -> Levels;
 
     /// The order it reads each operand's tiles in, which the launch binds the operand in.
     fn orders(&self) -> MatmulOperands<BindingOrder>;
@@ -24,6 +24,12 @@ pub trait MatmulMicrokernel:
     /// both: [`SyncPerUnit`](Delivery::SyncPerUnit) for one that stages nothing.
     fn delivery(&self) -> Delivery {
         Delivery::SyncPerUnit
+    }
+
+    /// Whether the TMA engine fills its stages, from descriptors its routine binds in place of the
+    /// operands the launcher binds: false for one whose units move them.
+    fn fills_by_tma(&self) -> bool {
+        false
     }
 
     /// How a packed input's words are moved into its stages: as [`delivery`](Self::delivery)
@@ -41,6 +47,19 @@ pub trait MatmulMicrokernel:
     /// [`Fields`](BlockScales::Fields) for one that decodes them.
     fn block_scales(&self) -> BlockScales {
         BlockScales::Fields
+    }
+
+    /// Where the scale a whole packed input shares is multiplied in, which the launch binds the
+    /// input for: into the sum for one that sums in its units' own registers.
+    fn outer_scale(&self) -> OuterScale {
+        OuterScale::Factored
+    }
+
+    /// The block-split space it planned on, every packed input at the reads it takes, where it
+    /// re-read them from those its work item stated: its routine plans and binds the inputs so.
+    /// `None` for one that reads them as stated.
+    fn planned_space(&self) -> Option<MatmulBlocks> {
+        None
     }
 
     /// The element its fill decodes its inputs into, where its stages hold another than they are

@@ -1,13 +1,13 @@
 use crate::attention::plane::{
     PlaneFragmentAttentionMicrokernel, PlaneFragmentAttentionMicrokernelSettings,
-    PlaneShuffleAttentionMicrokernel, PlaneShuffleAttentionMicrokernelSettings,
+    PlaneShuffleAttentionMicrokernel, PlaneShuffleAttentionMicrokernelSettings, QueryHolder,
 };
-use crate::attention::{AttentionMicrokernel, AttentionOperand, AttentionWorkItem};
+use crate::attention::{AttentionMicrokernel, AttentionOperand, AttentionWorkItem, CacheOrder};
 use cubecl::ir::ElemType;
-use cubecl::tile::launch::{Refusal, Vectorization};
+use cubecl::tile::launch::{Decline, Delivery, Vectorization};
 use cubecl::tile::{Levels, Space, StageStorage};
 use cubek_std::Hardware;
-use cubek_std::layout::BindingOrder;
+use cubek_std::layout::stored::OuterScale;
 use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel, StageLayout};
 
 /// The plane microkernel a cube runs on each of its planes.
@@ -64,6 +64,14 @@ impl CubePlaneLayout {
 }
 
 impl CubeAttentionPlaneSettings {
+    /// Whether each plane holds its query in registers ([`QueryHolder::Registers`]).
+    pub fn holds_query(&self) -> bool {
+        match self {
+            Self::Fragment(plane) => plane.query == QueryHolder::Registers,
+            Self::Shuffle(_) => false,
+        }
+    }
+
     /// What the routines whose cubes run planes of this kind are named after, as a cube of
     /// fragments is `cube-fragment-attention`.
     pub fn name(&self) -> &'static str {
@@ -119,6 +127,15 @@ impl CubeAttentionPlane {
         match self {
             Self::Fragment(_) => CubePlaneReads::Stage,
             Self::Shuffle(_) => CubePlaneReads::Global,
+        }
+    }
+
+    /// Whether the cube stages its query for its planes: they read it from a stage, none where they
+    /// hold it in registers ([`QueryHolder`]) or read it where it lies.
+    pub fn stages_query(&self) -> bool {
+        match self {
+            Self::Fragment(plane) => plane.query_holder() == QueryHolder::Stage,
+            Self::Shuffle(_) => false,
         }
     }
 
@@ -194,25 +211,35 @@ impl CubeAttentionPlane {
     }
 
     /// The storage a stage over `stage` of the keys and values its steps read is held in, laid
-    /// out as `layout`: in the tiles a fragment's step reads
-    /// ([`stage_tile`](PlaneFragmentAttentionMicrokernel::stage_tile)) where the layout blocks it,
-    /// and row-major for a shuffle, which reads no stage.
-    pub fn stage_storage(&self, layout: StageLayout, stage: &Space) -> StageStorage {
+    /// out as `layout` and filled by `delivery`: as a fragment's step reads it
+    /// ([`stage_storage`](PlaneFragmentAttentionMicrokernel::stage_storage)), and row-major for a
+    /// shuffle, which reads no stage.
+    pub fn stage_storage(
+        &self,
+        layout: StageLayout,
+        delivery: Delivery,
+        stage: &Space,
+    ) -> StageStorage {
         match self {
-            Self::Fragment(plane) => layout.storage(stage, plane.stage_tile()),
-            Self::Shuffle(_) => StageStorage::Strided,
+            Self::Fragment(plane) => plane.stage_storage(layout, delivery, stage),
+            Self::Shuffle(_) => StageStorage::STRIDED,
         }
     }
 
     /// The storage its query, staged once over `stage`, is held in, laid out as `layout` lays the
-    /// keys and values: in the tiles a fragment of the score reads
-    /// ([`query_tile`](PlaneFragmentAttentionMicrokernel::query_tile)) where the layout blocks it,
-    /// so a fragment's rows of the query meet the banks as a step's rows of the keys do, and
-    /// row-major for a shuffle, which reads no stage.
-    pub fn query_storage(&self, layout: StageLayout, stage: &Space) -> StageStorage {
+    /// keys and values and filled by `delivery`: as a fragment of the score reads it
+    /// ([`query_storage`](PlaneFragmentAttentionMicrokernel::query_storage)), so a fragment's rows
+    /// of the query meet the banks as a step's rows of the keys do, and row-major for a shuffle,
+    /// which reads no stage.
+    pub fn query_storage(
+        &self,
+        layout: StageLayout,
+        delivery: Delivery,
+        stage: &Space,
+    ) -> StageStorage {
         match self {
-            Self::Fragment(plane) => layout.storage(stage, plane.query_tile()),
-            Self::Shuffle(_) => StageStorage::Strided,
+            Self::Fragment(plane) => plane.query_storage(layout, delivery, stage),
+            Self::Shuffle(_) => StageStorage::STRIDED,
         }
     }
 
@@ -222,32 +249,20 @@ impl CubeAttentionPlane {
     /// # Errors
     ///
     /// Why it keeps that state where no other holder reaches it.
-    pub fn merges_rows(&self) -> Result<(), Refusal> {
+    pub fn merges_rows(&self) -> Result<(), Decline> {
         match self {
             Self::Fragment(plane) => plane.merges_rows(),
             Self::Shuffle(_) => Ok(()),
         }
     }
 
-    /// The element a stage of its query, keys and values holds where the stage's fill decodes
-    /// them, as it does an operand bound as its words: `f32` where `None`, the element the tile DSL
-    /// decodes a packed operand at unless the kernel names another.
+    /// The element a stage of its keys and values holds where the stage's fill decodes them, as it
+    /// does an operand bound as its words: `f32` where `None`, the element the tile DSL decodes a
+    /// packed operand at unless the kernel names another.
     pub fn decoded_stage(&self) -> Option<ElemType> {
         match self {
             Self::Fragment(plane) => plane.decoded_stage(),
             Self::Shuffle(_) => None,
-        }
-    }
-
-    /// Whether it reads a stage laid out as `layout`.
-    ///
-    /// # Errors
-    ///
-    /// Why it cannot.
-    pub fn reads_stage(&self, layout: StageLayout) -> Result<(), Refusal> {
-        match self {
-            Self::Fragment(plane) => plane.reads_stage(layout),
-            Self::Shuffle(_) => Ok(()),
         }
     }
 
@@ -277,11 +292,20 @@ impl CubeAttentionPlane {
         }
     }
 
-    /// The order its score reads the keys in ([`AttentionMicrokernel::key_order`]).
-    pub fn key_order(&self) -> BindingOrder {
+    /// The lines its planes read the cache in ([`AttentionMicrokernel::cache_order`]).
+    pub fn cache_order(&self) -> CacheOrder {
         match self {
-            Self::Fragment(plane) => plane.key_order(),
-            Self::Shuffle(plane) => plane.key_order(),
+            Self::Fragment(plane) => plane.cache_order(),
+            Self::Shuffle(plane) => plane.cache_order(),
+        }
+    }
+
+    /// Where the scale its values share whole is multiplied in
+    /// ([`AttentionMicrokernel::values_outer_scale`]).
+    pub fn values_outer_scale(&self) -> OuterScale {
+        match self {
+            Self::Fragment(plane) => plane.values_outer_scale(),
+            Self::Shuffle(plane) => plane.values_outer_scale(),
         }
     }
 

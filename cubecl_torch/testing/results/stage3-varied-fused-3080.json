@@ -1,0 +1,69 @@
+{
+  "gpu": "3080",
+  "device": "NVIDIA GeForce RTX 3080",
+  "cases": {
+    "affine_3in_row_f32": {
+      "triton_us": 19.351,
+      "cubecl_us": 19.91,
+      "speed_ratio": 1.029,
+      "bridge_launches_per_call": 1.0,
+      "triton_mean_abs_err": 4.561786515878616e-06,
+      "cubecl_mean_abs_err": 4.736462432970365e-06,
+      "err_ratio": 1.0383
+    },
+    "mse_col_split_f32": {
+      "triton_us": 50.442,
+      "cubecl_us": 52.243,
+      "speed_ratio": 1.036,
+      "bridge_launches_per_call": 2.0,
+      "triton_mean_abs_err": 0.0002739400851892171,
+      "cubecl_mean_abs_err": 0.00027172265619324065,
+      "err_ratio": 0.9919
+    },
+    "silu_mul_row_f32": {
+      "triton_us": 7.751,
+      "cubecl_us": 4.593,
+      "speed_ratio": 0.593,
+      "bridge_launches_per_call": 1.0,
+      "triton_mean_abs_err": 2.306743205606962e-06,
+      "cubecl_mean_abs_err": 2.079863940457685e-06,
+      "err_ratio": 0.9016
+    },
+    "bcast_pro_epi_cast_bf16": {
+      "triton_us": 4.326,
+      "cubecl_us": 4.995,
+      "speed_ratio": 1.155,
+      "bridge_launches_per_call": 1.0,
+      "triton_mean_abs_err": 0.06473063078429267,
+      "cubecl_mean_abs_err": 0.06473063078429267,
+      "err_ratio": 1.0
+    },
+    "rsqrt_epilogue_f32": {
+      "triton_us": 3.288,
+      "cubecl_us": 3.748,
+      "speed_ratio": 1.14,
+      "bridge_launches_per_call": 1.0,
+      "triton_mean_abs_err": 3.6401931982187746e-08,
+      "cubecl_mean_abs_err": 3.393495533838761e-08,
+      "err_ratio": 0.9322
+    },
+    "3d_mid_axis_f32": {
+      "triton_us": 24.966,
+      "cubecl_us": 26.326,
+      "speed_ratio": 1.054,
+      "bridge_launches_per_call": 1.0,
+      "triton_mean_abs_err": 1.8200181545963357e-06,
+      "cubecl_mean_abs_err": 1.0372180797661295e-06,
+      "err_ratio": 0.5699
+    },
+    "3d_multi_axis_f32": {
+      "triton_us": 26.681,
+      "cubecl_us": 28.518,
+      "speed_ratio": 1.069,
+      "bridge_launches_per_call": 2.0,
+      "triton_mean_abs_err": 4.572094330867332e-06,
+      "cubecl_mean_abs_err": 4.604140228774839e-06,
+      "err_ratio": 1.007
+    }
+  }
+}

@@ -1,0 +1,1848 @@
+{
+  "gpu": "3080",
+  "device": "NVIDIA GeForce RTX 3080",
+  "kind": "plain_row_sum",
+  "rule_only": true,
+  "cases": {
+    "row_sum-float32-2048x8192-normal": {
+      "shape": [
+        2048,
+        8192
+      ],
+      "dtype": "float32",
+      "data": "normal",
+      "cubek_selected": "cube-staged-reduce planes=16 lane_slots=32",
+      "workspace_bytes": {
+        "arrivals": 8192,
+        "partial_indices": 0,
+        "partials": 262144
+      },
+      "distinct_count": 18,
+      "declined_count": 0,
+      "atomic_count": 9,
+      "candidates": {
+        "cube-staged-reduce planes=16 lane_slots=32": {
+          "status": "pass",
+          "outside": [],
+          "mean_ratio": 0.9821,
+          "cubecl_mean": 7.012453385149553e-06,
+          "triton_mean": 7.140529679108831e-06,
+          "p": 0.6945931542844245,
+          "p_mean": 0.8761318489097937,
+          "wins": 1527,
+          "losses": 1500,
+          "ties": 1069,
+          "nonfinite": 0,
+          "bridge_launches": 2,
+          "prepared_group": 8,
+          "requires_workspace": false,
+          "cube_count": [
+            2048,
+            1,
+            1
+          ],
+          "cube_dim": [
+            512,
+            1,
+            1
+          ],
+          "is_cubek_selected": true
+        }
+      }
+    },
+    "row_sum-float32-2048x8192-offset": {
+      "shape": [
+        2048,
+        8192
+      ],
+      "dtype": "float32",
+      "data": "offset",
+      "cubek_selected": "cube-staged-reduce planes=16 lane_slots=32",
+      "workspace_bytes": {
+        "arrivals": 8192,
+        "partial_indices": 0,
+        "partials": 262144
+      },
+      "distinct_count": 18,
+      "declined_count": 0,
+      "atomic_count": 9,
+      "candidates": {
+        "cube-staged-reduce planes=16 lane_slots=32": {
+          "status": "pass",
+          "outside": [],
+          "mean_ratio": 0.9856,
+          "cubecl_mean": 0.1821860373020172,
+          "triton_mean": 0.18485403060913086,
+          "p": 0.850043236682507,
+          "p_mean": 0.8629389860544789,
+          "wins": 655,
+          "losses": 619,
+          "ties": 2822,
+          "nonfinite": 0,
+          "bridge_launches": 2,
+          "prepared_group": 8,
+          "requires_workspace": false,
+          "cube_count": [
+            2048,
+            1,
+            1
+          ],
+          "cube_dim": [
+            512,
+            1,
+            1
+          ],
+          "is_cubek_selected": true
+        }
+      }
+    },
+    "row_sum-float32-256x32768-normal": {
+      "shape": [
+        256,
+        32768
+      ],
+      "dtype": "float32",
+      "data": "normal",
+      "cubek_selected": "cube-staged-reduce planes=16 lane_slots=32",
+      "workspace_bytes": {
+        "arrivals": 1024,
+        "partial_indices": 0,
+        "partials": 131072
+      },
+      "distinct_count": 18,
+      "declined_count": 0,
+      "atomic_count": 9,
+      "candidates": {
+        "cube-staged-reduce planes=16 lane_slots=32": {
+          "status": "pass",
+          "outside": [],
+          "mean_ratio": 1.0562,
+          "cubecl_mean": 1.7514262402040792e-05,
+          "triton_mean": 1.6582669243203618e-05,
+          "p": 0.32261437987105906,
+          "p_mean": 0.08418002697142195,
+          "wins": 186,
+          "losses": 196,
+          "ties": 130,
+          "nonfinite": 0,
+          "bridge_launches": 2,
+          "prepared_group": 8,
+          "requires_workspace": false,
+          "cube_count": [
+            256,
+            1,
+            1
+          ],
+          "cube_dim": [
+            512,
+            1,
+            1
+          ],
+          "is_cubek_selected": true
+        }
+      }
+    },
+    "row_sum-float32-256x32768-offset": {
+      "shape": [
+        256,
+        32768
+      ],
+      "dtype": "float32",
+      "data": "offset",
+      "cubek_selected": "cube-staged-reduce planes=16 lane_slots=32",
+      "workspace_bytes": {
+        "arrivals": 1024,
+        "partial_indices": 0,
+        "partials": 131072
+      },
+      "distinct_count": 18,
+      "declined_count": 0,
+      "atomic_count": 9,
+      "candidates": {
+        "cube-staged-reduce planes=16 lane_slots=32": {
+          "status": "pass",
+          "outside": [],
+          "mean_ratio": 1.0131,
+          "cubecl_mean": 0.7661552429199219,
+          "triton_mean": 0.7562508583068848,
+          "p": 0.2642528412574879,
+          "p_mean": 0.3569691145847458,
+          "wins": 76,
+          "losses": 85,
+          "ties": 351,
+          "nonfinite": 0,
+          "bridge_launches": 2,
+          "prepared_group": 8,
+          "requires_workspace": false,
+          "cube_count": [
+            256,
+            1,
+            1
+          ],
+          "cube_dim": [
+            512,
+            1,
+            1
+          ],
+          "is_cubek_selected": true
+        }
+      }
+    },
+    "row_sum-float16-2048x8192-normal": {
+      "shape": [
+        2048,
+        8192
+      ],
+      "dtype": "float16",
+      "data": "normal",
+      "cubek_selected": "cube-staged-reduce planes=16 lane_slots=32",
+      "workspace_bytes": {
+        "arrivals": 8192,
+        "partial_indices": 0,
+        "partials": 262144
+      },
+      "distinct_count": 18,
+      "declined_count": 0,
+      "atomic_count": 9,
+      "candidates": {
+        "cube-staged-reduce planes=16 lane_slots=32": {
+          "status": "pass",
+          "outside": [],
+          "mean_ratio": 1.0,
+          "cubecl_mean": 0.01265729583974462,
+          "triton_mean": 0.01265729583974462,
+          "p": 1.0,
+          "p_mean": 1.0,
+          "wins": 0,
+          "losses": 0,
+          "ties": 4096,
+          "nonfinite": 0,
+          "bridge_launches": 2,
+          "prepared_group": 8,
+          "requires_workspace": false,
+          "cube_count": [
+            2048,
+            1,
+            1
+          ],
+          "cube_dim": [
+            512,
+            1,
+            1
+          ],
+          "is_cubek_selected": true
+        }
+      }
+    },
+    "row_sum-float16-2048x8192-offset": {
+      "shape": [
+        2048,
+        8192
+      ],
+      "dtype": "float16",
+      "data": "offset",
+      "cubek_selected": "cube-staged-reduce planes=16 lane_slots=32",
+      "workspace_bytes": {
+        "arrivals": 8192,
+        "partial_indices": 0,
+        "partials": 262144
+      },
+      "distinct_count": 18,
+      "declined_count": 0,
+      "atomic_count": 9,
+      "candidates": {
+        "cube-staged-reduce planes=16 lane_slots=32": {
+          "status": "pass",
+          "outside": [],
+          "mean_ratio": NaN,
+          "cubecl_mean": Infinity,
+          "triton_mean": Infinity,
+          "p": 1.0,
+          "p_mean": 1.0,
+          "wins": 0,
+          "losses": 0,
+          "ties": 4096,
+          "nonfinite": 0,
+          "bridge_launches": 2,
+          "prepared_group": 8,
+          "requires_workspace": false,
+          "cube_count": [
+            2048,
+            1,
+            1
+          ],
+          "cube_dim": [
+            512,
+            1,
+            1
+          ],
+          "is_cubek_selected": true
+        }
+      }
+    },
+    "row_sum-bfloat16-2048x8192-normal": {
+      "shape": [
+        2048,
+        8192
+      ],
+      "dtype": "bfloat16",
+      "data": "normal",
+      "cubek_selected": "cube-staged-reduce planes=16 lane_slots=32",
+      "workspace_bytes": {
+        "arrivals": 8192,
+        "partial_indices": 0,
+        "partials": 262144
+      },
+      "distinct_count": 18,
+      "declined_count": 9,
+      "atomic_count": 0,
+      "candidates": {
+        "cube-staged-reduce planes=16 lane_slots=32": {
+          "status": "pass",
+          "outside": [],
+          "mean_ratio": 1.0,
+          "cubecl_mean": 0.099739950303956,
+          "triton_mean": 0.099739950303956,
+          "p": 1.0,
+          "p_mean": 1.0,
+          "wins": 0,
+          "losses": 0,
+          "ties": 4096,
+          "nonfinite": 0,
+          "bridge_launches": 2,
+          "prepared_group": 8,
+          "requires_workspace": false,
+          "cube_count": [
+            2048,
+            1,
+            1
+          ],
+          "cube_dim": [
+            512,
+            1,
+            1
+          ],
+          "is_cubek_selected": true
+        }
+      }
+    },
+    "row_sum-bfloat16-2048x8192-offset": {
+      "shape": [
+        2048,
+        8192
+      ],
+      "dtype": "bfloat16",
+      "data": "offset",
+      "cubek_selected": "cube-staged-reduce planes=16 lane_slots=32",
+      "workspace_bytes": {
+        "arrivals": 8192,
+        "partial_indices": 0,
+        "partials": 262144
+      },
+      "distinct_count": 18,
+      "declined_count": 9,
+      "atomic_count": 0,
+      "candidates": {
+        "cube-staged-reduce planes=16 lane_slots=32": {
+          "status": "pass",
+          "outside": [],
+          "mean_ratio": 1.0,
+          "cubecl_mean": 61.1533203125,
+          "triton_mean": 61.1533203125,
+          "p": 1.0,
+          "p_mean": 1.0,
+          "wins": 0,
+          "losses": 0,
+          "ties": 4096,
+          "nonfinite": 0,
+          "bridge_launches": 2,
+          "prepared_group": 8,
+          "requires_workspace": false,
+          "cube_count": [
+            2048,
+            1,
+            1
+          ],
+          "cube_dim": [
+            512,
+            1,
+            1
+          ],
+          "is_cubek_selected": true
+        }
+      }
+    },
+    "row_sum-float32-4096x2048-normal": {
+      "shape": [
+        4096,
+        2048
+      ],
+      "dtype": "float32",
+      "data": "normal",
+      "cubek_selected": "cube-staged-reduce planes=16 lane_slots=32",
+      "workspace_bytes": {
+        "arrivals": 16384,
+        "partial_indices": 0,
+        "partials": 131072
+      },
+      "distinct_count": 18,
+      "declined_count": 0,
+      "atomic_count": 9,
+      "candidates": {
+        "cube-staged-reduce planes=16 lane_slots=32": {
+          "status": "pass",
+          "outside": [],
+          "mean_ratio": 1.0054,
+          "cubecl_mean": 3.2420515215774576e-06,
+          "triton_mean": 3.22478743150674e-06,
+          "p": 0.34982767720247937,
+          "p_mean": 0.3224243878208942,
+          "wins": 3008,
+          "losses": 3039,
+          "ties": 2145,
+          "nonfinite": 0,
+          "bridge_launches": 2,
+          "prepared_group": 8,
+          "requires_workspace": false,
+          "cube_count": [
+            4096,
+            1,
+            1
+          ],
+          "cube_dim": [
+            512,
+            1,
+            1
+          ],
+          "is_cubek_selected": true
+        }
+      }
+    },
+    "row_sum-float32-4096x2048-offset": {
+      "shape": [
+        4096,
+        2048
+      ],
+      "dtype": "float32",
+      "data": "offset",
+      "cubek_selected": "cube-staged-reduce planes=16 lane_slots=32",
+      "workspace_bytes": {
+        "arrivals": 16384,
+        "partial_indices": 0,
+        "partials": 131072
+      },
+      "distinct_count": 18,
+      "declined_count": 0,
+      "atomic_count": 9,
+      "candidates": {
+        "cube-staged-reduce planes=16 lane_slots=32": {
+          "status": "pass",
+          "outside": [],
+          "mean_ratio": 1.0032,
+          "cubecl_mean": 0.04620306193828583,
+          "triton_mean": 0.04605625569820404,
+          "p": 0.29040531945289805,
+          "p_mean": 0.3641427154528666,
+          "wins": 1271,
+          "losses": 1300,
+          "ties": 5621,
+          "nonfinite": 0,
+          "bridge_launches": 2,
+          "prepared_group": 8,
+          "requires_workspace": false,
+          "cube_count": [
+            4096,
+            1,
+            1
+          ],
+          "cube_dim": [
+            512,
+            1,
+            1
+          ],
+          "is_cubek_selected": true
+        }
+      }
+    },
+    "row_sum-float32-2048x4096-normal": {
+      "shape": [
+        2048,
+        4096
+      ],
+      "dtype": "float32",
+      "data": "normal",
+      "cubek_selected": "cube-staged-reduce planes=16 lane_slots=32",
+      "workspace_bytes": {
+        "arrivals": 8192,
+        "partial_indices": 0,
+        "partials": 131072
+      },
+      "distinct_count": 18,
+      "declined_count": 0,
+      "atomic_count": 9,
+      "candidates": {
+        "cube-staged-reduce planes=16 lane_slots=32": {
+          "status": "pass",
+          "outside": [],
+          "mean_ratio": 0.9814,
+          "cubecl_mean": 4.725630884281143e-06,
+          "triton_mean": 4.815285501233793e-06,
+          "p": 0.925131304733094,
+          "p_mean": 0.8808778181167295,
+          "wins": 1543,
+          "losses": 1465,
+          "ties": 1088,
+          "nonfinite": 0,
+          "bridge_launches": 2,
+          "prepared_group": 8,
+          "requires_workspace": false,
+          "cube_count": [
+            2048,
+            1,
+            1
+          ],
+          "cube_dim": [
+            512,
+            1,
+            1
+          ],
+          "is_cubek_selected": true
+        }
+      }
+    },
+    "row_sum-float32-2048x4096-offset": {
+      "shape": [
+        2048,
+        4096
+      ],
+      "dtype": "float32",
+      "data": "offset",
+      "cubek_selected": "cube-staged-reduce planes=16 lane_slots=32",
+      "workspace_bytes": {
+        "arrivals": 8192,
+        "partial_indices": 0,
+        "partials": 131072
+      },
+      "distinct_count": 18,
+      "declined_count": 0,
+      "atomic_count": 9,
+      "candidates": {
+        "cube-staged-reduce planes=16 lane_slots=32": {
+          "status": "pass",
+          "outside": [],
+          "mean_ratio": 1.0001,
+          "cubecl_mean": 0.09383091330528259,
+          "triton_mean": 0.09382501244544983,
+          "p": 0.6630813441166457,
+          "p_mean": 0.49801783732041305,
+          "wins": 642,
+          "losses": 628,
+          "ties": 2826,
+          "nonfinite": 0,
+          "bridge_launches": 2,
+          "prepared_group": 8,
+          "requires_workspace": false,
+          "cube_count": [
+            2048,
+            1,
+            1
+          ],
+          "cube_dim": [
+            512,
+            1,
+            1
+          ],
+          "is_cubek_selected": true
+        }
+      }
+    },
+    "row_sum-float16-4096x2048-normal": {
+      "shape": [
+        4096,
+        2048
+      ],
+      "dtype": "float16",
+      "data": "normal",
+      "cubek_selected": "cube-staged-reduce planes=16 lane_slots=32",
+      "workspace_bytes": {
+        "arrivals": 16384,
+        "partial_indices": 0,
+        "partials": 131072
+      },
+      "distinct_count": 18,
+      "declined_count": 0,
+      "atomic_count": 9,
+      "candidates": {
+        "cube-staged-reduce planes=16 lane_slots=32": {
+          "status": "pass",
+          "outside": [],
+          "mean_ratio": 1.0,
+          "cubecl_mean": 0.006290493060078006,
+          "triton_mean": 0.006290493642154615,
+          "p": 0.5000000000000004,
+          "p_mean": 0.5734102827795675,
+          "wins": 2,
+          "losses": 3,
+          "ties": 8187,
+          "nonfinite": 0,
+          "bridge_launches": 2,
+          "prepared_group": 8,
+          "requires_workspace": false,
+          "cube_count": [
+            4096,
+            1,
+            1
+          ],
+          "cube_dim": [
+            512,
+            1,
+            1
+          ],
+          "is_cubek_selected": true
+        }
+      }
+    },
+    "row_sum-float16-4096x2048-offset": {
+      "shape": [
+        4096,
+        2048
+      ],
+      "dtype": "float16",
+      "data": "offset",
+      "cubek_selected": "cube-staged-reduce planes=16 lane_slots=32",
+      "workspace_bytes": {
+        "arrivals": 16384,
+        "partial_indices": 0,
+        "partials": 131072
+      },
+      "distinct_count": 18,
+      "declined_count": 0,
+      "atomic_count": 9,
+      "candidates": {
+        "cube-staged-reduce planes=16 lane_slots=32": {
+          "status": "pass",
+          "outside": [],
+          "mean_ratio": NaN,
+          "cubecl_mean": Infinity,
+          "triton_mean": Infinity,
+          "p": 1.0,
+          "p_mean": 1.0,
+          "wins": 0,
+          "losses": 0,
+          "ties": 8192,
+          "nonfinite": 0,
+          "bridge_launches": 2,
+          "prepared_group": 8,
+          "requires_workspace": false,
+          "cube_count": [
+            4096,
+            1,
+            1
+          ],
+          "cube_dim": [
+            512,
+            1,
+            1
+          ],
+          "is_cubek_selected": true
+        }
+      }
+    },
+    "row_sum-bfloat16-4096x2048-normal": {
+      "shape": [
+        4096,
+        2048
+      ],
+      "dtype": "bfloat16",
+      "data": "normal",
+      "cubek_selected": "cube-staged-reduce planes=16 lane_slots=32",
+      "workspace_bytes": {
+        "arrivals": 16384,
+        "partial_indices": 0,
+        "partials": 131072
+      },
+      "distinct_count": 18,
+      "declined_count": 9,
+      "atomic_count": 0,
+      "candidates": {
+        "cube-staged-reduce planes=16 lane_slots=32": {
+          "status": "pass",
+          "outside": [],
+          "mean_ratio": 1.0,
+          "cubecl_mean": 0.050905884327676176,
+          "triton_mean": 0.050905884327676176,
+          "p": 1.0,
+          "p_mean": 1.0,
+          "wins": 0,
+          "losses": 0,
+          "ties": 8192,
+          "nonfinite": 0,
+          "bridge_launches": 2,
+          "prepared_group": 8,
+          "requires_workspace": false,
+          "cube_count": [
+            4096,
+            1,
+            1
+          ],
+          "cube_dim": [
+            512,
+            1,
+            1
+          ],
+          "is_cubek_selected": true
+        }
+      }
+    },
+    "row_sum-bfloat16-4096x2048-offset": {
+      "shape": [
+        4096,
+        2048
+      ],
+      "dtype": "bfloat16",
+      "data": "offset",
+      "cubek_selected": "cube-staged-reduce planes=16 lane_slots=32",
+      "workspace_bytes": {
+        "arrivals": 16384,
+        "partial_indices": 0,
+        "partials": 131072
+      },
+      "distinct_count": 18,
+      "declined_count": 9,
+      "atomic_count": 0,
+      "candidates": {
+        "cube-staged-reduce planes=16 lane_slots=32": {
+          "status": "pass",
+          "outside": [],
+          "mean_ratio": 1.0,
+          "cubecl_mean": 30.7900390625,
+          "triton_mean": 30.7900390625,
+          "p": 1.0,
+          "p_mean": 1.0,
+          "wins": 0,
+          "losses": 0,
+          "ties": 8192,
+          "nonfinite": 0,
+          "bridge_launches": 2,
+          "prepared_group": 8,
+          "requires_workspace": false,
+          "cube_count": [
+            4096,
+            1,
+            1
+          ],
+          "cube_dim": [
+            512,
+            1,
+            1
+          ],
+          "is_cubek_selected": true
+        }
+      }
+    },
+    "row_sum-float32-2048x4099-normal": {
+      "shape": [
+        2048,
+        4099
+      ],
+      "dtype": "float32",
+      "data": "normal",
+      "cubek_selected": "cube-staged-reduce planes=16 lane_slots=32",
+      "workspace_bytes": {
+        "arrivals": 8192,
+        "partial_indices": 0,
+        "partials": 163840
+      },
+      "distinct_count": 18,
+      "declined_count": 0,
+      "atomic_count": 9,
+      "candidates": {
+        "cube-staged-reduce planes=16 lane_slots=32": {
+          "status": "pass",
+          "outside": [],
+          "mean_ratio": 0.9864,
+          "cubecl_mean": 4.787483295319583e-06,
+          "triton_mean": 4.853589406453307e-06,
+          "p": 0.9481086755292973,
+          "p_mean": 0.8037893354575699,
+          "wins": 1575,
+          "losses": 1486,
+          "ties": 1035,
+          "nonfinite": 0,
+          "bridge_launches": 2,
+          "prepared_group": 8,
+          "requires_workspace": false,
+          "cube_count": [
+            2048,
+            1,
+            1
+          ],
+          "cube_dim": [
+            512,
+            1,
+            1
+          ],
+          "is_cubek_selected": true
+        }
+      }
+    },
+    "row_sum-float32-2048x4099-offset": {
+      "shape": [
+        2048,
+        4099
+      ],
+      "dtype": "float32",
+      "data": "offset",
+      "cubek_selected": "cube-staged-reduce planes=16 lane_slots=32",
+      "workspace_bytes": {
+        "arrivals": 8192,
+        "partial_indices": 0,
+        "partials": 163840
+      },
+      "distinct_count": 18,
+      "declined_count": 0,
+      "atomic_count": 9,
+      "candidates": {
+        "cube-staged-reduce planes=16 lane_slots=32": {
+          "status": "pass",
+          "outside": [],
+          "mean_ratio": 1.0256,
+          "cubecl_mean": 0.09345264732837677,
+          "triton_mean": 0.09111563861370087,
+          "p": 0.010909550205893312,
+          "p_mean": 0.02570013980059142,
+          "wins": 598,
+          "losses": 681,
+          "ties": 2817,
+          "nonfinite": 0,
+          "bridge_launches": 2,
+          "prepared_group": 8,
+          "requires_workspace": false,
+          "cube_count": [
+            2048,
+            1,
+            1
+          ],
+          "cube_dim": [
+            512,
+            1,
+            1
+          ],
+          "is_cubek_selected": true
+        }
+      }
+    },
+    "row_sum-float32-300x4096-normal": {
+      "shape": [
+        300,
+        4096
+      ],
+      "dtype": "float32",
+      "data": "normal",
+      "cubek_selected": "cube-staged-reduce planes=16 lane_slots=32",
+      "workspace_bytes": {
+        "arrivals": 1200,
+        "partial_indices": 0,
+        "partials": 19200
+      },
+      "distinct_count": 18,
+      "declined_count": 0,
+      "atomic_count": 9,
+      "candidates": {
+        "cube-staged-reduce planes=16 lane_slots=32": {
+          "status": "pass",
+          "outside": [],
+          "mean_ratio": 0.9869,
+          "cubecl_mean": 4.7009397475091435e-06,
+          "triton_mean": 4.763205703017803e-06,
+          "p": 0.6728576169931975,
+          "p_mean": 0.7347377327889714,
+          "wins": 909,
+          "losses": 891,
+          "ties": 600,
+          "nonfinite": 0,
+          "bridge_launches": 8,
+          "prepared_group": 8,
+          "requires_workspace": false,
+          "cube_count": [
+            300,
+            1,
+            1
+          ],
+          "cube_dim": [
+            512,
+            1,
+            1
+          ],
+          "is_cubek_selected": true
+        }
+      }
+    },
+    "row_sum-float32-300x4096-offset": {
+      "shape": [
+        300,
+        4096
+      ],
+      "dtype": "float32",
+      "data": "offset",
+      "cubek_selected": "cube-staged-reduce planes=16 lane_slots=32",
+      "workspace_bytes": {
+        "arrivals": 1200,
+        "partial_indices": 0,
+        "partials": 19200
+      },
+      "distinct_count": 18,
+      "declined_count": 0,
+      "atomic_count": 9,
+      "candidates": {
+        "cube-staged-reduce planes=16 lane_slots=32": {
+          "status": "pass",
+          "outside": [],
+          "mean_ratio": 1.0064,
+          "cubecl_mean": 0.09074946085611979,
+          "triton_mean": 0.09016911824544271,
+          "p": 0.3540291130766056,
+          "p_mean": 0.35376999958317773,
+          "wins": 351,
+          "losses": 362,
+          "ties": 1687,
+          "nonfinite": 0,
+          "bridge_launches": 8,
+          "prepared_group": 8,
+          "requires_workspace": false,
+          "cube_count": [
+            300,
+            1,
+            1
+          ],
+          "cube_dim": [
+            512,
+            1,
+            1
+          ],
+          "is_cubek_selected": true
+        }
+      }
+    },
+    "row_sum-float32-7x2049-normal": {
+      "shape": [
+        7,
+        2049
+      ],
+      "dtype": "float32",
+      "data": "normal",
+      "cubek_selected": "cube-staged-reduce planes=16 lane_slots=32",
+      "workspace_bytes": {
+        "arrivals": 28,
+        "partial_indices": 0,
+        "partials": 336
+      },
+      "distinct_count": 18,
+      "declined_count": 0,
+      "atomic_count": 9,
+      "candidates": {
+        "cube-staged-reduce planes=16 lane_slots=32": {
+          "status": "pass",
+          "outside": [],
+          "mean_ratio": 0.8995,
+          "cubecl_mean": 2.738188324461329e-06,
+          "triton_mean": 3.0440804152931378e-06,
+          "p": 0.8659063744725976,
+          "p_mean": 0.7647322018650105,
+          "wins": 23,
+          "losses": 17,
+          "ties": 16,
+          "nonfinite": 0,
+          "bridge_launches": 8,
+          "prepared_group": 8,
+          "requires_workspace": false,
+          "cube_count": [
+            7,
+            1,
+            1
+          ],
+          "cube_dim": [
+            512,
+            1,
+            1
+          ],
+          "is_cubek_selected": true
+        }
+      }
+    },
+    "row_sum-float32-7x2049-offset": {
+      "shape": [
+        7,
+        2049
+      ],
+      "dtype": "float32",
+      "data": "offset",
+      "cubek_selected": "cube-staged-reduce planes=16 lane_slots=32",
+      "workspace_bytes": {
+        "arrivals": 28,
+        "partial_indices": 0,
+        "partials": 336
+      },
+      "distinct_count": 18,
+      "declined_count": 0,
+      "atomic_count": 9,
+      "candidates": {
+        "cube-staged-reduce planes=16 lane_slots=32": {
+          "status": "pass",
+          "outside": [],
+          "mean_ratio": 0.9729,
+          "cubecl_mean": 0.04779052734375,
+          "triton_mean": 0.049122401646205356,
+          "p": 0.8761057183146531,
+          "p_mean": 0.5891487831640374,
+          "wins": 16,
+          "losses": 11,
+          "ties": 29,
+          "nonfinite": 0,
+          "bridge_launches": 8,
+          "prepared_group": 8,
+          "requires_workspace": false,
+          "cube_count": [
+            7,
+            1,
+            1
+          ],
+          "cube_dim": [
+            512,
+            1,
+            1
+          ],
+          "is_cubek_selected": true
+        }
+      }
+    },
+    "row_sum-float32-64x31-normal": {
+      "shape": [
+        64,
+        31
+      ],
+      "dtype": "float32",
+      "data": "normal",
+      "cubek_selected": "cube-staged-reduce planes=4 lane_slots=32",
+      "workspace_bytes": {
+        "arrivals": 256,
+        "partial_indices": 0,
+        "partials": 1024
+      },
+      "distinct_count": 18,
+      "declined_count": 0,
+      "atomic_count": 9,
+      "candidates": {
+        "cube-staged-reduce planes=4 lane_slots=32": {
+          "status": "pass",
+          "outside": [],
+          "mean_ratio": 0.9983,
+          "cubecl_mean": 2.524908779832913e-07,
+          "triton_mean": 2.5290822236456734e-07,
+          "p": 0.2316140717589229,
+          "p_mean": 0.5128846482703796,
+          "wins": 150,
+          "losses": 164,
+          "ties": 198,
+          "nonfinite": 0,
+          "bridge_launches": 8,
+          "prepared_group": 6,
+          "requires_workspace": false,
+          "cube_count": [
+            64,
+            1,
+            1
+          ],
+          "cube_dim": [
+            128,
+            1,
+            1
+          ],
+          "is_cubek_selected": true
+        }
+      }
+    },
+    "row_sum-float32-64x31-offset": {
+      "shape": [
+        64,
+        31
+      ],
+      "dtype": "float32",
+      "data": "offset",
+      "cubek_selected": "cube-staged-reduce planes=4 lane_slots=32",
+      "workspace_bytes": {
+        "arrivals": 256,
+        "partial_indices": 0,
+        "partials": 1024
+      },
+      "distinct_count": 18,
+      "declined_count": 0,
+      "atomic_count": 9,
+      "candidates": {
+        "cube-staged-reduce planes=4 lane_slots=32": {
+          "status": "pass",
+          "outside": [],
+          "mean_ratio": 0.9769,
+          "cubecl_mean": 0.0007148981094360352,
+          "triton_mean": 0.0007318258285522461,
+          "p": 0.8435128943467969,
+          "p_mean": 0.7263376935654944,
+          "wins": 89,
+          "losses": 77,
+          "ties": 346,
+          "nonfinite": 0,
+          "bridge_launches": 8,
+          "prepared_group": 6,
+          "requires_workspace": false,
+          "cube_count": [
+            64,
+            1,
+            1
+          ],
+          "cube_dim": [
+            128,
+            1,
+            1
+          ],
+          "is_cubek_selected": true
+        }
+      }
+    },
+    "row_sum-float16-2048x4099-normal": {
+      "shape": [
+        2048,
+        4099
+      ],
+      "dtype": "float16",
+      "data": "normal",
+      "cubek_selected": "cube-staged-reduce planes=16 lane_slots=32",
+      "workspace_bytes": {
+        "arrivals": 8192,
+        "partial_indices": 0,
+        "partials": 196608
+      },
+      "distinct_count": 18,
+      "declined_count": 0,
+      "atomic_count": 9,
+      "candidates": {
+        "cube-staged-reduce planes=16 lane_slots=32": {
+          "status": "pass",
+          "outside": [],
+          "mean_ratio": 1.0,
+          "cubecl_mean": 0.009069157269550487,
+          "triton_mean": 0.0090691561345011,
+          "p": 0.5,
+          "p_mean": 0.15865525393145707,
+          "wins": 0,
+          "losses": 1,
+          "ties": 4095,
+          "nonfinite": 0,
+          "bridge_launches": 2,
+          "prepared_group": 8,
+          "requires_workspace": false,
+          "cube_count": [
+            2048,
+            1,
+            1
+          ],
+          "cube_dim": [
+            512,
+            1,
+            1
+          ],
+          "is_cubek_selected": true
+        }
+      }
+    },
+    "row_sum-float16-2048x4099-offset": {
+      "shape": [
+        2048,
+        4099
+      ],
+      "dtype": "float16",
+      "data": "offset",
+      "cubek_selected": "cube-staged-reduce planes=16 lane_slots=32",
+      "workspace_bytes": {
+        "arrivals": 8192,
+        "partial_indices": 0,
+        "partials": 196608
+      },
+      "distinct_count": 18,
+      "declined_count": 0,
+      "atomic_count": 9,
+      "candidates": {
+        "cube-staged-reduce planes=16 lane_slots=32": {
+          "status": "pass",
+          "outside": [],
+          "mean_ratio": NaN,
+          "cubecl_mean": Infinity,
+          "triton_mean": Infinity,
+          "p": 1.0,
+          "p_mean": 1.0,
+          "wins": 0,
+          "losses": 0,
+          "ties": 4096,
+          "nonfinite": 0,
+          "bridge_launches": 2,
+          "prepared_group": 8,
+          "requires_workspace": false,
+          "cube_count": [
+            2048,
+            1,
+            1
+          ],
+          "cube_dim": [
+            512,
+            1,
+            1
+          ],
+          "is_cubek_selected": true
+        }
+      }
+    },
+    "row_sum-float16-300x4096-normal": {
+      "shape": [
+        300,
+        4096
+      ],
+      "dtype": "float16",
+      "data": "normal",
+      "cubek_selected": "cube-staged-reduce planes=16 lane_slots=32",
+      "workspace_bytes": {
+        "arrivals": 1200,
+        "partial_indices": 0,
+        "partials": 19200
+      },
+      "distinct_count": 18,
+      "declined_count": 0,
+      "atomic_count": 9,
+      "candidates": {
+        "cube-staged-reduce planes=16 lane_slots=32": {
+          "status": "pass",
+          "outside": [],
+          "mean_ratio": 1.0,
+          "cubecl_mean": 0.008766436402996382,
+          "triton_mean": 0.008766436402996382,
+          "p": 1.0,
+          "p_mean": 1.0,
+          "wins": 0,
+          "losses": 0,
+          "ties": 2400,
+          "nonfinite": 0,
+          "bridge_launches": 8,
+          "prepared_group": 8,
+          "requires_workspace": false,
+          "cube_count": [
+            300,
+            1,
+            1
+          ],
+          "cube_dim": [
+            512,
+            1,
+            1
+          ],
+          "is_cubek_selected": true
+        }
+      }
+    },
+    "row_sum-float16-300x4096-offset": {
+      "shape": [
+        300,
+        4096
+      ],
+      "dtype": "float16",
+      "data": "offset",
+      "cubek_selected": "cube-staged-reduce planes=16 lane_slots=32",
+      "workspace_bytes": {
+        "arrivals": 1200,
+        "partial_indices": 0,
+        "partials": 19200
+      },
+      "distinct_count": 18,
+      "declined_count": 0,
+      "atomic_count": 9,
+      "candidates": {
+        "cube-staged-reduce planes=16 lane_slots=32": {
+          "status": "pass",
+          "outside": [],
+          "mean_ratio": NaN,
+          "cubecl_mean": Infinity,
+          "triton_mean": Infinity,
+          "p": 1.0,
+          "p_mean": 1.0,
+          "wins": 0,
+          "losses": 0,
+          "ties": 2400,
+          "nonfinite": 0,
+          "bridge_launches": 8,
+          "prepared_group": 8,
+          "requires_workspace": false,
+          "cube_count": [
+            300,
+            1,
+            1
+          ],
+          "cube_dim": [
+            512,
+            1,
+            1
+          ],
+          "is_cubek_selected": true
+        }
+      }
+    },
+    "row_sum-float16-7x2049-normal": {
+      "shape": [
+        7,
+        2049
+      ],
+      "dtype": "float16",
+      "data": "normal",
+      "cubek_selected": "cube-staged-reduce planes=16 lane_slots=32",
+      "workspace_bytes": {
+        "arrivals": 28,
+        "partial_indices": 0,
+        "partials": 448
+      },
+      "distinct_count": 18,
+      "declined_count": 0,
+      "atomic_count": 9,
+      "candidates": {
+        "cube-staged-reduce planes=16 lane_slots=32": {
+          "status": "pass",
+          "outside": [],
+          "mean_ratio": 1.0,
+          "cubecl_mean": 0.006726525723934174,
+          "triton_mean": 0.006726525723934174,
+          "p": 1.0,
+          "p_mean": 1.0,
+          "wins": 0,
+          "losses": 0,
+          "ties": 56,
+          "nonfinite": 0,
+          "bridge_launches": 8,
+          "prepared_group": 8,
+          "requires_workspace": false,
+          "cube_count": [
+            7,
+            1,
+            1
+          ],
+          "cube_dim": [
+            512,
+            1,
+            1
+          ],
+          "is_cubek_selected": true
+        }
+      }
+    },
+    "row_sum-float16-7x2049-offset": {
+      "shape": [
+        7,
+        2049
+      ],
+      "dtype": "float16",
+      "data": "offset",
+      "cubek_selected": "cube-staged-reduce planes=16 lane_slots=32",
+      "workspace_bytes": {
+        "arrivals": 28,
+        "partial_indices": 0,
+        "partials": 448
+      },
+      "distinct_count": 18,
+      "declined_count": 0,
+      "atomic_count": 9,
+      "candidates": {
+        "cube-staged-reduce planes=16 lane_slots=32": {
+          "status": "pass",
+          "outside": [],
+          "mean_ratio": NaN,
+          "cubecl_mean": Infinity,
+          "triton_mean": Infinity,
+          "p": 1.0,
+          "p_mean": 1.0,
+          "wins": 0,
+          "losses": 0,
+          "ties": 56,
+          "nonfinite": 0,
+          "bridge_launches": 8,
+          "prepared_group": 8,
+          "requires_workspace": false,
+          "cube_count": [
+            7,
+            1,
+            1
+          ],
+          "cube_dim": [
+            512,
+            1,
+            1
+          ],
+          "is_cubek_selected": true
+        }
+      }
+    },
+    "row_sum-float16-64x31-normal": {
+      "shape": [
+        64,
+        31
+      ],
+      "dtype": "float16",
+      "data": "normal",
+      "cubek_selected": "cube-staged-reduce planes=4 lane_slots=32",
+      "workspace_bytes": {
+        "arrivals": 256,
+        "partial_indices": 0,
+        "partials": 2048
+      },
+      "distinct_count": 18,
+      "declined_count": 0,
+      "atomic_count": 9,
+      "candidates": {
+        "cube-staged-reduce planes=4 lane_slots=32": {
+          "status": "pass",
+          "outside": [],
+          "mean_ratio": 1.0,
+          "cubecl_mean": 0.000819274690002203,
+          "triton_mean": 0.000819274690002203,
+          "p": 1.0,
+          "p_mean": 1.0,
+          "wins": 0,
+          "losses": 0,
+          "ties": 512,
+          "nonfinite": 0,
+          "bridge_launches": 8,
+          "prepared_group": 6,
+          "requires_workspace": false,
+          "cube_count": [
+            64,
+            1,
+            1
+          ],
+          "cube_dim": [
+            128,
+            1,
+            1
+          ],
+          "is_cubek_selected": true
+        }
+      }
+    },
+    "row_sum-float16-64x31-offset": {
+      "shape": [
+        64,
+        31
+      ],
+      "dtype": "float16",
+      "data": "offset",
+      "cubek_selected": "cube-staged-reduce planes=4 lane_slots=32",
+      "workspace_bytes": {
+        "arrivals": 256,
+        "partial_indices": 0,
+        "partials": 2048
+      },
+      "distinct_count": 18,
+      "declined_count": 0,
+      "atomic_count": 9,
+      "candidates": {
+        "cube-staged-reduce planes=4 lane_slots=32": {
+          "status": "pass",
+          "outside": [],
+          "mean_ratio": 1.0,
+          "cubecl_mean": 4.1962890625,
+          "triton_mean": 4.1962890625,
+          "p": 1.0,
+          "p_mean": 1.0,
+          "wins": 0,
+          "losses": 0,
+          "ties": 512,
+          "nonfinite": 0,
+          "bridge_launches": 8,
+          "prepared_group": 6,
+          "requires_workspace": false,
+          "cube_count": [
+            64,
+            1,
+            1
+          ],
+          "cube_dim": [
+            128,
+            1,
+            1
+          ],
+          "is_cubek_selected": true
+        }
+      }
+    },
+    "row_sum-bfloat16-2048x4099-normal": {
+      "shape": [
+        2048,
+        4099
+      ],
+      "dtype": "bfloat16",
+      "data": "normal",
+      "cubek_selected": "cube-staged-reduce planes=16 lane_slots=32",
+      "workspace_bytes": {
+        "arrivals": 8192,
+        "partial_indices": 0,
+        "partials": 196608
+      },
+      "distinct_count": 18,
+      "declined_count": 9,
+      "atomic_count": 0,
+      "candidates": {
+        "cube-staged-reduce planes=16 lane_slots=32": {
+          "status": "pass",
+          "outside": [],
+          "mean_ratio": 1.0,
+          "cubecl_mean": 0.07204294143781453,
+          "triton_mean": 0.07204294143781453,
+          "p": 1.0,
+          "p_mean": 1.0,
+          "wins": 0,
+          "losses": 0,
+          "ties": 4096,
+          "nonfinite": 0,
+          "bridge_launches": 2,
+          "prepared_group": 8,
+          "requires_workspace": false,
+          "cube_count": [
+            2048,
+            1,
+            1
+          ],
+          "cube_dim": [
+            512,
+            1,
+            1
+          ],
+          "is_cubek_selected": true
+        }
+      }
+    },
+    "row_sum-bfloat16-2048x4099-offset": {
+      "shape": [
+        2048,
+        4099
+      ],
+      "dtype": "bfloat16",
+      "data": "offset",
+      "cubek_selected": "cube-staged-reduce planes=16 lane_slots=32",
+      "workspace_bytes": {
+        "arrivals": 8192,
+        "partial_indices": 0,
+        "partials": 196608
+      },
+      "distinct_count": 18,
+      "declined_count": 9,
+      "atomic_count": 0,
+      "candidates": {
+        "cube-staged-reduce planes=16 lane_slots=32": {
+          "status": "pass",
+          "outside": [],
+          "mean_ratio": 1.0,
+          "cubecl_mean": 3000.6552734375,
+          "triton_mean": 3000.6552734375,
+          "p": 1.0,
+          "p_mean": 1.0,
+          "wins": 0,
+          "losses": 0,
+          "ties": 4096,
+          "nonfinite": 0,
+          "bridge_launches": 2,
+          "prepared_group": 8,
+          "requires_workspace": false,
+          "cube_count": [
+            2048,
+            1,
+            1
+          ],
+          "cube_dim": [
+            512,
+            1,
+            1
+          ],
+          "is_cubek_selected": true
+        }
+      }
+    },
+    "row_sum-bfloat16-300x4096-normal": {
+      "shape": [
+        300,
+        4096
+      ],
+      "dtype": "bfloat16",
+      "data": "normal",
+      "cubek_selected": "cube-staged-reduce planes=16 lane_slots=32",
+      "workspace_bytes": {
+        "arrivals": 1200,
+        "partial_indices": 0,
+        "partials": 19200
+      },
+      "distinct_count": 18,
+      "declined_count": 9,
+      "atomic_count": 0,
+      "candidates": {
+        "cube-staged-reduce planes=16 lane_slots=32": {
+          "status": "pass",
+          "outside": [],
+          "mean_ratio": 1.0,
+          "cubecl_mean": 0.06868637838953873,
+          "triton_mean": 0.06868637838953873,
+          "p": 1.0,
+          "p_mean": 1.0,
+          "wins": 0,
+          "losses": 0,
+          "ties": 2400,
+          "nonfinite": 0,
+          "bridge_launches": 8,
+          "prepared_group": 8,
+          "requires_workspace": false,
+          "cube_count": [
+            300,
+            1,
+            1
+          ],
+          "cube_dim": [
+            512,
+            1,
+            1
+          ],
+          "is_cubek_selected": true
+        }
+      }
+    },
+    "row_sum-bfloat16-300x4096-offset": {
+      "shape": [
+        300,
+        4096
+      ],
+      "dtype": "bfloat16",
+      "data": "offset",
+      "cubek_selected": "cube-staged-reduce planes=16 lane_slots=32",
+      "workspace_bytes": {
+        "arrivals": 1200,
+        "partial_indices": 0,
+        "partials": 19200
+      },
+      "distinct_count": 18,
+      "declined_count": 9,
+      "atomic_count": 0,
+      "candidates": {
+        "cube-staged-reduce planes=16 lane_slots=32": {
+          "status": "pass",
+          "outside": [],
+          "mean_ratio": 1.0,
+          "cubecl_mean": 42.905,
+          "triton_mean": 42.905,
+          "p": 1.0,
+          "p_mean": 1.0,
+          "wins": 0,
+          "losses": 0,
+          "ties": 2400,
+          "nonfinite": 0,
+          "bridge_launches": 8,
+          "prepared_group": 8,
+          "requires_workspace": false,
+          "cube_count": [
+            300,
+            1,
+            1
+          ],
+          "cube_dim": [
+            512,
+            1,
+            1
+          ],
+          "is_cubek_selected": true
+        }
+      }
+    },
+    "row_sum-bfloat16-7x2049-normal": {
+      "shape": [
+        7,
+        2049
+      ],
+      "dtype": "bfloat16",
+      "data": "normal",
+      "cubek_selected": "cube-staged-reduce planes=16 lane_slots=32",
+      "workspace_bytes": {
+        "arrivals": 28,
+        "partial_indices": 0,
+        "partials": 448
+      },
+      "distinct_count": 18,
+      "declined_count": 9,
+      "atomic_count": 0,
+      "candidates": {
+        "cube-staged-reduce planes=16 lane_slots=32": {
+          "status": "pass",
+          "outside": [],
+          "mean_ratio": 1.0,
+          "cubecl_mean": 0.049259972891637256,
+          "triton_mean": 0.049259972891637256,
+          "p": 1.0,
+          "p_mean": 1.0,
+          "wins": 0,
+          "losses": 0,
+          "ties": 56,
+          "nonfinite": 0,
+          "bridge_launches": 8,
+          "prepared_group": 8,
+          "requires_workspace": false,
+          "cube_count": [
+            7,
+            1,
+            1
+          ],
+          "cube_dim": [
+            512,
+            1,
+            1
+          ],
+          "is_cubek_selected": true
+        }
+      }
+    },
+    "row_sum-bfloat16-7x2049-offset": {
+      "shape": [
+        7,
+        2049
+      ],
+      "dtype": "bfloat16",
+      "data": "offset",
+      "cubek_selected": "cube-staged-reduce planes=16 lane_slots=32",
+      "workspace_bytes": {
+        "arrivals": 28,
+        "partial_indices": 0,
+        "partials": 448
+      },
+      "distinct_count": 18,
+      "declined_count": 9,
+      "atomic_count": 0,
+      "candidates": {
+        "cube-staged-reduce planes=16 lane_slots=32": {
+          "status": "pass",
+          "outside": [],
+          "mean_ratio": 1.0,
+          "cubecl_mean": 996.1428571428571,
+          "triton_mean": 996.1428571428571,
+          "p": 1.0,
+          "p_mean": 1.0,
+          "wins": 0,
+          "losses": 0,
+          "ties": 56,
+          "nonfinite": 0,
+          "bridge_launches": 8,
+          "prepared_group": 8,
+          "requires_workspace": false,
+          "cube_count": [
+            7,
+            1,
+            1
+          ],
+          "cube_dim": [
+            512,
+            1,
+            1
+          ],
+          "is_cubek_selected": true
+        }
+      }
+    },
+    "row_sum-bfloat16-64x31-normal": {
+      "shape": [
+        64,
+        31
+      ],
+      "dtype": "bfloat16",
+      "data": "normal",
+      "cubek_selected": "cube-staged-reduce planes=4 lane_slots=32",
+      "workspace_bytes": {
+        "arrivals": 256,
+        "partial_indices": 0,
+        "partials": 2048
+      },
+      "distinct_count": 18,
+      "declined_count": 9,
+      "atomic_count": 0,
+      "candidates": {
+        "cube-staged-reduce planes=4 lane_slots=32": {
+          "status": "pass",
+          "outside": [],
+          "mean_ratio": 1.0,
+          "cubecl_mean": 0.006664427928626537,
+          "triton_mean": 0.006664427928626537,
+          "p": 1.0,
+          "p_mean": 1.0,
+          "wins": 0,
+          "losses": 0,
+          "ties": 512,
+          "nonfinite": 0,
+          "bridge_launches": 8,
+          "prepared_group": 6,
+          "requires_workspace": false,
+          "cube_count": [
+            64,
+            1,
+            1
+          ],
+          "cube_dim": [
+            128,
+            1,
+            1
+          ],
+          "is_cubek_selected": true
+        }
+      }
+    },
+    "row_sum-bfloat16-64x31-offset": {
+      "shape": [
+        64,
+        31
+      ],
+      "dtype": "bfloat16",
+      "data": "offset",
+      "cubek_selected": "cube-staged-reduce planes=4 lane_slots=32",
+      "workspace_bytes": {
+        "arrivals": 256,
+        "partial_indices": 0,
+        "partials": 2048
+      },
+      "distinct_count": 18,
+      "declined_count": 9,
+      "atomic_count": 0,
+      "candidates": {
+        "cube-staged-reduce planes=4 lane_slots=32": {
+          "status": "pass",
+          "outside": [],
+          "mean_ratio": 1.0,
+          "cubecl_mean": 24.109375,
+          "triton_mean": 24.109375,
+          "p": 1.0,
+          "p_mean": 1.0,
+          "wins": 0,
+          "losses": 0,
+          "ties": 512,
+          "nonfinite": 0,
+          "bridge_launches": 8,
+          "prepared_group": 6,
+          "requires_workspace": false,
+          "cube_count": [
+            64,
+            1,
+            1
+          ],
+          "cube_dim": [
+            128,
+            1,
+            1
+          ],
+          "is_cubek_selected": true
+        }
+      }
+    }
+  }
+}
