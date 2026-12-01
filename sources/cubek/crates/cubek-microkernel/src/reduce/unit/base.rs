@@ -1,9 +1,10 @@
 use crate::reduce::write::{UnitCarrierWriteMicrokernel, unit_carrier_write_microkernel};
 use crate::reduce::{
     Accumulable, REDUCED, ReduceOperand, ReduceWorkItem, TOP_K_LANE_SLOT_COUNTS, accumulate_read,
+    read_mapped,
 };
-use cubecl::tile::Tile;
 use cubecl::tile::launch::Vectorization;
+use cubecl::tile::{Monoid, Tile};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel};
@@ -164,15 +165,80 @@ pub(crate) fn unit_direct_reduce_microkernel<
 
     let first_line = 0usize;
     let mut acc = C::identity(monoid);
-    for line in 0..count {
-        accumulate_read::<In, Acc, N, C>(
-            &mut acc,
-            lines.read(line),
-            first_line,
-            line,
-            row_lanes,
-            microkernel.item,
-        );
+    let pairwise_values = comptime!(
+        microkernel.item.operation.written_per_row() == 1
+            && !microkernel.item.operation.carrier().carries_indices()
+    );
+    if comptime!(pairwise_values) {
+        let read_map = microkernel.item.operation.read_map();
+        let mut acc0 = Vector::<Acc, N>::new(Monoid::identity::<Acc>(monoid));
+        let mut acc1 = Vector::<Acc, N>::new(Monoid::identity::<Acc>(monoid));
+        let octs = count / 8;
+        for oct in 0..octs {
+            let base = oct * 8;
+            let v0 = read_mapped::<Acc, N>(Vector::<Acc, N>::cast_from(lines.read(base)), read_map);
+            let v1 =
+                read_mapped::<Acc, N>(Vector::<Acc, N>::cast_from(lines.read(base + 1)), read_map);
+            let v2 =
+                read_mapped::<Acc, N>(Vector::<Acc, N>::cast_from(lines.read(base + 2)), read_map);
+            let v3 =
+                read_mapped::<Acc, N>(Vector::<Acc, N>::cast_from(lines.read(base + 3)), read_map);
+            let q0 = monoid.combine::<Vector<Acc, N>>(
+                monoid.combine::<Vector<Acc, N>>(v0, v1),
+                monoid.combine::<Vector<Acc, N>>(v2, v3),
+            );
+            let v4 =
+                read_mapped::<Acc, N>(Vector::<Acc, N>::cast_from(lines.read(base + 4)), read_map);
+            let v5 =
+                read_mapped::<Acc, N>(Vector::<Acc, N>::cast_from(lines.read(base + 5)), read_map);
+            let v6 =
+                read_mapped::<Acc, N>(Vector::<Acc, N>::cast_from(lines.read(base + 6)), read_map);
+            let v7 =
+                read_mapped::<Acc, N>(Vector::<Acc, N>::cast_from(lines.read(base + 7)), read_map);
+            let q1 = monoid.combine::<Vector<Acc, N>>(
+                monoid.combine::<Vector<Acc, N>>(v4, v5),
+                monoid.combine::<Vector<Acc, N>>(v6, v7),
+            );
+            let o = monoid.combine::<Vector<Acc, N>>(q0, q1);
+            if oct % 2 == 0 {
+                acc0 = monoid.combine::<Vector<Acc, N>>(acc0, o);
+            } else {
+                acc1 = monoid.combine::<Vector<Acc, N>>(acc1, o);
+            }
+        }
+        let mut rem = octs * 8;
+        if rem + 4 <= count {
+            let v0 = read_mapped::<Acc, N>(Vector::<Acc, N>::cast_from(lines.read(rem)), read_map);
+            let v1 =
+                read_mapped::<Acc, N>(Vector::<Acc, N>::cast_from(lines.read(rem + 1)), read_map);
+            let v2 =
+                read_mapped::<Acc, N>(Vector::<Acc, N>::cast_from(lines.read(rem + 2)), read_map);
+            let v3 =
+                read_mapped::<Acc, N>(Vector::<Acc, N>::cast_from(lines.read(rem + 3)), read_map);
+            let q = monoid.combine::<Vector<Acc, N>>(
+                monoid.combine::<Vector<Acc, N>>(v0, v1),
+                monoid.combine::<Vector<Acc, N>>(v2, v3),
+            );
+            acc0 = monoid.combine::<Vector<Acc, N>>(acc0, q);
+            rem += 4;
+        }
+        for line in rem..count {
+            let v = read_mapped::<Acc, N>(Vector::<Acc, N>::cast_from(lines.read(line)), read_map);
+            acc1 = monoid.combine::<Vector<Acc, N>>(acc1, v);
+        }
+        let total = monoid.combine::<Vector<Acc, N>>(acc0, acc1);
+        C::set_line(&mut acc, 0usize, total, Vector::new(0u32));
+    } else {
+        for line in 0..count {
+            accumulate_read::<In, Acc, N, C>(
+                &mut acc,
+                lines.read(line),
+                first_line,
+                line,
+                row_lanes,
+                microkernel.item,
+            );
+        }
     }
 
     unit_carrier_write_microkernel::<Out, Idx, Acc, N, C>(

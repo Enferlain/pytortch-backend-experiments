@@ -97,8 +97,9 @@ pub(crate) fn select_candidate_name(
 }
 
 /// Minimum reduced extent before splitting a row across cubes with last-arrival
-/// synchronization pays off over a single cube-staged reduction.
-const MIN_HYPERCUBE_EXTENT: usize = 8192;
+/// synchronization pays off over a single 16-plane cube-staged reduction
+/// (accounting for workspace arrival-counter zeroing and cross-cube merge).
+const MIN_HYPERCUBE_EXTENT: usize = 32_768;
 
 /// Whether a unit reading a row alone, `lane_count` values a line, keeps up with a plane reading it
 /// together. Along the reduced dim a unit walks line after line so it keeps up only while the row
@@ -340,7 +341,7 @@ mod tests {
     #[test]
     fn the_hypercube_takes_its_most_cubes_where_none_fills_the_device() {
         let [_, _, shortest] = HypercubeLastArrivalReduceSettings::UNIT_LINE_COUNTS;
-        let problem = sum_given_scratch(&[1, 8192]);
+        let problem = sum_given_scratch(&[1, 32_768]);
         let settings =
             hypercube_filling_the_device(&devices::m2_pro(), &problem).expect("the row splits");
         assert_eq!(settings.unit_line_count, shortest);

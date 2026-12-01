@@ -231,9 +231,30 @@ measurements on the unmodified tile-stack microkernels (results in
 - **Cooperative plane-0 hypercube partial merge** (`cubek-microkernel/src/reduce/hypercube/base.rs`):
   for single-slot `Values` carriers, plane 0 of the last-arriving cube reduces `0..parts` strided
   across its lanes and merges via `C::across_row`, replacing serial `UNIT_POS == 0` accumulation.
+- **Pairwise oct-tree accumulation in `UnitDirectReduceMicrokernel`**
+  (`cubek-microkernel/src/reduce/unit/base.rs`): for single-slot non-indexed `Values` carriers,
+  reduces 8-line octs via a balanced pairwise tree (`q0 = (v0+v1)+(v2+v3)`, `q1 = (v4+v5)+(v6+v7)`,
+  alternating `acc0`/`acc1` + pairwise 4-line remainder), eliminating `UnitDirect`'s float32 serial
+  accumulation bias (`131072×32`: `1.1127 → 1.0037`; `8192×64`: `1.2772 → 0.9975`, both passing
+  Triton's band with zero speed regression).
 - **Zero-tuning selection rule (`select.rs` + `candidate.rs`)** (`cubek-reduce/src/kernels/select.rs`):
   exposed `ReduceCandidate::select_by_rule`, bounded `unit_keeps_up` for `BATCH` (strided)
   reductions (`reduced_extent <= lanes`), added `plane_keeps_up` so long rows prefer multi-plane
-  `cube-staged`, added `MIN_HYPERCUBE_EXTENT = 8192` so tiny few-row shapes like `7×2049` avoid
-  cross-cube atomic overhead (`5.76 → 2.98 µs`), and added `preferred_cube_staged` (`planes=16` for
-  contiguous rows ≥ 2048, `planes=8` for ≥ 64, `planes=4` below).
+  `cube-staged`, set `MIN_HYPERCUBE_EXTENT = 32_768` (checked on unbucketed `problem.reduced_extent()`
+  at the measured crossover between 16-plane `cube-staged` and workspace-backed `hypercube`,
+  avoiding double-splitting Inductor's 8192-wide split stages and unnecessary ~2 µs workspace zeroing),
+  and added `preferred_cube_staged` prepared directly against `problem` (`planes=16` for contiguous
+  rows ≥ 2048, `planes=8` for ≥ 64, `planes=4` below).
+
+### Ecosystem test verification (2026-12-01, CUDA 13.0 `cuda-cpp`)
+- `cubek-microkernel` reduce CUDA tests (all microkernels, carriers, and operations: `Sum`, `Mean`,
+  `Prod`, `Max`, `Min`, `MaxAbs`, `Any`, `All`, `ArgMax`, `ArgMin`, `TopK`, `TopValues`):
+  **680 passed, 0 failed**.
+- `cubek-reduce` integration CUDA tests (`int_mean`, `logical`, `nan_extrema`, `plane_reduction`,
+  `reduce_dim`, `rows_one_value_long`, `strided_output`, `topk_*`, `with_indices_validation`,
+  `argtopk_shared_memory`, `empty_output`, `matrix`, including `rule::`): **835 passed, 0 failed**.
+- `cubecl-tile` CUDA tests (`tile::monoid`, `tile::reduce`, `tile::argmax`, `tile::indexed`,
+  `tile::edge_identity`): **68 passed, 1 failed** (`a_plane_keeps_nan_whole_or_partly_launched` on a
+  17-thread partial warp — pre-existing upstream `cubecl-cpp` `plane_reduce` `__shfl_xor_sync`
+  polyfill reading inactive lane 17, unrelated to local changes; full 32-lane warp passes all 9
+  NaN/inf/-0 cases).
