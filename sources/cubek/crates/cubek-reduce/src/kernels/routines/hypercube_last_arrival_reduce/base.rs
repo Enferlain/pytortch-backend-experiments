@@ -3,8 +3,8 @@ use super::kernel::{
 };
 use crate::kernels::{
     PARTIALS, REDUCED, ReduceBinding, ReduceBlueprint, ReducePartials, ReduceRoutine,
-    ReduceRoutineProblem, WORKSPACE_CHECKED_BY_PREPARE, bound_at, each_microkernel_with,
-    estimated_work, split_launch,
+    ReduceRoutineProblem, StoredTileDestination, WORKSPACE_CHECKED_BY_PREPARE, bound_at,
+    each_microkernel_with, estimated_work, split_launch,
 };
 use cubecl::client::Client;
 use cubecl::ir::{ElemType, UIntKind};
@@ -12,7 +12,7 @@ use cubecl::prelude::LaunchArg;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::Launcher;
 use cubecl::tile::TileTensorLaunch;
-use cubecl::tile::launch::{Bound, Decline, TileOperand, Vectorization};
+use cubecl::tile::launch::{Bound, Decline, DestinationLaunch, TileOperand, Vectorization};
 use cubecl::tile::space::ComputeScope;
 use cubek_microkernel::reduce::cube::CubeStagedReduceMicrokernelSettings;
 use cubek_microkernel::reduce::hypercube::HypercubeLastArrivalReduceMicrokernel;
@@ -232,6 +232,19 @@ impl ReduceRoutine<HypercubeLastArrivalReduceMicrokernel> for HypercubeLastArriv
         blueprint: HypercubeLastArrivalReduceBlueprint,
         grid: Grid,
     ) -> Result<(), Decline> {
+        Self::dispatch_to::<F, I, StoredTileDestination>(
+            problem, client, launcher, binding, blueprint, grid,
+        )
+    }
+
+    fn dispatch_to<F: ReduceCarrierFamily, I: TileOperand, O: DestinationLaunch>(
+        problem: &ReduceRoutineProblem,
+        client: &Client,
+        launcher: &Launcher,
+        binding: ReduceBinding<<I::Arg as LaunchArg>::RuntimeArg, O::Operand>,
+        blueprint: HypercubeLastArrivalReduceBlueprint,
+        grid: Grid,
+    ) -> Result<(), Decline> {
         let extents = ReduceSplitExtents::new(problem, &blueprint.partitioning);
         // A box of rows' partials lie where its output does, the reduced dim's cells holding
         // every part's carrier, each stored by its part's cube before any is read, so they start
@@ -273,11 +286,17 @@ impl ReduceRoutine<HypercubeLastArrivalReduceMicrokernel> for HypercubeLastArriv
             })
             .transpose()?;
         let arrivals = arrivals.binding().into_tensor_arg().into_buffer_arg();
+        let binding = ReduceBinding {
+            input: binding.input,
+            out: O::arg::<hypercube_last_arrival_reduce_kernel::Out>(binding.out),
+            indices: binding.indices,
+            workspace: binding.workspace,
+        };
         // Its counters are indexed past its tiles, one a box of rows, which the cubes count
         // themselves in at by their box's coordinates. A cube writes no partial but its own part's,
         // and the last cube of a box reads them after every cube of the box stored its own.
         launch_reduce_kernel!(
-            hypercube_last_arrival_reduce_kernel::<F, I>,
+            hypercube_last_arrival_reduce_kernel::<F, I, O>,
             problem,
             client,
             launcher,

@@ -5,11 +5,12 @@ use crate::kernels::{
     reduce_lane_count,
 };
 use cubecl::client::Client;
-use cubecl::prelude::LaunchArg;
+use cubecl::prelude::*;
 use cubecl::tile::launch::{
-    Bound, Decline, StoredTileOperand, TileOperand, Unbound, Vectorization,
+    Bound, Decline, Destination, DestinationLaunch, StoredTileOperand, TileOperand, Unbound,
+    Vectorization,
 };
-use cubecl::tile::{Geometry, Launcher};
+use cubecl::tile::{Geometry, Launcher, Partitioning, Tile, TileTensor, TileTensorLaunch};
 use cubek_microkernel::reduce::{
     IndexedReduceCarrierFamily, ReduceCarrier, ReduceCarrierFamily, ReduceOperand,
     TopKReduceCarrierFamily, TopValuesReduceCarrierFamily, ValuesReduceCarrierFamily,
@@ -17,6 +18,28 @@ use cubek_microkernel::reduce::{
 use cubek_std::Hardware;
 use cubek_std::microkernel::Microkernel;
 use cubek_std::routine::{Grid, Routine};
+
+/// The default [`Destination`] for non-atomic reduce routines: a [`TileTensor`] buffer,
+/// identical to `out.tile_mut(&partitioning)`.
+pub(crate) struct StoredTileDestination;
+
+#[cube]
+impl Destination for StoredTileDestination {
+    type Arg<E: Numeric> = TileTensor<'static>;
+    type Served<E: Numeric> = Tile;
+
+    fn serve<E: Numeric, V: Size>(arg: &mut Self::Arg<E>, partitioning: &Partitioning) -> Tile {
+        arg.tile_mut(partitioning)
+    }
+}
+
+impl DestinationLaunch for StoredTileDestination {
+    type Operand = TileTensorLaunch;
+
+    fn arg<E: Numeric>(operand: TileTensorLaunch) -> TileTensorLaunch {
+        operand
+    }
+}
 
 /// A reduce routine around microkernel `M`: it prepares a [`ReduceBlueprint`] and launches it on
 /// tensors.
@@ -50,6 +73,22 @@ pub(crate) trait ReduceRoutine<M>:
         blueprint: ReduceBlueprint<M>,
         grid: Grid,
     ) -> Result<(), Decline>;
+
+    /// Like [`dispatch`](Self::dispatch), writing the final output through a caller-supplied
+    /// [`DestinationLaunch`] `O` instead of a concrete buffer. Routines that write partials
+    /// directly into the output (e.g. atomic hypercube) decline with [`Decline::Unserved`].
+    fn dispatch_to<F: ReduceCarrierFamily, I: TileOperand, O: DestinationLaunch>(
+        _problem: &ReduceRoutineProblem,
+        _client: &Client,
+        _launcher: &Launcher,
+        _binding: ReduceBinding<<I::Arg as LaunchArg>::RuntimeArg, O::Operand>,
+        _blueprint: ReduceBlueprint<M>,
+        _grid: Grid,
+    ) -> Result<(), Decline> {
+        Err(Decline::Unserved {
+            why: "routine writes through its own output argument and cannot fuse a destination",
+        })
+    }
 
     /// The lanes `problem`'s input binds at on `hw` by what `microkernel`, whose lines are at most
     /// `widest_line` wide, asks of them ([`reduce_lane_count`]).
@@ -140,6 +179,72 @@ pub(crate) trait ReduceRoutine<M>:
             tensors.client(),
             &launcher,
             bound_as(binding, input, Self::out_arg),
+            blueprint,
+            grid,
+        )
+    }
+
+    /// [`dispatch_to`](Self::dispatch_to) into the carrier `problem`'s operation accumulates into.
+    fn dispatch_carrier_to<I: TileOperand, O: DestinationLaunch>(
+        problem: &ReduceRoutineProblem,
+        client: &Client,
+        launcher: &Launcher,
+        binding: ReduceBinding<<I::Arg as LaunchArg>::RuntimeArg, O::Operand>,
+        blueprint: ReduceBlueprint<M>,
+        grid: Grid,
+    ) -> Result<(), Decline> {
+        match problem.operation.carrier() {
+            ReduceCarrier::Values => Self::dispatch_to::<ValuesReduceCarrierFamily, I, O>(
+                problem, client, launcher, binding, blueprint, grid,
+            ),
+            ReduceCarrier::Indexed => Self::dispatch_to::<IndexedReduceCarrierFamily, I, O>(
+                problem, client, launcher, binding, blueprint, grid,
+            ),
+            ReduceCarrier::TopK { .. } => Self::dispatch_to::<TopKReduceCarrierFamily, I, O>(
+                problem, client, launcher, binding, blueprint, grid,
+            ),
+            ReduceCarrier::TopValues { .. } => {
+                Self::dispatch_to::<TopValuesReduceCarrierFamily, I, O>(
+                    problem, client, launcher, binding, blueprint, grid,
+                )
+            }
+        }
+    }
+
+    /// `tensors`, whose output the caller binds through `O`, reduced on `grid` as `blueprint`
+    /// states it.
+    fn launch_to<O: DestinationLaunch>(
+        tensors: &ReduceTensors<TensorBinding, Geometry>,
+        blueprint: ReduceBlueprint<M>,
+        grid: Grid,
+        output: impl FnOnce(Unbound) -> O::Operand,
+    ) -> Result<(), Decline> {
+        let (launcher, binding) = tensors.bind(&blueprint, &grid)?;
+        Self::dispatch_carrier_to::<StoredTileOperand, O>(
+            tensors.problem(),
+            tensors.client(),
+            &launcher,
+            bound_as(binding, Bound::arg, output),
+            blueprint,
+            grid,
+        )
+    }
+
+    /// `tensors`, whose input and output the caller binds through `I` and `O`, reduced on `grid`
+    /// as `blueprint` states it.
+    fn launch_unbound_to<I: TileOperand, O: DestinationLaunch>(
+        tensors: &ReduceTensors<Geometry, Geometry>,
+        blueprint: ReduceBlueprint<M>,
+        grid: Grid,
+        input: impl FnOnce(Unbound) -> <I::Arg as LaunchArg>::RuntimeArg,
+        output: impl FnOnce(Unbound) -> O::Operand,
+    ) -> Result<(), Decline> {
+        let (launcher, binding) = tensors.bind(&blueprint, &grid)?;
+        Self::dispatch_carrier_to::<I, O>(
+            tensors.problem(),
+            tensors.client(),
+            &launcher,
+            bound_as(binding, input, output),
             blueprint,
             grid,
         )

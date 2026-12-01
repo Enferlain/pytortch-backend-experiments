@@ -2,13 +2,13 @@
 //! ([`ReduceSettingLauncher`]).
 
 use crate::kernels::{
-    HypercubeAtomicReduceRoutine, ReduceBlueprint, ReduceKey, ReduceRoutine, ReduceRoutineProblem,
+    HypercubeAtomicReduceRoutine, ReduceBlueprint, ReduceRoutine, ReduceRoutineProblem,
     ReduceTensors, launch_zeroed_atomic, launch_zeroed_atomic_unbound,
 };
 use core::marker::PhantomData;
-use cubecl::prelude::LaunchArg;
+use cubecl::prelude::{LaunchArg, TensorBinding};
 use cubecl::tile::Geometry;
-use cubecl::tile::launch::{Decline, TileOperand, Unbound};
+use cubecl::tile::launch::{Decline, DestinationLaunch, TileOperand, Unbound};
 use cubek_std::Hardware;
 use cubek_std::microkernel::KernelEstimate;
 use cubek_std::routine::{EstimatedProblem, Grid, Routine};
@@ -62,22 +62,25 @@ where
         R::launch(tensors, blueprint, grid)
     }
 
-    /// The launch this setting prepares for the problem `key` describes, or `None` where the
-    /// routine declines it on this device.
-    pub(crate) fn prepared(&self, key: &ReduceKey) -> Option<(ReduceBlueprint<M>, Grid)> {
-        R::prepare(&self.hw, &ReduceRoutineProblem::from(key), &self.settings).ok()
+    /// The launch this setting prepares for `problem`, or the [`Decline`] reason on this device.
+    pub(crate) fn try_prepare_problem(
+        &self,
+        problem: &ReduceRoutineProblem,
+    ) -> Result<(ReduceBlueprint<M>, Grid), Decline> {
+        R::prepare(&self.hw, problem, &self.settings)
     }
 
-    /// The estimate of the launch this setting prepares for the problem `key` describes, its
-    /// demand the problem's, or `None` where the routine declines it on this device.
-    pub(crate) fn estimate(&self, key: &ReduceKey) -> Option<KernelEstimate>
+    /// The estimate of the launch this setting prepares for `problem` on this device.
+    pub(crate) fn estimate_problem(
+        &self,
+        problem: &ReduceRoutineProblem,
+    ) -> Option<KernelEstimate>
     where
         R: Routine<Problem = ReduceRoutineProblem>,
     {
-        let problem = ReduceRoutineProblem::from(key);
-        let (blueprint, grid) = R::prepare(&self.hw, &problem, &self.settings).ok()?;
+        let (blueprint, grid) = R::prepare(&self.hw, problem, &self.settings).ok()?;
         let mut estimate = KernelEstimate::from(&grid);
-        R::estimate(&problem, &blueprint, &grid, &mut estimate);
+        R::estimate(problem, &blueprint, &grid, &mut estimate);
         estimate.demand = Some(problem.demand());
         Some(estimate)
     }
@@ -96,6 +99,28 @@ where
     ) -> Result<(), Decline> {
         let (blueprint, grid) = R::prepare(&self.hw, tensors.problem(), &self.settings)?;
         R::launch_unbound::<I>(tensors, blueprint, grid, input)
+    }
+
+    /// `tensors`, whose output the caller binds through `O`, reduced at this setting.
+    pub(crate) fn launch_to<O: DestinationLaunch>(
+        &self,
+        tensors: &ReduceTensors<TensorBinding, Geometry>,
+        output: impl FnOnce(Unbound) -> O::Operand,
+    ) -> Result<(), Decline> {
+        let (blueprint, grid) = R::prepare(&self.hw, tensors.problem(), &self.settings)?;
+        R::launch_to::<O>(tensors, blueprint, grid, output)
+    }
+
+    /// `tensors`, whose input and output the caller binds through `I` and `O`, reduced at this
+    /// setting.
+    pub(crate) fn launch_unbound_to<I: TileOperand, O: DestinationLaunch>(
+        &self,
+        tensors: &ReduceTensors<Geometry, Geometry>,
+        input: impl FnOnce(Unbound) -> <I::Arg as LaunchArg>::RuntimeArg,
+        output: impl FnOnce(Unbound) -> O::Operand,
+    ) -> Result<(), Decline> {
+        let (blueprint, grid) = R::prepare(&self.hw, tensors.problem(), &self.settings)?;
+        R::launch_unbound_to::<I, O>(tensors, blueprint, grid, input, output)
     }
 }
 

@@ -3,11 +3,11 @@
 use crate::kernels::{
     CubeStagedReduceRoutine, HypercubeAtomicReduceRoutine, HypercubeLastArrivalReduceRoutine,
     PlaneShuffleReduceRoutine, ReduceKey, ReducePrepared, ReduceRoutineBlueprint,
-    ReduceSettingLauncher, ReduceTensors, UnitDirectReduceRoutine,
+    ReduceRoutineProblem, ReduceSettingLauncher, ReduceTensors, UnitDirectReduceRoutine,
 };
-use cubecl::prelude::LaunchArg;
+use cubecl::prelude::{LaunchArg, TensorBinding};
 use cubecl::tile::Geometry;
-use cubecl::tile::launch::{Decline, TileOperand, Unbound};
+use cubecl::tile::launch::{Decline, DestinationLaunch, TileOperand, Unbound};
 use cubek_std::Hardware;
 use cubek_std::microkernel::KernelEstimate;
 
@@ -67,11 +67,36 @@ impl ReduceCandidate {
         self.launcher.prepared(key)
     }
 
+    /// The launch this candidate prepares for `problem`, or the [`Decline`] reason on the device
+    /// it was listed for.
+    pub fn try_prepare_problem(
+        &self,
+        problem: &ReduceRoutineProblem,
+    ) -> Result<ReducePrepared, Decline> {
+        self.launcher.try_prepare_problem(problem)
+    }
+
     /// The estimate of the launch this candidate prepares for the problem `key` describes, its
     /// demand the problem's, or `None` where its routine declines it on the device it was listed
     /// for: what a caller that measures the routines places the candidate by before timing it.
     pub fn estimate(&self, key: &ReduceKey) -> Option<KernelEstimate> {
         self.launcher.estimate(key)
+    }
+
+    /// The estimate of the launch this candidate prepares for `problem`.
+    pub fn estimate_problem(&self, problem: &ReduceRoutineProblem) -> Option<KernelEstimate> {
+        self.launcher.estimate_problem(problem)
+    }
+
+    /// Whether this candidate requires a caller-supplied [`ReduceWorkspace`](crate::kernels::ReduceWorkspace).
+    pub fn requires_workspace(&self) -> bool {
+        self.launcher.requires_workspace()
+    }
+
+    /// Whether this candidate accumulates partial results atomically into the output buffer
+    /// (requiring pre-zeroed output and disallowing fused output epilogues).
+    pub fn is_atomic(&self) -> bool {
+        self.launcher.is_atomic()
     }
 
     /// `tensors`, whose input the caller binds, reduced at this candidate's setting.
@@ -90,6 +115,26 @@ impl ReduceCandidate {
         input: impl FnOnce(Unbound) -> <I::Arg as LaunchArg>::RuntimeArg,
     ) -> Result<(), Decline> {
         self.launcher.launch_unbound::<I>(tensors, input)
+    }
+
+    /// `tensors`, whose output the caller binds through `O`, reduced at this candidate's setting.
+    pub fn launch_to<O: DestinationLaunch>(
+        &self,
+        tensors: &ReduceTensors<TensorBinding, Geometry>,
+        output: impl FnOnce(Unbound) -> O::Operand,
+    ) -> Result<(), Decline> {
+        self.launcher.launch_to::<O>(tensors, output)
+    }
+
+    /// `tensors`, whose input and output the caller binds through `I` and `O`, reduced at this
+    /// candidate's setting.
+    pub fn launch_unbound_to<I: TileOperand, O: DestinationLaunch>(
+        &self,
+        tensors: &ReduceTensors<Geometry, Geometry>,
+        input: impl FnOnce(Unbound) -> <I::Arg as LaunchArg>::RuntimeArg,
+        output: impl FnOnce(Unbound) -> O::Operand,
+    ) -> Result<(), Decline> {
+        self.launcher.launch_unbound_to::<I, O>(tensors, input, output)
     }
 }
 
@@ -144,24 +189,32 @@ impl ReduceCandidateLauncher {
 
     /// The launch the candidate prepares for `key`, its blueprint tagged with its routine.
     pub fn prepared(&self, key: &ReduceKey) -> Option<ReducePrepared> {
+        self.try_prepare_problem(&ReduceRoutineProblem::from(key)).ok()
+    }
+
+    /// The launch the candidate prepares for `problem`, or the [`Decline`] reason.
+    pub fn try_prepare_problem(
+        &self,
+        problem: &ReduceRoutineProblem,
+    ) -> Result<ReducePrepared, Decline> {
         match &self.dispatch {
             ReduceCandidateLauncherDispatch::UnitDirect(candidate) => {
-                candidate.prepared(key).map(|(blueprint, grid)| {
+                candidate.try_prepare_problem(problem).map(|(blueprint, grid)| {
                     ReducePrepared::new(ReduceRoutineBlueprint::UnitDirect, blueprint, grid)
                 })
             }
             ReduceCandidateLauncherDispatch::PlaneShuffle(candidate) => {
-                candidate.prepared(key).map(|(blueprint, grid)| {
+                candidate.try_prepare_problem(problem).map(|(blueprint, grid)| {
                     ReducePrepared::new(ReduceRoutineBlueprint::PlaneShuffle, blueprint, grid)
                 })
             }
             ReduceCandidateLauncherDispatch::CubeStaged(candidate) => {
-                candidate.prepared(key).map(|(blueprint, grid)| {
+                candidate.try_prepare_problem(problem).map(|(blueprint, grid)| {
                     ReducePrepared::new(ReduceRoutineBlueprint::CubeStaged, blueprint, grid)
                 })
             }
             ReduceCandidateLauncherDispatch::HypercubeLastArrival(candidate) => {
-                candidate.prepared(key).map(|(blueprint, grid)| {
+                candidate.try_prepare_problem(problem).map(|(blueprint, grid)| {
                     ReducePrepared::new(
                         ReduceRoutineBlueprint::HypercubeLastArrival,
                         blueprint,
@@ -170,7 +223,7 @@ impl ReduceCandidateLauncher {
                 })
             }
             ReduceCandidateLauncherDispatch::HypercubeAtomic(candidate) => {
-                candidate.prepared(key).map(|(blueprint, grid)| {
+                candidate.try_prepare_problem(problem).map(|(blueprint, grid)| {
                     ReducePrepared::new(ReduceRoutineBlueprint::HypercubeAtomic, blueprint, grid)
                 })
             }
@@ -179,15 +232,42 @@ impl ReduceCandidateLauncher {
 
     /// The estimate of the launch the candidate prepares for `key`.
     fn estimate(&self, key: &ReduceKey) -> Option<KernelEstimate> {
+        self.estimate_problem(&ReduceRoutineProblem::from(key))
+    }
+
+    /// The estimate of the launch the candidate prepares for `problem`.
+    fn estimate_problem(&self, problem: &ReduceRoutineProblem) -> Option<KernelEstimate> {
         match &self.dispatch {
-            ReduceCandidateLauncherDispatch::UnitDirect(candidate) => candidate.estimate(key),
-            ReduceCandidateLauncherDispatch::PlaneShuffle(candidate) => candidate.estimate(key),
-            ReduceCandidateLauncherDispatch::CubeStaged(candidate) => candidate.estimate(key),
-            ReduceCandidateLauncherDispatch::HypercubeLastArrival(candidate) => {
-                candidate.estimate(key)
+            ReduceCandidateLauncherDispatch::UnitDirect(candidate) => {
+                candidate.estimate_problem(problem)
             }
-            ReduceCandidateLauncherDispatch::HypercubeAtomic(candidate) => candidate.estimate(key),
+            ReduceCandidateLauncherDispatch::PlaneShuffle(candidate) => {
+                candidate.estimate_problem(problem)
+            }
+            ReduceCandidateLauncherDispatch::CubeStaged(candidate) => {
+                candidate.estimate_problem(problem)
+            }
+            ReduceCandidateLauncherDispatch::HypercubeLastArrival(candidate) => {
+                candidate.estimate_problem(problem)
+            }
+            ReduceCandidateLauncherDispatch::HypercubeAtomic(candidate) => {
+                candidate.estimate_problem(problem)
+            }
         }
+    }
+
+    fn requires_workspace(&self) -> bool {
+        matches!(
+            self.dispatch,
+            ReduceCandidateLauncherDispatch::HypercubeLastArrival(_)
+        )
+    }
+
+    fn is_atomic(&self) -> bool {
+        matches!(
+            self.dispatch,
+            ReduceCandidateLauncherDispatch::HypercubeAtomic(_)
+        )
     }
 
     /// `tensors`, whose input the caller binds, reduced at the candidate's setting
@@ -213,6 +293,55 @@ impl ReduceCandidateLauncher {
             ReduceCandidateLauncherDispatch::HypercubeAtomic(candidate) => {
                 candidate.launch_zeroed_unbound::<I>(tensors, input)
             }
+        }
+    }
+
+    pub fn launch_to<O: DestinationLaunch>(
+        &self,
+        tensors: &ReduceTensors<TensorBinding, Geometry>,
+        output: impl FnOnce(Unbound) -> O::Operand,
+    ) -> Result<(), Decline> {
+        match &self.dispatch {
+            ReduceCandidateLauncherDispatch::UnitDirect(candidate) => {
+                candidate.launch_to::<O>(tensors, output)
+            }
+            ReduceCandidateLauncherDispatch::PlaneShuffle(candidate) => {
+                candidate.launch_to::<O>(tensors, output)
+            }
+            ReduceCandidateLauncherDispatch::CubeStaged(candidate) => {
+                candidate.launch_to::<O>(tensors, output)
+            }
+            ReduceCandidateLauncherDispatch::HypercubeLastArrival(candidate) => {
+                candidate.launch_to::<O>(tensors, output)
+            }
+            ReduceCandidateLauncherDispatch::HypercubeAtomic(_) => Err(Decline::Unserved {
+                why: "atomic hypercube adds partials across cubes and cannot fuse an output destination",
+            }),
+        }
+    }
+
+    pub fn launch_unbound_to<I: TileOperand, O: DestinationLaunch>(
+        &self,
+        tensors: &ReduceTensors<Geometry, Geometry>,
+        input: impl FnOnce(Unbound) -> <I::Arg as LaunchArg>::RuntimeArg,
+        output: impl FnOnce(Unbound) -> O::Operand,
+    ) -> Result<(), Decline> {
+        match &self.dispatch {
+            ReduceCandidateLauncherDispatch::UnitDirect(candidate) => {
+                candidate.launch_unbound_to::<I, O>(tensors, input, output)
+            }
+            ReduceCandidateLauncherDispatch::PlaneShuffle(candidate) => {
+                candidate.launch_unbound_to::<I, O>(tensors, input, output)
+            }
+            ReduceCandidateLauncherDispatch::CubeStaged(candidate) => {
+                candidate.launch_unbound_to::<I, O>(tensors, input, output)
+            }
+            ReduceCandidateLauncherDispatch::HypercubeLastArrival(candidate) => {
+                candidate.launch_unbound_to::<I, O>(tensors, input, output)
+            }
+            ReduceCandidateLauncherDispatch::HypercubeAtomic(_) => Err(Decline::Unserved {
+                why: "atomic hypercube adds partials across cubes and cannot fuse an output destination",
+            }),
         }
     }
 

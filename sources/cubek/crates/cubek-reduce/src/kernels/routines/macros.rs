@@ -25,19 +25,23 @@ macro_rules! reduce_kernel {
             Idx: Numeric,
             N: Size,
             K: Size,
+            OutV: Size,
             F: ReduceCarrierFamily,
             I: TileOperand,
+            O: cubecl::tile::launch::Destination,
         >(
             input: &I::Arg,
-            out: &mut TileTensor<'_>,
+            out: &mut O::Arg<Out>,
             indices: ComptimeOption<&mut TileTensor<'static>>,
             $($operands)*
             $partitioning: Partitioning,
             #[comptime] $microkernel: $microkernel_type,
             #[define(In, Acc, Out, Idx)] _elements: [ElemType; 4],
         ) {
+            #[allow(unused_imports)]
+            use cubecl::tile::launch::{ServedDestination as _, ServedDestinationExpand as _};
             let $x = I::tile::<In>(input, &$partitioning);
-            let $o = out.tile_mut(&$partitioning);
+            let $o = O::serve::<Out, OutV>(out, &$partitioning).tile();
             let $i: ComptimeOption<Tile> =
                 indices.map(|indices| indices.tile_mut(&$partitioning));
             $($before)*
@@ -52,7 +56,7 @@ macro_rules! reduce_kernel {
 /// the operands `$binding` holds and the `$operand`s it takes beside them.
 macro_rules! launch_reduce_kernel {
     (
-        $kernel:ident::<$family:ident, $input:ident>,
+        $kernel:ident::<$family:ident, $input:ident, $output:ident>,
         $problem:expr, $client:expr, $launcher:expr, $binding:expr, $blueprint:expr, $grid:expr
         $(, $operand:expr)* $(,)?
     ) => {
@@ -62,12 +66,13 @@ macro_rules! launch_reduce_kernel {
         // counted. What a kernel does with the operands it takes beside these is stated where it is
         // launched.
         unsafe {
-            $kernel::launch_unchecked::<$family, $input>(
+            $kernel::launch_unchecked::<$family, $input, $output>(
                 $client,
                 $grid.launch.cube_count,
                 $grid.launch.cube_dim,
                 $blueprint.lane_count,
                 $problem.operation.written_per_row(),
+                $problem.box_row_count_at_lane_count($blueprint.lane_count),
                 $binding.input,
                 $binding.out,
                 $binding.indices.map(Bound::arg).into(),

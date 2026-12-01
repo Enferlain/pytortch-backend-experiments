@@ -30,10 +30,10 @@ pub const UNBOUND_LINES_NARROWER: Decline = Decline::Unserved {
 /// Both are read where they lie, at their own strides: each binds its axes onto the problem's
 /// dimensions, so a reduction along any axis of a tensor of any rank binds without a copy.
 #[derive(Clone)]
-pub struct ReduceTensors<In = TensorBinding> {
+pub struct ReduceTensors<In = TensorBinding, Out = TensorBinding> {
     client: Client,
     input: In,
-    out: TensorBinding,
+    out: Out,
     /// The indices written beside the values, of `out`'s shape at their own strides, where they
     /// are.
     indices: Option<TensorBinding>,
@@ -42,7 +42,7 @@ pub struct ReduceTensors<In = TensorBinding> {
     problem: ReduceRoutineProblem,
 }
 
-impl<In> core::fmt::Debug for ReduceTensors<In> {
+impl<In, Out> core::fmt::Debug for ReduceTensors<In, Out> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         fmt_problem(&self.problem, f)
     }
@@ -58,7 +58,7 @@ fn fmt_problem(
         .finish_non_exhaustive()
 }
 
-impl<In> ReduceTensors<In> {
+impl<In, Out> ReduceTensors<In, Out> {
     pub fn problem(&self) -> &ReduceRoutineProblem {
         &self.problem
     }
@@ -68,7 +68,7 @@ impl<In> ReduceTensors<In> {
     }
 }
 
-impl<In> ReduceTensors<In> {
+impl<In> ReduceTensors<In, TensorBinding> {
     /// The launcher `blueprint` launches on `grid` through, and the output bound as it states it.
     ///
     /// # Errors
@@ -83,7 +83,7 @@ impl<In> ReduceTensors<In> {
     }
 }
 
-impl<In: Clone> ReduceTensors<In> {
+impl<In: Clone, Out: Clone> ReduceTensors<In, Out> {
     /// These tensors with `workspace`, the last-arrival hypercube's scratch, which declines
     /// them without one.
     ///
@@ -287,6 +287,69 @@ impl ReduceTensors<Geometry> {
     }
 }
 
+impl ReduceTensors<Geometry, Geometry> {
+    /// `out = operation(input)` along dim `axis`, both input and output bound by the caller once
+    /// the launch is prepared: CubeK selects line widths from both geometries and hardware.
+    pub fn unbound_io(
+        client: &Client,
+        input: Geometry,
+        out: Geometry,
+        axis: usize,
+        operation: ReduceOperation,
+        elements: ReduceElements,
+    ) -> Self {
+        let problem = ReduceRoutineProblem::stated(&input, &out, axis, operation, elements);
+        Self {
+            client: client.clone(),
+            input,
+            out,
+            indices: None,
+            workspace: None,
+            problem,
+        }
+    }
+
+    pub(crate) fn bind<M>(
+        &self,
+        blueprint: &ReduceBlueprint<M>,
+        grid: &Grid,
+    ) -> Result<(Launcher, ReduceBinding<Unbound, Unbound>), Decline> {
+        ReduceBinding::unbound_io(self, blueprint, grid)
+    }
+}
+
+impl ReduceTensors<TensorBinding, Geometry> {
+    /// `out = operation(input)` along dim `axis`, with a stored input buffer and an output
+    /// destination bound by the caller once the launch is prepared.
+    pub fn unbound_out(
+        client: &Client,
+        input: TensorBinding,
+        out: Geometry,
+        axis: usize,
+        operation: ReduceOperation,
+        elements: ReduceElements,
+    ) -> Self {
+        let problem =
+            ReduceRoutineProblem::stated(&Geometry::from(&input), &out, axis, operation, elements);
+        Self {
+            client: client.clone(),
+            input,
+            out,
+            indices: None,
+            workspace: None,
+            problem,
+        }
+    }
+
+    pub(crate) fn bind<M>(
+        &self,
+        blueprint: &ReduceBlueprint<M>,
+        grid: &Grid,
+    ) -> Result<(Launcher, ReduceBinding<Bound, Unbound>), Decline> {
+        ReduceBinding::unbound_out(self, blueprint, grid)
+    }
+}
+
 impl ReduceTensors<TensorBinding> {
     /// Both operands bound as `blueprint` states them, on `grid`, and the launcher they were bound
     /// through.
@@ -429,6 +492,76 @@ impl ReduceBinding<Unbound, Bound> {
         };
         Ok((launcher, binding))
     }
+}
+
+impl ReduceBinding<Bound, Unbound> {
+    fn unbound_out<M>(
+        tensors: &ReduceTensors<TensorBinding, Geometry>,
+        blueprint: &ReduceBlueprint<M>,
+        grid: &Grid,
+    ) -> Result<(Launcher, Self), Decline> {
+        let problem = &tensors.problem;
+        let launcher = launcher_of(&tensors.client, problem, blueprint, grid)?;
+        let out = output_unbound(&launcher, &tensors.out, problem, blueprint)?;
+        let (input, dimensions) = problem.labelled(tensors.input.clone(), REDUCED);
+        let input = launcher
+            .arg(input, problem.elements.input)
+            .dimensions(&dimensions)
+            .boundary(problem.input_boundary())
+            .vectorize(blueprint.lane_count)
+            .build()
+            .or_broken(ADMITTED_PLAN_RUNS)?;
+        let binding = ReduceBinding {
+            input,
+            out,
+            indices: None,
+            workspace: tensors.workspace.clone(),
+        };
+        Ok((launcher, binding))
+    }
+}
+
+impl ReduceBinding<Unbound, Unbound> {
+    fn unbound_io<M>(
+        tensors: &ReduceTensors<Geometry, Geometry>,
+        blueprint: &ReduceBlueprint<M>,
+        grid: &Grid,
+    ) -> Result<(Launcher, Self), Decline> {
+        let problem = &tensors.problem;
+        let launcher = launcher_of(&tensors.client, problem, blueprint, grid)?;
+        let out = output_unbound(&launcher, &tensors.out, problem, blueprint)?;
+        let (input, dimensions) = problem.labelled_geometry(&tensors.input, REDUCED);
+        let input = launcher
+            .unbound(&input)
+            .dimensions(&dimensions)
+            .boundary(problem.input_boundary())
+            .vectorize(blueprint.lane_count)
+            .build_spec()
+            .or_broken(ADMITTED_PLAN_RUNS)?;
+        let binding = ReduceBinding {
+            input,
+            out,
+            indices: None,
+            workspace: tensors.workspace.clone(),
+        };
+        Ok((launcher, binding))
+    }
+}
+
+/// `out`, an unbound output geometry, derived as an [`Unbound`] spec at the output's lanes.
+fn output_unbound<M>(
+    launcher: &Launcher,
+    out: &Geometry,
+    problem: &ReduceRoutineProblem,
+    blueprint: &ReduceBlueprint<M>,
+) -> Result<Unbound, Decline> {
+    let (out, dimensions) = problem.labelled_geometry(out, SLOTS);
+    launcher
+        .unbound(&out)
+        .dimensions(&dimensions)
+        .vectorize(problem.box_row_count_at_lane_count(blueprint.lane_count))
+        .build_spec()
+        .or_broken(ADMITTED_PLAN_RUNS)
 }
 
 /// The launcher `grid` builds for `problem` placed by `blueprint`, over the extents its partitioning

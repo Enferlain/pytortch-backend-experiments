@@ -206,6 +206,15 @@ impl ReduceRoutineProblem {
             partials: None,
         }
     }
+
+    /// This problem with unbounded scratch assumed, for querying candidate applicability and
+    /// estimates before allocating a workspace.
+    pub fn with_unbounded_scratch(&self) -> Self {
+        Self {
+            partials: Some(ReducePartials::UNBOUNDED),
+            ..self.clone()
+        }
+    }
 }
 
 impl ReduceRoutineProblem {

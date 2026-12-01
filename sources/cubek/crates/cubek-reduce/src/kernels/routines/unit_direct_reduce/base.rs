@@ -1,13 +1,13 @@
 use super::kernel::unit_direct_reduce_kernel;
 use crate::kernels::{
-    ReduceBinding, ReduceBlueprint, ReduceRoutine, ReduceRoutineProblem, each_microkernel_with,
-    estimated_work, unit_launch,
+    ReduceBinding, ReduceBlueprint, ReduceRoutine, ReduceRoutineProblem, StoredTileDestination,
+    each_microkernel_with, estimated_work, unit_launch,
 };
 use cubecl::client::Client;
 use cubecl::prelude::LaunchArg;
 use cubecl::tile::Launcher;
 use cubecl::tile::TileTensorLaunch;
-use cubecl::tile::launch::{Bound, Decline, TileOperand, Vectorization};
+use cubecl::tile::launch::{Bound, Decline, DestinationLaunch, TileOperand, Vectorization};
 use cubek_microkernel::reduce::unit::{
     UnitDirectReduceMicrokernel, UnitDirectReduceMicrokernelSettings,
 };
@@ -114,18 +114,32 @@ impl ReduceRoutine<UnitDirectReduceMicrokernel> for UnitDirectReduceRoutine {
         blueprint: UnitDirectReduceBlueprint,
         grid: Grid,
     ) -> Result<(), Decline> {
+        Self::dispatch_to::<F, I, StoredTileDestination>(
+            problem, client, launcher, binding, blueprint, grid,
+        )
+    }
+
+    fn dispatch_to<F: ReduceCarrierFamily, I: TileOperand, O: DestinationLaunch>(
+        problem: &ReduceRoutineProblem,
+        client: &Client,
+        launcher: &Launcher,
+        binding: ReduceBinding<<I::Arg as LaunchArg>::RuntimeArg, O::Operand>,
+        blueprint: UnitDirectReduceBlueprint,
+        grid: Grid,
+    ) -> Result<(), Decline> {
         // SAFETY: every operand is bound through the launcher, which masks the reads and writes
         // of a tile the problem's edge cuts short, and the kernel indexes no buffer but through
         // its tiles; it holds no shared memory.
         unsafe {
-            unit_direct_reduce_kernel::launch_unchecked::<F, I>(
+            unit_direct_reduce_kernel::launch_unchecked::<F, I, O>(
                 client,
                 grid.launch.cube_count,
                 grid.launch.cube_dim,
                 blueprint.lane_count,
                 problem.operation.written_per_row(),
+                problem.box_row_count_at_lane_count(blueprint.lane_count),
                 binding.input,
-                binding.out,
+                O::arg::<unit_direct_reduce_kernel::Out>(binding.out),
                 binding.indices.map(Bound::arg).into(),
                 launcher.partitioning_arg(),
                 blueprint.microkernel,
