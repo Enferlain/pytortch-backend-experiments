@@ -247,6 +247,15 @@ is tracked on bead `17v`.
 - **Full plain `row_sum` reference corpus (`stage3-band-plain-full40-3080.json`):** **40/40 PASS**
   across the complete `welford_reference` `row_sum` corpus (`float32`, `float16`, `bfloat16`; normal
   and offset data; `64×31` selects `planes=4`, all `≥ 2048` select `planes=16`, all `bridge_launches > 0`).
+  Verified the 5 FP16 `offset` cases that report `mean_ratio: NaN` (`2048×8192`, `4096×2048`,
+  `2048×4099`, `300×4096`, `7×2049`): true fp64 row sums (`2.05×10⁶–8.19×10⁶`) overflow IEEE-754
+  float16 max (`65504`), and live GPU output inspection confirms **100% exact nonfinite
+  classification match** between Triton and CubeK (`pos_inf` on every row: `4096/4096`, `8192/8192`,
+  `4096/4096`, `2400/2400`, `56/56`; `0` `neg_inf`, `0` `nan`, `0` `finite`; while `64×31` stays
+  finite at `31016.5` and matches `512/512`). Follow-up filed on bead `86c` for shared
+  qualification infrastructure (`welford_band` / `stage3_qualify`) to verify exact nonfinite
+  sign/kind instead of conflating both-nonfinite errors as ties and to emit strict JSON without
+  `NaN`/`Infinity`.
 - **All four routine families & selection boundaries (`stage3-band-families-3080.json`,
   `stage3-timing-families-3080-post.json`, `stage3-timing-hypercube-3080.json`):**
   - Initial 4-family sweep exposed two real CubeK deficiencies: (1) `UnitDirectReduceMicrokernel`

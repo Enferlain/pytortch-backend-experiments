@@ -104,6 +104,27 @@ be investigated or reported later (any one can be exported with `git format-patc
 - **CubeCL's autotuner times single launches with CUDA events**, so microsecond kernels read
   50-80 us and its picks change between runs on this machine (docs/research/zah.11). Not changed
   yet.
+- **`cubecl-cpp` `plane_reduce` polyfill reads inactive lanes on non-power-of-two partial warps**
+  (observed at CubeCL `51e73bf4` under `cuda-cpp`; `cubecl-core/src/frontend/polyfills.rs:597-606`
+  and `cubecl-cpp/src/cuda/plane.rs:31-35`): `while offset < plane_dim_checked()` runs
+  `__shfl_xor_sync(__activemask(), acc, offset)` with `offset` stepping through `1, 2, 4, 8, 16`.
+  On a 17-thread partial warp (`CUBE_DIM = 17`), lane 16 shuffles with inactive lane 17 at
+  `offset = 1`, picking up `0` and corrupting `Max all -inf` to `0` at `offset = 16` (full 32-lane
+  warps pass all 9 NaN/inf/-0 cases). Repro:
+  `cargo test --manifest-path sources/cubecl/Cargo.toml -p cubecl-tile --features "cubecl/cuda,cubecl/cuda-cpp" --test lib -- tile::monoid::a_plane_keeps_nan_whole_or_partly_launched`
+  (`Max all -inf over 17 units: got 0, want -inf`). Not changed here (our kernels always launch
+  multiples of 32 threads); tracked on bead `064`.
+- **CubeK `cubek-reduce` `setting_launcher.rs` unit test fails to compile** (observed at CubeK
+  `dcda23c6`; `sources/cubek/crates/cubek-reduce/src/kernels/setting_launcher.rs:183-226`): missing
+  `use crate::kernels::ReduceKey;` and stale `.prepared(&key)` method calls break
+  `cargo test --manifest-path sources/cubek/Cargo.toml -p cubek-reduce --lib`. Not changed here
+  (integration tests `--test lib` compile and pass 835/835).
+- **CubeK `dcda23c6` tile-stack reduction & `select.rs` accuracy/performance gaps**: sequential
+  `Monoid::reduce`, `merged_partials`, `UnitDirectReduceMicrokernel`, and serial `UNIT_POS == 0`
+  `HypercubeLastArrival` merges; 16-plane register spill in `across_planes`; `PLANE_COUNTS` capped
+  at 8 (256 units); unbounded `unit_keeps_up` on `BATCH`; missing `plane_keeps_up`; and `keyed()`
+  power-of-4 bucket distortion on `preferred_cube_staged` and hypercube thresholds. Fixed locally
+  here (see `## Stage 3 qualification fixes` below).
 
 ## Upstream audit (2026-11-30)
 
