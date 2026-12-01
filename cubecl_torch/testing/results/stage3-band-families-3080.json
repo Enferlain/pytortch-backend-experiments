@@ -1,0 +1,1115 @@
+{
+  "gpu": "3080",
+  "device": "NVIDIA GeForce RTX 3080",
+  "kind": "family_row_sum",
+  "cases": {
+    "family-float32-131072x32-normal": {
+      "shape": [
+        131072,
+        32
+      ],
+      "dtype": "float32",
+      "split_reductions": true,
+      "dist": "normal",
+      "rows_compared": 262144,
+      "executed_candidates": [
+        "unit-direct-reduce lane_slots=32 planes=4"
+      ],
+      "bridge_launches": 2,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 1.0037,
+      "cubecl_mean": 2.6455449652143526e-07,
+      "triton_mean": 2.635830179237818e-07,
+      "wins": 85134,
+      "losses": 85768,
+      "ties": 91242,
+      "nonfinite": 0,
+      "p": 0.06286063796912743,
+      "p_mean": 0.041119522179255706
+    },
+    "family-float32-131072x32-offset": {
+      "shape": [
+        131072,
+        32
+      ],
+      "dtype": "float32",
+      "split_reductions": true,
+      "dist": "offset",
+      "rows_compared": 262144,
+      "executed_candidates": [
+        "unit-direct-reduce lane_slots=32 planes=4"
+      ],
+      "bridge_launches": 2,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 1.0007,
+      "cubecl_mean": 8.911514305509627e-05,
+      "triton_mean": 8.905198774300516e-05,
+      "wins": 37877,
+      "losses": 38003,
+      "ties": 186264,
+      "nonfinite": 0,
+      "p": 0.32499335599240314,
+      "p_mean": 0.3301349949638322
+    },
+    "family-float32-8192x64-normal": {
+      "shape": [
+        8192,
+        64
+      ],
+      "dtype": "float32",
+      "split_reductions": true,
+      "dist": "normal",
+      "rows_compared": 16384,
+      "executed_candidates": [
+        "unit-direct-reduce lane_slots=32 planes=4"
+      ],
+      "bridge_launches": 2,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 0.9975,
+      "cubecl_mean": 4.1035382432330625e-07,
+      "triton_mean": 4.1140043398335546e-07,
+      "wins": 5560,
+      "losses": 5637,
+      "ties": 5187,
+      "nonfinite": 0,
+      "p": 0.23630894131052338,
+      "p_mean": 0.6179195704295617
+    },
+    "family-float32-8192x64-offset": {
+      "shape": [
+        8192,
+        64
+      ],
+      "dtype": "float32",
+      "split_reductions": true,
+      "dist": "offset",
+      "rows_compared": 16384,
+      "executed_candidates": [
+        "unit-direct-reduce lane_slots=32 planes=4"
+      ],
+      "bridge_launches": 2,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 1.0086,
+      "cubecl_mean": 0.00017933314666152,
+      "triton_mean": 0.00017780950292944908,
+      "wins": 2376,
+      "losses": 2435,
+      "ties": 11573,
+      "nonfinite": 0,
+      "p": 0.20152234333998584,
+      "p_mean": 0.09157193815176042
+    },
+    "family-bfloat16-131072x32-normal": {
+      "shape": [
+        131072,
+        32
+      ],
+      "dtype": "bfloat16",
+      "split_reductions": true,
+      "dist": "normal",
+      "rows_compared": 262144,
+      "executed_candidates": [
+        "unit-direct-reduce lane_slots=32 planes=4"
+      ],
+      "bridge_launches": 2,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 1.0,
+      "cubecl_mean": 0.006351258252017544,
+      "triton_mean": 0.006351258252017544,
+      "wins": 0,
+      "losses": 0,
+      "ties": 262144,
+      "nonfinite": 0,
+      "p": 1.0,
+      "p_mean": 1.0
+    },
+    "family-bfloat16-131072x32-offset": {
+      "shape": [
+        131072,
+        32
+      ],
+      "dtype": "bfloat16",
+      "split_reductions": true,
+      "dist": "offset",
+      "rows_compared": 262144,
+      "executed_candidates": [
+        "unit-direct-reduce lane_slots=32 planes=4"
+      ],
+      "bridge_launches": 2,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 1.0,
+      "cubecl_mean": 3.733509063720703,
+      "triton_mean": 3.733509063720703,
+      "wins": 0,
+      "losses": 0,
+      "ties": 262144,
+      "nonfinite": 0,
+      "p": 1.0,
+      "p_mean": 1.0
+    },
+    "family-float32-4096x128-normal": {
+      "shape": [
+        4096,
+        128
+      ],
+      "dtype": "float32",
+      "split_reductions": true,
+      "dist": "normal",
+      "rows_compared": 8192,
+      "executed_candidates": [
+        "plane-shuffle-reduce lane_slots=32 planes=4"
+      ],
+      "bridge_launches": 2,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 0.9865,
+      "cubecl_mean": 6.315531660694429e-07,
+      "triton_mean": 6.401850018711297e-07,
+      "wins": 2687,
+      "losses": 2651,
+      "ties": 2854,
+      "nonfinite": 0,
+      "p": 0.6937176685268687,
+      "p_mean": 0.8844512982190136
+    },
+    "family-float32-4096x128-offset": {
+      "shape": [
+        4096,
+        128
+      ],
+      "dtype": "float32",
+      "split_reductions": true,
+      "dist": "offset",
+      "rows_compared": 8192,
+      "executed_candidates": [
+        "plane-shuffle-reduce lane_slots=32 planes=4"
+      ],
+      "bridge_launches": 2,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 0.9824,
+      "cubecl_mean": 0.00035699736326932907,
+      "triton_mean": 0.0003634067252278328,
+      "wins": 1260,
+      "losses": 1138,
+      "ties": 5794,
+      "nonfinite": 0,
+      "p": 0.9940015856905994,
+      "p_mean": 0.9742169704583996
+    },
+    "family-float32-4096x256-normal": {
+      "shape": [
+        4096,
+        256
+      ],
+      "dtype": "float32",
+      "split_reductions": true,
+      "dist": "normal",
+      "rows_compared": 8192,
+      "executed_candidates": [
+        "plane-shuffle-reduce lane_slots=32 planes=4"
+      ],
+      "bridge_launches": 2,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 1.0241,
+      "cubecl_mean": 9.7467691246092e-07,
+      "triton_mean": 9.517149528980029e-07,
+      "wins": 2927,
+      "losses": 3041,
+      "ties": 2224,
+      "nonfinite": 0,
+      "p": 0.07176751245707987,
+      "p_mean": 0.022677744728038983
+    },
+    "family-float32-4096x256-offset": {
+      "shape": [
+        4096,
+        256
+      ],
+      "dtype": "float32",
+      "split_reductions": true,
+      "dist": "offset",
+      "rows_compared": 8192,
+      "executed_candidates": [
+        "plane-shuffle-reduce lane_slots=32 planes=4"
+      ],
+      "bridge_launches": 2,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 0.9994,
+      "cubecl_mean": 0.0007141567766666412,
+      "triton_mean": 0.0007145516574382782,
+      "wins": 1252,
+      "losses": 1255,
+      "ties": 5685,
+      "nonfinite": 0,
+      "p": 0.4840693680370542,
+      "p_mean": 0.5238600034258957
+    },
+    "family-float32-16384x31-normal": {
+      "shape": [
+        16384,
+        31
+      ],
+      "dtype": "float32",
+      "split_reductions": true,
+      "dist": "normal",
+      "rows_compared": 32768,
+      "executed_candidates": [
+        "plane-shuffle-reduce lane_slots=32 planes=4"
+      ],
+      "bridge_launches": 2,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 0.9997,
+      "cubecl_mean": 2.57749873951163e-07,
+      "triton_mean": 2.578306330033864e-07,
+      "wins": 10773,
+      "losses": 10709,
+      "ties": 11286,
+      "nonfinite": 0,
+      "p": 0.6712909333880718,
+      "p_mean": 0.5205114875663258
+    },
+    "family-float32-16384x31-offset": {
+      "shape": [
+        16384,
+        31
+      ],
+      "dtype": "float32",
+      "split_reductions": true,
+      "dist": "offset",
+      "rows_compared": 32768,
+      "executed_candidates": [
+        "plane-shuffle-reduce lane_slots=32 planes=4"
+      ],
+      "bridge_launches": 2,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 0.9923,
+      "cubecl_mean": 8.894829079508781e-05,
+      "triton_mean": 8.963886648416519e-05,
+      "wins": 4781,
+      "losses": 4670,
+      "ties": 23317,
+      "nonfinite": 0,
+      "p": 0.8753546768962363,
+      "p_mean": 0.9550795656099342
+    },
+    "family-bfloat16-4096x256-normal": {
+      "shape": [
+        4096,
+        256
+      ],
+      "dtype": "bfloat16",
+      "split_reductions": true,
+      "dist": "normal",
+      "rows_compared": 8192,
+      "executed_candidates": [
+        "plane-shuffle-reduce lane_slots=32 planes=4"
+      ],
+      "bridge_launches": 2,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 1.0,
+      "cubecl_mean": 0.017956644555624734,
+      "triton_mean": 0.017956644555624734,
+      "wins": 0,
+      "losses": 0,
+      "ties": 8192,
+      "nonfinite": 0,
+      "p": 1.0,
+      "p_mean": 1.0
+    },
+    "family-bfloat16-4096x256-offset": {
+      "shape": [
+        4096,
+        256
+      ],
+      "dtype": "bfloat16",
+      "split_reductions": true,
+      "dist": "offset",
+      "rows_compared": 8192,
+      "executed_candidates": [
+        "plane-shuffle-reduce lane_slots=32 planes=4"
+      ],
+      "bridge_launches": 2,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 1.0,
+      "cubecl_mean": 12.73992919921875,
+      "triton_mean": 12.73992919921875,
+      "wins": 0,
+      "losses": 0,
+      "ties": 8192,
+      "nonfinite": 0,
+      "p": 1.0,
+      "p_mean": 1.0
+    },
+    "family-float32-64x63-normal": {
+      "shape": [
+        64,
+        63
+      ],
+      "dtype": "float32",
+      "split_reductions": true,
+      "dist": "normal",
+      "rows_compared": 512,
+      "executed_candidates": [
+        "cube-staged-reduce planes=4 lane_slots=32"
+      ],
+      "bridge_launches": 8,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 0.9704,
+      "cubecl_mean": 4.19889701674947e-07,
+      "triton_mean": 4.3270541993933875e-07,
+      "wins": 177,
+      "losses": 164,
+      "ties": 171,
+      "nonfinite": 0,
+      "p": 0.7757933477923095,
+      "p_mean": 0.7412660663798514
+    },
+    "family-float32-64x63-offset": {
+      "shape": [
+        64,
+        63
+      ],
+      "dtype": "float32",
+      "split_reductions": true,
+      "dist": "offset",
+      "rows_compared": 512,
+      "executed_candidates": [
+        "cube-staged-reduce planes=4 lane_slots=32"
+      ],
+      "bridge_launches": 8,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 0.9987,
+      "cubecl_mean": 0.00018730759620666504,
+      "triton_mean": 0.0001875460147857666,
+      "wins": 61,
+      "losses": 61,
+      "ties": 390,
+      "nonfinite": 0,
+      "p": 0.536044600197204,
+      "p_mean": 0.515803407395548
+    },
+    "family-float32-64x64-normal": {
+      "shape": [
+        64,
+        64
+      ],
+      "dtype": "float32",
+      "split_reductions": true,
+      "dist": "normal",
+      "rows_compared": 512,
+      "executed_candidates": [
+        "cube-staged-reduce planes=8 lane_slots=32"
+      ],
+      "bridge_launches": 8,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 0.9963,
+      "cubecl_mean": 4.0156051284157e-07,
+      "triton_mean": 4.0305043569333066e-07,
+      "wins": 161,
+      "losses": 149,
+      "ties": 202,
+      "nonfinite": 0,
+      "p": 0.7698215171071052,
+      "p_mean": 0.5337697249432374
+    },
+    "family-float32-64x64-offset": {
+      "shape": [
+        64,
+        64
+      ],
+      "dtype": "float32",
+      "split_reductions": true,
+      "dist": "offset",
+      "rows_compared": 512,
+      "executed_candidates": [
+        "cube-staged-reduce planes=8 lane_slots=32"
+      ],
+      "bridge_launches": 8,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 0.9433,
+      "cubecl_mean": 0.00017452239990234375,
+      "triton_mean": 0.0001850128173828125,
+      "wins": 88,
+      "losses": 75,
+      "ties": 349,
+      "nonfinite": 0,
+      "p": 0.8636080417449832,
+      "p_mean": 0.9338420489499429
+    },
+    "family-float32-300x2047-normal": {
+      "shape": [
+        300,
+        2047
+      ],
+      "dtype": "float32",
+      "split_reductions": true,
+      "dist": "normal",
+      "rows_compared": 2400,
+      "executed_candidates": [
+        "cube-staged-reduce planes=8 lane_slots=32"
+      ],
+      "bridge_launches": 8,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 1.006,
+      "cubecl_mean": 3.181700611113077e-06,
+      "triton_mean": 3.1627122870266553e-06,
+      "wins": 909,
+      "losses": 900,
+      "ties": 591,
+      "nonfinite": 0,
+      "p": 0.5929363672515934,
+      "p_mean": 0.39015877011650574
+    },
+    "family-float32-300x2047-offset": {
+      "shape": [
+        300,
+        2047
+      ],
+      "dtype": "float32",
+      "split_reductions": true,
+      "dist": "offset",
+      "rows_compared": 2400,
+      "executed_candidates": [
+        "cube-staged-reduce planes=8 lane_slots=32"
+      ],
+      "bridge_launches": 8,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 1.0235,
+      "cubecl_mean": 0.005887568791707357,
+      "triton_mean": 0.005752356847127279,
+      "wins": 348,
+      "losses": 372,
+      "ties": 1680,
+      "nonfinite": 0,
+      "p": 0.1956857257422196,
+      "p_mean": 0.08273996685857304
+    },
+    "family-float32-300x2048-normal": {
+      "shape": [
+        300,
+        2048
+      ],
+      "dtype": "float32",
+      "split_reductions": true,
+      "dist": "normal",
+      "rows_compared": 2400,
+      "executed_candidates": [
+        "cube-staged-reduce planes=16 lane_slots=32"
+      ],
+      "bridge_launches": 8,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 1.0041,
+      "cubecl_mean": 3.296135951747677e-06,
+      "triton_mean": 3.2826341756238738e-06,
+      "wins": 881,
+      "losses": 889,
+      "ties": 630,
+      "nonfinite": 0,
+      "p": 0.4339304048488854,
+      "p_mean": 0.4255512289189691
+    },
+    "family-float32-300x2048-offset": {
+      "shape": [
+        300,
+        2048
+      ],
+      "dtype": "float32",
+      "split_reductions": true,
+      "dist": "offset",
+      "rows_compared": 2400,
+      "executed_candidates": [
+        "cube-staged-reduce planes=16 lane_slots=32"
+      ],
+      "bridge_launches": 8,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 1.0018,
+      "cubecl_mean": 0.005945889155069987,
+      "triton_mean": 0.005935284296671549,
+      "wins": 373,
+      "losses": 412,
+      "ties": 1615,
+      "nonfinite": 0,
+      "p": 0.08748613994048492,
+      "p_mean": 0.4575804792996664
+    },
+    "family-float32-1x8192-normal": {
+      "shape": [
+        1,
+        8192
+      ],
+      "dtype": "float32",
+      "split_reductions": true,
+      "dist": "normal",
+      "rows_compared": 32,
+      "executed_candidates": [
+        "cube-staged-reduce planes=16 lane_slots=32"
+      ],
+      "bridge_launches": 32,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 1.061,
+      "cubecl_mean": 6.2089795420661176e-06,
+      "triton_mean": 5.8522163755014844e-06,
+      "wins": 10,
+      "losses": 13,
+      "ties": 9,
+      "nonfinite": 0,
+      "p": 0.3388197422027604,
+      "p_mean": 0.4018810089890992
+    },
+    "family-float32-1x8192-offset": {
+      "shape": [
+        1,
+        8192
+      ],
+      "dtype": "float32",
+      "split_reductions": true,
+      "dist": "offset",
+      "rows_compared": 32,
+      "executed_candidates": [
+        "cube-staged-reduce planes=16 lane_slots=32"
+      ],
+      "bridge_launches": 32,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 1.0917,
+      "cubecl_mean": 0.028411865234375,
+      "triton_mean": 0.02602529525756836,
+      "wins": 4,
+      "losses": 6,
+      "ties": 22,
+      "nonfinite": 0,
+      "p": 0.3769531249999992,
+      "p_mean": 0.2008045881785624
+    },
+    "family-float32-4x16384-normal": {
+      "shape": [
+        4,
+        16384
+      ],
+      "dtype": "float32",
+      "split_reductions": true,
+      "dist": "normal",
+      "rows_compared": 128,
+      "executed_candidates": [
+        "cube-staged-reduce planes=16 lane_slots=32",
+        "cube-staged-reduce planes=4 lane_slots=32"
+      ],
+      "bridge_launches": 64,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 0.9289,
+      "cubecl_mean": 1.078680191746173e-05,
+      "triton_mean": 1.1612592282439493e-05,
+      "wins": 42,
+      "losses": 50,
+      "ties": 36,
+      "nonfinite": 0,
+      "p": 0.2328537228865301,
+      "p_mean": 0.8104862788879089
+    },
+    "family-float32-4x16384-offset": {
+      "shape": [
+        4,
+        16384
+      ],
+      "dtype": "float32",
+      "split_reductions": true,
+      "dist": "offset",
+      "rows_compared": 128,
+      "executed_candidates": [
+        "cube-staged-reduce planes=16 lane_slots=32",
+        "cube-staged-reduce planes=4 lane_slots=32"
+      ],
+      "bridge_launches": 64,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 1.0859,
+      "cubecl_mean": 0.051843345165252686,
+      "triton_mean": 0.04774206876754761,
+      "wins": 16,
+      "losses": 21,
+      "ties": 91,
+      "nonfinite": 0,
+      "p": 0.2556878907926158,
+      "p_mean": 0.12218439854972898
+    },
+    "family-float32-4x32768-normal": {
+      "shape": [
+        4,
+        32768
+      ],
+      "dtype": "float32",
+      "split_reductions": true,
+      "dist": "normal",
+      "rows_compared": 128,
+      "executed_candidates": [
+        "cube-staged-reduce planes=16 lane_slots=32",
+        "cube-staged-reduce planes=4 lane_slots=32"
+      ],
+      "bridge_launches": 64,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 1.083,
+      "cubecl_mean": 1.6444041170959878e-05,
+      "triton_mean": 1.518405752909402e-05,
+      "wins": 54,
+      "losses": 50,
+      "ties": 24,
+      "nonfinite": 0,
+      "p": 0.6879282420776982,
+      "p_mean": 0.216272191425965
+    },
+    "family-float32-4x32768-offset": {
+      "shape": [
+        4,
+        32768
+      ],
+      "dtype": "float32",
+      "split_reductions": true,
+      "dist": "offset",
+      "rows_compared": 128,
+      "executed_candidates": [
+        "cube-staged-reduce planes=16 lane_slots=32",
+        "cube-staged-reduce planes=4 lane_slots=32"
+      ],
+      "bridge_launches": 64,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 0.9841,
+      "cubecl_mean": 0.08927035331726074,
+      "triton_mean": 0.09071063995361328,
+      "wins": 15,
+      "losses": 16,
+      "ties": 97,
+      "nonfinite": 0,
+      "p": 0.49999999999999795,
+      "p_mean": 0.5834341973580157
+    },
+    "family-float32-1x131072-normal": {
+      "shape": [
+        1,
+        131072
+      ],
+      "dtype": "float32",
+      "split_reductions": true,
+      "dist": "normal",
+      "rows_compared": 32,
+      "executed_candidates": [
+        "cube-staged-reduce planes=16 lane_slots=32",
+        "cube-staged-reduce planes=4 lane_slots=32"
+      ],
+      "bridge_launches": 64,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 0.8436,
+      "cubecl_mean": 2.895113358469814e-05,
+      "triton_mean": 3.4317802557026766e-05,
+      "wins": 14,
+      "losses": 11,
+      "ties": 7,
+      "nonfinite": 0,
+      "p": 0.7878218889236444,
+      "p_mean": 0.8109888850476024
+    },
+    "family-float32-1x131072-offset": {
+      "shape": [
+        1,
+        131072
+      ],
+      "dtype": "float32",
+      "split_reductions": true,
+      "dist": "offset",
+      "rows_compared": 32,
+      "executed_candidates": [
+        "cube-staged-reduce planes=16 lane_slots=32",
+        "cube-staged-reduce planes=4 lane_slots=32"
+      ],
+      "bridge_launches": 64,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 1.1782,
+      "cubecl_mean": 0.36556386947631836,
+      "triton_mean": 0.31028175354003906,
+      "wins": 4,
+      "losses": 9,
+      "ties": 19,
+      "nonfinite": 0,
+      "p": 0.13342285156250008,
+      "p_mean": 0.16626403457530087
+    },
+    "family-bfloat16-4x32768-normal": {
+      "shape": [
+        4,
+        32768
+      ],
+      "dtype": "bfloat16",
+      "split_reductions": true,
+      "dist": "normal",
+      "rows_compared": 128,
+      "executed_candidates": [
+        "cube-staged-reduce planes=16 lane_slots=32",
+        "cube-staged-reduce planes=4 lane_slots=32"
+      ],
+      "bridge_launches": 64,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 1.0,
+      "cubecl_mean": 0.1918166451214347,
+      "triton_mean": 0.1918166451214347,
+      "wins": 0,
+      "losses": 0,
+      "ties": 128,
+      "nonfinite": 0,
+      "p": 1.0,
+      "p_mean": 1.0
+    },
+    "family-bfloat16-4x32768-offset": {
+      "shape": [
+        4,
+        32768
+      ],
+      "dtype": "bfloat16",
+      "split_reductions": true,
+      "dist": "offset",
+      "rows_compared": 128,
+      "executed_candidates": [
+        "cube-staged-reduce planes=16 lane_slots=32",
+        "cube-staged-reduce planes=4 lane_slots=32"
+      ],
+      "bridge_launches": 64,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 1.0,
+      "cubecl_mean": 137.4921875,
+      "triton_mean": 137.4921875,
+      "wins": 0,
+      "losses": 0,
+      "ties": 128,
+      "nonfinite": 0,
+      "p": 1.0,
+      "p_mean": 1.0
+    },
+    "family-float32-1x32768-nosplit-normal": {
+      "shape": [
+        1,
+        32768
+      ],
+      "dtype": "float32",
+      "split_reductions": false,
+      "dist": "normal",
+      "rows_compared": 32,
+      "executed_candidates": [
+        "hypercube-last-arrival-reduce planes=4 lane_slots=32 unit_lines=2"
+      ],
+      "bridge_launches": 32,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 0.8711,
+      "cubecl_mean": 1.3548070992186467e-05,
+      "triton_mean": 1.5553291920156198e-05,
+      "wins": 15,
+      "losses": 11,
+      "ties": 6,
+      "nonfinite": 0,
+      "p": 0.8365302085876544,
+      "p_mean": 0.7445826885694289
+    },
+    "family-float32-1x32768-nosplit-offset": {
+      "shape": [
+        1,
+        32768
+      ],
+      "dtype": "float32",
+      "split_reductions": false,
+      "dist": "offset",
+      "rows_compared": 32,
+      "executed_candidates": [
+        "hypercube-last-arrival-reduce planes=4 lane_slots=32 unit_lines=2"
+      ],
+      "bridge_launches": 32,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 0.9027,
+      "cubecl_mean": 0.09024357795715332,
+      "triton_mean": 0.09997200965881348,
+      "wins": 7,
+      "losses": 6,
+      "ties": 19,
+      "nonfinite": 0,
+      "p": 0.7094726562499986,
+      "p_mean": 0.7509044498480172
+    },
+    "family-float32-1x65536-nosplit-normal": {
+      "shape": [
+        1,
+        65536
+      ],
+      "dtype": "float32",
+      "split_reductions": false,
+      "dist": "normal",
+      "rows_compared": 32,
+      "executed_candidates": [
+        "hypercube-last-arrival-reduce planes=4 lane_slots=32 unit_lines=2"
+      ],
+      "bridge_launches": 32,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 0.7519,
+      "cubecl_mean": 2.4731180360504368e-05,
+      "triton_mean": 3.289086725644097e-05,
+      "wins": 19,
+      "losses": 9,
+      "ties": 4,
+      "nonfinite": 0,
+      "p": 0.9821509309112948,
+      "p_mean": 0.9391917140193602
+    },
+    "family-float32-1x65536-nosplit-offset": {
+      "shape": [
+        1,
+        65536
+      ],
+      "dtype": "float32",
+      "split_reductions": false,
+      "dist": "offset",
+      "rows_compared": 32,
+      "executed_candidates": [
+        "hypercube-last-arrival-reduce planes=4 lane_slots=32 unit_lines=2"
+      ],
+      "bridge_launches": 32,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 1.1379,
+      "cubecl_mean": 0.18767046928405762,
+      "triton_mean": 0.164933443069458,
+      "wins": 3,
+      "losses": 8,
+      "ties": 21,
+      "nonfinite": 0,
+      "p": 0.1132812500000002,
+      "p_mean": 0.19150923287608418
+    },
+    "family-float32-4x65536-nosplit-normal": {
+      "shape": [
+        4,
+        65536
+      ],
+      "dtype": "float32",
+      "split_reductions": false,
+      "dist": "normal",
+      "rows_compared": 128,
+      "executed_candidates": [
+        "hypercube-last-arrival-reduce planes=4 lane_slots=32 unit_lines=2"
+      ],
+      "bridge_launches": 32,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 0.8212,
+      "cubecl_mean": 2.2433256174458904e-05,
+      "triton_mean": 2.7319060358799163e-05,
+      "wins": 68,
+      "losses": 38,
+      "ties": 22,
+      "nonfinite": 0,
+      "p": 0.998779995810378,
+      "p_mean": 0.9834532928883404
+    },
+    "family-float32-4x65536-nosplit-offset": {
+      "shape": [
+        4,
+        65536
+      ],
+      "dtype": "float32",
+      "split_reductions": false,
+      "dist": "offset",
+      "rows_compared": 128,
+      "executed_candidates": [
+        "hypercube-last-arrival-reduce planes=4 lane_slots=32 unit_lines=2"
+      ],
+      "bridge_launches": 32,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 1.0529,
+      "cubecl_mean": 0.19161534309387207,
+      "triton_mean": 0.18199193477630615,
+      "wins": 23,
+      "losses": 25,
+      "ties": 80,
+      "nonfinite": 0,
+      "p": 0.4427167486432538,
+      "p_mean": 0.24613871193671127
+    },
+    "family-float32-1x131072-nosplit-normal": {
+      "shape": [
+        1,
+        131072
+      ],
+      "dtype": "float32",
+      "split_reductions": false,
+      "dist": "normal",
+      "rows_compared": 32,
+      "executed_candidates": [
+        "hypercube-last-arrival-reduce planes=4 lane_slots=32 unit_lines=2"
+      ],
+      "bridge_launches": 32,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 0.7971,
+      "cubecl_mean": 3.9043775169389505e-05,
+      "triton_mean": 4.8981621342036874e-05,
+      "wins": 15,
+      "losses": 14,
+      "ties": 3,
+      "nonfinite": 0,
+      "p": 0.6444644480943617,
+      "p_mean": 0.8266499839983263
+    },
+    "family-float32-1x131072-nosplit-offset": {
+      "shape": [
+        1,
+        131072
+      ],
+      "dtype": "float32",
+      "split_reductions": false,
+      "dist": "offset",
+      "rows_compared": 32,
+      "executed_candidates": [
+        "hypercube-last-arrival-reduce planes=4 lane_slots=32 unit_lines=2"
+      ],
+      "bridge_launches": 32,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 1.0433,
+      "cubecl_mean": 0.35966014862060547,
+      "triton_mean": 0.3447427749633789,
+      "wins": 4,
+      "losses": 4,
+      "ties": 24,
+      "nonfinite": 0,
+      "p": 0.6367187499999992,
+      "p_mean": 0.28586715413668884
+    },
+    "family-bfloat16-1x65536-nosplit-normal": {
+      "shape": [
+        1,
+        65536
+      ],
+      "dtype": "bfloat16",
+      "split_reductions": false,
+      "dist": "normal",
+      "rows_compared": 32,
+      "executed_candidates": [
+        "hypercube-last-arrival-reduce planes=4 lane_slots=32 unit_lines=2"
+      ],
+      "bridge_launches": 32,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 1.0,
+      "cubecl_mean": 0.352144492440857,
+      "triton_mean": 0.352144492440857,
+      "wins": 0,
+      "losses": 0,
+      "ties": 32,
+      "nonfinite": 0,
+      "p": 1.0,
+      "p_mean": 1.0
+    },
+    "family-bfloat16-1x65536-nosplit-offset": {
+      "shape": [
+        1,
+        65536
+      ],
+      "dtype": "bfloat16",
+      "split_reductions": false,
+      "dist": "offset",
+      "rows_compared": 32,
+      "executed_candidates": [
+        "hypercube-last-arrival-reduce planes=4 lane_slots=32 unit_lines=2"
+      ],
+      "bridge_launches": 32,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 1.0,
+      "cubecl_mean": 206.734375,
+      "triton_mean": 206.734375,
+      "wins": 0,
+      "losses": 0,
+      "ties": 32,
+      "nonfinite": 0,
+      "p": 1.0,
+      "p_mean": 1.0
+    },
+    "family-bfloat16-4x65536-nosplit-normal": {
+      "shape": [
+        4,
+        65536
+      ],
+      "dtype": "bfloat16",
+      "split_reductions": false,
+      "dist": "normal",
+      "rows_compared": 128,
+      "executed_candidates": [
+        "hypercube-last-arrival-reduce planes=4 lane_slots=32 unit_lines=2"
+      ],
+      "bridge_launches": 32,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 1.0,
+      "cubecl_mean": 0.3102619969886291,
+      "triton_mean": 0.3102619969886291,
+      "wins": 0,
+      "losses": 0,
+      "ties": 128,
+      "nonfinite": 0,
+      "p": 1.0,
+      "p_mean": 1.0
+    },
+    "family-bfloat16-4x65536-nosplit-offset": {
+      "shape": [
+        4,
+        65536
+      ],
+      "dtype": "bfloat16",
+      "split_reductions": false,
+      "dist": "offset",
+      "rows_compared": 128,
+      "executed_candidates": [
+        "hypercube-last-arrival-reduce planes=4 lane_slots=32 unit_lines=2"
+      ],
+      "bridge_launches": 32,
+      "status": "pass",
+      "outside": false,
+      "mean_ratio": 1.0,
+      "cubecl_mean": 196.25,
+      "triton_mean": 196.25,
+      "wins": 0,
+      "losses": 0,
+      "ties": 128,
+      "nonfinite": 0,
+      "p": 1.0,
+      "p_mean": 1.0
+    }
+  }
+}

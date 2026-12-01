@@ -52,7 +52,8 @@ The reference graphs are the RMSNorm backward weight gradient:
 
 ## 6. Records
 
-- [x] 6.1 Update `docs/architecture.md`'s "Where we are" table with what the ecosystem path now covers and the measured result. Add bead notes on zah.11, close `zah.11.1`/`zah.7`/`zah.9`/`cie`, and record follow-on work (`reduce_broadcasted` for row kernels with a per-element pass, warm host dispatch on `17v`). Verify: the notes and beads exist (`bd show zah.11`).
+- [x] 6.1 Update `docs/architecture.md`'s "Where we are" table with what the ecosystem path now covers and the measured result. Update bead records: keep `zah.11` (cold first-call 2–3× Triton + non-sum/pointwise/reduce_broadcasted) and `17v` (warm host dispatch 2–4× Triton) explicitly open, and preserve candidate-level non-selected findings on `zah.7`/`zah.9`/`zah.11.1` (while `cie` stays closed as `tile_row_sum` is retired). Verify: `bd show zah.11 zah.7 zah.9 zah.11.1 17v`.
+- [x] 6.2 Final pre-merge qualification & reproducibility pass (`results/fused-reduction-bridge.md` §3.4): full 40/40 plain `welford_reference` corpus PASS (`stage3-band-plain-full40-3080.json`); 44/44 live 4-family sweep PASS (`stage3-band-families-3080.json`, incl. 12/12 live `HypercubeLastArrival` at `0.56–1.20×` Triton in `stage3-timing-hypercube-3080.json`) after pairwise oct-tree in `unit/base.rs` and `MIN_HYPERCUBE_EXTENT = 32_768` in `select.rs`; dynamic 4-family transition test; 9/9 varied non-RMSNorm fused prologue/epilogue pytest cases PASS (`0.59–1.15×` Triton on 7 benchmarked in `stage3-varied-fused-3080.json`); `stage3_qualify.py` reproducible `native_default` withdrawal and execution verification; 1,515/1,515 CubeK CUDA ecosystem tests (`680` microkernel + `835` reduce) PASS.
 
 ## Workflow follow-up
 

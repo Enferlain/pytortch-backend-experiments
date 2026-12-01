@@ -241,3 +241,66 @@ is tracked on bead `17v`.
     streams, PyTorch allocator accounting, repeated CUDA graph replay), `test_cubek_legality`
     generic layer & static/dynamic tests, `test_fused_reduce_selection` zero-tuning tests, and
     `test_dynamic_shape_cubek_rule_resolves_per_shape_without_cache_aliasing`.
+
+### 3.4 Pre-merge breadth, reproducibility, non-RMSNorm fusion, and ecosystem validation (2026-12-01)
+
+- **Full plain `row_sum` reference corpus (`stage3-band-plain-full40-3080.json`):** **40/40 PASS**
+  across the complete `welford_reference` `row_sum` corpus (`float32`, `float16`, `bfloat16`; normal
+  and offset data; `64×31` selects `planes=4`, all `≥ 2048` select `planes=16`, all `bridge_launches > 0`).
+- **All four routine families & selection boundaries (`stage3-band-families-3080.json`,
+  `stage3-timing-families-3080-post.json`, `stage3-timing-hypercube-3080.json`):**
+  - Initial 4-family sweep exposed two real CubeK deficiencies: (1) `UnitDirectReduceMicrokernel`
+    (`unit/base.rs`) failed float32 band (`131072×32` `1.11×`, `8192×64` `1.28×`) due to serial
+    per-line accumulation; adding pairwise oct-tree accumulation for single-slot non-indexed
+    `Values` carriers flipped all 4 float32 cases to **PASS** (`1.0037` / `1.0007` / `0.9975` /
+    `1.0086`) with no speed regression (`1.05–1.08×` Triton). (2) `MIN_HYPERCUBE_EXTENT = 8192`
+    double-split Inductor's 8192-wide split stages and paid `~2.05 µs` workspace zeroing; raising
+    `MIN_HYPERCUBE_EXTENT` to the measured crossover `32_768` dropped split long shapes
+    (`4×16384`, `1×65536`, `4×32768`, `16×16384`, `bf16 4×32768`, `bf16 1×131072`) by ~30% to
+    **`1.00–1.03×` Triton**.
+  - Final 4-family accuracy band (`stage3-band-families-3080.json`, spying actual executed
+    `executed_candidates`): **44/44 PASS** across every live executed routine family —
+    `unit-direct-reduce` (**6/6**), `plane-shuffle-reduce` (**8/8**), single-stage
+    `cube-staged-reduce` `planes=4/8/16` boundaries (**10/10**), Inductor 2-stage
+    `split:cube-staged-reduce+cube-staged-reduce` (**8/8**), and live `hypercube-last-arrival-reduce`
+    under `split_reductions=False` (**12/12**, e.g. `1×131072-nosplit-normal` `0.7971×` Triton error).
+  - Final 4-family timing (RTX 3080, verified execution, zero `execution_mismatch`):
+    - `stage3-timing-families-3080-post.json` (13 default `split_reductions=True` shapes):
+      `UnitDirect` `1.05–1.08×` (`8192×64` `0.97×` complete-device), `PlaneShuffle` (`4096×256`)
+      `1.02×`, Inductor split long shapes `1.00–1.03×`, single-block `1×8192` `1.21×` (`3.94` vs
+      `3.26 µs`, beating `native_default` `4.61 µs`).
+    - `stage3-timing-hypercube-3080.json` (6 live `HypercubeLastArrival` `-nosplit` shapes,
+      including `~2.05 µs` workspace zeroing): `f32 1×32768` `1.16×` (`1.12×` comp), `f32 1×65536`
+      **`0.84×` (`0.72×` comp)**, `f32 4×65536` **`0.97×` (`0.78×` comp)**, `f32 1×131072`
+      **`0.56×` (`0.43×` comp)**, `bf16 1×65536` `1.13×` (`1.09×` comp), `bf16 4×65536` `1.20×`
+      (`1.15×` comp).
+- **Dynamic-shape 4-family transitions:** `test_dynamic_shape_cubek_rule_resolves_per_shape_without_cache_aliasing`
+  exercises ONE dynamic `AutotunedKernel` transitioning live across `CubeStaged (planes=4)` →
+  `CubeStaged (planes=8)` → `CubeStaged (planes=16)` → `PlaneShuffle` → `UnitDirect` →
+  `HypercubeLastArrival` → `CubeStaged (planes=4)` plus unaligned native fallback.
+- **Varied non-RMSNorm fused prologues & epilogues (`stage3-varied-fused-3080.json` +
+  `test_varied_non_rmsnorm_fused_prologues_and_epilogues`):** **9/9** varied non-RMSNorm fused
+  patterns permanently covered in pytest (3-input affine, MSE col-split, SiLU prologue, row+col
+  broadcast prologue + scale/bias/bf16 cast epilogue, `rsqrt` epilogue, 3D middle-axis, 3D
+  multi-axis split, mixed bf16+f32, odd-shape `67×1027`). The 7 workloads benchmarked against live
+  Triton on RTX 3080 (`stage3-varied-fused-3080.json`) achieved **`0.59–1.15×` Triton**
+  (`silu_mul_row_f32` `0.59×`, `affine_3in_row_f32` `1.03×`, `mse_col_split_f32` `1.04×`,
+  `3d_mid_axis_f32` `1.05×`, `3d_multi_axis_f32` `1.07×`, `rsqrt_epilogue_f32` `1.14×`,
+  `bcast_pro_epi_cast_bf16` `1.15×`; `err_ratio` `0.57–1.04`).
+- **Reproducible timing harness (`stage3_qualify.py`):** `native_default` explicitly withdraws
+  `legality.cubek_candidates` (`__native_only__`); `ncu` workers verify `bridge_launches`,
+  `chosen_stages`, and non-empty `launches` (failing with `execution_mismatch` if `__EXEC_META__`
+  is missing or misrouted), while CUPTI workers verify `bridge_launches`, `chosen_stages`, and
+  observed `cuda_kernel_names`.
+- **Ecosystem non-Sum CUDA tests (`cuda-cpp`):** `cubek-microkernel` reduce **680/680 PASS**,
+  `cubek-reduce` integration **835/835 PASS** (`Sum`, `Mean`, `IntMean`, `Prod`, `Max`/`Min`/`NaN`,
+  `MaxAbs`, `Any`/`All`, `ArgMax`/`ArgMin`, `TopK`/`ArgTopK`, strided/matrix/empty outputs);
+  `cubecl-tile` **68/69 PASS** (1 pre-existing upstream `cuda-cpp` partial-warp 17-thread polyfill
+  issue in `a_plane_keeps_nan_whole_or_partly_launched`).
+- **Explicitly open follow-on beads:**
+  - Candidate-level gaps (outside selected `cubek_rule`): `zah.7` (non-selected float32 accuracy on
+    long rows; atomic fp32 held out), `zah.9` (`N=1` odd-extent scalar loads, `1×8192` single-block,
+    `HypercubeLastArrival` ~2 µs workspace zeroing), `zah.11.1` (non-selected fused `BATCH` accuracy).
+  - Compilation & host overhead vs Triton: `zah.11` (cold first-call `1.2–1.9 s` vs Triton `0.58–0.74 s`,
+    plus non-sum/pointwise/broadcasted-row kernels) and `17v` (warm host dispatch `260–585 µs` vs
+    Triton `93–186 µs`).

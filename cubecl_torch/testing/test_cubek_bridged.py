@@ -316,18 +316,28 @@ def spy(*args, **kw):
     return orig_sum(*args, **kw)
 bridge.sum_rows_unchecked = spy
 
-# One single dynamic AutotunedKernel reused across shapes that have distinct
-# CubeK select.rs picks (including workspace-backed hypercube) and unaligned
-# inputs that must fall back to native plans.
+# One single dynamic AutotunedKernel reused across shapes that exercise all
+# four CubeK routine families (UnitDirect, PlaneShuffle, CubeStaged planes=4/8/16,
+# and workspace-backed HypercubeLastArrival), including a return transition,
+# plus unaligned inputs that must fall back to native plans.
 kernel = tuning.compile_kernel(captured("row_sum-float32"), 0)
-shapes = [(64, 31), (64, 32), (2048, 8192), (2, 16384)]
+shapes = [
+    (64, 31),
+    (64, 64),
+    (2048, 8192),
+    (4096, 128),
+    (131072, 32),
+    (2, 65536),
+    (64, 31),
+]
 ok = []
 for rows, cols in shapes:
     x = torch.randn(rows, cols, device="cuda")
     y = torch.empty(rows, device="cuda")
     kernel((cols, rows), x, y)
     torch.cuda.synchronize()
-    ok.append(bool(torch.allclose(y, x.sum(-1), rtol=1e-4, atol=1e-4)))
+    ref = x.double().sum(-1).float()
+    ok.append(bool(torch.allclose(y, ref, rtol=1e-4, atol=1e-4)))
 
 selected_candidates = sorted({
     p.candidate for p in kernel.selections.values() if p.strategy == CUBEK_REDUCE
@@ -357,15 +367,24 @@ print(json.dumps({
 def test_dynamic_shape_cubek_rule_resolves_per_shape_without_cache_aliasing(tmp_path):
     """A single dynamic-shape compiled reduction caches ``CUBEK_RULE`` (never
     a shape-specific CubeK candidate), resolves distinct CubeK ``select.rs``
-    routines per runtime shape (including workspace-backed hypercube on
-    2x16384), and falls back to native plans on unaligned inputs."""
+    routines across all four routine families (UnitDirect, PlaneShuffle,
+    CubeStaged planes=4/8/16, and workspace-backed HypercubeLastArrival)
+    including return transitions, and falls back to native plans on unaligned
+    inputs."""
     from cubecl_torch.testing.fixtures import run_python
 
     result = run_python(DYNAMIC_RULE, tmp_path)
     assert all(result["ok"]), result
     assert result["selected_candidates"] == ["cubek_rule"], result
     assert result["unaligned_ok"] and result["unaligned_bridged"] == 0, result
-    by_shape = {(r, c): name for r, c, name in result["launched"]}
-    assert len(set(by_shape.values())) >= 3, by_shape
-    assert "hypercube-last-arrival" in by_shape[(2, 16384)], by_shape
-    assert "planes=16" in by_shape[(2048, 8192)], by_shape
+    launched = result["launched"]
+    assert len(launched) == 7, launched
+    by_shape = {(r, c): name for r, c, name in launched}
+    assert "cube-staged-reduce planes=4" in by_shape[(64, 31)], by_shape
+    assert "cube-staged-reduce planes=8" in by_shape[(64, 64)], by_shape
+    assert "cube-staged-reduce planes=16" in by_shape[(2048, 8192)], by_shape
+    assert "plane-shuffle-reduce" in by_shape[(4096, 128)], by_shape
+    assert "unit-direct-reduce" in by_shape[(131072, 32)], by_shape
+    assert "hypercube-last-arrival" in by_shape[(2, 65536)], by_shape
+    # Return transition back to (64, 31) after HypercubeLastArrival picks planes=4 again.
+    assert launched[0] == launched[-1], launched

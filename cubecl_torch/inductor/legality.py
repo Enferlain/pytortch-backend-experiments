@@ -429,12 +429,15 @@ def cubek_qualification_reason(plan, semantic, scalars):
     """Numerical and performance qualification gate for CubeK's tile-stack
     reduce candidates (``CUBEK_REDUCE`` and ``FUSED_REDUCE``).
 
-    Stage 3 qualified CubeK's non-atomic tile-stack reductions under CubeK's
-    own zero-tuning selection rule (``select.rs``) on both RTX 3080 and
-    RTX 3090 across float32, float16, and bfloat16 (20/20 plain ``row_sum``
-    and 6/6 fused RMSNorm ``weight_gradient`` accuracy cases passing; 1.01x-
-    1.08x Triton kernel-only and 0.84x-1.17x complete-device time, 0.0 us
-    workspace memset). Atomic reductions remain held out in
+    Stage 3 + pre-merge validation qualified CubeK's non-atomic tile-stack
+    reductions under CubeK's own zero-tuning selection rule (``select.rs``)
+    across float32, float16, and bfloat16 and all four live routine families
+    (``UnitDirect``, ``PlaneShuffle``, ``CubeStaged``, ``HypercubeLastArrival``):
+    40/40 full plain ``welford_reference`` corpus, 44/44 live 4-family sweep,
+    6/6 fused RMSNorm ``weight_gradient`` (RTX 3080 & 3090), and 9/9 varied
+    non-RMSNorm fused test patterns (1.01x-1.08x Triton kernel-only across
+    plain and fused references; 0.56x-1.21x across 4-family and unsplit
+    hypercube boundaries). Atomic reductions remain held out in
     ``_evaluate_cubek_entries``.
     """
     if plan.strategy not in (CUBEK_REDUCE, FUSED_REDUCE):
