@@ -8,7 +8,7 @@ Following `fused-reduction-bridge`, pure reduction kernels (`PerElement -> Reduc
 
 Inspecting upstream `sources/cubek` and `.stage0-sources/burn` establishes our starting point:
 
-- **Burn's `reduce_broadcasted`** (`.stage0-sources/burn/crates/burn-cubecl-fusion/src/optim/reduce_broadcasted/launch.rs`) only dispatches the obsolete pre-tile-stack `UnitRoutine` (one thread per row, no plane or cube cooperation) and is **not** adopted.
+- **Burn's `reduce_broadcasted`** (`tracel-ai/burn @ 35589bf`, local gitignored `.stage0-sources/burn/crates/burn-cubecl-fusion/src/optim/reduce_broadcasted/launch.rs`) only dispatches the obsolete pre-tile-stack `UnitRoutine` (one thread per row, no plane or cube cooperation) and is **not** adopted.
 - **CubeK's tile-stack `cubek-microkernel` and `cubek-rms-norm`** (`sources/cubek/crates/cubek-microkernel/src/rms_norm/`, `row_store/`, and `sources/cubek/crates/cubek-rms-norm/`) already implement the right physical primitives:
   - `HeldRow<E, N>` and `HeldRowShape` (`MAX_LINES_PER_UNIT = 16`): per-unit register retention of strided lines between Pass 1 and Pass 2.
   - Three cooperative row-ownership topologies: `Plane` (1 warp/row), `Cube` (2/4/8/16 warps/row), and `CubeGroups` (multi-row cubes with power-of-2 groups `1..=plane_dim`).

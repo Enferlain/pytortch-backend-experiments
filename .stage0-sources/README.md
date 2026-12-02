@@ -2,8 +2,8 @@
 
 Upstream checkouts kept as reference material for the experiments in this repo.
 The directory is git-ignored from the parent repository (see [`.gitignore`](.gitignore));
-only this README is meant to be tracked. `cubecl_torch` builds directly against the local
-`cubecl` and `cubek` checkouts, so those two are live dependencies, not just reading material.
+only this README is meant to be tracked. `cubecl_torch` now builds from `sources/cubecl` and
+`sources/cubek` (tracked in this repository); the checkouts here are read-only references.
 
 Checkouts are not auto-updated — verify the pinned commit before citing exact line
 numbers or behavior.
