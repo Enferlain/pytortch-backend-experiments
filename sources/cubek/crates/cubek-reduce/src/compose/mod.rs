@@ -15,8 +15,8 @@ mod select;
 pub use candidate::*;
 pub use cubek_microkernel::compose::{
     ComposeHeldShape, ComposeOuterStage, ComposeStage0, ComposeStage1, ComposeWorkItem,
-    GroupReduce, HeldLineFamily, HeldPair, HeldRow, NoHeldFamily, Stage0Output, VectorHeldFamily,
-    VectorPairHeldFamily,
+    GroupReduce, HeldLineFamily, HeldPair, HeldRow, NoHeldFamily, Stage0Output, Stage0OutputExpand,
+    VectorHeldFamily, VectorPairHeldFamily,
 };
 pub use prepared::*;
 pub use problem::*;

@@ -195,7 +195,7 @@ impl CoordMapping {
     /// pairs, hoisting outer-axis coordinate decoding when the line stays inside
     /// a single stride-1 axis and using unsigned 32-bit div/rem whenever the
     /// layout span fits in `u32`.
-    fn decode_line_lanes(
+    pub(crate) fn decode_line_lanes(
         &self,
         scope: &Scope,
         index: NativeExpand<usize>,
@@ -269,7 +269,7 @@ impl CoordMapping {
     }
 }
 
-fn int64(s: &Scope, v: usize) -> IrValue {
+pub(crate) fn int64(s: &Scope, v: usize) -> IrValue {
     replay::constant(s, v as i64, "int64").expect("an int64 constant")
 }
 
@@ -277,7 +277,7 @@ fn uint32(s: &Scope, v: usize) -> IrValue {
     (v as u32).into_expand(s).read_value(s)
 }
 
-fn to_int64(s: &Scope, v: IrValue) -> IrValue {
+pub(crate) fn to_int64(s: &Scope, v: IrValue) -> IrValue {
     let ty = replay::elem("int64").expect("int64").to_type(s.ctx());
     s.register_with_result(&CastOp::new(s.ctx_mut(), ty, v))
 }
@@ -340,7 +340,7 @@ fn fold_linear(s: &Scope, coords: &[IrValue], linear_axes: &[usize], shape: &[us
     index.unwrap_or_else(|| int64(s, 0))
 }
 
-fn build_array_table(
+pub(crate) fn build_array_table(
     buffers: &SequenceExpand<RecordedBuffer>,
     buffer_slots: &[usize],
     total_buffers: usize,
@@ -356,7 +356,7 @@ fn build_array_table(
     arrays
 }
 
-fn gather_lanes(
+pub(crate) fn gather_lanes(
     s: &Scope,
     lanes: usize,
     elem: ElemType,
@@ -402,7 +402,7 @@ fn line_base_offset(
     }
 }
 
-fn lane_offset(scope: &Scope, base: IrValue, lane: usize) -> IrValue {
+pub(crate) fn lane_offset(scope: &Scope, base: IrValue, lane: usize) -> IrValue {
     if lane == 0 {
         base
     } else {
