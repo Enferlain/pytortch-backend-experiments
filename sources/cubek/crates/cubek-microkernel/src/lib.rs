@@ -45,6 +45,8 @@
 pub mod attention;
 #[cfg(feature = "attention-backward")]
 pub mod attention_backward;
+#[cfg(feature = "reduce")]
+pub mod compose;
 #[cfg(feature = "interpolate")]
 pub mod interpolate;
 #[cfg(feature = "matmul")]

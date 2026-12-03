@@ -12,6 +12,7 @@
 //! [`kernels::ReduceKey`], and launches the fastest. Under the `benchmarks` feature,
 //! `eval::benchmarks::ReduceCategory` is its entry in the benchmark catalogue.
 
+pub mod compose;
 pub mod kernels;
 
 mod error;

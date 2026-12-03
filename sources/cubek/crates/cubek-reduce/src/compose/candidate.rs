@@ -1,0 +1,751 @@
+//! Opaque composed-reduction candidate enumeration, preparation, estimation, and launch.
+
+use crate::compose::kernels::{
+    cube_compose_held_kernel, cube_compose_streaming_kernel, cube_groups_compose_held_kernel,
+    cube_groups_compose_streaming_kernel, plane_compose_held_kernel,
+    plane_compose_streaming_kernel, unit_compose_held_kernel, unit_compose_streaming_kernel,
+};
+use crate::compose::{
+    ComposeBlueprint, ComposeBlueprintKind, ComposeMode, ComposePrepared, ComposeRoutineProblem,
+};
+use cubecl::client::Client;
+use cubecl::prelude::LaunchArg;
+use cubecl::tile::launch::Decline;
+use cubecl::{CubeCount, CubeDim};
+use cubek_microkernel::compose::{
+    ComposeHeldShape, ComposeOuterStage, ComposeStage0, ComposeStage1, GroupReduce,
+    cube_compose_shared_bytes,
+};
+use cubek_std::Hardware;
+use cubek_std::microkernel::{
+    ArithmeticInstruction, CubeFootprint, CubeStaging, GlobalStream, KernelEstimate, UnitWork,
+};
+use cubek_std::routine::{EstimatedProblem, LaunchSettings};
+
+/// Sub-plane power-of-two `CubeGroups` unit counts listed and selectable for a device whose
+/// committed plane width is `lanes`. Shared between [`ComposeCandidate::list`] and
+/// [`select`](crate::compose::select) so `select_by_rule` only ever picks listed candidates.
+pub(crate) fn sub_plane_group_units(lanes: usize) -> &'static [usize] {
+    if lanes >= 32 {
+        &[4, 8, 16]
+    } else if lanes >= 16 {
+        &[4, 8]
+    } else if lanes >= 8 {
+        &[4]
+    } else {
+        &[]
+    }
+}
+
+/// Portable `Halving` `CubeGroups` unit counts listed on devices without a committed plane width.
+pub(crate) const HALVING_GROUP_UNITS: &[usize] = &[16, 64, 256];
+
+/// Internal routine + setting identity carried by a [`ComposeCandidate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ComposeSetting {
+    UnitHeld { units_per_cube: usize },
+    UnitStreaming { units_per_cube: usize },
+    CubeGroupsHeld { units: usize },
+    CubeGroupsStreaming { units: usize },
+    PlaneHeld { planes_per_cube: usize },
+    PlaneStreaming { planes_per_cube: usize },
+    CubeHeld { planes: usize },
+    CubeStreaming { planes: usize },
+}
+
+impl ComposeSetting {
+    fn format_name(self) -> String {
+        match self {
+            Self::UnitHeld { units_per_cube } => {
+                format!("unit-held units_per_cube={units_per_cube}")
+            }
+            Self::UnitStreaming { units_per_cube } => {
+                format!("unit-streaming units_per_cube={units_per_cube}")
+            }
+            Self::CubeGroupsHeld { units } => format!("cube-groups-held units={units}"),
+            Self::CubeGroupsStreaming { units } => format!("cube-groups-streaming units={units}"),
+            Self::PlaneHeld { planes_per_cube } => {
+                format!("plane-held planes_per_cube={planes_per_cube}")
+            }
+            Self::PlaneStreaming { planes_per_cube } => {
+                format!("plane-streaming planes_per_cube={planes_per_cube}")
+            }
+            Self::CubeHeld { planes } => format!("cube-held planes={planes}"),
+            Self::CubeStreaming { planes } => format!("cube-streaming planes={planes}"),
+        }
+    }
+
+    pub(crate) fn is_held(self) -> bool {
+        matches!(
+            self,
+            Self::UnitHeld { .. }
+                | Self::CubeGroupsHeld { .. }
+                | Self::PlaneHeld { .. }
+                | Self::CubeHeld { .. }
+        )
+    }
+}
+
+/// An opaque composed-reduction candidate listed for a specific [`Hardware`]: any of the four
+/// cooperative row-ownership routines (`Unit`, `CubeGroups`, `Plane`, `Cube`) in either `HeldRow`
+/// (register-held) or `Streaming` (re-read) mode.
+#[derive(Debug, Clone)]
+pub struct ComposeCandidate {
+    hw: Hardware,
+    pub(crate) setting: ComposeSetting,
+    name: String,
+}
+
+impl ComposeCandidate {
+    pub(crate) fn new(hw: Hardware, setting: ComposeSetting) -> Self {
+        let name = setting.format_name();
+        Self { hw, setting, name }
+    }
+
+    /// Lists every composed-reduction candidate valid for `hw`'s architectural features:
+    /// `Unit`, `CubeGroups`, `Plane`, and `Cube`, each in both `HeldRow` and `Streaming` modes.
+    pub fn list(hw: &Hardware) -> Vec<Self> {
+        let mut out = Vec::new();
+        let unit_cube = 128usize
+            .min(hw.properties.hardware.max_units_per_cube as usize)
+            .max(1);
+        out.push(Self::new(
+            hw.clone(),
+            ComposeSetting::UnitHeld {
+                units_per_cube: unit_cube,
+            },
+        ));
+        out.push(Self::new(
+            hw.clone(),
+            ComposeSetting::UnitStreaming {
+                units_per_cube: unit_cube,
+            },
+        ));
+
+        let group_units = match hw.plane_dim() {
+            Ok(lanes) => sub_plane_group_units(lanes as usize),
+            Err(_) => HALVING_GROUP_UNITS,
+        };
+        for &units in group_units {
+            out.push(Self::new(
+                hw.clone(),
+                ComposeSetting::CubeGroupsHeld { units },
+            ));
+            out.push(Self::new(
+                hw.clone(),
+                ComposeSetting::CubeGroupsStreaming { units },
+            ));
+        }
+
+        if let Ok(lanes) = hw.plane_dim() {
+            let max_planes = (hw.properties.hardware.max_units_per_cube / lanes.max(1)) as usize;
+            for &planes_per_cube in &[4usize, 8] {
+                if planes_per_cube <= max_planes {
+                    out.push(Self::new(
+                        hw.clone(),
+                        ComposeSetting::PlaneHeld { planes_per_cube },
+                    ));
+                    out.push(Self::new(
+                        hw.clone(),
+                        ComposeSetting::PlaneStreaming { planes_per_cube },
+                    ));
+                }
+            }
+            for &planes in &[2usize, 4, 8, 16] {
+                if planes <= max_planes && planes.next_power_of_two() <= lanes as usize {
+                    out.push(Self::new(hw.clone(), ComposeSetting::CubeHeld { planes }));
+                    out.push(Self::new(
+                        hw.clone(),
+                        ComposeSetting::CubeStreaming { planes },
+                    ));
+                }
+            }
+        }
+
+        out
+    }
+
+    /// Opaque candidate name selected by CubeK's zero-tuning rule for `problem` on `hw`.
+    pub fn select_by_rule(hw: &Hardware, problem: &ComposeRoutineProblem) -> Option<String> {
+        crate::compose::select::select_candidate_name(hw, problem)
+    }
+
+    /// Opaque candidate name (unique per routine + setting).
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Whether this candidate retains cross-stage live values in `HeldRow` registers.
+    pub fn is_held(&self) -> bool {
+        self.setting.is_held()
+    }
+
+    /// Prepares this candidate for `problem` on the hardware it was listed for, returning a
+    /// [`ComposePrepared`] or the [`Decline`] reason.
+    pub fn try_prepare_problem(
+        &self,
+        problem: &ComposeRoutineProblem,
+    ) -> Result<ComposePrepared, Decline> {
+        prepare_setting(&self.hw, problem, self.setting)
+    }
+
+    /// Analytical [`KernelEstimate`] for `problem`, or `None` if this candidate declines it.
+    pub fn estimate_problem(&self, problem: &ComposeRoutineProblem) -> Option<KernelEstimate> {
+        let prepared = self.try_prepare_problem(problem).ok()?;
+        Some(estimate_prepared(problem, &prepared))
+    }
+
+    /// Prepares and launches this candidate for `problem` on `client`, invoking the caller's
+    /// stage-argument builders with the [`ComposePrepared`] launch parameters (chosen `lane_count`,
+    /// `is_held`, etc.).
+    pub fn launch<S0, O, S1>(
+        &self,
+        client: &Client,
+        problem: &ComposeRoutineProblem,
+        stage0: impl FnOnce(&ComposePrepared) -> <S0::Arg as LaunchArg>::RuntimeArg,
+        outer: impl FnOnce(&ComposePrepared) -> <O::Arg as LaunchArg>::RuntimeArg,
+        stage1: impl FnOnce(&ComposePrepared) -> <S1::Arg as LaunchArg>::RuntimeArg,
+    ) -> Result<(), Decline>
+    where
+        S0: ComposeStage0,
+        O: ComposeOuterStage,
+        S1: ComposeStage1<Held = S0::Held>,
+    {
+        let prepared = self.try_prepare_problem(problem)?;
+        let rows = problem.row_count();
+        let lane_count = prepared.lane_count();
+        let lines_per_row = problem.lines_per_row(lane_count);
+        let reduced_extent = problem.reduced_extent();
+        let stage0_arg = stage0(&prepared);
+        let outer_arg = outer(&prepared);
+        let stage1_arg = stage1(&prepared);
+        let launch = prepared.launch();
+        let bp = *prepared.blueprint();
+
+        // SAFETY: `prepare_setting` validated cube/grid limits, shared-memory budgets, and
+        // alignment; stage kernels guard out-of-range rows and tail lines against `rows` and
+        // `lines_per_row`.
+        unsafe {
+            match (bp.kind, bp.mode) {
+                (ComposeBlueprintKind::Unit { units_per_cube }, ComposeMode::Held(shape)) => {
+                    unit_compose_held_kernel::launch_unchecked::<S0, O, S1>(
+                        client,
+                        launch.cube_count.clone(),
+                        launch.cube_dim,
+                        lane_count,
+                        stage0_arg,
+                        outer_arg,
+                        stage1_arg,
+                        rows,
+                        lines_per_row,
+                        reduced_extent,
+                        units_per_cube,
+                        shape,
+                        bp.operation,
+                        bp.outer_live_words,
+                        bp.accumulator,
+                    );
+                }
+                (ComposeBlueprintKind::Unit { units_per_cube }, ComposeMode::Streaming) => {
+                    unit_compose_streaming_kernel::launch_unchecked::<S0, O, S1>(
+                        client,
+                        launch.cube_count.clone(),
+                        launch.cube_dim,
+                        lane_count,
+                        stage0_arg,
+                        outer_arg,
+                        stage1_arg,
+                        rows,
+                        lines_per_row,
+                        reduced_extent,
+                        units_per_cube,
+                        bp.operation,
+                        bp.outer_live_words,
+                        bp.accumulator,
+                    );
+                }
+                (
+                    ComposeBlueprintKind::Plane {
+                        planes_per_cube, ..
+                    },
+                    ComposeMode::Held(shape),
+                ) => {
+                    plane_compose_held_kernel::launch_unchecked::<S0, O, S1>(
+                        client,
+                        launch.cube_count.clone(),
+                        launch.cube_dim,
+                        lane_count,
+                        stage0_arg,
+                        outer_arg,
+                        stage1_arg,
+                        rows,
+                        lines_per_row,
+                        reduced_extent,
+                        planes_per_cube,
+                        shape,
+                        bp.operation,
+                        bp.outer_live_words,
+                        bp.accumulator,
+                    );
+                }
+                (
+                    ComposeBlueprintKind::Plane {
+                        lanes,
+                        planes_per_cube,
+                    },
+                    ComposeMode::Streaming,
+                ) => {
+                    plane_compose_streaming_kernel::launch_unchecked::<S0, O, S1>(
+                        client,
+                        launch.cube_count.clone(),
+                        launch.cube_dim,
+                        lane_count,
+                        stage0_arg,
+                        outer_arg,
+                        stage1_arg,
+                        rows,
+                        lines_per_row,
+                        reduced_extent,
+                        lanes,
+                        planes_per_cube,
+                        bp.operation,
+                        bp.outer_live_words,
+                        bp.accumulator,
+                    );
+                }
+                (
+                    ComposeBlueprintKind::CubeGroups {
+                        groups,
+                        group_reduce,
+                        ..
+                    },
+                    ComposeMode::Held(shape),
+                ) => {
+                    cube_groups_compose_held_kernel::launch_unchecked::<S0, O, S1>(
+                        client,
+                        launch.cube_count.clone(),
+                        launch.cube_dim,
+                        lane_count,
+                        stage0_arg,
+                        outer_arg,
+                        stage1_arg,
+                        rows,
+                        lines_per_row,
+                        reduced_extent,
+                        shape,
+                        groups,
+                        group_reduce,
+                        bp.operation,
+                        bp.outer_live_words,
+                        bp.accumulator,
+                    );
+                }
+                (
+                    ComposeBlueprintKind::CubeGroups {
+                        units,
+                        groups,
+                        group_reduce,
+                    },
+                    ComposeMode::Streaming,
+                ) => {
+                    cube_groups_compose_streaming_kernel::launch_unchecked::<S0, O, S1>(
+                        client,
+                        launch.cube_count.clone(),
+                        launch.cube_dim,
+                        lane_count,
+                        stage0_arg,
+                        outer_arg,
+                        stage1_arg,
+                        rows,
+                        lines_per_row,
+                        reduced_extent,
+                        units,
+                        groups,
+                        group_reduce,
+                        bp.operation,
+                        bp.outer_live_words,
+                        bp.accumulator,
+                    );
+                }
+                (ComposeBlueprintKind::Cube { lanes, planes }, ComposeMode::Held(shape)) => {
+                    cube_compose_held_kernel::launch_unchecked::<S0, O, S1>(
+                        client,
+                        launch.cube_count.clone(),
+                        launch.cube_dim,
+                        lane_count,
+                        stage0_arg,
+                        outer_arg,
+                        stage1_arg,
+                        rows,
+                        lines_per_row,
+                        reduced_extent,
+                        lanes,
+                        planes,
+                        shape,
+                        bp.operation,
+                        bp.outer_live_words,
+                        bp.accumulator,
+                    );
+                }
+                (ComposeBlueprintKind::Cube { lanes, planes }, ComposeMode::Streaming) => {
+                    cube_compose_streaming_kernel::launch_unchecked::<S0, O, S1>(
+                        client,
+                        launch.cube_count.clone(),
+                        launch.cube_dim,
+                        lane_count,
+                        stage0_arg,
+                        outer_arg,
+                        stage1_arg,
+                        rows,
+                        lines_per_row,
+                        reduced_extent,
+                        lanes,
+                        planes,
+                        bp.operation,
+                        bp.outer_live_words,
+                        bp.accumulator,
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl core::fmt::Display for ComposeCandidate {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(&self.name)
+    }
+}
+
+/// Builds a 1D (or 2D when `cubes > max_cube_count.0`) [`CubeCount`] for `cubes` total cubes.
+fn cube_count_for(hw: &Hardware, cubes: usize) -> Result<CubeCount, Decline> {
+    if cubes == 0 {
+        return Err(Decline::Unserved {
+            why: "composed reduction requires at least one row",
+        });
+    }
+    let max_x = hw.properties.hardware.max_cube_count.0.max(1) as usize;
+    if cubes <= max_x {
+        Ok(CubeCount::new_1d(cubes as u32))
+    } else {
+        let gy = u32::try_from(cubes.div_ceil(max_x)).map_err(|_| Decline::Unserved {
+            why: "composed reduction cube count exceeds 2D grid capacity",
+        })?;
+        Ok(CubeCount::new_2d(max_x as u32, gy))
+    }
+}
+
+/// Validates and prepares one [`ComposeSetting`] against `problem` on `hw`.
+pub(crate) fn prepare_setting(
+    hw: &Hardware,
+    problem: &ComposeRoutineProblem,
+    setting: ComposeSetting,
+) -> Result<ComposePrepared, Decline> {
+    let rows = problem.row_count();
+    let reduced_extent = problem.reduced_extent();
+    if rows == 0 || reduced_extent == 0 {
+        return Err(Decline::Unserved {
+            why: "composed reduction requires non-empty outer and reduction extents",
+        });
+    }
+    if !problem.is_contiguous_reduction() {
+        return Err(Decline::Unserved {
+            why: "composed reduction currently requires a contiguous reduction axis (stride == 1)",
+        });
+    }
+    if problem.operation.carrier().carries_indices() || problem.operation.written_per_row() != 1 {
+        return Err(Decline::Unserved {
+            why: "composed reduction currently supports single-value carriers only",
+        });
+    }
+
+    let lane_count = problem.vector_size(hw);
+    let lines_per_row = problem.lines_per_row(lane_count);
+    let max_units = hw.properties.hardware.max_units_per_cube as usize;
+    let make_bp = |kind: ComposeBlueprintKind, mode: ComposeMode| ComposeBlueprint {
+        kind,
+        lane_count,
+        mode,
+        operation: problem.operation,
+        accumulator: problem.accumulator,
+        outer_live_words: problem.outer_live_words,
+    };
+
+    match setting {
+        ComposeSetting::UnitHeld { units_per_cube } => {
+            if units_per_cube == 0 || units_per_cube > max_units {
+                return Err(Decline::Unserved {
+                    why: "units_per_cube exceeds device max_units_per_cube",
+                });
+            }
+            let shape = ComposeHeldShape::fit(
+                hw,
+                lines_per_row,
+                1,
+                lane_count,
+                problem.live_bytes_per_elem,
+            )
+            .ok_or(Decline::Unserved {
+                why: "row exceeds HeldRow per-unit line or register budget",
+            })?;
+            let cubes = rows.div_ceil(units_per_cube);
+            let launch = LaunchSettings {
+                cube_dim: CubeDim::new_1d(units_per_cube as u32),
+                cube_count: cube_count_for(hw, cubes)?,
+                vectors: (),
+            }
+            .validate(hw)?;
+            Ok(ComposePrepared::new(
+                make_bp(
+                    ComposeBlueprintKind::Unit { units_per_cube },
+                    ComposeMode::Held(shape),
+                ),
+                launch,
+                0,
+            ))
+        }
+        ComposeSetting::UnitStreaming { units_per_cube } => {
+            if units_per_cube == 0 || units_per_cube > max_units {
+                return Err(Decline::Unserved {
+                    why: "units_per_cube exceeds device max_units_per_cube",
+                });
+            }
+            let cubes = rows.div_ceil(units_per_cube);
+            let launch = LaunchSettings {
+                cube_dim: CubeDim::new_1d(units_per_cube as u32),
+                cube_count: cube_count_for(hw, cubes)?,
+                vectors: (),
+            }
+            .validate(hw)?;
+            Ok(ComposePrepared::new(
+                make_bp(
+                    ComposeBlueprintKind::Unit { units_per_cube },
+                    ComposeMode::Streaming,
+                ),
+                launch,
+                0,
+            ))
+        }
+        ComposeSetting::CubeGroupsHeld { units }
+        | ComposeSetting::CubeGroupsStreaming { units } => {
+            if !units.is_power_of_two() || units < 2 || units > max_units {
+                return Err(Decline::Unserved {
+                    why: "cube-groups requires power-of-two units in 2..=max_units_per_cube",
+                });
+            }
+            let group_reduce = GroupReduce::of(hw, units);
+            let groups = match (group_reduce, hw.plane_dim()) {
+                (GroupReduce::Shuffles, Ok(lanes)) => {
+                    let lanes = lanes as usize;
+                    if units >= lanes || !lanes.is_multiple_of(units) {
+                        return Err(Decline::Unserved {
+                            why: "cube-groups shuffles require sub-plane units dividing plane_dim",
+                        });
+                    }
+                    // Whole warps per cube (target 128 threads, at least 1 full warp).
+                    let target_units = 128usize.min(max_units).max(lanes);
+                    let warps = (target_units / lanes).max(1);
+                    warps * (lanes / units)
+                }
+                _ => (128usize.min(max_units) / units).max(1),
+            };
+            let shared_memory = groups
+                * group_reduce.shared_bytes_per_group(
+                    units,
+                    problem.accumulator.size(),
+                    problem.outer_live_words,
+                );
+            if shared_memory > hw.shared_memory_budget() {
+                return Err(Decline::Unserved {
+                    why: "cube-groups shared memory exceeds device budget",
+                });
+            }
+            let mode = if setting.is_held() {
+                let shape = ComposeHeldShape::fit(
+                    hw,
+                    lines_per_row,
+                    units,
+                    lane_count,
+                    problem.live_bytes_per_elem,
+                )
+                .ok_or(Decline::Unserved {
+                    why: "row exceeds HeldRow per-unit line or register budget",
+                })?;
+                ComposeMode::Held(shape)
+            } else {
+                ComposeMode::Streaming
+            };
+            let cubes = rows.div_ceil(groups);
+            let launch = LaunchSettings {
+                cube_dim: CubeDim::new_2d(units as u32, groups as u32),
+                cube_count: cube_count_for(hw, cubes)?,
+                vectors: (),
+            }
+            .validate(hw)?;
+            Ok(ComposePrepared::new(
+                make_bp(
+                    ComposeBlueprintKind::CubeGroups {
+                        units,
+                        groups,
+                        group_reduce,
+                    },
+                    mode,
+                ),
+                launch,
+                shared_memory,
+            ))
+        }
+        ComposeSetting::PlaneHeld { planes_per_cube }
+        | ComposeSetting::PlaneStreaming { planes_per_cube } => {
+            let lanes = hw.plane_dim()? as usize;
+            if planes_per_cube == 0 || planes_per_cube * lanes > max_units {
+                return Err(Decline::Unserved {
+                    why: "planes_per_cube exceeds device max_units_per_cube",
+                });
+            }
+            let mode = if setting.is_held() {
+                let shape = ComposeHeldShape::fit(
+                    hw,
+                    lines_per_row,
+                    lanes,
+                    lane_count,
+                    problem.live_bytes_per_elem,
+                )
+                .ok_or(Decline::Unserved {
+                    why: "row exceeds HeldRow per-unit line or register budget",
+                })?;
+                ComposeMode::Held(shape)
+            } else {
+                ComposeMode::Streaming
+            };
+            let cubes = rows.div_ceil(planes_per_cube);
+            let launch = LaunchSettings {
+                cube_dim: CubeDim::new_2d(lanes as u32, planes_per_cube as u32),
+                cube_count: cube_count_for(hw, cubes)?,
+                vectors: (),
+            }
+            .validate(hw)?;
+            Ok(ComposePrepared::new(
+                make_bp(
+                    ComposeBlueprintKind::Plane {
+                        lanes,
+                        planes_per_cube,
+                    },
+                    mode,
+                ),
+                launch,
+                0,
+            ))
+        }
+        ComposeSetting::CubeHeld { planes } | ComposeSetting::CubeStreaming { planes } => {
+            let lanes = hw.plane_dim()? as usize;
+            if planes == 0 || planes * lanes > max_units || planes.next_power_of_two() > lanes {
+                return Err(Decline::Unserved {
+                    why: "cube plane count exceeds device limits or plane-0 shuffle width",
+                });
+            }
+            let shared_memory = cube_compose_shared_bytes(
+                planes,
+                problem.accumulator.size(),
+                problem.outer_live_words,
+            );
+            if shared_memory > hw.shared_memory_budget() {
+                return Err(Decline::Unserved {
+                    why: "cube shared memory exceeds device budget",
+                });
+            }
+            let mode = if setting.is_held() {
+                let shape = ComposeHeldShape::fit(
+                    hw,
+                    lines_per_row,
+                    planes * lanes,
+                    lane_count,
+                    problem.live_bytes_per_elem,
+                )
+                .ok_or(Decline::Unserved {
+                    why: "row exceeds HeldRow per-unit line or register budget",
+                })?;
+                ComposeMode::Held(shape)
+            } else {
+                ComposeMode::Streaming
+            };
+            let launch = LaunchSettings {
+                cube_dim: CubeDim::new_2d(lanes as u32, planes as u32),
+                cube_count: cube_count_for(hw, rows)?,
+                vectors: (),
+            }
+            .validate(hw)?;
+            Ok(ComposePrepared::new(
+                make_bp(ComposeBlueprintKind::Cube { lanes, planes }, mode),
+                launch,
+                shared_memory,
+            ))
+        }
+    }
+}
+
+/// Analytical [`KernelEstimate`] for a prepared composed-reduction launch.
+fn estimate_prepared(
+    problem: &ComposeRoutineProblem,
+    prepared: &ComposePrepared,
+) -> KernelEstimate {
+    let launch = prepared.launch();
+    let cubes = match launch.cube_count {
+        CubeCount::Static(x, y, z) => Some(x as u64 * y as u64 * z as u64),
+        CubeCount::Dynamic(_) => None,
+    };
+    let blueprint = prepared.blueprint();
+    let rows_per_cube = blueprint.rows_per_cube().min(problem.row_count()) as u64;
+    let row_elems = problem.reduced_extent() as u64;
+    let is_held = prepared.is_held();
+    // HeldRow reads retained inputs once; Streaming re-reads live inputs in Pass 2.
+    let read_bytes_per_elem = if is_held {
+        problem.read_bytes_per_elem
+    } else {
+        problem.read_bytes_per_elem + problem.live_bytes_per_elem
+    };
+    let read_bytes = rows_per_cube * row_elems * read_bytes_per_elem as u64;
+    let write_bytes = rows_per_cube * row_elems * problem.write_bytes_per_elem as u64;
+    let run_bytes = (blueprint.lane_count() * problem.storage_elem.size()).max(1);
+
+    let work = match blueprint.mode() {
+        ComposeMode::Held(shape) => {
+            shape.unit_work(blueprint.lane_count(), problem.live_bytes_per_elem)
+        }
+        ComposeMode::Streaming => UnitWork {
+            instruction: ArithmeticInstruction::Vector,
+            registers: (blueprint.lane_count() * 2).max(4) as u32,
+        },
+    };
+    let stages = problem
+        .lines_per_row(blueprint.lane_count())
+        .div_ceil(blueprint.units_per_row()) as u64;
+    let shared_bytes = prepared.shared_memory() as u64;
+
+    KernelEstimate {
+        cubes,
+        cube: CubeFootprint {
+            units: launch.units_per_cube(),
+            shared_memory: prepared.shared_memory(),
+        },
+        demand: Some(problem.demand()),
+        staging: Some(CubeStaging {
+            operations: (rows_per_cube * row_elems * 2) as f64,
+            reads: vec![GlobalStream {
+                bytes: read_bytes,
+                run_bytes,
+            }],
+            writes: vec![GlobalStream {
+                bytes: write_bytes,
+                run_bytes,
+            }],
+            stages,
+            stages_in_flight: 1,
+            drain_atomics: 0,
+            shared_reads: shared_bytes,
+            shared_writes: shared_bytes,
+        }),
+        work: Some(work),
+    }
+}

@@ -141,6 +141,7 @@ fn plane_keeps_up(hw: &Hardware, problem: &ReduceRoutineProblem, lane_count: usi
 ///   matching wide tree reductions and reducing per-thread unroll pressure.
 /// - Medium rows or strided column reductions (`>= 64` elements) prefer 8 planes (256 units).
 /// - Short rows prefer 4 planes (128 units).
+///
 /// Falls back to [`first_served`] if the preferred plane count is declined on `hw`.
 fn preferred_cube_staged(
     hw: &Hardware,

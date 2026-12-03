@@ -283,3 +283,35 @@ measurements on the unmodified tile-stack microkernels (results in
   17-thread partial warp — pre-existing upstream `cubecl-cpp` `plane_reduce` `__shfl_xor_sync`
   polyfill reading inactive lane 17, unrelated to local changes; full 32-lane warp passes all 9
   NaN/inf/-0 cases).
+
+## Composed reductions (`composed-reduction-bridge`, Section 1)
+
+Added ecosystem-owned generic composed-reduction primitives and routines in `sources/cubek`
+without modifying `cubek-rms-norm`'s API or behavior:
+
+- **`cubek-microkernel::compose`** (`crates/cubek-microkernel/src/compose/{mod,traits,held,ownership}.rs`,
+  gated behind existing `reduce` feature):
+  - Stage-hook traits (`ComposeStage0`, `ComposeOuterStage`, `ComposeStage1`), `Stage0Output`, and
+    `HeldLineFamily` (`VectorHeldFamily`, `HeldPair`/`VectorPairHeldFamily`, `NoHeldFamily`) so
+    both typed Rust callers and dynamic IR bridges carry arbitrary live slots across barriers.
+  - Generalized `HeldRow<T>` backed by compile-time SSA `Sequence<T>` (no local-memory array
+    indexing) and `ComposeHeldShape` enforcing `MAX_LINES_PER_UNIT = 16` and conservative
+    `MAX_HELD_REGISTERS = 64` (verified 0 local-memory load/store sectors via `ncu` on RTX 3080
+    through `D = 8192` on 2-slot `rms_dx`).
+  - Balanced cooperative row-ownership microkernels across all four topologies (`Unit`,
+    `CubeGroups` with sub-plane `Shuffles` and portable `Halving`, `Plane`, `Cube`) in both
+    `HeldRow` and `Streaming` modes, reusing `cubek-reduce`'s `Accumulable::across_row`, balanced
+    pairwise trees, and plane-0 warp-shuffle merges (`cube_reduce_and_outer`) with leader-executed
+    `OuterStage` and convergent `outer_live` broadcast.
+- **`cubek-reduce::compose`** (`crates/cubek-reduce/src/compose/{mod,problem,prepared,kernels,candidate,select}.rs`):
+  - `ComposeRoutineProblem`, `ComposePrepared` (with `PartialEq` compilation-blueprint
+    deduplication for `prepared_group`), `KernelEstimate`, opaque `ComposeCandidate::list(hw)` /
+    `try_prepare_problem` / `estimate_problem` / `launch`, and zero-tuning
+    `ComposeCandidate::select_by_rule(hw, problem)` transitioning across `Unit`, `CubeGroups`,
+    `Plane`, `Cube` (`HeldRow` -> `Streaming` on register/line budget decline), and portable
+    `Halving` on devices without a committed plane width.
+  - CUDA integration suite (`crates/cubek-reduce/tests/compose.rs`): 7/7 passed on CUDA 13.0
+    (exact small-integer sweep across all 8 routine families, `Halving` GPU verification, `D = 1`
+    and `MaxAbs` `read_map()` verification, `select_by_rule` device-fixture invariant, uneven and
+    long extents `D ∈ {37, 64, 773, 1024, 4096, 8192}` on dual-scope row-centering and 2-slot
+    `rms_dx` with canary bounds checks, `ncu` 0-spill check on RTX 3080).
