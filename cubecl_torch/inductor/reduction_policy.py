@@ -61,10 +61,11 @@ def qualify_case(actual, reference):
 
 
 def qualified_for_runtime(semantic, plan):
-    # Stage 3 qualified CubeK tile-stack reductions (CUBEK_REDUCE and
-    # FUSED_REDUCE) alongside the legacy compensated sum baseline.
+    # Stage 3/4 qualified CubeK tile-stack reductions (CUBEK_REDUCE,
+    # FUSED_REDUCE, COMPOSED_REDUCE) alongside the legacy compensated baseline.
     return semantic["schema"] == 3 and plan.strategy in (
         "shared_tree_compensated",
         "cubek_reduce",
         "cubek_fused_reduce",
+        "cubek_composed_reduce",
     )

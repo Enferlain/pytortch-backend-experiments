@@ -21,9 +21,24 @@ impl ComposeHeldShape {
     /// register pressure dominate and `Streaming` takes over.
     pub const MAX_LINES_PER_UNIT: usize = 16;
 
-    /// Conservative per-unit 32-bit register budget for held live slots alone, keeping total
-    /// kernel register usage safely below local-memory spill thresholds across GPUs.
+    /// Conservative per-unit 32-bit register budget for held live slots alone on small cubes
+    /// (`<= 128` units/cube); wider cubes tighten this ceiling proportionally to their
+    /// `__launch_bounds__(units_per_cube)` hardware register limit (`65536 / units_per_cube`,
+    /// capped at 255/thread — e.g. `128` regs/thread at 512 units/cube -> `<= 32` held regs).
     pub const MAX_HELD_REGISTERS: u32 = 64;
+
+    /// Per-unit held register budget given the cube's total thread count (`units_per_cube`).
+    pub fn max_held_registers_for_cube(units_per_cube: usize) -> u32 {
+        if units_per_cube >= 1024 {
+            16
+        } else if units_per_cube >= 512 {
+            32
+        } else if units_per_cube >= 256 {
+            48
+        } else {
+            Self::MAX_HELD_REGISTERS
+        }
+    }
 
     /// Constructs a [`ComposeHeldShape`] for `lines_per_row` lines shared by `units` units,
     /// returning `None` if `lines_per_row == 0`, `units == 0`, `lines_per_unit` exceeds
@@ -35,6 +50,29 @@ impl ComposeHeldShape {
         units: usize,
         vector_width: usize,
         live_bytes_per_elem: usize,
+    ) -> Option<Self> {
+        Self::fit_with_storage(
+            hw,
+            lines_per_row,
+            units,
+            units,
+            vector_width,
+            live_bytes_per_elem,
+            4,
+        )
+    }
+
+    /// Like [`Self::fit`], taking the cube's total `units_per_cube` (for `__launch_bounds__`
+    /// register-ceiling scaling) and `storage_bytes` (for unpacked sub-word register pressure
+    /// when `storage_bytes < 4`).
+    pub fn fit_with_storage(
+        hw: &Hardware,
+        lines_per_row: usize,
+        units: usize,
+        units_per_cube: usize,
+        vector_width: usize,
+        live_bytes_per_elem: usize,
+        storage_bytes: usize,
     ) -> Option<Self> {
         if lines_per_row == 0 || units == 0 {
             return None;
@@ -48,19 +86,39 @@ impl ComposeHeldShape {
             units,
             exact_multiple: lines_per_row.is_multiple_of(units),
         };
-        if !shape.fits_registers(hw, vector_width, live_bytes_per_elem) {
+        if !shape.fits_registers_with_storage(
+            hw,
+            units_per_cube,
+            vector_width,
+            live_bytes_per_elem,
+            storage_bytes,
+        ) {
             return None;
         }
         Some(shape)
     }
 
-    /// Estimated 32-bit registers consumed per unit by the retained live slots.
+    /// Estimated 32-bit registers consumed per unit by the retained live slots (assuming 32-bit
+    /// packing).
     pub fn held_registers(&self, vector_width: usize, live_bytes_per_elem: usize) -> u32 {
-        let bytes = self
+        self.held_registers_with_storage(vector_width, live_bytes_per_elem, 4)
+    }
+
+    /// Estimated 32-bit registers consumed per unit by the retained live slots, accounting for
+    /// unpacked sub-word storage (`storage_bytes < 4`).
+    pub fn held_registers_with_storage(
+        &self,
+        vector_width: usize,
+        live_bytes_per_elem: usize,
+        storage_bytes: usize,
+    ) -> u32 {
+        let slot_divisor = storage_bytes.clamp(1, 4);
+        let regs_per_elem = live_bytes_per_elem.div_ceil(slot_divisor);
+        let regs = self
             .lines_per_unit
             .saturating_mul(vector_width)
-            .saturating_mul(live_bytes_per_elem);
-        u32::try_from(bytes.div_ceil(4)).unwrap_or(u32::MAX)
+            .saturating_mul(regs_per_elem);
+        u32::try_from(regs).unwrap_or(u32::MAX)
     }
 
     /// Whether the held live slots fit within the conservative non-spilling register budget.
@@ -70,16 +128,32 @@ impl ComposeHeldShape {
         vector_width: usize,
         live_bytes_per_elem: usize,
     ) -> bool {
-        let held = self.held_registers(vector_width, live_bytes_per_elem);
+        self.fits_registers_with_storage(hw, self.units, vector_width, live_bytes_per_elem, 4)
+    }
+
+    /// Whether the held live slots fit within the conservative non-spilling register budget,
+    /// accounting for `units_per_cube` (`__launch_bounds__` ceiling) and unpacked sub-word
+    /// storage (`storage_bytes < 4`).
+    pub fn fits_registers_with_storage(
+        &self,
+        hw: &Hardware,
+        units_per_cube: usize,
+        vector_width: usize,
+        live_bytes_per_elem: usize,
+        storage_bytes: usize,
+    ) -> bool {
+        let held =
+            self.held_registers_with_storage(vector_width, live_bytes_per_elem, storage_bytes);
+        let cube_cap = Self::max_held_registers_for_cube(units_per_cube);
         let hw_cap = match hw.properties.hardware.vector_register_count {
             Some(vregs) => {
                 // On targets that explicitly state a small vector register file (e.g. CPUs),
                 // keep held slots within half the register file.
                 let words_per_vreg = (hw.properties.hardware.load_width / 32).max(1);
                 let scalar_regs = vregs.saturating_mul(words_per_vreg);
-                (scalar_regs / 2).min(Self::MAX_HELD_REGISTERS)
+                (scalar_regs / 2).min(cube_cap)
             }
-            None => Self::MAX_HELD_REGISTERS,
+            None => cube_cap,
         };
         held <= hw_cap
     }
@@ -87,10 +161,24 @@ impl ComposeHeldShape {
     /// Estimated [`UnitWork`] for one unit holding `live_bytes_per_elem` bytes per element at
     /// `vector_width` lanes per line, plus accumulator overhead.
     pub fn unit_work(&self, vector_width: usize, live_bytes_per_elem: usize) -> UnitWork {
+        self.unit_work_with_storage(vector_width, live_bytes_per_elem, 4)
+    }
+
+    /// Estimated [`UnitWork`] accounting for unpacked sub-32-bit storage (`storage_bytes < 4`).
+    pub fn unit_work_with_storage(
+        &self,
+        vector_width: usize,
+        live_bytes_per_elem: usize,
+        storage_bytes: usize,
+    ) -> UnitWork {
         let acc_regs = (vector_width * 2).max(4) as u32;
         UnitWork {
             instruction: ArithmeticInstruction::Vector,
-            registers: self.held_registers(vector_width, live_bytes_per_elem) + acc_regs,
+            registers: self.held_registers_with_storage(
+                vector_width,
+                live_bytes_per_elem,
+                storage_bytes,
+            ) + acc_regs,
         }
     }
 }

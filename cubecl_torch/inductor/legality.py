@@ -541,27 +541,35 @@ def bridged_rows(semantic, scalars):
 
 def cubek_qualification_reason(plan, semantic, scalars):
     """Numerical and performance qualification gate for CubeK's tile-stack
-    reduce candidates (``CUBEK_REDUCE`` and ``FUSED_REDUCE``).
+    reduce candidates (``CUBEK_REDUCE``, ``FUSED_REDUCE``, and
+    ``COMPOSED_REDUCE``).
 
-    Stage 3 + pre-merge validation qualified CubeK's non-atomic tile-stack
-    reductions under CubeK's own zero-tuning selection rule (``select.rs``)
-    across float32, float16, and bfloat16 and all four live routine families
-    (``UnitDirect``, ``PlaneShuffle``, ``CubeStaged``, ``HypercubeLastArrival``):
-    40/40 full plain ``welford_reference`` corpus, 44/44 live 4-family sweep,
-    6/6 fused RMSNorm ``weight_gradient`` (RTX 3080 & 3090), and 9/9 varied
-    non-RMSNorm fused test patterns (1.01x-1.08x Triton kernel-only across
-    plain and fused references; 0.56x-1.21x across 4-family and unsplit
-    hypercube boundaries). Atomic reductions remain held out in
-    ``_evaluate_cubek_entries``.
+    - Stage 3 + pre-merge validation qualified ``CUBEK_REDUCE`` and
+      ``FUSED_REDUCE`` across float32, float16, and bfloat16 and all four live
+      routine families (``UnitDirect``, ``PlaneShuffle``, ``CubeStaged``,
+      ``HypercubeLastArrival``): 40/40 full plain ``welford_reference`` corpus,
+      44/44 live 4-family sweep, 6/6 fused RMSNorm ``weight_gradient`` (RTX
+      3080 & 3090), and 9/9 varied non-RMSNorm fused test patterns.
+    - Stage 4 (``composed-reduction-bridge``,
+      ``cubecl_torch/testing/results/composed-reduction-bridge.md``) qualified
+      ``COMPOSED_REDUCE`` (single ``float32``-accumulated ``sum`` reduction with
+      per-element consumers and optional outer-scope stores) under CubeK's
+      zero-tuning ``ComposeCandidate::select_by_rule`` across float32, float16,
+      and bfloat16 on both RTX 3080 and RTX 3090 (57-case accuracy band +
+      10/10 nonfinite + dynamic ``AutotunedKernel`` realization/fallback
+      transitions + 0 local-memory spills across all 41 3080 and 19 3090
+      profiled kernels).
+    - Atomic reductions remain held out in ``_evaluate_cubek_entries``.
     """
-    if plan.strategy == COMPOSED_REDUCE:
-        # Unqualified composed candidates remain out of default admission until
-        # Section 4 dual-GPU qualification establishes numerical/perf verdicts.
-        return COMPOSED_UNQUALIFIED_REASON
-    if plan.strategy not in (CUBEK_REDUCE, FUSED_REDUCE):
+    if plan.strategy not in (CUBEK_REDUCE, FUSED_REDUCE, COMPOSED_REDUCE):
         return CUBEK_UNQUALIFIED_REASON
+    unqualified = (
+        COMPOSED_UNQUALIFIED_REASON
+        if plan.strategy == COMPOSED_REDUCE
+        else CUBEK_UNQUALIFIED_REASON
+    )
     if semantic.get("schema") != 3:
-        return CUBEK_UNQUALIFIED_REASON
+        return unqualified
     reductions = [
         op for op in semantic["ops"] if op["op"] in ("reduction", "reduction_component")
     ]
@@ -571,7 +579,7 @@ def cubek_qualification_reason(plan, semantic, scalars):
         or reductions[0].get("reduction_type") != "sum"
         or reductions[0].get("accumulator_dtype") != "float32"
     ):
-        return CUBEK_UNQUALIFIED_REASON
+        return unqualified
     return None
 
 
@@ -1181,11 +1189,18 @@ def signature(semantic, scalars, tensors, *, column_template=None, layouts=None)
         bridged_rows(semantic, scalars),
     )
     if layouts:
-        # Dynamic composed-reduce legality depends on positive logical extent
-        # and runtime layout agreement across loads and reduction-scope stores.
+        # Dynamic composed-reduce legality depends on positive logical extent,
+        # runtime layout agreement across loads and reduction-scope stores, and
+        # contiguous reduction stride (CubeK compose physical preparation
+        # declines non-contiguous reduction axes with stride != 1 and extent > 1).
+        agreed, composed_why = composed_operand(semantic, layouts, scalars)
+        contiguous_red = agreed is not None and (
+            agreed["reduction"]["strides"] == [1] or agreed["reduction"]["dims"] == [1]
+        )
         facts += (
             extent > 0,
-            composed_operand(semantic, layouts, scalars)[1] is None,
+            composed_why is None,
+            contiguous_red,
         )
     if welford_reduction(semantic):
         # The Welford plan policy compares the extent with plan lane counts.

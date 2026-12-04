@@ -509,13 +509,21 @@ def test_composed_named_rejections():
     )
 
 
-def test_composed_remains_unqualified_in_default_admission_and_supports_rule(
+def test_composed_qualified_in_default_admission_and_supports_rule_and_holdout(
     monkeypatch,
 ):
     desc, _ = _row_center()
     plan = PhysicalCandidate(COMPOSED_REDUCE, candidate="plane-held planes_per_cube=4")
-    # Default admission MUST hold out composed candidates until Section 4!
-    assert cubek_qualification_reason(plan, desc, ()) == COMPOSED_UNQUALIFIED_REASON
+    # Milestone-1 single float32-accumulated sum composed reduction is qualified in default admission.
+    assert cubek_qualification_reason(plan, desc, ()) is None
+
+    # Out-of-scope composed descriptors (e.g. non-sum or non-float32 accumulator) stay held out.
+    non_f32 = copy.deepcopy(desc)
+    non_f32["ops"][1]["accumulator_dtype"] = "float64"
+    assert cubek_qualification_reason(plan, non_f32, ()) == COMPOSED_UNQUALIFIED_REASON
+    non_sum = copy.deepcopy(desc)
+    non_sum["ops"][1]["reduction_type"] = "max"
+    assert cubek_qualification_reason(plan, non_sum, ()) == COMPOSED_UNQUALIFIED_REASON
 
     raw_entries = [
         {
@@ -544,26 +552,9 @@ def test_composed_remains_unqualified_in_default_admission_and_supports_rule(
         },
     ]
 
-    # Under default (unqualified) gate: ZERO admitted, all applicable carry holdout reason.
-    acc, rej = _evaluate_cubek_entries(
-        COMPOSED_REDUCE,
-        raw_entries,
-        desc,
-        (),
-        selected="plane-held planes_per_cube=4",
-        dynamic=False,
-    )
-    assert acc == []
-    reasons = {r["plan"]["candidate"]: r["reason"] for r in rej}
-    assert reasons["plane-held planes_per_cube=4"] == COMPOSED_UNQUALIFIED_REASON
-    assert "duplicate prepared kernel" in reasons["plane-held planes_per_cube=8"]
-    assert "HeldRow budget" in reasons["cube-held planes=4"]
-    assert reasons["cube-streaming planes=4"] == COMPOSED_UNQUALIFIED_REASON
-
-    # When qualified (simulated for Section 4): deduplicates, pins static selection,
-    # and emits CUBEK_RULE for dynamic-shape descriptors!
-    monkeypatch.setattr(legality, "cubek_qualification_reason", lambda *a, **k: None)
-    acc_static, _ = _evaluate_cubek_entries(
+    # Default qualified gate: deduplicates prepared_group, pins static selection,
+    # and emits CUBEK_RULE for dynamic-shape descriptors.
+    acc_static, rej_static = _evaluate_cubek_entries(
         COMPOSED_REDUCE,
         raw_entries,
         desc,
@@ -574,6 +565,10 @@ def test_composed_remains_unqualified_in_default_admission_and_supports_rule(
     assert acc_static == [
         PhysicalCandidate(COMPOSED_REDUCE, candidate="plane-held planes_per_cube=4")
     ]
+    reasons_static = {r["plan"]["candidate"]: r["reason"] for r in rej_static}
+    assert "duplicate prepared kernel" in reasons_static["plane-held planes_per_cube=8"]
+    assert "HeldRow budget" in reasons_static["cube-held planes=4"]
+
     acc_dyn, _ = _evaluate_cubek_entries(
         COMPOSED_REDUCE,
         raw_entries,
@@ -583,6 +578,27 @@ def test_composed_remains_unqualified_in_default_admission_and_supports_rule(
         dynamic=True,
     )
     assert acc_dyn == [PhysicalCandidate(COMPOSED_REDUCE, candidate=CUBEK_RULE)]
+
+    # Explicit hold-out rejects all applicable candidates cleanly with zero admitted.
+    monkeypatch.setattr(
+        legality,
+        "cubek_qualification_reason",
+        lambda *a, **k: COMPOSED_UNQUALIFIED_REASON,
+    )
+    acc_held, rej_held = _evaluate_cubek_entries(
+        COMPOSED_REDUCE,
+        raw_entries,
+        desc,
+        (),
+        selected="plane-held planes_per_cube=4",
+        dynamic=False,
+    )
+    assert acc_held == []
+    reasons_held = {r["plan"]["candidate"]: r["reason"] for r in rej_held}
+    assert reasons_held["plane-held planes_per_cube=4"] == COMPOSED_UNQUALIFIED_REASON
+    assert "duplicate prepared kernel" in reasons_held["plane-held planes_per_cube=8"]
+    assert "HeldRow budget" in reasons_held["cube-held planes=4"]
+    assert reasons_held["cube-streaming planes=4"] == COMPOSED_UNQUALIFIED_REASON
 
 
 def test_review_regressions_extent_one_outer_load_signature_and_bridge_error(
@@ -760,6 +776,83 @@ def test_review_regressions_extent_one_outer_load_signature_and_bridge_error(
     sig_agree = legality.signature(sym_desc, (4, 64, 64), t, layouts=sym_layouts)
     sig_disagree = legality.signature(sym_desc, (4, 64, 72), t, layouts=sym_layouts)
     assert sig_agree != sig_disagree
+
+    # 3b. signature() also distinguishes agreeing-but-contiguous vs agreeing-but-noncontiguous
+    # reduction layouts so cached dynamic legality never admits CUBEK_RULE when CubeK's
+    # physical preparation declines stride != 1 (even if loads are non-affine in signature).
+    noncontig_desc = {
+        **sym_desc,
+        "scalars": [
+            {"slot": 0, "dtype": "int64", "positive": True},  # M
+            {"slot": 1, "dtype": "int64", "positive": True},  # N
+            {"slot": 2, "dtype": "int64", "positive": True},  # outer_stride
+            {"slot": 3, "dtype": "int64", "positive": True},  # red_stride
+        ],
+        "ops": [
+            {
+                **sym_desc["ops"][0],
+                "index": {
+                    "op": "add",
+                    "args": [
+                        {
+                            "op": "mul",
+                            "args": [{"op": "linear"}, {"op": "scalar", "slot": 2}],
+                        },
+                        {
+                            "op": "mul",
+                            "args": [{"op": "reduction"}, {"op": "scalar", "slot": 3}],
+                        },
+                    ],
+                },
+            },
+            sym_desc["ops"][1],
+            sym_desc["ops"][2],
+            {
+                **sym_desc["ops"][3],
+                "index": {
+                    "op": "add",
+                    "args": [
+                        {
+                            "op": "mul",
+                            "args": [{"op": "linear"}, {"op": "scalar", "slot": 2}],
+                        },
+                        {
+                            "op": "mul",
+                            "args": [{"op": "reduction"}, {"op": "scalar", "slot": 3}],
+                        },
+                    ],
+                },
+            },
+        ],
+    }
+    sym_agree_layout = {
+        "outer": {
+            "dims": [{"op": "scalar", "slot": 0}],
+            "strides": [{"op": "scalar", "slot": 2}],
+        },
+        "reduction": {
+            "dims": [{"op": "scalar", "slot": 1}],
+            "strides": [{"op": "scalar", "slot": 3}],
+        },
+        "offset": _c(0),
+        "symbolic": True,
+    }
+    noncontig_layouts = {"x": sym_agree_layout, "store:1": sym_agree_layout}
+    sig_contig = legality.signature(
+        noncontig_desc, (4, 64, 64, 1), t, layouts=noncontig_layouts
+    )
+    sig_noncontig = legality.signature(
+        noncontig_desc, (4, 64, 1, 4), t, layouts=noncontig_layouts
+    )
+    assert sig_contig != sig_noncontig
+    # Specifically the trailing composed_operand / contiguous_red flags must flip.
+    assert sig_contig[-2:] == (True, True)
+    assert sig_noncontig[-2:] == (True, False)
+    # Extent-1 reduction with non-unit stride stays contiguous for CubeK.
+    sig_extent1 = legality.signature(
+        noncontig_desc, (4, 1, 1, 4), t, layouts=noncontig_layouts
+    )
+    assert sig_extent1[-2:] == (True, True)
 
     # 4. BridgeError from bridge.composed_reduce_candidates is caught cleanly in cubek_candidates.
     from cubecl_torch.runtime import bridge

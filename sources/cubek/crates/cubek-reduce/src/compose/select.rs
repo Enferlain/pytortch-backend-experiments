@@ -15,10 +15,10 @@ use cubek_std::Hardware;
 ///    wider `HeldRow` topologies try next before falling back to `Streaming`).
 /// 2. Sub-plane rows (`lines < plane_dim`) where listed sub-plane `CubeGroups` fill the device ->
 ///    `CubeGroupsHeld`.
-/// 3. Short-to-medium rows (`lines <= 4 * plane_dim`) where 1 plane/row fills the device ->
+/// 3. Short-to-medium rows (`lines <= 2 * plane_dim`) where 1 plane/row fills the device ->
 ///    `PlaneHeld`.
 /// 4. Medium-to-long rows on plane-capable devices -> `CubeHeld` at the target plane count
-///    (escalating up to 16 planes if wider cooperation fits the register budget), seamlessly
+///    (escalating up to 32 planes if wider cooperation fits the register budget), seamlessly
 ///    transitioning to `CubeStreaming` / `PlaneStreaming` / `CubeGroupsStreaming` when `HeldRow`
 ///    declines.
 /// 5. Fallback for devices without a committed plane width -> `CubeGroupsHeld` /
@@ -53,7 +53,7 @@ pub(crate) fn select_candidate_name(
             let min_u = allowed_groups[0];
             let max_u = *allowed_groups.last().unwrap();
             let target_units = lines.div_ceil(4).next_power_of_two().clamp(min_u, max_u);
-            for units in ordered_sub_plane_units(target_units, allowed_groups) {
+            for units in ordered_sub_plane_units(target_units, allowed_groups, lines) {
                 let held = ComposeSetting::CubeGroupsHeld { units };
                 if let Ok(prep) = prepare_setting(hw, problem, held)
                     && hw.halvings_short_of_filling(prep.launch()) == 0
@@ -63,8 +63,9 @@ pub(crate) fn select_candidate_name(
             }
         }
 
-        // 3. Short-to-medium rows where one warp/row (0 shared mem, 0 sync_cube) fills the GPU.
-        if lines <= lanes * 4 {
+        // 3. Short-to-medium rows where one warp/row (0 shared mem, 0 sync_cube) fills the GPU
+        //    without pushing per-thread held registers into low-occupancy territory.
+        if lines <= lanes * 2 {
             let held = ComposeSetting::PlaneHeld { planes_per_cube: 4 };
             if let Ok(prep) = prepare_setting(hw, problem, held)
                 && hw.halvings_short_of_filling(prep.launch()) == 0
@@ -112,7 +113,7 @@ pub(crate) fn select_candidate_name(
             let min_u = allowed_groups[0];
             let max_u = *allowed_groups.last().unwrap();
             let target_units = lines.div_ceil(4).next_power_of_two().clamp(min_u, max_u);
-            for units in ordered_sub_plane_units(target_units, allowed_groups) {
+            for units in ordered_sub_plane_units(target_units, allowed_groups, lines) {
                 let stream = ComposeSetting::CubeGroupsStreaming { units };
                 if let Ok(prep) = prepare_setting(hw, problem, stream)
                     && hw.halvings_short_of_filling(prep.launch()) == 0
@@ -121,7 +122,7 @@ pub(crate) fn select_candidate_name(
                 }
             }
         }
-        if lines <= lanes * 4 {
+        if lines <= lanes * 2 {
             let stream = ComposeSetting::PlaneStreaming { planes_per_cube: 4 };
             if let Ok(prep) = prepare_setting(hw, problem, stream)
                 && hw.halvings_short_of_filling(prep.launch()) == 0
@@ -130,7 +131,9 @@ pub(crate) fn select_candidate_name(
             }
         }
 
-        let stream_order: &[usize] = if extent >= 2048 {
+        let stream_order: &[usize] = if extent >= 8192 {
+            &[32, 16, 8, 4, 2]
+        } else if extent >= 2048 {
             &[16, 8, 4, 2]
         } else if extent >= 64 {
             &[8, 4, 16, 2]
@@ -203,15 +206,15 @@ pub(crate) fn select_candidate_name(
     })
 }
 
-/// Orders `allowed` starting with `target` (if present) followed by the remaining listed values
-/// descending (preferring wider cooperation when `target` declines HeldRow).
-fn ordered_sub_plane_units(target: usize, allowed: &[usize]) -> Vec<usize> {
+/// Orders `allowed` starting with `target` (if present and `<= lines`) followed by the remaining
+/// listed values `<= lines` descending, so sub-plane groups never allocate permanently idle lanes.
+fn ordered_sub_plane_units(target: usize, allowed: &[usize], lines: usize) -> Vec<usize> {
     let mut order = Vec::with_capacity(allowed.len());
-    if allowed.contains(&target) {
+    if target <= lines && allowed.contains(&target) {
         order.push(target);
     }
     for &u in allowed.iter().rev() {
-        if u != target {
+        if u <= lines && u != target {
             order.push(u);
         }
     }

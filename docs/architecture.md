@@ -1,7 +1,7 @@
 # cubecl_torch: target architecture
 
-Status: **active reference** (drafted 2026-11-04; updated 2026-12-01 after the CubeCL `51e73bf4` /
-CubeK `dcda23c6` tile-stack migration and `fused-reduction-bridge` archive). It settles how we
+Status: **active reference** (drafted 2026-11-04; updated 2026-12-04 after `composed-reduction-bridge`
+dual-GPU qualification and default admission). It settles how we
 approach the project, so that later changes are measured against one statement instead of fragments
 in memories, beads and reviews. Sources: the discussion of 2026-11-04 (bead `zah.11`), the external
 review [`external_pilot_110426.md`](external_pilot_110426.md), and the bd memories
@@ -106,13 +106,14 @@ Mechanisms, most native first:
    replays Inductor's recorded schema-3 prologue/epilogue inside `RecordedReadOperand` and
    `RecordedWriteDestination` without materializing intermediates.
 2. **Composed reductions with per-element consumers** (one or more reductions coupled with
-   reduction-scope consumer passes and optional outer-scope stores). Built by generalizing CubeK's
-   tile-stack cooperative row-ownership (`Plane`, `Cube`, `CubeGroups`), register retention
-   (`HeldRow`), streaming fallback, and `RowStore`/`DestinationLaunch` primitives in `sources/cubek`
-   (active OpenSpec proposal: `openspec/changes/composed-reduction-bridge/`). Burn's legacy
-   `reduce_broadcasted` (`tracel-ai/burn @ 35589bf`, local gitignored
-   `.stage0-sources/burn/.../reduce_broadcasted/launch.rs`) was audited and rejected because it
-   only runs pre-tile-stack `UnitRoutine` (one thread per row).
+   reduction-scope consumer passes and optional outer-scope stores). Built in `sources/cubek`
+   (`cubek-microkernel::compose` + `cubek-reduce::compose`) by generalizing cooperative
+   row-ownership (`Unit`, `CubeGroups`, `Plane`, `Cube`), SSA `Sequence`-backed `HeldRow` with
+   `HeldLineFamily`, and `Streaming` fallback; lowered generically from Inductor's schema-3 SSA DAG
+   in `cubecl_torch/native/bridge/src/composed.rs` (`ComposeCandidate::list`, `select_by_rule`,
+   and dynamic `CUBEK_RULE`). Burn's legacy `reduce_broadcasted` (`tracel-ai/burn @ 35589bf`, local
+   gitignored `.stage0-sources/burn/.../reduce_broadcasted/launch.rs`) was audited and rejected
+   because it only runs pre-tile-stack `UnitRoutine` (one thread per row).
 3. **CubeK matmul and attention; `cubecl-tile` primitives.**
 4. **Plain CubeCL kernels** for pointwise work.
 5. **None fits:** extend the ecosystem in `sources/`, as deeply as needed. A new local physical
@@ -212,9 +213,9 @@ The full sweep of `inductor/legality.py`, `inductor/reduction_policy.py`, `induc
 | Front end | `CubeCLScheduling(SIMDScheduling)`, registered with `register_backend_for_device`; admission and fusion in `inductor/admission.py` | unchanged in kind; fusion declared from ecosystem capabilities |
 | Kernel body | recorded by `CubeCLKernel`, compiled by our Rust descriptor compiler (`native/src`) in a separate process | the same body replayed in CubeK hooks or a CubeCL kernel, in-process through the bridge |
 | Physical plans | native catalog: 42 plans (`compiler/plan.catalog`), 11 Welford (legacy `tile_row_sum` retired); legality in `inductor/legality.py` and `native/src/plan.rs` | **frozen**: no new strategies; reference and fallback; families retire one at a time |
-| Ecosystem path | runtime bridge (`native/bridge`, `runtime/bridge.py`, `inductor/bridged.py`) over CubeK's tile-stack `cubek-reduce` (`TileOperand` + `DestinationLaunch`, generic `ReduceCandidate` + `select.rs` zero-tuning rule, zero project-local routine catalog): covers plain `sum` (static & dynamic via `CUBEK_RULE` across all 4 live routine families: `UnitDirect`, `PlaneShuffle`, `CubeStaged`, `HypercubeLastArrival`) and fused single-`sum` prologue/epilogue reductions (RMSNorm `wgrad` + 9/9 varied non-RMSNorm fused patterns), **100%** in Triton's accuracy band (**40/40** full plain corpus, **44/44** live 4-family sweep, **6/6** fused RMSNorm on 3080 & 3090), **1.01–1.08×** Triton (CubeK / Triton kernel time; `<1×` faster, `>1×` slower) on plain/fused references (**0.56–1.21×** across 4-family & unsplit hypercube boundaries, **0.59–1.15×** on 7 non-RMSNorm fused workloads), and **1,515/1,515** CubeK CUDA ecosystem tests passing across all ops. Atomic fp32 reductions remain held out; reductions with a per-element pass are the next capability expansion | CubeK provides and selects in-band structures itself across all reduction families, matmul, and attention |
-| Selection | plain & fused `sum` reductions use CubeK's zero-tuning `select.rs` rule (`tuning_bypass`, 1.2–1.9 s cold first call vs Triton 0.58–0.74 s tracked on `zah.11`; warm host 260–585 µs vs Triton 93–186 µs tracked on `17v`); legacy non-sum/pointwise kernels keep first-use tuning | selection in the ecosystem at Triton's first-call and host floors across all families |
-| Qualification | reproducible qualification harness (`stage3_qualify.py`) on RTX 3080 and RTX 3090 with verified execution (`native_default` explicitly withdraws CubeK), full 40-case plain corpus, 44-case live 4-family sweep, and 336-case corpus manifest. The `optimizer`/`sdxl`/`anima` scoreboard is coverage/inventory-only today (RTX 3090 `--on-reject record` parity in `cubecl_torch/testing/results/fused-reduction-bridge.md` §3.3, not yet complete-training-step timing parity; coverage walls `4z8.22`, `4z8.11`, `4z8.3` remain open). Candidate-level non-selected gaps are tracked on `zah.7`/`zah.9`/`zah.11.1`, nonfinite classification harness follow-up on `86c` | both GPUs, on the current build, gating admission |
+| Ecosystem path | runtime bridge (`native/bridge`, `runtime/bridge.py`, `inductor/bridged.py`) over CubeK's tile-stack `cubek-reduce` (`TileOperand` + `DestinationLaunch` + `compose`, generic `ReduceCandidate`/`ComposeCandidate` + `select.rs` zero-tuning rules, zero project-local routine catalog): covers plain `sum` (static & dynamic via `CUBEK_RULE` across `UnitDirect`, `PlaneShuffle`, `CubeStaged`, `HypercubeLastArrival`), fused single-`sum` prologue/epilogue reductions (RMSNorm `wgrad` + 9/9 varied non-RMSNorm fused patterns), and Milestone-1 composed single-`sum` reductions with per-element consumers & dual-scope stores (RMSNorm fwd/`dx`, row-centering, L2 norm, gated RMS, multi-output, mixed-dtype; `HeldRow` + `Streaming` with 0 local-memory spills, 56/57 + 10,240-row verified band pass + 10/10 nonfinite + dynamic `AutotunedKernel` transitions on both RTX 3080 & 3090, beating Triton on 22/41 3080 & 15/19 3090 kernels, cold 1st-call `0.95–1.18×` Triton vs `1.4–3.9×` faster than native; hybrid long-row retention tracked on `zah.13`). Atomic fp32 reductions and multi-reduction compositions (Softmax/LayerNorm) remain out of scope | CubeK provides and selects in-band structures itself across all reduction families, matmul, and attention |
+| Selection | plain, fused, and Milestone-1 composed `sum` reductions use CubeK's zero-tuning `select.rs` rules (`tuning_bypass`, `0.95–1.18×` Triton cold first call on composed, `1.2–1.9 s` on plain/fused vs Triton `0.58–0.74 s` tracked on `zah.11`; warm host `260–585 µs` vs Triton `93–186 µs` tracked on `17v`); legacy non-sum/pointwise kernels keep first-use tuning | selection in the ecosystem at Triton's first-call and host floors across all families |
+| Qualification | reproducible qualification harnesses (`stage3_qualify.py`, `composed_qualify.py`) on RTX 3080 and RTX 3090 with verified execution (`native_default` explicitly withdraws CubeK), full 40-case plain corpus, 44-case live 4-family sweep, 57-case composed corpus + 10 nonfinite + dynamic transitions (`cubecl_torch/testing/results/composed-reduction-bridge.md`), and 336-case corpus manifest. The `optimizer`/`sdxl`/`anima` scoreboard is coverage/inventory-only today (RTX 3090 `--on-reject record` parity; coverage walls `4z8.22`, `4z8.11`, `4z8.3` remain open). Candidate-level non-selected gaps are tracked on `zah.7`/`zah.9`/`zah.11.1`, hybrid retention on `zah.13`, nonfinite harness follow-up on `86c` | both GPUs, on the current build, gating admission |
 | Ecosystem source | `sources/cubecl` at `51e73bf4` (`0.12.0-pre.3`, pushed to `enferlain/cubecl` `7070a2ca8`), `sources/cubek` at `dcda23c6` (`0.4.0-pre.3`, pushed to `enferlain/cubek` `fa38d073f`) plus our commits (`sources/NOTES.md`; upstream partial-warp `cuda-cpp` polyfill tracked on `064`) | grows with every capability we need |
 
 ## Migration
@@ -240,13 +241,13 @@ In order; the corpus manifest, the suite and the Triton band gate each step.
    tile-stack `TileOperand` / `DestinationLaunch` hooks (`native/bridge/src/fusion.rs`) with
    zero-tuning `select.rs` admission across plain and fused single-`sum` reductions (including
    split RMSNorm `wgrad` and varied non-RMSNorm fused prologues/epilogues).
-4. **Reductions with a per-element pass (next capability expansion — proposed in
-   `openspec/changes/composed-reduction-bridge/`).** Generalize from prologue → reduction →
-   per-output epilogue to generic reduction composition (Milestone 1: single `sum` reduction +
-   per-element consumers and optional outer-scope stores, derived directly from Inductor's
-   schema-3 SSA DAG), generalizing CubeK's tile-stack `HeldRow`, cooperative row ownership
-   (`Plane`, `Cube`, `CubeGroups`), streaming fallback, and `fusion.rs` replay rather than
-   wrapping RMSNorm-specific kernels or Burn's legacy `reduce_broadcasted`.
+4. **Reductions with a per-element pass (done — `composed-reduction-bridge`).** Generalized from
+   prologue → reduction → per-output epilogue to generic reduction composition (Milestone 1: single
+   `float32`-accumulated `sum` reduction + per-element consumers and optional outer-scope stores,
+   derived directly from Inductor's schema-3 SSA DAG), generalizing CubeK's tile-stack `HeldRow`,
+   cooperative row ownership (`Unit`, `CubeGroups`, `Plane`, `Cube`), streaming fallback, and
+   seeded replay (`native/bridge/src/composed.rs`) with zero-tuning `select_by_rule` admission
+   across RMSNorm and non-normalization workloads (`results/composed-reduction-bridge.md`).
 5. **Classify every rule** (table above), moving remaining physical policy into `sources/`.
 6. **Expand by semantic capability:** several reductions (softmax, LayerNorm), Welford, multiple
    outputs, argmax ties, masks, split and cooperative reductions; CubeCL/CubeK tile-stack and Burn

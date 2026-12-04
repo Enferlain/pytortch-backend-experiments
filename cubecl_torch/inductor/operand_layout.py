@@ -77,9 +77,13 @@ def _tree_layout(expr, tree, *, encode_fn=None):
         denom, modulo = sympy.symbols(
             "denom modulo", cls=lambda n: sympy.Wild(n, exclude=[symbol])
         )
+        # Ignore the root flat symbol itself when counting split sub-dimensions
+        # so deferred layout extraction (after outer stores add ``symbol`` to
+        # ``tree.nodes``) matches load-time dimensionality.
+        sub_nodes = sum(1 for k in tree.nodes if k != symbol)
         num_dims = max(
             2,
-            len(tree.nodes),
+            sub_nodes,
             factored.count(FloorDiv(symbol, denom))
             + factored.count(ModularIndexing(symbol, denom, modulo)),
         )

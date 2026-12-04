@@ -1207,8 +1207,25 @@ pub unsafe extern "C" fn bridge_composed_reduce_launch(
                         (handle.clone(), *elem, len)
                     })
                     .collect();
+                let buf_aligns: Vec<usize> = memory
+                    .iter()
+                    .map(|&(ptr, _)| {
+                        if ptr == 0 {
+                            16
+                        } else {
+                            ptr.isolate_lowest_one().min(16) as usize
+                        }
+                    })
+                    .collect();
                 let run = || {
-                    composed::launch(client, candidate, &parsed.body, &buffers, &runtime_scalars)
+                    composed::launch_with_aligns(
+                        client,
+                        candidate,
+                        &parsed.body,
+                        &buffers,
+                        &buf_aligns,
+                        &runtime_scalars,
+                    )
                 };
                 match static_sizes {
                     0 => run(),

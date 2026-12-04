@@ -23,9 +23,7 @@
 //! CubeK's [`ComposeStage0`], [`ComposeOuterStage`], [`ComposeStage1`], and
 //! [`HeldLineFamily`] extension traits.
 
-use crate::fusion::{
-    RecordedBuffer, build_array_table, gather_lanes, int64, lane_offset, to_int64,
-};
+use crate::fusion::{RecordedBuffer, build_array_table, int64, to_int64};
 use cubecl::frontend::assign;
 use cubecl::ir::{
     ElemType, ExpandValue, FloatKind, IntKind, Scope, UIntKind,
@@ -606,6 +604,139 @@ fn is_cheap_unary_recompute(op: &Value) -> bool {
     matches!(op["op"].as_str(), Some("cast" | "neg" | "abs"))
 }
 
+fn is_finite_nonzero_float_const(op: &Value) -> bool {
+    op["op"].as_str() == Some("constant")
+        && op["dtype"]
+            .as_str()
+            .is_some_and(|d| matches!(d, "float32" | "float16" | "bfloat16" | "float64"))
+        && op["value"]
+            .as_f64()
+            .is_some_and(|v| v.is_finite() && v != 0.0)
+}
+
+fn gcd_usize(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+fn largest_pow2_dividing(v: usize, cap: usize) -> usize {
+    if cap <= 1 {
+        return 1;
+    }
+    if v == 0 {
+        return 1usize << cap.ilog2();
+    }
+    let g = gcd_usize(v, cap);
+    let p2 = g.isolate_lowest_one();
+    p2.max(1)
+}
+
+/// Largest power of two dividing `lane_count` that is guaranteed to divide
+/// `index(linear, runtime_scalars, r_base)` for every `linear >= 0` and every
+/// `r_base = line * lane_count`.
+fn index_vec_alignment(
+    index: &Value,
+    reduction_slot: usize,
+    runtime_scalars: &[i64],
+    lane_count: usize,
+) -> usize {
+    if lane_count <= 1 {
+        return 1;
+    }
+    fn expr_div(
+        node: &Value,
+        reduction_slot: usize,
+        runtime_scalars: &[i64],
+        lane_count: usize,
+    ) -> usize {
+        match node["op"].as_str() {
+            Some("constant") => node["value"].as_i64().map_or(1, |c| {
+                largest_pow2_dividing(c.unsigned_abs() as usize, lane_count)
+            }),
+            Some("scalar") => {
+                let Some(slot) = node["slot"].as_u64().map(|v| v as usize) else {
+                    return 1;
+                };
+                if slot == reduction_slot {
+                    lane_count
+                } else {
+                    runtime_scalars.get(slot).map_or(1, |&v| {
+                        largest_pow2_dividing(v.unsigned_abs() as usize, lane_count)
+                    })
+                }
+            }
+            Some("linear") => 1,
+            Some("add") => node["args"].as_array().map_or(1, |args| {
+                args.iter().fold(lane_count, |acc, a| {
+                    gcd_usize(
+                        acc,
+                        expr_div(a, reduction_slot, runtime_scalars, lane_count),
+                    )
+                })
+            }),
+            Some("mul") => node["args"].as_array().map_or(1, |args| {
+                args.iter().fold(1usize, |acc, a| {
+                    acc.saturating_mul(expr_div(a, reduction_slot, runtime_scalars, lane_count))
+                        .min(lane_count)
+                })
+            }),
+            _ => 1,
+        }
+    }
+    largest_pow2_dividing(
+        expr_div(index, reduction_slot, runtime_scalars, lane_count),
+        lane_count,
+    )
+}
+
+/// Computes per-buffer safe vectorization width (a power of two dividing
+/// `lane_count` and fitting within 16-byte transactions and runtime pointer
+/// alignment) for all unit-stride loads/stores in `ops`.
+fn compute_stage_vec_widths(
+    ops: &[Value],
+    total_buffers: usize,
+    buffers: &[(cubecl::server::Handle, ElemType, usize)],
+    buf_aligns: &[usize],
+    reduction_slot: usize,
+    runtime_scalars: &[i64],
+    lane_count: usize,
+) -> Vec<usize> {
+    if lane_count <= 1 {
+        return vec![1; total_buffers];
+    }
+    let mut widths = vec![1usize; total_buffers];
+    for b in 0..total_buffers {
+        let elem_bytes = buffers[b].1.size();
+        let align = buf_aligns.get(b).copied().unwrap_or(1).min(16);
+        if elem_bytes > 0 && align >= elem_bytes {
+            let max_elems = (align / elem_bytes).min(lane_count);
+            widths[b] = largest_pow2_dividing(lane_count, max_elems);
+        }
+    }
+    for op in ops {
+        let kind = op["op"].as_str().unwrap_or("");
+        if !matches!(kind, "load" | "store") || op["validate"] == true {
+            continue;
+        }
+        let Some(b) = op["buffer"].as_u64().map(|v| v as usize) else {
+            continue;
+        };
+        if b >= total_buffers {
+            continue;
+        }
+        if replay::reduction_coefficient(&op["index"], Some(reduction_slot)) == Some(1) {
+            let idx_align =
+                index_vec_alignment(&op["index"], reduction_slot, runtime_scalars, lane_count);
+            widths[b] = largest_pow2_dividing(gcd_usize(widths[b], idx_align), widths[b]);
+        }
+    }
+    widths
+}
+
 impl RetentionPlan {
     /// Derives a physical retention plan from `dag` and `descriptor["ops"]`.
     ///
@@ -627,14 +758,79 @@ impl RetentionPlan {
             }
         }
 
+        // Collect Stage-1 `add`/`sub` input IDs so physical retention does not
+        // sever `fma(a, b, c)` contraction across Stage0->Stage1 or Outer->Stage1
+        // boundaries when recomputing the multiply/constant-div in Stage 1 costs
+        // no extra registers or DRAM traffic.
+        let mut stage1_add_sub_inputs: HashSet<&str> = HashSet::new();
+        for (i, op) in ops.iter().enumerate() {
+            if dag.op_domains[i] == Domain::Element
+                && dag.op_depths[i] >= 1
+                && matches!(op["op"].as_str(), Some("add" | "sub"))
+            {
+                for arg in op_args(op) {
+                    stage1_add_sub_inputs.insert(arg);
+                }
+            }
+        }
+
         // 1. Decide `RetentionChoice` for each semantic `ElementLive` value.
         let mut choices: Vec<(String, RetentionChoice)> =
             Vec::with_capacity(dag.element_live.len());
         let mut retained_slots: Vec<RetainedSlot> = Vec::new();
         let mut retained_ids: HashSet<String> = HashSet::new();
 
+        // Helper: inspect one operand of a `mul` feeding a Stage-1 `add`/`sub`
+        // to see whether peeling the `mul` into Stage 1 needs 0 extra held bytes
+        // (`Ok(None)`) or one leaf load slot (`Ok(Some((id, elem)))`).
+        let classify_mul_operand = |arg_id: &str,
+                                    retained_ids: &HashSet<String>|
+         -> Result<Option<Option<(String, ElemType)>>, Error> {
+            let Some(&arg_idx) = index_by_id.get(arg_id) else {
+                return Ok(None);
+            };
+            let arg_op = &ops[arg_idx];
+            let kind = arg_op["op"].as_str().unwrap_or("");
+            if matches!(kind, "constant" | "scalar_value" | "index")
+                || is_outer_broadcast_load(arg_op, has_outer_rows)
+                || retained_ids.contains(arg_id)
+            {
+                return Ok(Some(None));
+            }
+            if kind == "load" {
+                let dtype = arg_op["dtype"].as_str().ok_or("load dtype missing")?;
+                return Ok(Some(Some((arg_id.to_string(), replay::elem(dtype)?))));
+            }
+            if kind == "cast"
+                && let Some(src_id) = arg_op["args"]
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(Value::as_str)
+                && let Some(&src_idx) = index_by_id.get(src_id)
+            {
+                let src_op = &ops[src_idx];
+                if src_op["op"].as_str() == Some("index")
+                    || is_outer_broadcast_load(src_op, has_outer_rows)
+                    || retained_ids.contains(src_id)
+                {
+                    return Ok(Some(None));
+                }
+                if src_op["op"].as_str() == Some("load") {
+                    let arg_elem =
+                        replay::elem(arg_op["dtype"].as_str().ok_or("cast dtype missing")?)?;
+                    let src_elem =
+                        replay::elem(src_op["dtype"].as_str().ok_or("cast src dtype missing")?)?;
+                    if src_elem.size() <= arg_elem.size() {
+                        return Ok(Some(Some((src_id.to_string(), src_elem))));
+                    }
+                }
+            }
+            Ok(None)
+        };
+
         // First pass: handle coordinate index recomputes, outer-broadcast reloads,
-        // widening-cast narrowing, cheap unary recomputes, and multi-input intermediates.
+        // widening-cast narrowing, FMA-preserving `mul` peeling, cheap unary
+        // recomputes, and multi-input intermediates.
         for lv in &dag.element_live {
             let op = &ops[index_by_id[lv.id.as_str()]];
             if op["op"].as_str() == Some("index") {
@@ -688,6 +884,39 @@ impl RetentionPlan {
                     }
                 }
             }
+            // FMA-preserving peel: when `mul(a, b)` feeds a Stage-1 `add`/`sub`,
+            // retaining the pre-rounded product would sever `fma(a, b, ...)` contraction.
+            // Peel into `Recompute` when its leaf operands fit within the `mul`'s own byte size.
+            if op["op"].as_str() == Some("mul")
+                && stage1_add_sub_inputs.contains(lv.id.as_str())
+                && let Some(args) = op["args"].as_array()
+                && args.len() == 2
+                && let (Some(a_id), Some(b_id)) = (args[0].as_str(), args[1].as_str())
+                && let (Some(a_need), Some(b_need)) = (
+                    classify_mul_operand(a_id, &retained_ids)?,
+                    classify_mul_operand(b_id, &retained_ids)?,
+                )
+            {
+                let mut new_slots: Vec<(String, ElemType)> = Vec::new();
+                for need in [a_need, b_need].into_iter().flatten() {
+                    if !retained_ids.contains(&need.0)
+                        && !new_slots.iter().any(|(id, _)| id == &need.0)
+                    {
+                        new_slots.push(need);
+                    }
+                }
+                let extra_bytes: usize = new_slots.iter().map(|(_, e)| e.size()).sum();
+                let lv_elem = replay::elem(&lv.dtype)?;
+                if extra_bytes <= lv_elem.size() {
+                    choices.push((lv.id.clone(), RetentionChoice::Recompute));
+                    for (id, elem) in new_slots {
+                        if retained_ids.insert(id.clone()) {
+                            retained_slots.push(RetainedSlot { id, elem });
+                        }
+                    }
+                    continue;
+                }
+            }
             // Check for a cheap unary/cast op whose single input is already retained.
             if is_cheap_unary_recompute(op)
                 && let Some(src_id) = op["args"]
@@ -717,19 +946,63 @@ impl RetentionPlan {
 
         let live_bytes_per_elem: usize = retained_slots.iter().map(|s| s.elem.size()).sum();
 
-        // 2. Build `OuterLive` 32-bit word layout.
+        // 2. Build `OuterLive` 32-bit word layout, preserving FMA contraction on
+        //    `truediv(outer_val, const)` / `mul(outer_val, const)` feeding Stage-1
+        //    `add`/`sub` by broadcasting `outer_val` and replaying the constant scale
+        //    in Stage 1 (zero extra broadcast words).
         let mut outer_live_slots: Vec<OuterLiveSlot> = Vec::with_capacity(dag.outer_live.len());
+        let mut seen_outer_ids: HashSet<String> = HashSet::new();
         let mut word_offset = 0usize;
         for lv in &dag.outer_live {
-            let elem = replay::elem(&lv.dtype)?;
-            let word_count = outer_words_for_elem(elem)?;
-            outer_live_slots.push(OuterLiveSlot {
-                id: lv.id.clone(),
-                elem,
-                word_offset,
-                word_count,
-            });
-            word_offset += word_count;
+            let lv_elem = replay::elem(&lv.dtype)?;
+            let lv_words = outer_words_for_elem(lv_elem)?;
+            let mut broadcast_id = lv.id.clone();
+            let mut broadcast_elem = lv_elem;
+            let mut broadcast_words = lv_words;
+
+            if stage1_add_sub_inputs.contains(lv.id.as_str())
+                && let Some(&lv_idx) = index_by_id.get(lv.id.as_str())
+            {
+                let op = &ops[lv_idx];
+                let kind = op["op"].as_str().unwrap_or("");
+                if matches!(kind, "truediv" | "mul")
+                    && let Some(args) = op["args"].as_array()
+                    && args.len() == 2
+                    && let (Some(a_id), Some(b_id)) = (args[0].as_str(), args[1].as_str())
+                {
+                    let a_idx = index_by_id[a_id];
+                    let b_idx = index_by_id[b_id];
+                    let peeled_src = if is_finite_nonzero_float_const(&ops[b_idx]) {
+                        Some((a_id, a_idx))
+                    } else if kind == "mul" && is_finite_nonzero_float_const(&ops[a_idx]) {
+                        Some((b_id, b_idx))
+                    } else {
+                        None
+                    };
+                    if let Some((src_id, src_idx)) = peeled_src
+                        && dag.op_domains[src_idx] == Domain::Outer
+                        && let Some(src_dtype) = ops[src_idx]["dtype"].as_str()
+                    {
+                        let src_elem = replay::elem(src_dtype)?;
+                        let src_words = outer_words_for_elem(src_elem)?;
+                        if src_words <= lv_words {
+                            broadcast_id = src_id.to_string();
+                            broadcast_elem = src_elem;
+                            broadcast_words = src_words;
+                        }
+                    }
+                }
+            }
+
+            if seen_outer_ids.insert(broadcast_id.clone()) {
+                outer_live_slots.push(OuterLiveSlot {
+                    id: broadcast_id,
+                    elem: broadcast_elem,
+                    word_offset,
+                    word_count: broadcast_words,
+                });
+                word_offset += broadcast_words;
+            }
         }
         if word_offset > MAX_OUTER_LIVE_WORDS {
             return Err(format!(
@@ -742,19 +1015,36 @@ impl RetentionPlan {
         //    to scalar slot `reduction_slot`, right after the descriptor's runtime scalars).
         let empty_stop: HashSet<&str> = HashSet::new();
 
+        // Helper: annotate load cache eviction hints BEFORE `bind_reduction`
+        // (while `{"op": "reduction"}` nodes are still present) matching
+        // Triton's `evict_last` (retained in L1/L2 for reuse across passes or
+        // rows) vs `evict_first` (streaming single-use full-domain read).
+        let tag_load_hints = |ops: &mut [Value], full_domain_retained: bool| {
+            for op in ops.iter_mut() {
+                if op["op"].as_str() != Some("load") || op["validate"] == true {
+                    continue;
+                }
+                let is_bcast = is_outer_broadcast_load(op, has_outer_rows)
+                    || !index_uses_reduction(&op["index"]);
+                if is_bcast || full_domain_retained {
+                    op["retained"] = Value::Bool(true);
+                    op["streaming"] = Value::Bool(false);
+                } else {
+                    op["streaming"] = Value::Bool(true);
+                    op["retained"] = Value::Bool(false);
+                }
+            }
+        };
+
         // Stage 0 (HeldRow): closure of {reduction.operand_id} U {retained_slots}.
         let mut s0_held_roots: Vec<&str> = vec![reduction.operand_id.as_str()];
         for slot in &retained_slots {
             s0_held_roots.push(slot.id.as_str());
         }
         let s0_held_indices = backward_closure_ids(ops, &index_by_id, &s0_held_roots, &empty_stop);
-        let stage0_held_ops = replay::bind_reduction(
-            &s0_held_indices
-                .iter()
-                .map(|&i| ops[i].clone())
-                .collect::<Vec<_>>(),
-            reduction_slot,
-        );
+        let mut s0_held_raw: Vec<Value> = s0_held_indices.iter().map(|&i| ops[i].clone()).collect();
+        tag_load_hints(&mut s0_held_raw, false);
+        let stage0_held_ops = replay::bind_reduction(&s0_held_raw, reduction_slot);
 
         // Stage 0 (Streaming): closure of {reduction.operand_id} only.
         let s0_stream_indices = backward_closure_ids(
@@ -763,13 +1053,10 @@ impl RetentionPlan {
             &[reduction.operand_id.as_str()],
             &empty_stop,
         );
-        let stage0_streaming_ops = replay::bind_reduction(
-            &s0_stream_indices
-                .iter()
-                .map(|&i| ops[i].clone())
-                .collect::<Vec<_>>(),
-            reduction_slot,
-        );
+        let mut s0_stream_raw: Vec<Value> =
+            s0_stream_indices.iter().map(|&i| ops[i].clone()).collect();
+        tag_load_hints(&mut s0_stream_raw, true);
+        let stage0_streaming_ops = replay::bind_reduction(&s0_stream_raw, reduction_slot);
 
         // OuterStage: closure of {outer_stores} U {outer_live_slots}, stopping at {reduction.id}.
         let red_stop: HashSet<&str> = HashSet::from([reduction.id.as_str()]);
@@ -798,26 +1085,19 @@ impl RetentionPlan {
         }
         let s1_held_indices =
             backward_closure(ops, &index_by_id, &dag.reduction_stores, &s1_held_stop);
-        let stage1_held_ops = replay::bind_reduction(
-            &s1_held_indices
-                .iter()
-                .map(|&i| ops[i].clone())
-                .collect::<Vec<_>>(),
-            reduction_slot,
-        );
+        let mut s1_held_raw: Vec<Value> = s1_held_indices.iter().map(|&i| ops[i].clone()).collect();
+        tag_load_hints(&mut s1_held_raw, false);
+        let stage1_held_ops = replay::bind_reduction(&s1_held_raw, reduction_slot);
 
         // Stage 1 (Streaming): closure of {reduction_stores}, stopping only at {outer_live}.
         let s1_stream_stop: HashSet<&str> =
             outer_live_slots.iter().map(|s| s.id.as_str()).collect();
         let s1_stream_indices =
             backward_closure(ops, &index_by_id, &dag.reduction_stores, &s1_stream_stop);
-        let stage1_streaming_ops = replay::bind_reduction(
-            &s1_stream_indices
-                .iter()
-                .map(|&i| ops[i].clone())
-                .collect::<Vec<_>>(),
-            reduction_slot,
-        );
+        let mut s1_stream_raw: Vec<Value> =
+            s1_stream_indices.iter().map(|&i| ops[i].clone()).collect();
+        tag_load_hints(&mut s1_stream_raw, false);
+        let stage1_streaming_ops = replay::bind_reduction(&s1_stream_raw, reduction_slot);
 
         Ok(Self {
             choices,
@@ -1471,6 +1751,7 @@ pub struct Stage0Spec {
     pub buffer_slots: Vec<usize>,
     pub total_buffers: usize,
     pub lane_count: usize,
+    pub buf_vec_widths: Vec<usize>,
 }
 
 #[derive(CubeType, CubeLaunch)]
@@ -1578,38 +1859,30 @@ mod recorded_eval_stage0_held {
         for slot in &spec.retained_slots {
             requested.push(slot.id.clone());
         }
-        let empty_seeds = HashMap::new();
+        let per_lane_seeds = vec![HashMap::new(); lanes];
+        let collected = replay::emit_vector_line(
+            scope,
+            &ops,
+            &arrays,
+            linear,
+            &base_scalars,
+            r_base,
+            lanes,
+            &spec.buf_vec_widths,
+            &per_lane_seeds,
+            &requested,
+        )
+        .expect("stage0 held vector replay");
 
-        let mut reduced_lanes: Vec<IrValue> = Vec::with_capacity(lanes);
-        let mut slot_lanes: Vec<Vec<IrValue>> =
-            vec![Vec::with_capacity(lanes); spec.retained_slots.len()];
-
-        for lane in 0..lanes {
-            let r_lane = lane_offset(scope, r_base, lane);
-            let mut scalars = Vec::with_capacity(base_scalars.len() + 1);
-            scalars.extend_from_slice(&base_scalars);
-            scalars.push(r_lane);
-            let out = replay::emit_with_seeds(
-                scope,
-                &ops,
-                &arrays,
-                linear,
-                &scalars,
-                &empty_seeds,
-                &requested,
-            )
-            .expect("stage0 held replay");
-            reduced_lanes.push(cast_if_needed(scope, out[0], spec.operand_elem, acc_elem));
-            for (m, &v) in out[1..].iter().enumerate() {
-                slot_lanes[m].push(v);
-            }
-        }
-
+        let reduced_lanes: Vec<IrValue> = collected[0]
+            .iter()
+            .map(|&v| cast_if_needed(scope, v, spec.operand_elem, acc_elem))
+            .collect();
         let reduced_vec = construct_vec(scope, lanes, acc_elem, reduced_lanes);
         let held_slots: Vec<ExpandValue> = spec
             .retained_slots
             .iter()
-            .zip(slot_lanes)
+            .zip(collected.into_iter().skip(1))
             .map(|(slot, vals)| ExpandValue::from(construct_vec(scope, lanes, slot.elem, vals)))
             .collect();
 
@@ -1650,25 +1923,25 @@ mod recorded_eval_stage0_streaming {
         let acc_elem = Acc::elem_type(scope);
         let base_scalars = runtime_scalar_values(scope, runtime_scalars);
         let requested = [spec.operand_id.clone()];
-        let empty_seeds = HashMap::new();
-
-        let gathered = gather_lanes(scope, lanes, acc_elem, |lane| {
-            let r_lane = lane_offset(scope, r_base, lane);
-            let mut scalars = Vec::with_capacity(base_scalars.len() + 1);
-            scalars.extend_from_slice(&base_scalars);
-            scalars.push(r_lane);
-            let out = replay::emit_with_seeds(
-                scope,
-                &ops,
-                &arrays,
-                linear,
-                &scalars,
-                &empty_seeds,
-                &requested,
-            )
-            .expect("stage0 streaming replay");
-            cast_if_needed(scope, out[0], spec.operand_elem, acc_elem)
-        });
+        let per_lane_seeds = vec![HashMap::new(); lanes];
+        let collected = replay::emit_vector_line(
+            scope,
+            &ops,
+            &arrays,
+            linear,
+            &base_scalars,
+            r_base,
+            lanes,
+            &spec.buf_vec_widths,
+            &per_lane_seeds,
+            &requested,
+        )
+        .expect("stage0 streaming vector replay");
+        let reduced_lanes: Vec<IrValue> = collected[0]
+            .iter()
+            .map(|&v| cast_if_needed(scope, v, spec.operand_elem, acc_elem))
+            .collect();
+        let gathered = construct_vec(scope, lanes, acc_elem, reduced_lanes);
         NativeExpand::from(ExpandValue::from(gathered))
     }
 }
@@ -1784,6 +2057,7 @@ pub struct Stage1Spec {
     pub buffer_slots: Vec<usize>,
     pub total_buffers: usize,
     pub lane_count: usize,
+    pub buf_vec_widths: Vec<usize>,
 }
 
 #[derive(CubeType, CubeLaunch)]
@@ -1873,19 +2147,29 @@ mod recorded_eval_stage1_held {
         let held_vecs: Vec<IrValue> = held.slots.iter().map(|ev| ev.read_value(scope)).collect();
         assert_eq!(held_vecs.len(), spec.retained_slots.len());
 
-        for lane in 0..lanes {
-            let r_lane = lane_offset(scope, r_base, lane);
-            let mut scalars = Vec::with_capacity(base_scalars.len() + 1);
-            scalars.extend_from_slice(&base_scalars);
-            scalars.push(r_lane);
-            let mut seeds = outer_seeds.clone();
-            for (slot, &vec_val) in spec.retained_slots.iter().zip(&held_vecs) {
-                let scalar = extract_lane(scope, vec_val, lanes, lane);
-                seeds.insert(slot.id.clone(), scalar);
-            }
-            replay::emit_with_seeds(scope, &ops, &arrays, linear, &scalars, &seeds, &[])
-                .expect("stage1 held replay");
-        }
+        let per_lane_seeds: Vec<HashMap<String, IrValue>> = (0..lanes)
+            .map(|lane| {
+                let mut seeds = outer_seeds.clone();
+                for (slot, &vec_val) in spec.retained_slots.iter().zip(&held_vecs) {
+                    let scalar = extract_lane(scope, vec_val, lanes, lane);
+                    seeds.insert(slot.id.clone(), scalar);
+                }
+                seeds
+            })
+            .collect();
+        replay::emit_vector_line(
+            scope,
+            &ops,
+            &arrays,
+            linear,
+            &base_scalars,
+            r_base,
+            lanes,
+            &spec.buf_vec_widths,
+            &per_lane_seeds,
+            &[],
+        )
+        .expect("stage1 held vector replay");
     }
 }
 
@@ -1921,14 +2205,20 @@ mod recorded_eval_stage1_streaming {
         let base_scalars = runtime_scalar_values(scope, runtime_scalars);
 
         let outer_seeds = unpack_outer_seeds(scope, outer_live, &spec.outer_live_slots);
-        for lane in 0..lanes {
-            let r_lane = lane_offset(scope, r_base, lane);
-            let mut scalars = Vec::with_capacity(base_scalars.len() + 1);
-            scalars.extend_from_slice(&base_scalars);
-            scalars.push(r_lane);
-            replay::emit_with_seeds(scope, &ops, &arrays, linear, &scalars, &outer_seeds, &[])
-                .expect("stage1 streaming replay");
-        }
+        let per_lane_seeds = vec![outer_seeds; lanes];
+        replay::emit_vector_line(
+            scope,
+            &ops,
+            &arrays,
+            linear,
+            &base_scalars,
+            r_base,
+            lanes,
+            &spec.buf_vec_widths,
+            &per_lane_seeds,
+            &[],
+        )
+        .expect("stage1 streaming vector replay");
     }
 }
 
@@ -1938,7 +2228,8 @@ mod recorded_eval_stage1_streaming {
 
 /// Launches a composed reduction `body` over descriptor-ordered `buffers` and
 /// runtime `scalars` (empty for static descriptors) using the opaque CubeK
-/// `candidate`.
+/// `candidate`, assuming 16-byte aligned buffer starts (CubeCL allocations).
+#[allow(dead_code)]
 pub fn launch(
     client: &Client,
     candidate: &ComposeCandidate,
@@ -1946,9 +2237,32 @@ pub fn launch(
     buffers: &[(cubecl::server::Handle, ElemType, usize)],
     runtime_scalars: &[i64],
 ) -> Result<(), String> {
+    let default_aligns = vec![16usize; buffers.len()];
+    launch_with_aligns(
+        client,
+        candidate,
+        body,
+        buffers,
+        &default_aligns,
+        runtime_scalars,
+    )
+}
+
+/// Like [`launch`], taking each buffer's actual runtime pointer alignment (in
+/// bytes, up to 16) so vectorized global loads/stores never emit misaligned
+/// transactions on sliced/offset external tensors.
+pub fn launch_with_aligns(
+    client: &Client,
+    candidate: &ComposeCandidate,
+    body: &ComposedBody,
+    buffers: &[(cubecl::server::Handle, ElemType, usize)],
+    buf_aligns: &[usize],
+    runtime_scalars: &[i64],
+) -> Result<(), String> {
     body.validate_runtime_extents(runtime_scalars)?;
     let problem = body.problem();
     let total_buffers = body.total_buffers;
+    let reduction_slot = body.num_scalars;
 
     let build_scalars = || -> SequenceArg<i64> { runtime_scalars.iter().copied().collect() };
 
@@ -1997,6 +2311,16 @@ pub fn launch(
                     )
                 };
                 let (seq, buffer_slots) = build_stage_bufs(s0_bufs);
+                let lane_count = prep.lane_count();
+                let buf_vec_widths = compute_stage_vec_widths(
+                    s0_ops,
+                    total_buffers,
+                    buffers,
+                    buf_aligns,
+                    reduction_slot,
+                    runtime_scalars,
+                    lane_count,
+                );
                 RecordedStage0ArgLaunch::new(
                     seq,
                     build_scalars(),
@@ -2011,7 +2335,8 @@ pub fn launch(
                         },
                         buffer_slots,
                         total_buffers,
-                        lane_count: prep.lane_count(),
+                        lane_count,
+                        buf_vec_widths,
                     },
                 )
             },
@@ -2041,6 +2366,16 @@ pub fn launch(
                     )
                 };
                 let (seq, buffer_slots) = build_stage_bufs(s1_bufs);
+                let lane_count = prep.lane_count();
+                let buf_vec_widths = compute_stage_vec_widths(
+                    s1_ops,
+                    total_buffers,
+                    buffers,
+                    buf_aligns,
+                    reduction_slot,
+                    runtime_scalars,
+                    lane_count,
+                );
                 RecordedStage1ArgLaunch::new(
                     seq,
                     build_scalars(),
@@ -2054,7 +2389,8 @@ pub fn launch(
                         outer_live_slots: body.retention.outer_live_slots.clone(),
                         buffer_slots,
                         total_buffers,
-                        lane_count: prep.lane_count(),
+                        lane_count,
+                        buf_vec_widths,
                     },
                 )
             },
@@ -2393,17 +2729,49 @@ mod tests {
         );
         assert_eq!(bf16_body.retention.live_bytes_per_elem, 2);
         assert_eq!(bf16_body.storage_elem, ElemType::Float(FloatKind::BF16));
+
+        // Verify load cache eviction hints are tagged BEFORE `bind_reduction`:
+        // - full-domain x_raw is streaming (`evict_first`) in Stage 0 HeldRow and Stage 1 Streaming,
+        //   and retained (`evict_last`) in Stage 0 Streaming (reused in Pass 2);
+        // - outer-broadcast w_raw (`index: reduction`) is retained (`evict_last`) in Stage 1.
+        let load_hint = |stage_ops: &[Value], id: &str| {
+            let op = stage_ops
+                .iter()
+                .find(|op| op["id"].as_str() == Some(id))
+                .expect("expected load op");
+            (op["retained"] == true, op["streaming"] == true)
+        };
+        assert_eq!(
+            load_hint(&f32_body.retention.stage0_held_ops, "x_raw"),
+            (false, true)
+        );
+        assert_eq!(
+            load_hint(&f32_body.retention.stage0_streaming_ops, "x_raw"),
+            (true, false)
+        );
+        assert_eq!(
+            load_hint(&f32_body.retention.stage1_held_ops, "w_raw"),
+            (true, false)
+        );
+        assert_eq!(
+            load_hint(&f32_body.retention.stage1_streaming_ops, "x_raw"),
+            (false, true)
+        );
+        assert_eq!(
+            load_hint(&f32_body.retention.stage1_streaming_ops, "w_raw"),
+            (true, false)
+        );
     }
 
     #[test]
-    fn analyzes_rmsnorm_dx_shared_intermediate_and_heterogeneous_slots() {
+    fn analyzes_rmsnorm_dx_fma_preserving_peel_and_heterogeneous_slots() {
         let bf16_dx =
             ComposedBody::new(&rmsnorm_dx_desc(32, 4096, "bfloat16"), &layout_2d(32, 4096))
                 .expect("rmsnorm_dx bf16");
         assert_eq!(bf16_dx.dag.barrier_count, 1);
         assert_eq!(bf16_dx.dag.outer_stores.len(), 0);
         assert_eq!(bf16_dx.dag.reduction_stores.len(), 1);
-        // Semantic ElementLive cuts: `x_f32` and `tmp2 = dy_f32 * w_f32`.
+        // Semantic ElementLive cuts stay pure: `x_f32` and `tmp2 = dy_f32 * w_f32`.
         let sem_ids: Vec<&str> = bf16_dx
             .dag
             .element_live
@@ -2411,19 +2779,22 @@ mod tests {
             .map(|lv| lv.id.as_str())
             .collect();
         assert_eq!(sem_ids, vec!["x_f32", "tmp2"]);
-        // Physical RetentionPlan: heterogeneous slots [x_raw: bf16 (2 B), tmp2: f32 (4 B)] = 6 B!
+        // FMA-preserving physical RetentionPlan peels `tmp2 = mul(dy_f32, w_f32)`
+        // (which feeds Stage-1 `sub`) into narrowed `dy_raw: bf16` (2 B) + L1-reloaded
+        // outer-broadcast `w_raw`, preserving `fma(dy, w, -(x * c))` and reducing
+        // held footprint to [x_raw: bf16, dy_raw: bf16] = 4 B!
         assert_eq!(bf16_dx.retention.retained_slots.len(), 2);
         assert_eq!(bf16_dx.retention.retained_slots[0].id, "x_raw");
         assert_eq!(
             bf16_dx.retention.retained_slots[0].elem,
             ElemType::Float(FloatKind::BF16)
         );
-        assert_eq!(bf16_dx.retention.retained_slots[1].id, "tmp2");
+        assert_eq!(bf16_dx.retention.retained_slots[1].id, "dy_raw");
         assert_eq!(
             bf16_dx.retention.retained_slots[1].elem,
-            ElemType::Float(FloatKind::F32)
+            ElemType::Float(FloatKind::BF16)
         );
-        assert_eq!(bf16_dx.retention.live_bytes_per_elem, 6);
+        assert_eq!(bf16_dx.retention.live_bytes_per_elem, 4);
         // OuterLive cuts: depth-0 `rstd` load AND depth-1 `c`, both broadcast (2 words).
         let outer_ids: Vec<&str> = bf16_dx
             .retention
@@ -2433,10 +2804,32 @@ mod tests {
             .collect();
         assert_eq!(outer_ids, vec!["rstd", "c"]);
         assert_eq!(bf16_dx.retention.outer_live_words, 2);
-        // HeldRow Stage 1 touches ONLY the write buffer `4` (no global re-reads of dy, w, x!).
-        assert_eq!(bf16_dx.stage1_held_buffers, vec![(4, true)]);
+        // HeldRow Stage 1 reloads only L1 outer-broadcast `w` (buffer 1) and writes `dx` (buffer 4).
+        assert_eq!(bf16_dx.stage1_held_buffers, vec![(1, false), (4, true)]);
         // Streaming Stage 1 reloads dy(0), w(1), x(2) and writes dx(4).
         assert_eq!(bf16_dx.stage1_streaming_buffers.len(), 4);
+
+        // Non-FMA shared intermediate (e.g. `mul` feeding `mul`, not `add`/`sub`)
+        // retains heterogeneous `[x_raw: bf16 (2 B), tmp2: f32 (4 B)] = 6 B`.
+        let mut hetero_desc = rmsnorm_dx_desc(32, 4096, "bfloat16");
+        for op in hetero_desc["ops"].as_array_mut().unwrap() {
+            if op["id"].as_str() == Some("diff") {
+                op["op"] = json!("mul");
+            }
+        }
+        let hetero = ComposedBody::new(&hetero_desc, &layout_2d(32, 4096)).expect("hetero");
+        assert_eq!(hetero.retention.retained_slots.len(), 2);
+        assert_eq!(hetero.retention.retained_slots[0].id, "x_raw");
+        assert_eq!(
+            hetero.retention.retained_slots[0].elem,
+            ElemType::Float(FloatKind::BF16)
+        );
+        assert_eq!(hetero.retention.retained_slots[1].id, "tmp2");
+        assert_eq!(
+            hetero.retention.retained_slots[1].elem,
+            ElemType::Float(FloatKind::F32)
+        );
+        assert_eq!(hetero.retention.live_bytes_per_elem, 6);
     }
 
     #[test]
@@ -2445,12 +2838,26 @@ mod tests {
             ComposedBody::new(&row_center_desc(16, 773), &layout_2d(16, 773)).expect("row_center");
         assert_eq!(rc.retention.retained_slots.len(), 1);
         assert_eq!(rc.retention.outer_live_words, 1);
+        // FMA-preserving OuterLive broadcasts raw `sum` so Stage 1 replays `x - sum / 773.0`.
+        assert_eq!(rc.retention.outer_live_slots[0].id, "s");
         assert!(rc.outer_buffers.is_empty());
 
         let l2 = ComposedBody::new(&l2_norm_desc(16, 1024), &layout_2d(16, 1024)).expect("l2_norm");
         assert_eq!(l2.retention.retained_slots.len(), 1);
         assert_eq!(l2.retention.outer_live_words, 1);
         assert!(l2.outer_buffers.is_empty());
+
+        // Verify `index_vec_alignment` on contiguous, padded, transposed, and odd strides.
+        let idx_aligned = idx_2d(4096);
+        let idx_bound =
+            replay::bind_reduction(&[json!({"index": idx_aligned})], 0)[0]["index"].clone();
+        assert_eq!(index_vec_alignment(&idx_bound, 0, &[], 8), 8);
+        let idx_pad70 =
+            replay::bind_reduction(&[json!({"index": idx_2d(70)})], 0)[0]["index"].clone();
+        assert_eq!(index_vec_alignment(&idx_pad70, 0, &[], 8), 2);
+        let idx_odd =
+            replay::bind_reduction(&[json!({"index": idx_2d(773)})], 0)[0]["index"].clone();
+        assert_eq!(index_vec_alignment(&idx_odd, 0, &[], 8), 1);
     }
 
     #[test]
@@ -2986,7 +3393,7 @@ mod tests {
         assert_eq!(body_idx.dag.op_domains[1], Domain::Element);
         assert_eq!(body_idx.dag.op_domains[2], Domain::Element);
         assert_eq!(body_idx.retention.outer_live_slots.len(), 1);
-        assert_eq!(body_idx.retention.outer_live_slots[0].id, "m");
+        assert_eq!(body_idx.retention.outer_live_slots[0].id, "s");
         assert_eq!(body_idx.retention.retained_slots.len(), 1);
         assert_eq!(body_idx.retention.retained_slots[0].id, "x");
         assert_eq!(body_idx.retention.live_bytes_per_elem, 4);

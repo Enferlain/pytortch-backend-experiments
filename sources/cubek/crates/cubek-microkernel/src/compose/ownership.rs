@@ -549,6 +549,10 @@ fn streaming_strided_pass1<Acc: Numeric, N: Size, S0: ComposeStage0>(
 }
 
 /// Branchless-main-loop streaming Pass 2 for cooperative row owners (`stride = units`).
+///
+/// Traverses lines in reverse order (tail first, then `full_steps - 1` down to `0`) so the most
+/// recently loaded lines from Pass 1 are consumed while still hot in L1/L2 before LRU eviction,
+/// avoiding classic forward-sweep cache thrashing on long rows. Every line is independent in Pass 2.
 #[cube]
 fn streaming_strided_pass2<N: Size, S1: ComposeStage1>(
     stage1: &mut S1::Arg,
@@ -559,13 +563,14 @@ fn streaming_strided_pass2<N: Size, S1: ComposeStage1>(
     #[comptime] stride: usize,
 ) {
     let full_steps = lines_per_row / stride;
-    for step in 0..full_steps {
-        let line = first + step * stride;
-        S1::eval_streaming::<N>(stage1, row, line, outer_words);
-    }
     let last = first + full_steps * stride;
     if last < lines_per_row {
         S1::eval_streaming::<N>(stage1, row, last, outer_words);
+    }
+    for rev in 0..full_steps {
+        let step = full_steps - 1usize - rev;
+        let line = first + step * stride;
+        S1::eval_streaming::<N>(stage1, row, line, outer_words);
     }
 }
 

@@ -120,7 +120,7 @@ def distinct_prepared(info, *, include_atomic=False):
     for entry in info["candidates"]:
         if not entry["applicable"]:
             declined.append(entry)
-        elif entry["is_atomic"] and not include_atomic:
+        elif entry.get("is_atomic", False) and not include_atomic:
             atomics.append(entry)
         else:
             group = entry["prepared_group"]

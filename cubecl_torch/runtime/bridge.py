@@ -926,7 +926,7 @@ def _validate_composed_runtime(semantic, layout, tensors, packed_scalars):
     """Enforces runtime-bridge validation contracts (effects, dtypes, device,
     storage bounds, output aliasing, and logical-vs-physical domain agreement)
     independently of descriptor buffer access declarations."""
-    from cubecl_torch.compiler.indexing import evaluate
+    from cubecl_torch.runtime.rules import RuleDomainError, evaluate
 
     effects = semantic.get("effects") or {}
     if effects.get("rng") or effects.get("mutation"):
@@ -956,7 +956,14 @@ def _validate_composed_runtime(semantic, layout, tensors, packed_scalars):
             desc_size = tuple(evaluate(v, packed_scalars) for v in decl["size"])
             desc_stride = tuple(evaluate(v, packed_scalars) for v in decl["stride"])
             desc_offset = evaluate(decl["offset"], packed_scalars)
-        except (ValueError, KeyError, IndexError, TypeError, ZeroDivisionError) as exc:
+        except (
+            RuleDomainError,
+            ValueError,
+            KeyError,
+            IndexError,
+            TypeError,
+            ZeroDivisionError,
+        ) as exc:
             raise BridgeError(
                 f"buffer {i} descriptor layout evaluation failed: {exc}"
             ) from exc

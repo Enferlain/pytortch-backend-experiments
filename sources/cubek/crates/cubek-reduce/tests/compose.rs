@@ -638,7 +638,7 @@ fn compose_selection_transitions_across_topologies_and_held_to_streaming() {
     let sel_sub = ComposeCandidate::select_by_rule(&hw, &sub_plane).unwrap();
     assert!(sel_sub.starts_with("cube-groups-held"), "got {sel_sub}");
 
-    let plane = ComposeRoutineProblem::dense(&[8192, 512], 1, ReduceOperation::Sum, F32, F32, 4, 1);
+    let plane = ComposeRoutineProblem::dense(&[8192, 256], 1, ReduceOperation::Sum, F32, F32, 4, 1);
     let sel_plane = ComposeCandidate::select_by_rule(&hw, &plane).unwrap();
     assert!(sel_plane.starts_with("plane-held"), "got {sel_plane}");
 
@@ -647,8 +647,9 @@ fn compose_selection_transitions_across_topologies_and_held_to_streaming() {
     let sel_cube = ComposeCandidate::select_by_rule(&hw, &cube_held).unwrap();
     assert!(sel_cube.starts_with("cube-held"), "got {sel_cube}");
 
+    // 16K with live=8B exceeds spill-free MAX_HELD_REGISTERS=32 -> CubeStreaming.
     let cube_stream =
-        ComposeRoutineProblem::dense(&[512, 32768], 1, ReduceOperation::Sum, F32, F32, 8, 2);
+        ComposeRoutineProblem::dense(&[512, 16384], 1, ReduceOperation::Sum, F32, F32, 8, 2);
     let sel_stream = ComposeCandidate::select_by_rule(&hw, &cube_stream).unwrap();
     assert!(sel_stream.starts_with("cube-streaming"), "got {sel_stream}");
 

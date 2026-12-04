@@ -428,8 +428,11 @@ def test_16_bit_variances_lower_in_two_steps_as_for_triton(tmp_path):
 
 
 ELEMENT_PASS = """
-from cubecl_torch.inductor import tuning
+from cubecl_torch.inductor import legality, tuning
 from cubecl_torch.runtime import trace
+# Exercise the legacy native wide-workgroup per-element pass directly (Stage 4
+# composed CubeK reductions otherwise supersede single-sum ``mask``).
+legality.cubek_candidates = lambda *a, **k: ([], [])
 label = lambda p: f"{p.strategy}/{p.workgroup[0]}x{p.private_accumulators}v{p.vector_width}/{p.private_merge}"
 state = {"pin": None, "seen": []}
 select = tuning.AutotunedKernel.select

@@ -182,8 +182,8 @@ elif case == "dynamic_transition":
     acc, rej = cubek_candidates(
         sem, make_scalars(4, 64), (x1, dummy_out), baseline.resources, layouts=lay
     )
-    assert not any(p.strategy == COMPOSED_REDUCE for p in acc), acc
-    assert any(r["plan"]["strategy"] == COMPOSED_REDUCE for r in rej), rej
+    # Dynamic composed reduction admits CUBEK_RULE in default selection.
+    assert len(acc) == 1 and acc[0].strategy == COMPOSED_REDUCE and acc[0].candidate == CUBEK_RULE, (acc, rej)
 
     # Compile ComposedKernel explicitly with CUBEK_RULE and run across HeldRow -> Streaming!
     ck = ak.compile(PhysicalCandidate(COMPOSED_REDUCE, candidate=CUBEK_RULE))
@@ -220,7 +220,7 @@ results = []
 g = torch.Generator(device="cuda").manual_seed(0)
 
 for ak, sem, lay, agreed in composed_captured:
-    # Verify default admission keeps COMPOSED_REDUCE held out until Section 4!
+    # Verify default admission selects Milestone-1 COMPOSED_REDUCE via CubeK's zero-tuning rule.
     baseline = ak.compile(ak.baseline_plan).kernel
     test_tensors = []
     for b in sem["buffers"]:
@@ -235,7 +235,7 @@ for ak, sem, lay, agreed in composed_captured:
         test_tensors.append(t)
 
     acc, rej = cubek_candidates(sem, (), tuple(test_tensors), baseline.resources, layouts=lay)
-    assert not any(p.strategy == COMPOSED_REDUCE for p in acc), f"unqualified COMPOSED_REDUCE admitted: {acc}"
+    assert len(acc) == 1 and acc[0].strategy == COMPOSED_REDUCE, f"expected qualified COMPOSED_REDUCE: {acc} / {rej}"
 
     # Reference outputs from frozen baseline kernel (or exact integer reference).
     ref_tensors = [t.clone() for t in test_tensors]

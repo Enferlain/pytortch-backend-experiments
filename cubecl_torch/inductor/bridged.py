@@ -367,21 +367,96 @@ class ComposedKernel(BridgedKernel):
         }
         self.artifact = SimpleNamespace(entry=None, repeatable=True)
         self._entries = {}
+        self._resolved = {}
         self._prepared = None
         self._lock = threading.RLock()
         self._launch_count = 0
+
+    def _resolve_candidate(self, scalars, tensors, resolved_layout):
+        """Resolves a concrete qualified CubeK candidate for ``CUBEK_RULE`` launches.
+
+        Static plans with a concrete opaque candidate name return it directly.
+        Dynamic ``CUBEK_RULE`` launches query ``bridge.composed_reduce_candidates``
+        for the actual runtime geometry (cached per device + resolved layout) and
+        verify applicability, non-atomic policy, and ``cubek_qualification_reason``
+        so dynamic rule resolution can never execute an unqualified realization.
+        """
+        if self._candidate != CUBEK_RULE:
+            return self._candidate, self._cand_bytes
+        from cubecl_torch.compiler.plan import COMPOSED_REDUCE, PhysicalCandidate
+        from cubecl_torch.inductor.legality import cubek_qualification_reason
+
+        device = next(
+            (t.get_device() for t in tensors if hasattr(t, "is_cuda") and t.is_cuda),
+            None,
+        )
+        if device is None:
+            raise bridge.BridgeError(
+                "composed reduce requires at least one CUDA tensor"
+            )
+        key = (
+            device,
+            tuple(resolved_layout["outer"]["dims"]),
+            tuple(resolved_layout["outer"]["strides"]),
+            tuple(resolved_layout["reduction"]["dims"]),
+            tuple(resolved_layout["reduction"]["strides"]),
+        )
+        cached = self._resolved.get(key)
+        if cached is None:
+            info = bridge.composed_reduce_candidates(
+                device, self._semantic, resolved_layout, scalars=scalars
+            )
+            cname = info.get("cubek_selected")
+            entry = (
+                next((c for c in info["candidates"] if c["name"] == cname), None)
+                if cname is not None
+                else None
+            )
+            entry_ok = (
+                entry is not None
+                and bool(entry.get("applicable"))
+                and not bool(entry.get("is_atomic"))
+            )
+            if len(self._resolved) >= 256:
+                self._resolved.clear()
+            cached = (cname, cname.encode() if cname is not None else b"", entry_ok)
+            self._resolved[key] = cached
+        cname, cand_bytes, entry_ok = cached
+        if not entry_ok:
+            raise bridge.BridgeError(
+                f"no applicable non-atomic composed CubeK candidate for {resolved_layout} "
+                f"(selected={cname!r})"
+            )
+        qual_why = cubek_qualification_reason(
+            PhysicalCandidate(COMPOSED_REDUCE, candidate=cname),
+            self._semantic,
+            scalars,
+        )
+        if qual_why is not None:
+            raise bridge.BridgeError(
+                f"composed CubeK rule resolved unqualified candidate {cname!r}: {qual_why}"
+            )
+        return cname, cand_bytes
 
     def _launch(self, scalars, tensors):
         rows = evaluate(self._outer, scalars)
         if rows:
             if self._static:
+                cname, cand_bytes = self._resolve_candidate(
+                    scalars, tensors, self._layout
+                )
+                prepared = (
+                    self._prepared_bridge
+                    if cand_bytes == self._cand_bytes
+                    else (self._sem_bytes, self._prepared_bridge[1], cand_bytes)
+                )
                 bridge.composed_reduce_launch(
                     self._semantic,
                     self._layout,
                     tensors,
-                    self._candidate,
+                    cname,
                     scalars=scalars,
-                    _prepared=self._prepared_bridge,
+                    _prepared=prepared,
                     **self._options,
                 )
             else:
@@ -394,6 +469,9 @@ class ComposedKernel(BridgedKernel):
                 )
                 if reason is not None:
                     raise LaunchContractError("layout", reason)
+                cname, cand_bytes = self._resolve_candidate(
+                    scalars, tensors, resolved_layout
+                )
                 lay_bytes = json.dumps(
                     resolved_layout, sort_keys=True, separators=(",", ":")
                 ).encode()
@@ -401,9 +479,9 @@ class ComposedKernel(BridgedKernel):
                     self._semantic,
                     resolved_layout,
                     tensors,
-                    self._candidate,
+                    cname,
                     scalars=scalars,
-                    _prepared=(self._sem_bytes, lay_bytes, self._cand_bytes),
+                    _prepared=(self._sem_bytes, lay_bytes, cand_bytes),
                     **self._options,
                 )
         return rows

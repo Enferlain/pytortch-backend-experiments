@@ -315,3 +315,32 @@ without modifying `cubek-rms-norm`'s API or behavior:
     and `MaxAbs` `read_map()` verification, `select_by_rule` device-fixture invariant, uneven and
     long extents `D ∈ {37, 64, 773, 1024, 4096, 8192}` on dual-scope row-centering and 2-slot
     `rms_dx` with canary bounds checks, `ncu` 0-spill check on RTX 3080).
+
+### Section 4 qualification fixes (2026-12-04)
+
+Measured during dual-GPU qualification of the replayed Inductor composed-reduction kernels
+(`cubecl_torch/testing/results/composed-reduction-bridge.md`):
+
+- **`sources/cubecl`** (`crates/cubecl-cpp/src/shared/branch.rs`):
+  - Emitted `\n#pragma unroll 1\n` on `RangeLoopOp` whenever the enclosing block contains `>= 2`
+    memory-touching `RangeLoopOp`s (multi-pass streaming kernels). Prevents NVRTC/`ptxas` from
+    auto-unrolling Pass-1 and Pass-2 loops and hoisting live address/value temporaries across the
+    inter-pass `__syncthreads()`, which previously caused `128`-register saturation and `165K–1.46M`
+    local-memory spill sectors on long streaming `rmsnorm_dx` rows (`256×16384`: `128 → 41 regs`,
+    `0` local-memory spill sectors).
+- **`sources/cubek`** (`cubek-microkernel::compose` & `cubek-reduce::compose`):
+  - **Cube-occupancy-aware held-register budget (`held.rs`, `candidate.rs`):** Added
+    `ComposeHeldShape::fit_with_storage` and `max_held_registers_for_cube` scaling the per-unit
+    held register ceiling by `units_per_cube` (`>=1024`: `16`, `>=512`: `32`, `>=256`: `48`,
+    `<=128`: `64`, matching `__launch_bounds__` register budgets) and accounting for unpacked 16-bit
+    slot register pressure (`storage_bytes < 4`). Added `planes = 32` (`1024` threads/cube) to
+    `ComposeCandidate::list` for long streaming rows (`extent >= 8192`).
+  - **Reverse Pass-2 streaming traversal (`ownership.rs`):** Reversed `streaming_strided_pass2`
+    iteration order (tail first, then `full_steps - 1` down to `0`) so Pass 2 consumes Pass 1's
+    L1/L2-resident tail before LRU eviction (`rmsnorm_dx f32 256×16384`: `-21 µs`; `rmsnorm_fwd
+    bf16 256×16384`: `1.031× → 0.978×`).
+  - **Zero-tuning selection refinements (`select.rs`):** Filtered `ordered_sub_plane_units` to
+    `units <= lines` (eliminating idle half-groups on `4096×64 bf16`: `1.333× → 1.041×`),
+    tightened `PlaneHeld`/`PlaneStreaming` from `lines <= lanes * 4` to `lines <= lanes * 2`
+    (eliminating 80–138 reg warp-held kernels on `2048×1024 bf16`: `2.036× → 1.038×`), and added
+    `32` first in `stream_order` for `extent >= 8192`.

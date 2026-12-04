@@ -4,7 +4,11 @@ use core::fmt::Write;
 use cubecl_core::ir::{
     ContextExt,
     debug::leaf_line,
-    dialect::{branch::*, general::SelectOp},
+    dialect::{
+        branch::*,
+        general::SelectOp,
+        memory::{LoadOp, StoreOp},
+    },
     prelude::*,
 };
 use pliron::{basic_block::BasicBlock, linked_list::ContainsLinkedList, std_deps::path::PathBuf};
@@ -160,13 +164,93 @@ shared_op!(ReturnOp, |op, ctx| {
 
 shared_op!(UnreachableOp, |_, _| "__builtin_unreachable();".into());
 
+/// True when `block` contains a `LoadOp` or `StoreOp` (including nested regions).
+fn block_touches_memory(ctx: &Context, block: Ptr<BasicBlock>) -> bool {
+    for op in block.deref(ctx).iter(ctx) {
+        let dyn_op = Operation::get_op_dyn(op, ctx);
+        if dyn_op.is::<LoadOp>() || dyn_op.is::<StoreOp>() {
+            return true;
+        }
+        for region in op.deref(ctx).regions() {
+            for child in region.deref(ctx).iter(ctx) {
+                if block_touches_memory(ctx, child) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Counts memory-touching `RangeLoopOp`s within `block` (including loops inside
+/// nested `IfOp` branches), stopping early once `limit` is reached.
+fn count_mem_loops(ctx: &Context, block: Ptr<BasicBlock>, limit: usize) -> usize {
+    let mut count = 0usize;
+    for op in block.deref(ctx).iter(ctx) {
+        let dyn_op = Operation::get_op_dyn(op, ctx);
+        if let Some(loop_op) = dyn_op.downcast_ref::<RangeLoopOp>() {
+            if block_touches_memory(ctx, loop_op.loop_body(ctx)) {
+                count += 1;
+            }
+        } else if dyn_op.is::<IfOp>() {
+            for region in op.deref(ctx).regions() {
+                for child in region.deref(ctx).iter(ctx) {
+                    count += count_mem_loops(ctx, child, limit.saturating_sub(count));
+                    if count >= limit {
+                        return count;
+                    }
+                }
+            }
+        }
+        if count >= limit {
+            return count;
+        }
+    }
+    count
+}
+
+/// True when `op` is one of multiple memory-touching `RangeLoopOp`s in the same
+/// block or across sibling `IfOp` blocks (multi-pass streaming kernels across
+/// `Unit`, `CubeGroups`, `Plane`, or `Cube` ownership). Suppressing compiler
+/// auto-unrolling (`#pragma unroll 1`) stops NVRTC/ptxas from fully unrolling
+/// small constant-bound streaming passes and CSE-hoisting all loaded lines
+/// across the reduction barrier, which otherwise blows past `__launch_bounds__`
+/// register limits into local-memory spills.
+fn is_multipass_streaming_loop(ctx: &Context, op: &RangeLoopOp) -> bool {
+    if !block_touches_memory(ctx, op.loop_body(ctx)) {
+        return false;
+    }
+    let Some(parent) = op.get_operation().deref(ctx).get_parent_block() else {
+        return false;
+    };
+    if count_mem_loops(ctx, parent, 2) >= 2 {
+        return true;
+    }
+    // `PlaneStreaming` and `CubeGroupsStreaming` wrap Pass 1 and Pass 2 in two
+    // separate `if active { ... }` `IfOp` blocks inside the kernel body.
+    if let Some(parent_region) = parent.deref(ctx).get_parent_region() {
+        let parent_op = parent_region.deref(ctx).get_parent_op();
+        if Operation::get_op_dyn(parent_op, ctx).is::<IfOp>()
+            && let Some(outer_block) = parent_op.deref(ctx).get_parent_block()
+        {
+            return count_mem_loops(ctx, outer_block, 2) >= 2;
+        }
+    }
+    false
+}
+
 shared_op!(RangeLoopOp, |op, ctx| {
     let i = op.iter_var(ctx).name(ctx);
     let i_ty = op.iter_var(ctx).get_type(ctx).to_cpp(ctx);
     let start = op.start(ctx).name(ctx);
     let end = op.end(ctx).name(ctx);
     let step = op.step(ctx).name(ctx);
-    let mut out = format!("for({i_ty} {i} = {start}; {i} < {end}; {i} += {step}) {{\n");
+    let prefix = if is_multipass_streaming_loop(ctx, op) {
+        "\n#pragma unroll 1\n"
+    } else {
+        ""
+    };
+    let mut out = format!("{prefix}for({i_ty} {i} = {start}; {i} < {end}; {i} += {step}) {{\n");
     out.push_str(&block_to_cpp(ctx, op.loop_body(ctx)));
     out.push_str("}\n");
     out

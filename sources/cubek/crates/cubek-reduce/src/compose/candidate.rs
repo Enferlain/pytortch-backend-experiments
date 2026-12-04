@@ -151,7 +151,7 @@ impl ComposeCandidate {
                     ));
                 }
             }
-            for &planes in &[2usize, 4, 8, 16] {
+            for &planes in &[2usize, 4, 8, 16, 32] {
                 if planes <= max_planes && planes.next_power_of_two() <= lanes as usize {
                     out.push(Self::new(hw.clone(), ComposeSetting::CubeHeld { planes }));
                     out.push(Self::new(
@@ -479,12 +479,14 @@ pub(crate) fn prepare_setting(
                     why: "units_per_cube exceeds device max_units_per_cube",
                 });
             }
-            let shape = ComposeHeldShape::fit(
+            let shape = ComposeHeldShape::fit_with_storage(
                 hw,
                 lines_per_row,
                 1,
+                units_per_cube,
                 lane_count,
                 problem.live_bytes_per_elem,
+                problem.storage_elem.size(),
             )
             .ok_or(Decline::Unserved {
                 why: "row exceeds HeldRow per-unit line or register budget",
@@ -562,12 +564,14 @@ pub(crate) fn prepare_setting(
                 });
             }
             let mode = if setting.is_held() {
-                let shape = ComposeHeldShape::fit(
+                let shape = ComposeHeldShape::fit_with_storage(
                     hw,
                     lines_per_row,
                     units,
+                    units * groups,
                     lane_count,
                     problem.live_bytes_per_elem,
+                    problem.storage_elem.size(),
                 )
                 .ok_or(Decline::Unserved {
                     why: "row exceeds HeldRow per-unit line or register budget",
@@ -605,12 +609,14 @@ pub(crate) fn prepare_setting(
                 });
             }
             let mode = if setting.is_held() {
-                let shape = ComposeHeldShape::fit(
+                let shape = ComposeHeldShape::fit_with_storage(
                     hw,
                     lines_per_row,
                     lanes,
+                    lanes * planes_per_cube,
                     lane_count,
                     problem.live_bytes_per_elem,
+                    problem.storage_elem.size(),
                 )
                 .ok_or(Decline::Unserved {
                     why: "row exceeds HeldRow per-unit line or register budget",
@@ -656,12 +662,14 @@ pub(crate) fn prepare_setting(
                 });
             }
             let mode = if setting.is_held() {
-                let shape = ComposeHeldShape::fit(
+                let shape = ComposeHeldShape::fit_with_storage(
                     hw,
                     lines_per_row,
                     planes * lanes,
+                    planes * lanes,
                     lane_count,
                     problem.live_bytes_per_elem,
+                    problem.storage_elem.size(),
                 )
                 .ok_or(Decline::Unserved {
                     why: "row exceeds HeldRow per-unit line or register budget",
@@ -710,9 +718,11 @@ fn estimate_prepared(
     let run_bytes = (blueprint.lane_count() * problem.storage_elem.size()).max(1);
 
     let work = match blueprint.mode() {
-        ComposeMode::Held(shape) => {
-            shape.unit_work(blueprint.lane_count(), problem.live_bytes_per_elem)
-        }
+        ComposeMode::Held(shape) => shape.unit_work_with_storage(
+            blueprint.lane_count(),
+            problem.live_bytes_per_elem,
+            problem.storage_elem.size(),
+        ),
         ComposeMode::Streaming => UnitWork {
             instruction: ArithmeticInstruction::Vector,
             registers: (blueprint.lane_count() * 2).max(4) as u32,
