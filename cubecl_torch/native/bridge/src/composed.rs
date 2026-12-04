@@ -7,11 +7,15 @@
 //!    (`PerElement`, `Barrier`, `PerOuter`), and exact semantic cross-stage live
 //!    cuts (`ElementLive`, `OuterLive`) with defining sub-DAGs. Contains zero
 //!    physical retention or kernel-mapping choices.
-//! 2. **Layer 2 — Physical Retention Policy ([`RetentionPlan`])**: consumes
-//!    `&SemanticStageDag` and decides how each semantic live value is realized in
-//!    `HeldRow` mode (`Retain`, `RetainNarrowed`, `Reload`, `Recompute`) versus
-//!    `Streaming` mode, producing minimal dead-op-free op slices per stage while
-//!    preserving the extension boundary for future CubeK retention strategies.
+//! 2. **Layer 2 — Transitional Physical Retention Policy ([`RetentionPlan`])**:
+//!    consumes `&SemanticStageDag` purely as read-only semantic input and
+//!    decides how each semantic live value is realized in `HeldRow` mode
+//!    (`Retain`, `RetainNarrowed`, `Reload`, `Recompute`) versus `Streaming`
+//!    mode, producing minimal dead-op-free op slices per stage. These bridge-local
+//!    heuristics are intentionally transitional physical policy kept behind a
+//!    strict boundary from [`SemanticStageDag`] so CubeK can later own alternative
+//!    retention, reloading, and recomputation strategies without touching
+//!    semantic analysis.
 //!
 //! Reuses [`crate::fusion`] (`RecordedBuffer`, `build_array_table`,
 //! `gather_lanes`, `int64`, `to_int64`, `lane_offset`) and
@@ -201,12 +205,6 @@ impl SemanticStageDag {
     /// liveness analysis on a validated schema-3 descriptor.
     pub fn analyze(descriptor: &Value) -> Result<Self, Error> {
         replay::validate(descriptor)?;
-        if descriptor["scalars"]
-            .as_array()
-            .is_some_and(|s| !s.is_empty())
-        {
-            return Err("composed reduce: runtime scalars are not covered".into());
-        }
         let ops = descriptor["ops"].as_array().ok_or("operations missing")?;
         for op in ops {
             let name = op["op"].as_str().unwrap_or("");
@@ -251,7 +249,7 @@ impl SemanticStageDag {
                 }
             }
             let (domain, depth) = match name {
-                "constant" => (Domain::Outer, 0),
+                "constant" | "scalar_value" => (Domain::Outer, 0),
                 "load" | "index" => {
                     let dom = if index_uses_reduction(&op["index"]) {
                         Domain::Element
@@ -398,8 +396,8 @@ impl SemanticStageDag {
                     let arg_idx = index_by_id[arg];
                     let arg_op = &ops[arg_idx];
                     let arg_name = arg_op["op"].as_str().unwrap_or("");
-                    if arg_name == "constant" {
-                        // Constants are re-emitted locally with zero cross-stage cost.
+                    if matches!(arg_name, "constant" | "scalar_value") {
+                        // Constants and runtime scalar values are re-emitted locally with zero cross-stage cost.
                         continue;
                     }
                     match (op_domains[arg_idx], op_depths[arg_idx]) {
@@ -569,8 +567,13 @@ pub(crate) fn outer_words_for_elem(elem: ElemType) -> Result<usize, Error> {
     }
 }
 
-/// Physical retention plan derived from `&SemanticStageDag` without modifying
-/// the semantic DAG itself.
+/// Transitional bridge-local physical retention plan derived strictly from
+/// `&SemanticStageDag` without mutating or coupling back into semantic analysis.
+///
+/// The initial `HeldRow`/`Streaming` heuristics (`Retain`, `RetainNarrowed`,
+/// `Reload`, `Recompute`) live behind this boundary so future CubeK policies
+/// can choose among alternative retained representations or recomputation
+/// strategies cleanly.
 #[derive(Clone, Debug)]
 pub struct RetentionPlan {
     /// Per-semantic-live-value decision (`(semantic_id, choice)`).
@@ -615,6 +618,7 @@ impl RetentionPlan {
         ops: &[Value],
         reduction: &BarrierReduction,
         has_outer_rows: bool,
+        reduction_slot: usize,
     ) -> Result<Self, Error> {
         let mut index_by_id: HashMap<&str, usize> = HashMap::with_capacity(ops.len());
         for (i, op) in ops.iter().enumerate() {
@@ -734,7 +738,8 @@ impl RetentionPlan {
             .into());
         }
 
-        // 3. Build minimal dead-op-free per-stage op slices (bound to scalar slot 0).
+        // 3. Build minimal dead-op-free per-stage op slices (binding reduction coord
+        //    to scalar slot `reduction_slot`, right after the descriptor's runtime scalars).
         let empty_stop: HashSet<&str> = HashSet::new();
 
         // Stage 0 (HeldRow): closure of {reduction.operand_id} U {retained_slots}.
@@ -748,7 +753,7 @@ impl RetentionPlan {
                 .iter()
                 .map(|&i| ops[i].clone())
                 .collect::<Vec<_>>(),
-            0,
+            reduction_slot,
         );
 
         // Stage 0 (Streaming): closure of {reduction.operand_id} only.
@@ -763,7 +768,7 @@ impl RetentionPlan {
                 .iter()
                 .map(|&i| ops[i].clone())
                 .collect::<Vec<_>>(),
-            0,
+            reduction_slot,
         );
 
         // OuterStage: closure of {outer_stores} U {outer_live_slots}, stopping at {reduction.id}.
@@ -780,7 +785,7 @@ impl RetentionPlan {
                 .iter()
                 .map(|&i| ops[i].clone())
                 .collect::<Vec<_>>(),
-            0,
+            reduction_slot,
         );
 
         // Stage 1 (HeldRow): closure of {reduction_stores}, stopping at {outer_live} U {retained_slots}.
@@ -798,7 +803,7 @@ impl RetentionPlan {
                 .iter()
                 .map(|&i| ops[i].clone())
                 .collect::<Vec<_>>(),
-            0,
+            reduction_slot,
         );
 
         // Stage 1 (Streaming): closure of {reduction_stores}, stopping only at {outer_live}.
@@ -811,7 +816,7 @@ impl RetentionPlan {
                 .iter()
                 .map(|&i| ops[i].clone())
                 .collect::<Vec<_>>(),
-            0,
+            reduction_slot,
         );
 
         Ok(Self {
@@ -851,6 +856,71 @@ fn referenced_buffers(ops: &[Value]) -> Vec<(usize, bool)> {
     order.into_iter().map(|b| (b, writable[&b])).collect()
 }
 
+/// Evaluates a schema-3 scalar index expression (`outer`, `reduction_extent`, ...)
+/// against runtime `scalars` (in signed i64 arithmetic, matching `compiler/indexing.py`).
+pub(crate) fn eval_index_expr(expr: &Value, scalars: &[i64]) -> Result<i64, String> {
+    let op = expr["op"]
+        .as_str()
+        .ok_or_else(|| "index expression missing op".to_string())?;
+    match op {
+        "constant" => expr["value"]
+            .as_i64()
+            .ok_or_else(|| "constant index value missing".to_string()),
+        "scalar" => {
+            let slot = expr["slot"]
+                .as_u64()
+                .ok_or_else(|| "scalar slot missing".to_string())? as usize;
+            scalars
+                .get(slot)
+                .copied()
+                .ok_or_else(|| format!("runtime scalar slot {slot} out of range"))
+        }
+        "add" | "mul" | "floor_div" | "mod" => {
+            let raw_args = expr["args"]
+                .as_array()
+                .ok_or_else(|| format!("{op} missing args"))?;
+            let args: Vec<i64> = raw_args
+                .iter()
+                .map(|a| eval_index_expr(a, scalars))
+                .collect::<Result<_, _>>()?;
+            match op {
+                "add" => args
+                    .into_iter()
+                    .try_fold(0i64, |acc, v| acc.checked_add(v))
+                    .ok_or_else(|| "index add overflow".to_string()),
+                "mul" => args
+                    .into_iter()
+                    .try_fold(1i64, |acc, v| acc.checked_mul(v))
+                    .ok_or_else(|| "index mul overflow".to_string()),
+                "floor_div" => {
+                    let [a, b] = args.as_slice() else {
+                        return Err("floor_div expects 2 args".into());
+                    };
+                    if *b <= 0 {
+                        return Err(format!("floor_div non-positive divisor {b}"));
+                    }
+                    a.checked_div_euclid(*b)
+                        .ok_or_else(|| "index floor_div overflow".to_string())
+                }
+                "mod" => {
+                    let [a, b] = args.as_slice() else {
+                        return Err("mod expects 2 args".into());
+                    };
+                    if *b <= 0 {
+                        return Err(format!("mod non-positive divisor {b}"));
+                    }
+                    a.checked_rem_euclid(*b)
+                        .ok_or_else(|| "index mod overflow".to_string())
+                }
+                _ => unreachable!(),
+            }
+        }
+        other => Err(format!(
+            "unsupported index op {other:?} in extent expression"
+        )),
+    }
+}
+
 /// Complete analyzed composed-reduction descriptor paired with its agreed
 /// full-domain layout and physical retention plan.
 #[derive(Clone, Debug)]
@@ -867,6 +937,10 @@ pub struct ComposedBody {
     pub read_bytes_per_elem: usize,
     pub write_bytes_per_elem: usize,
     pub total_buffers: usize,
+    pub num_scalars: usize,
+    pub scalar_positive: Vec<bool>,
+    pub outer_expr: Value,
+    pub reduction_extent_expr: Value,
     pub stage0_held_buffers: Vec<(usize, bool)>,
     pub stage0_streaming_buffers: Vec<(usize, bool)>,
     pub outer_buffers: Vec<(usize, bool)>,
@@ -887,6 +961,14 @@ impl ComposedBody {
         let ops = descriptor["ops"].as_array().ok_or("operations missing")?;
         let buffers = descriptor["buffers"].as_array().ok_or("buffers missing")?;
         let total_buffers = buffers.len();
+        let scalar_defs = descriptor["scalars"].as_array().ok_or("scalars missing")?;
+        let num_scalars = scalar_defs.len();
+        let scalar_positive: Vec<bool> = scalar_defs
+            .iter()
+            .map(|s| s["positive"].as_bool().unwrap_or(false))
+            .collect();
+        let outer_expr = descriptor["outer"].clone();
+        let reduction_extent_expr = descriptor["reduction_extent"].clone();
 
         // Validate agreed layout first so `has_outer_rows` (`row_count > 1`) is
         // known for distinguishing outer-broadcast loads `w[r]` from 1D inputs.
@@ -908,6 +990,24 @@ impl ComposedBody {
         let ([extent], [step]) = (&reduction_dims[..], &reduction_strides[..]) else {
             return Err("composed reduce: one reduction dimension".into());
         };
+        let outer_product: usize = outer.iter().product();
+        // Explicitly check logical-domain agreement when descriptor extents are constant.
+        if let Ok(desc_outer) = eval_index_expr(&outer_expr, &[])
+            && desc_outer as usize != outer_product
+        {
+            return Err(format!(
+                "composed reduce: layout outer extent {outer_product} disagrees with descriptor outer {desc_outer}"
+            )
+            .into());
+        }
+        if let Ok(desc_red) = eval_index_expr(&reduction_extent_expr, &[])
+            && desc_red as usize != *extent
+        {
+            return Err(format!(
+                "composed reduce: layout reduction extent {extent} disagrees with descriptor reduction_extent {desc_red}"
+            )
+            .into());
+        }
         let input_shape: Vec<usize> = outer.iter().copied().chain([*extent]).collect();
         let input_strides: Vec<usize> = outer_strides.iter().copied().chain([*step]).collect();
         // Verify non-overlapping dimensions (excluding broadcast stride-0 axes if any, though
@@ -922,9 +1022,9 @@ impl ComposedBody {
             span = span.max(input_strides[a].saturating_mul(input_shape[a]));
         }
         let reduce_axis = outer.len();
-        let has_outer_rows = outer.iter().product::<usize>() > 1;
+        let has_outer_rows = outer_product > 1;
 
-        let retention = RetentionPlan::from_semantic(&dag, ops, &red, has_outer_rows)?;
+        let retention = RetentionPlan::from_semantic(&dag, ops, &red, has_outer_rows, num_scalars)?;
 
         let stage0_held_buffers = referenced_buffers(&retention.stage0_held_ops);
         let stage0_streaming_buffers = referenced_buffers(&retention.stage0_streaming_ops);
@@ -1012,6 +1112,10 @@ impl ComposedBody {
             read_bytes_per_elem,
             write_bytes_per_elem,
             total_buffers,
+            num_scalars,
+            scalar_positive,
+            outer_expr,
+            reduction_extent_expr,
             stage0_held_buffers,
             stage0_streaming_buffers,
             outer_buffers,
@@ -1021,6 +1125,41 @@ impl ComposedBody {
             input_strides,
             reduce_axis,
         })
+    }
+
+    /// Validates runtime scalar count/positivity and exact agreement between
+    /// the descriptor's logical `(outer, reduction_extent)` and this body's
+    /// physical layout extents.
+    pub fn validate_runtime_extents(&self, scalars: &[i64]) -> Result<(), String> {
+        if scalars.len() != self.num_scalars {
+            return Err(format!(
+                "composed reduce: got {} runtime scalars for {} declared",
+                scalars.len(),
+                self.num_scalars
+            ));
+        }
+        for (i, (&val, &pos)) in scalars.iter().zip(&self.scalar_positive).enumerate() {
+            if pos && val <= 0 {
+                return Err(format!(
+                    "composed reduce: runtime scalar slot {i} = {val} violates positive index domain"
+                ));
+            }
+        }
+        let expected_outer = eval_index_expr(&self.outer_expr, scalars)?;
+        let expected_red = eval_index_expr(&self.reduction_extent_expr, scalars)?;
+        let layout_outer: usize = self.input_shape[..self.reduce_axis].iter().product();
+        let layout_red = self.input_shape[self.reduce_axis];
+        if expected_outer < 0 || expected_outer as usize != layout_outer {
+            return Err(format!(
+                "composed reduce: layout outer extent {layout_outer} disagrees with descriptor outer {expected_outer}"
+            ));
+        }
+        if expected_red < 0 || expected_red as usize != layout_red {
+            return Err(format!(
+                "composed reduce: layout reduction extent {layout_red} disagrees with descriptor reduction_extent {expected_red}"
+            ));
+        }
+        Ok(())
     }
 
     /// Physical full-domain [`Geometry`] passed to CubeK.
@@ -1312,6 +1451,13 @@ fn unpack_outer_seeds(
     seeds
 }
 
+fn runtime_scalar_values(scope: &Scope, runtime_scalars: &SequenceExpand<i64>) -> Vec<IrValue> {
+    runtime_scalars
+        .iter_cloned()
+        .map(|s| s.read_value(scope))
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Stage 0 Adapter (ComposeStage0)
 // ---------------------------------------------------------------------------
@@ -1330,6 +1476,7 @@ pub struct Stage0Spec {
 #[derive(CubeType, CubeLaunch)]
 pub struct RecordedStage0Arg {
     pub buffers: Sequence<RecordedBuffer>,
+    pub runtime_scalars: Sequence<i64>,
     #[cube(comptime)]
     pub spec: Stage0Spec,
 }
@@ -1350,7 +1497,13 @@ impl ComposeStage0 for RecordedStage0 {
         row: usize,
         line: usize,
     ) -> Stage0Output<Acc, N, RecordedHeldLine> {
-        recorded_eval_stage0_held::<Acc, N>(&arg.buffers, row, line, comptime!(arg.spec.clone()))
+        recorded_eval_stage0_held::<Acc, N>(
+            &arg.buffers,
+            &arg.runtime_scalars,
+            row,
+            line,
+            comptime!(arg.spec.clone()),
+        )
     }
 
     fn eval_streaming<Acc: Numeric, N: Size>(
@@ -1360,6 +1513,7 @@ impl ComposeStage0 for RecordedStage0 {
     ) -> Vector<Acc, N> {
         recorded_eval_stage0_streaming::<Acc, N>(
             &arg.buffers,
+            &arg.runtime_scalars,
             row,
             line,
             comptime!(arg.spec.clone()),
@@ -1392,6 +1546,7 @@ mod recorded_empty_held {
 #[allow(clippy::extra_unused_type_parameters)]
 fn recorded_eval_stage0_held<Acc: Numeric, N: Size>(
     _buffers: &Sequence<RecordedBuffer>,
+    _runtime_scalars: &Sequence<i64>,
     _row: usize,
     _line: usize,
     _spec: Stage0Spec,
@@ -1405,6 +1560,7 @@ mod recorded_eval_stage0_held {
     pub fn expand<Acc: Numeric, N: Size>(
         scope: &Scope,
         buffers: &SequenceExpand<RecordedBuffer>,
+        runtime_scalars: &SequenceExpand<i64>,
         row: NativeExpand<usize>,
         line: NativeExpand<usize>,
         spec: Stage0Spec,
@@ -1415,6 +1571,7 @@ mod recorded_eval_stage0_held {
         let lanes = spec.lane_count;
         let r_base = line_r_base(scope, line, lanes);
         let acc_elem = Acc::elem_type(scope);
+        let base_scalars = runtime_scalar_values(scope, runtime_scalars);
 
         let mut requested: Vec<String> = Vec::with_capacity(1 + spec.retained_slots.len());
         requested.push(spec.operand_id.clone());
@@ -1429,12 +1586,15 @@ mod recorded_eval_stage0_held {
 
         for lane in 0..lanes {
             let r_lane = lane_offset(scope, r_base, lane);
+            let mut scalars = Vec::with_capacity(base_scalars.len() + 1);
+            scalars.extend_from_slice(&base_scalars);
+            scalars.push(r_lane);
             let out = replay::emit_with_seeds(
                 scope,
                 &ops,
                 &arrays,
                 linear,
-                &[r_lane],
+                &scalars,
                 &empty_seeds,
                 &requested,
             )
@@ -1463,6 +1623,7 @@ mod recorded_eval_stage0_held {
 #[allow(clippy::extra_unused_type_parameters)]
 fn recorded_eval_stage0_streaming<Acc: Numeric, N: Size>(
     _buffers: &Sequence<RecordedBuffer>,
+    _runtime_scalars: &Sequence<i64>,
     _row: usize,
     _line: usize,
     _spec: Stage0Spec,
@@ -1476,6 +1637,7 @@ mod recorded_eval_stage0_streaming {
     pub fn expand<Acc: Numeric, N: Size>(
         scope: &Scope,
         buffers: &SequenceExpand<RecordedBuffer>,
+        runtime_scalars: &SequenceExpand<i64>,
         row: NativeExpand<usize>,
         line: NativeExpand<usize>,
         spec: Stage0Spec,
@@ -1486,17 +1648,21 @@ mod recorded_eval_stage0_streaming {
         let lanes = spec.lane_count;
         let r_base = line_r_base(scope, line, lanes);
         let acc_elem = Acc::elem_type(scope);
+        let base_scalars = runtime_scalar_values(scope, runtime_scalars);
         let requested = [spec.operand_id.clone()];
         let empty_seeds = HashMap::new();
 
         let gathered = gather_lanes(scope, lanes, acc_elem, |lane| {
             let r_lane = lane_offset(scope, r_base, lane);
+            let mut scalars = Vec::with_capacity(base_scalars.len() + 1);
+            scalars.extend_from_slice(&base_scalars);
+            scalars.push(r_lane);
             let out = replay::emit_with_seeds(
                 scope,
                 &ops,
                 &arrays,
                 linear,
-                &[r_lane],
+                &scalars,
                 &empty_seeds,
                 &requested,
             )
@@ -1524,6 +1690,7 @@ pub struct OuterSpec {
 #[derive(CubeType, CubeLaunch)]
 pub struct RecordedOuterArg {
     pub buffers: Sequence<RecordedBuffer>,
+    pub runtime_scalars: Sequence<i64>,
     #[cube(comptime)]
     pub spec: OuterSpec,
 }
@@ -1542,6 +1709,7 @@ impl ComposeOuterStage for RecordedOuterStage {
     ) {
         recorded_eval_outer::<Acc>(
             &arg.buffers,
+            &arg.runtime_scalars,
             row,
             reduced,
             outer_live,
@@ -1553,6 +1721,7 @@ impl ComposeOuterStage for RecordedOuterStage {
 #[allow(clippy::extra_unused_type_parameters)]
 fn recorded_eval_outer<Acc: Numeric>(
     _buffers: &Sequence<RecordedBuffer>,
+    _runtime_scalars: &Sequence<i64>,
     _row: usize,
     _reduced: Acc,
     _outer_live: &mut Sequence<u32>,
@@ -1567,6 +1736,7 @@ mod recorded_eval_outer {
     pub fn expand<Acc: Numeric>(
         scope: &Scope,
         buffers: &SequenceExpand<RecordedBuffer>,
+        runtime_scalars: &SequenceExpand<i64>,
         row: NativeExpand<usize>,
         reduced: NativeExpand<Acc>,
         outer_live: &mut SequenceExpand<u32>,
@@ -1575,7 +1745,8 @@ mod recorded_eval_outer {
         let ops: Vec<Value> = serde_json::from_str(&spec.ops_json).expect("outer ops JSON");
         let arrays = build_array_table(buffers, &spec.buffer_slots, spec.total_buffers);
         let linear = to_int64(scope, row.read_value(scope));
-        let scalars = [int64(scope, 0)];
+        let mut scalars = runtime_scalar_values(scope, runtime_scalars);
+        scalars.push(int64(scope, 0));
         let acc_elem = Acc::elem_type(scope);
         let reduced_val = cast_if_needed(
             scope,
@@ -1618,6 +1789,7 @@ pub struct Stage1Spec {
 #[derive(CubeType, CubeLaunch)]
 pub struct RecordedStage1Arg {
     pub buffers: Sequence<RecordedBuffer>,
+    pub runtime_scalars: Sequence<i64>,
     #[cube(comptime)]
     pub spec: Stage1Spec,
 }
@@ -1638,6 +1810,7 @@ impl ComposeStage1 for RecordedStage1 {
     ) {
         recorded_eval_stage1_held(
             &arg.buffers,
+            &arg.runtime_scalars,
             row,
             line,
             held,
@@ -1654,6 +1827,7 @@ impl ComposeStage1 for RecordedStage1 {
     ) {
         recorded_eval_stage1_streaming(
             &arg.buffers,
+            &arg.runtime_scalars,
             row,
             line,
             outer_live,
@@ -1664,6 +1838,7 @@ impl ComposeStage1 for RecordedStage1 {
 
 fn recorded_eval_stage1_held(
     _buffers: &Sequence<RecordedBuffer>,
+    _runtime_scalars: &Sequence<i64>,
     _row: usize,
     _line: usize,
     _held: &RecordedHeldLine,
@@ -1676,9 +1851,11 @@ fn recorded_eval_stage1_held(
 mod recorded_eval_stage1_held {
     use super::*;
 
+    #[allow(clippy::too_many_arguments)]
     pub fn expand(
         scope: &Scope,
         buffers: &SequenceExpand<RecordedBuffer>,
+        runtime_scalars: &SequenceExpand<i64>,
         row: NativeExpand<usize>,
         line: NativeExpand<usize>,
         held: &RecordedHeldLineExpand,
@@ -1690,6 +1867,7 @@ mod recorded_eval_stage1_held {
         let linear = to_int64(scope, row.read_value(scope));
         let lanes = spec.lane_count;
         let r_base = line_r_base(scope, line, lanes);
+        let base_scalars = runtime_scalar_values(scope, runtime_scalars);
 
         let outer_seeds = unpack_outer_seeds(scope, outer_live, &spec.outer_live_slots);
         let held_vecs: Vec<IrValue> = held.slots.iter().map(|ev| ev.read_value(scope)).collect();
@@ -1697,12 +1875,15 @@ mod recorded_eval_stage1_held {
 
         for lane in 0..lanes {
             let r_lane = lane_offset(scope, r_base, lane);
+            let mut scalars = Vec::with_capacity(base_scalars.len() + 1);
+            scalars.extend_from_slice(&base_scalars);
+            scalars.push(r_lane);
             let mut seeds = outer_seeds.clone();
             for (slot, &vec_val) in spec.retained_slots.iter().zip(&held_vecs) {
                 let scalar = extract_lane(scope, vec_val, lanes, lane);
                 seeds.insert(slot.id.clone(), scalar);
             }
-            replay::emit_with_seeds(scope, &ops, &arrays, linear, &[r_lane], &seeds, &[])
+            replay::emit_with_seeds(scope, &ops, &arrays, linear, &scalars, &seeds, &[])
                 .expect("stage1 held replay");
         }
     }
@@ -1710,6 +1891,7 @@ mod recorded_eval_stage1_held {
 
 fn recorded_eval_stage1_streaming(
     _buffers: &Sequence<RecordedBuffer>,
+    _runtime_scalars: &Sequence<i64>,
     _row: usize,
     _line: usize,
     _outer_live: &Sequence<u32>,
@@ -1724,6 +1906,7 @@ mod recorded_eval_stage1_streaming {
     pub fn expand(
         scope: &Scope,
         buffers: &SequenceExpand<RecordedBuffer>,
+        runtime_scalars: &SequenceExpand<i64>,
         row: NativeExpand<usize>,
         line: NativeExpand<usize>,
         outer_live: &SequenceExpand<u32>,
@@ -1735,11 +1918,15 @@ mod recorded_eval_stage1_streaming {
         let linear = to_int64(scope, row.read_value(scope));
         let lanes = spec.lane_count;
         let r_base = line_r_base(scope, line, lanes);
+        let base_scalars = runtime_scalar_values(scope, runtime_scalars);
 
         let outer_seeds = unpack_outer_seeds(scope, outer_live, &spec.outer_live_slots);
         for lane in 0..lanes {
             let r_lane = lane_offset(scope, r_base, lane);
-            replay::emit_with_seeds(scope, &ops, &arrays, linear, &[r_lane], &outer_seeds, &[])
+            let mut scalars = Vec::with_capacity(base_scalars.len() + 1);
+            scalars.extend_from_slice(&base_scalars);
+            scalars.push(r_lane);
+            replay::emit_with_seeds(scope, &ops, &arrays, linear, &scalars, &outer_seeds, &[])
                 .expect("stage1 streaming replay");
         }
     }
@@ -1749,16 +1936,21 @@ mod recorded_eval_stage1_streaming {
 // Launch Driver with 3-Stage Single-Registration Buffer Aliasing
 // ===========================================================================
 
-/// Launches a composed reduction `body` over descriptor-ordered `buffers` using
-/// the opaque CubeK `candidate`.
+/// Launches a composed reduction `body` over descriptor-ordered `buffers` and
+/// runtime `scalars` (empty for static descriptors) using the opaque CubeK
+/// `candidate`.
 pub fn launch(
     client: &Client,
     candidate: &ComposeCandidate,
     body: &ComposedBody,
     buffers: &[(cubecl::server::Handle, ElemType, usize)],
+    runtime_scalars: &[i64],
 ) -> Result<(), String> {
+    body.validate_runtime_extents(runtime_scalars)?;
     let problem = body.problem();
     let total_buffers = body.total_buffers;
+
+    let build_scalars = || -> SequenceArg<i64> { runtime_scalars.iter().copied().collect() };
 
     // Shared 3-stage buffer aliasing tracker: each physical buffer is registered
     // once via `BufferArg::from_raw_parts` and aliased in subsequent stages via
@@ -1807,6 +1999,7 @@ pub fn launch(
                 let (seq, buffer_slots) = build_stage_bufs(s0_bufs);
                 RecordedStage0ArgLaunch::new(
                     seq,
+                    build_scalars(),
                     Stage0Spec {
                         ops_json: Value::Array(s0_ops.clone()).to_string(),
                         operand_id: body.operand_id.clone(),
@@ -1826,6 +2019,7 @@ pub fn launch(
                 let (seq, buffer_slots) = build_stage_bufs(&body.outer_buffers);
                 RecordedOuterArgLaunch::new(
                     seq,
+                    build_scalars(),
                     OuterSpec {
                         ops_json: Value::Array(body.retention.outer_ops.clone()).to_string(),
                         reduction_id: body.reduction_id.clone(),
@@ -1849,6 +2043,7 @@ pub fn launch(
                 let (seq, buffer_slots) = build_stage_bufs(s1_bufs);
                 RecordedStage1ArgLaunch::new(
                     seq,
+                    build_scalars(),
                     Stage1Spec {
                         ops_json: Value::Array(s1_ops.clone()).to_string(),
                         retained_slots: if is_held {
@@ -2367,7 +2562,7 @@ mod tests {
                 (rstd_h.clone(), ElemType::Float(FloatKind::F32), rows),
                 (out_h.clone(), ElemType::Float(FloatKind::BF16), rows * cols),
             ];
-            launch(&client, cand, &body_fwd, &bufs).unwrap_or_else(|e| {
+            launch(&client, cand, &body_fwd, &bufs, &[]).unwrap_or_else(|e| {
                 panic!("launch {} on bf16 rmsnorm_fwd failed: {e}", cand.name())
             });
             let rstd_bytes = client.read_one(rstd_h).unwrap();
@@ -2458,7 +2653,7 @@ mod tests {
                     rows_dx * cols_dx,
                 ),
             ];
-            launch(&client, cand, &body_dx, &bufs).unwrap_or_else(|e| {
+            launch(&client, cand, &body_dx, &bufs, &[]).unwrap_or_else(|e| {
                 panic!("launch {} on bf16 rmsnorm_dx failed: {e}", cand.name())
             });
             let dx_bytes = client.read_one(dx_h).unwrap();
@@ -2519,7 +2714,7 @@ mod tests {
                     rows_rc * cols_rc,
                 ),
             ];
-            launch(&client, cand, &body_rc, &bufs).unwrap();
+            launch(&client, cand, &body_rc, &bufs, &[]).unwrap();
             let out_bytes = client.read_one(rc_out_h).unwrap();
             let out = f32::from_bytes(&out_bytes);
             for r in 0..rows_rc {
@@ -2570,7 +2765,7 @@ mod tests {
                     rows_l2 * cols_l2,
                 ),
             ];
-            launch(&client, cand, &body_l2, &bufs).unwrap();
+            launch(&client, cand, &body_l2, &bufs, &[]).unwrap();
             let out_bytes = client.read_one(l2_out_h).unwrap();
             let out = f32::from_bytes(&out_bytes);
             for r in 0..rows_l2 {
@@ -2665,7 +2860,7 @@ mod tests {
                 (g_h.clone(), ElemType::Float(FloatKind::BF16), rows * cols),
                 (out_h.clone(), ElemType::Float(FloatKind::F32), rows * cols),
             ];
-            launch(&client, cand, &body_g, &bufs).unwrap();
+            launch(&client, cand, &body_g, &bufs, &[]).unwrap();
             let out_bytes = client.read_one(out_h).unwrap();
             let out = f32::from_bytes(&out_bytes);
             for r in 0..rows {
@@ -2733,7 +2928,7 @@ mod tests {
                     (x_h.clone(), ElemType::Float(FloatKind::F32), cols_1d),
                     (y_h.clone(), ElemType::Float(FloatKind::F32), cols_1d),
                 ];
-                launch(&client, cand, &body_1d, &bufs).unwrap();
+                launch(&client, cand, &body_1d, &bufs, &[]).unwrap();
                 let out_bytes = client.read_one(y_h).unwrap();
                 let out = f32::from_bytes(&out_bytes);
                 for (c, &got) in out.iter().enumerate() {
@@ -2811,7 +3006,7 @@ mod tests {
                 (x_h.clone(), ElemType::Float(FloatKind::F32), rows * cols),
                 (y_h.clone(), ElemType::Float(FloatKind::F32), rows * cols),
             ];
-            launch(&client, cand, &body_idx, &bufs).unwrap();
+            launch(&client, cand, &body_idx, &bufs, &[]).unwrap();
             let out_bytes = client.read_one(y_h).unwrap();
             let out = f32::from_bytes(&out_bytes);
             for r in 0..rows {
@@ -2880,7 +3075,7 @@ mod tests {
                 (x1d_h.clone(), ElemType::Float(FloatKind::F32), cols_1d),
                 (y_h.clone(), ElemType::Float(FloatKind::F32), cols_1d),
             ];
-            launch(&client, cand, &body_1d_rc, &bufs).unwrap();
+            launch(&client, cand, &body_1d_rc, &bufs, &[]).unwrap();
             let out_bytes = client.read_one(y_h).unwrap();
             let out = f32::from_bytes(&out_bytes);
             for (c, &got) in out.iter().enumerate() {
@@ -2892,5 +3087,146 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn rejects_mismatched_logical_and_layout_extents() {
+        // Static descriptor outer=16, reduction=64 vs mismatched layouts.
+        let desc = row_center_desc(16, 64);
+        let bad_outer = ComposedBody::new(&desc, &layout_2d(8, 64))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            bad_outer.contains("layout outer extent 8 disagrees with descriptor outer 16"),
+            "unexpected outer mismatch error: {bad_outer}"
+        );
+        let bad_red = ComposedBody::new(&desc, &layout_2d(16, 32))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            bad_red.contains(
+                "layout reduction extent 32 disagrees with descriptor reduction_extent 64"
+            ),
+            "unexpected reduction mismatch error: {bad_red}"
+        );
+    }
+
+    #[test]
+    fn gpu_launches_dynamic_descriptor_across_held_and_streaming() {
+        use cubecl::cuda::CudaDevice;
+        use cubek_std::Hardware;
+
+        let client = cubecl::Device::Cuda(CudaDevice::new(0)).client();
+        let hw = Hardware::from_client(&client);
+        let candidates = ComposeCandidate::list(&hw);
+
+        // Dynamic descriptor with runtime scalars:
+        //   slot 0: rows (int64, positive)
+        //   slot 1: cols (int64, positive)
+        //   slot 2: inv_d = 1.0 / cols (float64 scalar_value, passed as i64 bits)
+        // Computes: `y[r, c] = x[r, c] - sum_c(x[r, c]) * float32(inv_d)`
+        let dyn_idx = json!({
+            "op": "add",
+            "args": [
+                {"op": "mul", "args": [{"op": "linear"}, {"op": "scalar", "slot": 1}]},
+                {"op": "reduction"}
+            ]
+        });
+        let dyn_buf = |access: &str| {
+            json!({
+                "dtype": "float32",
+                "access": access,
+                "size": [{"op": "scalar", "slot": 0}, {"op": "scalar", "slot": 1}],
+                "stride": [{"op": "scalar", "slot": 1}, {"op": "constant", "value": 1}],
+                "offset": {"op": "constant", "value": 0}
+            })
+        };
+        let dyn_desc = json!({
+            "schema": 3,
+            "index_dtype": "int64",
+            "numel": {"op": "scalar", "slot": 0},
+            "outer": {"op": "scalar", "slot": 0},
+            "reduction_extent": {"op": "scalar", "slot": 1},
+            "scalars": [
+                {"dtype": "int64", "id": 0, "positive": true},
+                {"dtype": "int64", "id": 1, "positive": true},
+                {"dtype": "float64", "id": 2, "positive": false},
+            ],
+            "buffers": [dyn_buf("read"), dyn_buf("write")],
+            "ops": [
+                {"id": "x", "op": "load", "args": [], "buffer": 0, "dtype": "float32", "semantic_dtype": "float32", "index": dyn_idx},
+                {"id": "s", "op": "reduction", "reduction_type": "sum", "args": ["x"], "dtype": "float32", "semantic_dtype": "float32", "source_dtype": "float32", "accumulator_dtype": "float32"},
+                {"id": "inv_f64", "op": "scalar_value", "args": [], "slot": 2, "dtype": "float64", "semantic_dtype": "float64"},
+                {"id": "inv_d", "op": "cast", "args": ["inv_f64"], "dtype": "float32", "semantic_dtype": "float32"},
+                {"id": "m", "op": "mul", "args": ["s", "inv_d"], "dtype": "float32", "semantic_dtype": "float32"},
+                {"id": "y", "op": "sub", "args": ["x", "m"], "dtype": "float32", "semantic_dtype": "float32"},
+                {"op": "store", "buffer": 1, "args": ["y"], "dtype": "float32", "semantic_dtype": "float32", "index": dyn_idx, "iteration_scope": "reduction"}
+            ]
+        });
+
+        // Negative test: runtime scalars disagree with layout.
+        let body_check = ComposedBody::new(&dyn_desc, &layout_2d(4, 64)).expect("dyn body");
+        let err = body_check
+            .validate_runtime_extents(&[4, 128, (1.0f64 / 128.0).to_bits() as i64])
+            .unwrap_err();
+        assert!(
+            err.contains(
+                "layout reduction extent 64 disagrees with descriptor reduction_extent 128"
+            ),
+            "unexpected dynamic mismatch error: {err}"
+        );
+
+        // Run the EXACT SAME dynamic descriptor across shapes crossing HeldRow -> Streaming!
+        let mut saw_held = false;
+        let mut saw_streaming = false;
+        for (rows, cols) in [(4usize, 64usize), (2usize, 65536usize)] {
+            let body = ComposedBody::new(&dyn_desc, &layout_2d(rows, cols)).expect("dyn body");
+            let prob = body.problem();
+            let selected_name =
+                ComposeCandidate::select_by_rule(&hw, &prob).expect("rule selects candidate");
+            let cand = candidates
+                .iter()
+                .find(|c| c.name() == selected_name)
+                .expect("selected candidate listed");
+            saw_held |= cand.is_held();
+            saw_streaming |= !cand.is_held();
+
+            let x_vals: Vec<f32> = (0..rows * cols)
+                .map(|i| ((i * 7 + 3) % 11) as f32 - 5.0)
+                .collect();
+            let x_h = client.create_from_slice(f32::as_bytes(&x_vals));
+            let y_h = client.empty(rows * cols * 4);
+            let inv_bits = (1.0f64 / cols as f64).to_bits() as i64;
+            let runtime_scalars = [rows as i64, cols as i64, inv_bits];
+            let bufs = vec![
+                (x_h, ElemType::Float(FloatKind::F32), rows * cols),
+                (y_h.clone(), ElemType::Float(FloatKind::F32), rows * cols),
+            ];
+            launch(&client, cand, &body, &bufs, &runtime_scalars).unwrap_or_else(|e| {
+                panic!(
+                    "dynamic launch {} at ({rows}, {cols}) failed: {e}",
+                    cand.name()
+                )
+            });
+            let out_bytes = client.read_one(y_h).unwrap();
+            let out = f32::from_bytes(&out_bytes);
+            for r in 0..rows {
+                let mean: f64 =
+                    (0..cols).map(|c| x_vals[r * cols + c] as f64).sum::<f64>() / cols as f64;
+                for c in [0, 1, cols / 2, cols - 1] {
+                    let expected = x_vals[r * cols + c] as f64 - mean;
+                    let got = out[r * cols + c] as f64;
+                    assert!(
+                        (got - expected).abs() < 1e-4,
+                        "{} dynamic({rows},{cols})[{r},{c}] mismatch: got {got} ref {expected}",
+                        cand.name()
+                    );
+                }
+            }
+        }
+        assert!(
+            saw_held && saw_streaming,
+            "expected dynamic transition across HeldRow ({saw_held}) and Streaming ({saw_streaming})"
+        );
     }
 }

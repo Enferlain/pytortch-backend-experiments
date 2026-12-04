@@ -22,6 +22,7 @@ from torch._inductor.codecache import PersistentCache
 from cubecl_torch.compiler import build, descriptor
 from cubecl_torch.compiler.nvrtc import DEFAULT
 from cubecl_torch.compiler.plan import (
+    COMPOSED_REDUCE,
     CUBEK_REDUCE,
     FUSED_REDUCE,
     PhysicalCandidate,
@@ -373,6 +374,14 @@ class AutotunedKernel:
         return self.last.directory
 
     def compile(self, plan):
+        if plan not in self.compiled and plan.strategy == COMPOSED_REDUCE:
+            self.compiled[plan] = bridged.ComposedCompiled(
+                self.semantic,
+                plan,
+                self.layouts,
+                self.compile(self.baseline_plan).kernel,
+                numerics=self.numerics,
+            )
         if plan not in self.compiled and plan.strategy == FUSED_REDUCE:
             self.compiled[plan] = bridged.FusedCompiled(
                 self.semantic,
@@ -462,7 +471,11 @@ class AutotunedKernel:
                     self._bypass_recorded = True
                 return baseline(scalars, *tensors)
             facts = signature(
-                self.semantic, scalars, tensors, column_template=self._column_template
+                self.semantic,
+                scalars,
+                tensors,
+                column_template=self._column_template,
+                layouts=self.layouts,
             )
             if self.reduction_context is not None:
                 from cubecl_torch.inductor.reference512_plan import admits
@@ -492,9 +505,8 @@ class AutotunedKernel:
                     "catalog": [p.to_dict() for p in plans],
                     "reduction_context": self.reduction_context,
                 }
-                if any(p.strategy == FUSED_REDUCE for p in plans):
-                    # They decide what a fused candidate runs over
-                    # (fused-reduction-bridge 4.1).
+                if any(p.strategy in (FUSED_REDUCE, COMPOSED_REDUCE) for p in plans):
+                    # They decide what a fused/composed candidate runs over.
                     key_data["layouts"] = self.layouts
                 key = hashlib.sha256(canonical(key_data).encode()).hexdigest()
                 self._local_keys[local_key] = key

@@ -1,0 +1,784 @@
+"""Unit tests for composed-reduction layout agreement, semantic admission,
+opaque candidate evaluation, and Section-4 qualification holdout.
+
+Runs without a GPU.
+"""
+
+import copy
+
+from cubecl_torch.compiler.plan import (
+    COMPOSED_REDUCE,
+    CUBEK_RULE,
+    PhysicalCandidate,
+)
+from cubecl_torch.inductor import legality
+from cubecl_torch.inductor.legality import (
+    COMPOSED_UNQUALIFIED_REASON,
+    _evaluate_cubek_entries,
+    composed_operand,
+    composed_reduce_reason,
+    cubek_qualification_reason,
+    fused_reduce_reason,
+)
+from cubecl_torch.inductor.operand_layout import (
+    composed_operand_layout,
+    resolve_layout,
+)
+
+
+def _c(v):
+    return {"op": "constant", "value": v}
+
+
+def _idx_2d(cols):
+    return {
+        "op": "add",
+        "args": [
+            {"op": "mul", "args": [{"op": "linear"}, _c(cols)]},
+            {"op": "reduction"},
+        ],
+    }
+
+
+def _buf_2d(rows, cols, dtype, access):
+    return {
+        "dtype": dtype,
+        "access": access,
+        "size": [_c(rows), _c(cols)],
+        "stride": [_c(cols), _c(1)],
+        "offset": _c(0),
+    }
+
+
+def _buf_1d(n, dtype, access):
+    return {
+        "dtype": dtype,
+        "access": access,
+        "size": [_c(n)],
+        "stride": [_c(1)],
+        "offset": _c(0),
+    }
+
+
+def _layout_2d(rows, cols, *, outer_stride=None, red_stride=1, offset=0):
+    return {
+        "outer": {
+            "dims": [rows],
+            "strides": [cols if outer_stride is None else outer_stride],
+        },
+        "reduction": {"dims": [cols], "strides": [red_stride]},
+        "offset": offset,
+    }
+
+
+def _rmsnorm_fwd(rows=16, cols=128, dtype="bfloat16"):
+    ops = [
+        {
+            "id": "x_raw",
+            "op": "load",
+            "args": [],
+            "buffer": 0,
+            "dtype": dtype,
+            "semantic_dtype": dtype,
+            "index": _idx_2d(cols),
+        },
+        {
+            "id": "x_f32",
+            "op": "cast",
+            "args": ["x_raw"],
+            "dtype": "float32",
+            "semantic_dtype": "float32",
+        },
+        {
+            "id": "sq",
+            "op": "mul",
+            "args": ["x_f32", "x_f32"],
+            "dtype": "float32",
+            "semantic_dtype": "float32",
+        },
+        {
+            "id": "s",
+            "op": "reduction",
+            "reduction_type": "sum",
+            "args": ["sq"],
+            "dtype": "float32",
+            "semantic_dtype": "float32",
+            "source_dtype": "float32",
+            "accumulator_dtype": "float32",
+        },
+        {
+            "id": "inv_d",
+            "op": "constant",
+            "args": [],
+            "dtype": "float32",
+            "semantic_dtype": "float32",
+            "value": 1.0 / cols,
+        },
+        {
+            "id": "msq",
+            "op": "mul",
+            "args": ["s", "inv_d"],
+            "dtype": "float32",
+            "semantic_dtype": "float32",
+        },
+        {
+            "id": "eps",
+            "op": "constant",
+            "args": [],
+            "dtype": "float32",
+            "semantic_dtype": "float32",
+            "value": 1e-6,
+        },
+        {
+            "id": "ve",
+            "op": "add",
+            "args": ["msq", "eps"],
+            "dtype": "float32",
+            "semantic_dtype": "float32",
+        },
+        {
+            "id": "rstd",
+            "op": "rsqrt",
+            "args": ["ve"],
+            "dtype": "float32",
+            "semantic_dtype": "float32",
+        },
+        {
+            "op": "store",
+            "buffer": 2,
+            "args": ["rstd"],
+            "dtype": "float32",
+            "semantic_dtype": "float32",
+            "index": {"op": "linear"},
+            "iteration_scope": "outer",
+        },
+        {
+            "id": "w_raw",
+            "op": "load",
+            "args": [],
+            "buffer": 1,
+            "dtype": dtype,
+            "semantic_dtype": dtype,
+            "index": {"op": "reduction"},
+        },
+        {
+            "id": "w_f32",
+            "op": "cast",
+            "args": ["w_raw"],
+            "dtype": "float32",
+            "semantic_dtype": "float32",
+        },
+        {
+            "id": "n",
+            "op": "mul",
+            "args": ["x_f32", "rstd"],
+            "dtype": "float32",
+            "semantic_dtype": "float32",
+        },
+        {
+            "id": "sc",
+            "op": "mul",
+            "args": ["n", "w_f32"],
+            "dtype": "float32",
+            "semantic_dtype": "float32",
+        },
+        {
+            "id": "oc",
+            "op": "cast",
+            "args": ["sc"],
+            "dtype": dtype,
+            "semantic_dtype": dtype,
+        },
+        {
+            "op": "store",
+            "buffer": 3,
+            "args": ["oc"],
+            "dtype": dtype,
+            "semantic_dtype": dtype,
+            "index": _idx_2d(cols),
+            "iteration_scope": "reduction",
+        },
+    ]
+    desc = {
+        "schema": 3,
+        "index_dtype": "int64",
+        "numel": _c(rows),
+        "outer": _c(rows),
+        "reduction_extent": _c(cols),
+        "scalars": [],
+        "buffers": [
+            _buf_2d(rows, cols, dtype, "read"),
+            _buf_1d(cols, dtype, "read"),
+            _buf_1d(rows, "float32", "write"),
+            _buf_2d(rows, cols, dtype, "write"),
+        ],
+        "ops": ops,
+    }
+    layouts = {
+        "x_raw": _layout_2d(rows, cols),
+        "w_raw": _layout_2d(rows, cols, outer_stride=0, red_stride=1),
+        "store:3": _layout_2d(rows, cols),
+    }
+    return desc, layouts
+
+
+def _row_center(rows=16, cols=128):
+    desc = {
+        "schema": 3,
+        "index_dtype": "int64",
+        "numel": _c(rows),
+        "outer": _c(rows),
+        "reduction_extent": _c(cols),
+        "scalars": [],
+        "buffers": [
+            _buf_2d(rows, cols, "float32", "read"),
+            _buf_2d(rows, cols, "float32", "write"),
+        ],
+        "ops": [
+            {
+                "id": "x",
+                "op": "load",
+                "args": [],
+                "buffer": 0,
+                "dtype": "float32",
+                "semantic_dtype": "float32",
+                "index": _idx_2d(cols),
+            },
+            {
+                "id": "s",
+                "op": "reduction",
+                "reduction_type": "sum",
+                "args": ["x"],
+                "dtype": "float32",
+                "semantic_dtype": "float32",
+                "source_dtype": "float32",
+                "accumulator_dtype": "float32",
+            },
+            {
+                "id": "inv_d",
+                "op": "constant",
+                "args": [],
+                "dtype": "float32",
+                "semantic_dtype": "float32",
+                "value": 1.0 / cols,
+            },
+            {
+                "id": "m",
+                "op": "mul",
+                "args": ["s", "inv_d"],
+                "dtype": "float32",
+                "semantic_dtype": "float32",
+            },
+            {
+                "id": "y",
+                "op": "sub",
+                "args": ["x", "m"],
+                "dtype": "float32",
+                "semantic_dtype": "float32",
+            },
+            {
+                "op": "store",
+                "buffer": 1,
+                "args": ["y"],
+                "dtype": "float32",
+                "semantic_dtype": "float32",
+                "index": _idx_2d(cols),
+                "iteration_scope": "reduction",
+            },
+        ],
+    }
+    layouts = {
+        "x": _layout_2d(rows, cols),
+        "store:1": _layout_2d(rows, cols),
+    }
+    return desc, layouts
+
+
+# ---------------------------------------------------------------------------
+# Task 3.1: composed_operand_layout unit tests
+# ---------------------------------------------------------------------------
+
+
+def test_composed_layout_agrees_with_broadcast_loads():
+    full = _layout_2d(16, 128)
+    outer_bcast = _layout_2d(16, 128, outer_stride=0, red_stride=1)  # w[r]
+    red_bcast = _layout_2d(16, 128, outer_stride=1, red_stride=0)  # rstd[x]
+    agreed, reason = composed_operand_layout(
+        [full, outer_bcast, red_bcast],
+        [full],
+        expected_outer=16,
+        expected_reduction=128,
+    )
+    assert reason is None
+    assert agreed == {
+        "outer": {"dims": [16], "strides": [128]},
+        "reduction": {"dims": [128], "strides": [1]},
+    }
+
+
+def test_composed_layout_rejects_disagreeing_loads_or_stores():
+    full = _layout_2d(16, 128)
+    transposed = _layout_2d(16, 128, outer_stride=1, red_stride=16)
+
+    agreed, reason = composed_operand_layout([full, transposed], [full])
+    assert agreed is None
+    assert "disagree on layout" in reason
+
+    agreed, reason = composed_operand_layout([full], [transposed])
+    assert agreed is None
+    assert "disagree on layout" in reason
+
+
+def test_composed_layout_rejects_mismatched_logical_extents():
+    full = _layout_2d(16, 128)
+    agreed, reason = composed_operand_layout(
+        [full], [full], expected_outer=8, expected_reduction=128
+    )
+    assert agreed is None
+    assert "layout outer extent 16 disagrees with descriptor outer 8" in reason
+
+    agreed, reason = composed_operand_layout(
+        [full], [full], expected_outer=16, expected_reduction=64
+    )
+    assert agreed is None
+    assert (
+        "layout reduction extent 128 disagrees with descriptor reduction_extent 64"
+        in reason
+    )
+
+
+def test_composed_layout_handles_extent_one_and_transposed_outer():
+    # Extent-1 reduction preserves a single unit reduction axis [1]/[1].
+    unit_red = _layout_2d(17, 1, outer_stride=1, red_stride=1)
+    agreed, reason = composed_operand_layout(
+        [unit_red], [unit_red], expected_outer=17, expected_reduction=1
+    )
+    assert reason is None
+    assert agreed == {
+        "outer": {"dims": [17], "strides": [1]},
+        "reduction": {"dims": [1], "strides": [1]},
+    }
+
+    # Transposed multi-dim outer layout ([5, 3] with strides [64, 320]) is accepted.
+    trans_outer = {
+        "outer": {"dims": [5, 3], "strides": [64, 320]},
+        "reduction": {"dims": [64], "strides": [1]},
+        "offset": 0,
+    }
+    agreed, reason = composed_operand_layout(
+        [trans_outer], [trans_outer], expected_outer=15, expected_reduction=64
+    )
+    assert reason is None
+    assert agreed == {
+        "outer": {"dims": [5, 3], "strides": [64, 320]},
+        "reduction": {"dims": [64], "strides": [1]},
+    }
+
+
+def test_composed_layout_rejects_broadcast_store_overlapping_and_missing():
+    bcast_store = _layout_2d(16, 128, outer_stride=0, red_stride=1)
+    agreed, reason = composed_operand_layout([_layout_2d(16, 128)], [bcast_store])
+    assert agreed is None
+    assert "broadcasts over a non-unit axis" in reason
+
+    overlap = {
+        "outer": {"dims": [16], "strides": [64]},
+        "reduction": {"dims": [128], "strides": [1]},
+        "offset": 0,
+    }
+    agreed, reason = composed_operand_layout([overlap], [overlap])
+    assert agreed is None
+    assert "overlap" in reason
+
+    agreed, reason = composed_operand_layout([_layout_2d(16, 128)], [None])
+    assert agreed is None
+    assert "no block layout" in reason
+
+
+def test_composed_layout_resolves_symbolic_layouts():
+    sym = {
+        "outer": {
+            "dims": [{"op": "scalar", "slot": 0}],
+            "strides": [{"op": "scalar", "slot": 1}],
+        },
+        "reduction": {
+            "dims": [{"op": "scalar", "slot": 1}],
+            "strides": [_c(1)],
+        },
+        "offset": _c(0),
+        "symbolic": True,
+    }
+    resolved = resolve_layout(sym, (12, 256))
+    assert resolved == {
+        "outer": {"dims": [12], "strides": [256]},
+        "reduction": {"dims": [256], "strides": [1]},
+        "offset": 0,
+    }
+    agreed, reason = composed_operand_layout(
+        [sym], [sym], expected_outer=12, expected_reduction=256, scalars=(12, 256)
+    )
+    assert reason is None
+    assert agreed == {
+        "outer": {"dims": [12], "strides": [256]},
+        "reduction": {"dims": [256], "strides": [1]},
+    }
+
+
+# ---------------------------------------------------------------------------
+# Task 3.2: semantic admission, rejections, fused_reduce isolation, and holdout
+# ---------------------------------------------------------------------------
+
+
+def test_composed_admits_rmsnorm_and_non_normalization_while_fused_refuses():
+    rms_desc, rms_layouts = _rmsnorm_fwd()
+    agreed, reason = composed_operand(rms_desc, rms_layouts)
+    assert reason is None
+    assert agreed == {
+        "outer": {"dims": [16], "strides": [128]},
+        "reduction": {"dims": [128], "strides": [1]},
+    }
+    # fused_reduce MUST continue to refuse reduction-scope stores!
+    assert "reduction-scope store" in fused_reduce_reason(rms_desc, rms_layouts)
+
+    rc_desc, rc_layouts = _row_center()
+    assert composed_reduce_reason(rc_desc, rc_layouts) is None
+    assert "reduction-scope store" in fused_reduce_reason(rc_desc, rc_layouts)
+
+
+def test_composed_named_rejections():
+    desc, layouts = _row_center()
+
+    # Multiple reductions (Softmax/LayerNorm)
+    multi = copy.deepcopy(desc)
+    multi["ops"].insert(
+        2,
+        {
+            "id": "s2",
+            "op": "reduction",
+            "reduction_type": "sum",
+            "args": ["x"],
+            "dtype": "float32",
+            "semantic_dtype": "float32",
+            "source_dtype": "float32",
+            "accumulator_dtype": "float32",
+        },
+    )
+    assert "found 2" in composed_reduce_reason(multi, layouts)
+
+    # Non-sum reduction
+    max_d = copy.deepcopy(desc)
+    max_d["ops"][1]["reduction_type"] = "max"
+    assert "max reduction" in composed_reduce_reason(max_d, layouts)
+
+    # Welford component
+    welf = copy.deepcopy(desc)
+    welf["ops"].insert(
+        2,
+        {
+            "id": "wc",
+            "op": "reduction_component",
+            "args": ["s"],
+            "index": 0,
+            "dtype": "float32",
+            "semantic_dtype": "float32",
+        },
+    )
+    assert "Welford" in composed_reduce_reason(welf, layouts)
+
+    # Masked / indirect / RNG / mutation
+    for op_name in ("masked", "indirect", "rand", "load_seed", "atomic_add"):
+        bad = copy.deepcopy(desc)
+        bad["ops"].insert(
+            0, {"id": "bad", "op": op_name, "args": [], "dtype": "float32"}
+        )
+        assert op_name in composed_reduce_reason(bad, layouts)
+
+    eff = copy.deepcopy(desc)
+    eff["effects"] = {"rng": "explicit_seed_counter"}
+    assert "random numbers or mutation" in composed_reduce_reason(eff, layouts)
+
+    # Outer-only reduction (0 reduction-scope stores)
+    outer_only = copy.deepcopy(desc)
+    outer_only["ops"][-1]["iteration_scope"] = "outer"
+    assert "no reduction-scope stores" in composed_reduce_reason(outer_only, layouts)
+
+    # Mismatched layout vs descriptor extent
+    bad_layouts = {"x": _layout_2d(16, 64), "store:1": _layout_2d(16, 64)}
+    assert "disagrees with descriptor reduction_extent" in composed_reduce_reason(
+        desc, bad_layouts
+    )
+
+
+def test_composed_remains_unqualified_in_default_admission_and_supports_rule(
+    monkeypatch,
+):
+    desc, _ = _row_center()
+    plan = PhysicalCandidate(COMPOSED_REDUCE, candidate="plane-held planes_per_cube=4")
+    # Default admission MUST hold out composed candidates until Section 4!
+    assert cubek_qualification_reason(plan, desc, ()) == COMPOSED_UNQUALIFIED_REASON
+
+    raw_entries = [
+        {
+            "name": "plane-held planes_per_cube=4",
+            "applicable": True,
+            "is_held": True,
+            "prepared_group": 0,
+        },
+        {
+            "name": "plane-held planes_per_cube=8",
+            "applicable": True,
+            "is_held": True,
+            "prepared_group": 0,  # duplicate prepared_group
+        },
+        {
+            "name": "cube-held planes=4",
+            "applicable": False,
+            "decline_reason": "row exceeds HeldRow budget",
+            "is_held": True,
+        },
+        {
+            "name": "cube-streaming planes=4",
+            "applicable": True,
+            "is_held": False,
+            "prepared_group": 1,
+        },
+    ]
+
+    # Under default (unqualified) gate: ZERO admitted, all applicable carry holdout reason.
+    acc, rej = _evaluate_cubek_entries(
+        COMPOSED_REDUCE,
+        raw_entries,
+        desc,
+        (),
+        selected="plane-held planes_per_cube=4",
+        dynamic=False,
+    )
+    assert acc == []
+    reasons = {r["plan"]["candidate"]: r["reason"] for r in rej}
+    assert reasons["plane-held planes_per_cube=4"] == COMPOSED_UNQUALIFIED_REASON
+    assert "duplicate prepared kernel" in reasons["plane-held planes_per_cube=8"]
+    assert "HeldRow budget" in reasons["cube-held planes=4"]
+    assert reasons["cube-streaming planes=4"] == COMPOSED_UNQUALIFIED_REASON
+
+    # When qualified (simulated for Section 4): deduplicates, pins static selection,
+    # and emits CUBEK_RULE for dynamic-shape descriptors!
+    monkeypatch.setattr(legality, "cubek_qualification_reason", lambda *a, **k: None)
+    acc_static, _ = _evaluate_cubek_entries(
+        COMPOSED_REDUCE,
+        raw_entries,
+        desc,
+        (),
+        selected="plane-held planes_per_cube=4",
+        dynamic=False,
+    )
+    assert acc_static == [
+        PhysicalCandidate(COMPOSED_REDUCE, candidate="plane-held planes_per_cube=4")
+    ]
+    acc_dyn, _ = _evaluate_cubek_entries(
+        COMPOSED_REDUCE,
+        raw_entries,
+        desc,
+        (),
+        selected="plane-held planes_per_cube=4",
+        dynamic=True,
+    )
+    assert acc_dyn == [PhysicalCandidate(COMPOSED_REDUCE, candidate=CUBEK_RULE)]
+
+
+def test_review_regressions_extent_one_outer_load_signature_and_bridge_error(
+    monkeypatch,
+):
+    # 1. Extent-1 reduction on strided full-domain tensor + outer-domain load rstd[x]:
+    # outer-domain load must NOT falsely disagree with strided full-domain layout.
+    desc, _ = _row_center(rows=16, cols=1)
+    desc["buffers"][0]["stride"] = [_c(64), _c(1)]
+    desc["buffers"][1]["stride"] = [_c(64), _c(1)]
+    desc["buffers"].insert(1, _buf_1d(16, "float32", "read"))
+    desc["ops"][0]["index"] = {
+        "op": "add",
+        "args": [
+            {"op": "mul", "args": [{"op": "linear"}, _c(64)]},
+            {"op": "reduction"},
+        ],
+    }
+    desc["ops"][-1]["buffer"] = 2
+    desc["ops"][-1]["index"] = desc["ops"][0]["index"]
+    desc["ops"].insert(
+        1,
+        {
+            "id": "rstd",
+            "op": "load",
+            "args": [],
+            "buffer": 1,
+            "dtype": "float32",
+            "semantic_dtype": "float32",
+            "index": {"op": "linear"},
+        },
+    )
+    layouts = {
+        "x": _layout_2d(16, 1, outer_stride=64, red_stride=1),
+        "rstd": _layout_2d(16, 1, outer_stride=1, red_stride=0),
+        "store:2": _layout_2d(16, 1, outer_stride=64, red_stride=1),
+    }
+    agreed, reason = composed_operand(desc, layouts)
+    assert reason is None, reason
+    assert agreed == {
+        "outer": {"dims": [16], "strides": [64]},
+        "reduction": {"dims": [1], "strides": [1]},
+    }
+
+    # 2. Malformed static layout returns None cleanly from resolve_layout.
+    assert (
+        resolve_layout(
+            {
+                "outer": {"dims": [4], "strides": [1, 2]},
+                "reduction": {"dims": [1], "strides": [1]},
+            }
+        )
+        is None
+    )
+    assert (
+        resolve_layout(
+            {
+                "outer": {"dims": [-1], "strides": [1]},
+                "reduction": {"dims": [1], "strides": [1]},
+            }
+        )
+        is None
+    )
+
+    # 3. legality.signature(..., layouts=...) distinguishes agreeing vs disagreeing
+    # dynamic strides even when both have stride % 8 == 0!
+    class _FakeTensor:
+        def data_ptr(self):
+            return 256
+
+    sym_desc = {
+        "schema": 3,
+        "index_dtype": "int64",
+        "numel": {"op": "scalar", "slot": 0},
+        "outer": {"op": "scalar", "slot": 0},
+        "reduction_extent": {"op": "scalar", "slot": 1},
+        "scalars": [
+            {"dtype": "int64", "id": 0, "positive": True},
+            {"dtype": "int64", "id": 1, "positive": True},
+            {"dtype": "int64", "id": 2, "positive": True},
+        ],
+        "buffers": [
+            {
+                "dtype": "float32",
+                "access": "read",
+                "size": [{"op": "scalar", "slot": 0}, {"op": "scalar", "slot": 1}],
+                "stride": [{"op": "scalar", "slot": 2}, _c(1)],
+                "offset": _c(0),
+            },
+            {
+                "dtype": "float32",
+                "access": "write",
+                "size": [{"op": "scalar", "slot": 0}, {"op": "scalar", "slot": 1}],
+                "stride": [{"op": "scalar", "slot": 1}, _c(1)],
+                "offset": _c(0),
+            },
+        ],
+        "ops": [
+            {
+                "id": "x",
+                "op": "load",
+                "args": [],
+                "buffer": 0,
+                "dtype": "float32",
+                "semantic_dtype": "float32",
+                "index": {
+                    "op": "add",
+                    "args": [
+                        {
+                            "op": "mul",
+                            "args": [{"op": "linear"}, {"op": "scalar", "slot": 2}],
+                        },
+                        {"op": "reduction"},
+                    ],
+                },
+            },
+            {
+                "id": "s",
+                "op": "reduction",
+                "reduction_type": "sum",
+                "args": ["x"],
+                "dtype": "float32",
+                "semantic_dtype": "float32",
+                "source_dtype": "float32",
+                "accumulator_dtype": "float32",
+            },
+            {
+                "id": "y",
+                "op": "sub",
+                "args": ["x", "s"],
+                "dtype": "float32",
+                "semantic_dtype": "float32",
+            },
+            {
+                "op": "store",
+                "buffer": 1,
+                "args": ["y"],
+                "dtype": "float32",
+                "semantic_dtype": "float32",
+                "index": {
+                    "op": "add",
+                    "args": [
+                        {
+                            "op": "mul",
+                            "args": [{"op": "linear"}, {"op": "scalar", "slot": 1}],
+                        },
+                        {"op": "reduction"},
+                    ],
+                },
+                "iteration_scope": "reduction",
+            },
+        ],
+    }
+    sym_layouts = {
+        "x": {
+            "outer": {
+                "dims": [{"op": "scalar", "slot": 0}],
+                "strides": [{"op": "scalar", "slot": 2}],
+            },
+            "reduction": {"dims": [{"op": "scalar", "slot": 1}], "strides": [_c(1)]},
+            "offset": _c(0),
+            "symbolic": True,
+        },
+        "store:1": {
+            "outer": {
+                "dims": [{"op": "scalar", "slot": 0}],
+                "strides": [{"op": "scalar", "slot": 1}],
+            },
+            "reduction": {"dims": [{"op": "scalar", "slot": 1}], "strides": [_c(1)]},
+            "offset": _c(0),
+            "symbolic": True,
+        },
+    }
+    t = (_FakeTensor(), _FakeTensor())
+    sig_agree = legality.signature(sym_desc, (4, 64, 64), t, layouts=sym_layouts)
+    sig_disagree = legality.signature(sym_desc, (4, 64, 72), t, layouts=sym_layouts)
+    assert sig_agree != sig_disagree
+
+    # 4. BridgeError from bridge.composed_reduce_candidates is caught cleanly in cubek_candidates.
+    from cubecl_torch.runtime import bridge
+
+    rc_desc, rc_layouts = _row_center(8, 64)
+    monkeypatch.setattr(
+        bridge,
+        "composed_reduce_candidates",
+        lambda *a, **k: (_ for _ in ()).throw(
+            bridge.BridgeError(
+                "composed reduce: outer_live broadcast requires 17 words (limit 16)"
+            )
+        ),
+    )
+    acc, rej = legality.cubek_candidates(
+        rc_desc, (), (), {"device_index": 0}, layouts=rc_layouts
+    )
+    assert acc == []
+    assert any(
+        r["plan"]["strategy"] == COMPOSED_REDUCE and "17 words" in r["reason"]
+        for r in rej
+    ), rej

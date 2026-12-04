@@ -30,8 +30,11 @@ and the NVRTC library and headers of ``runtime/toolkit.py``.
 
 import ctypes as C
 import json
+import math
+import operator
 import os
 import re
+import struct
 import threading
 from functools import lru_cache
 from pathlib import Path
@@ -193,6 +196,27 @@ def _load():
         *(C.c_uint64,) * 6,
         *(C.c_int32,) * 2,
     ]
+    lib.bridge_composed_reduce_candidates.argtypes = [
+        C.c_uint32,
+        C.c_char_p,
+        C.c_char_p,
+        C.POINTER(C.c_int64),
+        C.c_uint32,
+        C.POINTER(C.c_void_p),
+    ]
+    lib.bridge_composed_reduce_launch.argtypes = [
+        C.c_uint32,
+        C.c_uint64,
+        C.c_char_p,
+        C.c_char_p,
+        C.POINTER(C.c_uint64),
+        C.POINTER(C.c_uint64),
+        C.c_uint32,
+        C.POINTER(C.c_int64),
+        C.c_uint32,
+        C.c_char_p,
+        *(C.c_int32,) * 3,
+    ]
     _check(lib, lib.bridge_set_allocator(*_CALLBACKS))
     return lib
 
@@ -317,6 +341,51 @@ def _dtype_name(dtype):
 def _u64_array(values):
     arr = (C.c_uint64 * len(values))(*values)
     return arr
+
+
+def _i64_array(values):
+    if not values:
+        return C.POINTER(C.c_int64)()
+    return (C.c_int64 * len(values))(*values)
+
+
+_F64_PACK = struct.Struct("=d")
+_I64_PACK = struct.Struct("=q")
+_I64_LIMIT = (1 << 63) - 1
+
+
+def _pack_scalars(semantic, scalars):
+    """Validates and packs descriptor runtime ``scalars`` into signed i64 slots
+    (float64 scalar values travel as their bit pattern, matching ``launch.py``)."""
+    decls = semantic.get("scalars") or ()
+    if len(scalars) != len(decls):
+        raise BridgeError(
+            f"got {len(scalars)} runtime scalars for {len(decls)} declared"
+        )
+    packed = []
+    for i, (val, decl) in enumerate(zip(scalars, decls, strict=True)):
+        if decl.get("dtype") == "float64":
+            bits = _I64_PACK.unpack(_F64_PACK.pack(float(val)))[0]
+            packed.append(bits)
+        else:
+            if isinstance(val, bool):
+                raise BridgeError(
+                    f"runtime scalar slot {i} expects int64, got bool: {val!r}"
+                )
+            try:
+                iv = operator.index(val)
+            except TypeError as exc:
+                raise BridgeError(
+                    f"runtime scalar slot {i} is not an integer: {val!r}"
+                ) from exc
+            if not -_I64_LIMIT <= iv <= _I64_LIMIT:
+                raise BridgeError(f"runtime scalar slot {i} outside signed i64: {iv}")
+            if decl.get("positive") and iv <= 0:
+                raise BridgeError(
+                    f"runtime scalar slot {i} = {iv} violates positive index domain"
+                )
+            packed.append(iv)
+    return tuple(packed)
 
 
 def _read_owned_json(lib, ptr):
@@ -449,6 +518,37 @@ def fused_reduce_candidates(device, semantic, layout):
         _device_index(device),
         json.dumps(semantic, sort_keys=True, separators=(",", ":")),
         json.dumps(layout, sort_keys=True, separators=(",", ":")),
+    )
+
+
+@lru_cache(maxsize=512)
+def _composed_reduce_candidates_cached(
+    device, semantic_json, layout_json, packed_scalars
+):
+    lib = _LIBRARY or library()
+    out_ptr = C.c_void_p()
+    code = lib.bridge_composed_reduce_candidates(
+        device,
+        semantic_json.encode(),
+        layout_json.encode(),
+        _i64_array(packed_scalars),
+        len(packed_scalars),
+        C.byref(out_ptr),
+    )
+    _check(lib, code)
+    return _read_owned_json(lib, out_ptr)
+
+
+def composed_reduce_candidates(device, semantic, layout, *, scalars=()):
+    """Queries CubeK's generic ``ComposeCandidate::list(hw)`` for a composed
+    schema-3 reduction descriptor over ``layout`` (and optional runtime
+    ``scalars``) on ``device``."""
+    packed = _pack_scalars(semantic, scalars)
+    return _composed_reduce_candidates_cached(
+        _device_index(device),
+        json.dumps(semantic, sort_keys=True, separators=(",", ":")),
+        json.dumps(layout, sort_keys=True, separators=(",", ":")),
+        packed,
     )
 
 
@@ -820,3 +920,165 @@ def fused_reduce(
         *_numerics(contraction, exact_division),
     )
     _launch(code, lib, stream, (*tensors, *ws_tensors), record_stream)
+
+
+def _validate_composed_runtime(semantic, layout, tensors, packed_scalars):
+    """Enforces runtime-bridge validation contracts (effects, dtypes, device,
+    storage bounds, output aliasing, and logical-vs-physical domain agreement)
+    independently of descriptor buffer access declarations."""
+    from cubecl_torch.compiler.indexing import evaluate
+
+    effects = semantic.get("effects") or {}
+    if effects.get("rng") or effects.get("mutation"):
+        raise BridgeError("composed_reduce_launch refuses rng or mutation effects")
+
+    buffers = semantic.get("buffers") or ()
+    if not buffers:
+        raise BridgeError("composed_reduce_launch requires at least one buffer")
+    if len(tensors) != len(buffers):
+        raise BridgeError(f"{len(tensors)} buffers for {len(buffers)} declared")
+
+    device = _device(*tensors)
+    spans = []
+    storage_ptrs = []
+    ptrs = []
+    write_indices = []
+    for i, (t, decl) in enumerate(zip(tensors, buffers, strict=True)):
+        expected_dtype = decl["dtype"]
+        actual_dtype = _dtype_name(t.dtype)
+        if actual_dtype != expected_dtype:
+            raise BridgeError(
+                f"buffer {i} dtype {actual_dtype} differs from descriptor {expected_dtype}"
+            )
+        if any(s < 0 for s in t.stride()):
+            raise BridgeError(f"buffer {i} has negative stride {tuple(t.stride())}")
+        try:
+            desc_size = tuple(evaluate(v, packed_scalars) for v in decl["size"])
+            desc_stride = tuple(evaluate(v, packed_scalars) for v in decl["stride"])
+            desc_offset = evaluate(decl["offset"], packed_scalars)
+        except (ValueError, KeyError, IndexError, TypeError, ZeroDivisionError) as exc:
+            raise BridgeError(
+                f"buffer {i} descriptor layout evaluation failed: {exc}"
+            ) from exc
+        if (
+            desc_offset < 0
+            or any(s < 0 for s in desc_size)
+            or any(s < 0 for s in desc_stride)
+        ):
+            raise BridgeError(
+                f"buffer {i} descriptor layout has negative size, offset, or stride"
+            )
+        if tuple(t.shape) != desc_size or tuple(t.stride()) != desc_stride:
+            raise BridgeError(
+                f"buffer {i} layout {tuple(t.shape)}/{tuple(t.stride())} "
+                f"differs from descriptor {desc_size}/{desc_stride}"
+            )
+        span = _span_bytes(t)
+        storage = t.untyped_storage()
+        available = storage.nbytes() - t.storage_offset() * t.element_size()
+        desc_span_elems = (
+            desc_offset
+            + 1
+            + sum((s - 1) * st for s, st in zip(desc_size, desc_stride, strict=True))
+            if all(desc_size)
+            else 0
+        )
+        desc_span_bytes = desc_span_elems * t.element_size()
+        required = max(span, desc_span_bytes)
+        if required > available:
+            raise BridgeError(
+                f"buffer {i} required span {required} B exceeds available storage {available} B"
+            )
+        spans.append(required)
+        storage_ptrs.append(storage.data_ptr())
+        ptrs.append(t.data_ptr())
+        if decl.get("access") == "write":
+            write_indices.append(i)
+
+    # Descriptor access declarations do not prove runtime memory independence:
+    # an output must never share storage with any input, and two outputs may
+    # share storage only as disjoint byte intervals.
+    write_set = set(write_indices)
+    for i in write_indices:
+        if spans[i] == 0:
+            continue
+        for j in range(len(tensors)):
+            if j == i or storage_ptrs[i] != storage_ptrs[j]:
+                continue
+            if j not in write_set:
+                raise BridgeError(f"output buffer {i} aliases input buffer {j} storage")
+            if spans[j] > 0 and max(ptrs[i], ptrs[j]) < min(
+                ptrs[i] + spans[i], ptrs[j] + spans[j]
+            ):
+                raise BridgeError(f"output buffers {i} and {j} overlap in storage")
+
+    # Explicitly validate logical-domain vs physical-layout agreement.
+    try:
+        expected_outer = evaluate(semantic["outer"], packed_scalars)
+        expected_red = evaluate(semantic["reduction_extent"], packed_scalars)
+        layout_outer = math.prod(layout["outer"]["dims"])
+        red_dims = layout["reduction"]["dims"]
+    except (ValueError, KeyError, IndexError, TypeError, ZeroDivisionError) as exc:
+        raise BridgeError(
+            f"composed_reduce_launch invalid extent or layout: {exc}"
+        ) from exc
+    if len(red_dims) != 1:
+        raise BridgeError("composed_reduce_launch requires one reduction dimension")
+    if layout_outer != expected_outer:
+        raise BridgeError(
+            f"layout outer extent {layout_outer} disagrees with descriptor outer {expected_outer}"
+        )
+    if red_dims[0] != expected_red:
+        raise BridgeError(
+            f"layout reduction extent {red_dims[0]} disagrees with descriptor reduction_extent {expected_red}"
+        )
+    return device, ptrs, spans
+
+
+def composed_reduce_launch(
+    semantic,
+    layout,
+    tensors,
+    candidate,
+    *,
+    scalars=(),
+    static_sizes=False,
+    contraction=True,
+    exact_division=False,
+    record_stream=None,
+    _prepared=None,
+):
+    """Launches a composed schema-3 reduction ``semantic`` over ``layout``
+    through CubeK's ``ComposeCandidate`` seam using opaque ``candidate`` name
+    or ``"CUBEK_RULE"`` / ``"cubek_rule"`` for dynamic rule selection."""
+    packed = _pack_scalars(semantic, scalars)
+    device, ptrs, spans = _validate_composed_runtime(semantic, layout, tensors, packed)
+    if _prepared is None:
+        semantic_json = json.dumps(semantic, sort_keys=True, separators=(",", ":"))
+        layout_json = json.dumps(layout, sort_keys=True, separators=(",", ":"))
+        sem_bytes = semantic_json.encode()
+        lay_bytes = layout_json.encode()
+        cand_bytes = candidate.encode()
+    else:
+        sem_bytes, lay_bytes, cand_bytes = _prepared
+    lib = _LIBRARY or library()
+    _observe(lib, device)
+    stream = _stream(device)
+    count = len(tensors)
+    pointers = (C.c_uint64 * count)(*ptrs)
+    sizes = (C.c_uint64 * count)(*spans)
+    code = lib.bridge_composed_reduce_launch(
+        device,
+        stream.cuda_stream,
+        sem_bytes,
+        lay_bytes,
+        pointers,
+        sizes,
+        count,
+        _i64_array(packed),
+        len(packed),
+        cand_bytes,
+        1 if static_sizes else 0,
+        *_numerics(contraction, exact_division),
+    )
+    _launch(code, lib, stream, tensors, record_stream)

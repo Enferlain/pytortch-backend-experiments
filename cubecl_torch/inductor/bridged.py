@@ -315,3 +315,113 @@ class FusedCompiled(BridgedCompiled):
         self.kernel = FusedKernel(semantic, plan, layouts, contract, numerics)
         self.entrypoint = None
         self.load_compile_ms = 0.0
+
+
+class ComposedKernel(BridgedKernel):
+    """``LoadedKernel``'s interface over ``bridge.composed_reduce_launch``:
+    a multi-stage schema-3 reduction (``Stage0 -> Barrier -> OuterStage ->
+    Stage1``) executed through CubeK's ``ComposeCandidate`` seam by opaque
+    ``plan.candidate`` name (or ``CUBEK_RULE`` for dynamic-shape descriptors).
+
+    Every call validates against ``self.contract._validate(scalars, tensors)``
+    (preserving storage bounds, device, dtype, layout, scalar domain, and
+    output aliasing contracts) before launching.
+    """
+
+    def __init__(self, semantic, plan, layouts, contract, numerics):
+        import json
+
+        from cubecl_torch.inductor.legality import composed_operand
+
+        self.contract = contract
+        self.device = contract.device
+        self.resources = contract.resources
+        self.attributes = {}
+        self.launch_check = contract.launch_check
+        self._semantic = semantic
+        self._outer = semantic["outer"]
+        self._raw_layouts = layouts or {}
+        self._candidate = plan.candidate
+        self._static = all(
+            semantic[k]["op"] == "constant" for k in ("outer", "reduction_extent")
+        ) and not semantic.get("scalars")
+        self._sem_bytes = json.dumps(
+            semantic, sort_keys=True, separators=(",", ":")
+        ).encode()
+        self._cand_bytes = self._candidate.encode()
+        if self._static:
+            self._layout, reason = composed_operand(semantic, self._raw_layouts, ())
+            if reason is not None:
+                raise ValueError(reason)
+            lay_bytes = json.dumps(
+                self._layout, sort_keys=True, separators=(",", ":")
+            ).encode()
+            self._prepared_bridge = (self._sem_bytes, lay_bytes, self._cand_bytes)
+        else:
+            self._layout = None
+            self._prepared_bridge = None
+        self._options = {
+            "static_sizes": self._static,
+            "contraction": numerics.fp_contract,
+            "exact_division": numerics.exact_division,
+        }
+        self.artifact = SimpleNamespace(entry=None, repeatable=True)
+        self._entries = {}
+        self._prepared = None
+        self._lock = threading.RLock()
+        self._launch_count = 0
+
+    def _launch(self, scalars, tensors):
+        rows = evaluate(self._outer, scalars)
+        if rows:
+            if self._static:
+                bridge.composed_reduce_launch(
+                    self._semantic,
+                    self._layout,
+                    tensors,
+                    self._candidate,
+                    scalars=scalars,
+                    _prepared=self._prepared_bridge,
+                    **self._options,
+                )
+            else:
+                import json
+
+                from cubecl_torch.inductor.legality import composed_operand
+
+                resolved_layout, reason = composed_operand(
+                    self._semantic, self._raw_layouts, scalars
+                )
+                if reason is not None:
+                    raise LaunchContractError("layout", reason)
+                lay_bytes = json.dumps(
+                    resolved_layout, sort_keys=True, separators=(",", ":")
+                ).encode()
+                bridge.composed_reduce_launch(
+                    self._semantic,
+                    resolved_layout,
+                    tensors,
+                    self._candidate,
+                    scalars=scalars,
+                    _prepared=(self._sem_bytes, lay_bytes, self._cand_bytes),
+                    **self._options,
+                )
+        return rows
+
+    def _check(self, scalars, tensors):
+        """The replay reads and writes every buffer through its recorded
+        indices: ``self.contract._validate`` plus ``bridge._validate_composed_runtime``
+        cover the full launch contract."""
+
+
+class ComposedCompiled(BridgedCompiled):
+    """A composed plan in ``CompiledKernel``'s place."""
+
+    def __init__(self, semantic, plan, layouts, contract, *, numerics):
+        self.plan = plan
+        self.semantic = semantic
+        self.directory = None
+        self.cache_hit = True
+        self.kernel = ComposedKernel(semantic, plan, layouts, contract, numerics)
+        self.entrypoint = None
+        self.load_compile_ms = 0.0

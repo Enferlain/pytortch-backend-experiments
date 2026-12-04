@@ -1071,27 +1071,40 @@ fn query_composed_candidates(
 }
 
 /// Queries CubeK's generic [`ComposeCandidate`] list for a composed reduction
-/// (`descriptor` + `layout` JSON) on `device_index`, returning a newly
-/// allocated JSON string in `*out_json` (free with [`bridge_free_string`]).
+/// (`descriptor` + `layout` JSON, plus optional runtime `scalars`) on
+/// `device_index`, returning a newly allocated JSON string in `*out_json`
+/// (free with [`bridge_free_string`]).
 ///
 /// # Safety
 ///
-/// `descriptor` and `layout` must be NUL-terminated C strings; `out_json` must
-/// be a valid non-null pointer.
+/// `descriptor` and `layout` must be NUL-terminated C strings; `scalars` must
+/// point to `scalar_count` `i64` values when `scalar_count > 0`; `out_json`
+/// must be a valid non-null pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bridge_composed_reduce_candidates(
     device_index: u32,
     descriptor: *const c_char,
     layout: *const c_char,
+    scalars: *const i64,
+    scalar_count: u32,
     out_json: *mut *mut c_char,
 ) -> i32 {
     guarded(|| {
         if out_json.is_null() {
             return Err("out_json pointer is null".into());
         }
+        let scalar_count = scalar_count as usize;
+        if scalar_count > 0 && scalars.is_null() {
+            return Err("scalars pointer is null".into());
+        }
+        // SAFETY: caller passes `scalar_count` i64 values when non-zero.
+        let runtime_scalars: Vec<i64> = (0..scalar_count)
+            .map(|i| unsafe { *scalars.add(i) })
+            .collect();
         let desc_str = unsafe { read_cstr(descriptor, "descriptor")? };
         let layout_str = unsafe { read_cstr(layout, "layout")? };
         let parsed = parsed_composed(desc_str, layout_str)?;
+        parsed.body.validate_runtime_extents(&runtime_scalars)?;
         let bridged = device(device_index)?;
         let payload = query_composed_candidates(bridged, &parsed.body)?;
         let cstr = CString::new(payload.to_string()).map_err(|e| e.to_string())?;
@@ -1101,10 +1114,11 @@ pub unsafe extern "C" fn bridge_composed_reduce_candidates(
     })
 }
 
-/// Launches a composed reduction (`descriptor` + `layout` JSON) over CubeK's
-/// `ComposeCandidate` seam using either an opaque `candidate_name` or the
-/// sentinel `"CUBEK_RULE"` (which resolves `ComposeCandidate::select_by_rule`
-/// dynamically for the current runtime problem).
+/// Launches a composed reduction (`descriptor` + `layout` JSON + runtime
+/// `scalars`) over CubeK's `ComposeCandidate` seam using either an opaque
+/// `candidate_name` or the sentinel `"CUBEK_RULE"` / `"cubek_rule"` (which
+/// resolves `ComposeCandidate::select_by_rule` dynamically for the current
+/// runtime problem).
 ///
 /// Preserves the runtime-bridge contract: `ContextGuard`, `CallerAllocator`,
 /// `with_fp_compilation`, `with_static_sizes`, external handle caching, and
@@ -1113,7 +1127,8 @@ pub unsafe extern "C" fn bridge_composed_reduce_candidates(
 /// # Safety
 ///
 /// `descriptor`, `layout`, and `candidate_name` must be NUL-terminated C
-/// strings; `pointers` and `bytes` must point to `count` `u64` values each.
+/// strings; `pointers` and `bytes` must point to `count` `u64` values each;
+/// `scalars` must point to `scalar_count` `i64` values when `scalar_count > 0`.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn bridge_composed_reduce_launch(
@@ -1124,6 +1139,8 @@ pub unsafe extern "C" fn bridge_composed_reduce_launch(
     pointers: *const u64,
     bytes: *const u64,
     count: u32,
+    scalars: *const i64,
+    scalar_count: u32,
     candidate_name: *const c_char,
     static_sizes: i32,
     contraction: i32,
@@ -1144,6 +1161,15 @@ pub unsafe extern "C" fn bridge_composed_reduce_launch(
         if count > 0 && (pointers.is_null() || bytes.is_null()) {
             return Err("pointers or bytes pointer is null".into());
         }
+        let scalar_count = scalar_count as usize;
+        if scalar_count > 0 && scalars.is_null() {
+            return Err("scalars pointer is null".into());
+        }
+        // SAFETY: caller passes `scalar_count` i64 values when non-zero.
+        let runtime_scalars: Vec<i64> = (0..scalar_count)
+            .map(|i| unsafe { *scalars.add(i) })
+            .collect();
+        parsed.body.validate_runtime_extents(&runtime_scalars)?;
         // SAFETY: caller passes `count` pointers and sizes.
         let memory: Vec<(u64, u64)> = (0..count)
             .map(|i| unsafe { (*pointers.add(i), *bytes.add(i)) })
@@ -1157,7 +1183,7 @@ pub unsafe extern "C" fn bridge_composed_reduce_launch(
             }
         }
         let bridged = device(device_index)?;
-        let candidate = if cname == "CUBEK_RULE" {
+        let candidate = if matches!(cname, "CUBEK_RULE" | "cubek_rule") {
             let hw = Hardware::from_client(&bridged.client);
             let problem = parsed.body.problem();
             let selected = ComposeCandidate::select_by_rule(&hw, &problem).ok_or_else(|| {
@@ -1181,7 +1207,9 @@ pub unsafe extern "C" fn bridge_composed_reduce_launch(
                         (handle.clone(), *elem, len)
                     })
                     .collect();
-                let run = || composed::launch(client, candidate, &parsed.body, &buffers);
+                let run = || {
+                    composed::launch(client, candidate, &parsed.body, &buffers, &runtime_scalars)
+                };
                 match static_sizes {
                     0 => run(),
                     _ => with_static_sizes(run),

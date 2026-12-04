@@ -112,7 +112,7 @@ class PhysicalCandidate:
         if type(value.get("private_accumulators", 1)) is not int:
             raise ValueError("private accumulator count must be an integer")
         result = cls(**{**value, "workgroup": tuple(value["workgroup"])})
-        if result.strategy in (CUBEK_REDUCE, FUSED_REDUCE):
+        if result.strategy in (CUBEK_REDUCE, FUSED_REDUCE, COMPOSED_REDUCE):
             if (
                 result.version != 2
                 or not isinstance(result.candidate, str)
@@ -168,11 +168,13 @@ def welford_catalog():
 
 CUBEK_REDUCE = "cubek_reduce"
 FUSED_REDUCE = "cubek_fused_reduce"
-# Opaque sentinel candidate for dynamic-shape ``CUBEK_REDUCE`` kernels:
-# resolved per runtime geometry through CubeK's own ``select.rs`` rule so the
-# legality/selection cache never aliases a shape-specific routine across shapes.
+COMPOSED_REDUCE = "cubek_composed_reduce"
+# Opaque sentinel candidate for dynamic-shape ``CUBEK_REDUCE`` and
+# ``COMPOSED_REDUCE`` kernels: resolved per runtime geometry through CubeK's
+# own selection rule so the legality/selection cache never aliases a
+# shape-specific routine across shapes.
 CUBEK_RULE = "cubek_rule"
-BRIDGED_STRATEGIES = frozenset({CUBEK_REDUCE, FUSED_REDUCE})
+BRIDGED_STRATEGIES = frozenset({CUBEK_REDUCE, FUSED_REDUCE, COMPOSED_REDUCE})
 
 
 def catalog():

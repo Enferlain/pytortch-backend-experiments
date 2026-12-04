@@ -486,8 +486,13 @@ class CubeCLKernel(SIMDKernel):
 
     def __init__(self, *args, **kwargs):
         self.indirect_values = {}
-        # Each reduction load's block layout by SSA id (operand_layout).
+        # Each reduction load's block layout by SSA id (and reduction-scope
+        # store layouts keyed by ``f"store:{buf_idx}"`` after finalization).
+        # Raw sympy indices are recorded during lowering and extracted read-only
+        # in ``codegen_kernel`` so layout analysis never mutates ``runtime_symbols``.
         self.load_layouts = {}
+        self._raw_load_indices = {}
+        self._raw_store_indices = {}
         self.operations = []
         self.replay = []
         self.replay_stack = []
@@ -751,15 +756,7 @@ class CubeCLKernel(SIMDKernel):
             index=self.check_index(index),
         )
         if self.reduction_kernel:
-            from cubecl_torch.inductor.operand_layout import load_layout
-
-            # A side channel: an index the block analysis can't take never
-            # fails the kernel, it just has no layout.
-            try:
-                layout = None if self.indirect_values else load_layout(self, index)
-            except Exception:  # noqa: BLE001 - sympy and matcher assertions
-                layout = None
-            self.load_layouts[raw.ssa] = layout
+            self._raw_load_indices[raw.ssa] = None if self.indirect_values else index
         return self.convert(raw, get_computation_dtype(dtype), semantic=dtype)
 
     def store(self, name, index, value, mode=None):
@@ -780,6 +777,8 @@ class CubeCLKernel(SIMDKernel):
             record["iteration_scope"] = (
                 "reduction" if self.inside_reduction else "outer"
             )
+            if self.inside_reduction:
+                self._raw_store_indices[name] = None if self.indirect_values else index
         self.operations.append(record)
         return None
 
@@ -1038,6 +1037,34 @@ class CubeCLKernel(SIMDKernel):
                 reduction_extent=encode(self.numels["r0_"], self.symbol_slot),
             )
             self.descriptor["scalars"] = self.scalar_declarations()
+            # Extract static/symbolic block layouts strictly read-only against
+            # the finalized ``runtime_symbols`` so layout extraction never
+            # mutates or reorders the descriptor's scalar ABI.
+            from cubecl_torch.inductor.operand_layout import symbolic_load_layout
+
+            final_slots = {sym: idx for idx, sym in enumerate(self.runtime_symbols)}
+
+            def _readonly_slot(sym):
+                if sym not in final_slots:
+                    raise KeyError(sym)
+                return final_slots[sym]
+
+            def _safe_layout(idx):
+                if idx is None:
+                    return None
+                try:
+                    return symbolic_load_layout(self, idx, symbol_slot=_readonly_slot)
+                except Exception:  # noqa: BLE001 - sympy/matcher/unbound symbol
+                    return None
+
+            for ssa, idx in self._raw_load_indices.items():
+                self.load_layouts[ssa] = _safe_layout(idx)
+            for raw_name, idx in self._raw_store_indices.items():
+                real_name = V.graph.scheduler.mutation_real_name.get(raw_name, raw_name)
+                if real_name not in self.removed_buffers and real_name in names:
+                    self.load_layouts[f"store:{names.index(real_name)}"] = _safe_layout(
+                        idx
+                    )
         else:
             # Schema 4: schema 2 plus the kernel's effects.
             self.descriptor["schema"] = 4

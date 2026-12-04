@@ -6,6 +6,7 @@ from cubecl_torch.compiler.final_plan import STRATEGY as FINAL9
 from cubecl_torch.compiler.final_plan import semantic_reason
 from cubecl_torch.compiler.indexing import evaluate
 from cubecl_torch.compiler.plan import (
+    COMPOSED_REDUCE,
     CUBEK_REDUCE,
     CUBEK_RULE,
     FUSED_REDUCE,
@@ -32,6 +33,7 @@ SUM_ONLY_STRATEGIES = frozenset(
         FINAL9,
         CUBEK_REDUCE,
         FUSED_REDUCE,
+        COMPOSED_REDUCE,
     }
 )
 # CubeK vectorizes by shape and strides alone (runtime/bridge.py ALIGNMENT).
@@ -43,6 +45,9 @@ ATOMIC_HOLD_OUT_REASON = (
 )
 CUBEK_UNQUALIFIED_REASON = (
     "tile-stack cubek-reduce candidate outside Stage 3 qualified scope"
+)
+COMPOSED_UNQUALIFIED_REASON = (
+    "cubek composed-reduce candidate pending Section 4 dual-GPU qualification"
 )
 
 
@@ -163,6 +168,8 @@ def structural_reason(plan, semantic, scalars, tensors, target):
         return cubek_reason(semantic, scalars, tensors)
     if plan.strategy == FUSED_REDUCE:
         return "fused reduce structural check requires operand layouts"
+    if plan.strategy == COMPOSED_REDUCE:
+        return "composed reduce structural check requires operand layouts"
     if reduction and plan.strategy == "coalesced_columns":
         try:
             loads = [
@@ -410,6 +417,113 @@ def fused_operand(semantic, layouts):
     return (agreed, None) if reason is None else refused("fused reduce: " + reason)
 
 
+def composed_reduce_reason(semantic, layouts, scalars=()):
+    """What Milestone 1 of the composed ecosystem reduce covers
+    (composed-reduction-bridge): one float32-accumulated ``sum`` reduction,
+    at least one ``"reduction"``-scope store (and zero or more ``"outer"``-scope
+    stores), no masked/indirect/atomic/RNG effects, and an agreed full-domain
+    layout across all full-domain loads and reduction-scope stores
+    (``composed_operand_layout``) matching the descriptor's logical extents.
+    ``None`` when covered, else a named rejection reason."""
+    return composed_operand(semantic, layouts, scalars)[1]
+
+
+def composed_operand(semantic, layouts, scalars=()):
+    """``(layout, None)``: the concrete agreed full-domain layout the composed
+    ecosystem reduce runs a covered kernel over (resolved against ``scalars``
+    for dynamic descriptors), or ``(None, reason)`` (``composed_reduce_reason``)."""
+    from cubecl_torch.inductor.operand_layout import composed_operand_layout
+
+    def refused(reason):
+        return None, reason
+
+    if semantic.get("schema") != 3:
+        return refused("composed reduce: not a reduction kernel")
+    effects = semantic.get("effects") or {}
+    if effects.get("rng") or effects.get("mutation"):
+        return refused("composed reduce: random numbers or mutation are not covered")
+    ops = semantic.get("ops") or ()
+    for op in ops:
+        name = op.get("op")
+        if name in ("masked", "indirect", "atomic_add", "rand", "randn", "load_seed"):
+            return refused(f"composed reduce: {name} is not covered")
+    reductions = [
+        op for op in ops if op.get("op") in ("reduction", "reduction_component")
+    ]
+    if not reductions:
+        return refused("composed reduce: kernel contains no reduction")
+    if any(op.get("op") == "reduction_component" for op in reductions):
+        return refused("composed reduce: coupled/Welford reductions are not covered")
+    if len(reductions) != 1:
+        return refused(
+            f"composed reduce: Milestone 1 covers 1 reduction, found {len(reductions)}"
+        )
+    (reduction,) = reductions
+    if reduction.get("reduction_type") != "sum":
+        return refused(
+            f"composed reduce: a {reduction.get('reduction_type')} reduction is not covered"
+        )
+    if (
+        reduction.get("dtype") != "float32"
+        or reduction.get("accumulator_dtype") != "float32"
+    ):
+        return refused("composed reduce: a sum accumulated in float32 is covered")
+
+    stores = [op for op in ops if op.get("op") == "store"]
+    if not stores:
+        return refused("composed reduce: no output")
+    for store in stores:
+        if store.get("iteration_scope") not in ("outer", "reduction"):
+            return refused(
+                f"composed reduce: unknown store iteration_scope {store.get('iteration_scope')!r}"
+            )
+    reduction_stores = [s for s in stores if s.get("iteration_scope") == "reduction"]
+    if not reduction_stores:
+        return refused(
+            "composed reduce: no reduction-scope stores (handled by fused_reduce)"
+        )
+
+    scalar_decls = semantic.get("scalars") or ()
+    if len(scalars) != len(scalar_decls):
+        return refused(
+            f"composed reduce: got {len(scalars)} runtime scalars for {len(scalar_decls)} declared"
+        )
+    try:
+        expected_outer = evaluate(semantic["outer"], scalars)
+        expected_reduction = evaluate(semantic["reduction_extent"], scalars)
+    except (ValueError, KeyError, IndexError, TypeError, ZeroDivisionError) as exc:
+        return refused(f"composed reduce: cannot evaluate logical extents: {exc}")
+    if expected_outer <= 0 or expected_reduction <= 0:
+        return refused("composed reduce: non-positive logical extent")
+
+    def _index_uses_reduction(node):
+        if not isinstance(node, dict):
+            return False
+        if node.get("op") == "reduction":
+            return True
+        return any(_index_uses_reduction(a) for a in node.get("args", ()))
+
+    layout_map = layouts or {}
+    # Only reduction-varying loads compete for the primary full-domain layout;
+    # purely outer-domain loads (e.g. rstd[x]) replay in OuterStage even when
+    # reduction_extent == 1.
+    loads = [
+        op
+        for op in ops
+        if op.get("op") == "load" and _index_uses_reduction(op.get("index"))
+    ]
+    load_layouts = [layout_map.get(op["id"]) for op in loads]
+    store_layouts = [layout_map.get(f"store:{s['buffer']}") for s in reduction_stores]
+    agreed, reason = composed_operand_layout(
+        load_layouts,
+        store_layouts,
+        expected_outer=expected_outer,
+        expected_reduction=expected_reduction,
+        scalars=scalars,
+    )
+    return (agreed, None) if reason is None else refused("composed reduce: " + reason)
+
+
 def bridged_rows(semantic, scalars):
     """Every load reads contiguous rows from its tensor's address (offset 0,
     one row per extent) and the rows are non-empty: the runtime part of
@@ -440,6 +554,10 @@ def cubek_qualification_reason(plan, semantic, scalars):
     hypercube boundaries). Atomic reductions remain held out in
     ``_evaluate_cubek_entries``.
     """
+    if plan.strategy == COMPOSED_REDUCE:
+        # Unqualified composed candidates remain out of default admission until
+        # Section 4 dual-GPU qualification establishes numerical/perf verdicts.
+        return COMPOSED_UNQUALIFIED_REASON
     if plan.strategy not in (CUBEK_REDUCE, FUSED_REDUCE):
         return CUBEK_UNQUALIFIED_REASON
     if semantic.get("schema") != 3:
@@ -535,7 +653,7 @@ def _evaluate_cubek_entries(
 
     admitted = (
         PhysicalCandidate(strategy, candidate=CUBEK_RULE)
-        if dynamic and strategy == CUBEK_REDUCE
+        if dynamic and strategy in (CUBEK_REDUCE, COMPOSED_REDUCE)
         else chosen
     )
     for _, plan in qualified:
@@ -661,13 +779,70 @@ def cubek_candidates(
             accepted.extend(acc)
             rejected.extend(rej)
 
+    # 3. Composed multi-stage CubeK reduce (ComposeCandidate: HeldRow / Streaming).
+    if accepted:
+        rejected.append(
+            {
+                "plan": PhysicalCandidate(
+                    COMPOSED_REDUCE, candidate="<semantic>"
+                ).to_dict(),
+                "reason": "covered by plain or fused cubek_reduce",
+            }
+        )
+    elif reduction_context is not None:
+        rejected.append(
+            {
+                "plan": PhysicalCandidate(
+                    COMPOSED_REDUCE, candidate="<semantic>"
+                ).to_dict(),
+                "reason": "reference512 split pairs are not bridged kernels",
+            }
+        )
+    else:
+        agreed, composed_why = composed_operand(semantic, layouts, scalars)
+        if composed_why is not None:
+            rejected.append(
+                {
+                    "plan": PhysicalCandidate(
+                        COMPOSED_REDUCE, candidate="<semantic>"
+                    ).to_dict(),
+                    "reason": composed_why,
+                }
+            )
+        elif device is not None:
+            try:
+                info = bridge.composed_reduce_candidates(
+                    device, semantic, agreed, scalars=scalars
+                )
+            except bridge.BridgeError as exc:
+                rejected.append(
+                    {
+                        "plan": PhysicalCandidate(
+                            COMPOSED_REDUCE, candidate="<semantic>"
+                        ).to_dict(),
+                        "reason": str(exc),
+                    }
+                )
+            else:
+                composed_dynamic = dynamic or bool(semantic.get("scalars"))
+                acc, rej = _evaluate_cubek_entries(
+                    COMPOSED_REDUCE,
+                    info["candidates"],
+                    semantic,
+                    scalars,
+                    selected=info.get("cubek_selected"),
+                    dynamic=composed_dynamic,
+                )
+                accepted.extend(acc)
+                rejected.extend(rej)
+
     return accepted, rejected
 
 
 def numerical_reason(plan, semantic, scalars):
     if semantic["schema"] != 3:
         return None
-    if plan.strategy in (CUBEK_REDUCE, FUSED_REDUCE):
+    if plan.strategy in (CUBEK_REDUCE, FUSED_REDUCE, COMPOSED_REDUCE):
         return cubek_qualification_reason(plan, semantic, scalars)
     # The policy below qualifies sum arithmetic. Max/min are exact under any
     # order (NaN-propagating, ordered zeros), so every eligible plan is legal.
@@ -956,7 +1131,7 @@ def candidates(
     return accepted, rejected
 
 
-def signature(semantic, scalars, tensors, *, column_template=None):
+def signature(semantic, scalars, tensors, *, column_template=None, layouts=None):
     """Finite classes for every runtime fact used by reason(), never raw sizes.
 
     Affine coefficients are evaluated once, then classified by the actual
@@ -1005,6 +1180,13 @@ def signature(semantic, scalars, tensors, *, column_template=None):
         # Bridged plans: contiguous non-empty rows from the tensors' addresses.
         bridged_rows(semantic, scalars),
     )
+    if layouts:
+        # Dynamic composed-reduce legality depends on positive logical extent
+        # and runtime layout agreement across loads and reduction-scope stores.
+        facts += (
+            extent > 0,
+            composed_operand(semantic, layouts, scalars)[1] is None,
+        )
     if welford_reduction(semantic):
         # The Welford plan policy compares the extent with plan lane counts.
         facts += (tuple(extent <= n for n in (32, 64, 128, 256, 512, 1024, 2048)),)
