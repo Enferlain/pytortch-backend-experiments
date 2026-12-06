@@ -25,7 +25,14 @@ LEGACY_FLOAT32_SUM_MIN = 2048
 # Reduction types the compiler has a combiner for, and the plans whose
 # arithmetic is specific to sum. Mirrors Combiner in native/src/reduction/combiner.rs.
 REDUCTION_TYPES = frozenset({"sum", "max", "min", "welford_reduce", "welford_combine"})
-COMPOSED_REDUCTION_TYPES = frozenset({"sum", "max", "min", "prod", "mean"})
+# Scalar reduction ops admitted by the Inductor frontend (`admission.py`) and
+# shared schema-3 descriptor validator (`native/src/reduction/combiner.rs`) and
+# qualified for Milestone 2A composed reductions. (`sources/cubek` and
+# `composed.rs` also wire `Prod`/`Mean` at the ecosystem/bridge contract level
+# for future frontend admission; Inductor lowers `mean` to `sum / N`.)
+# Note: `admission.py` and `native/src/reduction/analysis.rs` currently enforce
+# a 1-to-4 reduction limit per schema-3 cooperative kernel.
+COMPOSED_REDUCTION_TYPES = frozenset({"sum", "max", "min"})
 EXACT_REDUCTION_TYPES = frozenset({"max", "min"})
 SUM_ONLY_STRATEGIES = frozenset(
     {
@@ -426,7 +433,8 @@ def fused_operand(semantic, layouts):
 def composed_reduce_reason(semantic, layouts, scalars=()):
     """What Milestone 2A of the composed ecosystem reduce covers
     (multi-reduction-compose): one or more float32-accumulated scalar
-    reductions (``sum``, ``max``, ``min``, ``prod``, ``mean``) across one or
+    reductions (``sum``, ``max``, ``min``; 1 to 4 per schema-3 kernel under
+    ``admission.py`` and ``native/src/reduction/analysis.rs``) across one or
     more independent or dependent barrier layers, with any combination of
     ``"reduction"``-scope and ``"outer"``-scope stores (including outer-only
     outputs), no masked/indirect/atomic/RNG effects, and an agreed contiguous
@@ -592,12 +600,14 @@ def cubek_qualification_reason(plan, semantic, scalars):
       ``cubecl_torch/testing/results/multi-reduction-compose.md``) qualified
       ``COMPOSED_REDUCE`` across generalized ``K >= 1`` barriers, ``M_k >= 1``
       parallel ``float32``-accumulated scalar reductions (``sum``, ``max``,
-      ``min``, ``prod``, ``mean``), and both reduction-scope and outer-only
-      outputs under CubeK's zero-tuning ``ComposeCandidate::select_by_rule`` on
-      both RTX 3080 and RTX 3090 (170-case M2A+M1 band, 28/28 Inductor+Triton
-      nonfinite / ``-0.0`` / ``log(<=0)`` / ``div_rn`` checks, M1+M2A dynamic
-      ``AutotunedKernel`` transitions, and dual-GPU fixed-clock ``ncu`` /
-      CUPTI / cold-first-call timing).
+      ``min``; 1 to 4 per schema-3 kernel under ``admission.py`` and
+      ``native/src/reduction/analysis.rs``), and both reduction-scope and
+      outer-only outputs under CubeK's zero-tuning
+      ``ComposeCandidate::select_by_rule`` on both RTX 3080 and RTX 3090
+      (170-case M2A+M1 band, 28/28 Inductor+Triton nonfinite / ``-0.0`` /
+      ``log(<=0)`` / ``div_rn`` checks, M1+M2A dynamic ``AutotunedKernel``
+      transitions, and dual-GPU fixed-clock ``ncu`` / CUPTI / cold-first-call
+      timing).
     - Atomic reductions remain held out in ``_evaluate_cubek_entries``.
     """
     if plan.strategy not in (CUBEK_REDUCE, FUSED_REDUCE, COMPOSED_REDUCE):

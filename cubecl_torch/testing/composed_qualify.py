@@ -1943,8 +1943,116 @@ def _run_dynamic_transition_check(torch_mod):
         }
 
 
+LARGE_SAMPLE_CASES = [
+    {
+        "name": "multi_output-bfloat16-1024x2048-normal-large10",
+        "kind": "multi_output",
+        "dtype": "bfloat16",
+        "shape": [1024, 2048],
+        "dist": "normal",
+        "sweep": False,
+        "timing": False,
+        "dynamic": False,
+        "seed": 200,
+        "batch_count": 10,
+    },
+    {
+        "name": "rmsnorm_fwd-float32-2048x1024-normal-large10",
+        "kind": "rmsnorm_fwd",
+        "dtype": "float32",
+        "shape": [2048, 1024],
+        "dist": "normal",
+        "sweep": False,
+        "timing": False,
+        "dynamic": False,
+        "seed": 200,
+        "batch_count": 10,
+    },
+    {
+        "name": "row_center-float32-2048x773-normal-large10",
+        "kind": "row_center",
+        "dtype": "float32",
+        "shape": [2048, 773],
+        "dist": "normal",
+        "sweep": False,
+        "timing": False,
+        "dynamic": False,
+        "seed": 200,
+        "batch_count": 10,
+    },
+    {
+        "name": "two_sum_stats-float32-2048x1024-normal-large10",
+        "kind": "two_sum_stats",
+        "dtype": "float32",
+        "shape": [2048, 1024],
+        "dist": "normal",
+        "sweep": False,
+        "timing": False,
+        "dynamic": False,
+        "seed": 200,
+        "batch_count": 10,
+    },
+    {
+        "name": "var_mean-float32-2048x1024-normal-large10",
+        "kind": "var_mean",
+        "dtype": "float32",
+        "shape": [2048, 1024],
+        "dist": "normal",
+        "sweep": False,
+        "timing": False,
+        "dynamic": False,
+        "seed": 200,
+        "batch_count": 10,
+    },
+    {
+        "name": "layernorm_dx-float32-2048x773-normal-large10",
+        "kind": "layernorm_dx",
+        "dtype": "float32",
+        "shape": [2048, 773],
+        "dist": "normal",
+        "sweep": False,
+        "timing": False,
+        "dynamic": False,
+        "seed": 200,
+        "batch_count": 10,
+    },
+]
+
+
+def _run_large_sample_checks(torch, gpu):
+    """Independent larger-sample (10-batch, seed=200) verification for cases
+    that draw a 1-in-100 binomial coin-flip outlier on the 3-batch seed,
+    separating finite-sample noise from systematic bias."""
+    checks = {}
+    with tempfile.TemporaryDirectory() as scratch_lg:
+        lg_pt = Path(scratch_lg) / f"triton-large-{gpu}.pt"
+        capture_triton_reference(gpu, LARGE_SAMPLE_CASES, lg_pt)
+        lg_triton = torch.load(lg_pt, weights_only=False)["cases"]
+        for lc in LARGE_SAMPLE_CASES:
+            lr = _eval_band_one(torch, lc, lg_triton[lc["name"]], "__cubek_rule__")
+            ln = _eval_band_one(torch, lc, lg_triton[lc["name"]], "__native_only__")
+            checks[lc["name"]] = {
+                "case": lc,
+                "rows_evaluated": lc["shape"][0] * lc["batch_count"],
+                "cubek_rule": lr,
+                "native_only": ln,
+            }
+            print(
+                f"[composed {gpu}] large-sample {lc['name']}: rule={lr['status']} native={ln['status']}",
+                flush=True,
+            )
+    return checks
+
+
 def cmd_band(
-    gpu, case_names, out_path, *, suite="all", sweep_all=False, skip_special=False
+    gpu,
+    case_names,
+    out_path,
+    *,
+    suite="all",
+    sweep_all=False,
+    skip_special=False,
+    large_sample_only=False,
 ):
     global torch
     from cubecl_torch.runtime import guard
@@ -1974,6 +2082,26 @@ def cmd_band(
         "nonfinite": [],
         "dynamic_transitions": None,
     }
+
+    if large_sample_only:
+        report = (
+            json.loads(out_path.read_text())
+            if out_path and out_path.exists()
+            else {
+                "gpu": gpu,
+                "device": torch.cuda.get_device_name(dev),
+                "alpha": ALPHA,
+                "cases": {},
+                "large_sample_checks": {},
+                "nonfinite": [],
+                "dynamic_transitions": None,
+            }
+        )
+        report["large_sample_checks"] = _run_large_sample_checks(torch, gpu)
+        if out_path:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
+        return report
 
     with tempfile.TemporaryDirectory() as scratch:
         ref_pt = Path(scratch) / f"triton-ref-{gpu}.pt"
@@ -2049,52 +2177,7 @@ def cmd_band(
             )
 
     if not skip_special:
-        # Independent larger-sample (10-batch, seed=200) verification for cases
-        # that draw a 1-in-100 binomial coin-flip outlier on the 3-batch seed,
-        # separating finite-sample noise from systematic bias.
-        large_cases = [
-            {
-                "name": "multi_output-bfloat16-1024x2048-normal-large10",
-                "kind": "multi_output",
-                "dtype": "bfloat16",
-                "shape": [1024, 2048],
-                "dist": "normal",
-                "sweep": False,
-                "timing": False,
-                "dynamic": False,
-                "seed": 200,
-                "batch_count": 10,
-            },
-            {
-                "name": "rmsnorm_fwd-float32-2048x1024-normal-large10",
-                "kind": "rmsnorm_fwd",
-                "dtype": "float32",
-                "shape": [2048, 1024],
-                "dist": "normal",
-                "sweep": False,
-                "timing": False,
-                "dynamic": False,
-                "seed": 200,
-                "batch_count": 10,
-            },
-        ]
-        with tempfile.TemporaryDirectory() as scratch_lg:
-            lg_pt = Path(scratch_lg) / f"triton-large-{gpu}.pt"
-            capture_triton_reference(gpu, large_cases, lg_pt)
-            lg_triton = torch.load(lg_pt, weights_only=False)["cases"]
-            for lc in large_cases:
-                lr = _eval_band_one(torch, lc, lg_triton[lc["name"]], "__cubek_rule__")
-                ln = _eval_band_one(torch, lc, lg_triton[lc["name"]], "__native_only__")
-                report["large_sample_checks"][lc["name"]] = {
-                    "case": lc,
-                    "rows_evaluated": lc["shape"][0] * lc["batch_count"],
-                    "cubek_rule": lr,
-                    "native_only": ln,
-                }
-                print(
-                    f"[composed {gpu}] large-sample {lc['name']}: rule={lr['status']} native={ln['status']}",
-                    flush=True,
-                )
+        report["large_sample_checks"] = _run_large_sample_checks(torch, gpu)
 
         report["nonfinite"] = _run_nonfinite_checks(torch, gpu)
         nf_pass = sum(1 for r in report["nonfinite"] if r["status"] == "pass")
@@ -2668,6 +2751,7 @@ def main(argv=None):
     p_band.add_argument("--out", type=Path)
     p_band.add_argument("--sweep-all", action="store_true")
     p_band.add_argument("--skip-special", action="store_true")
+    p_band.add_argument("--large-sample-only", action="store_true")
     p_band.add_argument("cases", nargs="*")
 
     p_time = sub.add_parser("timing")
@@ -2706,6 +2790,7 @@ def main(argv=None):
             suite=args.suite,
             sweep_all=args.sweep_all,
             skip_special=args.skip_special,
+            large_sample_only=args.large_sample_only,
         )
     elif args.cmd == "timing":
         cmd_timing(

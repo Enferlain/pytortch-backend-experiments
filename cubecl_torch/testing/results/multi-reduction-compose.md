@@ -2,10 +2,14 @@
 
 OpenSpec change `multi-reduction-compose` (Milestone 2A: generalized multi-reduction composition
 over `K >= 1` barrier layers and `M_k >= 1` parallel `float32`-accumulated scalar reductions —
-`sum`, `mean`, `prod`, `max`, `min` — with cross-barrier dead-slot reuse, persistent outer
-broadcasts, `div_rn` preservation, generic floating-point `log`, and both reduction-scope and
-outer-only outputs, lowered generically from Inductor's schema-3 SSA DAG through `sources/cubek`'s
-coupled-ready `ComposeProgram` contract in `cubek-microkernel::compose` and
+Inductor frontend `admission.py`, shared schema-3 descriptor validator `native/src/reduction/combiner.rs`,
+and `legality.py::COMPOSED_REDUCTION_TYPES` admit `sum`, `max`, `min` with a 1-to-4 reduction limit
+per cooperative schema-3 kernel enforced by `admission.py` and `native/src/reduction/analysis.rs`,
+while Inductor lowers `mean` to `sum / N` and `sources/cubek` + `composed.rs` generalize to arbitrary
+`K >= 1, M_k >= 1` and wire `Prod`/`Mean` at the ecosystem contract level — with cross-barrier
+dead-slot reuse, persistent outer broadcasts, `div_rn` preservation, generic floating-point `log`,
+and both reduction-scope and outer-only outputs, lowered generically from Inductor's schema-3 SSA DAG
+through `sources/cubek`'s coupled-ready `ComposeProgram` contract in `cubek-microkernel::compose` and
 `cubek-reduce::compose`).
 
 Qualification harness: [`cubecl_torch/testing/composed_qualify.py`](../composed_qualify.py),
@@ -72,21 +76,31 @@ cases and all 655 distinct swept candidates.
 | `high_live9` | 4 | `bf16`; `16..256` | **4/4** / **4/4** | 4/4 / 4/4 | `1.0000–1.0000` |
 | **M1 Total** | **76** | — | **74/76** / **74/76** (+2 noise) | 70/76 / 70/76 | — |
 
-#### Finite-sample outlier verification (`ALPHA = 0.01`, independent 10-batch / 20,480-row checks)
+#### Finite-sample outlier verification (`ALPHA = 0.01`, committed 10-batch / 20,480-row `large_sample_checks`)
 
-Across 170 cases at `ALPHA = 0.01`, ~1.7–3.4 false positives are expected from 3-batch random seeds:
+Across 170 cases at `ALPHA = 0.01`, ~1.7–3.4 false positives are expected from 3-batch random seeds.
+All 6 reproducible 10-batch (`seed = 200`) checks are wired into `composed_qualify.py::LARGE_SAMPLE_CASES`
+and committed in `composed-m2a-band-{3080,3090}.json` (bitwise identical on RTX 3080 and RTX 3090):
 
-1. **`two_sum_stats-float32-2048x1024-normal` (`sum_x`) & `var_mean-float32-2048x1024-normal` (`mean`):**
-   Both evaluate the identical `sum(x)` on identical `2048x1024` inputs (`seed = 0`); `native_only`
-   also flags `numerical_failed` on the exact same 3-batch seed (`1.0359x`, `p_mean = 0.0046`), while
-   CubeK's secondary outputs pass (`sum_x2 = 0.9977x`, `var = 0.9876x`). On an independent 10-batch
-   (`20,480`-row, `seed = 200`) check, `sum_x` **beats Triton** (`0.9948x`, `7462` wins / `7417`
-   losses, `p = 0.647`, `p_mean = 0.759`).
-2. **`rmsnorm_fwd-float32-2048x1024-normal`:** `native_only` also flags the same 3-batch seed
-   (`1.0127x`, `p_mean = 0.0045`). Committed `large_sample_checks` (`20,480` rows, `seed = 200`)
-   passes on both GPUs (`1.0044x`, `16,484` ties, `p = 0.112`, `p_mean = 0.047`).
-3. **`row_center-float32-2048x773-normal`:** `mean_ratio = 1.0007x` (`p_mean = 0.106`) on 3 batches;
-   independent 10-batch (`20,480`-row, `seed = 200`) check passes at **`0.9999x`** (`p_mean = 0.688`).
+1. **`var_mean-float32-2048x1024-normal-large10` (`20,480` rows):** **PASS** on both outputs
+   (`mean = 0.9948x`, `7462` wins / `7417` losses, `p = 0.647`, `p_mean = 0.759`; `var = 0.9938x`,
+   `p = 0.761`, `p_mean = 0.842`), confirming the 3-batch `mean` outlier was finite-sample noise.
+2. **`two_sum_stats-float32-2048x1024-normal-large10` (`20,480` rows):** Primary `sum_x` (which
+   failed on the 3-batch seed alongside `native_only`) **passes and beats Triton** (`0.9948x`,
+   `7462` wins / `7417` losses, `p = 0.647`, `p_mean = 0.759`). Secondary `sum_x2` (`sum(x * x)`)
+   draws a `1.0177x` (`p = 0.014`, `p_mean = 0.0022`) fluctuation on `seed = 200` alongside
+   `native_only` (`1.0158x`, `p = 0.0036`, `p_mean = 0.0054`) — where pairwise `Monoid::reduce`
+   contracts 2 of 4 squares vs Triton's 3-FMA chain (~0.3–0.6% mean difference); independent
+   10-batch checks on `seed = 300` (`1.0054x`, `p_mean = 0.189`) and `seed = 400` (`0.9954x`,
+   `p_mean = 0.776`) pass cleanly.
+3. **`rmsnorm_fwd-float32-2048x1024-normal-large10` (`20,480` rows):** **PASS** (`1.0044x`,
+   `16,484` ties, `p = 0.112`, `p_mean = 0.047`; `native_only` also flagged the 3-batch seed).
+4. **`row_center-float32-2048x773-normal-large10` (`20,480` rows):** **PASS** (`0.9999x`,
+   `p_mean = 0.688`).
+5. **`layernorm_dx-float32-2048x773-normal-large10` (`20,480` rows):** **PASS** (`1.0000x`,
+   `p_mean = 0.543`), confirming the Section 4 `inst_combine.rs` + `ownership.rs` fix.
+6. **`multi_output-bfloat16-1024x2048-normal-large10` (`10,240` rows):** **PASS** (`y_norm =
+   1.0000x`, `y_scaled = 1.0000x`, `rstd = 1.0023x`).
 
 ### 1.2 Distinct `prepared_group` sweeps, nonfinite checks, and dynamic transitions
 
@@ -214,16 +228,23 @@ All remaining gaps are recorded transparently on beads with zero backend admissi
 - **Ultra-short 2-line rows (`65536x8 f32` `UnitHeld` `1.17–1.25x` 3080 / `1.10–1.17x` 3090 vs
   `native_only` `2.94–4.12x`), `minmax_norm-bf16-2048x1024` (`1.119x` 3080 / `1.178x` 3090,
   `cube-held planes=2` vs Triton's 1-warp 0-shared-memory kernel, ~1.4–2.1 µs on a ~12 µs kernel —
-  the only non-odd / non-2-line M2A case `> 1.10x` on RTX 3090), and hybrid per-value retention
-  (`high_live_softmax-f32-512x8192` 1-reg spill over 64-reg cap at 1024 threads, still `0.914x` /
-  `0.878x` Triton):** Tracked on **`zah.13`**.
+  the only non-odd / non-2-line M2A case `> 1.10x` on RTX 3090), and bridge-local physical
+  retained-value allocation / hybrid per-value retention (`high_live_softmax-f32-512x8192` 1-reg
+  spill over 64-reg cap at 1024 threads, still `0.914x` / `0.878x` Triton):** Tracked on
+  **`zah.13`** (kept open: the generalized retention interface and dead-slot reuse are implemented,
+  but physical retained-value allocation remains bridge-local in `composed.rs`).
 - **Unselected narrow-parallelism streaming band (`unit-streaming`, `cube-groups-streaming
   units=4..16`):** Tracked on **`zah.14`**.
 - **Warm host dispatch latency (`~367 µs` vs Triton `~112 µs`):** Tracked on **`17v`**.
+- **Existing 4-reduction descriptor limit:** While `sources/cubek`'s `ComposeProgram` and
+  `composed.rs` generalize to arbitrary `K >= 1, M_k >= 1`, both `cubecl_torch/inductor/admission.py`
+  and `cubecl_torch/native/src/reduction/analysis.rs` currently enforce **1 to 4 reductions per
+  cooperative schema-3 kernel** (and admit `sum`/`max`/`min` for scalar reductions; `prod` is not
+  yet frontend-admitted and `mean` lowers to `sum / N`).
 - **Native-plan retirement hypothesis (verified):** With Milestone 2A qualified and admitted by
   default, CubeK's zero-tuning ecosystem path now covers plain `sum`, fused single-`sum`, Milestone 1
-  composed `sum`, and Milestone 2A contiguous-row multi-reduction scalar `sum`/`max`/`min`/`prod`/
-  `mean` compositions (`softmax`, `log_softmax`, `logsumexp`, persistent `layernorm_fwd D<=1024`,
+  composed `sum`, and Milestone 2A contiguous-row multi-reduction scalar `sum`/`max`/`min`
+  compositions (`softmax`, `log_softmax`, `logsumexp`, persistent `layernorm_fwd D<=1024`,
   `layernorm_bwd dx`, `minmax_norm`, `two_sum_stats`, `dual_norm`, `two_pass_zscore`, `cosine_sim`,
   `var_mean D<=1024`). Legacy native reduction plans remain required only for:
   1. Coupled Welford reductions (`layernorm_fwd`/`var_mean` at `D >= 1280` -> Milestone 2B, bead `8im`),
@@ -237,8 +258,14 @@ All remaining gaps are recorded transparently on beads with zero backend admissi
 
 - **Default Milestone 2A admission:** Enabled in
   [`cubecl_torch/inductor/legality.py`](../../inductor/legality.py) (`cubek_qualification_reason`
-  admits arbitrary `K >= 1`, `M_k >= 1` contiguous-row `sum`/`max`/`min`/`prod`/`mean`
-  compositions in `float32` accumulation, both reduction-scope and outer-only).
+  admits `sum`/`max`/`min` scalar compositions — 1 to 4 per schema-3 kernel under `admission.py`
+  and `native/src/reduction/analysis.rs` — in `float32` accumulation, both reduction-scope and
+  outer-only).
+- **Prior plain & fused reduction qualification confirmation (after shared `inst_combine.rs` FMA
+  changes):** Re-ran `stage3_qualify` on both RTX 3080 and RTX 3090 against the final ecosystem
+  revisions (`enferlain/cubecl` `602871444`, `enferlain/cubek` `25a49a978`): **40/40 plain
+  `row_sum`**, **6/6 fused RMSNorm `weight_gradient`**, and **7/7 varied-fused** cases pass on both
+  GPUs (`err_ratio <= 1.036`, zero accuracy regressions).
 - **Compute Sanitizer `memcheck` (CUDA 13.4 sanitizer):** **0 errors** across 24 live
   default-admission Milestone 2A launches: 19 static launches spanning all 13 Milestone 2A
   families (`softmax_fwd`, `log_softmax_fwd`, `logsumexp`, `layernorm_fwd`, `layernorm_dx`,

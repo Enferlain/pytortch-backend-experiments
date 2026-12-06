@@ -469,17 +469,23 @@ def test_composed_named_rejections():
     plan = PhysicalCandidate(COMPOSED_REDUCE, candidate="cube-held planes=4")
     assert cubek_qualification_reason(plan, multi, ()) is None
 
-    # Scalar max/min/prod/mean are admitted and qualified after Section 4,
-    # while non-scalar / unsupported reduction types are refused with a named reason.
-    max_d = copy.deepcopy(desc)
-    max_d["ops"][1]["reduction_type"] = "max"
-    assert composed_reduce_reason(max_d, layouts) is None
-    assert cubek_qualification_reason(plan, max_d, ()) is None
+    # Frontend-admitted scalar reductions (sum/max/min) are admitted and
+    # qualified after Section 4, while reduction types outside frontend and
+    # shared schema-3 descriptor validation (prod/mean/argmin) are refused
+    # with a named reason.
+    for scalar_rt in ("max", "min"):
+        rt_d = copy.deepcopy(desc)
+        rt_d["ops"][1]["reduction_type"] = scalar_rt
+        assert composed_reduce_reason(rt_d, layouts) is None
+        assert cubek_qualification_reason(plan, rt_d, ()) is None
 
-    bad_red = copy.deepcopy(desc)
-    bad_red["ops"][1]["reduction_type"] = "argmin"
-    assert "argmin reduction" in composed_reduce_reason(bad_red, layouts)
-    assert cubek_qualification_reason(plan, bad_red, ()) == COMPOSED_UNQUALIFIED_REASON
+    for unsupported_rt in ("prod", "mean", "argmin"):
+        bad_red = copy.deepcopy(desc)
+        bad_red["ops"][1]["reduction_type"] = unsupported_rt
+        assert f"{unsupported_rt} reduction" in composed_reduce_reason(bad_red, layouts)
+        assert (
+            cubek_qualification_reason(plan, bad_red, ()) == COMPOSED_UNQUALIFIED_REASON
+        )
 
     # Welford reduction & component
     welf = copy.deepcopy(desc)

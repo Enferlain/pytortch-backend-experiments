@@ -10,12 +10,11 @@ composed-reduction realizations under PyTorch's runtime contracts and Triton's a
 
 ### Requirement: Generic composed reduction offered to the ecosystem
 
-For a schema-3 reduction kernel with one or more `float32`-accumulated scalar reductions (`sum`,
-`max`, `min`, or `prod`) arranged across one or more independent or dependent barrier layers, with
-per-element producer/consumer operations and any combination of reduction-scope and outer-scope
-stores (including outer-only outputs), the backend SHALL offer ecosystem composed-reduction
-candidates derived directly from the recorded body without workload-specific templates or pattern
-matching.
+For a schema-3 kernel with 1–4 `float32`-accumulated scalar reductions (`sum`, `max`, or `min`,
+matching frontend and shared descriptor validation; `mean` lowers to `sum / N`) across independent
+or dependent barrier layers, with per-element operations and reduction-scope or outer-only stores,
+the backend SHALL offer ecosystem composed-reduction candidates derived directly from the recorded
+body without workload-specific templates.
 
 #### Scenario: RMSNorm forward with dual-scope stores
 

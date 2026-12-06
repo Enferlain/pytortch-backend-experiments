@@ -54864,38 +54864,38 @@
           "y_norm": {
             "outside": false,
             "mean_ratio": 1.0,
-            "cubecl_mean": 0.0011333650048142674,
+            "cubecl_mean": 0.0011333650047919731,
             "triton_mean": 0.0011333650047893559,
-            "wins": 24,
-            "losses": 25,
-            "ties": 10191,
+            "wins": 26,
+            "losses": 24,
+            "ties": 10190,
             "nonfinite": 0,
-            "p": 0.5000000000000051,
-            "p_mean": 0.3360424278401375
+            "p": 0.6640944831173273,
+            "p_mean": 0.48252800978787685
           },
           "y_scaled": {
             "outside": false,
             "mean_ratio": 1.0,
-            "cubecl_mean": 0.0011170947975691812,
+            "cubecl_mean": 0.0011170947974759589,
             "triton_mean": 0.001117094797617611,
             "wins": 1,
-            "losses": 3,
-            "ties": 10236,
+            "losses": 2,
+            "ties": 10237,
             "nonfinite": 0,
-            "p": 0.3124999999999997,
-            "p_mean": 0.5985043374683218
+            "p": 0.5000000000000003,
+            "p_mean": 0.7972759852351853
           },
           "rstd": {
             "outside": false,
-            "mean_ratio": 0.9961,
-            "cubecl_mean": 3.5474348222515677e-08,
+            "mean_ratio": 0.9954,
+            "cubecl_mean": 3.545055374037584e-08,
             "triton_mean": 3.5612603131122274e-08,
-            "wins": 1040,
-            "losses": 996,
-            "ties": 8204,
+            "wins": 1022,
+            "losses": 995,
+            "ties": 8223,
             "nonfinite": 0,
-            "p": 0.8406892619481798,
-            "p_mean": 0.7365795638180098
+            "p": 0.733502025008747,
+            "p_mean": 0.7706027590853601
           }
         },
         "chosen": [
@@ -55012,6 +55012,445 @@
               "plane_shared",
               "plane_shared",
               "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "independent_planes",
+              "independent_planes"
+            ]
+          }
+        ]
+      }
+    },
+    "row_center-float32-2048x773-normal-large10": {
+      "case": {
+        "name": "row_center-float32-2048x773-normal-large10",
+        "kind": "row_center",
+        "dtype": "float32",
+        "shape": [
+          2048,
+          773
+        ],
+        "dist": "normal",
+        "sweep": false,
+        "timing": false,
+        "dynamic": false,
+        "seed": 200,
+        "batch_count": 10
+      },
+      "rows_evaluated": 20480,
+      "cubek_rule": {
+        "status": "pass",
+        "outside": [],
+        "bridge_launches": 10,
+        "outputs": {
+          "y": {
+            "outside": false,
+            "mean_ratio": 0.9999,
+            "cubecl_mean": 1.7497050164696518e-08,
+            "triton_mean": 1.7499621242718005e-08,
+            "wins": 7506,
+            "losses": 7741,
+            "ties": 5233,
+            "nonfinite": 0,
+            "p": 0.02904024875001817,
+            "p_mean": 0.6878501619301317
+          }
+        },
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=4",
+            "admitted_candidate": "cube-held planes=4",
+            "status": "pinned",
+            "prepared_group": 9,
+            "is_held": true,
+            "lane_count": 1,
+            "cube_count": [
+              2048,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              4,
+              1
+            ],
+            "cubek_selected": "cube-held planes=4"
+          }
+        ]
+      },
+      "native_only": {
+        "status": "pass",
+        "outside": [],
+        "bridge_launches": 0,
+        "outputs": {
+          "y": {
+            "outside": false,
+            "mean_ratio": 1.0001,
+            "cubecl_mean": 1.7502040697334657e-08,
+            "triton_mean": 1.7499621242718005e-08,
+            "wins": 7592,
+            "losses": 7734,
+            "ties": 5154,
+            "nonfinite": 0,
+            "p": 0.12736159730858493,
+            "p_mean": 0.32835271873811067
+          }
+        },
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "shared_tree_reduction_baseline",
+              "shared_tree",
+              "plane_shared",
+              "shared_tree",
+              "plane_shared",
+              "plane_shared",
+              "independent_planes",
+              "independent_planes"
+            ]
+          }
+        ]
+      }
+    },
+    "two_sum_stats-float32-2048x1024-normal-large10": {
+      "case": {
+        "name": "two_sum_stats-float32-2048x1024-normal-large10",
+        "kind": "two_sum_stats",
+        "dtype": "float32",
+        "shape": [
+          2048,
+          1024
+        ],
+        "dist": "normal",
+        "sweep": false,
+        "timing": false,
+        "dynamic": false,
+        "seed": 200,
+        "batch_count": 10
+      },
+      "rows_evaluated": 20480,
+      "cubek_rule": {
+        "status": "numerical_failed",
+        "outside": [
+          "sum_x2"
+        ],
+        "bridge_launches": 10,
+        "outputs": {
+          "sum_x": {
+            "outside": false,
+            "mean_ratio": 0.9948,
+            "cubecl_mean": 2.156216678269804e-06,
+            "triton_mean": 2.167432770411662e-06,
+            "wins": 7462,
+            "losses": 7417,
+            "ties": 5601,
+            "nonfinite": 0,
+            "p": 0.6469543359185557,
+            "p_mean": 0.7591023338296292
+          },
+          "sum_x2": {
+            "outside": true,
+            "mean_ratio": 1.0177,
+            "cubecl_mean": 3.442780473696949e-05,
+            "triton_mean": 3.382833396463614e-05,
+            "wins": 3509,
+            "losses": 3696,
+            "ties": 13275,
+            "nonfinite": 0,
+            "p": 0.01421263462534577,
+            "p_mean": 0.002186532267452387
+          }
+        },
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=4",
+            "admitted_candidate": "cube-held planes=4",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 4,
+            "cube_count": [
+              2048,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              4,
+              1
+            ],
+            "cubek_selected": "cube-held planes=4"
+          }
+        ]
+      },
+      "native_only": {
+        "status": "numerical_failed",
+        "outside": [
+          "sum_x",
+          "sum_x2"
+        ],
+        "bridge_launches": 0,
+        "outputs": {
+          "sum_x": {
+            "outside": true,
+            "mean_ratio": 1.064,
+            "cubecl_mean": 2.3062373225486018e-06,
+            "triton_mean": 2.167432770411662e-06,
+            "wins": 7340,
+            "losses": 8208,
+            "ties": 4932,
+            "nonfinite": 0,
+            "p": 1.7638086343717184e-12,
+            "p_mean": 9.353976230516476e-17
+          },
+          "sum_x2": {
+            "outside": true,
+            "mean_ratio": 1.019,
+            "cubecl_mean": 3.4470061760927265e-05,
+            "triton_mean": 3.382833396463614e-05,
+            "wins": 3506,
+            "losses": 3717,
+            "ties": 13257,
+            "nonfinite": 0,
+            "p": 0.006735362302282921,
+            "p_mean": 0.0012391689785851798
+          }
+        },
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "shared_tree_reduction_baseline",
+              "shared_tree",
+              "plane_shared",
+              "shared_tree",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "independent_planes",
+              "independent_planes"
+            ]
+          }
+        ]
+      }
+    },
+    "var_mean-float32-2048x1024-normal-large10": {
+      "case": {
+        "name": "var_mean-float32-2048x1024-normal-large10",
+        "kind": "var_mean",
+        "dtype": "float32",
+        "shape": [
+          2048,
+          1024
+        ],
+        "dist": "normal",
+        "sweep": false,
+        "timing": false,
+        "dynamic": false,
+        "seed": 200,
+        "batch_count": 10
+      },
+      "rows_evaluated": 20480,
+      "cubek_rule": {
+        "status": "pass",
+        "outside": [],
+        "bridge_launches": 10,
+        "outputs": {
+          "var": {
+            "outside": false,
+            "mean_ratio": 0.9938,
+            "cubecl_mean": 3.3263295085109734e-08,
+            "triton_mean": 3.347022050407514e-08,
+            "wins": 3596,
+            "losses": 3537,
+            "ties": 13347,
+            "nonfinite": 0,
+            "p": 0.761276842267495,
+            "p_mean": 0.8419306716459347
+          },
+          "mean": {
+            "outside": false,
+            "mean_ratio": 0.9948,
+            "cubecl_mean": 2.1056803498728555e-09,
+            "triton_mean": 2.1166335648551388e-09,
+            "wins": 7462,
+            "losses": 7417,
+            "ties": 5601,
+            "nonfinite": 0,
+            "p": 0.6469543359185557,
+            "p_mean": 0.7591023338296292
+          }
+        },
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=4",
+            "admitted_candidate": "cube-held planes=4",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 4,
+            "cube_count": [
+              2048,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              4,
+              1
+            ],
+            "cubek_selected": "cube-held planes=4"
+          }
+        ]
+      },
+      "native_only": {
+        "status": "numerical_failed",
+        "outside": [
+          "mean"
+        ],
+        "bridge_launches": 0,
+        "outputs": {
+          "var": {
+            "outside": false,
+            "mean_ratio": 0.995,
+            "cubecl_mean": 3.3302160792170836e-08,
+            "triton_mean": 3.347022050407514e-08,
+            "wins": 3612,
+            "losses": 3563,
+            "ties": 13305,
+            "nonfinite": 0,
+            "p": 0.7224974773772774,
+            "p_mean": 0.7944844089031501
+          },
+          "mean": {
+            "outside": true,
+            "mean_ratio": 1.064,
+            "cubecl_mean": 2.252184885301369e-09,
+            "triton_mean": 2.1166335648551388e-09,
+            "wins": 7340,
+            "losses": 8208,
+            "ties": 4932,
+            "nonfinite": 0,
+            "p": 1.7638086343717184e-12,
+            "p_mean": 9.353976230516476e-17
+          }
+        },
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "shared_tree_reduction_baseline",
+              "shared_tree",
+              "plane_shared",
+              "shared_tree",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "independent_planes",
+              "independent_planes"
+            ]
+          }
+        ]
+      }
+    },
+    "layernorm_dx-float32-2048x773-normal-large10": {
+      "case": {
+        "name": "layernorm_dx-float32-2048x773-normal-large10",
+        "kind": "layernorm_dx",
+        "dtype": "float32",
+        "shape": [
+          2048,
+          773
+        ],
+        "dist": "normal",
+        "sweep": false,
+        "timing": false,
+        "dynamic": false,
+        "seed": 200,
+        "batch_count": 10
+      },
+      "rows_evaluated": 20480,
+      "cubek_rule": {
+        "status": "pass",
+        "outside": [],
+        "bridge_launches": 10,
+        "outputs": {
+          "dx": {
+            "outside": false,
+            "mean_ratio": 1.0,
+            "cubecl_mean": 2.364520329251701e-08,
+            "triton_mean": 2.3646128473983153e-08,
+            "wins": 9443,
+            "losses": 9434,
+            "ties": 1603,
+            "nonfinite": 0,
+            "p": 0.5290107106333748,
+            "p_mean": 0.542683211976953
+          }
+        },
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=4",
+            "admitted_candidate": "cube-held planes=4",
+            "status": "pinned",
+            "prepared_group": 9,
+            "is_held": true,
+            "lane_count": 1,
+            "cube_count": [
+              2048,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              4,
+              1
+            ],
+            "cubek_selected": "cube-held planes=4"
+          }
+        ]
+      },
+      "native_only": {
+        "status": "pass",
+        "outside": [],
+        "bridge_launches": 0,
+        "outputs": {
+          "dx": {
+            "outside": false,
+            "mean_ratio": 0.9992,
+            "cubecl_mean": 2.3627370926084758e-08,
+            "triton_mean": 2.3646128473983153e-08,
+            "wins": 9572,
+            "losses": 9235,
+            "ties": 1673,
+            "nonfinite": 0,
+            "p": 0.9931438860294736,
+            "p_mean": 0.9855429338084707
+          }
+        },
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "shared_tree_reduction_baseline",
+              "shared_tree",
+              "plane_shared",
+              "shared_tree",
               "plane_shared",
               "plane_shared",
               "independent_planes",
