@@ -15,8 +15,8 @@ Dependencies point downwards only; `testing/test_layers.py` enforces it.
 | `compiler/` | descriptor validation, schema-5 packets, indexing model, physical plans, Rust/NVRTC adapter, descriptor-to-contract binding, the sources' recorded state (`source.py`) |
 | `inductor/` | `install()` (pinned overlay) and `compile_backend` (`backend`); admission at backend selection, pre-fusion and fusion with the shared op table (`admission`); the Inductor kernel, ops handler and scheduling (`codegen`); generic CubeK candidate integration (`bridged.py`, `operand_layout.py`); candidate legality, reduction policy, legacy plans, first-use tuning |
 | `ops/` | `torch.library` registration over artifacts; proof op `cubecl_torch::sin_plus_one` |
-| `native/` | Rust descriptor compiler (`cubecl-stage0`), CUDA driver launcher, and in-process runtime bridge (`native/bridge/`, driving tile-stack `cubek-reduce` via generic `ReduceCandidate` + `fusion.rs`); built from `sources/cubecl` and `sources/cubek` |
-| `testing/` | tests, corpus runner (`equivalence.py`), structural manifest, gate contract inventory, and tile-stack qualification harness (`stage3_qualify.py`) |
+| `native/` | Rust descriptor compiler (`cubecl-stage0`), CUDA driver launcher, and in-process runtime bridge (`native/bridge/`, driving tile-stack `cubek-reduce` via generic `ReduceCandidate` + `fusion.rs` and `ComposeCandidate` + `composed.rs`); built from `sources/cubecl` and `sources/cubek` |
+| `testing/` | tests, corpus runner (`equivalence.py`), structural manifest, gate contract inventory, and tile-stack qualification harnesses (`stage3_qualify.py`, `composed_qualify.py`) |
 
 The descriptor compiler in `native/src/`. The JSON `schema` numbers (1–5) are data-format
 versions; `main.rs` dispatches on them.
