@@ -73,7 +73,7 @@ decoded.
 #### Scenario: Per-element pass over the row
 
 - **WHEN** RMSNorm's forward kernel (a per-row `rstd` store and a per-element normalized store) is compiled
-- **THEN** no fused ecosystem candidate is offered, the rejection names the reduction-scope store, and the selected plan is one the kernel could select before this change
+- **THEN** no single-pass fused reduce candidate is offered and its rejection names the reduction-scope store, leaving candidate selection to composed reductions or other eligible plans
 
 ### Requirement: Triton floor for fused ecosystem reductions
 
