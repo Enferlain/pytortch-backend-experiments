@@ -238,6 +238,22 @@ def lerp_inputs(dtype, seed, tensor_weight):
     return inputs
 
 
+def log_inputs(dtype, seed):
+    head = float_specials(dtype)
+    g = generator(seed)
+    # Positive values spanning subnormal-adjacent to large magnitudes plus negatives.
+    exps = torch.empty(512).uniform_(-35, 35, generator=g)
+    pos = (2.0**exps).to(dtype)
+    lin = torch.linspace(1e-4, 100.0, 256).to(dtype)
+    neg = -torch.rand(N - len(head) - len(pos) - len(lin), generator=g).to(dtype) - 1e-3
+    return [torch.cat([head, pos, lin, neg])]
+
+
+def log_reduction_inputs(dtype, seed):
+    g = generator(seed)
+    return [(torch.rand(64, 300, generator=g) * 9.5 + 0.5).to(dtype)]
+
+
 UNARY = {
     "abs": torch.abs,
     "square": torch.square,
@@ -320,12 +336,37 @@ def cases():
             "n": n,
             "seed": seed,
         }
+    for dtype in FLOATS:
+        seed += 1
+        yield {
+            "name": f"log-{name(dtype)}",
+            "kind": "log",
+            "op": "log",
+            "dtype": dtype,
+            "seed": seed,
+        }
+    for op in ("log_sum_in", "log_sum_out"):
+        for dtype in FLOATS:
+            seed += 1
+            yield {
+                "name": f"{op}-{name(dtype)}",
+                "kind": "log_reduction",
+                "op": op,
+                "dtype": dtype,
+                "seed": seed,
+            }
 
 
 def function(case):
     kind = case["kind"]
     if kind == "unary":
         return UNARY[case["op"]]
+    if kind == "log":
+        return torch.log
+    if kind == "log_reduction":
+        if case["op"] == "log_sum_in":
+            return lambda x: torch.log(x).sum(-1)
+        return lambda x: torch.log(x.sum(-1))
     if kind == "alpha":
         op = torch.add if case["op"] == "add" else torch.sub
         return lambda c, a: op(c, a, alpha=ALPHA)
@@ -359,6 +400,10 @@ def case_inputs(case):
         return division_mix_inputs(seed)
     if kind == "short_rows":
         return short_row_inputs(case["n"], seed)
+    if kind == "log":
+        return log_inputs(case["dtype"], seed)
+    if kind == "log_reduction":
+        return log_reduction_inputs(case["dtype"], seed)
     return lerp_inputs(case["dtype"], seed, case["weight"] is None)
 
 
@@ -368,11 +413,15 @@ def digest(t):
     ).hexdigest()
 
 
-def generate(path=DATA):
+def generate(path=DATA, *, missing_only=False):
     import triton  # noqa: F401  the reference must come from Inductor+Triton
 
     records = {}
+    if missing_only and path.exists():
+        records = dict(torch.load(path)["cases"])
     for case in cases():
+        if missing_only and case["name"] in records:
+            continue
         torch._dynamo.reset()
         args = case_inputs(case)
         compiled = torch.compile(function(case))
@@ -389,4 +438,5 @@ def generate(path=DATA):
 
 
 if __name__ == "__main__":
-    sys.stdout.write(f"wrote {generate()}\n")
+    missing_only = "--missing-only" in sys.argv[1:]
+    sys.stdout.write(f"wrote {generate(missing_only=missing_only)}\n")

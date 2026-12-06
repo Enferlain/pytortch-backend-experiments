@@ -68,7 +68,8 @@ NUMBERS = (*FLOATS, *(t for t in INTEGERS if t != torch.bool))
 ARITHMETIC = (FLOATS, "same", "integer/bool arithmetic unsupported; indices only")
 OP_RULES = {
     **dict.fromkeys(
-        ("sin", "cos", "exp", "sqrt", "rsqrt", "reciprocal", "truediv"), ARITHMETIC
+        ("sin", "cos", "exp", "log", "sqrt", "rsqrt", "reciprocal", "truediv"),
+        ARITHMETIC,
     ),
     # Integers wrap modulo 2**width, as eager CUDA and Triton.
     **dict.fromkeys(
@@ -616,10 +617,12 @@ def body_reasons(n, path):
                 operands = [types.get(a) for a in operation.args[1:]]
                 if result == "same" and torch.float64 in operands:
                     raise UnsupportedCubeCL(
-                        "float64 scalar values require an explicit cast to floating compute"
+                        f"float64 scalar values require an explicit cast to floating compute ({target} over torch.float64)"
                     )
-                if any(t not in allowed for t in operands):
-                    raise UnsupportedCubeCL(reason)
+                if bad := [t for t in operands if t not in allowed]:
+                    raise UnsupportedCubeCL(
+                        f"{reason} ({target} over {', '.join(str(t) for t in bad)})"
+                    )
                 types[operation] = (
                     functools.reduce(torch.promote_types, operands)
                     if result == "same"

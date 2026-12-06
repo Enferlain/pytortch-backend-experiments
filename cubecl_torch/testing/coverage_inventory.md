@@ -20,7 +20,7 @@ Statuses:
 | `int` | Integer, bool and bitwise value arithmetic. Values carry their width and signedness (bool, int8/16/32/64, uint8); storage beyond bool/int64 is the dtypes family. | `policy` | 4x9.1 | 19 | 0 | 0 |
 | `basic` | Basic float arithmetic. The common pointwise float ops. | `policy` | 4x9.2 | 17 | 0 | 0 |
 | `extrema` | Extrema, rounding and remainder. Contracts in openspec/specs float-extrema, float-remainder, float-rounding and float-sign-exponent; eager where Triton is wrong. | `policy` | x3c, njp, ddu | 21 | 0 | 0 |
-| `transcendental` | Transcendental float math. Each op needs a stated accuracy contract against Triton/libdevice. | `policy` | 4x9.3 | 0 | 0 | 24 |
+| `transcendental` | Transcendental float math. Each op needs a stated accuracy contract against Triton/libdevice. | `policy` | 4x9.3 | 1 | 0 | 23 |
 | `special` | Special functions. Bessel, gamma-family, error-function variants, orthogonal polynomials. | `policy`, `transcendental` | 4x9.4 | 0 | 0 | 39 |
 | `rng` | Random number generation. rand and load_seed exist; randn and randint64 do not. | `int` | 4x9.5 | 2 | 0 | 3 |
 | `reduce` | Reduction framework. Reduction types as combiners, multi-value accumulators, combine functions for split plans. | `policy` | 4x9.6, 4z8.21, 4x9.18 | 4 | 0 | 0 |
@@ -133,7 +133,7 @@ Statuses:
 | `int_truediv` | `int` | implemented | integer operands divided as float32 under the float division policy; no aten lowering of the pinned Inductor emits it |
 | `exp2` | `transcendental` | missing |  |
 | `expm1` | `transcendental` | missing |  |
-| `log` | `transcendental` | missing |  |
+| `log` | `transcendental` | implemented | float32/float16/bfloat16 values computed in float32 (CUDA logf); no float64; IEEE special values and finite accuracy match Inductor+Triton and eager bit for bit |
 | `log2` | `transcendental` | missing |  |
 | `log10` | `transcendental` | missing |  |
 | `log1p` | `transcendental` | missing |  |

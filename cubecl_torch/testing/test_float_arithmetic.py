@@ -339,3 +339,229 @@ print(json.dumps({"adam": adam_exact, "adam_kernels": launched, "reductions": re
     # One kernel with three outputs, as Triton fuses it (multi-output-kernels).
     assert result["adam_kernels"] == 1, result
     assert result["reductions"] == {"abs": [1, True], "addcmul": [1, True]}, result
+
+
+def test_log_against_triton_and_eager(tmp_path):
+    """Natural logarithm over float32/float16/bfloat16: special values
+    (1.0 -> +0.0, +-0.0 -> -inf, <0 -> NaN, +inf -> +inf, -inf -> NaN,
+    +-NaN -> NaN, subnormals) and finite accuracy match Inductor+Triton
+    and eager."""
+    code = (
+        REFERENCE
+        + """
+out = {}
+for case in ref.cases():
+    if case["kind"] != "log":
+        continue
+    torch._dynamo.reset()
+    (x,) = ref.case_inputs(case)
+    expected = data[case["name"]]
+    if [ref.digest(x)] != expected["input_sha256"]:
+        out[case["name"]] = "input digest"
+        continue
+    y = torch.compile(torch.log, backend=ci.compile_backend)(x.cuda()).cpu()
+    exact = torch.log(x.double())
+    triton_y = expected["output"]
+    fin = torch.isfinite(exact) & torch.isfinite(y) & torch.isfinite(triton_y)
+    c_err = (y.double() - exact).abs()[fin]
+    t_err = (triton_y.double() - exact).abs()[fin]
+    # Indices in float_specials:
+    # 0:+NaN, 1:-NaN, 2:-0.0, 3:+0.0, 4:+inf, 5:-inf, 6:+subnormal, 7:-subnormal,
+    # 8:+max, 9:-max, 10:1.0, 11:-1.0
+    out[case["name"]] = {
+        "triton": differences(y, triton_y),
+        "eager": differences(y, expected["eager"]),
+        "nan_match": bool(torch.equal(y.isnan(), triton_y.isnan())),
+        "one_is_pos_zero": bool(y[10].item() == 0.0 and not bool(y[10].signbit())),
+        "zeros_neg_inf": [bool(torch.isneginf(y[2])), bool(torch.isneginf(y[3]))],
+        "pos_inf": bool(torch.isposinf(y[4])),
+        "neg_inf_nan": bool(torch.isnan(y[5])),
+        "pos_subnormal_finite": bool(torch.isfinite(y[6])),
+        "neg_subnormal_nan": bool(torch.isnan(y[7])),
+        "neg_one_nan": bool(torch.isnan(y[11])),
+        "max_err_le_triton": bool(c_err.max() <= t_err.max()),
+        "mean_err_le_triton": bool(c_err.mean() <= t_err.mean()),
+    }
+print(json.dumps(out))
+"""
+    )
+    result = run_python(code, tmp_path)
+    assert sorted(result) == ["log-bfloat16", "log-float16", "log-float32"], result
+    for name, row in result.items():
+        assert row != "input digest", name
+        assert row["triton"]["values"] == [], (name, row)
+        assert row["eager"]["values"] == [], (name, row)
+        assert row["nan_match"], (name, row)
+        assert row["one_is_pos_zero"], (name, row)
+        assert row["zeros_neg_inf"] == [True, True], (name, row)
+        assert row["pos_inf"] and row["neg_inf_nan"], (name, row)
+        assert row["pos_subnormal_finite"] and row["neg_subnormal_nan"], (name, row)
+        assert row["neg_one_nan"], (name, row)
+        assert row["max_err_le_triton"] and row["mean_err_le_triton"], (name, row)
+
+
+def test_log_pointwise_fused_reduction_and_indirect(tmp_path):
+    """log works through the shared vocabulary in pointwise, fused input/output
+    reductions, indirect gather, and integer-promoted eager inputs, matching
+    Inductor+Triton's accuracy band against float64."""
+    code = (
+        REFERENCE
+        + """
+from cubecl_torch.runtime import trace
+from cubecl_torch.testing import welford_band as band
+
+out = {"reductions": {}}
+for case in ref.cases():
+    if case["kind"] != "log_reduction":
+        continue
+    torch._dynamo.reset()
+    (x,) = ref.case_inputs(case)
+    expected = data[case["name"]]
+    if [ref.digest(x)] != expected["input_sha256"]:
+        out["reductions"][case["name"]] = "input digest"
+        continue
+    fn = ref.function(case)
+    start = len(trace.EVENTS)
+    with trace.scoped():
+        y = torch.compile(fn, backend=ci.compile_backend, dynamic=False)(x.cuda()).cpu()
+    launched = sum(
+        e["event"] in ("kernel", "cubek_bridge_launch", "composed_reduce_launch")
+        for e in list(trace.EVENTS)[start:]
+    )
+    exact = (
+        torch.log(x.double()).sum(-1)
+        if case["op"] == "log_sum_in"
+        else torch.log(x.double().sum(-1))
+    )
+    triton_y = expected["output"]
+    c = (y.double() - exact).abs().tolist()
+    t = (triton_y.double() - exact).abs().tolist()
+    test = band.sign_test(c, t)
+    test["p_mean"] = band.mean_difference(c, t)
+    tol = 1e-5 if case["dtype"] == torch.float32 else 1e-2
+    out["reductions"][case["name"]] = {
+        "launched": launched,
+        "outside": band.outside(test),
+        "close_eager": bool(torch.allclose(y.float(), expected["eager"].float(), rtol=tol, atol=tol)),
+    }
+
+g = torch.Generator(device="cuda").manual_seed(0)
+x = torch.rand(64, 300, device="cuda", generator=g) * 9.5 + 0.5
+idx = torch.randint(0, 64, (128,), device="cuda", generator=g)
+torch._dynamo.reset()
+gather_fn = lambda x, i: torch.log(x[i])
+out["indirect_equal"] = bool(
+    torch.equal(torch.compile(gather_fn, backend=ci.compile_backend)(x, idx), gather_fn(x, idx))
+)
+# PyTorch promotes integer inputs to float32 before ops.log.
+n = torch.tensor([1, 2, 4, 8, 100], device="cuda", dtype=torch.int64)
+torch._dynamo.reset()
+out["int64_promoted_equal"] = bool(
+    torch.equal(torch.compile(torch.log, backend=ci.compile_backend)(n), torch.log(n))
+)
+print(json.dumps(out))
+"""
+    )
+    result = run_python(code, tmp_path)
+    assert len(result["reductions"]) == 6, result
+    for name, row in result["reductions"].items():
+        assert row != "input digest", name
+        assert row["launched"] == 1, (name, row)
+        assert not row["outside"], (name, row)
+        assert row["close_eager"], (name, row)
+    assert result["indirect_equal"], result
+    assert result["int64_promoted_equal"], result
+
+
+def test_log_rejects_non_float_operands(tmp_path):
+    """Direct non-float log operands are refused by both Python admission and
+    the native semantic validator with a reason naming 'log' and the dtype."""
+    import types
+    from dataclasses import dataclass
+
+    from torch._inductor.scheduler import SchedulerNode
+    from torch._inductor.virtualized import V
+
+    from cubecl_torch.inductor import admission
+    from cubecl_torch.testing.test_contracts_descriptors import (
+        LINEAR,
+        op,
+        pointwise,
+        rust,
+        store,
+    )
+
+    @dataclass(frozen=True)
+    class _Dep:
+        name: str
+
+    class _FakeGraph:
+        def __init__(self, dtype):
+            self._dtype = dtype
+
+        def get_dtype(self, name):
+            return self._dtype if name == "arg0" else torch.float32
+
+        def is_unspec_arg(self, name):
+            return name == "arg0" and self._dtype == torch.float64
+
+        def get_buffer(self, name):
+            return types.SimpleNamespace(
+                get_dtype=lambda: self.get_dtype(name),
+                get_layout=lambda: types.SimpleNamespace(
+                    size=[16], stride=[1], offset=0
+                ),
+            )
+
+    # 1. Python admission layer: synthetic SchedulerNode body calling ops.log on int64/bool/float64.
+    for bad_dtype in (torch.int64, torch.bool, torch.float64):
+        graph = torch.fx.Graph()
+        ops_arg = graph.placeholder("ops")
+        idx = graph.call_module("get_index", args=("index0",))
+        loaded = graph.call_method("load", args=(ops_arg, "arg0", idx))
+        logged = graph.call_method("log", args=(ops_arg, loaded))
+        stored = graph.call_method("store", args=(ops_arg, "buf0", idx, logged, None))
+        graph.output(stored)
+
+        fake_body = types.SimpleNamespace(
+            indirect_vars=[],
+            iter_vars=[],
+            indexing_exprs={},
+            root_block=types.SimpleNamespace(graph=graph),
+            subblocks={},
+        )
+        fake_dep = _Dep("arg0")
+        fake_out = _Dep("buf0")
+        fake_node = SchedulerNode.__new__(SchedulerNode)
+        fake_node._body = fake_body
+        fake_node.is_template = lambda: False
+        fake_node.get_ranges = lambda: ([16], [])
+        fake_node.read_writes = types.SimpleNamespace(
+            reads={fake_dep}, writes={fake_out}
+        )
+
+        with V.set_graph_handler(_FakeGraph(bad_dtype)):
+            reasons = list(
+                admission.body_reasons(fake_node, admission.PATHS["pointwise"])
+            )
+        assert reasons, f"expected rejection for log over {bad_dtype}"
+        assert any("log" in r and str(bad_dtype) in r for r in reasons), (
+            bad_dtype,
+            reasons,
+        )
+
+    # 2. Native semantic validator (cubecl-stage0): non-float log descriptor refused.
+    for bad_dtype, val in (("int32", 3), ("int64", 3), ("bool", True)):
+        bad = pointwise(
+            [
+                op("a", "constant", dtype=bad_dtype, value=val),
+                op("r", "log", ["a"], dtype=bad_dtype),
+                op("f", "cast", ["r"], dtype="float32"),
+                store("f", LINEAR),
+            ],
+            1,
+        )
+        out_dir = tmp_path / f"bad_log_{bad_dtype}"
+        out_dir.mkdir()
+        msg = rust(out_dir, bad)
+        assert "log" in msg and bad_dtype in msg, (bad_dtype, msg)

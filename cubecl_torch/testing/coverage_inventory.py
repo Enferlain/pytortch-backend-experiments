@@ -605,7 +605,11 @@ OPS = {
     # transcendental
     "exp2": ("transcendental", "missing", ""),
     "expm1": ("transcendental", "missing", ""),
-    "log": ("transcendental", "missing", ""),
+    "log": (
+        "transcendental",
+        "implemented",
+        "float32/float16/bfloat16 values computed in float32 (CUDA logf); no float64; IEEE special values and finite accuracy match Inductor+Triton and eager bit for bit",
+    ),
     "log2": ("transcendental", "missing", ""),
     "log10": ("transcendental", "missing", ""),
     "log1p": ("transcendental", "missing", ""),

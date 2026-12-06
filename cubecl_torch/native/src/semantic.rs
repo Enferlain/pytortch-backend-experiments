@@ -174,6 +174,7 @@ const VALUE_OPS: &[(&str, usize, &[&str], Option<&str>)] = &[
     ("neg", 1, NUMBER, None),
     ("abs", 1, NUMBER, None),
     ("exp", 1, FLOAT, None),
+    ("log", 1, FLOAT, None),
     ("sqrt", 1, FLOAT, None),
     ("rsqrt", 1, FLOAT, None),
     ("reciprocal", 1, FLOAT, None),
@@ -679,6 +680,7 @@ pub(crate) fn emit_with(
             "sin" => unary!(SinOp),
             "cos" => unary!(CosOp),
             "exp" => unary!(ExpOp),
+            "log" => unary!(LogOp),
             "sqrt" => unary!(SqrtOp),
             "rsqrt" => unary!(RsqrtOp),
             "reciprocal" => {
@@ -1043,5 +1045,30 @@ mod tests {
         }
         check(unary("isinf", "float32", "bool", json!(1.5))).unwrap();
         assert!(check(unary("isinf", "float32", "float32", json!(1.5))).is_err());
+    }
+
+    #[test]
+    fn log_takes_floats_only() {
+        let unary = |ty: &str, result: &str, value: Value| {
+            json!([
+                constant_op("a", ty, value),
+                {"id": "r", "op": "log", "args": ["a"], "dtype": result, "semantic_dtype": result},
+            ])
+        };
+        check(unary("float32", "float32", json!(1.5))).unwrap();
+        for (ty, value) in [
+            ("int32", json!(3)),
+            ("int64", json!(3)),
+            ("bool", json!(true)),
+        ] {
+            let error = check(unary(ty, ty, value)).unwrap_err().to_string();
+            assert!(error.contains("log") && error.contains(ty), "{error}");
+        }
+        assert!(check(unary("float32", "int32", json!(1.5))).is_err());
+        let two = json!([
+            constant_op("a", "float32", json!(1.5)),
+            {"id": "r", "op": "log", "args": ["a", "a"], "dtype": "float32", "semantic_dtype": "float32"},
+        ]);
+        assert_eq!(check(two).unwrap_err().to_string(), "operation arity");
     }
 }
