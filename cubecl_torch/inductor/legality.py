@@ -25,6 +25,7 @@ LEGACY_FLOAT32_SUM_MIN = 2048
 # Reduction types the compiler has a combiner for, and the plans whose
 # arithmetic is specific to sum. Mirrors Combiner in native/src/reduction/combiner.rs.
 REDUCTION_TYPES = frozenset({"sum", "max", "min", "welford_reduce", "welford_combine"})
+COMPOSED_REDUCTION_TYPES = frozenset({"sum", "max", "min", "prod", "mean"})
 EXACT_REDUCTION_TYPES = frozenset({"max", "min"})
 SUM_ONLY_STRATEGIES = frozenset(
     {
@@ -33,7 +34,6 @@ SUM_ONLY_STRATEGIES = frozenset(
         FINAL9,
         CUBEK_REDUCE,
         FUSED_REDUCE,
-        COMPOSED_REDUCE,
     }
 )
 # CubeK vectorizes by shape and strides alone (runtime/bridge.py ALIGNMENT).
@@ -104,6 +104,12 @@ def combiner_reason(plan, semantic):
         if op["op"] != "reduction":
             continue
         kind = op["reduction_type"]
+        if plan.strategy == COMPOSED_REDUCE:
+            if kind not in COMPOSED_REDUCTION_TYPES:
+                return (
+                    f"strategy {plan.strategy} does not support reduction type {kind}"
+                )
+            continue
         if kind not in REDUCTION_TYPES:
             return f"reduction type {kind} unsupported"
         if kind != "sum" and plan.strategy in SUM_ONLY_STRATEGIES:
@@ -418,20 +424,23 @@ def fused_operand(semantic, layouts):
 
 
 def composed_reduce_reason(semantic, layouts, scalars=()):
-    """What Milestone 1 of the composed ecosystem reduce covers
-    (composed-reduction-bridge): one float32-accumulated ``sum`` reduction,
-    at least one ``"reduction"``-scope store (and zero or more ``"outer"``-scope
-    stores), no masked/indirect/atomic/RNG effects, and an agreed full-domain
-    layout across all full-domain loads and reduction-scope stores
+    """What Milestone 2A of the composed ecosystem reduce covers
+    (multi-reduction-compose): one or more float32-accumulated scalar
+    reductions (``sum``, ``max``, ``min``, ``prod``, ``mean``) across one or
+    more independent or dependent barrier layers, with any combination of
+    ``"reduction"``-scope and ``"outer"``-scope stores (including outer-only
+    outputs), no masked/indirect/atomic/RNG effects, and an agreed contiguous
+    full-domain layout across all full-domain loads and reduction-scope stores
     (``composed_operand_layout``) matching the descriptor's logical extents.
     ``None`` when covered, else a named rejection reason."""
     return composed_operand(semantic, layouts, scalars)[1]
 
 
 def composed_operand(semantic, layouts, scalars=()):
-    """``(layout, None)``: the concrete agreed full-domain layout the composed
-    ecosystem reduce runs a covered kernel over (resolved against ``scalars``
-    for dynamic descriptors), or ``(None, reason)`` (``composed_reduce_reason``)."""
+    """``(layout, None)``: the concrete agreed contiguous full-domain layout
+    the composed ecosystem reduce runs a covered kernel over (resolved against
+    ``scalars`` for dynamic descriptors), or ``(None, reason)``
+    (``composed_reduce_reason``)."""
     from cubecl_torch.inductor.operand_layout import composed_operand_layout
 
     def refused(reason):
@@ -443,6 +452,19 @@ def composed_operand(semantic, layouts, scalars=()):
     if effects.get("rng") or effects.get("mutation"):
         return refused("composed reduce: random numbers or mutation are not covered")
     ops = semantic.get("ops") or ()
+    # Refuse coupled Welford reductions with a specific Milestone 2B reason
+    # before generic op checks (real Inductor Welford graphs also carry
+    # `reduction_component` ops).
+    for op in ops:
+        if op.get("op") == "reduction" and op.get("reduction_type") in (
+            "welford_reduce",
+            "welford_combine",
+        ):
+            rt = op["reduction_type"]
+            return refused(
+                f"composed reduce: unsupported reduction {rt} "
+                "(coupled/Welford reductions are deferred to Milestone 2B)"
+            )
     for op in ops:
         name = op.get("op")
         if name in ("masked", "indirect", "atomic_add", "rand", "randn", "load_seed"):
@@ -454,34 +476,40 @@ def composed_operand(semantic, layouts, scalars=()):
         return refused("composed reduce: kernel contains no reduction")
     if any(op.get("op") == "reduction_component" for op in reductions):
         return refused("composed reduce: coupled/Welford reductions are not covered")
-    if len(reductions) != 1:
-        return refused(
-            f"composed reduce: Milestone 1 covers 1 reduction, found {len(reductions)}"
-        )
-    (reduction,) = reductions
-    if reduction.get("reduction_type") != "sum":
-        return refused(
-            f"composed reduce: a {reduction.get('reduction_type')} reduction is not covered"
-        )
-    if (
-        reduction.get("dtype") != "float32"
-        or reduction.get("accumulator_dtype") != "float32"
-    ):
-        return refused("composed reduce: a sum accumulated in float32 is covered")
+    for reduction in reductions:
+        rtype = reduction.get("reduction_type")
+        if rtype not in COMPOSED_REDUCTION_TYPES:
+            return refused(f"composed reduce: a {rtype} reduction is not covered")
+        if reduction.get("dtype") not in BRIDGE_FLOATS:
+            return refused(
+                f"composed reduce: unsupported reduction dtype "
+                f"{reduction.get('dtype')} for {rtype}"
+            )
+        if reduction.get("accumulator_dtype") != "float32":
+            return refused(
+                f"composed reduce: float32 accumulator required, found "
+                f"{reduction.get('accumulator_dtype')} for {rtype}"
+            )
+
+    def _index_uses_reduction(node):
+        if not isinstance(node, dict):
+            return False
+        if node.get("op") == "reduction":
+            return True
+        return any(_index_uses_reduction(a) for a in node.get("args", ()))
 
     stores = [op for op in ops if op.get("op") == "store"]
     if not stores:
         return refused("composed reduce: no output")
     for store in stores:
-        if store.get("iteration_scope") not in ("outer", "reduction"):
+        scope = store.get("iteration_scope")
+        if scope not in ("outer", "reduction"):
+            return refused(f"composed reduce: unknown store iteration_scope {scope!r}")
+        if scope == "outer" and _index_uses_reduction(store.get("index")):
             return refused(
-                f"composed reduce: unknown store iteration_scope {store.get('iteration_scope')!r}"
+                "composed reduce: outer-scope store index references reduction axis"
             )
     reduction_stores = [s for s in stores if s.get("iteration_scope") == "reduction"]
-    if not reduction_stores:
-        return refused(
-            "composed reduce: no reduction-scope stores (handled by fused_reduce)"
-        )
 
     scalar_decls = semantic.get("scalars") or ()
     if len(scalars) != len(scalar_decls):
@@ -496,16 +524,9 @@ def composed_operand(semantic, layouts, scalars=()):
     if expected_outer <= 0 or expected_reduction <= 0:
         return refused("composed reduce: non-positive logical extent")
 
-    def _index_uses_reduction(node):
-        if not isinstance(node, dict):
-            return False
-        if node.get("op") == "reduction":
-            return True
-        return any(_index_uses_reduction(a) for a in node.get("args", ()))
-
     layout_map = layouts or {}
     # Only reduction-varying loads compete for the primary full-domain layout;
-    # purely outer-domain loads (e.g. rstd[x]) replay in OuterStage even when
+    # purely outer-domain loads (e.g. rstd[x]) replay in PerOuter even when
     # reduction_extent == 1.
     loads = [
         op
@@ -521,7 +542,15 @@ def composed_operand(semantic, layouts, scalars=()):
         expected_reduction=expected_reduction,
         scalars=scalars,
     )
-    return (agreed, None) if reason is None else refused("composed reduce: " + reason)
+    if reason is not None:
+        return refused("composed reduce: " + reason)
+    red_stride = agreed["reduction"]["strides"][0]
+    red_dim = agreed["reduction"]["dims"][0]
+    if red_stride != 1 and red_dim > 1:
+        return refused(
+            f"composed reduce: non-contiguous reduction layout (stride {red_stride})"
+        )
+    return agreed, None
 
 
 def bridged_rows(semantic, scalars):
@@ -577,9 +606,17 @@ def cubek_qualification_reason(plan, semantic, scalars):
         len(reductions) != 1
         or reductions[0]["op"] != "reduction"
         or reductions[0].get("reduction_type") != "sum"
+        or reductions[0].get("dtype") != "float32"
         or reductions[0].get("accumulator_dtype") != "float32"
     ):
         return unqualified
+    if plan.strategy == COMPOSED_REDUCE and not any(
+        op.get("op") == "store" and op.get("iteration_scope") == "reduction"
+        for op in semantic.get("ops") or ()
+    ):
+        # Outer-only and multi-reduction Milestone 2A patterns stay gated behind
+        # experimental pinning until Section 4 dual-GPU qualification passes.
+        return COMPOSED_UNQUALIFIED_REASON
     return None
 
 

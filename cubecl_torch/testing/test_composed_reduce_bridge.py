@@ -483,13 +483,20 @@ def test_runtime_validation_contracts_refuse_invalid_calls():
     with pytest.raises(bridge.BridgeError, match="exceeds available storage"):
         bridge.composed_reduce_launch(desc_off, layout, (x, y), CUBEK_RULE)
 
-    # 6. Mismatched logical-vs-physical layout extents refused (both Python & Rust).
+    # 6. Mismatched logical-vs-physical layout extents and non-contiguous reduction
+    # stride refused (both Python & Rust).
     bad_layout = {
         "outer": {"dims": [4], "strides": [64]},
         "reduction": {"dims": [64], "strides": [1]},
     }
     with pytest.raises(bridge.BridgeError, match="disagrees with descriptor outer"):
         bridge.composed_reduce_launch(desc, bad_layout, (x, y), CUBEK_RULE)
+    strided_layout = {
+        "outer": {"dims": [8], "strides": [1]},
+        "reduction": {"dims": [64], "strides": [8]},
+    }
+    with pytest.raises(bridge.BridgeError, match="non-contiguous reduction layout"):
+        bridge.composed_reduce_launch(desc, strided_layout, (x, y), CUBEK_RULE)
 
     # 7. Unsupported effects refused.
     eff_desc = {**desc, "effects": {"rng": "explicit_seed_counter"}}

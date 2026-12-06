@@ -448,7 +448,9 @@ def test_composed_admits_rmsnorm_and_non_normalization_while_fused_refuses():
 def test_composed_named_rejections():
     desc, layouts = _row_center()
 
-    # Multiple reductions (Softmax/LayerNorm)
+    # Multiple scalar reductions (e.g. parallel or dependent barriers) are now
+    # structurally admitted by `composed_operand`, while still gated in default
+    # admission by `cubek_qualification_reason`.
     multi = copy.deepcopy(desc)
     multi["ops"].insert(
         2,
@@ -463,14 +465,22 @@ def test_composed_named_rejections():
             "accumulator_dtype": "float32",
         },
     )
-    assert "found 2" in composed_reduce_reason(multi, layouts)
+    assert composed_reduce_reason(multi, layouts) is None
+    plan = PhysicalCandidate(COMPOSED_REDUCE, candidate="cube-held planes=4")
+    assert cubek_qualification_reason(plan, multi, ()) == COMPOSED_UNQUALIFIED_REASON
 
-    # Non-sum reduction
+    # Scalar max/min/prod/mean are structurally admitted by `composed_operand`,
+    # while non-scalar / unsupported reduction types are refused with a named reason.
     max_d = copy.deepcopy(desc)
     max_d["ops"][1]["reduction_type"] = "max"
-    assert "max reduction" in composed_reduce_reason(max_d, layouts)
+    assert composed_reduce_reason(max_d, layouts) is None
+    assert cubek_qualification_reason(plan, max_d, ()) == COMPOSED_UNQUALIFIED_REASON
 
-    # Welford component
+    bad_red = copy.deepcopy(desc)
+    bad_red["ops"][1]["reduction_type"] = "argmin"
+    assert "argmin reduction" in composed_reduce_reason(bad_red, layouts)
+
+    # Welford reduction & component
     welf = copy.deepcopy(desc)
     welf["ops"].insert(
         2,
@@ -485,6 +495,10 @@ def test_composed_named_rejections():
     )
     assert "Welford" in composed_reduce_reason(welf, layouts)
 
+    welf_op = copy.deepcopy(desc)
+    welf_op["ops"][1]["reduction_type"] = "welford_reduce"
+    assert "welford_reduce" in composed_reduce_reason(welf_op, layouts)
+
     # Masked / indirect / RNG / mutation
     for op_name in ("masked", "indirect", "rand", "load_seed", "atomic_add"):
         bad = copy.deepcopy(desc)
@@ -497,10 +511,29 @@ def test_composed_named_rejections():
     eff["effects"] = {"rng": "explicit_seed_counter"}
     assert "random numbers or mutation" in composed_reduce_reason(eff, layouts)
 
-    # Outer-only reduction (0 reduction-scope stores)
+    # Outer-only reduction (0 reduction-scope stores) is structurally admitted
+    # on a contiguous full-domain load layout, while gated by qualification and
+    # refusing an outer-scope store whose index references `reduction`.
     outer_only = copy.deepcopy(desc)
     outer_only["ops"][-1]["iteration_scope"] = "outer"
-    assert "no reduction-scope stores" in composed_reduce_reason(outer_only, layouts)
+    assert "outer-scope store index references reduction" in composed_reduce_reason(
+        outer_only, layouts
+    )
+    outer_only["ops"][-1]["index"] = {"op": "linear"}
+    outer_only["ops"][-1]["args"] = ["s"]
+    assert composed_reduce_reason(outer_only, {"x": layouts["x"]}) is None
+    assert (
+        cubek_qualification_reason(plan, outer_only, ()) == COMPOSED_UNQUALIFIED_REASON
+    )
+
+    # Non-contiguous reduction stride refused with named error.
+    strided_layouts = {
+        "x": _layout_2d(16, 128, outer_stride=1, red_stride=16),
+        "store:1": _layout_2d(16, 128, outer_stride=1, red_stride=16),
+    }
+    assert "non-contiguous reduction layout" in composed_reduce_reason(
+        desc, strided_layouts
+    )
 
     # Mismatched layout vs descriptor extent
     bad_layouts = {"x": _layout_2d(16, 64), "store:1": _layout_2d(16, 64)}
@@ -847,7 +880,7 @@ def test_review_regressions_extent_one_outer_load_signature_and_bridge_error(
     assert sig_contig != sig_noncontig
     # Specifically the trailing composed_operand / contiguous_red flags must flip.
     assert sig_contig[-2:] == (True, True)
-    assert sig_noncontig[-2:] == (True, False)
+    assert sig_noncontig[-2:] == (False, False)
     # Extent-1 reduction with non-unit stride stays contiguous for CubeK.
     sig_extent1 = legality.signature(
         noncontig_desc, (4, 1, 1, 4), t, layouts=noncontig_layouts
@@ -875,3 +908,202 @@ def test_review_regressions_extent_one_outer_load_signature_and_bridge_error(
         r["plan"]["strategy"] == COMPOSED_REDUCE and "17 words" in r["reason"]
         for r in rej
     ), rej
+
+
+def test_milestone2a_fixtures_outer_only_dynamic_and_gated_admission():
+    import json
+    from pathlib import Path
+
+    fixture_path = Path(__file__).parent / "data" / "multi_reduction_fixtures.json"
+    fixtures = json.loads(fixture_path.read_text())["fixtures"]
+    assert len(fixtures) == 14
+
+    plan = PhysicalCandidate(COMPOSED_REDUCE, candidate="cube-held planes=4")
+    for name, fx in fixtures.items():
+        desc = fx["descriptor"]
+        layouts = fx["layouts"]
+        agreed, why = composed_operand(desc, layouts, ())
+        if fx["expected_admitted_m2a"]:
+            assert why is None, f"fixture {name} refused unexpectedly: {why}"
+            assert agreed is not None
+            assert agreed["reduction"]["strides"] == [1] or agreed["reduction"][
+                "dims"
+            ] == [1]
+            # Unqualified Milestone 2A multi-reduction / outer-only patterns
+            # MUST remain gated behind experimental pinning until Section 4.
+            assert (
+                cubek_qualification_reason(plan, desc, ())
+                == COMPOSED_UNQUALIFIED_REASON
+            ), f"fixture {name} should stay gated until Section 4 qualification"
+        else:
+            assert agreed is None, f"negative fixture {name} should be refused"
+            if name == "layernorm_bwd_k1_strided":
+                assert "non-contiguous reduction layout" in why
+            elif name == "layernorm_fwd_welford":
+                assert "welford_reduce" in why
+            else:
+                raise AssertionError(f"unexpected negative fixture {name}: {why}")
+
+    # Outer-only disagreeing full-domain loads (cosine_sim with transposed 2nd load) refused.
+    cos = copy.deepcopy(fixtures["cosine_sim"])
+    cos["layouts"]["tmp3"] = _layout_2d(64, 512, outer_stride=1, red_stride=64)
+    _, dis_why = composed_operand(cos["descriptor"], cos["layouts"], ())
+    assert "disagree on layout" in dis_why
+
+    # Outer-only with no full-domain loads at all (only outer-broadcast load) refused.
+    lse = copy.deepcopy(fixtures["logsumexp"])
+    lse["layouts"]["tmp0"] = _layout_2d(64, 512, outer_stride=0, red_stride=1)
+    _, no_full_why = composed_operand(lse["descriptor"], lse["layouts"], ())
+    assert "no full-domain load" in no_full_why
+
+    # Dynamic outer-only multi-reduction descriptor with symbolic layout:
+    # transitions cleanly between contiguous and non-contiguous layouts in signature(),
+    # and rejects mismatched logical vs layout extents.
+    dyn_lse = {
+        "schema": 3,
+        "index_dtype": "int64",
+        "numel": {"op": "scalar", "slot": 0},
+        "outer": {"op": "scalar", "slot": 0},
+        "reduction_extent": {"op": "scalar", "slot": 1},
+        "scalars": [
+            {"id": 0, "dtype": "int64", "positive": True},
+            {"id": 1, "dtype": "int64", "positive": True},
+            {"id": 2, "dtype": "int64", "positive": True},
+            {"id": 3, "dtype": "int64", "positive": True},
+        ],
+        "buffers": [
+            {
+                "dtype": "float32",
+                "access": "read",
+                "size": [{"op": "scalar", "slot": 0}, {"op": "scalar", "slot": 1}],
+                "stride": [{"op": "scalar", "slot": 2}, {"op": "scalar", "slot": 3}],
+                "offset": _c(0),
+            },
+            {
+                "dtype": "float32",
+                "access": "write",
+                "size": [{"op": "scalar", "slot": 0}],
+                "stride": [_c(1)],
+                "offset": _c(0),
+            },
+        ],
+        "ops": [
+            {
+                "id": "x",
+                "op": "load",
+                "args": [],
+                "buffer": 0,
+                "dtype": "float32",
+                "semantic_dtype": "float32",
+                "index": {
+                    "op": "add",
+                    "args": [
+                        {
+                            "op": "mul",
+                            "args": [{"op": "linear"}, {"op": "scalar", "slot": 2}],
+                        },
+                        {
+                            "op": "mul",
+                            "args": [{"op": "reduction"}, {"op": "scalar", "slot": 3}],
+                        },
+                    ],
+                },
+            },
+            {
+                "id": "m",
+                "op": "reduction",
+                "reduction_type": "max",
+                "args": ["x"],
+                "dtype": "float32",
+                "semantic_dtype": "float32",
+                "source_dtype": "float32",
+                "accumulator_dtype": "float32",
+            },
+            {
+                "id": "d",
+                "op": "sub",
+                "args": ["x", "m"],
+                "dtype": "float32",
+                "semantic_dtype": "float32",
+            },
+            {
+                "id": "e",
+                "op": "exp",
+                "args": ["d"],
+                "dtype": "float32",
+                "semantic_dtype": "float32",
+            },
+            {
+                "id": "s",
+                "op": "reduction",
+                "reduction_type": "sum",
+                "args": ["e"],
+                "dtype": "float32",
+                "semantic_dtype": "float32",
+                "source_dtype": "float32",
+                "accumulator_dtype": "float32",
+            },
+            {
+                "id": "ls",
+                "op": "log",
+                "args": ["s"],
+                "dtype": "float32",
+                "semantic_dtype": "float32",
+            },
+            {
+                "id": "out",
+                "op": "add",
+                "args": ["m", "ls"],
+                "dtype": "float32",
+                "semantic_dtype": "float32",
+            },
+            {
+                "op": "store",
+                "buffer": 1,
+                "args": ["out"],
+                "dtype": "float32",
+                "semantic_dtype": "float32",
+                "index": {"op": "linear"},
+                "iteration_scope": "outer",
+            },
+        ],
+    }
+    dyn_layouts = {
+        "x": {
+            "outer": {
+                "dims": [{"op": "scalar", "slot": 0}],
+                "strides": [{"op": "scalar", "slot": 2}],
+            },
+            "reduction": {
+                "dims": [{"op": "scalar", "slot": 1}],
+                "strides": [{"op": "scalar", "slot": 3}],
+            },
+            "offset": _c(0),
+            "symbolic": True,
+        }
+    }
+    agreed, why = composed_operand(dyn_lse, dyn_layouts, (16, 256, 256, 1))
+    assert why is None
+    assert agreed == {
+        "outer": {"dims": [16], "strides": [256]},
+        "reduction": {"dims": [256], "strides": [1]},
+    }
+    _, strided_why = composed_operand(dyn_lse, dyn_layouts, (16, 256, 1, 16))
+    assert "non-contiguous reduction layout" in strided_why
+
+    class _FakeTensor:
+        def data_ptr(self):
+            return 256
+
+    t = (_FakeTensor(), _FakeTensor())
+    sig_ok = legality.signature(dyn_lse, (16, 256, 256, 1), t, layouts=dyn_layouts)
+    sig_bad = legality.signature(dyn_lse, (16, 256, 1, 16), t, layouts=dyn_layouts)
+    assert sig_ok != sig_bad
+    assert sig_ok[-2:] == (True, True)
+    assert sig_bad[-2:] == (False, False)
+
+    # Mismatched symbolic layout reduction dim vs descriptor reduction_extent refused.
+    bad_dyn_layouts = copy.deepcopy(dyn_layouts)
+    bad_dyn_layouts["x"]["reduction"]["dims"] = [_c(128)]
+    _, mis_why = composed_operand(dyn_lse, bad_dyn_layouts, (16, 256, 256, 1))
+    assert "disagrees with descriptor reduction_extent" in mis_why

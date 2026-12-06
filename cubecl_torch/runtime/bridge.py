@@ -1019,18 +1019,24 @@ def _validate_composed_runtime(semantic, layout, tensors, packed_scalars):
             ):
                 raise BridgeError(f"output buffers {i} and {j} overlap in storage")
 
-    # Explicitly validate logical-domain vs physical-layout agreement.
+    # Explicitly validate logical-domain vs physical-layout agreement and
+    # contiguous reduction stride.
     try:
         expected_outer = evaluate(semantic["outer"], packed_scalars)
         expected_red = evaluate(semantic["reduction_extent"], packed_scalars)
         layout_outer = math.prod(layout["outer"]["dims"])
         red_dims = layout["reduction"]["dims"]
+        red_strides = layout["reduction"]["strides"]
     except (ValueError, KeyError, IndexError, TypeError, ZeroDivisionError) as exc:
         raise BridgeError(
             f"composed_reduce_launch invalid extent or layout: {exc}"
         ) from exc
-    if len(red_dims) != 1:
+    if len(red_dims) != 1 or len(red_strides) != 1:
         raise BridgeError("composed_reduce_launch requires one reduction dimension")
+    if red_strides[0] != 1 and red_dims[0] > 1:
+        raise BridgeError(
+            f"composed reduce: non-contiguous reduction layout (stride {red_strides[0]})"
+        )
     if layout_outer != expected_outer:
         raise BridgeError(
             f"layout outer extent {layout_outer} disagrees with descriptor outer {expected_outer}"

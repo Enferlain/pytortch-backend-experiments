@@ -1063,8 +1063,13 @@ fn query_composed_candidates(
     let cubek_selected = ComposeCandidate::select_by_rule(&hw, &problem);
     Ok(json!({
         "cubek_selected": cubek_selected,
+        "barrier_count": body.compose_spec.barrier_count(),
+        "max_items_per_barrier": body.compose_spec.max_items_per_barrier(),
+        "has_final_element_stage": body.compose_spec.has_final_element_stage,
+        "held_slots": body.retention.physical_held_slots.len(),
         "live_bytes_per_elem": body.retention.live_bytes_per_elem,
         "outer_live_words": body.retention.outer_live_words,
+        "streaming_recompute_ops_per_elem": body.retention.streaming_recompute_ops_per_elem,
         "storage_elem": format!("{:?}", body.storage_elem),
         "candidates": entries,
     }))

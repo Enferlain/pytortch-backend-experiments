@@ -319,9 +319,11 @@ class FusedCompiled(BridgedCompiled):
 
 class ComposedKernel(BridgedKernel):
     """``LoadedKernel``'s interface over ``bridge.composed_reduce_launch``:
-    a multi-stage schema-3 reduction (``Stage0 -> Barrier -> OuterStage ->
-    Stage1``) executed through CubeK's ``ComposeCandidate`` seam by opaque
-    ``plan.candidate`` name (or ``CUBEK_RULE`` for dynamic-shape descriptors).
+    a generalized multi-barrier schema-3 reduction (``K >= 1`` barriers,
+    ``M_k >= 1`` parallel scalar reductions per barrier, optional outer-only or
+    dual-scope outputs) executed through CubeK's ``ComposeCandidate`` seam by
+    opaque ``plan.candidate`` name (or ``CUBEK_RULE`` for dynamic-shape
+    descriptors).
 
     Every call validates against ``self.contract._validate(scalars, tensors)``
     (preserving storage bounds, device, dtype, layout, scalar domain, and

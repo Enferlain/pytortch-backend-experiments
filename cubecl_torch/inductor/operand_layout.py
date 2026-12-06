@@ -325,19 +325,19 @@ def composed_operand_layout(
     expected_reduction=None,
     scalars=(),
 ):
-    """``(layout, None)`` agreed by all full-domain ``loads`` and
+    """``(layout, None)`` agreed by all full-domain ``loads`` and optional
     ``reduction_stores`` of a composed reduction, or ``(None, reason)``.
 
-    Outer-broadcast loads (``outer.strides == 0`` on non-unit outer axes, e.g.
-    ``w[r]``) and reduction-broadcast loads (``reduction.strides == 0`` on
-    non-unit reduction axes, e.g. ``rstd[x]``) are permitted without competing
-    for the primary full-domain layout. Symbolic layouts are resolved against
-    ``scalars`` before checking agreement, and ``expected_outer`` /
-    ``expected_reduction`` validate exact agreement with the descriptor's
-    logical iteration domains.
+    Supports both reduction-scope outputs (``reduction_stores`` non-empty) and
+    outer-only compositions (``reduction_stores`` empty, agreeing across all
+    full-domain loads). Outer-broadcast loads (``outer.strides == 0`` on
+    non-unit outer axes, e.g. ``w[r]``) and reduction-broadcast loads
+    (``reduction.strides == 0`` on non-unit reduction axes, e.g. ``rstd[x]``)
+    are permitted without competing for the primary full-domain layout.
+    Symbolic layouts are resolved against ``scalars`` before checking
+    agreement, and ``expected_outer`` / ``expected_reduction`` validate exact
+    agreement with the descriptor's logical iteration domains.
     """
-    if not reduction_stores:
-        return None, "no reduction-scope store"
     resolved_stores = [resolve_layout(layout, scalars) for layout in reduction_stores]
     if any(layout is None for layout in resolved_stores):
         return None, "a reduction-scope store has no block layout"
@@ -358,6 +358,9 @@ def composed_operand_layout(
             # the primary full-domain geometry.
             continue
         full.append(_normalize_composed(layout))
+
+    if not full:
+        return None, "no full-domain load or reduction-scope store"
 
     agreed = full[0]
     for other in full[1:]:
