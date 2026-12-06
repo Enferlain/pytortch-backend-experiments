@@ -1,5 +1,5 @@
-//! Composed reductions on CubeK's tile stack: reduction stages combined with per-element consumer
-//! stages and optional per-outer stores.
+//! Composed reductions on CubeK's tile stack: multi-barrier reduction stages combined with
+//! per-element producer/consumer stages and optional per-outer stores.
 //!
 //! Exposes [`ComposeRoutineProblem`], opaque [`ComposeCandidate`] enumeration (`HeldRow` and
 //! `Streaming` realizations across `Unit`, `CubeGroups`, `Plane`, and `Cube` cooperative row
@@ -14,9 +14,9 @@ mod select;
 
 pub use candidate::*;
 pub use cubek_microkernel::compose::{
-    ComposeHeldShape, ComposeOuterStage, ComposeStage0, ComposeStage1, ComposeWorkItem,
-    GroupReduce, HeldLineFamily, HeldPair, HeldRow, NoHeldFamily, Stage0Output, Stage0OutputExpand,
-    VectorHeldFamily, VectorPairHeldFamily,
+    BarrierSpec, ComposeHeldShape, ComposeProgram, ComposeSpec, ComposeWorkItem, GroupReduce,
+    HeldLineFamily, HeldPair, HeldRow, HeldSlotSpec, NoHeldFamily, ReduceItemKind, ReduceItemSpec,
+    RetentionSummary, VectorHeldFamily, VectorPairHeldFamily,
 };
 pub use prepared::*;
 pub use problem::*;

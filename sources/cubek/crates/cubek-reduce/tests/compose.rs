@@ -1,10 +1,11 @@
 //! Unit and CUDA integration tests for `cubek_reduce::compose`:
 //! - All 4 cooperative ownership topologies (`Unit`, `CubeGroups`, `Plane`, `Cube`) in both
-//!   `HeldRow` and `Streaming` modes
-//! - Dual-scope stores (row-centering + outer mean) and dual-slot multi-input bodies (`rmsnorm_dx`
-//!   shape with 2 held slots and 2 broadcast outer words)
-//! - Uneven extents (`D ∈ {37, 64, 773, 1024, 4096, 8192}`) and uneven row counts (`B ∈ {5, 33}`)
-//!   with canary bounds checks
+//!   `HeldRow` and `Streaming` modes for Milestone 1 `K = 1` workloads
+//! - Milestone 2A multi-reduction `ComposeProgram` workloads:
+//!   - `K = 2` dependent Softmax with dead-slot reuse (`x` overwritten by `exp(x - m)`)
+//!   - `K = 2` dependent exact small-integer two-pass variance (`sum -> sum`)
+//!   - `K = 1, M = 2` parallel `[Min, Max]` with `NaN`/`±inf`/`-0.0` propagation
+//!   - `K = 2` outer-only LogSumExp (`has_final_element_stage = false`, persistent `outer_words`)
 //! - Candidate enumeration, `prepared_group` deduplication, `KernelEstimate`, register/line budget
 //!   declines, non-contiguous axis declines, and `select_by_rule` transitions.
 
@@ -15,115 +16,98 @@ use cubecl::tile::Geometry;
 use cubecl::{self as cubecl, CubeLaunch, CubeType, cube};
 use cubek_reduce::ReduceOperation;
 use cubek_reduce::compose::{
-    ComposeCandidate, ComposeOuterStage, ComposePrepared, ComposeRoutineProblem, ComposeStage0,
-    ComposeStage1, HeldPair, Stage0Output, VectorHeldFamily, VectorPairHeldFamily,
+    BarrierSpec, ComposeCandidate, ComposePrepared, ComposeProgram, ComposeRoutineProblem,
+    ComposeSpec, HeldPair, HeldSlotSpec, ReduceItemSpec, RetentionSummary, VectorHeldFamily,
+    VectorPairHeldFamily,
 };
 use cubek_std::{Hardware, devices};
 
 const F32: ElemType = ElemType::Float(FloatKind::F32);
 
 // ===========================================================================
-// Test workload 1: Row-centering with dual-scope stores
-//   mean[r] = sum_c(x[r, c]) / D   (outer store)
-//   out[r, c] = x[r, c] - mean[r]  (reduction-scope store)
+// Test workload 1: Row-centering with dual-scope stores (K = 1, M = 1)
 // ===========================================================================
 
 #[derive(CubeType, CubeLaunch)]
-struct RowCenterStage0Arg {
+struct RowCenterArg {
     x: &'static [f32],
+    mean_out: &'static mut [f32],
+    out: &'static mut [f32],
     lines_per_row: usize,
+    inv_d: f32,
 }
 
-struct RowCenterStage0;
+struct RowCenterProgram;
 
 #[cube]
-impl ComposeStage0 for RowCenterStage0 {
-    type Arg = RowCenterStage0Arg;
+impl ComposeProgram for RowCenterProgram {
+    type Arg = RowCenterArg;
     type Held = VectorHeldFamily<f32>;
 
     fn empty_held<N: Size>(_arg: &Self::Arg) -> Vector<f32, N> {
         Vector::new(0.0f32)
     }
 
-    fn eval_held<Acc: Numeric, N: Size>(
+    fn eval_barrier_held<Acc: Numeric, N: Size>(
         arg: &Self::Arg,
         row: usize,
         line: usize,
-    ) -> Stage0Output<Acc, N, Vector<f32, N>> {
+        held: &mut Vector<f32, N>,
+        _outer_words: &Sequence<u32>,
+        reduced_inputs: &mut Sequence<Vector<Acc, N>>,
+        #[comptime] _barrier: usize,
+    ) {
         let idx = row * arg.lines_per_row + line;
         let x = arg.x.as_vectorized().with_vector_size::<N>()[idx];
-        Stage0Output::new(Vector::<Acc, N>::cast_from(x), x)
+        *held = x;
+        reduced_inputs.push(Vector::<Acc, N>::cast_from(x));
     }
 
-    fn eval_streaming<Acc: Numeric, N: Size>(
+    fn eval_barrier_streaming<Acc: Numeric, N: Size>(
         arg: &Self::Arg,
         row: usize,
         line: usize,
-    ) -> Vector<Acc, N> {
+        _outer_words: &Sequence<u32>,
+        reduced_inputs: &mut Sequence<Vector<Acc, N>>,
+        #[comptime] _barrier: usize,
+    ) {
         let idx = row * arg.lines_per_row + line;
         let x = arg.x.as_vectorized().with_vector_size::<N>()[idx];
-        Vector::<Acc, N>::cast_from(x)
+        reduced_inputs.push(Vector::<Acc, N>::cast_from(x));
     }
-}
-
-#[derive(CubeType, CubeLaunch)]
-struct RowCenterOuterArg {
-    mean_out: &'static mut [f32],
-    inv_d: f32,
-}
-
-struct RowCenterOuter;
-
-#[cube]
-impl ComposeOuterStage for RowCenterOuter {
-    type Arg = RowCenterOuterArg;
 
     fn eval_outer<Acc: Numeric>(
         arg: &mut Self::Arg,
         row: usize,
-        reduced: Acc,
-        outer_live: &mut Sequence<u32>,
+        reduced_results: &Sequence<Acc>,
+        outer_words: &mut Sequence<u32>,
+        #[comptime] _barrier: usize,
     ) {
-        let mean = f32::cast_from(reduced) * arg.inv_d;
+        let mean = f32::cast_from(*reduced_results.index(0usize)) * arg.inv_d;
         arg.mean_out[row] = mean;
-        *outer_live.index_mut(0usize) = u32::reinterpret(mean);
+        *outer_words.index_mut(0usize) = u32::reinterpret(mean);
     }
-}
 
-#[derive(CubeType, CubeLaunch)]
-struct RowCenterStage1Arg {
-    x: &'static [f32],
-    out: &'static mut [f32],
-    lines_per_row: usize,
-}
-
-struct RowCenterStage1;
-
-#[cube]
-impl ComposeStage1 for RowCenterStage1 {
-    type Arg = RowCenterStage1Arg;
-    type Held = VectorHeldFamily<f32>;
-
-    fn eval_held<N: Size>(
+    fn eval_final_held<N: Size>(
         arg: &mut Self::Arg,
         row: usize,
         line: usize,
         held: &Vector<f32, N>,
-        outer_live: &Sequence<u32>,
+        outer_words: &Sequence<u32>,
     ) {
-        let mean = f32::reinterpret(*outer_live.index(0usize));
+        let mean = f32::reinterpret(*outer_words.index(0usize));
         let idx = row * arg.lines_per_row + line;
         let centered = *held - Vector::<f32, N>::new(mean);
         arg.out.as_vectorized_mut().with_vector_size_mut::<N>()[idx] = centered;
     }
 
-    fn eval_streaming<N: Size>(
+    fn eval_final_streaming<N: Size>(
         arg: &mut Self::Arg,
         row: usize,
         line: usize,
-        outer_live: &Sequence<u32>,
+        outer_words: &Sequence<u32>,
     ) {
-        let mean = f32::reinterpret(*outer_live.index(0usize));
+        let mean = f32::reinterpret(*outer_words.index(0usize));
         let idx = row * arg.lines_per_row + line;
         let x = arg.x.as_vectorized().with_vector_size::<N>()[idx];
         let centered = x - Vector::<f32, N>::new(mean);
@@ -132,124 +116,100 @@ impl ComposeStage1 for RowCenterStage1 {
 }
 
 // ===========================================================================
-// Test workload 2: RMSNorm dx shape (2 held slots, 2 broadcast outer words,
-//   outer-domain rstd[r] load, outer-broadcast w[c] load)
-//   tmp2 = dy * w
-//   s = sum_c(tmp2 * x)
-//   c = s * rstd[r]^2 / D
-//   dx = rstd[r] * (tmp2 - x * c)
+// Test workload 2: RMSNorm dx shape (K = 1, 2 held slots, 2 broadcast outer words)
 // ===========================================================================
 
 #[derive(CubeType, CubeLaunch)]
-struct RmsDxStage0Arg {
+struct RmsDxArg {
     dy: &'static [f32],
     w: &'static [f32],
     x: &'static [f32],
+    rstd: &'static [f32],
+    dx: &'static mut [f32],
     lines_per_row: usize,
+    inv_d: f32,
 }
 
-struct RmsDxStage0;
+struct RmsDxProgram;
 
 #[cube]
-impl ComposeStage0 for RmsDxStage0 {
-    type Arg = RmsDxStage0Arg;
+impl ComposeProgram for RmsDxProgram {
+    type Arg = RmsDxArg;
     type Held = VectorPairHeldFamily<f32, f32>;
 
     fn empty_held<N: Size>(_arg: &Self::Arg) -> HeldPair<f32, f32, N> {
         HeldPair::new(Vector::new(0.0f32), Vector::new(0.0f32))
     }
 
-    fn eval_held<Acc: Numeric, N: Size>(
+    fn eval_barrier_held<Acc: Numeric, N: Size>(
         arg: &Self::Arg,
         row: usize,
         line: usize,
-    ) -> Stage0Output<Acc, N, HeldPair<f32, f32, N>> {
+        held: &mut HeldPair<f32, f32, N>,
+        _outer_words: &Sequence<u32>,
+        reduced_inputs: &mut Sequence<Vector<Acc, N>>,
+        #[comptime] _barrier: usize,
+    ) {
         let idx = row * arg.lines_per_row + line;
         let dy = arg.dy.as_vectorized().with_vector_size::<N>()[idx];
         let w = arg.w.as_vectorized().with_vector_size::<N>()[line];
         let x = arg.x.as_vectorized().with_vector_size::<N>()[idx];
         let tmp2 = dy * w;
-        let prod = tmp2 * x;
-        Stage0Output::new(Vector::<Acc, N>::cast_from(prod), HeldPair::new(tmp2, x))
+        *held = HeldPair::new(tmp2, x);
+        reduced_inputs.push(Vector::<Acc, N>::cast_from(tmp2 * x));
     }
 
-    fn eval_streaming<Acc: Numeric, N: Size>(
+    fn eval_barrier_streaming<Acc: Numeric, N: Size>(
         arg: &Self::Arg,
         row: usize,
         line: usize,
-    ) -> Vector<Acc, N> {
+        _outer_words: &Sequence<u32>,
+        reduced_inputs: &mut Sequence<Vector<Acc, N>>,
+        #[comptime] _barrier: usize,
+    ) {
         let idx = row * arg.lines_per_row + line;
         let dy = arg.dy.as_vectorized().with_vector_size::<N>()[idx];
         let w = arg.w.as_vectorized().with_vector_size::<N>()[line];
         let x = arg.x.as_vectorized().with_vector_size::<N>()[idx];
-        Vector::<Acc, N>::cast_from((dy * w) * x)
+        reduced_inputs.push(Vector::<Acc, N>::cast_from((dy * w) * x));
     }
-}
-
-#[derive(CubeType, CubeLaunch)]
-struct RmsDxOuterArg {
-    rstd: &'static [f32],
-    inv_d: f32,
-}
-
-struct RmsDxOuter;
-
-#[cube]
-impl ComposeOuterStage for RmsDxOuter {
-    type Arg = RmsDxOuterArg;
 
     fn eval_outer<Acc: Numeric>(
         arg: &mut Self::Arg,
         row: usize,
-        reduced: Acc,
-        outer_live: &mut Sequence<u32>,
+        reduced_results: &Sequence<Acc>,
+        outer_words: &mut Sequence<u32>,
+        #[comptime] _barrier: usize,
     ) {
         let r = arg.rstd[row];
-        let s = f32::cast_from(reduced);
+        let s = f32::cast_from(*reduced_results.index(0usize));
         let c = s * (r * r) * arg.inv_d;
-        *outer_live.index_mut(0usize) = u32::reinterpret(r);
-        *outer_live.index_mut(1usize) = u32::reinterpret(c);
+        *outer_words.index_mut(0usize) = u32::reinterpret(r);
+        *outer_words.index_mut(1usize) = u32::reinterpret(c);
     }
-}
 
-#[derive(CubeType, CubeLaunch)]
-struct RmsDxStage1Arg {
-    dy: &'static [f32],
-    w: &'static [f32],
-    x: &'static [f32],
-    dx: &'static mut [f32],
-    lines_per_row: usize,
-}
-
-struct RmsDxStage1;
-
-#[cube]
-impl ComposeStage1 for RmsDxStage1 {
-    type Arg = RmsDxStage1Arg;
-    type Held = VectorPairHeldFamily<f32, f32>;
-
-    fn eval_held<N: Size>(
+    fn eval_final_held<N: Size>(
         arg: &mut Self::Arg,
         row: usize,
         line: usize,
         held: &HeldPair<f32, f32, N>,
-        outer_live: &Sequence<u32>,
+        outer_words: &Sequence<u32>,
     ) {
-        let r = f32::reinterpret(*outer_live.index(0usize));
-        let c = f32::reinterpret(*outer_live.index(1usize));
+        let r = f32::reinterpret(*outer_words.index(0usize));
+        let c = f32::reinterpret(*outer_words.index(1usize));
         let idx = row * arg.lines_per_row + line;
         let dx = Vector::<f32, N>::new(r) * (held.first - held.second * Vector::<f32, N>::new(c));
         arg.dx.as_vectorized_mut().with_vector_size_mut::<N>()[idx] = dx;
     }
 
-    fn eval_streaming<N: Size>(
+    fn eval_final_streaming<N: Size>(
         arg: &mut Self::Arg,
         row: usize,
         line: usize,
-        outer_live: &Sequence<u32>,
+        outer_words: &Sequence<u32>,
     ) {
-        let r = f32::reinterpret(*outer_live.index(0usize));
-        let c = f32::reinterpret(*outer_live.index(1usize));
+        let r = f32::reinterpret(*outer_words.index(0usize));
+        let c = f32::reinterpret(*outer_words.index(1usize));
         let idx = row * arg.lines_per_row + line;
         let dy = arg.dy.as_vectorized().with_vector_size::<N>()[idx];
         let w = arg.w.as_vectorized().with_vector_size::<N>()[line];
@@ -257,6 +217,430 @@ impl ComposeStage1 for RmsDxStage1 {
         let tmp2 = dy * w;
         let dx = Vector::<f32, N>::new(r) * (tmp2 - x * Vector::<f32, N>::new(c));
         arg.dx.as_vectorized_mut().with_vector_size_mut::<N>()[idx] = dx;
+    }
+}
+
+// ===========================================================================
+// Test workload 3: K = 2 Softmax with dead-slot reuse (Max -> Sum -> Div)
+//   B0: retain x in held; reduce Max(x) -> outer_words[0] = m
+//   B1: read x from held, overwrite held = exp(x - m) (dead-slot reuse!);
+//       reduce Sum(exp(x - m)) -> outer_words[1] = 1/s
+//   Final: out = held * inv_s (no second exp() in HeldRow!)
+// ===========================================================================
+
+#[derive(CubeType, CubeLaunch)]
+struct SoftmaxArg {
+    x: &'static [f32],
+    out: &'static mut [f32],
+    lines_per_row: usize,
+}
+
+struct SoftmaxProgram;
+
+#[cube]
+impl ComposeProgram for SoftmaxProgram {
+    type Arg = SoftmaxArg;
+    type Held = VectorHeldFamily<f32>;
+
+    fn empty_held<N: Size>(_arg: &Self::Arg) -> Vector<f32, N> {
+        Vector::new(0.0f32)
+    }
+
+    fn eval_barrier_held<Acc: Numeric, N: Size>(
+        arg: &Self::Arg,
+        row: usize,
+        line: usize,
+        held: &mut Vector<f32, N>,
+        outer_words: &Sequence<u32>,
+        reduced_inputs: &mut Sequence<Vector<Acc, N>>,
+        #[comptime] barrier: usize,
+    ) {
+        if comptime!(barrier == 0usize) {
+            let idx = row * arg.lines_per_row + line;
+            let x = arg.x.as_vectorized().with_vector_size::<N>()[idx];
+            *held = x;
+            reduced_inputs.push(Vector::<Acc, N>::cast_from(x));
+        } else {
+            let m = f32::reinterpret(*outer_words.index(0usize));
+            let e = Vector::exp(*held - Vector::<f32, N>::new(m));
+            // Dead-slot reuse: x dies here, e lives into eval_final_held in the same slot.
+            *held = e;
+            reduced_inputs.push(Vector::<Acc, N>::cast_from(e));
+        }
+    }
+
+    fn eval_barrier_streaming<Acc: Numeric, N: Size>(
+        arg: &Self::Arg,
+        row: usize,
+        line: usize,
+        outer_words: &Sequence<u32>,
+        reduced_inputs: &mut Sequence<Vector<Acc, N>>,
+        #[comptime] barrier: usize,
+    ) {
+        let idx = row * arg.lines_per_row + line;
+        let x = arg.x.as_vectorized().with_vector_size::<N>()[idx];
+        if comptime!(barrier == 0usize) {
+            reduced_inputs.push(Vector::<Acc, N>::cast_from(x));
+        } else {
+            let m = f32::reinterpret(*outer_words.index(0usize));
+            let e = Vector::exp(x - Vector::<f32, N>::new(m));
+            reduced_inputs.push(Vector::<Acc, N>::cast_from(e));
+        }
+    }
+
+    fn eval_outer<Acc: Numeric>(
+        _arg: &mut Self::Arg,
+        _row: usize,
+        reduced_results: &Sequence<Acc>,
+        outer_words: &mut Sequence<u32>,
+        #[comptime] barrier: usize,
+    ) {
+        let r = f32::cast_from(*reduced_results.index(0usize));
+        if comptime!(barrier == 0usize) {
+            *outer_words.index_mut(0usize) = u32::reinterpret(r);
+        } else {
+            *outer_words.index_mut(1usize) = u32::reinterpret(1.0f32 / r);
+        }
+    }
+
+    fn eval_final_held<N: Size>(
+        arg: &mut Self::Arg,
+        row: usize,
+        line: usize,
+        held: &Vector<f32, N>,
+        outer_words: &Sequence<u32>,
+    ) {
+        let inv_s = f32::reinterpret(*outer_words.index(1usize));
+        let idx = row * arg.lines_per_row + line;
+        arg.out.as_vectorized_mut().with_vector_size_mut::<N>()[idx] =
+            *held * Vector::<f32, N>::new(inv_s);
+    }
+
+    fn eval_final_streaming<N: Size>(
+        arg: &mut Self::Arg,
+        row: usize,
+        line: usize,
+        outer_words: &Sequence<u32>,
+    ) {
+        let m = f32::reinterpret(*outer_words.index(0usize));
+        let inv_s = f32::reinterpret(*outer_words.index(1usize));
+        let idx = row * arg.lines_per_row + line;
+        let x = arg.x.as_vectorized().with_vector_size::<N>()[idx];
+        let e = Vector::exp(x - Vector::<f32, N>::new(m));
+        arg.out.as_vectorized_mut().with_vector_size_mut::<N>()[idx] =
+            e * Vector::<f32, N>::new(inv_s);
+    }
+}
+
+// ===========================================================================
+// Test workload 4: K = 2 Exact small-integer two-pass variance + centered out
+//   B0: sum(x) -> mean = s0 * inv_d -> outer_words[0], mean_out[row]
+//   B1: sum((x - mean)^2) -> var = s1 * inv_d -> outer_words[1], var_out[row]
+//   Final: out[row, col] = (x - mean) + var
+// ===========================================================================
+
+#[derive(CubeType, CubeLaunch)]
+struct TwoPassVarArg {
+    x: &'static [f32],
+    mean_out: &'static mut [f32],
+    var_out: &'static mut [f32],
+    out: &'static mut [f32],
+    lines_per_row: usize,
+    inv_d: f32,
+}
+
+struct TwoPassVarProgram;
+
+#[cube]
+impl ComposeProgram for TwoPassVarProgram {
+    type Arg = TwoPassVarArg;
+    type Held = VectorHeldFamily<f32>;
+
+    fn empty_held<N: Size>(_arg: &Self::Arg) -> Vector<f32, N> {
+        Vector::new(0.0f32)
+    }
+
+    fn eval_barrier_held<Acc: Numeric, N: Size>(
+        arg: &Self::Arg,
+        row: usize,
+        line: usize,
+        held: &mut Vector<f32, N>,
+        outer_words: &Sequence<u32>,
+        reduced_inputs: &mut Sequence<Vector<Acc, N>>,
+        #[comptime] barrier: usize,
+    ) {
+        if comptime!(barrier == 0usize) {
+            let idx = row * arg.lines_per_row + line;
+            let x = arg.x.as_vectorized().with_vector_size::<N>()[idx];
+            *held = x;
+            reduced_inputs.push(Vector::<Acc, N>::cast_from(x));
+        } else {
+            let mean = f32::reinterpret(*outer_words.index(0usize));
+            let d = *held - Vector::<f32, N>::new(mean);
+            *held = d;
+            reduced_inputs.push(Vector::<Acc, N>::cast_from(d * d));
+        }
+    }
+
+    fn eval_barrier_streaming<Acc: Numeric, N: Size>(
+        arg: &Self::Arg,
+        row: usize,
+        line: usize,
+        outer_words: &Sequence<u32>,
+        reduced_inputs: &mut Sequence<Vector<Acc, N>>,
+        #[comptime] barrier: usize,
+    ) {
+        let idx = row * arg.lines_per_row + line;
+        let x = arg.x.as_vectorized().with_vector_size::<N>()[idx];
+        if comptime!(barrier == 0usize) {
+            reduced_inputs.push(Vector::<Acc, N>::cast_from(x));
+        } else {
+            let mean = f32::reinterpret(*outer_words.index(0usize));
+            let d = x - Vector::<f32, N>::new(mean);
+            reduced_inputs.push(Vector::<Acc, N>::cast_from(d * d));
+        }
+    }
+
+    fn eval_outer<Acc: Numeric>(
+        arg: &mut Self::Arg,
+        row: usize,
+        reduced_results: &Sequence<Acc>,
+        outer_words: &mut Sequence<u32>,
+        #[comptime] barrier: usize,
+    ) {
+        let val = f32::cast_from(*reduced_results.index(0usize)) * arg.inv_d;
+        if comptime!(barrier == 0usize) {
+            arg.mean_out[row] = val;
+            *outer_words.index_mut(0usize) = u32::reinterpret(val);
+        } else {
+            arg.var_out[row] = val;
+            *outer_words.index_mut(1usize) = u32::reinterpret(val);
+        }
+    }
+
+    fn eval_final_held<N: Size>(
+        arg: &mut Self::Arg,
+        row: usize,
+        line: usize,
+        held: &Vector<f32, N>,
+        outer_words: &Sequence<u32>,
+    ) {
+        let var = f32::reinterpret(*outer_words.index(1usize));
+        let idx = row * arg.lines_per_row + line;
+        arg.out.as_vectorized_mut().with_vector_size_mut::<N>()[idx] =
+            *held + Vector::<f32, N>::new(var);
+    }
+
+    fn eval_final_streaming<N: Size>(
+        arg: &mut Self::Arg,
+        row: usize,
+        line: usize,
+        outer_words: &Sequence<u32>,
+    ) {
+        let mean = f32::reinterpret(*outer_words.index(0usize));
+        let var = f32::reinterpret(*outer_words.index(1usize));
+        let idx = row * arg.lines_per_row + line;
+        let x = arg.x.as_vectorized().with_vector_size::<N>()[idx];
+        arg.out.as_vectorized_mut().with_vector_size_mut::<N>()[idx] =
+            (x - Vector::<f32, N>::new(mean)) + Vector::<f32, N>::new(var);
+    }
+}
+
+// ===========================================================================
+// Test workload 5: K = 1, M = 2 Parallel [Min, Max] + NaN propagation
+// ===========================================================================
+
+#[derive(CubeType, CubeLaunch)]
+struct MinMaxArg {
+    x: &'static [f32],
+    min_out: &'static mut [f32],
+    max_out: &'static mut [f32],
+    out: &'static mut [f32],
+    lines_per_row: usize,
+}
+
+struct MinMaxProgram;
+
+#[cube]
+impl ComposeProgram for MinMaxProgram {
+    type Arg = MinMaxArg;
+    type Held = VectorHeldFamily<f32>;
+
+    fn empty_held<N: Size>(_arg: &Self::Arg) -> Vector<f32, N> {
+        Vector::new(0.0f32)
+    }
+
+    fn eval_barrier_held<Acc: Numeric, N: Size>(
+        arg: &Self::Arg,
+        row: usize,
+        line: usize,
+        held: &mut Vector<f32, N>,
+        _outer_words: &Sequence<u32>,
+        reduced_inputs: &mut Sequence<Vector<Acc, N>>,
+        #[comptime] _barrier: usize,
+    ) {
+        let idx = row * arg.lines_per_row + line;
+        let x = arg.x.as_vectorized().with_vector_size::<N>()[idx];
+        *held = x;
+        let v = Vector::<Acc, N>::cast_from(x);
+        reduced_inputs.push(v);
+        reduced_inputs.push(v);
+    }
+
+    fn eval_barrier_streaming<Acc: Numeric, N: Size>(
+        arg: &Self::Arg,
+        row: usize,
+        line: usize,
+        _outer_words: &Sequence<u32>,
+        reduced_inputs: &mut Sequence<Vector<Acc, N>>,
+        #[comptime] _barrier: usize,
+    ) {
+        let idx = row * arg.lines_per_row + line;
+        let x = arg.x.as_vectorized().with_vector_size::<N>()[idx];
+        let v = Vector::<Acc, N>::cast_from(x);
+        reduced_inputs.push(v);
+        reduced_inputs.push(v);
+    }
+
+    fn eval_outer<Acc: Numeric>(
+        arg: &mut Self::Arg,
+        row: usize,
+        reduced_results: &Sequence<Acc>,
+        outer_words: &mut Sequence<u32>,
+        #[comptime] _barrier: usize,
+    ) {
+        let lo = f32::cast_from(*reduced_results.index(0usize));
+        let hi = f32::cast_from(*reduced_results.index(1usize));
+        arg.min_out[row] = lo;
+        arg.max_out[row] = hi;
+        *outer_words.index_mut(0usize) = u32::reinterpret(lo);
+        *outer_words.index_mut(1usize) = u32::reinterpret(hi - lo + 1.0f32);
+    }
+
+    fn eval_final_held<N: Size>(
+        arg: &mut Self::Arg,
+        row: usize,
+        line: usize,
+        held: &Vector<f32, N>,
+        outer_words: &Sequence<u32>,
+    ) {
+        let lo = f32::reinterpret(*outer_words.index(0usize));
+        let denom = f32::reinterpret(*outer_words.index(1usize));
+        let idx = row * arg.lines_per_row + line;
+        arg.out.as_vectorized_mut().with_vector_size_mut::<N>()[idx] =
+            (*held - Vector::<f32, N>::new(lo)) / Vector::<f32, N>::new(denom);
+    }
+
+    fn eval_final_streaming<N: Size>(
+        arg: &mut Self::Arg,
+        row: usize,
+        line: usize,
+        outer_words: &Sequence<u32>,
+    ) {
+        let lo = f32::reinterpret(*outer_words.index(0usize));
+        let denom = f32::reinterpret(*outer_words.index(1usize));
+        let idx = row * arg.lines_per_row + line;
+        let x = arg.x.as_vectorized().with_vector_size::<N>()[idx];
+        arg.out.as_vectorized_mut().with_vector_size_mut::<N>()[idx] =
+            (x - Vector::<f32, N>::new(lo)) / Vector::<f32, N>::new(denom);
+    }
+}
+
+// ===========================================================================
+// Test workload 6: K = 2 Outer-only LogSumExp (has_final_element_stage = false)
+//   B0: Max(x) -> outer_words[0] = m
+//   B1: Sum(exp(x - m)) -> PerOuter(1) reads outer_words[0], stores m + ln(s)
+// ===========================================================================
+
+#[derive(CubeType, CubeLaunch)]
+struct LogSumExpArg {
+    x: &'static [f32],
+    out: &'static mut [f32],
+    lines_per_row: usize,
+}
+
+struct LogSumExpProgram;
+
+#[cube]
+impl ComposeProgram for LogSumExpProgram {
+    type Arg = LogSumExpArg;
+    type Held = VectorHeldFamily<f32>;
+
+    fn empty_held<N: Size>(_arg: &Self::Arg) -> Vector<f32, N> {
+        Vector::new(0.0f32)
+    }
+
+    fn eval_barrier_held<Acc: Numeric, N: Size>(
+        arg: &Self::Arg,
+        row: usize,
+        line: usize,
+        held: &mut Vector<f32, N>,
+        outer_words: &Sequence<u32>,
+        reduced_inputs: &mut Sequence<Vector<Acc, N>>,
+        #[comptime] barrier: usize,
+    ) {
+        if comptime!(barrier == 0usize) {
+            let idx = row * arg.lines_per_row + line;
+            let x = arg.x.as_vectorized().with_vector_size::<N>()[idx];
+            *held = x;
+            reduced_inputs.push(Vector::<Acc, N>::cast_from(x));
+        } else {
+            let m = f32::reinterpret(*outer_words.index(0usize));
+            let e = Vector::exp(*held - Vector::<f32, N>::new(m));
+            reduced_inputs.push(Vector::<Acc, N>::cast_from(e));
+        }
+    }
+
+    fn eval_barrier_streaming<Acc: Numeric, N: Size>(
+        arg: &Self::Arg,
+        row: usize,
+        line: usize,
+        outer_words: &Sequence<u32>,
+        reduced_inputs: &mut Sequence<Vector<Acc, N>>,
+        #[comptime] barrier: usize,
+    ) {
+        let idx = row * arg.lines_per_row + line;
+        let x = arg.x.as_vectorized().with_vector_size::<N>()[idx];
+        if comptime!(barrier == 0usize) {
+            reduced_inputs.push(Vector::<Acc, N>::cast_from(x));
+        } else {
+            let m = f32::reinterpret(*outer_words.index(0usize));
+            let e = Vector::exp(x - Vector::<f32, N>::new(m));
+            reduced_inputs.push(Vector::<Acc, N>::cast_from(e));
+        }
+    }
+
+    fn eval_outer<Acc: Numeric>(
+        arg: &mut Self::Arg,
+        row: usize,
+        reduced_results: &Sequence<Acc>,
+        outer_words: &mut Sequence<u32>,
+        #[comptime] barrier: usize,
+    ) {
+        let r = f32::cast_from(*reduced_results.index(0usize));
+        if comptime!(barrier == 0usize) {
+            *outer_words.index_mut(0usize) = u32::reinterpret(r);
+        } else {
+            let m = f32::reinterpret(*outer_words.index(0usize));
+            arg.out[row] = m + f32::ln(r);
+        }
+    }
+
+    fn eval_final_held<N: Size>(
+        _arg: &mut Self::Arg,
+        _row: usize,
+        _line: usize,
+        _held: &Vector<f32, N>,
+        _outer_words: &Sequence<u32>,
+    ) {
+    }
+
+    fn eval_final_streaming<N: Size>(
+        _arg: &mut Self::Arg,
+        _row: usize,
+        _line: usize,
+        _outer_words: &Sequence<u32>,
+    ) {
     }
 }
 
@@ -303,31 +687,16 @@ fn run_row_center_candidate(
     let total_elems = rows * cols;
 
     candidate
-        .launch::<RowCenterStage0, RowCenterOuter, RowCenterStage1>(
-            client,
-            &problem,
-            |prep: &ComposePrepared| {
-                let lines = problem.lines_per_row(prep.lane_count());
-                RowCenterStage0ArgLaunch::new(
-                    unsafe { BufferArg::from_raw_parts(x_gpu.handle.clone(), total_elems) },
-                    lines,
-                )
-            },
-            |_prep| {
-                RowCenterOuterArgLaunch::new(
-                    unsafe { BufferArg::from_raw_parts(mean_gpu.handle.clone(), rows) },
-                    inv_d,
-                )
-            },
-            |prep| {
-                let lines = problem.lines_per_row(prep.lane_count());
-                RowCenterStage1ArgLaunch::new(
-                    BufferArg::alias(0, total_elems),
-                    unsafe { BufferArg::from_raw_parts(out_gpu.handle.clone(), total_elems) },
-                    lines,
-                )
-            },
-        )
+        .launch::<RowCenterProgram>(client, &problem, |prep: &ComposePrepared| {
+            let lines = problem.lines_per_row(prep.lane_count());
+            RowCenterArgLaunch::new(
+                unsafe { BufferArg::from_raw_parts(x_gpu.handle.clone(), total_elems) },
+                unsafe { BufferArg::from_raw_parts(mean_gpu.handle.clone(), rows) },
+                unsafe { BufferArg::from_raw_parts(out_gpu.handle.clone(), total_elems) },
+                lines,
+                inv_d,
+            )
+        })
         .unwrap_or_else(|e| {
             panic!(
                 "launch {} on ({rows}, {cols}) failed: {e}",
@@ -411,35 +780,18 @@ fn run_rms_dx_candidate(
     let total_elems = rows * cols;
 
     candidate
-        .launch::<RmsDxStage0, RmsDxOuter, RmsDxStage1>(
-            client,
-            &problem,
-            |prep| {
-                let lines = problem.lines_per_row(prep.lane_count());
-                RmsDxStage0ArgLaunch::new(
-                    unsafe { BufferArg::from_raw_parts(dy_gpu.handle.clone(), total_elems) },
-                    unsafe { BufferArg::from_raw_parts(w_gpu.handle.clone(), cols) },
-                    unsafe { BufferArg::from_raw_parts(x_gpu.handle.clone(), total_elems) },
-                    lines,
-                )
-            },
-            |_prep| {
-                RmsDxOuterArgLaunch::new(
-                    unsafe { BufferArg::from_raw_parts(rstd_gpu.handle.clone(), rows) },
-                    inv_d,
-                )
-            },
-            |prep| {
-                let lines = problem.lines_per_row(prep.lane_count());
-                RmsDxStage1ArgLaunch::new(
-                    BufferArg::alias(0, total_elems),
-                    BufferArg::alias(1, cols),
-                    BufferArg::alias(2, total_elems),
-                    unsafe { BufferArg::from_raw_parts(dx_gpu.handle.clone(), total_elems) },
-                    lines,
-                )
-            },
-        )
+        .launch::<RmsDxProgram>(client, &problem, |prep| {
+            let lines = problem.lines_per_row(prep.lane_count());
+            RmsDxArgLaunch::new(
+                unsafe { BufferArg::from_raw_parts(dy_gpu.handle.clone(), total_elems) },
+                unsafe { BufferArg::from_raw_parts(w_gpu.handle.clone(), cols) },
+                unsafe { BufferArg::from_raw_parts(x_gpu.handle.clone(), total_elems) },
+                unsafe { BufferArg::from_raw_parts(rstd_gpu.handle.clone(), rows) },
+                unsafe { BufferArg::from_raw_parts(dx_gpu.handle.clone(), total_elems) },
+                lines,
+                inv_d,
+            )
+        })
         .unwrap_or_else(|e| {
             panic!(
                 "launch {} on ({rows}, {cols}) failed: {e}",
@@ -480,7 +832,7 @@ fn run_rms_dx_candidate(
 }
 
 // ===========================================================================
-// GPU correctness & uneven-extent bounds tests (Task 1.2)
+// Milestone 1 K = 1 regression tests (all 4 topologies, HeldRow + Streaming)
 // ===========================================================================
 
 #[test]
@@ -490,7 +842,6 @@ fn compose_exact_small_integers_all_applicable_candidates() {
     let candidates = ComposeCandidate::list(&hw);
     assert!(!candidates.is_empty());
 
-    // Exact integer inputs where every summation order is exact in f32 (power-of-two D=64).
     let rows = 33usize;
     let cols = 64usize;
     let data: Vec<f32> = (0..rows * cols)
@@ -526,8 +877,6 @@ fn compose_exact_small_integers_all_applicable_candidates() {
 #[test]
 fn compose_halving_group_reduce_runs_exact_on_gpu() {
     let client = cubecl::test_device().client();
-    // Strip plane features from Hardware so CubeGroups prepares GroupReduce::Halving,
-    // verifying the portable shared-memory halving path on real GPU hardware.
     let no_plane_hw = devices::lacking_every_feature(Hardware::from_client(&client));
     let candidates = ComposeCandidate::list(&no_plane_hw);
     let rows = 19usize;
@@ -622,7 +971,689 @@ fn compose_uneven_and_long_extents_row_center_and_rms_dx() {
 }
 
 // ===========================================================================
-// Host-side candidate enumeration, prepared_group, estimates, & selection rule (Task 1.3)
+// Milestone 2A GPU tests (Task 2.1 + 2.3: K = 2, M = 2, Max/Min NaN,
+// dead-slot reuse, outer-only across ALL 4 topologies + Halving, HeldRow + Streaming)
+// ===========================================================================
+
+#[test]
+fn compose_k2_softmax_dead_slot_reuse_on_gpu() {
+    let client = cubecl::test_device().client();
+    let hw = Hardware::from_client(&client);
+    let candidates = ComposeCandidate::list(&hw);
+    let no_plane_hw = devices::lacking_every_feature(hw.clone());
+    let halving_cands: Vec<ComposeCandidate> = ComposeCandidate::list(&no_plane_hw)
+        .into_iter()
+        .filter(|c| {
+            c.name() == "cube-groups-held units=16" || c.name() == "cube-groups-streaming units=16"
+        })
+        .collect();
+
+    let spec = ComposeSpec {
+        barriers: vec![
+            BarrierSpec::with_outer_slice(vec![ReduceItemSpec::scalar(ReduceOperation::Max)], 0, 1),
+            BarrierSpec::with_outer_slice(vec![ReduceItemSpec::scalar(ReduceOperation::Sum)], 1, 1),
+        ],
+        total_outer_live_words: 2,
+        has_final_element_stage: true,
+    };
+    let retention = RetentionSummary {
+        held_slots: vec![HeldSlotSpec { elem: F32 }],
+        peak_held_bytes_per_elem: 4,
+        held_read_bytes_per_elem: 4,
+        streaming_read_bytes_per_elem: 12,
+        write_bytes_per_elem: 4,
+        streaming_recompute_ops_per_elem: 4,
+    };
+
+    // Short-medium shape (rows=17, cols=64) exercises all 4 topologies + Halving in Held & Streaming;
+    // uneven shape (rows=5, cols=773) exercises tail guards across topologies.
+    for &(rows, cols, check_all_families) in &[(17usize, 64usize, true), (5, 773, false)] {
+        let data: Vec<f32> = (0..rows * cols)
+            .map(|i| (((i * 13 + 5) % 29) as f32 - 14.0) * 0.25)
+            .collect();
+        let problem = ComposeRoutineProblem::dense_composed(
+            &[rows, cols],
+            1,
+            spec.clone(),
+            F32,
+            F32,
+            retention.clone(),
+        );
+        let canary = -77777.5f32;
+        let pad = 64usize;
+
+        let mut ran_families: Vec<String> = Vec::new();
+        let all_cands: Vec<&ComposeCandidate> =
+            candidates.iter().chain(halving_cands.iter()).collect();
+        for cand in all_cands {
+            if cand.try_prepare_problem(&problem).is_err() {
+                continue;
+            }
+            let name = cand.name();
+            let mut out_init = vec![canary; rows * cols + pad];
+            for v in &mut out_init[..rows * cols] {
+                *v = 0.0;
+            }
+            let x_gpu = upload_f32(&client, &data);
+            let out_gpu = upload_f32(&client, &out_init);
+            let total = rows * cols;
+            cand.launch::<SoftmaxProgram>(&client, &problem, |prep| {
+                let lines = problem.lines_per_row(prep.lane_count());
+                SoftmaxArgLaunch::new(
+                    unsafe { BufferArg::from_raw_parts(x_gpu.handle.clone(), total) },
+                    unsafe { BufferArg::from_raw_parts(out_gpu.handle.clone(), total) },
+                    lines,
+                )
+            })
+            .unwrap_or_else(|e| panic!("{name} softmax ({rows}x{cols}) launch failed: {e}"));
+
+            let got = read_f32(&client, &out_gpu);
+            for &v in &got[total..] {
+                assert_eq!(v, canary, "{name} corrupted canary");
+            }
+            for r in 0..rows {
+                let row = &data[r * cols..(r + 1) * cols];
+                let m = row
+                    .iter()
+                    .copied()
+                    .fold(f64::NEG_INFINITY, |a, b| a.max(b as f64));
+                let exps: Vec<f64> = row.iter().map(|&v| ((v as f64) - m).exp()).collect();
+                let s: f64 = exps.iter().sum();
+                for c in 0..cols {
+                    let want = exps[c] / s;
+                    let err = (got[r * cols + c] as f64 - want).abs();
+                    assert!(
+                        err <= 1e-6,
+                        "{name} softmax ({rows}x{cols}) [{r},{c}]: got {} want {want} err {err}",
+                        got[r * cols + c]
+                    );
+                }
+            }
+            ran_families.push(name.to_string());
+        }
+        if check_all_families {
+            for prefix in [
+                "unit-held",
+                "unit-streaming",
+                "cube-groups-held",
+                "cube-groups-streaming",
+                "plane-held",
+                "plane-streaming",
+                "cube-held",
+                "cube-streaming",
+            ] {
+                assert!(
+                    ran_families.iter().any(|n| n.starts_with(prefix)),
+                    "missing {prefix} in softmax ({rows}x{cols}); ran: {ran_families:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn compose_k2_exact_small_integers_on_gpu() {
+    let client = cubecl::test_device().client();
+    let hw = Hardware::from_client(&client);
+    let candidates = ComposeCandidate::list(&hw);
+    let no_plane_hw = devices::lacking_every_feature(hw.clone());
+    let halving_cands: Vec<ComposeCandidate> = ComposeCandidate::list(&no_plane_hw)
+        .into_iter()
+        .filter(|c| {
+            c.name() == "cube-groups-held units=16" || c.name() == "cube-groups-streaming units=16"
+        })
+        .collect();
+
+    let rows = 19usize;
+    let cols = 64usize;
+    // Small integers in [-3, 3]: mean (div by 64) and (x - mean)^2 sum are exact in f32!
+    let data: Vec<f32> = (0..rows * cols)
+        .map(|i| (((i * 7 + 3) % 7) as i32 - 3) as f32)
+        .collect();
+    let spec = ComposeSpec {
+        barriers: vec![
+            BarrierSpec::with_outer_slice(vec![ReduceItemSpec::scalar(ReduceOperation::Sum)], 0, 1),
+            BarrierSpec::with_outer_slice(vec![ReduceItemSpec::scalar(ReduceOperation::Sum)], 1, 1),
+        ],
+        total_outer_live_words: 2,
+        has_final_element_stage: true,
+    };
+    let retention = RetentionSummary::simple(F32, 4, 4, 4);
+    let problem =
+        ComposeRoutineProblem::dense_composed(&[rows, cols], 1, spec, F32, F32, retention);
+
+    let mut ran: Vec<String> = Vec::new();
+    for cand in candidates.iter().chain(halving_cands.iter()) {
+        if cand.try_prepare_problem(&problem).is_err() {
+            continue;
+        }
+        let name = cand.name();
+        let x_gpu = upload_f32(&client, &data);
+        let mean_gpu = upload_f32(&client, &vec![0.0f32; rows]);
+        let var_gpu = upload_f32(&client, &vec![0.0f32; rows]);
+        let out_gpu = upload_f32(&client, &vec![0.0f32; rows * cols]);
+        let total = rows * cols;
+        cand.launch::<TwoPassVarProgram>(&client, &problem, |prep| {
+            let lines = problem.lines_per_row(prep.lane_count());
+            TwoPassVarArgLaunch::new(
+                unsafe { BufferArg::from_raw_parts(x_gpu.handle.clone(), total) },
+                unsafe { BufferArg::from_raw_parts(mean_gpu.handle.clone(), rows) },
+                unsafe { BufferArg::from_raw_parts(var_gpu.handle.clone(), rows) },
+                unsafe { BufferArg::from_raw_parts(out_gpu.handle.clone(), total) },
+                lines,
+                1.0f32 / cols as f32,
+            )
+        })
+        .unwrap();
+
+        let mean_got = read_f32(&client, &mean_gpu);
+        let var_got = read_f32(&client, &var_gpu);
+        let out_got = read_f32(&client, &out_gpu);
+        for r in 0..rows {
+            let row = &data[r * cols..(r + 1) * cols];
+            let m: f64 = row.iter().map(|&v| v as f64).sum::<f64>() / cols as f64;
+            let v: f64 = row
+                .iter()
+                .map(|&x| (x as f64 - m) * (x as f64 - m))
+                .sum::<f64>()
+                / cols as f64;
+            assert_eq!(mean_got[r] as f64, m, "{name} row {r} exact mean");
+            assert_eq!(var_got[r] as f64, v, "{name} row {r} exact var");
+            for c in 0..cols {
+                let want = (row[c] as f64 - m) + v;
+                assert_eq!(out_got[r * cols + c] as f64, want, "{name} [{r},{c}] exact");
+            }
+        }
+        ran.push(name.to_string());
+    }
+    for prefix in [
+        "unit-held",
+        "unit-streaming",
+        "cube-groups-held",
+        "cube-groups-streaming",
+        "plane-held",
+        "plane-streaming",
+        "cube-held",
+        "cube-streaming",
+    ] {
+        assert!(
+            ran.iter().any(|n| n.starts_with(prefix)),
+            "missing {prefix}; ran: {ran:?}"
+        );
+    }
+}
+
+#[test]
+fn compose_parallel_m2_minmax_and_nan_propagation_on_gpu() {
+    let client = cubecl::test_device().client();
+    let hw = Hardware::from_client(&client);
+    let candidates = ComposeCandidate::list(&hw);
+    let no_plane_hw = devices::lacking_every_feature(hw.clone());
+    let halving_cands: Vec<ComposeCandidate> = ComposeCandidate::list(&no_plane_hw)
+        .into_iter()
+        .filter(|c| {
+            c.name() == "cube-groups-held units=16" || c.name() == "cube-groups-streaming units=16"
+        })
+        .collect();
+
+    // Test BOTH cols = 48 (vectorized N = 4 + unit-held within 64-reg budget across all 4
+    // topologies & Halving) and cols = 131 (uneven scalar tail)!
+    for &(rows, cols, expect_unit_held) in &[(8usize, 48usize, true), (8, 131, false)] {
+        let mut data: Vec<f32> = (0..rows * cols)
+            .map(|i| (((i * 11 + 2) % 19) as f32) - 9.0)
+            .collect();
+        // Row 1: single NaN must propagate to both Min and Max!
+        data[cols + (cols / 2 + 1)] = f32::NAN;
+        // Row 2: -inf and +inf
+        data[2 * cols + 5] = f32::NEG_INFINITY;
+        data[2 * cols + cols - 3] = f32::INFINITY;
+        // Row 3: all -inf (must stay -inf under Max, never replaced by finite min!)
+        for c in 0..cols {
+            data[3 * cols + c] = f32::NEG_INFINITY;
+        }
+
+        let spec = ComposeSpec {
+            barriers: vec![BarrierSpec::with_outer_slice(
+                vec![
+                    ReduceItemSpec::scalar(ReduceOperation::Min),
+                    ReduceItemSpec::scalar(ReduceOperation::Max),
+                ],
+                0,
+                2,
+            )],
+            total_outer_live_words: 2,
+            has_final_element_stage: true,
+        };
+        let retention = RetentionSummary::simple(F32, 4, 4, 4);
+        let problem =
+            ComposeRoutineProblem::dense_composed(&[rows, cols], 1, spec, F32, F32, retention);
+
+        let mut ran: Vec<String> = Vec::new();
+        for cand in candidates.iter().chain(halving_cands.iter()) {
+            if cand.try_prepare_problem(&problem).is_err() {
+                continue;
+            }
+            let name = cand.name();
+            let x_gpu = upload_f32(&client, &data);
+            let min_gpu = upload_f32(&client, &vec![0.0f32; rows]);
+            let max_gpu = upload_f32(&client, &vec![0.0f32; rows]);
+            let out_gpu = upload_f32(&client, &vec![0.0f32; rows * cols]);
+            let total = rows * cols;
+            cand.launch::<MinMaxProgram>(&client, &problem, |prep| {
+                let lines = problem.lines_per_row(prep.lane_count());
+                MinMaxArgLaunch::new(
+                    unsafe { BufferArg::from_raw_parts(x_gpu.handle.clone(), total) },
+                    unsafe { BufferArg::from_raw_parts(min_gpu.handle.clone(), rows) },
+                    unsafe { BufferArg::from_raw_parts(max_gpu.handle.clone(), rows) },
+                    unsafe { BufferArg::from_raw_parts(out_gpu.handle.clone(), total) },
+                    lines,
+                )
+            })
+            .unwrap();
+
+            let mins = read_f32(&client, &min_gpu);
+            let maxs = read_f32(&client, &max_gpu);
+            let outs = read_f32(&client, &out_gpu);
+
+            // Row 1: NaN propagated
+            assert!(
+                mins[1].is_nan(),
+                "{name} ({cols}) Min dropped NaN: {}",
+                mins[1]
+            );
+            assert!(
+                maxs[1].is_nan(),
+                "{name} ({cols}) Max dropped NaN: {}",
+                maxs[1]
+            );
+            // Row 2: -inf / +inf
+            assert!(
+                mins[2].is_infinite() && mins[2].is_sign_negative(),
+                "{name}"
+            );
+            assert!(
+                maxs[2].is_infinite() && maxs[2].is_sign_positive(),
+                "{name}"
+            );
+            // Row 3: all -inf stays -inf under Max
+            assert!(
+                maxs[3].is_infinite() && maxs[3].is_sign_negative(),
+                "{name}"
+            );
+            assert!(
+                mins[3].is_infinite() && mins[3].is_sign_negative(),
+                "{name}"
+            );
+            // Finite rows (0, 4..8): exact min, max, and normalized output
+            for r in [0, 4, 5, 6, 7] {
+                let row = &data[r * cols..(r + 1) * cols];
+                let lo = row.iter().copied().fold(f32::INFINITY, f32::min);
+                let hi = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                assert_eq!(mins[r], lo, "{name} ({cols}) row {r} min");
+                assert_eq!(maxs[r], hi, "{name} ({cols}) row {r} max");
+                for c in 0..cols {
+                    let want = (row[c] - lo) / (hi - lo + 1.0);
+                    assert!(
+                        (outs[r * cols + c] - want).abs() <= 1e-6,
+                        "{name} [{r},{c}]"
+                    );
+                }
+            }
+            ran.push(name.to_string());
+        }
+        let mut expected_prefixes = vec![
+            "unit-streaming",
+            "cube-groups-held",
+            "cube-groups-streaming",
+            "plane-held",
+            "plane-streaming",
+            "cube-held",
+            "cube-streaming",
+        ];
+        if expect_unit_held {
+            expected_prefixes.push("unit-held");
+        }
+        for prefix in expected_prefixes {
+            assert!(
+                ran.iter().any(|n| n.starts_with(prefix)),
+                "missing {prefix} at cols={cols}; ran: {ran:?}"
+            );
+        }
+    }
+}
+
+// ===========================================================================
+// Test workload 7: K = 2 varying M = [2, 1] with Mean + Prod -> Sum (outer-only)
+//   B0: item 0 = Mean(x), item 1 = Prod(1 + x * 0.01) -> outer_words[0..2]
+//   B1: item 0 = Sum((x - mean) * prod) -> outer_out[row]
+// ===========================================================================
+
+#[derive(CubeType, CubeLaunch)]
+struct MeanProdArg {
+    x: &'static [f32],
+    out: &'static mut [f32],
+    lines_per_row: usize,
+}
+
+struct MeanProdProgram;
+
+#[cube]
+impl ComposeProgram for MeanProdProgram {
+    type Arg = MeanProdArg;
+    type Held = VectorHeldFamily<f32>;
+
+    fn empty_held<N: Size>(_arg: &Self::Arg) -> Vector<f32, N> {
+        Vector::<f32, N>::new(0.0f32)
+    }
+
+    fn eval_barrier_held<Acc: Numeric, N: Size>(
+        arg: &Self::Arg,
+        row: usize,
+        line: usize,
+        held: &mut Vector<f32, N>,
+        outer_words: &Sequence<u32>,
+        reduced_inputs: &mut Sequence<Vector<Acc, N>>,
+        #[comptime] barrier: usize,
+    ) {
+        if comptime!(barrier == 0usize) {
+            let idx = row * arg.lines_per_row + line;
+            let x = arg.x.as_vectorized().with_vector_size::<N>()[idx];
+            *held = x;
+            let p = Vector::<f32, N>::new(1.0f32) + x * Vector::<f32, N>::new(0.01f32);
+            reduced_inputs.push(Vector::<Acc, N>::cast_from(x));
+            reduced_inputs.push(Vector::<Acc, N>::cast_from(p));
+        } else {
+            let m = f32::reinterpret(*outer_words.index(0usize));
+            let pr = f32::reinterpret(*outer_words.index(1usize));
+            let val = (*held - Vector::<f32, N>::new(m)) * Vector::<f32, N>::new(pr);
+            reduced_inputs.push(Vector::<Acc, N>::cast_from(val));
+        }
+    }
+
+    fn eval_barrier_streaming<Acc: Numeric, N: Size>(
+        arg: &Self::Arg,
+        row: usize,
+        line: usize,
+        outer_words: &Sequence<u32>,
+        reduced_inputs: &mut Sequence<Vector<Acc, N>>,
+        #[comptime] barrier: usize,
+    ) {
+        let idx = row * arg.lines_per_row + line;
+        let x = arg.x.as_vectorized().with_vector_size::<N>()[idx];
+        if comptime!(barrier == 0usize) {
+            let p = Vector::<f32, N>::new(1.0f32) + x * Vector::<f32, N>::new(0.01f32);
+            reduced_inputs.push(Vector::<Acc, N>::cast_from(x));
+            reduced_inputs.push(Vector::<Acc, N>::cast_from(p));
+        } else {
+            let m = f32::reinterpret(*outer_words.index(0usize));
+            let pr = f32::reinterpret(*outer_words.index(1usize));
+            let val = (x - Vector::<f32, N>::new(m)) * Vector::<f32, N>::new(pr);
+            reduced_inputs.push(Vector::<Acc, N>::cast_from(val));
+        }
+    }
+
+    fn eval_outer<Acc: Numeric>(
+        arg: &mut Self::Arg,
+        row: usize,
+        reduced_results: &Sequence<Acc>,
+        outer_words: &mut Sequence<u32>,
+        #[comptime] barrier: usize,
+    ) {
+        if comptime!(barrier == 0usize) {
+            let mean = f32::cast_from(*reduced_results.index(0usize));
+            let prod = f32::cast_from(*reduced_results.index(1usize));
+            *outer_words.index_mut(0usize) = u32::reinterpret(mean);
+            *outer_words.index_mut(1usize) = u32::reinterpret(prod);
+        } else {
+            let s = f32::cast_from(*reduced_results.index(0usize));
+            let prod = f32::reinterpret(*outer_words.index(1usize));
+            arg.out[row] = s + prod;
+        }
+    }
+
+    fn eval_final_held<N: Size>(
+        _arg: &mut Self::Arg,
+        _row: usize,
+        _line: usize,
+        _held: &Vector<f32, N>,
+        _outer_words: &Sequence<u32>,
+    ) {
+    }
+
+    fn eval_final_streaming<N: Size>(
+        _arg: &mut Self::Arg,
+        _row: usize,
+        _line: usize,
+        _outer_words: &Sequence<u32>,
+    ) {
+    }
+}
+
+#[test]
+fn compose_mean_prod_and_varying_mk_across_barriers_on_gpu() {
+    let client = cubecl::test_device().client();
+    let hw = Hardware::from_client(&client);
+    let candidates = ComposeCandidate::list(&hw);
+    let no_plane_hw = devices::lacking_every_feature(hw.clone());
+    let halving_cands: Vec<ComposeCandidate> = ComposeCandidate::list(&no_plane_hw)
+        .into_iter()
+        .filter(|c| {
+            c.name() == "cube-groups-held units=16" || c.name() == "cube-groups-streaming units=16"
+        })
+        .collect();
+
+    let rows = 13usize;
+    let cols = 48usize;
+    let data: Vec<f32> = (0..rows * cols)
+        .map(|i| (((i * 7 + 1) % 9) as f32 - 4.0) * 0.25)
+        .collect();
+    let spec = ComposeSpec {
+        barriers: vec![
+            BarrierSpec::with_outer_slice(
+                vec![
+                    ReduceItemSpec::scalar(ReduceOperation::Mean),
+                    ReduceItemSpec::scalar(ReduceOperation::Prod),
+                ],
+                0,
+                2,
+            ),
+            BarrierSpec::with_outer_slice(vec![ReduceItemSpec::scalar(ReduceOperation::Sum)], 2, 0),
+        ],
+        total_outer_live_words: 2,
+        has_final_element_stage: false,
+    };
+    let retention = RetentionSummary {
+        held_slots: vec![HeldSlotSpec { elem: F32 }],
+        peak_held_bytes_per_elem: 4,
+        held_read_bytes_per_elem: 4,
+        streaming_read_bytes_per_elem: 8,
+        write_bytes_per_elem: 0,
+        streaming_recompute_ops_per_elem: 0,
+    };
+    let problem =
+        ComposeRoutineProblem::dense_composed(&[rows, cols], 1, spec, F32, F32, retention);
+
+    // Also verify invalid scalar arity is declined cleanly by `prepare_setting`.
+    let bad_spec = ComposeSpec {
+        barriers: vec![BarrierSpec::new(
+            vec![ReduceItemSpec {
+                kind: cubek_microkernel::compose::ReduceItemKind::Scalar(ReduceOperation::Sum),
+                input_arity: 1,
+                result_arity: 0,
+            }],
+            0,
+        )],
+        total_outer_live_words: 0,
+        has_final_element_stage: false,
+    };
+    let bad_prob = ComposeRoutineProblem::dense_composed(
+        &[rows, cols],
+        1,
+        bad_spec,
+        F32,
+        F32,
+        RetentionSummary::simple(F32, 0, 4, 0),
+    );
+    assert!(
+        candidates
+            .iter()
+            .all(|c| c.try_prepare_problem(&bad_prob).is_err())
+    );
+
+    let mut ran: Vec<String> = Vec::new();
+    for cand in candidates.iter().chain(halving_cands.iter()) {
+        if cand.try_prepare_problem(&problem).is_err() {
+            continue;
+        }
+        let name = cand.name();
+        let x_gpu = upload_f32(&client, &data);
+        let out_gpu = upload_f32(&client, &vec![0.0f32; rows]);
+        cand.launch::<MeanProdProgram>(&client, &problem, |prep| {
+            let lines = problem.lines_per_row(prep.lane_count());
+            MeanProdArgLaunch::new(
+                unsafe { BufferArg::from_raw_parts(x_gpu.handle.clone(), rows * cols) },
+                unsafe { BufferArg::from_raw_parts(out_gpu.handle.clone(), rows) },
+                lines,
+            )
+        })
+        .unwrap();
+
+        let got = read_f32(&client, &out_gpu);
+        for r in 0..rows {
+            let row = &data[r * cols..(r + 1) * cols];
+            let mean: f64 = row.iter().map(|&v| v as f64).sum::<f64>() / cols as f64;
+            let prod: f64 = row.iter().map(|&v| 1.0 + (v as f64) * 0.01).product();
+            let s: f64 = row.iter().map(|&v| ((v as f64) - mean) * prod).sum();
+            let want = s + prod;
+            assert!(
+                (got[r] as f64 - want).abs() <= 1e-4,
+                "{name} mean_prod row {r}: got {} want {want}",
+                got[r]
+            );
+        }
+        ran.push(name.to_string());
+    }
+    for prefix in [
+        "unit-held",
+        "unit-streaming",
+        "cube-groups-held",
+        "cube-groups-streaming",
+        "plane-held",
+        "plane-streaming",
+        "cube-held",
+        "cube-streaming",
+    ] {
+        assert!(
+            ran.iter().any(|n| n.starts_with(prefix)),
+            "missing {prefix} in mean_prod; ran: {ran:?}"
+        );
+    }
+}
+
+#[test]
+fn compose_k2_outer_only_logsumexp_on_gpu() {
+    let client = cubecl::test_device().client();
+    let hw = Hardware::from_client(&client);
+    let candidates = ComposeCandidate::list(&hw);
+    let no_plane_hw = devices::lacking_every_feature(hw.clone());
+    let halving_cands: Vec<ComposeCandidate> = ComposeCandidate::list(&no_plane_hw)
+        .into_iter()
+        .filter(|c| {
+            c.name() == "cube-groups-held units=16" || c.name() == "cube-groups-streaming units=16"
+        })
+        .collect();
+
+    let rows = 21usize;
+    let cols = 64usize;
+    let data: Vec<f32> = (0..rows * cols)
+        .map(|i| (((i * 17 + 1) % 31) as f32 - 15.0) * 0.2)
+        .collect();
+    let spec = ComposeSpec {
+        barriers: vec![
+            BarrierSpec::with_outer_slice(vec![ReduceItemSpec::scalar(ReduceOperation::Max)], 0, 1),
+            BarrierSpec::with_outer_slice(vec![ReduceItemSpec::scalar(ReduceOperation::Sum)], 1, 0),
+        ],
+        total_outer_live_words: 1,
+        has_final_element_stage: false,
+    };
+    let retention = RetentionSummary {
+        held_slots: vec![HeldSlotSpec { elem: F32 }],
+        peak_held_bytes_per_elem: 4,
+        held_read_bytes_per_elem: 4,
+        streaming_read_bytes_per_elem: 8,
+        write_bytes_per_elem: 0,
+        streaming_recompute_ops_per_elem: 0,
+    };
+    let problem =
+        ComposeRoutineProblem::dense_composed(&[rows, cols], 1, spec, F32, F32, retention);
+
+    let canary = -55555.25f32;
+    let pad = 32usize;
+    let mut ran: Vec<String> = Vec::new();
+    for cand in candidates.iter().chain(halving_cands.iter()) {
+        if cand.try_prepare_problem(&problem).is_err() {
+            continue;
+        }
+        let name = cand.name();
+        let mut out_init = vec![canary; rows + pad];
+        for v in &mut out_init[..rows] {
+            *v = 0.0;
+        }
+        let x_gpu = upload_f32(&client, &data);
+        let out_gpu = upload_f32(&client, &out_init);
+        cand.launch::<LogSumExpProgram>(&client, &problem, |prep| {
+            let lines = problem.lines_per_row(prep.lane_count());
+            LogSumExpArgLaunch::new(
+                unsafe { BufferArg::from_raw_parts(x_gpu.handle.clone(), rows * cols) },
+                unsafe { BufferArg::from_raw_parts(out_gpu.handle.clone(), rows) },
+                lines,
+            )
+        })
+        .unwrap();
+
+        let got = read_f32(&client, &out_gpu);
+        for &v in &got[rows..] {
+            assert_eq!(v, canary, "{name} outer-only corrupted canary");
+        }
+        for r in 0..rows {
+            let row = &data[r * cols..(r + 1) * cols];
+            let m = row
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, |a, b| a.max(b as f64));
+            let want = m + row
+                .iter()
+                .map(|&v| ((v as f64) - m).exp())
+                .sum::<f64>()
+                .ln();
+            let err = (got[r] as f64 - want).abs();
+            assert!(
+                err <= 1e-5,
+                "{name} logsumexp row {r}: got {} want {want} err {err}",
+                got[r]
+            );
+        }
+        ran.push(name.to_string());
+    }
+    for prefix in [
+        "unit-held",
+        "unit-streaming",
+        "cube-groups-held",
+        "cube-groups-streaming",
+        "plane-held",
+        "plane-streaming",
+        "cube-held",
+        "cube-streaming",
+    ] {
+        assert!(
+            ran.iter().any(|n| n.starts_with(prefix)),
+            "missing {prefix}; ran: {ran:?}"
+        );
+    }
+}
+
+// ===========================================================================
+// Host-side candidate enumeration, prepared_group, estimates, & selection rule
 // ===========================================================================
 
 #[test]
@@ -731,7 +1762,7 @@ fn compose_prepared_group_dedup_estimates_and_declines() {
         "different accumulator dtypes must not share a prepared_group"
     );
 
-    // D = 1 rows never vectorize across adjacent rows (regression for ElemAlignment unit-axis skip).
+    // D = 1 rows never vectorize across adjacent rows.
     let d1 = ComposeRoutineProblem::dense(&[128, 1], 1, ReduceOperation::Sum, F32, F32, 4, 1);
     assert_eq!(d1.vector_size(&hw), 1);
     let d1_col = ComposeRoutineProblem::stated(
@@ -781,28 +1812,86 @@ fn compose_select_by_rule_always_returns_listed_candidate_across_devices() {
         (512, 32768, 8),
     ];
 
+    let specs = [
+        ComposeSpec::single_scalar(ReduceOperation::Sum, 1, true),
+        ComposeSpec {
+            barriers: vec![
+                BarrierSpec::with_outer_slice(
+                    vec![ReduceItemSpec::scalar(ReduceOperation::Max)],
+                    0,
+                    1,
+                ),
+                BarrierSpec::with_outer_slice(
+                    vec![ReduceItemSpec::scalar(ReduceOperation::Sum)],
+                    1,
+                    1,
+                ),
+            ],
+            total_outer_live_words: 2,
+            has_final_element_stage: true,
+        },
+        ComposeSpec {
+            barriers: vec![BarrierSpec::with_outer_slice(
+                vec![
+                    ReduceItemSpec::scalar(ReduceOperation::Min),
+                    ReduceItemSpec::scalar(ReduceOperation::Max),
+                ],
+                0,
+                2,
+            )],
+            total_outer_live_words: 2,
+            has_final_element_stage: true,
+        },
+        ComposeSpec {
+            barriers: vec![
+                BarrierSpec::with_outer_slice(
+                    vec![
+                        ReduceItemSpec::scalar(ReduceOperation::Sum),
+                        ReduceItemSpec::scalar(ReduceOperation::Sum),
+                    ],
+                    0,
+                    2,
+                ),
+                BarrierSpec::with_outer_slice(
+                    vec![ReduceItemSpec::scalar(ReduceOperation::Sum)],
+                    2,
+                    0,
+                ),
+            ],
+            total_outer_live_words: 2,
+            has_final_element_stage: false,
+        },
+    ];
+
     for hw in &hw_list {
         let listed = ComposeCandidate::list(hw);
         let names: Vec<&str> = listed.iter().map(ComposeCandidate::name).collect();
         for &(rows, cols, live_bytes) in shapes {
-            let prob = ComposeRoutineProblem::dense(
-                &[rows, cols],
-                1,
-                ReduceOperation::Sum,
-                F32,
-                F32,
-                live_bytes,
-                1,
-            );
-            let sel = ComposeCandidate::select_by_rule(hw, &prob)
-                .unwrap_or_else(|| panic!("no candidate selected for ({rows}, {cols})"));
-            assert!(
-                names.contains(&sel.as_str()),
-                "select_by_rule returned unlisted candidate {sel:?}; listed: {names:?}"
-            );
-            let cand = listed.iter().find(|c| c.name() == sel).unwrap();
-            cand.try_prepare_problem(&prob)
-                .unwrap_or_else(|e| panic!("selected {sel} declined ({rows}, {cols}): {e}"));
+            for spec in &specs {
+                let retention = RetentionSummary::simple(
+                    F32,
+                    live_bytes,
+                    4,
+                    if spec.has_final_element_stage { 4 } else { 0 },
+                );
+                let prob = ComposeRoutineProblem::dense_composed(
+                    &[rows, cols],
+                    1,
+                    spec.clone(),
+                    F32,
+                    F32,
+                    retention,
+                );
+                let sel = ComposeCandidate::select_by_rule(hw, &prob)
+                    .unwrap_or_else(|| panic!("no candidate selected for ({rows}, {cols})"));
+                assert!(
+                    names.contains(&sel.as_str()),
+                    "select_by_rule returned unlisted candidate {sel:?}; listed: {names:?}"
+                );
+                let cand = listed.iter().find(|c| c.name() == sel).unwrap();
+                cand.try_prepare_problem(&prob)
+                    .unwrap_or_else(|e| panic!("selected {sel} declined ({rows}, {cols}): {e}"));
+            }
         }
     }
 }
@@ -813,7 +1902,6 @@ fn compose_d1_and_max_abs_on_gpu() {
     let hw = Hardware::from_client(&client);
     let candidates = ComposeCandidate::list(&hw);
 
-    // D = 1 with canary padding: verifies vector_size == 1 and zero cross-row / OOB corruption.
     let rows = 33usize;
     let cols = 1usize;
     let data: Vec<f32> = (0..rows).map(|r| (r as f32) * 0.5 - 8.0).collect();
@@ -826,13 +1914,12 @@ fn compose_d1_and_max_abs_on_gpu() {
         }
     }
 
-    // MaxAbs verifies operation.read_map() is applied in both HeldRow and Streaming.
     let cols_abs = 64usize;
     let data_abs: Vec<f32> = (0..rows * cols_abs)
         .map(|i| {
             let v = ((i % cols_abs) as f32) + 1.0;
             if i % cols_abs == cols_abs - 1 {
-                -(v * 2.0) // largest magnitude is negative!
+                -(v * 2.0)
             } else {
                 v
             }
@@ -863,31 +1950,16 @@ fn compose_d1_and_max_abs_on_gpu() {
         let out_gpu = upload_f32(&client, &vec![0.0f32; rows * cols_abs]);
         let max_gpu = upload_f32(&client, &vec![0.0f32; rows]);
         let total = rows * cols_abs;
-        c.launch::<RowCenterStage0, RowCenterOuter, RowCenterStage1>(
-            &client,
-            &prob_abs,
-            |prep| {
-                let lines = prob_abs.lines_per_row(prep.lane_count());
-                RowCenterStage0ArgLaunch::new(
-                    unsafe { BufferArg::from_raw_parts(x_gpu.handle.clone(), total) },
-                    lines,
-                )
-            },
-            |_prep| {
-                RowCenterOuterArgLaunch::new(
-                    unsafe { BufferArg::from_raw_parts(max_gpu.handle.clone(), rows) },
-                    1.0f32, // inv_d = 1 -> stores raw MaxAbs
-                )
-            },
-            |prep| {
-                let lines = prob_abs.lines_per_row(prep.lane_count());
-                RowCenterStage1ArgLaunch::new(
-                    BufferArg::alias(0, total),
-                    unsafe { BufferArg::from_raw_parts(out_gpu.handle.clone(), total) },
-                    lines,
-                )
-            },
-        )
+        c.launch::<RowCenterProgram>(&client, &prob_abs, |prep| {
+            let lines = prob_abs.lines_per_row(prep.lane_count());
+            RowCenterArgLaunch::new(
+                unsafe { BufferArg::from_raw_parts(x_gpu.handle.clone(), total) },
+                unsafe { BufferArg::from_raw_parts(max_gpu.handle.clone(), rows) },
+                unsafe { BufferArg::from_raw_parts(out_gpu.handle.clone(), total) },
+                lines,
+                1.0f32,
+            )
+        })
         .unwrap();
         let max_got = read_f32(&client, &max_gpu);
         let expected_max = (cols_abs as f32) * 2.0;

@@ -62,17 +62,19 @@ impl ComposeHeldShape {
         )
     }
 
-    /// Like [`Self::fit`], taking the cube's total `units_per_cube` (for `__launch_bounds__`
-    /// register-ceiling scaling) and `storage_bytes` (for unpacked sub-word register pressure
-    /// when `storage_bytes < 4`).
-    pub fn fit_with_storage(
+    /// Like [`Self::fit_for_compose`], taking an explicit per-element 32-bit register count
+    /// (`held_regs_per_elem`, e.g. from [`RetentionSummary::held_regs_per_elem`]) so heterogeneous
+    /// held slot lists (`[bf16, f32]`, `[bf16, bf16]`, etc.) are budgeted accurately.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fit_for_regs(
         hw: &Hardware,
         lines_per_row: usize,
         units: usize,
         units_per_cube: usize,
         vector_width: usize,
-        live_bytes_per_elem: usize,
-        storage_bytes: usize,
+        held_regs_per_elem: usize,
+        max_items_per_barrier: usize,
+        total_outer_live_words: usize,
     ) -> Option<Self> {
         if lines_per_row == 0 || units == 0 {
             return None;
@@ -86,16 +88,69 @@ impl ComposeHeldShape {
             units,
             exact_multiple: lines_per_row.is_multiple_of(units),
         };
-        if !shape.fits_registers_with_storage(
+        if !shape.fits_registers_for_regs(
             hw,
             units_per_cube,
             vector_width,
-            live_bytes_per_elem,
-            storage_bytes,
+            held_regs_per_elem,
+            max_items_per_barrier,
+            total_outer_live_words,
         ) {
             return None;
         }
         Some(shape)
+    }
+
+    /// Like [`Self::fit_with_storage`], also accounting for extra accumulator registers when
+    /// `max_items_per_barrier > 1` and broadcast outer words (`total_outer_live_words`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn fit_for_compose(
+        hw: &Hardware,
+        lines_per_row: usize,
+        units: usize,
+        units_per_cube: usize,
+        vector_width: usize,
+        live_bytes_per_elem: usize,
+        storage_bytes: usize,
+        max_items_per_barrier: usize,
+        total_outer_live_words: usize,
+    ) -> Option<Self> {
+        let regs_per_elem = live_bytes_per_elem.div_ceil(storage_bytes.clamp(1, 4));
+        Self::fit_for_regs(
+            hw,
+            lines_per_row,
+            units,
+            units_per_cube,
+            vector_width,
+            regs_per_elem,
+            max_items_per_barrier,
+            total_outer_live_words,
+        )
+    }
+
+    /// Like [`Self::fit`], taking the cube's total `units_per_cube` (for `__launch_bounds__`
+    /// register-ceiling scaling) and `storage_bytes` (for unpacked sub-word register pressure
+    /// when `storage_bytes < 4`).
+    pub fn fit_with_storage(
+        hw: &Hardware,
+        lines_per_row: usize,
+        units: usize,
+        units_per_cube: usize,
+        vector_width: usize,
+        live_bytes_per_elem: usize,
+        storage_bytes: usize,
+    ) -> Option<Self> {
+        Self::fit_for_compose(
+            hw,
+            lines_per_row,
+            units,
+            units_per_cube,
+            vector_width,
+            live_bytes_per_elem,
+            storage_bytes,
+            1,
+            0,
+        )
     }
 
     /// Estimated 32-bit registers consumed per unit by the retained live slots (assuming 32-bit
@@ -131,19 +186,33 @@ impl ComposeHeldShape {
         self.fits_registers_with_storage(hw, self.units, vector_width, live_bytes_per_elem, 4)
     }
 
-    /// Whether the held live slots fit within the conservative non-spilling register budget,
-    /// accounting for `units_per_cube` (`__launch_bounds__` ceiling) and unpacked sub-word
-    /// storage (`storage_bytes < 4`).
-    pub fn fits_registers_with_storage(
+    /// Whether `held_regs_per_elem` held slots plus parallel-accumulator and outer-broadcast
+    /// overhead fit within the conservative non-spilling register budget.
+    pub fn fits_registers_for_regs(
         &self,
         hw: &Hardware,
         units_per_cube: usize,
         vector_width: usize,
-        live_bytes_per_elem: usize,
-        storage_bytes: usize,
+        held_regs_per_elem: usize,
+        max_items_per_barrier: usize,
+        total_outer_live_words: usize,
     ) -> bool {
-        let held =
-            self.held_registers_with_storage(vector_width, live_bytes_per_elem, storage_bytes);
+        let held = u32::try_from(
+            self.lines_per_unit
+                .saturating_mul(vector_width)
+                .saturating_mul(held_regs_per_elem),
+        )
+        .unwrap_or(u32::MAX);
+        let accs_per_item = if self.lines_per_unit <= 1 {
+            1u32
+        } else if self.lines_per_unit <= 3 {
+            2u32
+        } else {
+            4u32
+        };
+        let extra_acc = max_items_per_barrier.saturating_sub(1) as u32 * accs_per_item;
+        let extra_outer = total_outer_live_words.saturating_sub(2) as u32;
+        let total = held.saturating_add(extra_acc).saturating_add(extra_outer);
         let cube_cap = Self::max_held_registers_for_cube(units_per_cube);
         let hw_cap = match hw.properties.hardware.vector_register_count {
             Some(vregs) => {
@@ -155,7 +224,53 @@ impl ComposeHeldShape {
             }
             None => cube_cap,
         };
-        held <= hw_cap
+        total <= hw_cap
+    }
+
+    /// Whether the held live slots plus parallel-accumulator and outer-broadcast overhead fit
+    /// within the conservative non-spilling register budget.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fits_registers_for_compose(
+        &self,
+        hw: &Hardware,
+        units_per_cube: usize,
+        vector_width: usize,
+        live_bytes_per_elem: usize,
+        storage_bytes: usize,
+        max_items_per_barrier: usize,
+        total_outer_live_words: usize,
+    ) -> bool {
+        let regs_per_elem = live_bytes_per_elem.div_ceil(storage_bytes.clamp(1, 4));
+        self.fits_registers_for_regs(
+            hw,
+            units_per_cube,
+            vector_width,
+            regs_per_elem,
+            max_items_per_barrier,
+            total_outer_live_words,
+        )
+    }
+
+    /// Whether the held live slots fit within the conservative non-spilling register budget,
+    /// accounting for `units_per_cube` (`__launch_bounds__` ceiling) and unpacked sub-word
+    /// storage (`storage_bytes < 4`).
+    pub fn fits_registers_with_storage(
+        &self,
+        hw: &Hardware,
+        units_per_cube: usize,
+        vector_width: usize,
+        live_bytes_per_elem: usize,
+        storage_bytes: usize,
+    ) -> bool {
+        self.fits_registers_for_compose(
+            hw,
+            units_per_cube,
+            vector_width,
+            live_bytes_per_elem,
+            storage_bytes,
+            1,
+            0,
+        )
     }
 
     /// Estimated [`UnitWork`] for one unit holding `live_bytes_per_elem` bytes per element at
@@ -205,9 +320,15 @@ impl<T: CubeType> HeldRow<T> {
         self.slots.push(value);
     }
 
-    /// Reads retained slot `i` (`0..lines_per_unit`) by reference during Pass 2's unrolled walk.
+    /// Reads retained slot `i` (`0..lines_per_unit`) by reference during consumer/final walks.
     pub fn get(&self, #[comptime] index: usize) -> &T {
         self.slots.index(index)
+    }
+
+    /// Mutably borrows retained slot `i` (`0..lines_per_unit`) so intermediate barriers can read
+    /// prior values and overwrite dead slots in-place without extra registers.
+    pub fn get_mut(&mut self, #[comptime] index: usize) -> &mut T {
+        self.slots.index_mut(index)
     }
 }
 

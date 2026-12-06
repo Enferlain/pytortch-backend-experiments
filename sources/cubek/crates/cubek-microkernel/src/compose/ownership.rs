@@ -1,22 +1,24 @@
 //! Balanced cooperative row-ownership microkernels for composed reductions.
 //!
 //! Covers all four ownership topologies (`Unit`, `CubeGroups`, `Plane`, `Cube`) in both
-//! register-held (`HeldRow`) and re-read (`Streaming`) execution modes:
+//! register-held (`HeldRow`, with in-place cross-barrier dead-slot reuse) and re-read
+//! (`Streaming`) execution modes over the barrier-indexed [`ComposeProgram`] contract.
 //!
 //! - In-unit accumulation uses balanced multi-accumulator / pairwise trees (4-way in `HeldRow`
-//!   and `N == 1` streaming, pairwise oct-tree in `UnitStreaming`, 2-way in vectorized streaming).
+//!   and `N == 1` or `M_k >= 2` streaming, pairwise oct-tree in `UnitStreaming`, 2-way vector in
+//!   `M_k == 1, N > 1` streaming).
 //! - Cross-unit reduction folds vector lanes via pairwise [`Monoid::reduce`] and reduces across
 //!   units with scalar warp-shuffle trees (`Carrier::across` over `UnitShare::Plane` /
-//!   `UnitShare::Group`) and balanced plane-0 warp-shuffle trees (matching `across_planes_scalar`
-//!   in `reduce/cube/strided.rs`).
-//! - `OuterStage` runs once on the row leader and broadcasts `outer_live_words` 32-bit words
-//!   convergently via warp shuffle (`Plane` / sub-plane `CubeGroups`) or shared memory (`Cube` /
-//!   halving `CubeGroups`).
+//!   `UnitShare::Group`) and balanced plane-0 warp-shuffle trees (sharing one `Shared<[Acc]>`
+//!   slab and one `sync_cube()` across all `M_k` parallel items in a barrier).
+//! - `eval_outer` runs once on the row leader per barrier and broadcasts `outer_live_words`
+//!   32-bit words into the persistent `outer_words: Sequence<u32>`.
 
 use crate::compose::{
-    ComposeHeldShape, ComposeOuterStage, ComposeStage0, ComposeStage1, HeldRow, Stage0Output,
+    BarrierSpec, ComposeHeldShape, ComposeProgram, ComposeSpec, HeldLineFamily, HeldRow,
+    RetentionSummary,
 };
-use crate::reduce::{Accumulable, ReduceOperation, read_mapped};
+use crate::reduce::{ReduceOperation, read_mapped};
 use cubecl::ir::ElemType;
 use cubecl::tile::space::UnitShare;
 use cubecl::tile::{Carrier, Monoid};
@@ -24,18 +26,16 @@ use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_std::Hardware;
 
 /// Work item shared by composed-reduction microkernels and routines.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ComposeWorkItem {
-    /// Reduction operation performed at the barrier (`Sum`, `Mean`, `Prod`, `Max`, `Min`, ...).
-    pub operation: ReduceOperation,
-    /// Accumulator element type (`f32` for Milestone 1 float sums).
+    /// Complete barrier/item/broadcast specification (`K >= 1`, `M_k >= 1`).
+    pub spec: ComposeSpec,
+    /// Cross-barrier liveness and retention/reload summary.
+    pub retention: RetentionSummary,
+    /// Accumulator element type (`f32` for Milestone 2A float reductions).
     pub accumulator: ElemType,
     /// Primary full-domain storage element type (governs vector width ceiling and demand bytes).
     pub storage: ElemType,
-    /// Total bytes per element across all `ElementLive` slots retained by `HeldRow` (0 if none).
-    pub live_bytes_per_elem: usize,
-    /// Number of 32-bit words broadcast from `OuterStage` to `Stage1` per row.
-    pub outer_live_words: usize,
 }
 
 /// How a [`CubeGroups`](crate::compose::CubeGroupsComposeConfig) row-group reduces its partials
@@ -60,16 +60,32 @@ impl GroupReduce {
         }
     }
 
-    /// Bytes of shared memory per group required for reduction partials and `outer_live` broadcast.
+    /// Bytes of shared memory per group required for reduction partials and `outer_live` broadcast
+    /// (single-item convenience form).
     pub fn shared_bytes_per_group(
         &self,
         units: usize,
         acc_bytes: usize,
         outer_live_words: usize,
     ) -> usize {
+        self.shared_bytes_per_group_for_items(units, 1, acc_bytes, outer_live_words)
+    }
+
+    /// Bytes of shared memory per group for `max_result_arity` parallel result scalars and
+    /// `max_broadcast_words` outer broadcast words.
+    pub fn shared_bytes_per_group_for_items(
+        &self,
+        units: usize,
+        max_result_arity: usize,
+        acc_bytes: usize,
+        max_broadcast_words: usize,
+    ) -> usize {
         match self {
             Self::Shuffles => 0,
-            Self::Halving => units * acc_bytes + outer_live_words.max(1) * size_of::<u32>(),
+            Self::Halving => {
+                units * max_result_arity.max(1) * acc_bytes
+                    + max_broadcast_words.max(1) * size_of::<u32>()
+            }
         }
     }
 }
@@ -88,284 +104,442 @@ fn finalize_reduced<Acc: Numeric>(
     }
 }
 
-/// Allocates a compile-time [`Sequence<u32>`] of `outer_live_words` zero-initialized mutable words.
+/// Allocates a compile-time [`Sequence<u32>`] of `total_outer_live_words` zero-initialized words.
 #[cube]
-fn init_outer_words(#[comptime] outer_live_words: usize) -> Sequence<u32> {
+fn init_outer_words(#[comptime] total_outer_live_words: usize) -> Sequence<u32> {
     let mut words = Sequence::<u32>::new();
     #[unroll]
-    for _ in 0..comptime!(outer_live_words) {
+    for _ in 0usize..comptime!(total_outer_live_words) {
         words.push(0u32);
     }
     words
 }
 
-/// Balanced Pass-1 accumulation + `HeldRow` capture over `shape.lines_per_unit` strided lines.
-///
-/// Folds each line's vector lanes via [`Monoid::reduce`] inside the active guard and accumulates
-/// across lines using 1, 2, or 4 interleaved scalar accumulators combined pairwise. Folding inside
-/// the guard eliminates vector phis across `if row_active` / tail checks (allowing NVRTC to
-/// contract `(x0*x0 + x1*x1)` into `FFMA` even on 1–3 line rows) and cuts Pass-1 accumulator
-/// registers from `4 * N` to at most `4`.
+/// Allocates a compile-time [`Sequence<Acc>`] initialized to each item's monoid identity.
 #[cube]
-#[allow(clippy::type_complexity)]
-fn held_pass1<Acc: Numeric, N: Size, S0: ComposeStage0>(
-    stage0: &S0::Arg,
+fn init_barrier_accs<Acc: Numeric>(#[comptime] barrier_spec: BarrierSpec) -> Sequence<Acc> {
+    let mut accs = Sequence::<Acc>::new();
+    let m_items = comptime!(barrier_spec.items.len());
+    #[unroll]
+    for m in 0usize..m_items {
+        let op = comptime!(
+            barrier_spec.items[m]
+                .scalar_operation()
+                .expect("Milestone 2A supports scalar reduction items")
+        );
+        let monoid = comptime!(op.monoid());
+        accs.push(Monoid::identity::<Acc>(monoid));
+    }
+    accs
+}
+
+/// Allocates a [`HeldRow`] pre-populated with `lines_per_unit` neutral slots so `let mut held = ...`
+/// materializes mutable register places for every line before Barrier 0.
+#[cube]
+fn init_held_row<N: Size, P: ComposeProgram>(
+    arg: &P::Arg,
+    #[comptime] lines_per_unit: usize,
+) -> HeldRow<<P::Held as HeldLineFamily>::Line<N>> {
+    let mut held = HeldRow::<<P::Held as HeldLineFamily>::Line<N>>::new();
+    #[unroll]
+    for _ in 0usize..lines_per_unit {
+        held.push(P::empty_held::<N>(arg));
+    }
+    held
+}
+
+/// Balanced Pass-1 accumulation + in-place `HeldRow` capture/update for Barrier `barrier` over
+/// `shape.lines_per_unit` strided lines (`row_active` runtime guard).
+#[cube]
+fn held_pass_barrier<Acc: Numeric, N: Size, P: ComposeProgram>(
+    arg: &P::Arg,
     row: usize,
     unit: usize,
     lines_per_row: usize,
     row_active: bool,
+    held: &mut HeldRow<<P::Held as HeldLineFamily>::Line<N>>,
+    outer_words: &Sequence<u32>,
     #[comptime] shape: ComposeHeldShape,
-    #[comptime] operation: ReduceOperation,
-) -> (
-    Acc,
-    HeldRow<<S0::Held as crate::compose::HeldLineFamily>::Line<N>>,
-) {
-    let monoid = comptime!(operation.monoid());
-    let read_map = comptime!(operation.read_map());
-    let mut held = HeldRow::<<S0::Held as crate::compose::HeldLineFamily>::Line<N>>::new();
-    let id = Monoid::identity::<Acc>(monoid);
+    #[comptime] barrier_spec: BarrierSpec,
+    #[comptime] barrier: usize,
+) -> Sequence<Acc> {
     let n_lines = comptime!(shape.lines_per_unit);
     let units = comptime!(shape.units);
+    let m_items = comptime!(barrier_spec.items.len());
 
     if comptime!(n_lines <= 1) {
-        let mut acc = id;
-        let mut slot = S0::empty_held::<N>(stage0);
+        let mut acc0 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
         let run = if comptime!(shape.exact_multiple) {
             row_active
         } else {
             row_active && unit < lines_per_row
         };
         if run {
-            let out: Stage0Output<Acc, N, _> = S0::eval_held::<Acc, N>(stage0, row, unit);
-            let mapped = read_mapped::<Acc, N>(out.reduced, read_map);
-            acc = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
-            slot = out.held;
+            let mut inputs = Sequence::<Vector<Acc, N>>::new();
+            P::eval_barrier_held::<Acc, N>(
+                arg,
+                row,
+                unit,
+                held.get_mut(0usize),
+                outer_words,
+                &mut inputs,
+                barrier,
+            );
+            #[unroll]
+            for m in 0..m_items {
+                let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
+                let mapped = read_mapped::<Acc, N>(*inputs.index(m), comptime!(op.read_map()));
+                *acc0.index_mut(m) =
+                    Monoid::reduce::<Acc, N>(mapped, N::value(), comptime!(op.monoid()));
+            }
         }
-        held.push(slot);
-        (acc, held)
+        acc0
     } else if comptime!(n_lines <= 3) {
-        let mut acc0 = id;
-        let mut acc1 = id;
+        let mut acc0 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
+        let mut acc1 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
         #[unroll]
         for i in 0..n_lines {
             let line = unit + i * units;
-            let mut slot = S0::empty_held::<N>(stage0);
             let run = if comptime!(shape.exact_multiple) {
                 row_active
             } else {
                 row_active && line < lines_per_row
             };
             if run {
-                let out: Stage0Output<Acc, N, _> = S0::eval_held::<Acc, N>(stage0, row, line);
-                let mapped = read_mapped::<Acc, N>(out.reduced, read_map);
-                let v = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
-                if comptime!(i == 0) {
-                    acc0 = v;
-                } else if comptime!(i == 1) {
-                    acc1 = v;
-                } else {
-                    acc0 = monoid.combine::<Acc>(acc0, v);
+                let mut inputs = Sequence::<Vector<Acc, N>>::new();
+                P::eval_barrier_held::<Acc, N>(
+                    arg,
+                    row,
+                    line,
+                    held.get_mut(i),
+                    outer_words,
+                    &mut inputs,
+                    barrier,
+                );
+                #[unroll]
+                for m in 0..m_items {
+                    let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
+                    let monoid = comptime!(op.monoid());
+                    let mapped = read_mapped::<Acc, N>(*inputs.index(m), comptime!(op.read_map()));
+                    let v = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
+                    if comptime!(i == 0) {
+                        *acc0.index_mut(m) = v;
+                    } else if comptime!(i == 1) {
+                        *acc1.index_mut(m) = v;
+                    } else {
+                        let cur = *acc0.index(m);
+                        *acc0.index_mut(m) = monoid.combine::<Acc>(cur, v);
+                    }
                 }
-                slot = out.held;
             }
-            held.push(slot);
         }
-        (monoid.combine::<Acc>(acc0, acc1), held)
+        #[unroll]
+        for m in 0..m_items {
+            let monoid = comptime!(barrier_spec.items[m].scalar_operation().unwrap().monoid());
+            let a = *acc0.index(m);
+            let b = *acc1.index(m);
+            *acc0.index_mut(m) = monoid.combine::<Acc>(a, b);
+        }
+        acc0
     } else {
-        let mut acc0 = id;
-        let mut acc1 = id;
-        let mut acc2 = id;
-        let mut acc3 = id;
+        let mut acc0 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
+        let mut acc1 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
+        let mut acc2 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
+        let mut acc3 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
         #[unroll]
         for i in 0..n_lines {
             let line = unit + i * units;
-            let mut slot = S0::empty_held::<N>(stage0);
             let run = if comptime!(shape.exact_multiple) {
                 row_active
             } else {
                 row_active && line < lines_per_row
             };
             if run {
-                let out: Stage0Output<Acc, N, _> = S0::eval_held::<Acc, N>(stage0, row, line);
-                let mapped = read_mapped::<Acc, N>(out.reduced, read_map);
-                let v = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
-                if comptime!(i == 0) {
-                    acc0 = v;
-                } else if comptime!(i == 1) {
-                    acc1 = v;
-                } else if comptime!(i == 2) {
-                    acc2 = v;
-                } else if comptime!(i == 3) {
-                    acc3 = v;
-                } else if comptime!(i % 4 == 0) {
-                    acc0 = monoid.combine::<Acc>(acc0, v);
-                } else if comptime!(i % 4 == 1) {
-                    acc1 = monoid.combine::<Acc>(acc1, v);
-                } else if comptime!(i % 4 == 2) {
-                    acc2 = monoid.combine::<Acc>(acc2, v);
-                } else {
-                    acc3 = monoid.combine::<Acc>(acc3, v);
+                let mut inputs = Sequence::<Vector<Acc, N>>::new();
+                P::eval_barrier_held::<Acc, N>(
+                    arg,
+                    row,
+                    line,
+                    held.get_mut(i),
+                    outer_words,
+                    &mut inputs,
+                    barrier,
+                );
+                #[unroll]
+                for m in 0..m_items {
+                    let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
+                    let monoid = comptime!(op.monoid());
+                    let mapped = read_mapped::<Acc, N>(*inputs.index(m), comptime!(op.read_map()));
+                    let v = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
+                    if comptime!(i == 0) {
+                        *acc0.index_mut(m) = v;
+                    } else if comptime!(i == 1) {
+                        *acc1.index_mut(m) = v;
+                    } else if comptime!(i == 2) {
+                        *acc2.index_mut(m) = v;
+                    } else if comptime!(i == 3) {
+                        *acc3.index_mut(m) = v;
+                    } else if comptime!(i % 4 == 0) {
+                        let cur = *acc0.index(m);
+                        *acc0.index_mut(m) = monoid.combine::<Acc>(cur, v);
+                    } else if comptime!(i % 4 == 1) {
+                        let cur = *acc1.index(m);
+                        *acc1.index_mut(m) = monoid.combine::<Acc>(cur, v);
+                    } else if comptime!(i % 4 == 2) {
+                        let cur = *acc2.index(m);
+                        *acc2.index_mut(m) = monoid.combine::<Acc>(cur, v);
+                    } else {
+                        let cur = *acc3.index(m);
+                        *acc3.index_mut(m) = monoid.combine::<Acc>(cur, v);
+                    }
                 }
-                slot = out.held;
             }
-            held.push(slot);
         }
-        let p0 = monoid.combine::<Acc>(acc0, acc1);
-        let p1 = monoid.combine::<Acc>(acc2, acc3);
-        (monoid.combine::<Acc>(p0, p1), held)
+        #[unroll]
+        for m in 0..m_items {
+            let monoid = comptime!(barrier_spec.items[m].scalar_operation().unwrap().monoid());
+            let p0 = monoid.combine::<Acc>(*acc0.index(m), *acc1.index(m));
+            let p1 = monoid.combine::<Acc>(*acc2.index(m), *acc3.index(m));
+            *acc0.index_mut(m) = monoid.combine::<Acc>(p0, p1);
+        }
+        acc0
     }
 }
 
-/// Branchless variant of [`held_pass1`] for single-row-per-cube kernels where `row_active` is
-/// statically guaranteed true (eliminates the `if row_active` guard and dummy `empty_held` when
-/// `exact_multiple` holds).
+/// Branchless variant of [`held_pass_barrier`] for single-row-per-cube kernels (`CubeHeld`,
+/// `UnitHeld`) where `row_active` is statically guaranteed true.
 #[cube]
-#[allow(clippy::type_complexity)]
-fn held_pass1_active<Acc: Numeric, N: Size, S0: ComposeStage0>(
-    stage0: &S0::Arg,
+#[allow(clippy::if_same_then_else)]
+fn held_pass_barrier_active<Acc: Numeric, N: Size, P: ComposeProgram>(
+    arg: &P::Arg,
     row: usize,
     unit: usize,
     lines_per_row: usize,
+    held: &mut HeldRow<<P::Held as HeldLineFamily>::Line<N>>,
+    outer_words: &Sequence<u32>,
     #[comptime] shape: ComposeHeldShape,
-    #[comptime] operation: ReduceOperation,
-) -> (
-    Acc,
-    HeldRow<<S0::Held as crate::compose::HeldLineFamily>::Line<N>>,
-) {
-    let monoid = comptime!(operation.monoid());
-    let read_map = comptime!(operation.read_map());
-    let mut held = HeldRow::<<S0::Held as crate::compose::HeldLineFamily>::Line<N>>::new();
-    let id = Monoid::identity::<Acc>(monoid);
+    #[comptime] barrier_spec: BarrierSpec,
+    #[comptime] barrier: usize,
+) -> Sequence<Acc> {
     let n_lines = comptime!(shape.lines_per_unit);
     let units = comptime!(shape.units);
+    let m_items = comptime!(barrier_spec.items.len());
 
     if comptime!(n_lines <= 1) {
-        let mut acc = id;
+        let mut acc0 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
         if comptime!(shape.exact_multiple) {
-            let out: Stage0Output<Acc, N, _> = S0::eval_held::<Acc, N>(stage0, row, unit);
-            let mapped = read_mapped::<Acc, N>(out.reduced, read_map);
-            acc = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
-            held.push(out.held);
-        } else {
-            let mut slot = S0::empty_held::<N>(stage0);
-            if unit < lines_per_row {
-                let out: Stage0Output<Acc, N, _> = S0::eval_held::<Acc, N>(stage0, row, unit);
-                let mapped = read_mapped::<Acc, N>(out.reduced, read_map);
-                acc = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
-                slot = out.held;
+            let mut inputs = Sequence::<Vector<Acc, N>>::new();
+            P::eval_barrier_held::<Acc, N>(
+                arg,
+                row,
+                unit,
+                held.get_mut(0usize),
+                outer_words,
+                &mut inputs,
+                barrier,
+            );
+            #[unroll]
+            for m in 0..m_items {
+                let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
+                let mapped = read_mapped::<Acc, N>(*inputs.index(m), comptime!(op.read_map()));
+                *acc0.index_mut(m) =
+                    Monoid::reduce::<Acc, N>(mapped, N::value(), comptime!(op.monoid()));
             }
-            held.push(slot);
+        } else if unit < lines_per_row {
+            let mut inputs = Sequence::<Vector<Acc, N>>::new();
+            P::eval_barrier_held::<Acc, N>(
+                arg,
+                row,
+                unit,
+                held.get_mut(0usize),
+                outer_words,
+                &mut inputs,
+                barrier,
+            );
+            #[unroll]
+            for m in 0..m_items {
+                let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
+                let mapped = read_mapped::<Acc, N>(*inputs.index(m), comptime!(op.read_map()));
+                *acc0.index_mut(m) =
+                    Monoid::reduce::<Acc, N>(mapped, N::value(), comptime!(op.monoid()));
+            }
         }
-        (acc, held)
+        acc0
     } else if comptime!(n_lines <= 3) {
-        let mut acc0 = id;
-        let mut acc1 = id;
+        let mut acc0 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
+        let mut acc1 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
         #[unroll]
         for i in 0..n_lines {
             let line = unit + i * units;
             if comptime!(shape.exact_multiple) {
-                let out: Stage0Output<Acc, N, _> = S0::eval_held::<Acc, N>(stage0, row, line);
-                let mapped = read_mapped::<Acc, N>(out.reduced, read_map);
-                let v = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
-                if comptime!(i == 0) {
-                    acc0 = v;
-                } else if comptime!(i == 1) {
-                    acc1 = v;
-                } else {
-                    acc0 = monoid.combine::<Acc>(acc0, v);
-                }
-                held.push(out.held);
-            } else {
-                let mut slot = S0::empty_held::<N>(stage0);
-                if line < lines_per_row {
-                    let out: Stage0Output<Acc, N, _> = S0::eval_held::<Acc, N>(stage0, row, line);
-                    let mapped = read_mapped::<Acc, N>(out.reduced, read_map);
+                let mut inputs = Sequence::<Vector<Acc, N>>::new();
+                P::eval_barrier_held::<Acc, N>(
+                    arg,
+                    row,
+                    line,
+                    held.get_mut(i),
+                    outer_words,
+                    &mut inputs,
+                    barrier,
+                );
+                #[unroll]
+                for m in 0..m_items {
+                    let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
+                    let monoid = comptime!(op.monoid());
+                    let mapped = read_mapped::<Acc, N>(*inputs.index(m), comptime!(op.read_map()));
                     let v = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
                     if comptime!(i == 0) {
-                        acc0 = v;
+                        *acc0.index_mut(m) = v;
                     } else if comptime!(i == 1) {
-                        acc1 = v;
+                        *acc1.index_mut(m) = v;
                     } else {
-                        acc0 = monoid.combine::<Acc>(acc0, v);
+                        let cur = *acc0.index(m);
+                        *acc0.index_mut(m) = monoid.combine::<Acc>(cur, v);
                     }
-                    slot = out.held;
                 }
-                held.push(slot);
+            } else if line < lines_per_row {
+                let mut inputs = Sequence::<Vector<Acc, N>>::new();
+                P::eval_barrier_held::<Acc, N>(
+                    arg,
+                    row,
+                    line,
+                    held.get_mut(i),
+                    outer_words,
+                    &mut inputs,
+                    barrier,
+                );
+                #[unroll]
+                for m in 0..m_items {
+                    let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
+                    let monoid = comptime!(op.monoid());
+                    let mapped = read_mapped::<Acc, N>(*inputs.index(m), comptime!(op.read_map()));
+                    let v = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
+                    if comptime!(i == 0) {
+                        *acc0.index_mut(m) = v;
+                    } else if comptime!(i == 1) {
+                        *acc1.index_mut(m) = v;
+                    } else {
+                        let cur = *acc0.index(m);
+                        *acc0.index_mut(m) = monoid.combine::<Acc>(cur, v);
+                    }
+                }
             }
         }
-        (monoid.combine::<Acc>(acc0, acc1), held)
+        #[unroll]
+        for m in 0..m_items {
+            let monoid = comptime!(barrier_spec.items[m].scalar_operation().unwrap().monoid());
+            let a = *acc0.index(m);
+            let b = *acc1.index(m);
+            *acc0.index_mut(m) = monoid.combine::<Acc>(a, b);
+        }
+        acc0
     } else {
-        let mut acc0 = id;
-        let mut acc1 = id;
-        let mut acc2 = id;
-        let mut acc3 = id;
+        let mut acc0 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
+        let mut acc1 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
+        let mut acc2 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
+        let mut acc3 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
         #[unroll]
         for i in 0..n_lines {
             let line = unit + i * units;
             if comptime!(shape.exact_multiple) {
-                let out: Stage0Output<Acc, N, _> = S0::eval_held::<Acc, N>(stage0, row, line);
-                let mapped = read_mapped::<Acc, N>(out.reduced, read_map);
-                let v = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
-                if comptime!(i == 0) {
-                    acc0 = v;
-                } else if comptime!(i == 1) {
-                    acc1 = v;
-                } else if comptime!(i == 2) {
-                    acc2 = v;
-                } else if comptime!(i == 3) {
-                    acc3 = v;
-                } else if comptime!(i % 4 == 0) {
-                    acc0 = monoid.combine::<Acc>(acc0, v);
-                } else if comptime!(i % 4 == 1) {
-                    acc1 = monoid.combine::<Acc>(acc1, v);
-                } else if comptime!(i % 4 == 2) {
-                    acc2 = monoid.combine::<Acc>(acc2, v);
-                } else {
-                    acc3 = monoid.combine::<Acc>(acc3, v);
-                }
-                held.push(out.held);
-            } else {
-                let mut slot = S0::empty_held::<N>(stage0);
-                if line < lines_per_row {
-                    let out: Stage0Output<Acc, N, _> = S0::eval_held::<Acc, N>(stage0, row, line);
-                    let mapped = read_mapped::<Acc, N>(out.reduced, read_map);
+                let mut inputs = Sequence::<Vector<Acc, N>>::new();
+                P::eval_barrier_held::<Acc, N>(
+                    arg,
+                    row,
+                    line,
+                    held.get_mut(i),
+                    outer_words,
+                    &mut inputs,
+                    barrier,
+                );
+                #[unroll]
+                for m in 0..m_items {
+                    let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
+                    let monoid = comptime!(op.monoid());
+                    let mapped = read_mapped::<Acc, N>(*inputs.index(m), comptime!(op.read_map()));
                     let v = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
                     if comptime!(i == 0) {
-                        acc0 = v;
+                        *acc0.index_mut(m) = v;
                     } else if comptime!(i == 1) {
-                        acc1 = v;
+                        *acc1.index_mut(m) = v;
                     } else if comptime!(i == 2) {
-                        acc2 = v;
+                        *acc2.index_mut(m) = v;
                     } else if comptime!(i == 3) {
-                        acc3 = v;
+                        *acc3.index_mut(m) = v;
                     } else if comptime!(i % 4 == 0) {
-                        acc0 = monoid.combine::<Acc>(acc0, v);
+                        let cur = *acc0.index(m);
+                        *acc0.index_mut(m) = monoid.combine::<Acc>(cur, v);
                     } else if comptime!(i % 4 == 1) {
-                        acc1 = monoid.combine::<Acc>(acc1, v);
+                        let cur = *acc1.index(m);
+                        *acc1.index_mut(m) = monoid.combine::<Acc>(cur, v);
                     } else if comptime!(i % 4 == 2) {
-                        acc2 = monoid.combine::<Acc>(acc2, v);
+                        let cur = *acc2.index(m);
+                        *acc2.index_mut(m) = monoid.combine::<Acc>(cur, v);
                     } else {
-                        acc3 = monoid.combine::<Acc>(acc3, v);
+                        let cur = *acc3.index(m);
+                        *acc3.index_mut(m) = monoid.combine::<Acc>(cur, v);
                     }
-                    slot = out.held;
                 }
-                held.push(slot);
+            } else if line < lines_per_row {
+                let mut inputs = Sequence::<Vector<Acc, N>>::new();
+                P::eval_barrier_held::<Acc, N>(
+                    arg,
+                    row,
+                    line,
+                    held.get_mut(i),
+                    outer_words,
+                    &mut inputs,
+                    barrier,
+                );
+                #[unroll]
+                for m in 0..m_items {
+                    let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
+                    let monoid = comptime!(op.monoid());
+                    let mapped = read_mapped::<Acc, N>(*inputs.index(m), comptime!(op.read_map()));
+                    let v = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
+                    if comptime!(i == 0) {
+                        *acc0.index_mut(m) = v;
+                    } else if comptime!(i == 1) {
+                        *acc1.index_mut(m) = v;
+                    } else if comptime!(i == 2) {
+                        *acc2.index_mut(m) = v;
+                    } else if comptime!(i == 3) {
+                        *acc3.index_mut(m) = v;
+                    } else if comptime!(i % 4 == 0) {
+                        let cur = *acc0.index(m);
+                        *acc0.index_mut(m) = monoid.combine::<Acc>(cur, v);
+                    } else if comptime!(i % 4 == 1) {
+                        let cur = *acc1.index(m);
+                        *acc1.index_mut(m) = monoid.combine::<Acc>(cur, v);
+                    } else if comptime!(i % 4 == 2) {
+                        let cur = *acc2.index(m);
+                        *acc2.index_mut(m) = monoid.combine::<Acc>(cur, v);
+                    } else {
+                        let cur = *acc3.index(m);
+                        *acc3.index_mut(m) = monoid.combine::<Acc>(cur, v);
+                    }
+                }
             }
         }
-        let p0 = monoid.combine::<Acc>(acc0, acc1);
-        let p1 = monoid.combine::<Acc>(acc2, acc3);
-        (monoid.combine::<Acc>(p0, p1), held)
+        #[unroll]
+        for m in 0..m_items {
+            let monoid = comptime!(barrier_spec.items[m].scalar_operation().unwrap().monoid());
+            let p0 = monoid.combine::<Acc>(*acc0.index(m), *acc1.index(m));
+            let p1 = monoid.combine::<Acc>(*acc2.index(m), *acc3.index(m));
+            *acc0.index_mut(m) = monoid.combine::<Acc>(p0, p1);
+        }
+        acc0
     }
 }
 
-/// Pass-2 consumer walk reading retained slots from `held` and writing reduction-scope stores.
+/// Final consumer walk reading retained slots from `held` and writing reduction-scope stores.
 #[cube]
-fn held_pass2<N: Size, S1: ComposeStage1>(
-    stage1: &mut S1::Arg,
+fn held_pass_final<N: Size, P: ComposeProgram>(
+    arg: &mut P::Arg,
     row: usize,
     unit: usize,
     lines_per_row: usize,
-    held: &HeldRow<<S1::Held as crate::compose::HeldLineFamily>::Line<N>>,
+    held: &HeldRow<<P::Held as HeldLineFamily>::Line<N>>,
     outer_words: &Sequence<u32>,
     #[comptime] shape: ComposeHeldShape,
 ) {
@@ -376,21 +550,36 @@ fn held_pass2<N: Size, S1: ComposeStage1>(
         let line = unit + i * units;
         #[allow(clippy::if_same_then_else)]
         if comptime!(shape.exact_multiple) {
-            S1::eval_held::<N>(stage1, row, line, held.get(i), outer_words);
+            P::eval_final_held::<N>(arg, row, line, held.get(i), outer_words);
         } else if line < lines_per_row {
-            S1::eval_held::<N>(stage1, row, line, held.get(i), outer_words);
+            P::eval_final_held::<N>(arg, row, line, held.get(i), outer_words);
         }
     }
 }
 
-/// Pairwise oct-tree streaming Pass 1 for a single unit owning one whole row
-/// (matching `UnitDirectReduceMicrokernel` in `cubek-microkernel::reduce::unit`).
+/// Evaluates `P::eval_barrier_streaming` for a single-item barrier (`M == 1`).
 #[cube]
-fn streaming_unit_pass1<Acc: Numeric, N: Size, S0: ComposeStage0>(
-    stage0: &S0::Arg,
+fn eval_single_streaming<Acc: Numeric, N: Size, P: ComposeProgram>(
+    arg: &P::Arg,
+    row: usize,
+    line: usize,
+    outer_words: &Sequence<u32>,
+    #[comptime] barrier: usize,
+) -> Vector<Acc, N> {
+    let mut inputs = Sequence::<Vector<Acc, N>>::new();
+    P::eval_barrier_streaming::<Acc, N>(arg, row, line, outer_words, &mut inputs, barrier);
+    *inputs.index(0usize)
+}
+
+/// Pairwise oct-tree streaming Pass 1 for a single unit owning one whole row (`M == 1` in 2.1).
+#[cube]
+fn streaming_unit_pass_single<Acc: Numeric, N: Size, P: ComposeProgram>(
+    arg: &P::Arg,
     row: usize,
     lines_per_row: usize,
+    outer_words: &Sequence<u32>,
     #[comptime] operation: ReduceOperation,
+    #[comptime] barrier: usize,
 ) -> Vector<Acc, N> {
     let monoid = comptime!(operation.monoid());
     let read_map = comptime!(operation.read_map());
@@ -400,17 +589,20 @@ fn streaming_unit_pass1<Acc: Numeric, N: Size, S0: ComposeStage0>(
     let octs = lines_per_row / 8;
     for oct in 0..octs {
         let base = oct * 8;
-        let v0 = read_mapped::<Acc, N>(S0::eval_streaming::<Acc, N>(stage0, row, base), read_map);
+        let v0 = read_mapped::<Acc, N>(
+            eval_single_streaming::<Acc, N, P>(arg, row, base, outer_words, barrier),
+            read_map,
+        );
         let v1 = read_mapped::<Acc, N>(
-            S0::eval_streaming::<Acc, N>(stage0, row, base + 1),
+            eval_single_streaming::<Acc, N, P>(arg, row, base + 1, outer_words, barrier),
             read_map,
         );
         let v2 = read_mapped::<Acc, N>(
-            S0::eval_streaming::<Acc, N>(stage0, row, base + 2),
+            eval_single_streaming::<Acc, N, P>(arg, row, base + 2, outer_words, barrier),
             read_map,
         );
         let v3 = read_mapped::<Acc, N>(
-            S0::eval_streaming::<Acc, N>(stage0, row, base + 3),
+            eval_single_streaming::<Acc, N, P>(arg, row, base + 3, outer_words, barrier),
             read_map,
         );
         let q0 = monoid.combine::<Vector<Acc, N>>(
@@ -418,19 +610,19 @@ fn streaming_unit_pass1<Acc: Numeric, N: Size, S0: ComposeStage0>(
             monoid.combine::<Vector<Acc, N>>(v2, v3),
         );
         let v4 = read_mapped::<Acc, N>(
-            S0::eval_streaming::<Acc, N>(stage0, row, base + 4),
+            eval_single_streaming::<Acc, N, P>(arg, row, base + 4, outer_words, barrier),
             read_map,
         );
         let v5 = read_mapped::<Acc, N>(
-            S0::eval_streaming::<Acc, N>(stage0, row, base + 5),
+            eval_single_streaming::<Acc, N, P>(arg, row, base + 5, outer_words, barrier),
             read_map,
         );
         let v6 = read_mapped::<Acc, N>(
-            S0::eval_streaming::<Acc, N>(stage0, row, base + 6),
+            eval_single_streaming::<Acc, N, P>(arg, row, base + 6, outer_words, barrier),
             read_map,
         );
         let v7 = read_mapped::<Acc, N>(
-            S0::eval_streaming::<Acc, N>(stage0, row, base + 7),
+            eval_single_streaming::<Acc, N, P>(arg, row, base + 7, outer_words, barrier),
             read_map,
         );
         let q1 = monoid.combine::<Vector<Acc, N>>(
@@ -446,13 +638,22 @@ fn streaming_unit_pass1<Acc: Numeric, N: Size, S0: ComposeStage0>(
     }
     let mut rem = octs * 8;
     if rem + 4 <= lines_per_row {
-        let v0 = read_mapped::<Acc, N>(S0::eval_streaming::<Acc, N>(stage0, row, rem), read_map);
-        let v1 =
-            read_mapped::<Acc, N>(S0::eval_streaming::<Acc, N>(stage0, row, rem + 1), read_map);
-        let v2 =
-            read_mapped::<Acc, N>(S0::eval_streaming::<Acc, N>(stage0, row, rem + 2), read_map);
-        let v3 =
-            read_mapped::<Acc, N>(S0::eval_streaming::<Acc, N>(stage0, row, rem + 3), read_map);
+        let v0 = read_mapped::<Acc, N>(
+            eval_single_streaming::<Acc, N, P>(arg, row, rem, outer_words, barrier),
+            read_map,
+        );
+        let v1 = read_mapped::<Acc, N>(
+            eval_single_streaming::<Acc, N, P>(arg, row, rem + 1, outer_words, barrier),
+            read_map,
+        );
+        let v2 = read_mapped::<Acc, N>(
+            eval_single_streaming::<Acc, N, P>(arg, row, rem + 2, outer_words, barrier),
+            read_map,
+        );
+        let v3 = read_mapped::<Acc, N>(
+            eval_single_streaming::<Acc, N, P>(arg, row, rem + 3, outer_words, barrier),
+            read_map,
+        );
         let q = monoid.combine::<Vector<Acc, N>>(
             monoid.combine::<Vector<Acc, N>>(v0, v1),
             monoid.combine::<Vector<Acc, N>>(v2, v3),
@@ -461,25 +662,73 @@ fn streaming_unit_pass1<Acc: Numeric, N: Size, S0: ComposeStage0>(
         rem += 4;
     }
     for line in rem..lines_per_row {
-        let v = read_mapped::<Acc, N>(S0::eval_streaming::<Acc, N>(stage0, row, line), read_map);
+        let v = read_mapped::<Acc, N>(
+            eval_single_streaming::<Acc, N, P>(arg, row, line, outer_words, barrier),
+            read_map,
+        );
         acc1 = monoid.combine::<Vector<Acc, N>>(acc1, v);
     }
     monoid.combine::<Vector<Acc, N>>(acc0, acc1)
 }
 
-/// Balanced strided streaming Pass 1 for cooperative row owners (`stride = units`):
-/// - When `N == 1` (unvectorized odd-length rows), uses 4 interleaved accumulators combined
-///   pairwise (matching `UnitStridedReduceMicrokernel`).
-/// - When `N > 1`, uses 2 interleaved vector accumulators combined pairwise over branchless full
-///   pairs plus tail.
+/// Balanced streaming pass for a single unit owning one whole row (`M >= 1`).
+///
+/// For `M == 1`, delegates to [`streaming_unit_pass_single`] (pairwise oct-tree) to preserve
+/// Milestone 1's exact vector accumulation order; for `M >= 2`, delegates to
+/// [`streaming_strided_pass_barrier`] with `stride = 1`.
 #[cube]
-fn streaming_strided_pass1<Acc: Numeric, N: Size, S0: ComposeStage0>(
-    stage0: &S0::Arg,
+fn streaming_unit_pass_barrier<Acc: Numeric, N: Size, P: ComposeProgram>(
+    arg: &P::Arg,
+    row: usize,
+    lines_per_row: usize,
+    outer_words: &Sequence<u32>,
+    #[comptime] barrier_spec: BarrierSpec,
+    #[comptime] barrier: usize,
+) -> Sequence<Acc> {
+    let m_items = comptime!(barrier_spec.items.len());
+    if comptime!(m_items == 1usize) {
+        let op = comptime!(barrier_spec.items[0].scalar_operation().unwrap());
+        let acc = streaming_unit_pass_single::<Acc, N, P>(
+            arg,
+            row,
+            lines_per_row,
+            outer_words,
+            op,
+            barrier,
+        );
+        let mut out = Sequence::<Acc>::new();
+        out.push(Monoid::reduce::<Acc, N>(
+            acc,
+            N::value(),
+            comptime!(op.monoid()),
+        ));
+        out
+    } else {
+        streaming_strided_pass_barrier::<Acc, N, P>(
+            arg,
+            row,
+            0usize,
+            lines_per_row,
+            outer_words,
+            1usize,
+            barrier_spec,
+            barrier,
+        )
+    }
+}
+
+/// Balanced strided streaming pass for a single-item barrier (`M == 1`), returning the unreduced
+/// `Vector<Acc, N>` so callers keep Milestone 1's exact vector accumulation order.
+#[cube]
+fn streaming_strided_pass_single<Acc: Numeric, N: Size, P: ComposeProgram>(
+    arg: &P::Arg,
     row: usize,
     first: usize,
     lines_per_row: usize,
+    outer_words: &Sequence<u32>,
     #[comptime] stride: usize,
     #[comptime] operation: ReduceOperation,
+    #[comptime] barrier: usize,
 ) -> Vector<Acc, N> {
     let monoid = comptime!(operation.monoid());
     let read_map = comptime!(operation.read_map());
@@ -494,18 +743,32 @@ fn streaming_strided_pass1<Acc: Numeric, N: Size, S0: ComposeStage0>(
         let full_quads = lines_per_row / quad_stride;
         for quad in 0..full_quads {
             let base = first + quad * quad_stride;
-            let v0 =
-                read_mapped::<Acc, N>(S0::eval_streaming::<Acc, N>(stage0, row, base), read_map);
+            let v0 = read_mapped::<Acc, N>(
+                eval_single_streaming::<Acc, N, P>(arg, row, base, outer_words, barrier),
+                read_map,
+            );
             let v1 = read_mapped::<Acc, N>(
-                S0::eval_streaming::<Acc, N>(stage0, row, base + stride),
+                eval_single_streaming::<Acc, N, P>(arg, row, base + stride, outer_words, barrier),
                 read_map,
             );
             let v2 = read_mapped::<Acc, N>(
-                S0::eval_streaming::<Acc, N>(stage0, row, base + stride * 2),
+                eval_single_streaming::<Acc, N, P>(
+                    arg,
+                    row,
+                    base + stride * 2,
+                    outer_words,
+                    barrier,
+                ),
                 read_map,
             );
             let v3 = read_mapped::<Acc, N>(
-                S0::eval_streaming::<Acc, N>(stage0, row, base + stride * 3),
+                eval_single_streaming::<Acc, N, P>(
+                    arg,
+                    row,
+                    base + stride * 3,
+                    outer_words,
+                    barrier,
+                ),
                 read_map,
             );
             acc0 = monoid.combine::<Vector<Acc, N>>(acc0, v0);
@@ -516,26 +779,28 @@ fn streaming_strided_pass1<Acc: Numeric, N: Size, S0: ComposeStage0>(
         let rem_base = first + full_quads * quad_stride;
         if rem_base < lines_per_row {
             let v0 = read_mapped::<Acc, N>(
-                S0::eval_streaming::<Acc, N>(stage0, row, rem_base),
+                eval_single_streaming::<Acc, N, P>(arg, row, rem_base, outer_words, barrier),
                 read_map,
             );
             acc0 = monoid.combine::<Vector<Acc, N>>(acc0, v0);
             let l1 = rem_base + stride;
             if l1 < lines_per_row {
-                let v1 =
-                    read_mapped::<Acc, N>(S0::eval_streaming::<Acc, N>(stage0, row, l1), read_map);
+                let v1 = read_mapped::<Acc, N>(
+                    eval_single_streaming::<Acc, N, P>(arg, row, l1, outer_words, barrier),
+                    read_map,
+                );
                 acc1 = monoid.combine::<Vector<Acc, N>>(acc1, v1);
                 let l2 = rem_base + stride * 2;
                 if l2 < lines_per_row {
                     let v2 = read_mapped::<Acc, N>(
-                        S0::eval_streaming::<Acc, N>(stage0, row, l2),
+                        eval_single_streaming::<Acc, N, P>(arg, row, l2, outer_words, barrier),
                         read_map,
                     );
                     acc2 = monoid.combine::<Vector<Acc, N>>(acc2, v2);
                     let l3 = rem_base + stride * 3;
                     if l3 < lines_per_row {
                         let v3 = read_mapped::<Acc, N>(
-                            S0::eval_streaming::<Acc, N>(stage0, row, l3),
+                            eval_single_streaming::<Acc, N, P>(arg, row, l3, outer_words, barrier),
                             read_map,
                         );
                         acc3 = monoid.combine::<Vector<Acc, N>>(acc3, v3);
@@ -553,10 +818,12 @@ fn streaming_strided_pass1<Acc: Numeric, N: Size, S0: ComposeStage0>(
         let full_pairs = lines_per_row / pair_stride;
         for pair in 0..full_pairs {
             let base = first + pair * pair_stride;
-            let v0 =
-                read_mapped::<Acc, N>(S0::eval_streaming::<Acc, N>(stage0, row, base), read_map);
+            let v0 = read_mapped::<Acc, N>(
+                eval_single_streaming::<Acc, N, P>(arg, row, base, outer_words, barrier),
+                read_map,
+            );
             let v1 = read_mapped::<Acc, N>(
-                S0::eval_streaming::<Acc, N>(stage0, row, base + stride),
+                eval_single_streaming::<Acc, N, P>(arg, row, base + stride, outer_words, barrier),
                 read_map,
             );
             acc0 = monoid.combine::<Vector<Acc, N>>(acc0, v0);
@@ -565,14 +832,16 @@ fn streaming_strided_pass1<Acc: Numeric, N: Size, S0: ComposeStage0>(
         let rem_base = first + full_pairs * pair_stride;
         if rem_base < lines_per_row {
             let v0 = read_mapped::<Acc, N>(
-                S0::eval_streaming::<Acc, N>(stage0, row, rem_base),
+                eval_single_streaming::<Acc, N, P>(arg, row, rem_base, outer_words, barrier),
                 read_map,
             );
             acc0 = monoid.combine::<Vector<Acc, N>>(acc0, v0);
             let l1 = rem_base + stride;
             if l1 < lines_per_row {
-                let v1 =
-                    read_mapped::<Acc, N>(S0::eval_streaming::<Acc, N>(stage0, row, l1), read_map);
+                let v1 = read_mapped::<Acc, N>(
+                    eval_single_streaming::<Acc, N, P>(arg, row, l1, outer_words, barrier),
+                    read_map,
+                );
                 acc1 = monoid.combine::<Vector<Acc, N>>(acc1, v1);
             }
         }
@@ -580,14 +849,180 @@ fn streaming_strided_pass1<Acc: Numeric, N: Size, S0: ComposeStage0>(
     }
 }
 
-/// Branchless-main-loop streaming Pass 2 for cooperative row owners (`stride = units`).
+/// Helper: folds one line's `M` streaming items into `accs: &mut Sequence<Acc>`.
+#[cube]
+fn accum_streaming_line<Acc: Numeric, N: Size, P: ComposeProgram>(
+    arg: &P::Arg,
+    row: usize,
+    line: usize,
+    outer_words: &Sequence<u32>,
+    accs: &mut Sequence<Acc>,
+    #[comptime] barrier_spec: BarrierSpec,
+    #[comptime] barrier: usize,
+) {
+    let m_items = comptime!(barrier_spec.items.len());
+    let mut inputs = Sequence::<Vector<Acc, N>>::new();
+    P::eval_barrier_streaming::<Acc, N>(arg, row, line, outer_words, &mut inputs, barrier);
+    #[unroll]
+    for m in 0..m_items {
+        let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
+        let monoid = comptime!(op.monoid());
+        let mapped = read_mapped::<Acc, N>(*inputs.index(m), comptime!(op.read_map()));
+        let v = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
+        let cur = *accs.index(m);
+        *accs.index_mut(m) = monoid.combine::<Acc>(cur, v);
+    }
+}
+
+/// Balanced strided streaming pass for Barrier `barrier` with `M >= 1` items, returning
+/// `Sequence<Acc>` of length `M` (one reduced scalar partial per item per unit).
+///
+/// For `M == 1`, delegates to [`streaming_strided_pass_single`] + `Monoid::reduce` to preserve
+/// Milestone 1's exact vector accumulation order. For `M >= 2`, folds each line's vector lanes
+/// into 4 interleaved scalar accumulators per item (keeping register pressure bounded at `4 * M`).
+#[cube]
+fn streaming_strided_pass_barrier<Acc: Numeric, N: Size, P: ComposeProgram>(
+    arg: &P::Arg,
+    row: usize,
+    first: usize,
+    lines_per_row: usize,
+    outer_words: &Sequence<u32>,
+    #[comptime] stride: usize,
+    #[comptime] barrier_spec: BarrierSpec,
+    #[comptime] barrier: usize,
+) -> Sequence<Acc> {
+    let m_items = comptime!(barrier_spec.items.len());
+    if comptime!(m_items == 1usize) {
+        let op = comptime!(barrier_spec.items[0].scalar_operation().unwrap());
+        let acc = streaming_strided_pass_single::<Acc, N, P>(
+            arg,
+            row,
+            first,
+            lines_per_row,
+            outer_words,
+            stride,
+            op,
+            barrier,
+        );
+        let mut out = Sequence::<Acc>::new();
+        out.push(Monoid::reduce::<Acc, N>(
+            acc,
+            N::value(),
+            comptime!(op.monoid()),
+        ));
+        out
+    } else {
+        let mut acc0 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
+        let mut acc1 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
+        let mut acc2 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
+        let mut acc3 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
+        let quad_stride = comptime!(stride * 4);
+        let full_quads = lines_per_row / quad_stride;
+        for quad in 0..full_quads {
+            let base = first + quad * quad_stride;
+            accum_streaming_line::<Acc, N, P>(
+                arg,
+                row,
+                base,
+                outer_words,
+                &mut acc0,
+                comptime!(barrier_spec.clone()),
+                barrier,
+            );
+            accum_streaming_line::<Acc, N, P>(
+                arg,
+                row,
+                base + stride,
+                outer_words,
+                &mut acc1,
+                comptime!(barrier_spec.clone()),
+                barrier,
+            );
+            accum_streaming_line::<Acc, N, P>(
+                arg,
+                row,
+                base + stride * 2,
+                outer_words,
+                &mut acc2,
+                comptime!(barrier_spec.clone()),
+                barrier,
+            );
+            accum_streaming_line::<Acc, N, P>(
+                arg,
+                row,
+                base + stride * 3,
+                outer_words,
+                &mut acc3,
+                comptime!(barrier_spec.clone()),
+                barrier,
+            );
+        }
+        let rem_base = first + full_quads * quad_stride;
+        if rem_base < lines_per_row {
+            accum_streaming_line::<Acc, N, P>(
+                arg,
+                row,
+                rem_base,
+                outer_words,
+                &mut acc0,
+                comptime!(barrier_spec.clone()),
+                barrier,
+            );
+            let l1 = rem_base + stride;
+            if l1 < lines_per_row {
+                accum_streaming_line::<Acc, N, P>(
+                    arg,
+                    row,
+                    l1,
+                    outer_words,
+                    &mut acc1,
+                    comptime!(barrier_spec.clone()),
+                    barrier,
+                );
+                let l2 = rem_base + stride * 2;
+                if l2 < lines_per_row {
+                    accum_streaming_line::<Acc, N, P>(
+                        arg,
+                        row,
+                        l2,
+                        outer_words,
+                        &mut acc2,
+                        comptime!(barrier_spec.clone()),
+                        barrier,
+                    );
+                    let l3 = rem_base + stride * 3;
+                    if l3 < lines_per_row {
+                        accum_streaming_line::<Acc, N, P>(
+                            arg,
+                            row,
+                            l3,
+                            outer_words,
+                            &mut acc3,
+                            comptime!(barrier_spec.clone()),
+                            barrier,
+                        );
+                    }
+                }
+            }
+        }
+        #[unroll]
+        for m in 0..m_items {
+            let monoid = comptime!(barrier_spec.items[m].scalar_operation().unwrap().monoid());
+            let p0 = monoid.combine::<Acc>(*acc0.index(m), *acc1.index(m));
+            let p1 = monoid.combine::<Acc>(*acc2.index(m), *acc3.index(m));
+            *acc0.index_mut(m) = monoid.combine::<Acc>(p0, p1);
+        }
+        acc0
+    }
+}
+
+/// Branchless-main-loop streaming final pass for cooperative row owners (`stride = units`).
 ///
 /// Traverses lines in reverse order (tail first, then `full_steps - 1` down to `0`) so the most
-/// recently loaded lines from Pass 1 are consumed while still hot in L1/L2 before LRU eviction,
-/// avoiding classic forward-sweep cache thrashing on long rows. Every line is independent in Pass 2.
+/// recently loaded lines from the final barrier are consumed while still hot in L1/L2.
 #[cube]
-fn streaming_strided_pass2<N: Size, S1: ComposeStage1>(
-    stage1: &mut S1::Arg,
+fn streaming_strided_pass_final<N: Size, P: ComposeProgram>(
+    arg: &mut P::Arg,
     row: usize,
     first: usize,
     lines_per_row: usize,
@@ -597,279 +1032,380 @@ fn streaming_strided_pass2<N: Size, S1: ComposeStage1>(
     let full_steps = lines_per_row / stride;
     let last = first + full_steps * stride;
     if last < lines_per_row {
-        S1::eval_streaming::<N>(stage1, row, last, outer_words);
+        P::eval_final_streaming::<N>(arg, row, last, outer_words);
     }
     for rev in 0..full_steps {
         let step = full_steps - 1usize - rev;
         let line = first + step * stride;
-        S1::eval_streaming::<N>(stage1, row, line, outer_words);
+        P::eval_final_streaming::<N>(arg, row, line, outer_words);
     }
 }
 
 // ===========================================================================
-// 1. Unit ownership (1 unit per row)
+// 1. Unit ownership (1 unit per row: full K >= 1, M_k >= 1, optional final)
 // ===========================================================================
 
 /// Single unit owns one whole row in registers (`HeldRow`).
 #[cube]
-pub fn unit_compose_held_microkernel<
-    Acc: Numeric,
-    N: Size,
-    S0: ComposeStage0,
-    O: ComposeOuterStage,
-    S1: ComposeStage1<Held = S0::Held>,
->(
-    stage0: &S0::Arg,
-    outer: &mut O::Arg,
-    stage1: &mut S1::Arg,
+pub fn unit_compose_held_microkernel<Acc: Numeric, N: Size, P: ComposeProgram>(
+    arg: &mut P::Arg,
     row: usize,
     lines_per_row: usize,
     reduced_extent: usize,
     #[comptime] shape: ComposeHeldShape,
-    #[comptime] operation: ReduceOperation,
-    #[comptime] outer_live_words: usize,
+    #[comptime] spec: ComposeSpec,
 ) {
-    let (total, held) =
-        held_pass1_active::<Acc, N, S0>(stage0, row, 0usize, lines_per_row, shape, operation);
-    let reduced = finalize_reduced::<Acc>(total, reduced_extent, operation);
-    let mut outer_words = init_outer_words(outer_live_words);
-    O::eval_outer::<Acc>(outer, row, reduced, &mut outer_words);
-    held_pass2::<N, S1>(
-        stage1,
-        row,
-        0usize,
-        lines_per_row,
-        &held,
-        &outer_words,
-        shape,
-    );
+    let mut held = init_held_row::<N, P>(&*arg, comptime!(shape.lines_per_unit));
+    let mut outer_words = init_outer_words(comptime!(spec.total_outer_live_words));
+
+    let k_barriers = comptime!(spec.barriers.len());
+    #[unroll]
+    for barrier in 0usize..k_barriers {
+        let barrier_spec = comptime!(spec.barriers[barrier].clone());
+        let m_items = comptime!(barrier_spec.items.len());
+        let partials = held_pass_barrier_active::<Acc, N, P>(
+            &*arg,
+            row,
+            0usize,
+            lines_per_row,
+            &mut held,
+            &outer_words,
+            shape,
+            comptime!(barrier_spec.clone()),
+            barrier,
+        );
+        let mut results = Sequence::<Acc>::new();
+        #[unroll]
+        for m in 0usize..m_items {
+            let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
+            results.push(finalize_reduced::<Acc>(
+                *partials.index(m),
+                reduced_extent,
+                op,
+            ));
+        }
+        P::eval_outer::<Acc>(arg, row, &results, &mut outer_words, barrier);
+    }
+
+    if comptime!(spec.has_final_element_stage) {
+        held_pass_final::<N, P>(arg, row, 0usize, lines_per_row, &held, &outer_words, shape);
+    }
 }
 
-/// Single unit owns one whole row in streaming mode (pairwise oct-tree Pass 1 + streaming Pass 2).
+/// Single unit owns one whole row in streaming mode.
 #[cube]
-pub fn unit_compose_streaming_microkernel<
-    Acc: Numeric,
-    N: Size,
-    S0: ComposeStage0,
-    O: ComposeOuterStage,
-    S1: ComposeStage1,
->(
-    stage0: &S0::Arg,
-    outer: &mut O::Arg,
-    stage1: &mut S1::Arg,
+pub fn unit_compose_streaming_microkernel<Acc: Numeric, N: Size, P: ComposeProgram>(
+    arg: &mut P::Arg,
     row: usize,
     lines_per_row: usize,
     reduced_extent: usize,
-    #[comptime] operation: ReduceOperation,
-    #[comptime] outer_live_words: usize,
+    #[comptime] spec: ComposeSpec,
 ) {
-    let monoid = comptime!(operation.monoid());
-    let acc = streaming_unit_pass1::<Acc, N, S0>(stage0, row, lines_per_row, operation);
-    let total = Monoid::reduce::<Acc, N>(acc, N::value(), monoid);
-    let reduced = finalize_reduced::<Acc>(total, reduced_extent, operation);
-    let mut outer_words = init_outer_words(outer_live_words);
-    O::eval_outer::<Acc>(outer, row, reduced, &mut outer_words);
-    for line in 0..lines_per_row {
-        S1::eval_streaming::<N>(stage1, row, line, &outer_words);
+    let mut outer_words = init_outer_words(comptime!(spec.total_outer_live_words));
+
+    let k_barriers = comptime!(spec.barriers.len());
+    #[unroll]
+    for barrier in 0usize..k_barriers {
+        let barrier_spec = comptime!(spec.barriers[barrier].clone());
+        let m_items = comptime!(barrier_spec.items.len());
+        let partials = streaming_unit_pass_barrier::<Acc, N, P>(
+            &*arg,
+            row,
+            lines_per_row,
+            &outer_words,
+            comptime!(barrier_spec.clone()),
+            barrier,
+        );
+        let mut results = Sequence::<Acc>::new();
+        #[unroll]
+        for m in 0usize..m_items {
+            let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
+            results.push(finalize_reduced::<Acc>(
+                *partials.index(m),
+                reduced_extent,
+                op,
+            ));
+        }
+        P::eval_outer::<Acc>(arg, row, &results, &mut outer_words, barrier);
+    }
+
+    if comptime!(spec.has_final_element_stage) {
+        for line in 0..lines_per_row {
+            P::eval_final_streaming::<N>(arg, row, line, &outer_words);
+        }
     }
 }
 
 // ===========================================================================
-// 2. Plane ownership (1 plane / warp per row, 0 shared memory, 0 sync_cube)
+// 2. Plane ownership (1 plane / warp per row: full K >= 1, M_k >= 1, 0 smem)
 // ===========================================================================
 
-/// One plane owns one row in registers (`HeldRow`).
-///
-/// Folds each lane's scalar accumulator via `Acc::across(..., UnitShare::Plane, ...)` and
-/// broadcasts `outer_live` from lane 0 via `plane_broadcast`. All lanes execute the warp shuffles
-/// convergently; only active rows (`row < rows`) execute stage loads/stores.
+/// Cooperative multi-item plane reduction and `eval_outer` with warp broadcast (0 shared memory,
+/// 0 `sync_cube`).
 #[cube]
-pub fn plane_compose_held_microkernel<
-    Acc: Numeric,
-    N: Size,
-    S0: ComposeStage0,
-    O: ComposeOuterStage,
-    S1: ComposeStage1<Held = S0::Held>,
->(
-    stage0: &S0::Arg,
-    outer: &mut O::Arg,
-    stage1: &mut S1::Arg,
+#[allow(clippy::too_many_arguments)]
+fn plane_barrier_reduce_and_outer<Acc: Numeric, P: ComposeProgram>(
+    arg: &mut P::Arg,
+    lane_partials: &Sequence<Acc>,
+    outer_words: &mut Sequence<u32>,
+    row: usize,
+    active: bool,
+    reduced_extent: usize,
+    #[comptime] barrier_spec: BarrierSpec,
+    #[comptime] barrier: usize,
+) {
+    let m_items = comptime!(barrier_spec.items.len());
+    let bcast_offset = comptime!(barrier_spec.outer_word_offset);
+    let bcast_words = comptime!(barrier_spec.outer_live_words);
+
+    let mut results = Sequence::<Acc>::new();
+    #[unroll]
+    for m in 0usize..m_items {
+        let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
+        let monoid = comptime!(op.monoid());
+        let total = Acc::across(*lane_partials.index(m), UnitShare::Plane, monoid);
+        results.push(finalize_reduced::<Acc>(total, reduced_extent, op));
+    }
+    if active && UNIT_POS_PLANE == 0 {
+        P::eval_outer::<Acc>(arg, row, &results, outer_words, barrier);
+    }
+    #[unroll]
+    for w in 0usize..bcast_words {
+        let val = plane_broadcast(*outer_words.index(comptime!(bcast_offset + w)), 0u32);
+        *outer_words.index_mut(comptime!(bcast_offset + w)) = val;
+    }
+}
+
+/// One plane owns one row in registers (`HeldRow`).
+#[cube]
+pub fn plane_compose_held_microkernel<Acc: Numeric, N: Size, P: ComposeProgram>(
+    arg: &mut P::Arg,
     row: usize,
     rows: usize,
     lines_per_row: usize,
     reduced_extent: usize,
     #[comptime] shape: ComposeHeldShape,
-    #[comptime] operation: ReduceOperation,
-    #[comptime] outer_live_words: usize,
+    #[comptime] spec: ComposeSpec,
 ) {
-    let monoid = comptime!(operation.monoid());
     let lane = UNIT_POS_PLANE as usize;
     let active = row < rows;
-    let (lane_sum, held) =
-        held_pass1::<Acc, N, S0>(stage0, row, lane, lines_per_row, active, shape, operation);
-    let total = Acc::across(lane_sum, UnitShare::Plane, monoid);
-    let reduced = finalize_reduced::<Acc>(total, reduced_extent, operation);
-    let mut outer_words = init_outer_words(outer_live_words);
-    if active && UNIT_POS_PLANE == 0 {
-        O::eval_outer::<Acc>(outer, row, reduced, &mut outer_words);
-    }
+    let mut held = init_held_row::<N, P>(&*arg, comptime!(shape.lines_per_unit));
+    let mut outer_words = init_outer_words(comptime!(spec.total_outer_live_words));
+
+    let k_barriers = comptime!(spec.barriers.len());
     #[unroll]
-    for k in 0..comptime!(outer_live_words) {
-        let w = plane_broadcast(*outer_words.index(k), 0u32);
-        *outer_words.index_mut(k) = w;
+    for barrier in 0usize..k_barriers {
+        let barrier_spec = comptime!(spec.barriers[barrier].clone());
+        let lane_partials = held_pass_barrier::<Acc, N, P>(
+            &*arg,
+            row,
+            lane,
+            lines_per_row,
+            active,
+            &mut held,
+            &outer_words,
+            shape,
+            comptime!(barrier_spec.clone()),
+            barrier,
+        );
+        plane_barrier_reduce_and_outer::<Acc, P>(
+            arg,
+            &lane_partials,
+            &mut outer_words,
+            row,
+            active,
+            reduced_extent,
+            barrier_spec,
+            barrier,
+        );
     }
-    if active {
-        held_pass2::<N, S1>(stage1, row, lane, lines_per_row, &held, &outer_words, shape);
+
+    if comptime!(spec.has_final_element_stage) && active {
+        held_pass_final::<N, P>(arg, row, lane, lines_per_row, &held, &outer_words, shape);
     }
 }
 
 /// One plane owns one row in streaming mode (0 shared memory, 0 `sync_cube`).
 #[cube]
-pub fn plane_compose_streaming_microkernel<
-    Acc: Numeric,
-    N: Size,
-    S0: ComposeStage0,
-    O: ComposeOuterStage,
-    S1: ComposeStage1,
->(
-    stage0: &S0::Arg,
-    outer: &mut O::Arg,
-    stage1: &mut S1::Arg,
+pub fn plane_compose_streaming_microkernel<Acc: Numeric, N: Size, P: ComposeProgram>(
+    arg: &mut P::Arg,
     row: usize,
     rows: usize,
     lines_per_row: usize,
     reduced_extent: usize,
     #[comptime] lanes: usize,
-    #[comptime] operation: ReduceOperation,
-    #[comptime] outer_live_words: usize,
+    #[comptime] spec: ComposeSpec,
 ) {
-    let monoid = comptime!(operation.monoid());
     let lane = UNIT_POS_PLANE as usize;
     let active = row < rows;
-    let mut acc = Vector::<Acc, N>::new(Monoid::identity::<Acc>(monoid));
-    if active {
-        acc = streaming_strided_pass1::<Acc, N, S0>(
-            stage0,
+    let mut outer_words = init_outer_words(comptime!(spec.total_outer_live_words));
+
+    let k_barriers = comptime!(spec.barriers.len());
+    #[unroll]
+    for barrier in 0usize..k_barriers {
+        let barrier_spec = comptime!(spec.barriers[barrier].clone());
+        let m_items = comptime!(barrier_spec.items.len());
+        let mut lane_partials = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
+        if active {
+            let computed = streaming_strided_pass_barrier::<Acc, N, P>(
+                &*arg,
+                row,
+                lane,
+                lines_per_row,
+                &outer_words,
+                lanes,
+                comptime!(barrier_spec.clone()),
+                barrier,
+            );
+            #[unroll]
+            for m in 0usize..m_items {
+                *lane_partials.index_mut(m) = *computed.index(m);
+            }
+        }
+        plane_barrier_reduce_and_outer::<Acc, P>(
+            arg,
+            &lane_partials,
+            &mut outer_words,
             row,
-            lane,
-            lines_per_row,
-            lanes,
-            operation,
+            active,
+            reduced_extent,
+            barrier_spec,
+            barrier,
         );
     }
-    let total =
-        Vector::<Acc, N>::across_row(acc, UnitShare::Plane, monoid, N::value()).extract(0usize);
-    let reduced = finalize_reduced::<Acc>(total, reduced_extent, operation);
-    let mut outer_words = init_outer_words(outer_live_words);
-    if active && UNIT_POS_PLANE == 0 {
-        O::eval_outer::<Acc>(outer, row, reduced, &mut outer_words);
-    }
-    #[unroll]
-    for k in 0..comptime!(outer_live_words) {
-        let w = plane_broadcast(*outer_words.index(k), 0u32);
-        *outer_words.index_mut(k) = w;
-    }
-    if active {
-        streaming_strided_pass2::<N, S1>(stage1, row, lane, lines_per_row, &outer_words, lanes);
+
+    if comptime!(spec.has_final_element_stage) && active {
+        streaming_strided_pass_final::<N, P>(arg, row, lane, lines_per_row, &outer_words, lanes);
     }
 }
 
 // ===========================================================================
-// 3. CubeGroups ownership (power-of-2 sub-plane groups or portable Halving)
+// 3. CubeGroups ownership (Shuffles & portable Halving: full K >= 1, M_k >= 1)
 // ===========================================================================
 
-/// Reduces `acc` across a group of `units` units (`UNIT_POS_X` within group `UNIT_POS_Y`), runs
-/// `OuterStage` on each active group's leader (`UNIT_POS_X == 0`), and broadcasts `outer_live`
-/// words to every unit in the group.
+/// Sub-plane shuffle barrier reduction and leader broadcast for `GroupReduce::Shuffles`
+/// (0 shared memory, 0 `sync_cube`).
 #[cube]
-fn group_reduce_and_outer<Acc: Numeric, O: ComposeOuterStage>(
-    outer: &mut O::Arg,
-    lane_sum: Acc,
+#[allow(clippy::too_many_arguments)]
+fn group_shuffles_barrier_reduce_and_outer<Acc: Numeric, P: ComposeProgram>(
+    arg: &mut P::Arg,
+    lane_partials: &Sequence<Acc>,
+    outer_words: &mut Sequence<u32>,
     row: usize,
     active: bool,
     reduced_extent: usize,
     #[comptime] units: usize,
-    #[comptime] groups: usize,
-    #[comptime] group_reduce: GroupReduce,
-    #[comptime] operation: ReduceOperation,
-    #[comptime] outer_live_words: usize,
-) -> Sequence<u32> {
-    let monoid = comptime!(operation.monoid());
+    #[comptime] barrier_spec: BarrierSpec,
+    #[comptime] barrier: usize,
+) {
+    let m_items = comptime!(barrier_spec.items.len());
+    let bcast_offset = comptime!(barrier_spec.outer_word_offset);
+    let bcast_words = comptime!(barrier_spec.outer_live_words);
+    let share = comptime!(UnitShare::Group {
+        unit_bits: units - 1,
+    });
+
+    let mut results = Sequence::<Acc>::new();
+    #[unroll]
+    for m in 0usize..m_items {
+        let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
+        let monoid = comptime!(op.monoid());
+        let total = Acc::across(*lane_partials.index(m), share, monoid);
+        results.push(finalize_reduced::<Acc>(total, reduced_extent, op));
+    }
+    if active && UNIT_POS_X == 0 {
+        P::eval_outer::<Acc>(arg, row, &results, outer_words, barrier);
+    }
+    let leader_lane = UNIT_POS_PLANE - UNIT_POS_X;
+    #[unroll]
+    for w in 0usize..bcast_words {
+        let val = plane_shuffle(*outer_words.index(comptime!(bcast_offset + w)), leader_lane);
+        *outer_words.index_mut(comptime!(bcast_offset + w)) = val;
+    }
+}
+
+/// Portable shared-memory halving barrier reduction and broadcast for `GroupReduce::Halving`,
+/// reusing one shared slab across all `K` barriers and sharing `log2(units)` barriers across
+/// all `M_k` items.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn group_halving_barrier_reduce_and_outer<Acc: Numeric, P: ComposeProgram>(
+    arg: &mut P::Arg,
+    lane_partials: &Sequence<Acc>,
+    slots: &mut Shared<[Acc]>,
+    shared_outer: &mut Shared<[u32]>,
+    outer_words: &mut Sequence<u32>,
+    row: usize,
+    active: bool,
+    reduced_extent: usize,
+    #[comptime] units: usize,
+    #[comptime] barrier_spec: BarrierSpec,
+    #[comptime] barrier: usize,
+    #[comptime] is_last_barrier: bool,
+) {
+    let m_items = comptime!(barrier_spec.items.len());
+    let bcast_offset = comptime!(barrier_spec.outer_word_offset);
+    let bcast_words = comptime!(barrier_spec.outer_live_words);
     let unit = UNIT_POS_X as usize;
     let group = UNIT_POS_Y as usize;
-    let mut outer_words = init_outer_words(outer_live_words);
 
-    match comptime!(group_reduce) {
-        GroupReduce::Shuffles => {
-            let share = comptime!(UnitShare::Group {
-                unit_bits: units - 1,
-            });
-            let total = Acc::across(lane_sum, share, monoid);
-            let reduced = finalize_reduced::<Acc>(total, reduced_extent, operation);
-            if active && UNIT_POS_X == 0 {
-                O::eval_outer::<Acc>(outer, row, reduced, &mut outer_words);
-            }
-            let leader_lane = UNIT_POS_PLANE - UNIT_POS_X;
+    #[unroll]
+    for m in 0usize..m_items {
+        let base = (group * m_items + m) * units;
+        slots[base + unit] = *lane_partials.index(m);
+    }
+    sync_cube();
+
+    #[unroll]
+    for step in 1usize..comptime!(units.ilog2() as usize + 1) {
+        let half = units >> step;
+        if unit < half {
             #[unroll]
-            for k in 0..comptime!(outer_live_words) {
-                let w = plane_shuffle(*outer_words.index(k), leader_lane);
-                *outer_words.index_mut(k) = w;
+            for m in 0usize..m_items {
+                let monoid = comptime!(barrier_spec.items[m].scalar_operation().unwrap().monoid());
+                let base = (group * m_items + m) * units;
+                let a = slots[base + unit];
+                let b = slots[base + unit + half];
+                slots[base + unit] = monoid.combine::<Acc>(a, b);
             }
         }
-        GroupReduce::Halving => {
-            let mut slots = Shared::<[Acc]>::new_slice(comptime!(groups * units));
-            let mut shared_outer =
-                Shared::<[u32]>::new_slice(comptime!((groups * outer_live_words).max(1)));
-            let first = group * units;
-            slots[first + unit] = lane_sum;
-            sync_cube();
+        sync_cube();
+    }
+
+    if active && UNIT_POS_X == 0 {
+        let mut results = Sequence::<Acc>::new();
+        #[unroll]
+        for m in 0usize..m_items {
+            let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
+            let base = (group * m_items + m) * units;
+            results.push(finalize_reduced::<Acc>(slots[base], reduced_extent, op));
+        }
+        P::eval_outer::<Acc>(arg, row, &results, outer_words, barrier);
+        if comptime!(bcast_words > 0) {
+            let out_base = group * bcast_words;
             #[unroll]
-            for step in 1..comptime!(units.ilog2() as usize + 1) {
-                let half = units >> step;
-                if unit < half {
-                    let a = slots[first + unit];
-                    let b = slots[first + unit + half];
-                    slots[first + unit] = monoid.combine::<Acc>(a, b);
-                }
-                sync_cube();
-            }
-            if active && UNIT_POS_X == 0 {
-                let reduced = finalize_reduced::<Acc>(slots[first], reduced_extent, operation);
-                O::eval_outer::<Acc>(outer, row, reduced, &mut outer_words);
-                if comptime!(outer_live_words > 0) {
-                    let out_base = group * outer_live_words;
-                    #[unroll]
-                    for k in 0..comptime!(outer_live_words) {
-                        shared_outer[out_base + k] = *outer_words.index(k);
-                    }
-                }
-            }
-            if comptime!(outer_live_words > 0) {
-                sync_cube();
-                let out_base = group * outer_live_words;
-                #[unroll]
-                for k in 0..comptime!(outer_live_words) {
-                    *outer_words.index_mut(k) = shared_outer[out_base + k];
-                }
+            for w in 0usize..bcast_words {
+                shared_outer[out_base + w] = *outer_words.index(comptime!(bcast_offset + w));
             }
         }
     }
 
-    outer_words
+    if comptime!(bcast_words > 0 || !is_last_barrier) {
+        sync_cube();
+    }
+    if comptime!(bcast_words > 0) {
+        let out_base = group * bcast_words;
+        #[unroll]
+        for w in 0usize..bcast_words {
+            *outer_words.index_mut(comptime!(bcast_offset + w)) = shared_outer[out_base + w];
+        }
+    }
 }
 
 /// Multi-row cube where each group of `units` units owns one row in registers (`HeldRow`).
 #[cube]
-pub fn cube_groups_compose_held_microkernel<
-    Acc: Numeric,
-    N: Size,
-    S0: ComposeStage0,
-    O: ComposeOuterStage,
-    S1: ComposeStage1<Held = S0::Held>,
->(
-    stage0: &S0::Arg,
-    outer: &mut O::Arg,
-    stage1: &mut S1::Arg,
+pub fn cube_groups_compose_held_microkernel<Acc: Numeric, N: Size, P: ComposeProgram>(
+    arg: &mut P::Arg,
     row: usize,
     rows: usize,
     lines_per_row: usize,
@@ -877,42 +1413,95 @@ pub fn cube_groups_compose_held_microkernel<
     #[comptime] shape: ComposeHeldShape,
     #[comptime] groups: usize,
     #[comptime] group_reduce: GroupReduce,
-    #[comptime] operation: ReduceOperation,
-    #[comptime] outer_live_words: usize,
+    #[comptime] spec: ComposeSpec,
 ) {
     let unit = UNIT_POS_X as usize;
     let active = row < rows;
-    let (lane_sum, held) =
-        held_pass1::<Acc, N, S0>(stage0, row, unit, lines_per_row, active, shape, operation);
-    let outer_words = group_reduce_and_outer::<Acc, O>(
-        outer,
-        lane_sum,
-        row,
-        active,
-        reduced_extent,
-        comptime!(shape.units),
-        groups,
-        group_reduce,
-        operation,
-        outer_live_words,
-    );
-    if active {
-        held_pass2::<N, S1>(stage1, row, unit, lines_per_row, &held, &outer_words, shape);
+    let mut held = init_held_row::<N, P>(&*arg, comptime!(shape.lines_per_unit));
+    let mut outer_words = init_outer_words(comptime!(spec.total_outer_live_words));
+    let k_barriers = comptime!(spec.barriers.len());
+
+    match comptime!(group_reduce) {
+        GroupReduce::Shuffles =>
+        {
+            #[unroll]
+            for barrier in 0usize..k_barriers {
+                let barrier_spec = comptime!(spec.barriers[barrier].clone());
+                let lane_partials = held_pass_barrier::<Acc, N, P>(
+                    &*arg,
+                    row,
+                    unit,
+                    lines_per_row,
+                    active,
+                    &mut held,
+                    &outer_words,
+                    shape,
+                    comptime!(barrier_spec.clone()),
+                    barrier,
+                );
+                group_shuffles_barrier_reduce_and_outer::<Acc, P>(
+                    arg,
+                    &lane_partials,
+                    &mut outer_words,
+                    row,
+                    active,
+                    reduced_extent,
+                    comptime!(shape.units),
+                    barrier_spec,
+                    barrier,
+                );
+            }
+        }
+        GroupReduce::Halving => {
+            let max_results = comptime!(spec.max_result_arity().max(1));
+            let max_bcast = comptime!(spec.max_broadcast_words().max(1));
+            let mut slots =
+                Shared::<[Acc]>::new_slice(comptime!(groups * shape.units * max_results));
+            let mut shared_outer =
+                Shared::<[u32]>::new_slice(comptime!((groups * max_bcast).max(1)));
+            #[unroll]
+            for barrier in 0usize..k_barriers {
+                let barrier_spec = comptime!(spec.barriers[barrier].clone());
+                let is_last = comptime!(barrier + 1 == k_barriers);
+                let lane_partials = held_pass_barrier::<Acc, N, P>(
+                    &*arg,
+                    row,
+                    unit,
+                    lines_per_row,
+                    active,
+                    &mut held,
+                    &outer_words,
+                    shape,
+                    comptime!(barrier_spec.clone()),
+                    barrier,
+                );
+                group_halving_barrier_reduce_and_outer::<Acc, P>(
+                    arg,
+                    &lane_partials,
+                    &mut slots,
+                    &mut shared_outer,
+                    &mut outer_words,
+                    row,
+                    active,
+                    reduced_extent,
+                    comptime!(shape.units),
+                    barrier_spec,
+                    barrier,
+                    is_last,
+                );
+            }
+        }
+    }
+
+    if comptime!(spec.has_final_element_stage) && active {
+        held_pass_final::<N, P>(arg, row, unit, lines_per_row, &held, &outer_words, shape);
     }
 }
 
 /// Multi-row cube where each group of `units` units owns one row in streaming mode.
 #[cube]
-pub fn cube_groups_compose_streaming_microkernel<
-    Acc: Numeric,
-    N: Size,
-    S0: ComposeStage0,
-    O: ComposeOuterStage,
-    S1: ComposeStage1,
->(
-    stage0: &S0::Arg,
-    outer: &mut O::Arg,
-    stage1: &mut S1::Arg,
+pub fn cube_groups_compose_streaming_microkernel<Acc: Numeric, N: Size, P: ComposeProgram>(
+    arg: &mut P::Arg,
     row: usize,
     rows: usize,
     lines_per_row: usize,
@@ -920,186 +1509,313 @@ pub fn cube_groups_compose_streaming_microkernel<
     #[comptime] units: usize,
     #[comptime] groups: usize,
     #[comptime] group_reduce: GroupReduce,
-    #[comptime] operation: ReduceOperation,
-    #[comptime] outer_live_words: usize,
+    #[comptime] spec: ComposeSpec,
 ) {
-    let monoid = comptime!(operation.monoid());
     let unit = UNIT_POS_X as usize;
     let active = row < rows;
-    let mut acc = Vector::<Acc, N>::new(Monoid::identity::<Acc>(monoid));
-    if active {
-        acc = streaming_strided_pass1::<Acc, N, S0>(
-            stage0,
-            row,
-            unit,
-            lines_per_row,
-            units,
-            operation,
-        );
+    let mut outer_words = init_outer_words(comptime!(spec.total_outer_live_words));
+    let k_barriers = comptime!(spec.barriers.len());
+
+    match comptime!(group_reduce) {
+        GroupReduce::Shuffles =>
+        {
+            #[unroll]
+            for barrier in 0usize..k_barriers {
+                let barrier_spec = comptime!(spec.barriers[barrier].clone());
+                let m_items = comptime!(barrier_spec.items.len());
+                let mut lane_partials = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
+                if active {
+                    let computed = streaming_strided_pass_barrier::<Acc, N, P>(
+                        &*arg,
+                        row,
+                        unit,
+                        lines_per_row,
+                        &outer_words,
+                        units,
+                        comptime!(barrier_spec.clone()),
+                        barrier,
+                    );
+                    #[unroll]
+                    for m in 0usize..m_items {
+                        *lane_partials.index_mut(m) = *computed.index(m);
+                    }
+                }
+                group_shuffles_barrier_reduce_and_outer::<Acc, P>(
+                    arg,
+                    &lane_partials,
+                    &mut outer_words,
+                    row,
+                    active,
+                    reduced_extent,
+                    units,
+                    barrier_spec,
+                    barrier,
+                );
+            }
+        }
+        GroupReduce::Halving => {
+            let max_results = comptime!(spec.max_result_arity().max(1));
+            let max_bcast = comptime!(spec.max_broadcast_words().max(1));
+            let mut slots = Shared::<[Acc]>::new_slice(comptime!(groups * units * max_results));
+            let mut shared_outer =
+                Shared::<[u32]>::new_slice(comptime!((groups * max_bcast).max(1)));
+            #[unroll]
+            for barrier in 0usize..k_barriers {
+                let barrier_spec = comptime!(spec.barriers[barrier].clone());
+                let m_items = comptime!(barrier_spec.items.len());
+                let is_last = comptime!(barrier + 1 == k_barriers);
+                let mut lane_partials = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
+                if active {
+                    let computed = streaming_strided_pass_barrier::<Acc, N, P>(
+                        &*arg,
+                        row,
+                        unit,
+                        lines_per_row,
+                        &outer_words,
+                        units,
+                        comptime!(barrier_spec.clone()),
+                        barrier,
+                    );
+                    #[unroll]
+                    for m in 0usize..m_items {
+                        *lane_partials.index_mut(m) = *computed.index(m);
+                    }
+                }
+                group_halving_barrier_reduce_and_outer::<Acc, P>(
+                    arg,
+                    &lane_partials,
+                    &mut slots,
+                    &mut shared_outer,
+                    &mut outer_words,
+                    row,
+                    active,
+                    reduced_extent,
+                    units,
+                    barrier_spec,
+                    barrier,
+                    is_last,
+                );
+            }
+        }
     }
-    let lane_sum = Monoid::reduce::<Acc, N>(acc, N::value(), monoid);
-    let outer_words = group_reduce_and_outer::<Acc, O>(
-        outer,
-        lane_sum,
-        row,
-        active,
-        reduced_extent,
-        units,
-        groups,
-        group_reduce,
-        operation,
-        outer_live_words,
-    );
-    if active {
-        streaming_strided_pass2::<N, S1>(stage1, row, unit, lines_per_row, &outer_words, units);
+
+    if comptime!(spec.has_final_element_stage) && active {
+        streaming_strided_pass_final::<N, P>(arg, row, unit, lines_per_row, &outer_words, units);
     }
 }
 
 // ===========================================================================
-// 4. Cube ownership (1 multi-plane cube per row, balanced plane-0 shuffle tree)
+// 4. Cube ownership (1 multi-plane cube per row: full K >= 1, M_k >= 1,
+//    dead-slot reuse HeldRow + Streaming, optional final element stage)
 // ===========================================================================
 
-/// Reduces `lane_sum` across `planes` planes (`CubeDim = (lanes, planes, 1)`) using `Acc::across` +
-/// a balanced plane-0 warp-shuffle tree (matching `across_planes_scalar` in
-/// `cubek-microkernel::reduce::cube::strided`), executes `OuterStage` on lane 0 of plane 0, and
-/// broadcasts `outer_live` words across the cube in two `sync_cube()` barriers total.
+/// Cooperative multi-item barrier reduction and `eval_outer` for `Cube` ownership, reusing one
+/// shared slab (`staged` of `planes * max_result_arity` + `shared_outer` of `max_broadcast_words`)
+/// across all `K` barriers.
 #[cube]
-fn cube_reduce_and_outer<Acc: Numeric, O: ComposeOuterStage>(
-    outer: &mut O::Arg,
-    lane_sum: Acc,
+#[allow(clippy::too_many_arguments)]
+fn cube_barrier_reduce_and_outer<Acc: Numeric, P: ComposeProgram>(
+    arg: &mut P::Arg,
+    lane_partials: &Sequence<Acc>,
+    staged: &mut Shared<[Acc]>,
+    shared_outer: &mut Shared<[u32]>,
+    outer_words: &mut Sequence<u32>,
     row: usize,
     reduced_extent: usize,
     #[comptime] planes: usize,
-    #[comptime] operation: ReduceOperation,
-    #[comptime] outer_live_words: usize,
-) -> Sequence<u32> {
-    let monoid = comptime!(operation.monoid());
-    let plane_total = Acc::across(lane_sum, UnitShare::Plane, monoid);
+    #[comptime] barrier_spec: BarrierSpec,
+    #[comptime] barrier: usize,
+    #[comptime] is_last_barrier: bool,
+) {
+    let m_items = comptime!(barrier_spec.items.len());
+    let bcast_offset = comptime!(barrier_spec.outer_word_offset);
+    let bcast_words = comptime!(barrier_spec.outer_live_words);
 
-    let mut staged = Shared::<[Acc]>::new_slice(planes);
-    let mut shared_outer = Shared::<[u32]>::new_slice(comptime!(outer_live_words.max(1)));
-    let mut outer_words = init_outer_words(outer_live_words);
-
-    if UNIT_POS_PLANE == 0 {
-        staged[PLANE_POS as usize] = plane_total;
+    #[unroll]
+    for m in 0usize..m_items {
+        let monoid = comptime!(barrier_spec.items[m].scalar_operation().unwrap().monoid());
+        let plane_total = Acc::across(*lane_partials.index(m), UnitShare::Plane, monoid);
+        if UNIT_POS_PLANE == 0 {
+            staged[m * planes + PLANE_POS as usize] = plane_total;
+        }
     }
     sync_cube();
 
     if PLANE_POS == 0 {
         let lane = UNIT_POS_PLANE as usize;
-        let val = if lane < planes {
-            staged[lane]
-        } else {
-            Monoid::identity::<Acc>(monoid)
-        };
         let share = comptime!(UnitShare::Group {
             unit_bits: planes.next_power_of_two() - 1,
         });
-        let total = Acc::across(val, share, monoid);
+        let mut results = Sequence::<Acc>::new();
+        #[unroll]
+        for m in 0usize..m_items {
+            let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
+            let monoid = comptime!(op.monoid());
+            let val = if lane < planes {
+                staged[m * planes + lane]
+            } else {
+                Monoid::identity::<Acc>(monoid)
+            };
+            let total = Acc::across(val, share, monoid);
+            results.push(finalize_reduced::<Acc>(total, reduced_extent, op));
+        }
         if lane == 0 {
-            let reduced = finalize_reduced::<Acc>(total, reduced_extent, operation);
-            O::eval_outer::<Acc>(outer, row, reduced, &mut outer_words);
+            P::eval_outer::<Acc>(arg, row, &results, outer_words, barrier);
             #[unroll]
-            for k in 0..comptime!(outer_live_words) {
-                shared_outer[k] = *outer_words.index(k);
+            for w in 0usize..bcast_words {
+                shared_outer[w] = *outer_words.index(comptime!(bcast_offset + w));
             }
         }
     }
-    sync_cube();
 
-    #[unroll]
-    for k in 0..comptime!(outer_live_words) {
-        *outer_words.index_mut(k) = shared_outer[k];
+    // Synchronize whenever outer words must be broadcast OR another barrier will reuse `staged`.
+    if comptime!(bcast_words > 0 || !is_last_barrier) {
+        sync_cube();
     }
-    outer_words
+    if comptime!(bcast_words > 0) {
+        #[unroll]
+        for w in 0usize..bcast_words {
+            *outer_words.index_mut(comptime!(bcast_offset + w)) = shared_outer[w];
+        }
+    }
 }
 
-/// One multi-plane cube owns one row in registers (`HeldRow`).
+/// One multi-plane cube owns one row in registers (`HeldRow`, full `K >= 1`, `M_k >= 1`,
+/// dead-slot reuse across barriers, optional final element stage).
 #[cube]
-pub fn cube_compose_held_microkernel<
-    Acc: Numeric,
-    N: Size,
-    S0: ComposeStage0,
-    O: ComposeOuterStage,
-    S1: ComposeStage1<Held = S0::Held>,
->(
-    stage0: &S0::Arg,
-    outer: &mut O::Arg,
-    stage1: &mut S1::Arg,
+pub fn cube_compose_held_microkernel<Acc: Numeric, N: Size, P: ComposeProgram>(
+    arg: &mut P::Arg,
     row: usize,
     lines_per_row: usize,
     reduced_extent: usize,
     #[comptime] lanes: usize,
     #[comptime] planes: usize,
     #[comptime] shape: ComposeHeldShape,
-    #[comptime] operation: ReduceOperation,
-    #[comptime] outer_live_words: usize,
+    #[comptime] spec: ComposeSpec,
 ) {
     let unit = PLANE_POS as usize * lanes + UNIT_POS_PLANE as usize;
-    let (lane_sum, held) =
-        held_pass1_active::<Acc, N, S0>(stage0, row, unit, lines_per_row, shape, operation);
-    let outer_words = cube_reduce_and_outer::<Acc, O>(
-        outer,
-        lane_sum,
-        row,
-        reduced_extent,
-        planes,
-        operation,
-        outer_live_words,
-    );
-    held_pass2::<N, S1>(stage1, row, unit, lines_per_row, &held, &outer_words, shape);
+    let max_results = comptime!(spec.max_result_arity().max(1));
+    let max_bcast = comptime!(spec.max_broadcast_words().max(1));
+    let mut staged = Shared::<[Acc]>::new_slice(comptime!(planes * max_results));
+    let mut shared_outer = Shared::<[u32]>::new_slice(max_bcast);
+    let mut held = init_held_row::<N, P>(&*arg, comptime!(shape.lines_per_unit));
+    let mut outer_words = init_outer_words(comptime!(spec.total_outer_live_words));
+
+    let k_barriers = comptime!(spec.barriers.len());
+    #[unroll]
+    for barrier in 0usize..k_barriers {
+        let barrier_spec = comptime!(spec.barriers[barrier].clone());
+        let is_last = comptime!(barrier + 1 == k_barriers);
+        let lane_partials = held_pass_barrier_active::<Acc, N, P>(
+            &*arg,
+            row,
+            unit,
+            lines_per_row,
+            &mut held,
+            &outer_words,
+            shape,
+            comptime!(barrier_spec.clone()),
+            barrier,
+        );
+        cube_barrier_reduce_and_outer::<Acc, P>(
+            arg,
+            &lane_partials,
+            &mut staged,
+            &mut shared_outer,
+            &mut outer_words,
+            row,
+            reduced_extent,
+            planes,
+            barrier_spec,
+            barrier,
+            is_last,
+        );
+    }
+
+    if comptime!(spec.has_final_element_stage) {
+        held_pass_final::<N, P>(arg, row, unit, lines_per_row, &held, &outer_words, shape);
+    }
 }
 
-/// One multi-plane cube owns one row in streaming mode.
+/// One multi-plane cube owns one row in streaming mode (full `K >= 1`, `M_k >= 1`, optional final
+/// element stage).
 #[cube]
-pub fn cube_compose_streaming_microkernel<
-    Acc: Numeric,
-    N: Size,
-    S0: ComposeStage0,
-    O: ComposeOuterStage,
-    S1: ComposeStage1,
->(
-    stage0: &S0::Arg,
-    outer: &mut O::Arg,
-    stage1: &mut S1::Arg,
+pub fn cube_compose_streaming_microkernel<Acc: Numeric, N: Size, P: ComposeProgram>(
+    arg: &mut P::Arg,
     row: usize,
     lines_per_row: usize,
     reduced_extent: usize,
     #[comptime] lanes: usize,
     #[comptime] planes: usize,
-    #[comptime] operation: ReduceOperation,
-    #[comptime] outer_live_words: usize,
+    #[comptime] spec: ComposeSpec,
 ) {
-    let monoid = comptime!(operation.monoid());
     let unit = PLANE_POS as usize * lanes + UNIT_POS_PLANE as usize;
     let stride = comptime!(lanes * planes);
-    let acc =
-        streaming_strided_pass1::<Acc, N, S0>(stage0, row, unit, lines_per_row, stride, operation);
-    let lane_sum = Monoid::reduce::<Acc, N>(acc, N::value(), monoid);
-    let outer_words = cube_reduce_and_outer::<Acc, O>(
-        outer,
-        lane_sum,
-        row,
-        reduced_extent,
-        planes,
-        operation,
-        outer_live_words,
-    );
-    streaming_strided_pass2::<N, S1>(stage1, row, unit, lines_per_row, &outer_words, stride);
+    let max_results = comptime!(spec.max_result_arity().max(1));
+    let max_bcast = comptime!(spec.max_broadcast_words().max(1));
+    let mut staged = Shared::<[Acc]>::new_slice(comptime!(planes * max_results));
+    let mut shared_outer = Shared::<[u32]>::new_slice(max_bcast);
+    let mut outer_words = init_outer_words(comptime!(spec.total_outer_live_words));
+
+    let k_barriers = comptime!(spec.barriers.len());
+    #[unroll]
+    for barrier in 0usize..k_barriers {
+        let barrier_spec = comptime!(spec.barriers[barrier].clone());
+        let is_last = comptime!(barrier + 1 == k_barriers);
+        let lane_partials = streaming_strided_pass_barrier::<Acc, N, P>(
+            &*arg,
+            row,
+            unit,
+            lines_per_row,
+            &outer_words,
+            stride,
+            comptime!(barrier_spec.clone()),
+            barrier,
+        );
+        cube_barrier_reduce_and_outer::<Acc, P>(
+            arg,
+            &lane_partials,
+            &mut staged,
+            &mut shared_outer,
+            &mut outer_words,
+            row,
+            reduced_extent,
+            planes,
+            barrier_spec,
+            barrier,
+            is_last,
+        );
+    }
+
+    if comptime!(spec.has_final_element_stage) {
+        streaming_strided_pass_final::<N, P>(arg, row, unit, lines_per_row, &outer_words, stride);
+    }
 }
 
-/// Shared memory bytes required by [`cube_reduce_and_outer`].
+/// Shared memory bytes required by [`cube_barrier_reduce_and_outer`] (single-item convenience).
 pub fn cube_compose_shared_bytes(
     planes: usize,
     acc_bytes: usize,
     outer_live_words: usize,
 ) -> usize {
-    planes * acc_bytes + outer_live_words.max(1) * size_of::<u32>()
+    cube_compose_shared_bytes_for_items(planes, 1, acc_bytes, outer_live_words)
+}
+
+/// Shared memory bytes required by [`cube_barrier_reduce_and_outer`] for `max_result_arity`
+/// parallel result scalars and `max_broadcast_words` broadcast words.
+pub fn cube_compose_shared_bytes_for_items(
+    planes: usize,
+    max_result_arity: usize,
+    acc_bytes: usize,
+    max_broadcast_words: usize,
+) -> usize {
+    planes * max_result_arity.max(1) * acc_bytes + max_broadcast_words.max(1) * size_of::<u32>()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compose::{BarrierSpec, ReduceItemSpec};
     use cubek_std::devices;
 
     #[test]
@@ -1119,5 +1835,42 @@ mod tests {
             assert_eq!(GroupReduce::of(&hw, 16), GroupReduce::Halving);
             assert!(GroupReduce::Halving.shared_bytes_per_group(16, 4, 2) > 0);
         }
+    }
+
+    #[test]
+    fn compose_spec_and_shared_slab_sizing_handle_parallel_and_multi_barrier() {
+        let spec = ComposeSpec {
+            barriers: vec![
+                BarrierSpec::with_outer_slice(
+                    vec![
+                        ReduceItemSpec::scalar(ReduceOperation::Sum),
+                        ReduceItemSpec::scalar(ReduceOperation::Sum),
+                    ],
+                    0,
+                    2,
+                ),
+                BarrierSpec::with_outer_slice(
+                    vec![ReduceItemSpec::scalar(ReduceOperation::Sum)],
+                    2,
+                    0,
+                ),
+            ],
+            total_outer_live_words: 2,
+            has_final_element_stage: false,
+        };
+        assert_eq!(spec.barrier_count(), 2);
+        assert_eq!(spec.max_items_per_barrier(), 2);
+        assert_eq!(spec.max_result_arity(), 2);
+        assert_eq!(spec.max_broadcast_words(), 2);
+        assert!(!spec.is_single_scalar_with_final());
+        assert_eq!(
+            cube_compose_shared_bytes_for_items(
+                8,
+                spec.max_result_arity(),
+                4,
+                spec.max_broadcast_words()
+            ),
+            8 * 2 * 4 + 2 * 4
+        );
     }
 }

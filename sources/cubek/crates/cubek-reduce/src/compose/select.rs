@@ -84,10 +84,16 @@ pub(crate) fn select_candidate_name(
         }
 
         // 4. Medium-to-long rows (or narrow HeldRow declines): CubeHeld preferred (escalating
-        //    plane count to fit registers).
+        //    plane count up to 32 when multi-barrier/high-recompute bodies fit registers).
         let extent = problem.reduced_extent();
+        let multi_or_recompute = problem.spec.barrier_count() > 1
+            || problem.retention.streaming_recompute_ops_per_elem > 0;
         let held_order: &[usize] = if extent >= 4096 {
-            &[16, 8, 4, 2]
+            if multi_or_recompute {
+                &[16, 32, 8, 4, 2]
+            } else {
+                &[16, 8, 4, 2]
+            }
         } else if extent >= 1024 {
             &[8, 16, 4, 2]
         } else if lines >= lanes * 4 {

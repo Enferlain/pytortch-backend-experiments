@@ -6,10 +6,10 @@
 //! ([`HeldRow`]) and cooperative row ownership (`Unit`, `CubeGroups`, `Plane`, `Cube`)
 //! across both register-held (`HeldRow`) and re-read (`Streaming`) execution modes.
 //!
-//! Unlike `rms_norm`, nothing here is tied to a specific formula, element type,
-//! or single-input shape: callers supply three stage hooks
-//! ([`ComposeStage0`], [`ComposeOuterStage`], [`ComposeStage1`]) and a
-//! [`HeldLineFamily`] for whatever live values cross the reduction barrier.
+//! Callers implement the barrier-indexed [`ComposeProgram`] trait paired with a
+//! [`ComposeSpec`] (`K >= 1` barriers, `M_k >= 1` reductions per barrier, optional final
+//! `PerElement(K)` stage) and a [`HeldLineFamily`] for cross-barrier live values (with
+//! in-place dead-slot reuse).
 
 mod held;
 mod ownership;

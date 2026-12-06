@@ -355,3 +355,43 @@ Measured during dual-GPU qualification of the replayed Inductor composed-reducti
     full coalescing and minimal registers); tightened `PlaneHeld`/`PlaneStreaming` from
     `lines <= lanes * 4` to `lines <= lanes * 2`; and added `32` first in `stream_order` for
     `extent >= 8192`.
+
+## Multi-reduction composition (`multi-reduction-compose`, Milestone 2A)
+
+Generalized `cubek-microkernel::compose` and `cubek-reduce::compose` from Milestone 1's fixed
+single-barrier 3-trait hook trio to a barrier-indexed, coupled-ready `ComposeProgram` contract:
+
+- **Task 2.1 (ecosystem `ComposeProgram` contract & `Cube` vertical slice):**
+  - Replaced `ComposeStage0` / `ComposeOuterStage` / `ComposeStage1` / `Stage0Output` with
+    `ComposeProgram`, `ComposeSpec`, `BarrierSpec` (`outer_word_offset`, `outer_live_words`),
+    `ReduceItemSpec` / `ReduceItemKind` (`input_arity`, `result_arity`, scalar `Sum`/`Mean`/`Prod`/
+    `Max`/`Min`, extensible to future coupled `Welford` projections without redesign),
+    `HeldSlotSpec`, and `RetentionSummary`.
+  - Added `HeldRow::get_mut` for in-place cross-barrier dead-slot reuse and
+    `ComposeHeldShape::fit_for_compose` accounting for parallel accumulator (`M_k > 1`) and
+    persistent `outer_live_words` register overhead.
+  - Generalized `cube_compose_held_microkernel` and `cube_compose_streaming_microkernel` to
+    arbitrary `K >= 1` barriers, `M_k >= 1` parallel scalar reductions per barrier (sharing one
+    `Shared<[Acc]>` slab of `planes * max_result_arity` and one `sync_cube()` per barrier), and
+    optional final `PerElement(K)` stages (`has_final_element_stage = false` skips the final pass
+    and redundant final `sync_cube()`).
+  - Verified with `cubek-microkernel --lib compose` (3/3) and `cubek-reduce --features cubecl/cuda
+    --test compose` (11/11: all Milestone 1 `K = 1` tests plus `K = 2` Softmax dead-slot reuse,
+    `K = 2` exact small-integer two-pass variance, `K = 1, M = 2` parallel `[Min, Max]` with
+    `NaN`/`±inf` propagation, and `K = 2` outer-only LogSumExp).
+- **Task 2.3 (`Unit`, `CubeGroups` `Shuffles` + `Halving`, `Plane` topologies & `select_by_rule`):**
+  - Generalized `unit_compose_{held,streaming}_microkernel` (adding `streaming_unit_pass_barrier`),
+    `plane_compose_{held,streaming}_microkernel` (`plane_barrier_reduce_and_outer`, 0 shared mem,
+    0 `sync_cube()`), and `cube_groups_compose_{held,streaming}_microkernel` (`Shuffles` and
+    portable `Halving` reusing one shared slab `groups * units * max_result_arity` +
+    `(groups * max_broadcast_words).max(1)` across all `K` barriers with `sync_cube()` when
+    `bcast_words > 0 || !is_last_barrier`).
+  - Removed the vertical-slice non-Cube gate in `candidate.rs::prepare_setting` and allowed
+    multi-barrier/recompute `CubeHeld` selection in `select.rs` to escalate to `planes = 32` when
+    `planes = 16` declines registers.
+  - Verified all applicable candidates across all 4 topologies (`Unit`, `CubeGroups` `Shuffles` +
+    `Halving`, `Plane`, `Cube`, both `HeldRow` and `Streaming`) on `K = 2` Softmax, `K = 2` exact
+    small-integer variance, `M = 2` parallel `[Min, Max]` + NaN propagation, and `K = 2` outer-only
+    LogSumExp (`cubek-reduce --features cubecl/cuda --test compose`, 11/11), plus `select_by_rule`
+    across all 6 device fixtures (`m2_pro`, `wgpu_no_subgroups`, `rdna_range`, `cpu_12`, `lanes_4`,
+    `lanes_128`).

@@ -13,8 +13,7 @@ use cubecl::prelude::LaunchArg;
 use cubecl::tile::launch::Decline;
 use cubecl::{CubeCount, CubeDim};
 use cubek_microkernel::compose::{
-    ComposeHeldShape, ComposeOuterStage, ComposeStage0, ComposeStage1, GroupReduce,
-    cube_compose_shared_bytes,
+    ComposeHeldShape, ComposeProgram, GroupReduce, cube_compose_shared_bytes_for_items,
 };
 use cubek_std::Hardware;
 use cubek_std::microkernel::{
@@ -196,31 +195,23 @@ impl ComposeCandidate {
     }
 
     /// Prepares and launches this candidate for `problem` on `client`, invoking the caller's
-    /// stage-argument builders with the [`ComposePrepared`] launch parameters (chosen `lane_count`,
-    /// `is_held`, etc.).
-    pub fn launch<S0, O, S1>(
+    /// program-argument builder with the [`ComposePrepared`] launch parameters (chosen
+    /// `lane_count`, `is_held`, etc.).
+    pub fn launch<P: ComposeProgram>(
         &self,
         client: &Client,
         problem: &ComposeRoutineProblem,
-        stage0: impl FnOnce(&ComposePrepared) -> <S0::Arg as LaunchArg>::RuntimeArg,
-        outer: impl FnOnce(&ComposePrepared) -> <O::Arg as LaunchArg>::RuntimeArg,
-        stage1: impl FnOnce(&ComposePrepared) -> <S1::Arg as LaunchArg>::RuntimeArg,
-    ) -> Result<(), Decline>
-    where
-        S0: ComposeStage0,
-        O: ComposeOuterStage,
-        S1: ComposeStage1<Held = S0::Held>,
-    {
+        program: impl FnOnce(&ComposePrepared) -> <P::Arg as LaunchArg>::RuntimeArg,
+    ) -> Result<(), Decline> {
         let prepared = self.try_prepare_problem(problem)?;
         let rows = problem.row_count();
         let lane_count = prepared.lane_count();
         let lines_per_row = problem.lines_per_row(lane_count);
         let reduced_extent = problem.reduced_extent();
-        let stage0_arg = stage0(&prepared);
-        let outer_arg = outer(&prepared);
-        let stage1_arg = stage1(&prepared);
+        let program_arg = program(&prepared);
         let launch = prepared.launch();
-        let bp = *prepared.blueprint();
+        let bp = prepared.blueprint();
+        let spec = bp.spec.clone();
 
         // SAFETY: `prepare_setting` validated cube/grid limits, shared-memory budgets, and
         // alignment; stage kernels guard out-of-range rows and tail lines against `rows` and
@@ -228,39 +219,33 @@ impl ComposeCandidate {
         unsafe {
             match (bp.kind, bp.mode) {
                 (ComposeBlueprintKind::Unit { units_per_cube }, ComposeMode::Held(shape)) => {
-                    unit_compose_held_kernel::launch_unchecked::<S0, O, S1>(
+                    unit_compose_held_kernel::launch_unchecked::<P>(
                         client,
                         launch.cube_count.clone(),
                         launch.cube_dim,
                         lane_count,
-                        stage0_arg,
-                        outer_arg,
-                        stage1_arg,
+                        program_arg,
                         rows,
                         lines_per_row,
                         reduced_extent,
                         units_per_cube,
                         shape,
-                        bp.operation,
-                        bp.outer_live_words,
+                        spec,
                         bp.accumulator,
                     );
                 }
                 (ComposeBlueprintKind::Unit { units_per_cube }, ComposeMode::Streaming) => {
-                    unit_compose_streaming_kernel::launch_unchecked::<S0, O, S1>(
+                    unit_compose_streaming_kernel::launch_unchecked::<P>(
                         client,
                         launch.cube_count.clone(),
                         launch.cube_dim,
                         lane_count,
-                        stage0_arg,
-                        outer_arg,
-                        stage1_arg,
+                        program_arg,
                         rows,
                         lines_per_row,
                         reduced_extent,
                         units_per_cube,
-                        bp.operation,
-                        bp.outer_live_words,
+                        spec,
                         bp.accumulator,
                     );
                 }
@@ -270,21 +255,18 @@ impl ComposeCandidate {
                     },
                     ComposeMode::Held(shape),
                 ) => {
-                    plane_compose_held_kernel::launch_unchecked::<S0, O, S1>(
+                    plane_compose_held_kernel::launch_unchecked::<P>(
                         client,
                         launch.cube_count.clone(),
                         launch.cube_dim,
                         lane_count,
-                        stage0_arg,
-                        outer_arg,
-                        stage1_arg,
+                        program_arg,
                         rows,
                         lines_per_row,
                         reduced_extent,
                         planes_per_cube,
                         shape,
-                        bp.operation,
-                        bp.outer_live_words,
+                        spec,
                         bp.accumulator,
                     );
                 }
@@ -295,21 +277,18 @@ impl ComposeCandidate {
                     },
                     ComposeMode::Streaming,
                 ) => {
-                    plane_compose_streaming_kernel::launch_unchecked::<S0, O, S1>(
+                    plane_compose_streaming_kernel::launch_unchecked::<P>(
                         client,
                         launch.cube_count.clone(),
                         launch.cube_dim,
                         lane_count,
-                        stage0_arg,
-                        outer_arg,
-                        stage1_arg,
+                        program_arg,
                         rows,
                         lines_per_row,
                         reduced_extent,
                         lanes,
                         planes_per_cube,
-                        bp.operation,
-                        bp.outer_live_words,
+                        spec,
                         bp.accumulator,
                     );
                 }
@@ -321,22 +300,19 @@ impl ComposeCandidate {
                     },
                     ComposeMode::Held(shape),
                 ) => {
-                    cube_groups_compose_held_kernel::launch_unchecked::<S0, O, S1>(
+                    cube_groups_compose_held_kernel::launch_unchecked::<P>(
                         client,
                         launch.cube_count.clone(),
                         launch.cube_dim,
                         lane_count,
-                        stage0_arg,
-                        outer_arg,
-                        stage1_arg,
+                        program_arg,
                         rows,
                         lines_per_row,
                         reduced_extent,
                         shape,
                         groups,
                         group_reduce,
-                        bp.operation,
-                        bp.outer_live_words,
+                        spec,
                         bp.accumulator,
                     );
                 }
@@ -348,61 +324,52 @@ impl ComposeCandidate {
                     },
                     ComposeMode::Streaming,
                 ) => {
-                    cube_groups_compose_streaming_kernel::launch_unchecked::<S0, O, S1>(
+                    cube_groups_compose_streaming_kernel::launch_unchecked::<P>(
                         client,
                         launch.cube_count.clone(),
                         launch.cube_dim,
                         lane_count,
-                        stage0_arg,
-                        outer_arg,
-                        stage1_arg,
+                        program_arg,
                         rows,
                         lines_per_row,
                         reduced_extent,
                         units,
                         groups,
                         group_reduce,
-                        bp.operation,
-                        bp.outer_live_words,
+                        spec,
                         bp.accumulator,
                     );
                 }
                 (ComposeBlueprintKind::Cube { lanes, planes }, ComposeMode::Held(shape)) => {
-                    cube_compose_held_kernel::launch_unchecked::<S0, O, S1>(
+                    cube_compose_held_kernel::launch_unchecked::<P>(
                         client,
                         launch.cube_count.clone(),
                         launch.cube_dim,
                         lane_count,
-                        stage0_arg,
-                        outer_arg,
-                        stage1_arg,
+                        program_arg,
                         rows,
                         lines_per_row,
                         reduced_extent,
                         lanes,
                         planes,
                         shape,
-                        bp.operation,
-                        bp.outer_live_words,
+                        spec,
                         bp.accumulator,
                     );
                 }
                 (ComposeBlueprintKind::Cube { lanes, planes }, ComposeMode::Streaming) => {
-                    cube_compose_streaming_kernel::launch_unchecked::<S0, O, S1>(
+                    cube_compose_streaming_kernel::launch_unchecked::<P>(
                         client,
                         launch.cube_count.clone(),
                         launch.cube_dim,
                         lane_count,
-                        stage0_arg,
-                        outer_arg,
-                        stage1_arg,
+                        program_arg,
                         rows,
                         lines_per_row,
                         reduced_extent,
                         lanes,
                         planes,
-                        bp.operation,
-                        bp.outer_live_words,
+                        spec,
                         bp.accumulator,
                     );
                 }
@@ -454,22 +421,62 @@ pub(crate) fn prepare_setting(
             why: "composed reduction currently requires a contiguous reduction axis (stride == 1)",
         });
     }
-    if problem.operation.carrier().carries_indices() || problem.operation.written_per_row() != 1 {
+    let spec = &problem.spec;
+    if spec.barriers.is_empty() {
         return Err(Decline::Unserved {
-            why: "composed reduction currently supports single-value carriers only",
+            why: "composed reduction requires at least one reduction barrier",
         });
+    }
+    for barrier in &spec.barriers {
+        if barrier.items.is_empty() {
+            return Err(Decline::Unserved {
+                why: "composed reduction barrier must contain at least one reduction item",
+            });
+        }
+        if barrier
+            .outer_word_offset
+            .saturating_add(barrier.outer_live_words)
+            > spec.total_outer_live_words
+        {
+            return Err(Decline::Unserved {
+                why: "barrier outer broadcast slice exceeds total_outer_live_words",
+            });
+        }
+        for item in &barrier.items {
+            let Some(op) = item.scalar_operation() else {
+                return Err(Decline::Unserved {
+                    why: "composed reduction currently supports scalar reduction items only",
+                });
+            };
+            if item.input_arity != 1 || item.result_arity != 1 {
+                return Err(Decline::Unserved {
+                    why: "scalar reduction items require input_arity == 1 and result_arity == 1",
+                });
+            }
+            if op.carrier().carries_indices() || op.written_per_row() != 1 {
+                return Err(Decline::Unserved {
+                    why: "composed reduction currently supports single-value carriers only",
+                });
+            }
+        }
     }
 
     let lane_count = problem.vector_size(hw);
     let lines_per_row = problem.lines_per_row(lane_count);
     let max_units = hw.properties.hardware.max_units_per_cube as usize;
+    let max_items = spec.max_items_per_barrier();
+    let total_outer_words = spec.total_outer_live_words;
+    let max_results = spec.max_result_arity();
+    let max_bcast = spec.max_broadcast_words();
+    let held_regs_per_elem = problem
+        .retention
+        .held_regs_per_elem(problem.storage_elem.size());
     let make_bp = |kind: ComposeBlueprintKind, mode: ComposeMode| ComposeBlueprint {
         kind,
         lane_count,
         mode,
-        operation: problem.operation,
+        spec: spec.clone(),
         accumulator: problem.accumulator,
-        outer_live_words: problem.outer_live_words,
     };
 
     match setting {
@@ -479,14 +486,15 @@ pub(crate) fn prepare_setting(
                     why: "units_per_cube exceeds device max_units_per_cube",
                 });
             }
-            let shape = ComposeHeldShape::fit_with_storage(
+            let shape = ComposeHeldShape::fit_for_regs(
                 hw,
                 lines_per_row,
                 1,
                 units_per_cube,
                 lane_count,
-                problem.live_bytes_per_elem,
-                problem.storage_elem.size(),
+                held_regs_per_elem,
+                max_items,
+                total_outer_words,
             )
             .ok_or(Decline::Unserved {
                 why: "row exceeds HeldRow per-unit line or register budget",
@@ -553,10 +561,11 @@ pub(crate) fn prepare_setting(
                 _ => (128usize.min(max_units) / units).max(1),
             };
             let shared_memory = groups
-                * group_reduce.shared_bytes_per_group(
+                * group_reduce.shared_bytes_per_group_for_items(
                     units,
+                    max_results,
                     problem.accumulator.size(),
-                    problem.outer_live_words,
+                    max_bcast,
                 );
             if shared_memory > hw.shared_memory_budget() {
                 return Err(Decline::Unserved {
@@ -564,14 +573,15 @@ pub(crate) fn prepare_setting(
                 });
             }
             let mode = if setting.is_held() {
-                let shape = ComposeHeldShape::fit_with_storage(
+                let shape = ComposeHeldShape::fit_for_regs(
                     hw,
                     lines_per_row,
                     units,
                     units * groups,
                     lane_count,
-                    problem.live_bytes_per_elem,
-                    problem.storage_elem.size(),
+                    held_regs_per_elem,
+                    max_items,
+                    total_outer_words,
                 )
                 .ok_or(Decline::Unserved {
                     why: "row exceeds HeldRow per-unit line or register budget",
@@ -609,14 +619,15 @@ pub(crate) fn prepare_setting(
                 });
             }
             let mode = if setting.is_held() {
-                let shape = ComposeHeldShape::fit_with_storage(
+                let shape = ComposeHeldShape::fit_for_regs(
                     hw,
                     lines_per_row,
                     lanes,
                     lanes * planes_per_cube,
                     lane_count,
-                    problem.live_bytes_per_elem,
-                    problem.storage_elem.size(),
+                    held_regs_per_elem,
+                    max_items,
+                    total_outer_words,
                 )
                 .ok_or(Decline::Unserved {
                     why: "row exceeds HeldRow per-unit line or register budget",
@@ -651,10 +662,11 @@ pub(crate) fn prepare_setting(
                     why: "cube plane count exceeds device limits or plane-0 shuffle width",
                 });
             }
-            let shared_memory = cube_compose_shared_bytes(
+            let shared_memory = cube_compose_shared_bytes_for_items(
                 planes,
+                max_results,
                 problem.accumulator.size(),
-                problem.outer_live_words,
+                max_bcast,
             );
             if shared_memory > hw.shared_memory_budget() {
                 return Err(Decline::Unserved {
@@ -662,14 +674,15 @@ pub(crate) fn prepare_setting(
                 });
             }
             let mode = if setting.is_held() {
-                let shape = ComposeHeldShape::fit_with_storage(
+                let shape = ComposeHeldShape::fit_for_regs(
                     hw,
                     lines_per_row,
                     planes * lanes,
                     planes * lanes,
                     lane_count,
-                    problem.live_bytes_per_elem,
-                    problem.storage_elem.size(),
+                    held_regs_per_elem,
+                    max_items,
+                    total_outer_words,
                 )
                 .ok_or(Decline::Unserved {
                     why: "row exceeds HeldRow per-unit line or register budget",
@@ -707,31 +720,50 @@ fn estimate_prepared(
     let rows_per_cube = blueprint.rows_per_cube().min(problem.row_count()) as u64;
     let row_elems = problem.reduced_extent() as u64;
     let is_held = prepared.is_held();
-    // HeldRow reads retained inputs once; Streaming re-reads live inputs in Pass 2.
     let read_bytes_per_elem = if is_held {
-        problem.read_bytes_per_elem
+        problem.retention.held_read_bytes_per_elem
     } else {
-        problem.read_bytes_per_elem + problem.live_bytes_per_elem
+        problem.retention.streaming_read_bytes_per_elem
     };
     let read_bytes = rows_per_cube * row_elems * read_bytes_per_elem as u64;
-    let write_bytes = rows_per_cube * row_elems * problem.write_bytes_per_elem as u64;
+    let write_bytes = rows_per_cube * row_elems * problem.retention.write_bytes_per_elem as u64;
     let run_bytes = (blueprint.lane_count() * problem.storage_elem.size()).max(1);
 
+    let max_items = problem.spec.max_items_per_barrier().max(1);
     let work = match blueprint.mode() {
-        ComposeMode::Held(shape) => shape.unit_work_with_storage(
-            blueprint.lane_count(),
-            problem.live_bytes_per_elem,
-            problem.storage_elem.size(),
-        ),
+        ComposeMode::Held(shape) => {
+            let mut uw = shape.unit_work_with_storage(
+                blueprint.lane_count(),
+                problem.live_bytes_per_elem(),
+                problem.storage_elem.size(),
+            );
+            uw.registers = uw
+                .registers
+                .saturating_add((max_items.saturating_sub(1) * 4) as u32);
+            uw
+        }
         ComposeMode::Streaming => UnitWork {
             instruction: ArithmeticInstruction::Vector,
-            registers: (blueprint.lane_count() * 2).max(4) as u32,
+            registers: if max_items == 1 {
+                (blueprint.lane_count() * 2).max(4) as u32
+            } else {
+                (max_items * 4) as u32
+            },
         },
     };
-    let stages = problem
+    let stages = (problem
         .lines_per_row(blueprint.lane_count())
-        .div_ceil(blueprint.units_per_row()) as u64;
-    let shared_bytes = prepared.shared_memory() as u64;
+        .div_ceil(blueprint.units_per_row())
+        * problem.spec.barrier_count().max(1)) as u64;
+    let shared_bytes = (prepared.shared_memory() * problem.spec.barrier_count().max(1)) as u64;
+    let ops_per_elem = (problem.spec.barrier_count()
+        + usize::from(problem.spec.has_final_element_stage)
+        + if is_held {
+            0
+        } else {
+            problem.retention.streaming_recompute_ops_per_elem
+        })
+    .max(1) as u64;
 
     KernelEstimate {
         cubes,
@@ -741,7 +773,7 @@ fn estimate_prepared(
         },
         demand: Some(problem.demand()),
         staging: Some(CubeStaging {
-            operations: (rows_per_cube * row_elems * 2) as f64,
+            operations: (rows_per_cube * row_elems * ops_per_elem) as f64,
             reads: vec![GlobalStream {
                 bytes: read_bytes,
                 run_bytes,

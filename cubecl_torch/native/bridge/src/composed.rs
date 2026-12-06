@@ -18,10 +18,9 @@
 //!    semantic analysis.
 //!
 //! Reuses [`crate::fusion`] (`RecordedBuffer`, `build_array_table`,
-//! `gather_lanes`, `int64`, `to_int64`, `lane_offset`) and
-//! [`cubecl_stage0::replay::emit_with_seeds`] for multi-stage IR emission over
-//! CubeK's [`ComposeStage0`], [`ComposeOuterStage`], [`ComposeStage1`], and
-//! [`HeldLineFamily`] extension traits.
+//! `int64`, `to_int64`) and [`cubecl_stage0::replay`] for multi-stage IR
+//! emission over CubeK's [`ComposeProgram`] and [`HeldLineFamily`] extension
+//! traits.
 
 use crate::fusion::{RecordedBuffer, build_array_table, int64, to_int64};
 use cubecl::frontend::assign;
@@ -42,16 +41,16 @@ use cubecl::unexpanded;
 use cubecl_stage0::replay;
 use cubek_reduce::ReduceOperation;
 use cubek_reduce::compose::{
-    ComposeCandidate, ComposeOuterStage, ComposePrepared, ComposeRoutineProblem, ComposeStage0,
-    ComposeStage1, HeldLineFamily, Stage0Output, Stage0OutputExpand,
+    BarrierSpec, ComposeCandidate, ComposePrepared, ComposeProgram, ComposeRoutineProblem,
+    ComposeSpec, HeldLineFamily, HeldSlotSpec, ReduceItemSpec, RetentionSummary,
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 type Error = Box<dyn std::error::Error>;
 
-/// Maximum 32-bit words allowed in the `PerOuter -> Stage1` broadcast cut.
-pub const MAX_OUTER_LIVE_WORDS: usize = 16;
+/// Maximum 32-bit words allowed in the persistent `outer_words` broadcast cut across all barriers.
+pub const MAX_OUTER_LIVE_WORDS: usize = 24;
 
 // ===========================================================================
 // Layer 1: Pure Semantic Stage-DAG & Liveness Analysis
@@ -75,14 +74,18 @@ pub struct BarrierReduction {
     pub dtype: String,
 }
 
-/// One semantic cross-stage live SSA value and its minimal defining sub-DAG
-/// inside its producer region.
+/// One semantic cross-stage live SSA value, its lifetime `[def_stage, last_use_stage]`,
+/// and its minimal defining sub-DAG inside its producer region.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
 pub struct LiveValue {
     pub id: String,
     pub dtype: String,
     pub domain: Domain,
+    /// Producer stage (`0..K` for `Element`, producing barrier `0..K` for `Outer`).
+    pub def_stage: usize,
+    /// Last consuming stage (`1..=K` for `Element`; consuming barrier/final stage `1..=K` for `Outer`).
+    pub last_use_stage: usize,
     /// Descriptor op indices (sorted in program order) forming the minimal
     /// defining sub-DAG of `id` inside its producer stage.
     pub defining_ops: Vec<usize>,
@@ -107,11 +110,11 @@ pub struct SemanticStageDag {
     pub reduction_stores: Vec<usize>,
     /// Outer-scope store op indices (in descriptor order).
     pub outer_stores: Vec<usize>,
-    /// Semantic `ElementLive(0 -> 1)`: `Element`-domain SSA ops at depth 0
-    /// consumed by any op in `PerElement(1)` (or depth-0 reduction stores).
+    /// Outer-scope stores grouped by executing barrier `0..K`.
+    pub outer_stores_by_barrier: Vec<Vec<usize>>,
+    /// Semantic `ElementLive` values across all barrier cuts `0..=K` with `[def_stage, last_use_stage]`.
     pub element_live: Vec<LiveValue>,
-    /// Semantic `OuterLive(0 -> 1)`: non-constant `Outer`-domain SSA ops
-    /// (depth 0 or depth 1) consumed by any op in `PerElement(1)`.
+    /// Semantic `OuterLive` values across all barrier cuts `0..=K` with `[def_stage, last_use_stage]`.
     pub outer_live: Vec<LiveValue>,
 }
 
@@ -205,6 +208,14 @@ impl SemanticStageDag {
         replay::validate(descriptor)?;
         let ops = descriptor["ops"].as_array().ok_or("operations missing")?;
         for op in ops {
+            if op["op"].as_str() == Some("reduction")
+                && let Some(rt) = op["reduction_type"].as_str()
+                && matches!(rt, "welford_reduce" | "welford_combine")
+            {
+                parse_reduce_operation(rt)?;
+            }
+        }
+        for op in ops {
             let name = op["op"].as_str().unwrap_or("");
             if matches!(
                 name,
@@ -293,6 +304,7 @@ impl SemanticStageDag {
         let mut per_outer_ops = vec![Vec::new(); barrier_count];
         let mut reduction_stores = Vec::new();
         let mut outer_stores = Vec::new();
+        let mut outer_stores_by_barrier = vec![Vec::new(); barrier_count];
 
         for (i, op) in ops.iter().enumerate() {
             let name = op["op"].as_str().unwrap_or("");
@@ -332,16 +344,13 @@ impl SemanticStageDag {
                         if barrier_count > 0 {
                             let layer = depth.saturating_sub(1);
                             per_outer_ops[layer].push(i);
+                            outer_stores_by_barrier[layer].push(i);
                         }
                     } else {
                         reduction_stores.push(i);
-                        // Place all reduction-scope stores in the post-barrier consumer
-                        // region when a barrier exists so Stage 0 remains read-only.
-                        let layer = if barrier_count > 0 {
-                            depth.max(1)
-                        } else {
-                            depth
-                        };
+                        // All reduction-scope stores execute in the final PerElement(K) stage
+                        // so every barrier pass 0..K remains strictly read-only.
+                        let layer = barrier_count;
                         per_element_ops[layer].push(i);
                     }
                 }
@@ -355,98 +364,249 @@ impl SemanticStageDag {
             }
         }
 
-        // 3. Semantic cross-stage live cuts for K >= 1 (`PerElement(0)` / `PerOuter(0)` -> `PerElement(1)`).
+        // 3. Semantic cross-barrier live cuts across all stages `0..=K`:
+        //    - `elem_def[idx]`: earliest stage `s in 0..K` whose backward closure needs `Element` op `idx`.
+        //    - `elem_last_use[idx]`: latest stage `s in 1..=K` that reads an earlier-stage `Element` op `idx`.
+        //    - `outer_last_use[idx]`: latest stage `s in 1..=K` (`PerElement(s)` or `PerOuter(s)`)
+        //      that reads a non-constant `Outer` op defined at an earlier barrier (`def_barrier < s`).
         let mut element_live = Vec::new();
         let mut outer_live = Vec::new();
         if barrier_count >= 1 {
-            // Ops actually evaluated in Stage 0 (backward closure of Barrier(0) reduction operands).
-            // Depth-0 `Element` ops outside this set (e.g. post-barrier weights `w[r]` or Stage-1-only
-            // inputs like `gate[x, r]`) are scheduled lazily in Stage 1 rather than bloating `ElementLive`.
-            let empty_stop: HashSet<&str> = HashSet::new();
-            let barrier0_operands: Vec<&str> =
-                barriers[0].iter().map(|r| r.operand_id.as_str()).collect();
-            let stage0_computed: HashSet<usize> =
-                backward_closure_ids(ops, &index_by_id, &barrier0_operands, &empty_stop)
-                    .into_iter()
-                    .collect();
+            let mut elem_def: HashMap<usize, usize> = HashMap::new();
+            let mut elem_last_use: HashMap<usize, usize> = HashMap::new();
+            let mut outer_last_use: HashMap<usize, usize> = HashMap::new();
 
-            // Find every op needed to evaluate `PerElement(1)` stores.
-            let stage1_stores: Vec<usize> = reduction_stores
-                .iter()
-                .copied()
-                .filter(|&i| op_depths[i] <= 1)
-                .collect();
-            // Walk backward from `stage1_stores`, stopping at:
-            //   - any `Element`-domain op in `stage0_computed` (enters `element_live`)
-            //   - any non-constant `Outer`-domain op at depth <= 1 (enters `outer_live`)
-            let mut visited_s1: HashSet<usize> = HashSet::new();
-            let mut stack: Vec<usize> = Vec::new();
-            let mut elem_live_indices: HashSet<usize> = HashSet::new();
-            let mut outer_live_indices: HashSet<usize> = HashSet::new();
-
-            for &s in &stage1_stores {
-                if visited_s1.insert(s) {
-                    stack.push(s);
-                }
-            }
-            while let Some(idx) = stack.pop() {
-                for arg in op_args(&ops[idx]) {
-                    let arg_idx = index_by_id[arg];
-                    let arg_op = &ops[arg_idx];
-                    let arg_name = arg_op["op"].as_str().unwrap_or("");
-                    if matches!(arg_name, "constant" | "scalar_value") {
-                        // Constants and runtime scalar values are re-emitted locally with zero cross-stage cost.
-                        continue;
+            // Helper: walk backward from `roots` at consumer `stage`, stopping at constants,
+            // outer ops, and earlier-stage Element ops. Newly visited Element ops (when
+            // `record_defs`) are assigned `def_stage = stage`.
+            let walk_element_stage =
+                |roots: &[usize],
+                 stage: usize,
+                 record_defs: bool,
+                 elem_def: &mut HashMap<usize, usize>,
+                 elem_last_use: &mut HashMap<usize, usize>,
+                 outer_last_use: &mut HashMap<usize, usize>| {
+                    let mut visited: HashSet<usize> = HashSet::new();
+                    let mut stack: Vec<usize> = Vec::new();
+                    for &r in roots {
+                        if visited.insert(r) {
+                            stack.push(r);
+                        }
                     }
-                    match (op_domains[arg_idx], op_depths[arg_idx]) {
-                        (Domain::Element, 0) if stage0_computed.contains(&arg_idx) => {
-                            elem_live_indices.insert(arg_idx);
+                    while let Some(idx) = stack.pop() {
+                        let op = &ops[idx];
+                        let name = op["op"].as_str().unwrap_or("");
+                        if matches!(name, "constant" | "scalar_value") {
+                            continue;
                         }
-                        (Domain::Outer, d) if d <= 1 => {
-                            outer_live_indices.insert(arg_idx);
+                        if name != "store" {
+                            match op_domains[idx] {
+                                Domain::Outer => {
+                                    if stage >= 1 && op_depths[idx] <= stage {
+                                        let entry = outer_last_use.entry(idx).or_insert(stage);
+                                        *entry = (*entry).max(stage);
+                                    }
+                                    continue;
+                                }
+                                Domain::Element => {
+                                    if let Some(&prev) = elem_def.get(&idx) {
+                                        if prev < stage {
+                                            let entry = elem_last_use.entry(idx).or_insert(stage);
+                                            *entry = (*entry).max(stage);
+                                            continue;
+                                        }
+                                    } else if record_defs {
+                                        elem_def.insert(idx, stage);
+                                    }
+                                }
+                            }
                         }
-                        _ => {
-                            if visited_s1.insert(arg_idx) {
-                                stack.push(arg_idx);
+                        for arg in op_args(op) {
+                            let arg_idx = index_by_id[arg];
+                            let arg_name = ops[arg_idx]["op"].as_str().unwrap_or("");
+                            if matches!(arg_name, "constant" | "scalar_value") {
+                                continue;
+                            }
+                            match op_domains[arg_idx] {
+                                Domain::Outer => {
+                                    if stage >= 1 && op_depths[arg_idx] <= stage {
+                                        let entry = outer_last_use.entry(arg_idx).or_insert(stage);
+                                        *entry = (*entry).max(stage);
+                                    }
+                                }
+                                Domain::Element => {
+                                    if let Some(&prev) = elem_def.get(&arg_idx)
+                                        && prev < stage
+                                    {
+                                        let entry = elem_last_use.entry(arg_idx).or_insert(stage);
+                                        *entry = (*entry).max(stage);
+                                        continue;
+                                    }
+                                    if visited.insert(arg_idx) {
+                                        stack.push(arg_idx);
+                                    }
+                                }
                             }
                         }
                     }
+                };
+
+            // Forward pass across barriers `0..K` and optional final stage `K`.
+            for (k, barrier) in barriers.iter().enumerate() {
+                let roots: Vec<usize> = barrier
+                    .iter()
+                    .map(|r| index_by_id[r.operand_id.as_str()])
+                    .collect();
+                walk_element_stage(
+                    &roots,
+                    k,
+                    true,
+                    &mut elem_def,
+                    &mut elem_last_use,
+                    &mut outer_last_use,
+                );
+            }
+            if !reduction_stores.is_empty() {
+                walk_element_stage(
+                    &reduction_stores,
+                    barrier_count,
+                    false,
+                    &mut elem_def,
+                    &mut elem_last_use,
+                    &mut outer_last_use,
+                );
+            }
+
+            // Reverse pass across `PerOuter(K - 1 .. 0)`: if `PerOuter(k)` consumes an `Outer`
+            // value produced at an earlier barrier (`0 < depth <= k`, such as `m` in `logsumexp`'s
+            // `m + log(s)`), mark that earlier outer value live into stage `k` so it persists in
+            // `outer_words`.
+            for k in (1..barrier_count).rev() {
+                let red_ids_k: HashSet<&str> = barriers[k].iter().map(|r| r.id.as_str()).collect();
+                let mut visited: HashSet<usize> = HashSet::new();
+                let mut stack: Vec<usize> = Vec::new();
+                for &s in &outer_stores_by_barrier[k] {
+                    if visited.insert(s) {
+                        stack.push(s);
+                    }
+                }
+                let needed_here: Vec<usize> = outer_last_use
+                    .keys()
+                    .copied()
+                    .filter(|&idx| {
+                        op_depths[idx] == k + 1 && ops[idx]["op"].as_str() != Some("reduction")
+                    })
+                    .collect();
+                for idx in needed_here {
+                    if visited.insert(idx) {
+                        stack.push(idx);
+                    }
+                }
+                while let Some(idx) = stack.pop() {
+                    if ops[idx]["id"]
+                        .as_str()
+                        .is_some_and(|id| red_ids_k.contains(id))
+                    {
+                        continue;
+                    }
+                    for arg in op_args(&ops[idx]) {
+                        if red_ids_k.contains(arg) {
+                            continue;
+                        }
+                        let arg_idx = index_by_id[arg];
+                        let arg_name = ops[arg_idx]["op"].as_str().unwrap_or("");
+                        if matches!(arg_name, "constant" | "scalar_value") {
+                            continue;
+                        }
+                        if op_domains[arg_idx] == Domain::Outer
+                            && op_depths[arg_idx] >= 1
+                            && op_depths[arg_idx] <= k
+                        {
+                            let entry = outer_last_use.entry(arg_idx).or_insert(k);
+                            *entry = (*entry).max(k);
+                            continue;
+                        }
+                        if visited.insert(arg_idx) {
+                            stack.push(arg_idx);
+                        }
+                    }
                 }
             }
 
-            let mut elem_sorted: Vec<usize> = elem_live_indices.into_iter().collect();
+            let mut elem_sorted: Vec<usize> = elem_last_use.keys().copied().collect();
             elem_sorted.sort_unstable();
-            for idx in elem_sorted {
+            let mut outer_sorted: Vec<usize> = outer_last_use.keys().copied().collect();
+            outer_sorted.sort_unstable();
+
+            for &idx in &elem_sorted {
                 let op = &ops[idx];
                 let id = op["id"].as_str().ok_or("live op id missing")?.to_string();
                 let dtype = op["dtype"]
                     .as_str()
                     .ok_or("live op dtype missing")?
                     .to_string();
-                let defining_ops = backward_closure(ops, &index_by_id, &[idx], &empty_stop);
+                let def_stage = elem_def[&idx];
+                let last_use_stage = elem_last_use[&idx];
+                let mut stop: HashSet<&str> = HashSet::new();
+                for prev in barriers.iter().take(def_stage) {
+                    for r in prev {
+                        stop.insert(r.id.as_str());
+                    }
+                }
+                for &other in &elem_sorted {
+                    if elem_def[&other] < def_stage
+                        && let Some(oid) = ops[other]["id"].as_str()
+                    {
+                        stop.insert(oid);
+                    }
+                }
+                for &other in &outer_sorted {
+                    if op_depths[other].saturating_sub(1) < def_stage
+                        && let Some(oid) = ops[other]["id"].as_str()
+                    {
+                        stop.insert(oid);
+                    }
+                }
+                let defining_ops = backward_closure(ops, &index_by_id, &[idx], &stop);
                 element_live.push(LiveValue {
                     id,
                     dtype,
                     domain: Domain::Element,
+                    def_stage,
+                    last_use_stage,
                     defining_ops,
                 });
             }
 
-            let red_stop: HashSet<&str> = barriers[0].iter().map(|r| r.id.as_str()).collect();
-            let mut outer_sorted: Vec<usize> = outer_live_indices.into_iter().collect();
-            outer_sorted.sort_unstable();
-            for idx in outer_sorted {
+            for &idx in &outer_sorted {
                 let op = &ops[idx];
                 let id = op["id"].as_str().ok_or("live op id missing")?.to_string();
                 let dtype = op["dtype"]
                     .as_str()
                     .ok_or("live op dtype missing")?
                     .to_string();
-                let defining_ops = backward_closure(ops, &index_by_id, &[idx], &red_stop);
+                let def_stage = op_depths[idx].saturating_sub(1);
+                let last_use_stage = outer_last_use[&idx];
+                let mut stop: HashSet<&str> = HashSet::new();
+                for prev in barriers.iter().take(def_stage + 1) {
+                    for r in prev {
+                        stop.insert(r.id.as_str());
+                    }
+                }
+                for &other in &outer_sorted {
+                    if op_depths[other].saturating_sub(1) < def_stage
+                        && let Some(oid) = ops[other]["id"].as_str()
+                    {
+                        stop.insert(oid);
+                    }
+                }
+                let defining_ops = backward_closure(ops, &index_by_id, &[idx], &stop);
                 outer_live.push(LiveValue {
                     id,
                     dtype,
                     domain: Domain::Outer,
+                    def_stage,
+                    last_use_stage,
                     defining_ops,
                 });
             }
@@ -461,52 +621,53 @@ impl SemanticStageDag {
             per_outer_ops,
             reduction_stores,
             outer_stores,
+            outer_stores_by_barrier,
             element_live,
             outer_live,
         })
     }
 
-    /// Validates Milestone-1 admission rules on the analyzed semantic stage DAG.
-    pub fn check_milestone1(&self) -> Result<&BarrierReduction, Error> {
+    /// Validates Milestone-2A admission rules on the analyzed semantic stage DAG:
+    /// `K >= 1` barriers, `M_k >= 1` float32-accumulated scalar reductions (`sum`/`max`/`min`/
+    /// `prod`/`mean`) per barrier, and at least one output store (reduction-scope or outer-scope).
+    pub fn check_milestone2a(&self) -> Result<(), Error> {
         if self.barrier_count == 0 {
             return Err("composed reduce: kernel contains no reduction".into());
         }
-        if self.barrier_count > 1 {
-            return Err(format!(
-                "composed reduce: Milestone 1 covers 1 reduction barrier, found {} sequential barriers",
-                self.barrier_count
-            )
-            .into());
+        if self.reduction_stores.is_empty() && self.outer_stores.is_empty() {
+            return Err("composed reduce: kernel contains no output stores".into());
         }
-        let barrier = &self.barriers[0];
-        if barrier.len() != 1 {
-            return Err(format!(
-                "composed reduce: Milestone 1 covers 1 reduction, found {} reductions",
-                barrier.len()
-            )
-            .into());
+        for (k, barrier) in self.barriers.iter().enumerate() {
+            if barrier.is_empty() {
+                return Err(format!("composed reduce: barrier {k} contains no reductions").into());
+            }
+            for red in barrier {
+                parse_reduce_operation(&red.reduction_type)?;
+                if red.accumulator_dtype != "float32" {
+                    return Err(format!(
+                        "composed reduce: float32 accumulator required, found {} for {}",
+                        red.accumulator_dtype, red.reduction_type
+                    )
+                    .into());
+                }
+            }
         }
-        let red = &barrier[0];
-        if red.reduction_type != "sum" {
-            return Err(format!(
-                "composed reduce: Milestone 1 covers sum reductions, found {}",
-                red.reduction_type
-            )
-            .into());
-        }
-        if red.accumulator_dtype != "float32" {
-            return Err(format!(
-                "composed reduce: Milestone 1 covers float32-accumulated sum, found {}",
-                red.accumulator_dtype
-            )
-            .into());
-        }
-        if self.reduction_stores.is_empty() {
-            return Err(
-                "composed reduce: no reduction-scope stores (handled by fused_reduce)".into(),
-            );
-        }
-        Ok(red)
+        Ok(())
+    }
+}
+
+fn parse_reduce_operation(reduction_type: &str) -> Result<ReduceOperation, Error> {
+    match reduction_type {
+        "sum" => Ok(ReduceOperation::Sum),
+        "max" => Ok(ReduceOperation::Max),
+        "min" => Ok(ReduceOperation::Min),
+        "prod" => Ok(ReduceOperation::Prod),
+        "mean" => Ok(ReduceOperation::Mean),
+        "welford_reduce" | "welford_combine" => Err(format!(
+            "composed reduce: unsupported reduction {reduction_type} (coupled accumulators deferred to Milestone 2B)"
+        )
+        .into()),
+        other => Err(format!("composed reduce: unsupported reduction {other}").into()),
     }
 }
 
@@ -534,21 +695,44 @@ pub enum RetentionChoice {
     Recompute,
 }
 
-/// One register-held live slot carried from `Stage0` to `Stage1` in `HeldRow` mode.
+/// One register-held live value assigned to physical slot `slot_idx` (with dead-slot reuse
+/// across barriers when intervals `[def_stage, last_use_stage]` do not overlap).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RetainedSlot {
     pub id: String,
     pub elem: ElemType,
+    pub slot_idx: usize,
+    pub def_stage: usize,
+    pub last_use_stage: usize,
 }
 
-/// One broadcast `OuterLive` scalar carried from `OuterStage` to `Stage1` in
-/// `word_offset .. word_offset + word_count` of `Sequence<u32>`.
+/// One broadcast `OuterLive` scalar produced at `barrier` and carried in
+/// `word_offset .. word_offset + word_count` of persistent `Sequence<u32>`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct OuterLiveSlot {
     pub id: String,
     pub elem: ElemType,
+    pub barrier: usize,
     pub word_offset: usize,
     pub word_count: usize,
+}
+
+/// Per-barrier physical op slices and live-slot read/write bindings for barrier `k in 0..K`.
+#[derive(Clone, Debug)]
+pub struct BarrierRetentionStage {
+    pub held_ops: Vec<Value>,
+    pub streaming_ops: Vec<Value>,
+    pub outer_ops: Vec<Value>,
+    /// Prior retained slots read into `held_ops` (`def_stage < k && last_use_stage >= k`).
+    pub held_reads: Vec<RetainedSlot>,
+    /// Newly born retained slots written after `held_ops` (`def_stage == k`).
+    pub held_writes: Vec<RetainedSlot>,
+    /// Persistent outer slots available before barrier `k` (`barrier < k`).
+    pub outer_reads_before: Vec<OuterLiveSlot>,
+    /// Outer slots written and broadcast by `PerOuter(k)` (`barrier == k`).
+    pub outer_writes: Vec<OuterLiveSlot>,
+    pub outer_word_offset: usize,
+    pub outer_live_words: usize,
 }
 
 /// Number of 32-bit words needed to pack a scalar of `elem` into `Sequence<u32>`.
@@ -565,32 +749,34 @@ pub(crate) fn outer_words_for_elem(elem: ElemType) -> Result<usize, Error> {
     }
 }
 
-/// Transitional bridge-local physical retention plan derived strictly from
-/// `&SemanticStageDag` without mutating or coupling back into semantic analysis.
-///
-/// The initial `HeldRow`/`Streaming` heuristics (`Retain`, `RetainNarrowed`,
-/// `Reload`, `Recompute`) live behind this boundary so future CubeK policies
-/// can choose among alternative retained representations or recomputation
-/// strategies cleanly.
+/// Physical retention plan derived strictly from `&SemanticStageDag` with interval-colored
+/// dead-slot reuse across barriers `0..K`, `div_rn`-safe FMA peeling, and per-stage minimal op
+/// slices. Exposes a structured [`RetentionSummary`] into CubeK's `ComposeRoutineProblem`.
 #[derive(Clone, Debug)]
 pub struct RetentionPlan {
     /// Per-semantic-live-value decision (`(semantic_id, choice)`).
     #[allow(dead_code)]
     pub choices: Vec<(String, RetentionChoice)>,
-    /// Deduplicated register-held slots for `HeldRow` mode.
+    /// Deduplicated logical retained values with physical slot indices and lifetimes.
+    #[allow(dead_code)]
     pub retained_slots: Vec<RetainedSlot>,
-    /// Broadcast `OuterLive` slots with 32-bit word layout.
+    /// Physical held slot element types after dead-slot reuse (length = slots in `RecordedHeldLine`).
+    pub physical_held_slots: Vec<HeldSlotSpec>,
+    /// All persistent `OuterLive` slots across barriers `0..K`.
     pub outer_live_slots: Vec<OuterLiveSlot>,
-    /// Total 32-bit words broadcast from `OuterStage` to `Stage1`.
+    /// Total 32-bit words in persistent `outer_words`.
     pub outer_live_words: usize,
-    /// Sum of byte sizes per element across `retained_slots`.
+    /// Peak bytes per element across `physical_held_slots` (after dead-slot reuse).
     pub live_bytes_per_elem: usize,
-    /// Minimal bound op lists (with reduction coord bound to scalar slot 0).
-    pub stage0_held_ops: Vec<Value>,
-    pub stage0_streaming_ops: Vec<Value>,
-    pub outer_ops: Vec<Value>,
-    pub stage1_held_ops: Vec<Value>,
-    pub stage1_streaming_ops: Vec<Value>,
+    /// Per-barrier op slices & slot bindings (`length = K`).
+    pub barriers: Vec<BarrierRetentionStage>,
+    /// Optional final `PerElement(K)` stage ops & slot bindings (when `reduction_stores` non-empty).
+    pub has_final_element_stage: bool,
+    pub final_held_ops: Vec<Value>,
+    pub final_streaming_ops: Vec<Value>,
+    pub final_held_reads: Vec<RetainedSlot>,
+    /// Count of expensive non-trivial ops recomputed in `Streaming` vs `HeldRow`.
+    pub streaming_recompute_ops_per_elem: usize,
 }
 
 fn is_outer_broadcast_load(op: &Value, has_outer_rows: bool) -> bool {
@@ -737,8 +923,84 @@ fn compute_stage_vec_widths(
     widths
 }
 
+/// Weighted compute-op cost for comparing `Streaming` recomputation vs `HeldRow`.
+fn stage_compute_cost(stage_ops: &[Value]) -> usize {
+    stage_ops
+        .iter()
+        .map(|op| match op["op"].as_str().unwrap_or("") {
+            "load" | "store" | "constant" | "scalar_value" | "index" | "cast" => 0,
+            "exp" | "log" | "rsqrt" | "sqrt" | "tanh" | "sigmoid" | "sin" | "cos" | "erf"
+            | "pow" => 4,
+            _ => 1,
+        })
+        .sum()
+}
+
+/// Checks that no emitted stage slice still contains a `"reduction"` op.
+fn ensure_no_reduction_in_slice(stage_name: &str, slice: &[Value]) -> Result<(), Error> {
+    for op in slice {
+        if op["op"].as_str() == Some("reduction") {
+            let id = op["id"].as_str().unwrap_or("<unnamed>");
+            return Err(format!(
+                "composed reduce: stage slice {stage_name} crossed reduction barrier {id}"
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Walks through zero or more same-dtype casts after a widening cast from a narrower `load`
+/// (e.g. Inductor's `cast(f32, cast(f32, bf16_load))`) so physical narrowing stays bit-exact.
+fn peel_widening_load_cast<'a>(
+    op: &'a Value,
+    lv_dtype: &str,
+    lv_elem: ElemType,
+    ops: &'a [Value],
+    index_by_id: &HashMap<&str, usize>,
+) -> Result<Option<(&'a str, &'a str, ElemType, &'a Value)>, Error> {
+    let mut cur = op;
+    while cur["op"].as_str() == Some("cast") {
+        let Some(src_id) = cur["args"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(Value::as_str)
+        else {
+            return Ok(None);
+        };
+        let Some(&src_idx) = index_by_id.get(src_id) else {
+            return Ok(None);
+        };
+        let src_op = &ops[src_idx];
+        match src_op["op"].as_str() {
+            Some("cast") if src_op["dtype"].as_str() == Some(lv_dtype) => {
+                cur = src_op;
+            }
+            Some("load") => {
+                let src_dtype = src_op["dtype"]
+                    .as_str()
+                    .ok_or("cast source dtype missing")?;
+                let src_elem = replay::elem(src_dtype)?;
+                if src_elem.size() < lv_elem.size() {
+                    return Ok(Some((src_id, src_dtype, src_elem, src_op)));
+                }
+                return Ok(None);
+            }
+            _ => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+enum MulOperandNeed {
+    Free,
+    ExistingRetained(String),
+    NewRetained(String, ElemType),
+}
+
 impl RetentionPlan {
-    /// Derives a physical retention plan from `dag` and `descriptor["ops"]`.
+    /// Derives a multi-barrier physical retention plan with dead-slot reuse from `dag` and
+    /// `descriptor["ops"]`.
     ///
     /// `has_outer_rows` indicates whether the agreed layout has a non-trivial
     /// outer domain (`row_count > 1`): only then does a reduction-only load
@@ -747,10 +1009,10 @@ impl RetentionPlan {
     pub fn from_semantic(
         dag: &SemanticStageDag,
         ops: &[Value],
-        reduction: &BarrierReduction,
         has_outer_rows: bool,
         reduction_slot: usize,
     ) -> Result<Self, Error> {
+        let k_barriers = dag.barrier_count;
         let mut index_by_id: HashMap<&str, usize> = HashMap::with_capacity(ops.len());
         for (i, op) in ops.iter().enumerate() {
             if let Some(id) = op["id"].as_str() {
@@ -758,34 +1020,60 @@ impl RetentionPlan {
             }
         }
 
-        // Collect Stage-1 `add`/`sub` input IDs so physical retention does not
-        // sever `fma(a, b, c)` contraction across Stage0->Stage1 or Outer->Stage1
-        // boundaries when recomputing the multiply/constant-div in Stage 1 costs
-        // no extra registers or DRAM traffic.
-        let mut stage1_add_sub_inputs: HashSet<&str> = HashSet::new();
+        // Collect consumer `add`/`sub` input IDs across stages `1..=K` so physical retention
+        // preserves `fma(a, b, c)` contraction across barrier boundaries when recomputing a
+        // multiply or constant `truediv`/`mul` (never `div_rn`) costs no extra registers or DRAM.
+        let mut consumer_add_sub_inputs: HashSet<&str> = HashSet::new();
         for (i, op) in ops.iter().enumerate() {
             if dag.op_domains[i] == Domain::Element
                 && dag.op_depths[i] >= 1
                 && matches!(op["op"].as_str(), Some("add" | "sub"))
             {
                 for arg in op_args(op) {
-                    stage1_add_sub_inputs.insert(arg);
+                    consumer_add_sub_inputs.insert(arg);
                 }
             }
         }
 
-        // 1. Decide `RetentionChoice` for each semantic `ElementLive` value.
+        // 1. Decide `RetentionChoice` for each semantic `ElementLive` value and track exact
+        //    logical lifetimes `[def_stage, last_use_stage]` for every retained value (extending
+        //    existing retained dependencies whenever a consumer is narrowed or recomputed).
         let mut choices: Vec<(String, RetentionChoice)> =
             Vec::with_capacity(dag.element_live.len());
-        let mut retained_slots: Vec<RetainedSlot> = Vec::new();
-        let mut retained_ids: HashSet<String> = HashSet::new();
+        let mut retained_order: Vec<String> = Vec::new();
+        // Map id -> (elem, def_stage, last_use_stage)
+        let mut retained_meta: HashMap<String, (ElemType, usize, usize)> = HashMap::new();
 
-        // Helper: inspect one operand of a `mul` feeding a Stage-1 `add`/`sub`
-        // to see whether peeling the `mul` into Stage 1 needs 0 extra held bytes
-        // (`Ok(None)`) or one leaf load slot (`Ok(Some((id, elem)))`).
+        let register_retained =
+            |id: String,
+             elem: ElemType,
+             def_stage: usize,
+             last_use_stage: usize,
+             order: &mut Vec<String>,
+             meta: &mut HashMap<String, (ElemType, usize, usize)>| {
+                meta.entry(id.clone())
+                    .and_modify(|(_, d, u)| {
+                        *d = (*d).min(def_stage);
+                        *u = (*u).max(last_use_stage);
+                    })
+                    .or_insert_with(|| {
+                        order.push(id);
+                        (elem, def_stage, last_use_stage)
+                    });
+            };
+
+        let extend_retained =
+            |id: &str,
+             last_use_stage: usize,
+             meta: &mut HashMap<String, (ElemType, usize, usize)>| {
+                if let Some((_, _, u)) = meta.get_mut(id) {
+                    *u = (*u).max(last_use_stage);
+                }
+            };
+
         let classify_mul_operand = |arg_id: &str,
-                                    retained_ids: &HashSet<String>|
-         -> Result<Option<Option<(String, ElemType)>>, Error> {
+                                    retained_meta: &HashMap<String, (ElemType, usize, usize)>|
+         -> Result<Option<MulOperandNeed>, Error> {
             let Some(&arg_idx) = index_by_id.get(arg_id) else {
                 return Ok(None);
             };
@@ -793,13 +1081,18 @@ impl RetentionPlan {
             let kind = arg_op["op"].as_str().unwrap_or("");
             if matches!(kind, "constant" | "scalar_value" | "index")
                 || is_outer_broadcast_load(arg_op, has_outer_rows)
-                || retained_ids.contains(arg_id)
             {
-                return Ok(Some(None));
+                return Ok(Some(MulOperandNeed::Free));
+            }
+            if retained_meta.contains_key(arg_id) {
+                return Ok(Some(MulOperandNeed::ExistingRetained(arg_id.to_string())));
             }
             if kind == "load" {
                 let dtype = arg_op["dtype"].as_str().ok_or("load dtype missing")?;
-                return Ok(Some(Some((arg_id.to_string(), replay::elem(dtype)?))));
+                return Ok(Some(MulOperandNeed::NewRetained(
+                    arg_id.to_string(),
+                    replay::elem(dtype)?,
+                )));
             }
             if kind == "cast"
                 && let Some(src_id) = arg_op["args"]
@@ -811,9 +1104,11 @@ impl RetentionPlan {
                 let src_op = &ops[src_idx];
                 if src_op["op"].as_str() == Some("index")
                     || is_outer_broadcast_load(src_op, has_outer_rows)
-                    || retained_ids.contains(src_id)
                 {
-                    return Ok(Some(None));
+                    return Ok(Some(MulOperandNeed::Free));
+                }
+                if retained_meta.contains_key(src_id) {
+                    return Ok(Some(MulOperandNeed::ExistingRetained(src_id.to_string())));
                 }
                 if src_op["op"].as_str() == Some("load") {
                     let arg_elem =
@@ -821,20 +1116,19 @@ impl RetentionPlan {
                     let src_elem =
                         replay::elem(src_op["dtype"].as_str().ok_or("cast src dtype missing")?)?;
                     if src_elem.size() <= arg_elem.size() {
-                        return Ok(Some(Some((src_id.to_string(), src_elem))));
+                        return Ok(Some(MulOperandNeed::NewRetained(
+                            src_id.to_string(),
+                            src_elem,
+                        )));
                     }
                 }
             }
             Ok(None)
         };
 
-        // First pass: handle coordinate index recomputes, outer-broadcast reloads,
-        // widening-cast narrowing, FMA-preserving `mul` peeling, cheap unary
-        // recomputes, and multi-input intermediates.
         for lv in &dag.element_live {
             let op = &ops[index_by_id[lv.id.as_str()]];
             if op["op"].as_str() == Some("index") {
-                // Recomputing a coordinate expression from `(linear, r_lane)` costs no memory I/O.
                 choices.push((lv.id.clone(), RetentionChoice::Recompute));
                 continue;
             }
@@ -842,90 +1136,107 @@ impl RetentionPlan {
                 choices.push((lv.id.clone(), RetentionChoice::Reload));
                 continue;
             }
-            // Check for pure cast of an index op, outer-broadcast load, or narrower load.
-            if op["op"].as_str() == Some("cast")
-                && let Some(src_id) = op["args"]
+            if op["op"].as_str() == Some("cast") {
+                if let Some(src_id) = op["args"]
                     .as_array()
                     .and_then(|a| a.first())
                     .and_then(Value::as_str)
-                && let Some(&src_idx) = index_by_id.get(src_id)
-            {
-                let src_op = &ops[src_idx];
-                if src_op["op"].as_str() == Some("index") {
-                    choices.push((lv.id.clone(), RetentionChoice::Recompute));
-                    continue;
-                }
-                if src_op["op"].as_str() == Some("load") {
-                    if is_outer_broadcast_load(src_op, has_outer_rows) {
-                        // Cast of an outer-broadcast load (`w[r]`): reload & recast in Stage 1.
+                    && let Some(&src_idx) = index_by_id.get(src_id)
+                {
+                    let src_op = &ops[src_idx];
+                    if src_op["op"].as_str() == Some("index") {
+                        choices.push((lv.id.clone(), RetentionChoice::Recompute));
+                        continue;
+                    }
+                    if src_op["op"].as_str() == Some("load")
+                        && is_outer_broadcast_load(src_op, has_outer_rows)
+                    {
                         choices.push((lv.id.clone(), RetentionChoice::Reload));
                         continue;
                     }
-                    let lv_elem = replay::elem(&lv.dtype)?;
-                    let src_dtype = src_op["dtype"]
-                        .as_str()
-                        .ok_or("cast source dtype missing")?;
-                    let src_elem = replay::elem(src_dtype)?;
-                    if src_elem.size() < lv_elem.size() {
-                        choices.push((
-                            lv.id.clone(),
-                            RetentionChoice::RetainNarrowed {
-                                source_id: src_id.to_string(),
-                                source_dtype: src_dtype.to_string(),
-                            },
-                        ));
-                        if retained_ids.insert(src_id.to_string()) {
-                            retained_slots.push(RetainedSlot {
-                                id: src_id.to_string(),
-                                elem: src_elem,
-                            });
-                        }
+                }
+                let lv_elem = replay::elem(&lv.dtype)?;
+                if let Some((src_id, src_dtype, src_elem, src_op)) =
+                    peel_widening_load_cast(op, &lv.dtype, lv_elem, ops, &index_by_id)?
+                {
+                    if is_outer_broadcast_load(src_op, has_outer_rows) {
+                        choices.push((lv.id.clone(), RetentionChoice::Reload));
                         continue;
                     }
+                    choices.push((
+                        lv.id.clone(),
+                        RetentionChoice::RetainNarrowed {
+                            source_id: src_id.to_string(),
+                            source_dtype: src_dtype.to_string(),
+                        },
+                    ));
+                    register_retained(
+                        src_id.to_string(),
+                        src_elem,
+                        lv.def_stage,
+                        lv.last_use_stage,
+                        &mut retained_order,
+                        &mut retained_meta,
+                    );
+                    continue;
                 }
             }
-            // FMA-preserving peel: when `mul(a, b)` feeds a Stage-1 `add`/`sub`,
-            // retaining the pre-rounded product would sever `fma(a, b, ...)` contraction.
-            // Peel into `Recompute` when its leaf operands fit within the `mul`'s own byte size.
+            // FMA-preserving peel for `mul(a, b)` feeding a consumer `add`/`sub`.
             if op["op"].as_str() == Some("mul")
-                && stage1_add_sub_inputs.contains(lv.id.as_str())
+                && consumer_add_sub_inputs.contains(lv.id.as_str())
                 && let Some(args) = op["args"].as_array()
                 && args.len() == 2
                 && let (Some(a_id), Some(b_id)) = (args[0].as_str(), args[1].as_str())
                 && let (Some(a_need), Some(b_need)) = (
-                    classify_mul_operand(a_id, &retained_ids)?,
-                    classify_mul_operand(b_id, &retained_ids)?,
+                    classify_mul_operand(a_id, &retained_meta)?,
+                    classify_mul_operand(b_id, &retained_meta)?,
                 )
             {
                 let mut new_slots: Vec<(String, ElemType)> = Vec::new();
-                for need in [a_need, b_need].into_iter().flatten() {
-                    if !retained_ids.contains(&need.0)
-                        && !new_slots.iter().any(|(id, _)| id == &need.0)
-                    {
-                        new_slots.push(need);
+                let mut existing_deps: Vec<String> = Vec::new();
+                for need in [a_need, b_need] {
+                    match need {
+                        MulOperandNeed::Free => {}
+                        MulOperandNeed::ExistingRetained(id) => existing_deps.push(id),
+                        MulOperandNeed::NewRetained(id, elem) => {
+                            if !retained_meta.contains_key(&id)
+                                && !new_slots.iter().any(|(s, _)| s == &id)
+                            {
+                                new_slots.push((id, elem));
+                            }
+                        }
                     }
                 }
                 let extra_bytes: usize = new_slots.iter().map(|(_, e)| e.size()).sum();
                 let lv_elem = replay::elem(&lv.dtype)?;
                 if extra_bytes <= lv_elem.size() {
                     choices.push((lv.id.clone(), RetentionChoice::Recompute));
+                    for dep in existing_deps {
+                        extend_retained(&dep, lv.last_use_stage, &mut retained_meta);
+                    }
                     for (id, elem) in new_slots {
-                        if retained_ids.insert(id.clone()) {
-                            retained_slots.push(RetainedSlot { id, elem });
-                        }
+                        register_retained(
+                            id,
+                            elem,
+                            lv.def_stage,
+                            lv.last_use_stage,
+                            &mut retained_order,
+                            &mut retained_meta,
+                        );
                     }
                     continue;
                 }
             }
-            // Check for a cheap unary/cast op whose single input is already retained.
+            // Cheap unary/cast op whose single input is already retained (extending its lifetime).
             if is_cheap_unary_recompute(op)
                 && let Some(src_id) = op["args"]
                     .as_array()
                     .and_then(|a| a.first())
                     .and_then(Value::as_str)
-                && retained_ids.contains(src_id)
+                && retained_meta.contains_key(src_id)
             {
                 choices.push((lv.id.clone(), RetentionChoice::Recompute));
+                extend_retained(src_id, lv.last_use_stage, &mut retained_meta);
                 continue;
             }
             let elem = replay::elem(&lv.dtype)?;
@@ -936,73 +1247,132 @@ impl RetentionPlan {
                     dtype: lv.dtype.clone(),
                 },
             ));
-            if retained_ids.insert(lv.id.clone()) {
-                retained_slots.push(RetainedSlot {
-                    id: lv.id.clone(),
-                    elem,
-                });
-            }
+            register_retained(
+                lv.id.clone(),
+                elem,
+                lv.def_stage,
+                lv.last_use_stage,
+                &mut retained_order,
+                &mut retained_meta,
+            );
         }
 
-        let live_bytes_per_elem: usize = retained_slots.iter().map(|s| s.elem.size()).sum();
+        // 2. Greedy interval-graph dead-slot coloring over `[def_stage, last_use_stage]`.
+        //    Because `eval_barrier_held` reads all prior `held_reads` (`def < k && last_use >= k`)
+        //    BEFORE writing any `held_writes` (`def == k`), a slot with `free_at <= def_stage`
+        //    and matching `ElemType` can be safely reused in-place with zero hazard.
+        let mut color_order: Vec<(usize, String, ElemType, usize, usize)> = retained_order
+            .iter()
+            .enumerate()
+            .map(|(ord, id)| {
+                let (elem, def_stage, last_use_stage) = retained_meta[id];
+                (ord, id.clone(), elem, def_stage, last_use_stage)
+            })
+            .collect();
+        color_order.sort_by_key(|&(ord, _, _, def_stage, _)| (def_stage, ord));
 
-        // 2. Build `OuterLive` 32-bit word layout, preserving FMA contraction on
-        //    `truediv(outer_val, const)` / `mul(outer_val, const)` feeding Stage-1
-        //    `add`/`sub` by broadcasting `outer_val` and replaying the constant scale
-        //    in Stage 1 (zero extra broadcast words).
+        let mut physical_slots: Vec<(ElemType, usize)> = Vec::new();
+        let mut assigned_by_id: HashMap<String, RetainedSlot> =
+            HashMap::with_capacity(color_order.len());
+        for (_, id, elem, def_stage, last_use_stage) in color_order {
+            let slot_idx = if let Some(idx) = physical_slots
+                .iter()
+                .position(|&(s_elem, free_at)| s_elem == elem && free_at <= def_stage)
+            {
+                physical_slots[idx].1 = last_use_stage;
+                idx
+            } else {
+                let idx = physical_slots.len();
+                physical_slots.push((elem, last_use_stage));
+                idx
+            };
+            assigned_by_id.insert(
+                id.clone(),
+                RetainedSlot {
+                    id,
+                    elem,
+                    slot_idx,
+                    def_stage,
+                    last_use_stage,
+                },
+            );
+        }
+        let retained_slots: Vec<RetainedSlot> = retained_order
+            .into_iter()
+            .map(|id| assigned_by_id.remove(&id).expect("assigned retained slot"))
+            .collect();
+        let physical_held_slots: Vec<HeldSlotSpec> = physical_slots
+            .iter()
+            .map(|&(elem, _)| HeldSlotSpec { elem })
+            .collect();
+        let live_bytes_per_elem: usize = physical_held_slots.iter().map(|s| s.elem.size()).sum();
+
+        // 3. Build persistent `OuterLive` 32-bit word layout grouped by barrier `k in 0..K`,
+        //    preserving FMA contraction on `truediv(outer_val, const)` / `mul(outer_val, const)`
+        //    feeding a consumer `add`/`sub` — explicitly NEVER peeling `div_rn`.
         let mut outer_live_slots: Vec<OuterLiveSlot> = Vec::with_capacity(dag.outer_live.len());
         let mut seen_outer_ids: HashSet<String> = HashSet::new();
+        let mut barrier_outer_slices: Vec<(usize, usize)> = Vec::with_capacity(k_barriers);
         let mut word_offset = 0usize;
-        for lv in &dag.outer_live {
-            let lv_elem = replay::elem(&lv.dtype)?;
-            let lv_words = outer_words_for_elem(lv_elem)?;
-            let mut broadcast_id = lv.id.clone();
-            let mut broadcast_elem = lv_elem;
-            let mut broadcast_words = lv_words;
 
-            if stage1_add_sub_inputs.contains(lv.id.as_str())
-                && let Some(&lv_idx) = index_by_id.get(lv.id.as_str())
-            {
-                let op = &ops[lv_idx];
-                let kind = op["op"].as_str().unwrap_or("");
-                if matches!(kind, "truediv" | "mul")
-                    && let Some(args) = op["args"].as_array()
-                    && args.len() == 2
-                    && let (Some(a_id), Some(b_id)) = (args[0].as_str(), args[1].as_str())
+        for k in 0..k_barriers {
+            let slice_start = word_offset;
+            for lv in dag.outer_live.iter().filter(|lv| lv.def_stage == k) {
+                let lv_elem = replay::elem(&lv.dtype)?;
+                let lv_words = outer_words_for_elem(lv_elem)?;
+                let mut broadcast_id = lv.id.clone();
+                let mut broadcast_elem = lv_elem;
+                let mut broadcast_words = lv_words;
+
+                if consumer_add_sub_inputs.contains(lv.id.as_str())
+                    && let Some(&lv_idx) = index_by_id.get(lv.id.as_str())
                 {
-                    let a_idx = index_by_id[a_id];
-                    let b_idx = index_by_id[b_id];
-                    let peeled_src = if is_finite_nonzero_float_const(&ops[b_idx]) {
-                        Some((a_id, a_idx))
-                    } else if kind == "mul" && is_finite_nonzero_float_const(&ops[a_idx]) {
-                        Some((b_id, b_idx))
-                    } else {
-                        None
-                    };
-                    if let Some((src_id, src_idx)) = peeled_src
-                        && dag.op_domains[src_idx] == Domain::Outer
-                        && let Some(src_dtype) = ops[src_idx]["dtype"].as_str()
+                    let op = &ops[lv_idx];
+                    let kind = op["op"].as_str().unwrap_or("");
+                    if matches!(kind, "truediv" | "mul")
+                        && let Some(args) = op["args"].as_array()
+                        && args.len() == 2
+                        && let (Some(a_id), Some(b_id)) = (args[0].as_str(), args[1].as_str())
                     {
-                        let src_elem = replay::elem(src_dtype)?;
-                        let src_words = outer_words_for_elem(src_elem)?;
-                        if src_words <= lv_words {
-                            broadcast_id = src_id.to_string();
-                            broadcast_elem = src_elem;
-                            broadcast_words = src_words;
+                        let a_idx = index_by_id[a_id];
+                        let b_idx = index_by_id[b_id];
+                        let peeled_src = if is_finite_nonzero_float_const(&ops[b_idx]) {
+                            Some((a_id, a_idx))
+                        } else if kind == "mul" && is_finite_nonzero_float_const(&ops[a_idx]) {
+                            Some((b_id, b_idx))
+                        } else {
+                            None
+                        };
+                        if let Some((src_id, src_idx)) = peeled_src
+                            && dag.op_domains[src_idx] == Domain::Outer
+                            && let Some(src_dtype) = ops[src_idx]["dtype"].as_str()
+                        {
+                            let src_barrier = dag.op_depths[src_idx].saturating_sub(1);
+                            let src_elem = replay::elem(src_dtype)?;
+                            let src_words = outer_words_for_elem(src_elem)?;
+                            let same_or_already_broadcast =
+                                src_barrier == k || seen_outer_ids.contains(src_id);
+                            if same_or_already_broadcast && src_words <= lv_words {
+                                broadcast_id = src_id.to_string();
+                                broadcast_elem = src_elem;
+                                broadcast_words = src_words;
+                            }
                         }
                     }
                 }
-            }
 
-            if seen_outer_ids.insert(broadcast_id.clone()) {
-                outer_live_slots.push(OuterLiveSlot {
-                    id: broadcast_id,
-                    elem: broadcast_elem,
-                    word_offset,
-                    word_count: broadcast_words,
-                });
-                word_offset += broadcast_words;
+                if seen_outer_ids.insert(broadcast_id.clone()) {
+                    outer_live_slots.push(OuterLiveSlot {
+                        id: broadcast_id,
+                        elem: broadcast_elem,
+                        barrier: k,
+                        word_offset,
+                        word_count: broadcast_words,
+                    });
+                    word_offset += broadcast_words;
+                }
             }
+            barrier_outer_slices.push((slice_start, word_offset - slice_start));
         }
         if word_offset > MAX_OUTER_LIVE_WORDS {
             return Err(format!(
@@ -1011,16 +1381,11 @@ impl RetentionPlan {
             .into());
         }
 
-        // 3. Build minimal dead-op-free per-stage op slices (binding reduction coord
-        //    to scalar slot `reduction_slot`, right after the descriptor's runtime scalars).
-        let empty_stop: HashSet<&str> = HashSet::new();
-
-        // Helper: annotate load cache eviction hints BEFORE `bind_reduction`
-        // (while `{"op": "reduction"}` nodes are still present) matching
-        // Triton's `evict_last` (retained in L1/L2 for reuse across passes or
-        // rows) vs `evict_first` (streaming single-use full-domain read).
-        let tag_load_hints = |ops: &mut [Value], full_domain_retained: bool| {
-            for op in ops.iter_mut() {
+        // 4. Build minimal dead-op-free per-barrier and optional final op slices, tagging load
+        //    cache eviction hints BEFORE `bind_reduction` while `{"op": "reduction"}` nodes exist.
+        let has_final_element_stage = !dag.reduction_stores.is_empty();
+        let tag_load_hints = |stage_ops: &mut [Value], full_domain_retained: bool| {
+            for op in stage_ops.iter_mut() {
                 if op["op"].as_str() != Some("load") || op["validate"] == true {
                     continue;
                 }
@@ -1036,80 +1401,169 @@ impl RetentionPlan {
             }
         };
 
-        // Stage 0 (HeldRow): closure of {reduction.operand_id} U {retained_slots}.
-        let mut s0_held_roots: Vec<&str> = vec![reduction.operand_id.as_str()];
-        for slot in &retained_slots {
-            s0_held_roots.push(slot.id.as_str());
-        }
-        let s0_held_indices = backward_closure_ids(ops, &index_by_id, &s0_held_roots, &empty_stop);
-        let mut s0_held_raw: Vec<Value> = s0_held_indices.iter().map(|&i| ops[i].clone()).collect();
-        tag_load_hints(&mut s0_held_raw, false);
-        let stage0_held_ops = replay::bind_reduction(&s0_held_raw, reduction_slot);
+        let mut barriers: Vec<BarrierRetentionStage> = Vec::with_capacity(k_barriers);
+        let mut streaming_recompute_ops_per_elem = 0usize;
 
-        // Stage 0 (Streaming): closure of {reduction.operand_id} only.
-        let s0_stream_indices = backward_closure_ids(
-            ops,
-            &index_by_id,
-            &[reduction.operand_id.as_str()],
-            &empty_stop,
-        );
-        let mut s0_stream_raw: Vec<Value> =
-            s0_stream_indices.iter().map(|&i| ops[i].clone()).collect();
-        tag_load_hints(&mut s0_stream_raw, true);
-        let stage0_streaming_ops = replay::bind_reduction(&s0_stream_raw, reduction_slot);
-
-        // OuterStage: closure of {outer_stores} U {outer_live_slots}, stopping at {reduction.id}.
-        let red_stop: HashSet<&str> = HashSet::from([reduction.id.as_str()]);
-        let mut outer_roots: Vec<usize> = dag.outer_stores.clone();
-        for slot in &outer_live_slots {
-            if slot.id != reduction.id {
-                outer_roots.push(index_by_id[slot.id.as_str()]);
-            }
-        }
-        let outer_indices = backward_closure(ops, &index_by_id, &outer_roots, &red_stop);
-        let outer_ops = replay::bind_reduction(
-            &outer_indices
+        for (k, &(outer_word_offset, outer_live_words)) in barrier_outer_slices.iter().enumerate() {
+            let outer_reads_before: Vec<OuterLiveSlot> = outer_live_slots
                 .iter()
-                .map(|&i| ops[i].clone())
-                .collect::<Vec<_>>(),
-            reduction_slot,
-        );
+                .filter(|s| s.barrier < k)
+                .cloned()
+                .collect();
+            let outer_writes: Vec<OuterLiveSlot> = outer_live_slots
+                .iter()
+                .filter(|s| s.barrier == k)
+                .cloned()
+                .collect();
+            let live_held_in: Vec<RetainedSlot> = retained_slots
+                .iter()
+                .filter(|s| s.def_stage < k && s.last_use_stage >= k)
+                .cloned()
+                .collect();
+            let held_writes: Vec<RetainedSlot> = retained_slots
+                .iter()
+                .filter(|s| s.def_stage == k)
+                .cloned()
+                .collect();
 
-        // Stage 1 (HeldRow): closure of {reduction_stores}, stopping at {outer_live} U {retained_slots}.
-        let mut s1_held_stop: HashSet<&str> = HashSet::new();
-        for slot in &outer_live_slots {
-            s1_held_stop.insert(slot.id.as_str());
-        }
-        for slot in &retained_slots {
-            s1_held_stop.insert(slot.id.as_str());
-        }
-        let s1_held_indices =
-            backward_closure(ops, &index_by_id, &dag.reduction_stores, &s1_held_stop);
-        let mut s1_held_raw: Vec<Value> = s1_held_indices.iter().map(|&i| ops[i].clone()).collect();
-        tag_load_hints(&mut s1_held_raw, false);
-        let stage1_held_ops = replay::bind_reduction(&s1_held_raw, reduction_slot);
+            let operand_ids: Vec<&str> = dag.barriers[k]
+                .iter()
+                .map(|r| r.operand_id.as_str())
+                .collect();
 
-        // Stage 1 (Streaming): closure of {reduction_stores}, stopping only at {outer_live}.
-        let s1_stream_stop: HashSet<&str> =
-            outer_live_slots.iter().map(|s| s.id.as_str()).collect();
-        let s1_stream_indices =
-            backward_closure(ops, &index_by_id, &dag.reduction_stores, &s1_stream_stop);
-        let mut s1_stream_raw: Vec<Value> =
-            s1_stream_indices.iter().map(|&i| ops[i].clone()).collect();
-        tag_load_hints(&mut s1_stream_raw, false);
-        let stage1_streaming_ops = replay::bind_reduction(&s1_stream_raw, reduction_slot);
+            // PerElement(k) HeldRow slice.
+            let mut held_roots: Vec<&str> = operand_ids.clone();
+            for slot in &held_writes {
+                held_roots.push(slot.id.as_str());
+            }
+            let mut held_stop: HashSet<&str> = HashSet::new();
+            for slot in &live_held_in {
+                held_stop.insert(slot.id.as_str());
+            }
+            for slot in &outer_reads_before {
+                held_stop.insert(slot.id.as_str());
+            }
+            let held_indices = backward_closure_ids(ops, &index_by_id, &held_roots, &held_stop);
+            let mut held_raw: Vec<Value> = held_indices.iter().map(|&i| ops[i].clone()).collect();
+            ensure_no_reduction_in_slice(&format!("barrier[{k}].held"), &held_raw)?;
+            // Only unpack `held_reads` actually consumed by `held_raw` or direct reduction inputs.
+            let mut held_used_ids: HashSet<&str> = held_roots.iter().copied().collect();
+            for op in &held_raw {
+                for arg in op_args(op) {
+                    held_used_ids.insert(arg);
+                }
+            }
+            let held_reads: Vec<RetainedSlot> = live_held_in
+                .into_iter()
+                .filter(|s| held_used_ids.contains(s.id.as_str()))
+                .collect();
+            tag_load_hints(&mut held_raw, false);
+            let held_ops = replay::bind_reduction(&held_raw, reduction_slot);
+
+            // PerElement(k) Streaming slice.
+            let stream_stop: HashSet<&str> =
+                outer_reads_before.iter().map(|s| s.id.as_str()).collect();
+            let stream_indices =
+                backward_closure_ids(ops, &index_by_id, &operand_ids, &stream_stop);
+            let mut stream_raw: Vec<Value> =
+                stream_indices.iter().map(|&i| ops[i].clone()).collect();
+            ensure_no_reduction_in_slice(&format!("barrier[{k}].streaming"), &stream_raw)?;
+            let another_pass_follows = k + 1 < k_barriers || has_final_element_stage;
+            tag_load_hints(&mut stream_raw, another_pass_follows);
+            let streaming_ops = replay::bind_reduction(&stream_raw, reduction_slot);
+
+            streaming_recompute_ops_per_elem +=
+                stage_compute_cost(&streaming_ops).saturating_sub(stage_compute_cost(&held_ops));
+
+            // PerOuter(k) slice: outer stores at barrier k + outer_writes (stopping at barrier k
+            // reduction IDs and earlier broadcast outer slots).
+            let mut outer_stop: HashSet<&str> =
+                dag.barriers[k].iter().map(|r| r.id.as_str()).collect();
+            for slot in &outer_reads_before {
+                outer_stop.insert(slot.id.as_str());
+            }
+            let mut outer_roots: Vec<usize> = dag.outer_stores_by_barrier[k].clone();
+            for slot in &outer_writes {
+                if !outer_stop.contains(slot.id.as_str()) {
+                    outer_roots.push(index_by_id[slot.id.as_str()]);
+                }
+            }
+            let outer_indices = backward_closure(ops, &index_by_id, &outer_roots, &outer_stop);
+            let outer_raw: Vec<Value> = outer_indices.iter().map(|&i| ops[i].clone()).collect();
+            ensure_no_reduction_in_slice(&format!("barrier[{k}].outer"), &outer_raw)?;
+            let outer_ops = replay::bind_reduction(&outer_raw, reduction_slot);
+
+            barriers.push(BarrierRetentionStage {
+                held_ops,
+                streaming_ops,
+                outer_ops,
+                held_reads,
+                held_writes,
+                outer_reads_before,
+                outer_writes,
+                outer_word_offset,
+                outer_live_words,
+            });
+        }
+
+        // Optional final PerElement(K) stage slices.
+        let (final_held_ops, final_streaming_ops, final_held_reads) = if has_final_element_stage {
+            let final_live_in: Vec<RetainedSlot> = retained_slots
+                .iter()
+                .filter(|s| s.last_use_stage == k_barriers)
+                .cloned()
+                .collect();
+            let mut fh_stop: HashSet<&str> = HashSet::new();
+            for slot in &outer_live_slots {
+                fh_stop.insert(slot.id.as_str());
+            }
+            for slot in &final_live_in {
+                fh_stop.insert(slot.id.as_str());
+            }
+            let fh_indices = backward_closure(ops, &index_by_id, &dag.reduction_stores, &fh_stop);
+            let mut fh_raw: Vec<Value> = fh_indices.iter().map(|&i| ops[i].clone()).collect();
+            ensure_no_reduction_in_slice("final.held", &fh_raw)?;
+            let mut fh_used: HashSet<&str> = HashSet::new();
+            for op in &fh_raw {
+                for arg in op_args(op) {
+                    fh_used.insert(arg);
+                }
+            }
+            let fh_reads: Vec<RetainedSlot> = final_live_in
+                .into_iter()
+                .filter(|s| fh_used.contains(s.id.as_str()))
+                .collect();
+            tag_load_hints(&mut fh_raw, false);
+            let fh_ops = replay::bind_reduction(&fh_raw, reduction_slot);
+
+            let fs_stop: HashSet<&str> = outer_live_slots.iter().map(|s| s.id.as_str()).collect();
+            let fs_indices = backward_closure(ops, &index_by_id, &dag.reduction_stores, &fs_stop);
+            let mut fs_raw: Vec<Value> = fs_indices.iter().map(|&i| ops[i].clone()).collect();
+            ensure_no_reduction_in_slice("final.streaming", &fs_raw)?;
+            tag_load_hints(&mut fs_raw, false);
+            let fs_ops = replay::bind_reduction(&fs_raw, reduction_slot);
+
+            streaming_recompute_ops_per_elem +=
+                stage_compute_cost(&fs_ops).saturating_sub(stage_compute_cost(&fh_ops));
+
+            (fh_ops, fs_ops, fh_reads)
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
 
         Ok(Self {
             choices,
             retained_slots,
+            physical_held_slots,
             outer_live_slots,
             outer_live_words: word_offset,
             live_bytes_per_elem,
-            stage0_held_ops,
-            stage0_streaming_ops,
-            outer_ops,
-            stage1_held_ops,
-            stage1_streaming_ops,
+            barriers,
+            has_final_element_stage,
+            final_held_ops,
+            final_streaming_ops,
+            final_held_reads,
+            streaming_recompute_ops_per_elem,
         })
     }
 }
@@ -1118,19 +1572,23 @@ impl RetentionPlan {
 // ComposedBody: Parsed Descriptor + Layout + CubeK Problem
 // ===========================================================================
 
-/// Collects unique `(buffer_index, writable)` pairs referenced by `ops`,
+/// Collects unique `(buffer_index, writable)` pairs referenced across all slices in `op_slices`,
 /// preserving first-seen order and marking writable if any `store` targets it.
-fn referenced_buffers(ops: &[Value]) -> Vec<(usize, bool)> {
+fn referenced_buffers_across<'a>(
+    op_slices: impl IntoIterator<Item = &'a [Value]>,
+) -> Vec<(usize, bool)> {
     let mut order: Vec<usize> = Vec::new();
     let mut writable: HashMap<usize, bool> = HashMap::new();
-    for op in ops {
-        if let Some(buf) = op.get("buffer").and_then(Value::as_u64).map(|v| v as usize) {
-            let is_store = op["op"].as_str() == Some("store");
-            let entry = writable.entry(buf).or_insert_with(|| {
-                order.push(buf);
-                false
-            });
-            *entry |= is_store;
+    for ops in op_slices {
+        for op in ops {
+            if let Some(buf) = op.get("buffer").and_then(Value::as_u64).map(|v| v as usize) {
+                let is_store = op["op"].as_str() == Some("store");
+                let entry = writable.entry(buf).or_insert_with(|| {
+                    order.push(buf);
+                    false
+                });
+                *entry |= is_store;
+            }
         }
     }
     order.into_iter().map(|b| (b, writable[&b])).collect()
@@ -1201,31 +1659,40 @@ pub(crate) fn eval_index_expr(expr: &Value, scalars: &[i64]) -> Result<i64, Stri
     }
 }
 
+/// Per-item operand metadata for one reduction inside a barrier.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct BarrierOperandMeta {
+    pub operand_id: String,
+    pub operand_elem: ElemType,
+    pub reduction_id: String,
+    pub reduction_elem: ElemType,
+}
+
 /// Complete analyzed composed-reduction descriptor paired with its agreed
-/// full-domain layout and physical retention plan.
+/// full-domain layout, [`ComposeSpec`], and physical [`RetentionPlan`].
 #[derive(Clone, Debug)]
 pub struct ComposedBody {
     #[allow(dead_code)]
     pub dag: SemanticStageDag,
     pub retention: RetentionPlan,
-    pub reduction_id: String,
-    pub operand_id: String,
-    pub operand_elem: ElemType,
+    pub compose_spec: ComposeSpec,
+    pub retention_summary: RetentionSummary,
+    pub barrier_items: Vec<Vec<BarrierOperandMeta>>,
     pub accumulator_elem: ElemType,
-    pub reduction_elem: ElemType,
     pub storage_elem: ElemType,
+    #[allow(dead_code)]
     pub read_bytes_per_elem: usize,
+    #[allow(dead_code)]
     pub write_bytes_per_elem: usize,
     pub total_buffers: usize,
     pub num_scalars: usize,
     pub scalar_positive: Vec<bool>,
     pub outer_expr: Value,
     pub reduction_extent_expr: Value,
-    pub stage0_held_buffers: Vec<(usize, bool)>,
-    pub stage0_streaming_buffers: Vec<(usize, bool)>,
-    pub outer_buffers: Vec<(usize, bool)>,
-    pub stage1_held_buffers: Vec<(usize, bool)>,
-    pub stage1_streaming_buffers: Vec<(usize, bool)>,
+    /// Unified deduplicated buffers referenced across all active stages in HeldRow mode.
+    pub held_buffers: Vec<(usize, bool)>,
+    /// Unified deduplicated buffers referenced across all active stages in Streaming mode.
+    pub streaming_buffers: Vec<(usize, bool)>,
     /// Physical input geometry passed to CubeK (`outer` axes + `reduction` axis).
     pub input_shape: Vec<usize>,
     pub input_strides: Vec<usize>,
@@ -1237,7 +1704,7 @@ impl ComposedBody {
     /// a [`ComposedBody`].
     pub fn new(descriptor: &Value, layout: &Value) -> Result<Self, Error> {
         let dag = SemanticStageDag::analyze(descriptor)?;
-        let red = dag.check_milestone1()?.clone();
+        dag.check_milestone2a()?;
         let ops = descriptor["ops"].as_array().ok_or("operations missing")?;
         let buffers = descriptor["buffers"].as_array().ok_or("buffers missing")?;
         let total_buffers = buffers.len();
@@ -1270,6 +1737,12 @@ impl ComposedBody {
         let ([extent], [step]) = (&reduction_dims[..], &reduction_strides[..]) else {
             return Err("composed reduce: one reduction dimension".into());
         };
+        if *step != 1 && *extent > 1 {
+            return Err(format!(
+                "composed reduce: non-contiguous reduction layout (stride {step})"
+            )
+            .into());
+        }
         let outer_product: usize = outer.iter().product();
         // Explicitly check logical-domain agreement when descriptor extents are constant.
         if let Ok(desc_outer) = eval_index_expr(&outer_expr, &[])
@@ -1304,33 +1777,84 @@ impl ComposedBody {
         let reduce_axis = outer.len();
         let has_outer_rows = outer_product > 1;
 
-        let retention = RetentionPlan::from_semantic(&dag, ops, &red, has_outer_rows, num_scalars)?;
+        let retention = RetentionPlan::from_semantic(&dag, ops, has_outer_rows, num_scalars)?;
 
-        let stage0_held_buffers = referenced_buffers(&retention.stage0_held_ops);
-        let stage0_streaming_buffers = referenced_buffers(&retention.stage0_streaming_ops);
-        if stage0_held_buffers.iter().any(|&(_, w)| w)
-            || stage0_streaming_buffers.iter().any(|&(_, w)| w)
-        {
-            return Err("composed reduce: store in Stage 0 is not supported".into());
+        // Every barrier pass `0..K` must remain strictly read-only on full-domain buffers.
+        for (k, stage) in retention.barriers.iter().enumerate() {
+            let held_bufs = referenced_buffers_across([stage.held_ops.as_slice()]);
+            let stream_bufs = referenced_buffers_across([stage.streaming_ops.as_slice()]);
+            if held_bufs.iter().any(|&(_, w)| w) || stream_bufs.iter().any(|&(_, w)| w) {
+                return Err(format!(
+                    "composed reduce: store in barrier {k} element pass is not supported"
+                )
+                .into());
+            }
         }
-        let outer_buffers = referenced_buffers(&retention.outer_ops);
-        let stage1_held_buffers = referenced_buffers(&retention.stage1_held_ops);
-        let stage1_streaming_buffers = referenced_buffers(&retention.stage1_streaming_ops);
 
-        // Determine operand, accumulator, reduction, and primary full-domain storage dtypes.
-        let operand_op = ops
-            .iter()
-            .find(|op| op["id"].as_str() == Some(red.operand_id.as_str()))
-            .ok_or("reduction operand op missing")?;
-        let operand_elem = replay::elem(operand_op["dtype"].as_str().ok_or("operand dtype")?)?;
-        let accumulator_elem = replay::elem(&red.accumulator_dtype)?;
-        let reduction_elem = replay::elem(&red.dtype)?;
+        let held_buffers = referenced_buffers_across(
+            retention
+                .barriers
+                .iter()
+                .flat_map(|b| [b.held_ops.as_slice(), b.outer_ops.as_slice()])
+                .chain(std::iter::once(retention.final_held_ops.as_slice())),
+        );
+        let streaming_buffers = referenced_buffers_across(
+            retention
+                .barriers
+                .iter()
+                .flat_map(|b| [b.streaming_ops.as_slice(), b.outer_ops.as_slice()])
+                .chain(std::iter::once(retention.final_streaming_ops.as_slice())),
+        );
+
+        // Build per-barrier item metadata and `ComposeSpec`.
+        let mut index_by_id: HashMap<&str, usize> = HashMap::with_capacity(ops.len());
+        for (i, op) in ops.iter().enumerate() {
+            if let Some(id) = op["id"].as_str() {
+                index_by_id.insert(id, i);
+            }
+        }
+        let mut barrier_items: Vec<Vec<BarrierOperandMeta>> = Vec::with_capacity(dag.barrier_count);
+        let mut spec_barriers: Vec<BarrierSpec> = Vec::with_capacity(dag.barrier_count);
+        for (k, barrier) in dag.barriers.iter().enumerate() {
+            let mut metas = Vec::with_capacity(barrier.len());
+            let mut items = Vec::with_capacity(barrier.len());
+            for red in barrier {
+                let operand_op = &ops[*index_by_id
+                    .get(red.operand_id.as_str())
+                    .ok_or("reduction operand op missing")?];
+                let operand_elem =
+                    replay::elem(operand_op["dtype"].as_str().ok_or("operand dtype")?)?;
+                let reduction_elem = replay::elem(&red.dtype)?;
+                metas.push(BarrierOperandMeta {
+                    operand_id: red.operand_id.clone(),
+                    operand_elem,
+                    reduction_id: red.id.clone(),
+                    reduction_elem,
+                });
+                items.push(ReduceItemSpec::scalar(parse_reduce_operation(
+                    &red.reduction_type,
+                )?));
+            }
+            let stage = &retention.barriers[k];
+            spec_barriers.push(BarrierSpec::with_outer_slice(
+                items,
+                stage.outer_word_offset,
+                stage.outer_live_words,
+            ));
+            barrier_items.push(metas);
+        }
+        let compose_spec = ComposeSpec {
+            barriers: spec_barriers,
+            total_outer_live_words: retention.outer_live_words,
+            has_final_element_stage: retention.has_final_element_stage,
+        };
+        let accumulator_elem = replay::elem(&dag.barriers[0][0].accumulator_dtype)?;
+        let first_operand_elem = barrier_items[0][0].operand_elem;
 
         // Inspect all Element-domain loads (`uses_reduction`) and reduction-scope stores to pick
         // the widest storage dtype (governs vector width ceiling so mixed-dtype bodies never
         // exceed 128-bit vector transactions on any per-lane operand or output), while counting
-        // only full-domain buffers (all Element loads on 1D layouts, or `uses_linear` loads when
-        // `has_outer_rows`) in per-row I/O byte estimates.
+        // only full-domain buffers in per-row I/O byte estimates.
         let mut full_read_bufs: HashSet<usize> = HashSet::new();
         let mut elem_bufs: HashSet<usize> = HashSet::new();
         let mut full_write_bufs: HashSet<usize> = HashSet::new();
@@ -1362,7 +1886,7 @@ impl ComposedBody {
             .iter()
             .copied()
             .max_by_key(|e| e.size())
-            .unwrap_or(operand_elem);
+            .unwrap_or(first_operand_elem);
         let read_bytes_per_elem: usize = full_read_bufs
             .iter()
             .map(|&b| {
@@ -1371,23 +1895,68 @@ impl ComposedBody {
             })
             .sum::<usize>()
             .max(storage_elem.size());
-        let write_bytes_per_elem: usize = full_write_bufs
+        let write_bytes_per_elem: usize = if full_write_bufs.is_empty() {
+            0
+        } else {
+            full_write_bufs
+                .iter()
+                .map(|&b| {
+                    replay::elem(buffers[b]["dtype"].as_str().unwrap_or("float32"))
+                        .map_or(4, |e| e.size())
+                })
+                .sum::<usize>()
+        };
+
+        // Compute exact HeldRow vs Streaming full-domain read bytes across all element stages.
+        // Because `stage_ops` already ran `bind_reduction`, match against `full_read_bufs`.
+        let stage_bytes = |stage_ops: &[Value]| -> usize {
+            let mut seen: HashSet<usize> = HashSet::new();
+            let mut total = 0usize;
+            for op in stage_ops {
+                if op["op"].as_str() == Some("load")
+                    && op["validate"] != true
+                    && let Some(b) = op["buffer"].as_u64().map(|v| v as usize)
+                    && full_read_bufs.contains(&b)
+                    && seen.insert(b)
+                    && let Some(dtype) = buffers[b]["dtype"].as_str()
+                    && let Ok(e) = replay::elem(dtype)
+                {
+                    total += e.size();
+                }
+            }
+            total
+        };
+        let held_read_bytes_per_elem: usize = retention
+            .barriers
             .iter()
-            .map(|&b| {
-                replay::elem(buffers[b]["dtype"].as_str().unwrap_or("float32"))
-                    .map_or(4, |e| e.size())
-            })
+            .map(|b| stage_bytes(&b.held_ops))
             .sum::<usize>()
-            .max(storage_elem.size());
+            + stage_bytes(&retention.final_held_ops);
+        let streaming_read_bytes_per_elem: usize = retention
+            .barriers
+            .iter()
+            .map(|b| stage_bytes(&b.streaming_ops))
+            .sum::<usize>()
+            + stage_bytes(&retention.final_streaming_ops);
+
+        let retention_summary = RetentionSummary {
+            held_slots: retention.physical_held_slots.clone(),
+            peak_held_bytes_per_elem: retention.live_bytes_per_elem,
+            held_read_bytes_per_elem: held_read_bytes_per_elem.max(read_bytes_per_elem),
+            streaming_read_bytes_per_elem: streaming_read_bytes_per_elem
+                .max(held_read_bytes_per_elem)
+                .max(read_bytes_per_elem),
+            write_bytes_per_elem,
+            streaming_recompute_ops_per_elem: retention.streaming_recompute_ops_per_elem,
+        };
 
         Ok(Self {
             dag,
             retention,
-            reduction_id: red.id,
-            operand_id: red.operand_id,
-            operand_elem,
+            compose_spec,
+            retention_summary,
+            barrier_items,
             accumulator_elem,
-            reduction_elem,
             storage_elem,
             read_bytes_per_elem,
             write_bytes_per_elem,
@@ -1396,11 +1965,8 @@ impl ComposedBody {
             scalar_positive,
             outer_expr,
             reduction_extent_expr,
-            stage0_held_buffers,
-            stage0_streaming_buffers,
-            outer_buffers,
-            stage1_held_buffers,
-            stage1_streaming_buffers,
+            held_buffers,
+            streaming_buffers,
             input_shape,
             input_strides,
             reduce_axis,
@@ -1455,16 +2021,14 @@ impl ComposedBody {
 
     /// Builds the CubeK [`ComposeRoutineProblem`] for this body.
     pub fn problem(&self) -> ComposeRoutineProblem {
-        ComposeRoutineProblem::stated(
+        ComposeRoutineProblem::stated_composed(
             &self.input_geometry(),
             self.reduce_axis,
-            ReduceOperation::Sum,
+            self.compose_spec.clone(),
             self.storage_elem,
             self.accumulator_elem,
-            self.retention.live_bytes_per_elem,
-            self.retention.outer_live_words,
+            self.retention_summary.clone(),
         )
-        .with_io_bytes(self.read_bytes_per_elem, self.write_bytes_per_elem)
     }
 }
 
@@ -1739,80 +2303,164 @@ fn runtime_scalar_values(scope: &Scope, runtime_scalars: &SequenceExpand<i64>) -
 }
 
 // ---------------------------------------------------------------------------
-// Stage 0 Adapter (ComposeStage0)
+// Unified Barrier-Indexed Program Adapter (ComposeProgram)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Stage0Spec {
+pub struct BarrierProgramSpec {
+    pub elem_ops_json: String,
+    pub outer_ops_json: String,
+    pub items: Vec<BarrierOperandMeta>,
+    pub held_reads: Vec<RetainedSlot>,
+    pub held_writes: Vec<RetainedSlot>,
+    pub outer_reads_before: Vec<OuterLiveSlot>,
+    pub outer_writes: Vec<OuterLiveSlot>,
+    pub elem_buf_vec_widths: Vec<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FinalProgramSpec {
     pub ops_json: String,
-    pub operand_id: String,
-    pub operand_elem: ElemType,
-    pub retained_slots: Vec<RetainedSlot>,
-    pub buffer_slots: Vec<usize>,
-    pub total_buffers: usize,
-    pub lane_count: usize,
+    pub held_reads: Vec<RetainedSlot>,
+    pub outer_reads: Vec<OuterLiveSlot>,
     pub buf_vec_widths: Vec<usize>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ProgramSpec {
+    pub physical_held_slots: Vec<HeldSlotSpec>,
+    pub barriers: Vec<BarrierProgramSpec>,
+    pub final_stage: Option<FinalProgramSpec>,
+    pub buffer_slots: Vec<usize>,
+    pub total_buffers: usize,
+    pub lane_count: usize,
+}
+
 #[derive(CubeType, CubeLaunch)]
-pub struct RecordedStage0Arg {
+pub struct RecordedProgramArg {
     pub buffers: Sequence<RecordedBuffer>,
     pub runtime_scalars: Sequence<i64>,
     #[cube(comptime)]
-    pub spec: Stage0Spec,
+    pub spec: ProgramSpec,
 }
 
-pub struct RecordedStage0;
+pub struct RecordedComposeProgram;
 
 #[cube]
-impl ComposeStage0 for RecordedStage0 {
-    type Arg = RecordedStage0Arg;
+impl ComposeProgram for RecordedComposeProgram {
+    type Arg = RecordedProgramArg;
     type Held = RecordedHeldFamily;
 
     fn empty_held<N: Size>(arg: &Self::Arg) -> RecordedHeldLine {
         recorded_empty_held(comptime!(arg.spec.clone()))
     }
 
-    fn eval_held<Acc: Numeric, N: Size>(
+    fn eval_barrier_held<Acc: Numeric, N: Size>(
         arg: &Self::Arg,
         row: usize,
         line: usize,
-    ) -> Stage0Output<Acc, N, RecordedHeldLine> {
-        recorded_eval_stage0_held::<Acc, N>(
+        held: &mut RecordedHeldLine,
+        outer_words: &Sequence<u32>,
+        reduced_inputs: &mut Sequence<Vector<Acc, N>>,
+        #[comptime] barrier: usize,
+    ) {
+        recorded_eval_barrier_held::<Acc, N>(
             &arg.buffers,
             &arg.runtime_scalars,
             row,
             line,
+            held,
+            outer_words,
+            reduced_inputs,
             comptime!(arg.spec.clone()),
-        )
+            barrier,
+        );
     }
 
-    fn eval_streaming<Acc: Numeric, N: Size>(
+    fn eval_barrier_streaming<Acc: Numeric, N: Size>(
         arg: &Self::Arg,
         row: usize,
         line: usize,
-    ) -> Vector<Acc, N> {
-        recorded_eval_stage0_streaming::<Acc, N>(
+        outer_words: &Sequence<u32>,
+        reduced_inputs: &mut Sequence<Vector<Acc, N>>,
+        #[comptime] barrier: usize,
+    ) {
+        recorded_eval_barrier_streaming::<Acc, N>(
             &arg.buffers,
             &arg.runtime_scalars,
             row,
             line,
+            outer_words,
+            reduced_inputs,
             comptime!(arg.spec.clone()),
-        )
+            barrier,
+        );
+    }
+
+    fn eval_outer<Acc: Numeric>(
+        arg: &mut Self::Arg,
+        row: usize,
+        reduced_results: &Sequence<Acc>,
+        outer_words: &mut Sequence<u32>,
+        #[comptime] barrier: usize,
+    ) {
+        recorded_eval_outer::<Acc>(
+            &arg.buffers,
+            &arg.runtime_scalars,
+            row,
+            reduced_results,
+            outer_words,
+            comptime!(arg.spec.clone()),
+            barrier,
+        );
+    }
+
+    fn eval_final_held<N: Size>(
+        arg: &mut Self::Arg,
+        row: usize,
+        line: usize,
+        held: &RecordedHeldLine,
+        outer_words: &Sequence<u32>,
+    ) {
+        recorded_eval_final_held(
+            &arg.buffers,
+            &arg.runtime_scalars,
+            row,
+            line,
+            held,
+            outer_words,
+            comptime!(arg.spec.clone()),
+        );
+    }
+
+    fn eval_final_streaming<N: Size>(
+        arg: &mut Self::Arg,
+        row: usize,
+        line: usize,
+        outer_words: &Sequence<u32>,
+    ) {
+        recorded_eval_final_streaming(
+            &arg.buffers,
+            &arg.runtime_scalars,
+            row,
+            line,
+            outer_words,
+            comptime!(arg.spec.clone()),
+        );
     }
 }
 
-fn recorded_empty_held(_spec: Stage0Spec) -> RecordedHeldLine {
+fn recorded_empty_held(_spec: ProgramSpec) -> RecordedHeldLine {
     unexpanded!()
 }
 
 mod recorded_empty_held {
     use super::*;
 
-    pub fn expand(scope: &Scope, spec: Stage0Spec) -> RecordedHeldLineExpand {
+    pub fn expand(scope: &Scope, spec: ProgramSpec) -> RecordedHeldLineExpand {
         let lanes = spec.lane_count;
         let slots = spec
-            .retained_slots
+            .physical_held_slots
             .iter()
             .map(|slot| {
                 let z = zero_scalar(scope, slot.elem);
@@ -1824,29 +2472,40 @@ mod recorded_empty_held {
     }
 }
 
-#[allow(clippy::extra_unused_type_parameters)]
-fn recorded_eval_stage0_held<Acc: Numeric, N: Size>(
+#[allow(clippy::extra_unused_type_parameters, clippy::too_many_arguments)]
+fn recorded_eval_barrier_held<Acc: Numeric, N: Size>(
     _buffers: &Sequence<RecordedBuffer>,
     _runtime_scalars: &Sequence<i64>,
     _row: usize,
     _line: usize,
-    _spec: Stage0Spec,
-) -> Stage0Output<Acc, N, RecordedHeldLine> {
+    _held: &mut RecordedHeldLine,
+    _outer_words: &Sequence<u32>,
+    _reduced_inputs: &mut Sequence<Vector<Acc, N>>,
+    _spec: ProgramSpec,
+    _barrier: usize,
+) {
     unexpanded!()
 }
 
-mod recorded_eval_stage0_held {
+mod recorded_eval_barrier_held {
     use super::*;
 
+    #[allow(clippy::too_many_arguments)]
     pub fn expand<Acc: Numeric, N: Size>(
         scope: &Scope,
         buffers: &SequenceExpand<RecordedBuffer>,
         runtime_scalars: &SequenceExpand<i64>,
         row: NativeExpand<usize>,
         line: NativeExpand<usize>,
-        spec: Stage0Spec,
-    ) -> Stage0OutputExpand<Acc, N, RecordedHeldLine> {
-        let ops: Vec<Value> = serde_json::from_str(&spec.ops_json).expect("stage0 ops JSON");
+        held: &mut RecordedHeldLineExpand,
+        outer_words: &SequenceExpand<u32>,
+        reduced_inputs: &mut SequenceExpand<Vector<Acc, N>>,
+        spec: ProgramSpec,
+        barrier: usize,
+    ) {
+        let b_spec = &spec.barriers[barrier];
+        let ops: Vec<Value> =
+            serde_json::from_str(&b_spec.elem_ops_json).expect("barrier held ops JSON");
         let arrays = build_array_table(buffers, &spec.buffer_slots, spec.total_buffers);
         let linear = to_int64(scope, row.read_value(scope));
         let lanes = spec.lane_count;
@@ -1854,12 +2513,33 @@ mod recorded_eval_stage0_held {
         let acc_elem = Acc::elem_type(scope);
         let base_scalars = runtime_scalar_values(scope, runtime_scalars);
 
-        let mut requested: Vec<String> = Vec::with_capacity(1 + spec.retained_slots.len());
-        requested.push(spec.operand_id.clone());
-        for slot in &spec.retained_slots {
+        // Read all prior retained slots BEFORE overwriting any dead slots in `held_writes`.
+        let outer_seeds = unpack_outer_seeds(scope, outer_words, &b_spec.outer_reads_before);
+        let read_vecs: Vec<(String, IrValue)> = b_spec
+            .held_reads
+            .iter()
+            .map(|slot| (slot.id.clone(), held.slots[slot.slot_idx].read_value(scope)))
+            .collect();
+        let per_lane_seeds: Vec<HashMap<String, IrValue>> = (0..lanes)
+            .map(|lane| {
+                let mut seeds = outer_seeds.clone();
+                for (id, vec_val) in &read_vecs {
+                    let scalar = extract_lane(scope, *vec_val, lanes, lane);
+                    seeds.insert(id.clone(), scalar);
+                }
+                seeds
+            })
+            .collect();
+
+        let m_items = b_spec.items.len();
+        let mut requested: Vec<String> = Vec::with_capacity(m_items + b_spec.held_writes.len());
+        for item in &b_spec.items {
+            requested.push(item.operand_id.clone());
+        }
+        for slot in &b_spec.held_writes {
             requested.push(slot.id.clone());
         }
-        let per_lane_seeds = vec![HashMap::new(); lanes];
+
         let collected = replay::emit_vector_line(
             scope,
             &ops,
@@ -1868,62 +2548,80 @@ mod recorded_eval_stage0_held {
             &base_scalars,
             r_base,
             lanes,
-            &spec.buf_vec_widths,
+            &b_spec.elem_buf_vec_widths,
             &per_lane_seeds,
             &requested,
         )
-        .expect("stage0 held vector replay");
+        .expect("barrier held vector replay");
 
-        let reduced_lanes: Vec<IrValue> = collected[0]
-            .iter()
-            .map(|&v| cast_if_needed(scope, v, spec.operand_elem, acc_elem))
-            .collect();
-        let reduced_vec = construct_vec(scope, lanes, acc_elem, reduced_lanes);
-        let held_slots: Vec<ExpandValue> = spec
-            .retained_slots
-            .iter()
-            .zip(collected.into_iter().skip(1))
-            .map(|(slot, vals)| ExpandValue::from(construct_vec(scope, lanes, slot.elem, vals)))
-            .collect();
+        for (item, vals) in b_spec.items.iter().zip(collected.iter().take(m_items)) {
+            let reduced_lanes: Vec<IrValue> = vals
+                .iter()
+                .map(|&v| cast_if_needed(scope, v, item.operand_elem, acc_elem))
+                .collect();
+            let reduced_vec = construct_vec(scope, lanes, acc_elem, reduced_lanes);
+            reduced_inputs
+                .__expand_push_method(scope, NativeExpand::from(ExpandValue::from(reduced_vec)));
+        }
 
-        Stage0OutputExpand {
-            reduced: NativeExpand::from(ExpandValue::from(reduced_vec)),
-            held: RecordedHeldLineExpand { slots: held_slots },
+        for (slot, vals) in b_spec
+            .held_writes
+            .iter()
+            .zip(collected.into_iter().skip(m_items))
+        {
+            let new_vec = construct_vec(scope, lanes, slot.elem, vals);
+            assign::expand_element(scope, ExpandValue::from(new_vec), held.slots[slot.slot_idx]);
         }
     }
 }
 
-#[allow(clippy::extra_unused_type_parameters)]
-fn recorded_eval_stage0_streaming<Acc: Numeric, N: Size>(
+#[allow(clippy::extra_unused_type_parameters, clippy::too_many_arguments)]
+fn recorded_eval_barrier_streaming<Acc: Numeric, N: Size>(
     _buffers: &Sequence<RecordedBuffer>,
     _runtime_scalars: &Sequence<i64>,
     _row: usize,
     _line: usize,
-    _spec: Stage0Spec,
-) -> Vector<Acc, N> {
+    _outer_words: &Sequence<u32>,
+    _reduced_inputs: &mut Sequence<Vector<Acc, N>>,
+    _spec: ProgramSpec,
+    _barrier: usize,
+) {
     unexpanded!()
 }
 
-mod recorded_eval_stage0_streaming {
+mod recorded_eval_barrier_streaming {
     use super::*;
 
+    #[allow(clippy::too_many_arguments)]
     pub fn expand<Acc: Numeric, N: Size>(
         scope: &Scope,
         buffers: &SequenceExpand<RecordedBuffer>,
         runtime_scalars: &SequenceExpand<i64>,
         row: NativeExpand<usize>,
         line: NativeExpand<usize>,
-        spec: Stage0Spec,
-    ) -> NativeExpand<Vector<Acc, N>> {
-        let ops: Vec<Value> = serde_json::from_str(&spec.ops_json).expect("stage0 streaming JSON");
+        outer_words: &SequenceExpand<u32>,
+        reduced_inputs: &mut SequenceExpand<Vector<Acc, N>>,
+        spec: ProgramSpec,
+        barrier: usize,
+    ) {
+        let b_spec = &spec.barriers[barrier];
+        let ops: Vec<Value> =
+            serde_json::from_str(&b_spec.elem_ops_json).expect("barrier streaming ops JSON");
         let arrays = build_array_table(buffers, &spec.buffer_slots, spec.total_buffers);
         let linear = to_int64(scope, row.read_value(scope));
         let lanes = spec.lane_count;
         let r_base = line_r_base(scope, line, lanes);
         let acc_elem = Acc::elem_type(scope);
         let base_scalars = runtime_scalar_values(scope, runtime_scalars);
-        let requested = [spec.operand_id.clone()];
-        let per_lane_seeds = vec![HashMap::new(); lanes];
+
+        let outer_seeds = unpack_outer_seeds(scope, outer_words, &b_spec.outer_reads_before);
+        let per_lane_seeds = vec![outer_seeds; lanes];
+        let requested: Vec<String> = b_spec
+            .items
+            .iter()
+            .map(|it| it.operand_id.clone())
+            .collect();
+
         let collected = replay::emit_vector_line(
             scope,
             &ops,
@@ -1932,73 +2630,33 @@ mod recorded_eval_stage0_streaming {
             &base_scalars,
             r_base,
             lanes,
-            &spec.buf_vec_widths,
+            &b_spec.elem_buf_vec_widths,
             &per_lane_seeds,
             &requested,
         )
-        .expect("stage0 streaming vector replay");
-        let reduced_lanes: Vec<IrValue> = collected[0]
-            .iter()
-            .map(|&v| cast_if_needed(scope, v, spec.operand_elem, acc_elem))
-            .collect();
-        let gathered = construct_vec(scope, lanes, acc_elem, reduced_lanes);
-        NativeExpand::from(ExpandValue::from(gathered))
+        .expect("barrier streaming vector replay");
+
+        for (item, vals) in b_spec.items.iter().zip(collected) {
+            let reduced_lanes: Vec<IrValue> = vals
+                .iter()
+                .map(|&v| cast_if_needed(scope, v, item.operand_elem, acc_elem))
+                .collect();
+            let reduced_vec = construct_vec(scope, lanes, acc_elem, reduced_lanes);
+            reduced_inputs
+                .__expand_push_method(scope, NativeExpand::from(ExpandValue::from(reduced_vec)));
+        }
     }
 }
 
-// ---------------------------------------------------------------------------
-// Outer Stage Adapter (ComposeOuterStage)
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct OuterSpec {
-    pub ops_json: String,
-    pub reduction_id: String,
-    pub reduction_elem: ElemType,
-    pub outer_live_slots: Vec<OuterLiveSlot>,
-    pub buffer_slots: Vec<usize>,
-    pub total_buffers: usize,
-}
-
-#[derive(CubeType, CubeLaunch)]
-pub struct RecordedOuterArg {
-    pub buffers: Sequence<RecordedBuffer>,
-    pub runtime_scalars: Sequence<i64>,
-    #[cube(comptime)]
-    pub spec: OuterSpec,
-}
-
-pub struct RecordedOuterStage;
-
-#[cube]
-impl ComposeOuterStage for RecordedOuterStage {
-    type Arg = RecordedOuterArg;
-
-    fn eval_outer<Acc: Numeric>(
-        arg: &mut Self::Arg,
-        row: usize,
-        reduced: Acc,
-        outer_live: &mut Sequence<u32>,
-    ) {
-        recorded_eval_outer::<Acc>(
-            &arg.buffers,
-            &arg.runtime_scalars,
-            row,
-            reduced,
-            outer_live,
-            comptime!(arg.spec.clone()),
-        );
-    }
-}
-
-#[allow(clippy::extra_unused_type_parameters)]
+#[allow(clippy::extra_unused_type_parameters, clippy::too_many_arguments)]
 fn recorded_eval_outer<Acc: Numeric>(
     _buffers: &Sequence<RecordedBuffer>,
     _runtime_scalars: &Sequence<i64>,
     _row: usize,
-    _reduced: Acc,
-    _outer_live: &mut Sequence<u32>,
-    _spec: OuterSpec,
+    _reduced_results: &Sequence<Acc>,
+    _outer_words: &mut Sequence<u32>,
+    _spec: ProgramSpec,
+    _barrier: usize,
 ) {
     unexpanded!()
 }
@@ -2006,38 +2664,43 @@ fn recorded_eval_outer<Acc: Numeric>(
 mod recorded_eval_outer {
     use super::*;
 
+    #[allow(clippy::too_many_arguments)]
     pub fn expand<Acc: Numeric>(
         scope: &Scope,
         buffers: &SequenceExpand<RecordedBuffer>,
         runtime_scalars: &SequenceExpand<i64>,
         row: NativeExpand<usize>,
-        reduced: NativeExpand<Acc>,
-        outer_live: &mut SequenceExpand<u32>,
-        spec: OuterSpec,
+        reduced_results: &SequenceExpand<Acc>,
+        outer_words: &mut SequenceExpand<u32>,
+        spec: ProgramSpec,
+        barrier: usize,
     ) {
-        let ops: Vec<Value> = serde_json::from_str(&spec.ops_json).expect("outer ops JSON");
+        let b_spec = &spec.barriers[barrier];
+        let ops: Vec<Value> = serde_json::from_str(&b_spec.outer_ops_json).expect("outer ops JSON");
         let arrays = build_array_table(buffers, &spec.buffer_slots, spec.total_buffers);
         let linear = to_int64(scope, row.read_value(scope));
         let mut scalars = runtime_scalar_values(scope, runtime_scalars);
         scalars.push(int64(scope, 0));
         let acc_elem = Acc::elem_type(scope);
-        let reduced_val = cast_if_needed(
-            scope,
-            reduced.read_value(scope),
-            acc_elem,
-            spec.reduction_elem,
-        );
-        let seeds = HashMap::from([(spec.reduction_id.clone(), reduced_val)]);
-        let requested: Vec<String> = spec.outer_live_slots.iter().map(|s| s.id.clone()).collect();
+
+        let mut seeds = unpack_outer_seeds(scope, outer_words, &b_spec.outer_reads_before);
+        for (i, item) in b_spec.items.iter().enumerate() {
+            let acc_val = reduced_results
+                .__expand_index_method(scope, i.into_expand(scope))
+                .read_value(scope);
+            let red_val = cast_if_needed(scope, acc_val, acc_elem, item.reduction_elem);
+            seeds.insert(item.reduction_id.clone(), red_val);
+        }
+        let requested: Vec<String> = b_spec.outer_writes.iter().map(|s| s.id.clone()).collect();
         let results =
             replay::emit_with_seeds(scope, &ops, &arrays, linear, &scalars, &seeds, &requested)
                 .expect("outer stage replay");
 
-        for (slot, val) in spec.outer_live_slots.iter().zip(results) {
+        for (slot, val) in b_spec.outer_writes.iter().zip(results) {
             let words = pack_outer_scalar(scope, val, slot.elem);
             assert_eq!(words.len(), slot.word_count);
             for (k, word) in words.into_iter().enumerate() {
-                let dst = outer_live
+                let dst = outer_words
                     .__expand_index_mut_method(scope, (slot.word_offset + k).into_expand(scope));
                 assign::expand_element(scope, ExpandValue::from(word), dst.expand);
             }
@@ -2045,84 +2708,20 @@ mod recorded_eval_outer {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Stage 1 Adapter (ComposeStage1)
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Stage1Spec {
-    pub ops_json: String,
-    pub retained_slots: Vec<RetainedSlot>,
-    pub outer_live_slots: Vec<OuterLiveSlot>,
-    pub buffer_slots: Vec<usize>,
-    pub total_buffers: usize,
-    pub lane_count: usize,
-    pub buf_vec_widths: Vec<usize>,
-}
-
-#[derive(CubeType, CubeLaunch)]
-pub struct RecordedStage1Arg {
-    pub buffers: Sequence<RecordedBuffer>,
-    pub runtime_scalars: Sequence<i64>,
-    #[cube(comptime)]
-    pub spec: Stage1Spec,
-}
-
-pub struct RecordedStage1;
-
-#[cube]
-impl ComposeStage1 for RecordedStage1 {
-    type Arg = RecordedStage1Arg;
-    type Held = RecordedHeldFamily;
-
-    fn eval_held<N: Size>(
-        arg: &mut Self::Arg,
-        row: usize,
-        line: usize,
-        held: &RecordedHeldLine,
-        outer_live: &Sequence<u32>,
-    ) {
-        recorded_eval_stage1_held(
-            &arg.buffers,
-            &arg.runtime_scalars,
-            row,
-            line,
-            held,
-            outer_live,
-            comptime!(arg.spec.clone()),
-        );
-    }
-
-    fn eval_streaming<N: Size>(
-        arg: &mut Self::Arg,
-        row: usize,
-        line: usize,
-        outer_live: &Sequence<u32>,
-    ) {
-        recorded_eval_stage1_streaming(
-            &arg.buffers,
-            &arg.runtime_scalars,
-            row,
-            line,
-            outer_live,
-            comptime!(arg.spec.clone()),
-        );
-    }
-}
-
-fn recorded_eval_stage1_held(
+#[allow(clippy::too_many_arguments)]
+fn recorded_eval_final_held(
     _buffers: &Sequence<RecordedBuffer>,
     _runtime_scalars: &Sequence<i64>,
     _row: usize,
     _line: usize,
     _held: &RecordedHeldLine,
-    _outer_live: &Sequence<u32>,
-    _spec: Stage1Spec,
+    _outer_words: &Sequence<u32>,
+    _spec: ProgramSpec,
 ) {
     unexpanded!()
 }
 
-mod recorded_eval_stage1_held {
+mod recorded_eval_final_held {
     use super::*;
 
     #[allow(clippy::too_many_arguments)]
@@ -2133,26 +2732,31 @@ mod recorded_eval_stage1_held {
         row: NativeExpand<usize>,
         line: NativeExpand<usize>,
         held: &RecordedHeldLineExpand,
-        outer_live: &SequenceExpand<u32>,
-        spec: Stage1Spec,
+        outer_words: &SequenceExpand<u32>,
+        spec: ProgramSpec,
     ) {
-        let ops: Vec<Value> = serde_json::from_str(&spec.ops_json).expect("stage1 held ops JSON");
+        let Some(f_spec) = &spec.final_stage else {
+            return;
+        };
+        let ops: Vec<Value> = serde_json::from_str(&f_spec.ops_json).expect("final held ops JSON");
         let arrays = build_array_table(buffers, &spec.buffer_slots, spec.total_buffers);
         let linear = to_int64(scope, row.read_value(scope));
         let lanes = spec.lane_count;
         let r_base = line_r_base(scope, line, lanes);
         let base_scalars = runtime_scalar_values(scope, runtime_scalars);
 
-        let outer_seeds = unpack_outer_seeds(scope, outer_live, &spec.outer_live_slots);
-        let held_vecs: Vec<IrValue> = held.slots.iter().map(|ev| ev.read_value(scope)).collect();
-        assert_eq!(held_vecs.len(), spec.retained_slots.len());
-
+        let outer_seeds = unpack_outer_seeds(scope, outer_words, &f_spec.outer_reads);
+        let read_vecs: Vec<(String, IrValue)> = f_spec
+            .held_reads
+            .iter()
+            .map(|slot| (slot.id.clone(), held.slots[slot.slot_idx].read_value(scope)))
+            .collect();
         let per_lane_seeds: Vec<HashMap<String, IrValue>> = (0..lanes)
             .map(|lane| {
                 let mut seeds = outer_seeds.clone();
-                for (slot, &vec_val) in spec.retained_slots.iter().zip(&held_vecs) {
-                    let scalar = extract_lane(scope, vec_val, lanes, lane);
-                    seeds.insert(slot.id.clone(), scalar);
+                for (id, vec_val) in &read_vecs {
+                    let scalar = extract_lane(scope, *vec_val, lanes, lane);
+                    seeds.insert(id.clone(), scalar);
                 }
                 seeds
             })
@@ -2165,26 +2769,26 @@ mod recorded_eval_stage1_held {
             &base_scalars,
             r_base,
             lanes,
-            &spec.buf_vec_widths,
+            &f_spec.buf_vec_widths,
             &per_lane_seeds,
             &[],
         )
-        .expect("stage1 held vector replay");
+        .expect("final held vector replay");
     }
 }
 
-fn recorded_eval_stage1_streaming(
+fn recorded_eval_final_streaming(
     _buffers: &Sequence<RecordedBuffer>,
     _runtime_scalars: &Sequence<i64>,
     _row: usize,
     _line: usize,
-    _outer_live: &Sequence<u32>,
-    _spec: Stage1Spec,
+    _outer_words: &Sequence<u32>,
+    _spec: ProgramSpec,
 ) {
     unexpanded!()
 }
 
-mod recorded_eval_stage1_streaming {
+mod recorded_eval_final_streaming {
     use super::*;
 
     pub fn expand(
@@ -2193,18 +2797,21 @@ mod recorded_eval_stage1_streaming {
         runtime_scalars: &SequenceExpand<i64>,
         row: NativeExpand<usize>,
         line: NativeExpand<usize>,
-        outer_live: &SequenceExpand<u32>,
-        spec: Stage1Spec,
+        outer_words: &SequenceExpand<u32>,
+        spec: ProgramSpec,
     ) {
+        let Some(f_spec) = &spec.final_stage else {
+            return;
+        };
         let ops: Vec<Value> =
-            serde_json::from_str(&spec.ops_json).expect("stage1 streaming ops JSON");
+            serde_json::from_str(&f_spec.ops_json).expect("final streaming ops JSON");
         let arrays = build_array_table(buffers, &spec.buffer_slots, spec.total_buffers);
         let linear = to_int64(scope, row.read_value(scope));
         let lanes = spec.lane_count;
         let r_base = line_r_base(scope, line, lanes);
         let base_scalars = runtime_scalar_values(scope, runtime_scalars);
 
-        let outer_seeds = unpack_outer_seeds(scope, outer_live, &spec.outer_live_slots);
+        let outer_seeds = unpack_outer_seeds(scope, outer_words, &f_spec.outer_reads);
         let per_lane_seeds = vec![outer_seeds; lanes];
         replay::emit_vector_line(
             scope,
@@ -2214,16 +2821,16 @@ mod recorded_eval_stage1_streaming {
             &base_scalars,
             r_base,
             lanes,
-            &spec.buf_vec_widths,
+            &f_spec.buf_vec_widths,
             &per_lane_seeds,
             &[],
         )
-        .expect("stage1 streaming vector replay");
+        .expect("final streaming vector replay");
     }
 }
 
 // ===========================================================================
-// Launch Driver with 3-Stage Single-Registration Buffer Aliasing
+// Launch Driver (Single-Registration Program Buffers)
 // ===========================================================================
 
 /// Launches a composed reduction `body` over descriptor-ordered `buffers` and
@@ -2264,56 +2871,75 @@ pub fn launch_with_aligns(
     let total_buffers = body.total_buffers;
     let reduction_slot = body.num_scalars;
 
-    let build_scalars = || -> SequenceArg<i64> { runtime_scalars.iter().copied().collect() };
-
-    // Shared 3-stage buffer aliasing tracker: each physical buffer is registered
-    // once via `BufferArg::from_raw_parts` and aliased in subsequent stages via
-    // `BufferArg::alias(first_pos, len)` so CUDA never receives duplicate
-    // `__restrict__` pointers.
-    let tracker = std::cell::RefCell::new((HashMap::<usize, usize>::new(), 0usize));
-
-    let build_stage_bufs =
-        |stage_bufs: &[(usize, bool)]| -> (SequenceArg<RecordedBuffer>, Vec<usize>) {
-            let mut state = tracker.borrow_mut();
-            let (ref mut first_pos, ref mut next_kernel_pos) = *state;
-            let mut seq = SequenceArg::<RecordedBuffer>::new();
-            let mut slots = Vec::with_capacity(stage_bufs.len());
-            for &(desc_idx, writable) in stage_bufs {
-                let (handle, elem, len) = &buffers[desc_idx];
-                let arg = match first_pos.get(&desc_idx) {
-                    Some(&pos) => BufferArg::alias(pos, *len),
-                    None => {
-                        let pos = *next_kernel_pos;
-                        *next_kernel_pos += 1;
-                        first_pos.insert(desc_idx, pos);
-                        // SAFETY: caller guarantees `handle` covers `*len` elements of `*elem`.
-                        unsafe { BufferArg::from_raw_parts(handle.clone(), *len) }
-                    }
-                };
-                seq.push((arg, *elem, writable));
-                slots.push(desc_idx);
-            }
-            (seq, slots)
-        };
-
     candidate
-        .launch::<RecordedStage0, RecordedOuterStage, RecordedStage1>(
-            client,
-            &problem,
-            |prep: &ComposePrepared| {
-                let is_held = prep.is_held();
-                let (s0_bufs, s0_ops) = if is_held {
-                    (&body.stage0_held_buffers, &body.retention.stage0_held_ops)
+        .launch::<RecordedComposeProgram>(client, &problem, |prep: &ComposePrepared| {
+            let is_held = prep.is_held();
+            let lane_count = prep.lane_count();
+            let active_bufs = if is_held {
+                &body.held_buffers
+            } else {
+                &body.streaming_buffers
+            };
+
+            let mut seq = SequenceArg::<RecordedBuffer>::new();
+            let mut buffer_slots = Vec::with_capacity(active_bufs.len());
+            for &(desc_idx, writable) in active_bufs {
+                let (handle, elem, len) = &buffers[desc_idx];
+                // SAFETY: caller guarantees `handle` covers `*len` elements of `*elem`.
+                let arg = unsafe { BufferArg::from_raw_parts(handle.clone(), *len) };
+                seq.push((arg, *elem, writable));
+                buffer_slots.push(desc_idx);
+            }
+
+            let barriers: Vec<BarrierProgramSpec> = body
+                .retention
+                .barriers
+                .iter()
+                .enumerate()
+                .map(|(k, stage)| {
+                    let elem_ops = if is_held {
+                        &stage.held_ops
+                    } else {
+                        &stage.streaming_ops
+                    };
+                    let elem_buf_vec_widths = compute_stage_vec_widths(
+                        elem_ops,
+                        total_buffers,
+                        buffers,
+                        buf_aligns,
+                        reduction_slot,
+                        runtime_scalars,
+                        lane_count,
+                    );
+                    BarrierProgramSpec {
+                        elem_ops_json: Value::Array(elem_ops.clone()).to_string(),
+                        outer_ops_json: Value::Array(stage.outer_ops.clone()).to_string(),
+                        items: body.barrier_items[k].clone(),
+                        held_reads: if is_held {
+                            stage.held_reads.clone()
+                        } else {
+                            Vec::new()
+                        },
+                        held_writes: if is_held {
+                            stage.held_writes.clone()
+                        } else {
+                            Vec::new()
+                        },
+                        outer_reads_before: stage.outer_reads_before.clone(),
+                        outer_writes: stage.outer_writes.clone(),
+                        elem_buf_vec_widths,
+                    }
+                })
+                .collect();
+
+            let final_stage = if body.retention.has_final_element_stage {
+                let ops = if is_held {
+                    &body.retention.final_held_ops
                 } else {
-                    (
-                        &body.stage0_streaming_buffers,
-                        &body.retention.stage0_streaming_ops,
-                    )
+                    &body.retention.final_streaming_ops
                 };
-                let (seq, buffer_slots) = build_stage_bufs(s0_bufs);
-                let lane_count = prep.lane_count();
                 let buf_vec_widths = compute_stage_vec_widths(
-                    s0_ops,
+                    ops,
                     total_buffers,
                     buffers,
                     buf_aligns,
@@ -2321,80 +2947,38 @@ pub fn launch_with_aligns(
                     runtime_scalars,
                     lane_count,
                 );
-                RecordedStage0ArgLaunch::new(
-                    seq,
-                    build_scalars(),
-                    Stage0Spec {
-                        ops_json: Value::Array(s0_ops.clone()).to_string(),
-                        operand_id: body.operand_id.clone(),
-                        operand_elem: body.operand_elem,
-                        retained_slots: if is_held {
-                            body.retention.retained_slots.clone()
-                        } else {
-                            Vec::new()
-                        },
-                        buffer_slots,
-                        total_buffers,
-                        lane_count,
-                        buf_vec_widths,
+                Some(FinalProgramSpec {
+                    ops_json: Value::Array(ops.clone()).to_string(),
+                    held_reads: if is_held {
+                        body.retention.final_held_reads.clone()
+                    } else {
+                        Vec::new()
                     },
-                )
-            },
-            |_prep| {
-                let (seq, buffer_slots) = build_stage_bufs(&body.outer_buffers);
-                RecordedOuterArgLaunch::new(
-                    seq,
-                    build_scalars(),
-                    OuterSpec {
-                        ops_json: Value::Array(body.retention.outer_ops.clone()).to_string(),
-                        reduction_id: body.reduction_id.clone(),
-                        reduction_elem: body.reduction_elem,
-                        outer_live_slots: body.retention.outer_live_slots.clone(),
-                        buffer_slots,
-                        total_buffers,
+                    outer_reads: body.retention.outer_live_slots.clone(),
+                    buf_vec_widths,
+                })
+            } else {
+                None
+            };
+
+            let runtime_seq: SequenceArg<i64> = runtime_scalars.iter().copied().collect();
+            RecordedProgramArgLaunch::new(
+                seq,
+                runtime_seq,
+                ProgramSpec {
+                    physical_held_slots: if is_held {
+                        body.retention.physical_held_slots.clone()
+                    } else {
+                        Vec::new()
                     },
-                )
-            },
-            |prep| {
-                let is_held = prep.is_held();
-                let (s1_bufs, s1_ops) = if is_held {
-                    (&body.stage1_held_buffers, &body.retention.stage1_held_ops)
-                } else {
-                    (
-                        &body.stage1_streaming_buffers,
-                        &body.retention.stage1_streaming_ops,
-                    )
-                };
-                let (seq, buffer_slots) = build_stage_bufs(s1_bufs);
-                let lane_count = prep.lane_count();
-                let buf_vec_widths = compute_stage_vec_widths(
-                    s1_ops,
+                    barriers,
+                    final_stage,
+                    buffer_slots,
                     total_buffers,
-                    buffers,
-                    buf_aligns,
-                    reduction_slot,
-                    runtime_scalars,
                     lane_count,
-                );
-                RecordedStage1ArgLaunch::new(
-                    seq,
-                    build_scalars(),
-                    Stage1Spec {
-                        ops_json: Value::Array(s1_ops.clone()).to_string(),
-                        retained_slots: if is_held {
-                            body.retention.retained_slots.clone()
-                        } else {
-                            Vec::new()
-                        },
-                        outer_live_slots: body.retention.outer_live_slots.clone(),
-                        buffer_slots,
-                        total_buffers,
-                        lane_count,
-                        buf_vec_widths,
-                    },
-                )
-            },
-        )
+                },
+            )
+        })
         .map_err(|e| format!("{e}"))
 }
 
@@ -2742,23 +3326,23 @@ mod tests {
             (op["retained"] == true, op["streaming"] == true)
         };
         assert_eq!(
-            load_hint(&f32_body.retention.stage0_held_ops, "x_raw"),
+            load_hint(&f32_body.retention.barriers[0].held_ops, "x_raw"),
             (false, true)
         );
         assert_eq!(
-            load_hint(&f32_body.retention.stage0_streaming_ops, "x_raw"),
+            load_hint(&f32_body.retention.barriers[0].streaming_ops, "x_raw"),
             (true, false)
         );
         assert_eq!(
-            load_hint(&f32_body.retention.stage1_held_ops, "w_raw"),
+            load_hint(&f32_body.retention.final_held_ops, "w_raw"),
             (true, false)
         );
         assert_eq!(
-            load_hint(&f32_body.retention.stage1_streaming_ops, "x_raw"),
+            load_hint(&f32_body.retention.final_streaming_ops, "x_raw"),
             (false, true)
         );
         assert_eq!(
-            load_hint(&f32_body.retention.stage1_streaming_ops, "w_raw"),
+            load_hint(&f32_body.retention.final_streaming_ops, "w_raw"),
             (true, false)
         );
     }
@@ -2804,10 +3388,16 @@ mod tests {
             .collect();
         assert_eq!(outer_ids, vec!["rstd", "c"]);
         assert_eq!(bf16_dx.retention.outer_live_words, 2);
-        // HeldRow Stage 1 reloads only L1 outer-broadcast `w` (buffer 1) and writes `dx` (buffer 4).
-        assert_eq!(bf16_dx.stage1_held_buffers, vec![(1, false), (4, true)]);
-        // Streaming Stage 1 reloads dy(0), w(1), x(2) and writes dx(4).
-        assert_eq!(bf16_dx.stage1_streaming_buffers.len(), 4);
+        // HeldRow final stage reloads only L1 outer-broadcast `w` (buffer 1) and writes `dx` (buffer 4).
+        assert_eq!(
+            referenced_buffers_across([bf16_dx.retention.final_held_ops.as_slice()]),
+            vec![(1, false), (4, true)]
+        );
+        // Streaming final stage reloads dy(0), w(1), x(2) and writes dx(4).
+        assert_eq!(
+            referenced_buffers_across([bf16_dx.retention.final_streaming_ops.as_slice()]).len(),
+            4
+        );
 
         // Non-FMA shared intermediate (e.g. `mul` feeding `mul`, not `add`/`sub`)
         // retains heterogeneous `[x_raw: bf16 (2 B), tmp2: f32 (4 B)] = 6 B`.
@@ -2840,12 +3430,16 @@ mod tests {
         assert_eq!(rc.retention.outer_live_words, 1);
         // FMA-preserving OuterLive broadcasts raw `sum` so Stage 1 replays `x - sum / 773.0`.
         assert_eq!(rc.retention.outer_live_slots[0].id, "s");
-        assert!(rc.outer_buffers.is_empty());
+        assert!(
+            referenced_buffers_across([rc.retention.barriers[0].outer_ops.as_slice()]).is_empty()
+        );
 
         let l2 = ComposedBody::new(&l2_norm_desc(16, 1024), &layout_2d(16, 1024)).expect("l2_norm");
         assert_eq!(l2.retention.retained_slots.len(), 1);
         assert_eq!(l2.retention.outer_live_words, 1);
-        assert!(l2.outer_buffers.is_empty());
+        assert!(
+            referenced_buffers_across([l2.retention.barriers[0].outer_ops.as_slice()]).is_empty()
+        );
 
         // Verify `index_vec_alignment` on contiguous, padded, transposed, and odd strides.
         let idx_aligned = idx_2d(4096);
@@ -2861,30 +3455,37 @@ mod tests {
     }
 
     #[test]
-    fn rejects_softmax_layernorm_and_out_of_scope_descriptors() {
-        let sm = ComposedBody::new(&softmax_desc(8, 256), &layout_2d(8, 256));
-        let sm_err = sm.unwrap_err().to_string();
-        assert!(
-            sm_err.contains("2 sequential barriers"),
-            "unexpected softmax error: {sm_err}"
-        );
+    fn analyzes_softmax_layernorm_dead_slot_reuse_and_refuses_unsupported() {
+        // Softmax (K = 2): x lives [0, 1], e lives [1, 2] -> dead-slot reuse into 1 f32 slot (4 B/elem)!
+        let sm_desc = softmax_desc(8, 256);
+        let sm = ComposedBody::new(&sm_desc, &layout_2d(8, 256)).expect("softmax");
+        assert_eq!(sm.dag.barrier_count, 2);
+        assert_eq!(sm.retention.physical_held_slots.len(), 1);
+        assert_eq!(sm.retention.live_bytes_per_elem, 4);
+        assert_eq!(sm.retention.retained_slots.len(), 2);
+        assert_eq!(sm.retention.retained_slots[0].slot_idx, 0);
+        assert_eq!(sm.retention.retained_slots[1].slot_idx, 0);
+        assert!(sm.retention.has_final_element_stage);
+        assert!(sm.retention.streaming_recompute_ops_per_elem >= 4);
+        // `LiveValue.defining_ops` stays strictly inside its producer stage (no crossed reductions).
+        let sm_ops = sm_desc["ops"].as_array().unwrap();
+        for lv in sm.dag.element_live.iter().chain(sm.dag.outer_live.iter()) {
+            assert!(
+                lv.defining_ops
+                    .iter()
+                    .all(|&i| sm_ops[i]["op"].as_str() != Some("reduction")),
+                "LiveValue {} defining_ops crossed a reduction barrier",
+                lv.id
+            );
+        }
 
-        let ln = ComposedBody::new(&layernorm_desc(8, 256), &layout_2d(8, 256));
-        let ln_err = ln.unwrap_err().to_string();
-        assert!(
-            ln_err.contains("2 sequential barriers"),
-            "unexpected layernorm error: {ln_err}"
-        );
+        // LayerNorm (K = 2): x lives [0, 1], d = x - mean lives [1, 2] -> dead-slot reuse (4 B/elem)!
+        let ln = ComposedBody::new(&layernorm_desc(8, 256), &layout_2d(8, 256)).expect("layernorm");
+        assert_eq!(ln.dag.barrier_count, 2);
+        assert_eq!(ln.retention.physical_held_slots.len(), 1);
+        assert_eq!(ln.retention.live_bytes_per_elem, 4);
 
-        // Non-sum single reduction rejected.
-        let mut max_rc = row_center_desc(8, 64);
-        max_rc["ops"][1]["reduction_type"] = json!("max");
-        let max_err = ComposedBody::new(&max_rc, &layout_2d(8, 64))
-            .unwrap_err()
-            .to_string();
-        assert!(max_err.contains("max"), "unexpected max error: {max_err}");
-
-        // Pure outer-only reduction (0 reduction-scope stores) rejected.
+        // Pure outer-only reduction (0 reduction-scope stores) is now admitted with write_bytes = 0.
         let outer_only = json!({
             "schema": 3,
             "index_dtype": "int64",
@@ -2902,12 +3503,33 @@ mod tests {
                 {"op": "store", "buffer": 1, "args": ["s"], "dtype": "float32", "semantic_dtype": "float32", "index": {"op": "linear"}, "iteration_scope": "outer"}
             ]
         });
-        let oo_err = ComposedBody::new(&outer_only, &layout_2d(8, 64))
+        let oo = ComposedBody::new(&outer_only, &layout_2d(8, 64)).expect("outer_only");
+        assert!(!oo.retention.has_final_element_stage);
+        assert_eq!(oo.write_bytes_per_elem, 0);
+        assert_eq!(oo.retention.live_bytes_per_elem, 0);
+
+        // Non-contiguous reduction stride refused with named error.
+        let strided = json!({
+            "outer": {"dims": [8], "strides": [1]},
+            "reduction": {"dims": [64], "strides": [8]}
+        });
+        let strided_err = ComposedBody::new(&outer_only, &strided)
             .unwrap_err()
             .to_string();
         assert!(
-            oo_err.contains("no reduction-scope stores"),
-            "unexpected outer-only error: {oo_err}"
+            strided_err.contains("non-contiguous reduction layout"),
+            "unexpected strided error: {strided_err}"
+        );
+
+        // Coupled welford_reduce refused with named Milestone 2B error.
+        let mut welford = row_center_desc(8, 64);
+        welford["ops"][1]["reduction_type"] = json!("welford_reduce");
+        let welford_err = ComposedBody::new(&welford, &layout_2d(8, 64))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            welford_err.contains("welford_reduce"),
+            "unexpected welford error: {welford_err}"
         );
     }
 
@@ -3465,8 +4087,11 @@ mod tests {
         assert_eq!(body_1d_rc.retention.retained_slots[0].id, "x");
         assert_eq!(body_1d_rc.retention.live_bytes_per_elem, 4);
         assert_eq!(body_1d_rc.read_bytes_per_elem, 4);
-        // HeldRow Stage 1 must NOT reload buffer 0!
-        assert_eq!(body_1d_rc.stage1_held_buffers, vec![(1, true)]);
+        // HeldRow final stage must NOT reload buffer 0!
+        assert_eq!(
+            referenced_buffers_across([body_1d_rc.retention.final_held_ops.as_slice()]),
+            vec![(1, true)]
+        );
 
         let x1d: Vec<f32> = (0..cols_1d).map(|c| (c as f32) * 0.5 - 10.0).collect();
         let mean1d: f64 = x1d.iter().map(|&v| v as f64).sum::<f64>() / cols_1d as f64;
@@ -3635,5 +4260,665 @@ mod tests {
             saw_held && saw_streaming,
             "expected dynamic transition across HeldRow ({saw_held}) and Streaming ({saw_streaming})"
         );
+    }
+
+    fn load_captured_fixtures() -> serde_json::Map<String, Value> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testing/data/multi_reduction_fixtures.json");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        let root: Value = serde_json::from_str(&text).expect("parse multi_reduction_fixtures.json");
+        root["fixtures"]
+            .as_object()
+            .expect("fixtures object")
+            .clone()
+    }
+
+    fn first_fixture_layout(fx: &Value) -> Value {
+        let layouts = fx["layouts"].as_object().expect("fixture layouts");
+        let (_, first) = layouts.iter().next().expect("at least one layout");
+        json!({
+            "outer": first["outer"],
+            "reduction": first["reduction"],
+        })
+    }
+
+    #[test]
+    fn analyzes_all_captured_multi_reduction_fixtures() {
+        let fixtures = load_captured_fixtures();
+        assert_eq!(fixtures.len(), 14, "expected 14 captured fixtures");
+
+        for (name, fx) in &fixtures {
+            let desc = &fx["descriptor"];
+            let layout = first_fixture_layout(fx);
+            let expect_admit = fx["expected_admitted_m2a"].as_bool().unwrap();
+            let res = ComposedBody::new(desc, &layout);
+            if expect_admit {
+                let body = res.unwrap_or_else(|e| panic!("fixture {name} should be admitted: {e}"));
+                let expected_barriers: Vec<Vec<String>> = fx["expected_barriers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|b| {
+                        b.as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|s| s.as_str().unwrap().to_string())
+                            .collect()
+                    })
+                    .collect();
+                let got_barriers: Vec<Vec<String>> = body
+                    .dag
+                    .barriers
+                    .iter()
+                    .map(|b| b.iter().map(|r| r.reduction_type.clone()).collect())
+                    .collect();
+                assert_eq!(
+                    got_barriers, expected_barriers,
+                    "fixture {name} barrier structure mismatch"
+                );
+                let expect_has_final = fx["expected_store_scopes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s.as_str() == Some("reduction"));
+                assert_eq!(
+                    body.retention.has_final_element_stage, expect_has_final,
+                    "fixture {name} final-stage mismatch"
+                );
+                if !expect_has_final {
+                    assert_eq!(
+                        body.write_bytes_per_elem, 0,
+                        "outer-only fixture {name} must report 0 write bytes"
+                    );
+                }
+            } else {
+                let err = res
+                    .expect_err(&format!("fixture {name} should be refused"))
+                    .to_string();
+                match name.as_str() {
+                    "layernorm_bwd_k1_strided" => assert!(
+                        err.contains("non-contiguous reduction layout"),
+                        "unexpected refusal for {name}: {err}"
+                    ),
+                    "layernorm_fwd_welford" => assert!(
+                        err.contains("welford_reduce"),
+                        "unexpected refusal for {name}: {err}"
+                    ),
+                    other => panic!("unexpected negative fixture {other}: {err}"),
+                }
+            }
+        }
+
+        // Verify dead-slot reuse on captured Softmax (f32: 1 slot = 4 B, bf16: narrowed x_raw bf16 + e f32 = 6 B)
+        // and LayerNorm (1 slot = 4 B, and `div_rn` mean broadcast directly without peeling!).
+        let sm_f32 = ComposedBody::new(
+            &fixtures["softmax_fwd"]["descriptor"],
+            &first_fixture_layout(&fixtures["softmax_fwd"]),
+        )
+        .unwrap();
+        assert_eq!(sm_f32.retention.physical_held_slots.len(), 1);
+        assert_eq!(sm_f32.retention.live_bytes_per_elem, 4);
+
+        let sm_bf16 = ComposedBody::new(
+            &fixtures["softmax_fwd_bf16"]["descriptor"],
+            &first_fixture_layout(&fixtures["softmax_fwd_bf16"]),
+        )
+        .unwrap();
+        assert_eq!(sm_bf16.retention.retained_slots[0].id, "tmp0");
+        assert_eq!(
+            sm_bf16.retention.retained_slots[0].elem,
+            ElemType::Float(FloatKind::BF16)
+        );
+        assert_eq!(sm_bf16.retention.live_bytes_per_elem, 6);
+
+        let ln_fwd = ComposedBody::new(
+            &fixtures["layernorm_fwd"]["descriptor"],
+            &first_fixture_layout(&fixtures["layernorm_fwd"]),
+        )
+        .unwrap();
+        assert_eq!(ln_fwd.retention.physical_held_slots.len(), 1);
+        assert_eq!(ln_fwd.retention.live_bytes_per_elem, 4);
+        // `tmp4 = div_rn(tmp1, tmp3)` MUST NOT be peeled into `tmp1`!
+        assert_eq!(ln_fwd.retention.outer_live_slots[0].id, "tmp4");
+    }
+
+    #[test]
+    fn gpu_launches_captured_multi_reduction_vertical_slice() {
+        use cubecl::cuda::CudaDevice;
+        use cubek_std::Hardware;
+
+        let fixtures = load_captured_fixtures();
+        let client = cubecl::Device::Cuda(CudaDevice::new(0)).client();
+        let hw = Hardware::from_client(&client);
+        let candidates = ComposeCandidate::list(&hw);
+
+        let cube_pair = |prob: &ComposeRoutineProblem, label: &str| {
+            let held = candidates
+                .iter()
+                .find(|c| c.name().starts_with("cube-held") && c.try_prepare_problem(prob).is_ok())
+                .unwrap_or_else(|| panic!("missing cube-held for {label}"));
+            let stream = candidates
+                .iter()
+                .find(|c| {
+                    c.name().starts_with("cube-streaming") && c.try_prepare_problem(prob).is_ok()
+                })
+                .unwrap_or_else(|| panic!("missing cube-streaming for {label}"));
+            [held, stream]
+        };
+
+        // 1. softmax_fwd (K = 2 dependent, dead-slot reuse, f32[64, 512])
+        {
+            let fx = &fixtures["softmax_fwd"];
+            let body = ComposedBody::new(&fx["descriptor"], &first_fixture_layout(fx)).unwrap();
+            let (rows, cols) = (64usize, 512usize);
+            let x: Vec<f32> = (0..rows * cols)
+                .map(|i| (((i * 17 + 3) % 29) as f32 - 14.0) * 0.25)
+                .collect();
+            let x_h = client.create_from_slice(f32::as_bytes(&x));
+            for cand in cube_pair(&body.problem(), "softmax_fwd") {
+                let y_h = client.empty(rows * cols * 4);
+                let bufs = vec![
+                    (x_h.clone(), ElemType::Float(FloatKind::F32), rows * cols),
+                    (y_h.clone(), ElemType::Float(FloatKind::F32), rows * cols),
+                ];
+                launch(&client, cand, &body, &bufs, &[]).unwrap();
+                let y = f32::from_bytes(&client.read_one(y_h).unwrap()).to_vec();
+                for r in 0..rows {
+                    let row = &x[r * cols..(r + 1) * cols];
+                    let m = row.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+                    let exps: Vec<f64> = row.iter().map(|&v| ((v as f64) - m).exp()).collect();
+                    let s: f64 = exps.iter().sum();
+                    for c in 0..cols {
+                        let expected = exps[c] / s;
+                        assert!(
+                            (y[r * cols + c] as f64 - expected).abs() < 1e-6,
+                            "{} softmax_fwd[{r},{c}]: got {} ref {expected}",
+                            cand.name(),
+                            y[r * cols + c]
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. softmax_fwd_bf16 (K = 2, narrowed bf16 + f32 exp slot)
+        {
+            let fx = &fixtures["softmax_fwd_bf16"];
+            let body = ComposedBody::new(&fx["descriptor"], &first_fixture_layout(fx)).unwrap();
+            let (rows, cols) = (64usize, 512usize);
+            let x_bf16: Vec<u16> = (0..rows * cols)
+                .map(|i| f32_to_bf16((((i * 13 + 5) % 23) as f32 - 11.0) * 0.25))
+                .collect();
+            let x_h = client.create_from_slice(u16::as_bytes(&x_bf16));
+            for cand in cube_pair(&body.problem(), "softmax_fwd_bf16") {
+                let y_h = client.empty(rows * cols * 2);
+                let bufs = vec![
+                    (x_h.clone(), ElemType::Float(FloatKind::BF16), rows * cols),
+                    (y_h.clone(), ElemType::Float(FloatKind::BF16), rows * cols),
+                ];
+                launch(&client, cand, &body, &bufs, &[]).unwrap();
+                let y = u16::from_bytes(&client.read_one(y_h).unwrap()).to_vec();
+                for r in 0..rows {
+                    let vals: Vec<f64> = (0..cols)
+                        .map(|c| bf16_to_f32(x_bf16[r * cols + c]) as f64)
+                        .collect();
+                    let m = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let exps: Vec<f64> = vals.iter().map(|&v| (v - m).exp()).collect();
+                    let s: f64 = exps.iter().sum();
+                    for c in 0..cols {
+                        let expected = exps[c] / s;
+                        let got = bf16_to_f32(y[r * cols + c]) as f64;
+                        assert!(
+                            (got - expected).abs() < 1e-2,
+                            "{} softmax_fwd_bf16[{r},{c}]: got {got} ref {expected}",
+                            cand.name()
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. log_softmax_fwd (K = 2 with generic `log` op)
+        {
+            let fx = &fixtures["log_softmax_fwd"];
+            let body = ComposedBody::new(&fx["descriptor"], &first_fixture_layout(fx)).unwrap();
+            let (rows, cols) = (64usize, 512usize);
+            let x: Vec<f32> = (0..rows * cols)
+                .map(|i| (((i * 11 + 7) % 31) as f32 - 15.0) * 0.2)
+                .collect();
+            let x_h = client.create_from_slice(f32::as_bytes(&x));
+            for cand in cube_pair(&body.problem(), "log_softmax_fwd") {
+                let y_h = client.empty(rows * cols * 4);
+                let bufs = vec![
+                    (x_h.clone(), ElemType::Float(FloatKind::F32), rows * cols),
+                    (y_h.clone(), ElemType::Float(FloatKind::F32), rows * cols),
+                ];
+                launch(&client, cand, &body, &bufs, &[]).unwrap();
+                let y = f32::from_bytes(&client.read_one(y_h).unwrap()).to_vec();
+                for r in 0..rows {
+                    let row = &x[r * cols..(r + 1) * cols];
+                    let m = row.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+                    let s: f64 = row.iter().map(|&v| ((v as f64) - m).exp()).sum();
+                    let lse = m + s.ln();
+                    for c in 0..cols {
+                        let expected = (row[c] as f64) - lse;
+                        assert!(
+                            (y[r * cols + c] as f64 - expected).abs() < 1e-5,
+                            "{} log_softmax_fwd[{r},{c}]: got {} ref {expected}",
+                            cand.name(),
+                            y[r * cols + c]
+                        );
+                    }
+                }
+            }
+        }
+
+        // 4. logsumexp (K = 2 outer-only, cross-barrier outer reuse + ±inf edge rows)
+        {
+            let fx = &fixtures["logsumexp"];
+            let body = ComposedBody::new(&fx["descriptor"], &first_fixture_layout(fx)).unwrap();
+            let (rows, cols) = (64usize, 512usize);
+            let mut x: Vec<f32> = (0..rows * cols)
+                .map(|i| (((i * 7 + 1) % 19) as f32 - 9.0) * 0.25)
+                .collect();
+            // Row 0: all -inf -> logsumexp = -inf; Row 1: contains +inf -> +inf.
+            x[..cols].fill(f32::NEG_INFINITY);
+            x[cols + 17] = f32::INFINITY;
+            let x_h = client.create_from_slice(f32::as_bytes(&x));
+            for cand in cube_pair(&body.problem(), "logsumexp") {
+                let y_h = client.empty(rows * 4);
+                let bufs = vec![
+                    (x_h.clone(), ElemType::Float(FloatKind::F32), rows * cols),
+                    (y_h.clone(), ElemType::Float(FloatKind::F32), rows),
+                ];
+                launch(&client, cand, &body, &bufs, &[]).unwrap();
+                let y = f32::from_bytes(&client.read_one(y_h).unwrap()).to_vec();
+                assert_eq!(
+                    y[0],
+                    f32::NEG_INFINITY,
+                    "{} logsumexp -inf row",
+                    cand.name()
+                );
+                assert_eq!(y[1], f32::INFINITY, "{} logsumexp +inf row", cand.name());
+                for r in 2..rows {
+                    let row = &x[r * cols..(r + 1) * cols];
+                    let m = row.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+                    let s: f64 = row.iter().map(|&v| ((v as f64) - m).exp()).sum();
+                    let expected = m + s.ln();
+                    assert!(
+                        (y[r] as f64 - expected).abs() < 1e-5,
+                        "{} logsumexp[{r}]: got {} ref {expected}",
+                        cand.name(),
+                        y[r]
+                    );
+                }
+            }
+        }
+
+        // 5. layernorm_fwd (K = 2, dual-scope outer + reduction stores, `div_rn` zero-var constant row!)
+        {
+            let fx = &fixtures["layernorm_fwd"];
+            let body = ComposedBody::new(&fx["descriptor"], &first_fixture_layout(fx)).unwrap();
+            let prob = body.problem();
+            let (rows, cols) = (prob.row_count(), prob.reduced_extent());
+            let mut x: Vec<f32> = (0..rows * cols)
+                .map(|i| (((i * 19 + 5) % 23) as f32 - 11.0) * 0.25)
+                .collect();
+            // Constant non-power-of-two row (0.3) tests `div_rn` zero-variance preservation!
+            x[..cols].fill(0.3f32);
+            let w: Vec<f32> = (0..cols).map(|c| 0.5 + (c % 7) as f32 * 0.1).collect();
+            let b: Vec<f32> = (0..cols).map(|c| -0.2 + (c % 5) as f32 * 0.05).collect();
+            let x_h = client.create_from_slice(f32::as_bytes(&x));
+            let w_h = client.create_from_slice(f32::as_bytes(&w));
+            let b_h = client.create_from_slice(f32::as_bytes(&b));
+            for cand in cube_pair(&prob, "layernorm_fwd") {
+                let mean_h = client.empty(rows * 4);
+                let rstd_h = client.empty(rows * 4);
+                let out_h = client.empty(rows * cols * 4);
+                // Buffers in fixture: 0=x, 1=weight, 2=bias, 3=mean, 4=rstd, 5=out
+                let bufs = vec![
+                    (x_h.clone(), ElemType::Float(FloatKind::F32), rows * cols),
+                    (w_h.clone(), ElemType::Float(FloatKind::F32), cols),
+                    (b_h.clone(), ElemType::Float(FloatKind::F32), cols),
+                    (mean_h.clone(), ElemType::Float(FloatKind::F32), rows),
+                    (rstd_h.clone(), ElemType::Float(FloatKind::F32), rows),
+                    (out_h.clone(), ElemType::Float(FloatKind::F32), rows * cols),
+                ];
+                launch(&client, cand, &body, &bufs, &[]).unwrap();
+                let mean = f32::from_bytes(&client.read_one(mean_h).unwrap()).to_vec();
+                let rstd = f32::from_bytes(&client.read_one(rstd_h).unwrap()).to_vec();
+                let out = f32::from_bytes(&client.read_one(out_h).unwrap()).to_vec();
+                // Row 0 is constant 0.3 -> exact mean = 0.3, exact var = 0 -> rstd = 1/sqrt(1e-5)!
+                assert_eq!(
+                    mean[0],
+                    0.3f32,
+                    "{} layernorm_fwd const row mean",
+                    cand.name()
+                );
+                let expected_const_rstd = 1.0f64 / (1e-5f64).sqrt();
+                assert!(
+                    (rstd[0] as f64 - expected_const_rstd).abs() < 1e-2,
+                    "{} layernorm_fwd const row rstd: got {} ref {expected_const_rstd}",
+                    cand.name(),
+                    rstd[0]
+                );
+                for r in [0usize, 1, 17, rows / 2, rows - 1] {
+                    let row = &x[r * cols..(r + 1) * cols];
+                    let m: f64 = row.iter().map(|&v| v as f64).sum::<f64>() / cols as f64;
+                    let v: f64 =
+                        row.iter().map(|&u| (u as f64 - m).powi(2)).sum::<f64>() / cols as f64;
+                    let rs = 1.0 / (v + 1e-5).sqrt();
+                    assert!((mean[r] as f64 - m).abs() < 1e-5);
+                    assert!((rstd[r] as f64 - rs).abs() < 1e-3);
+                    for c in [0, 17, cols / 2, cols - 1] {
+                        let expected = ((row[c] as f64) - m) * rs * (w[c] as f64) + (b[c] as f64);
+                        assert!(
+                            (out[r * cols + c] as f64 - expected).abs() < 1e-4,
+                            "{} layernorm_fwd[{r},{c}]: got {} ref {expected}",
+                            cand.name(),
+                            out[r * cols + c]
+                        );
+                    }
+                }
+            }
+        }
+
+        // 6. layernorm_bwd_dx (K = 1, M = 2 parallel sums)
+        {
+            let fx = &fixtures["layernorm_bwd_dx"];
+            let body = ComposedBody::new(&fx["descriptor"], &first_fixture_layout(fx)).unwrap();
+            let prob = body.problem();
+            let (rows, cols) = (prob.row_count(), prob.reduced_extent());
+            let dy: Vec<f32> = (0..rows * cols)
+                .map(|i| (((i * 7 + 2) % 13) as f32 - 6.0) * 0.25)
+                .collect();
+            let x: Vec<f32> = (0..rows * cols)
+                .map(|i| (((i * 11 + 3) % 17) as f32 - 8.0) * 0.25)
+                .collect();
+            let w: Vec<f32> = (0..cols).map(|c| 0.5 + (c % 9) as f32 * 0.1).collect();
+            let mean: Vec<f32> = (0..rows).map(|r| (r % 5) as f32 * 0.1 - 0.2).collect();
+            let rstd: Vec<f32> = (0..rows).map(|r| 0.8 + (r % 4) as f32 * 0.1).collect();
+            let dy_h = client.create_from_slice(f32::as_bytes(&dy));
+            let x_h = client.create_from_slice(f32::as_bytes(&x));
+            let w_h = client.create_from_slice(f32::as_bytes(&w));
+            let mean_h = client.create_from_slice(f32::as_bytes(&mean));
+            let rstd_h = client.create_from_slice(f32::as_bytes(&rstd));
+            // Inspect descriptor buffer order: 0=dy, 1=w, 2=x, 3=mean, 4=rstd, 5=dx
+            // Verify sizes match fixture descriptor before launching.
+            let desc_bufs = fx["descriptor"]["buffers"].as_array().unwrap();
+            let buf_lens: Vec<usize> = desc_bufs
+                .iter()
+                .map(|b| {
+                    b["size"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|d| d["value"].as_u64().unwrap() as usize)
+                        .product()
+                })
+                .collect();
+            assert_eq!(
+                buf_lens,
+                vec![rows * cols, cols, rows * cols, rows, rows, rows * cols]
+            );
+            for cand in cube_pair(&prob, "layernorm_bwd_dx") {
+                let dx_h = client.empty(rows * cols * 4);
+                let bufs = vec![
+                    (dy_h.clone(), ElemType::Float(FloatKind::F32), rows * cols),
+                    (w_h.clone(), ElemType::Float(FloatKind::F32), cols),
+                    (x_h.clone(), ElemType::Float(FloatKind::F32), rows * cols),
+                    (mean_h.clone(), ElemType::Float(FloatKind::F32), rows),
+                    (rstd_h.clone(), ElemType::Float(FloatKind::F32), rows),
+                    (dx_h.clone(), ElemType::Float(FloatKind::F32), rows * cols),
+                ];
+                launch(&client, cand, &body, &bufs, &[]).unwrap();
+                let dx = f32::from_bytes(&client.read_one(dx_h).unwrap()).to_vec();
+                for r in [0usize, 1, 17, rows / 2, rows - 1] {
+                    let mut s1 = 0.0f64;
+                    let mut s2 = 0.0f64;
+                    for (c, &w_c) in w.iter().enumerate().take(cols) {
+                        let idx = r * cols + c;
+                        let dyw = (dy[idx] as f64) * (w_c as f64);
+                        let xhat = ((x[idx] as f64) - (mean[r] as f64)) * (rstd[r] as f64);
+                        s1 += dyw;
+                        s2 += dyw * xhat;
+                    }
+                    let scale = (rstd[r] as f64) / (cols as f64);
+                    for c in [0, 31, cols / 2, cols - 1] {
+                        let idx = r * cols + c;
+                        let dyw = (dy[idx] as f64) * (w[c] as f64);
+                        let xhat = ((x[idx] as f64) - (mean[r] as f64)) * (rstd[r] as f64);
+                        let expected = scale * (dyw * (cols as f64) - s1 - xhat * s2);
+                        assert!(
+                            (dx[idx] as f64 - expected).abs() < 1e-4,
+                            "{} layernorm_bwd_dx[{r},{c}]: got {} ref {expected}",
+                            cand.name(),
+                            dx[idx]
+                        );
+                    }
+                }
+            }
+        }
+
+        // 7. minmax_norm (K = 1, M = 2 parallel Min + Max, including NaN propagation row!)
+        {
+            let fx = &fixtures["minmax_norm"];
+            let body = ComposedBody::new(&fx["descriptor"], &first_fixture_layout(fx)).unwrap();
+            let (rows, cols) = (64usize, 512usize);
+            let mut x: Vec<f32> = (0..rows * cols)
+                .map(|i| (((i * 9 + 1) % 21) as f32 - 10.0) * 0.5)
+                .collect();
+            x[cols + 73] = f32::NAN;
+            let x_h = client.create_from_slice(f32::as_bytes(&x));
+            for cand in cube_pair(&body.problem(), "minmax_norm") {
+                let y_h = client.empty(rows * cols * 4);
+                let bufs = vec![
+                    (x_h.clone(), ElemType::Float(FloatKind::F32), rows * cols),
+                    (y_h.clone(), ElemType::Float(FloatKind::F32), rows * cols),
+                ];
+                launch(&client, cand, &body, &bufs, &[]).unwrap();
+                let y = f32::from_bytes(&client.read_one(y_h).unwrap()).to_vec();
+                // Row 1 had a NaN -> every output element in row 1 must be NaN!
+                for c in [0, 73, cols - 1] {
+                    assert!(
+                        y[cols + c].is_nan(),
+                        "{} minmax_norm NaN row[{c}] expected NaN, got {}",
+                        cand.name(),
+                        y[cols + c]
+                    );
+                }
+                for r in [0usize, 2, 15, rows - 1] {
+                    let row = &x[r * cols..(r + 1) * cols];
+                    let mn = row.iter().copied().fold(f32::INFINITY, f32::min) as f64;
+                    let mx = row.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+                    for c in [0, 17, cols - 1] {
+                        let expected = ((row[c] as f64) - mn) / (mx - mn + 1e-6);
+                        assert!(
+                            (y[r * cols + c] as f64 - expected).abs() < 1e-5,
+                            "{} minmax_norm[{r},{c}]: got {} ref {expected}",
+                            cand.name(),
+                            y[r * cols + c]
+                        );
+                    }
+                }
+            }
+        }
+
+        // 8. cosine_sim (K = 2, M = [2, 1], outer-only!)
+        {
+            let fx = &fixtures["cosine_sim"];
+            let body = ComposedBody::new(&fx["descriptor"], &first_fixture_layout(fx)).unwrap();
+            let (rows, cols) = (64usize, 512usize);
+            let a: Vec<f32> = (0..rows * cols)
+                .map(|i| (((i * 5 + 3) % 17) as f32 - 8.0) * 0.25)
+                .collect();
+            let b: Vec<f32> = (0..rows * cols)
+                .map(|i| (((i * 11 + 1) % 19) as f32 - 9.0) * 0.25)
+                .collect();
+            let a_h = client.create_from_slice(f32::as_bytes(&a));
+            let b_h = client.create_from_slice(f32::as_bytes(&b));
+            for cand in cube_pair(&body.problem(), "cosine_sim") {
+                let out_h = client.empty(rows * 4);
+                let bufs = vec![
+                    (a_h.clone(), ElemType::Float(FloatKind::F32), rows * cols),
+                    (b_h.clone(), ElemType::Float(FloatKind::F32), rows * cols),
+                    (out_h.clone(), ElemType::Float(FloatKind::F32), rows),
+                ];
+                launch(&client, cand, &body, &bufs, &[]).unwrap();
+                let out = f32::from_bytes(&client.read_one(out_h).unwrap()).to_vec();
+                for r in 0..rows {
+                    let na = a[r * cols..(r + 1) * cols]
+                        .iter()
+                        .map(|&v| (v as f64).powi(2))
+                        .sum::<f64>()
+                        .sqrt()
+                        .max(1e-8);
+                    let nb = b[r * cols..(r + 1) * cols]
+                        .iter()
+                        .map(|&v| (v as f64).powi(2))
+                        .sum::<f64>()
+                        .sqrt()
+                        .max(1e-8);
+                    let expected: f64 = (0..cols)
+                        .map(|c| (a[r * cols + c] as f64 / na) * (b[r * cols + c] as f64 / nb))
+                        .sum();
+                    assert!(
+                        (out[r] as f64 - expected).abs() < 1e-5,
+                        "{} cosine_sim[{r}]: got {} ref {expected}",
+                        cand.name(),
+                        out[r]
+                    );
+                }
+            }
+        }
+
+        // 9. two_sum_stats (K = 1, M = 2, outer-only, 0 held bytes!)
+        {
+            let fx = &fixtures["two_sum_stats"];
+            let body = ComposedBody::new(&fx["descriptor"], &first_fixture_layout(fx)).unwrap();
+            let (rows, cols) = (64usize, 512usize);
+            let x: Vec<f32> = (0..rows * cols)
+                .map(|i| (((i * 3 + 1) % 15) as f32 - 7.0) * 0.25)
+                .collect();
+            let x_h = client.create_from_slice(f32::as_bytes(&x));
+            for cand in cube_pair(&body.problem(), "two_sum_stats") {
+                let s1_h = client.empty(rows * 4);
+                let s2_h = client.empty(rows * 4);
+                let bufs = vec![
+                    (x_h.clone(), ElemType::Float(FloatKind::F32), rows * cols),
+                    (s1_h.clone(), ElemType::Float(FloatKind::F32), rows),
+                    (s2_h.clone(), ElemType::Float(FloatKind::F32), rows),
+                ];
+                launch(&client, cand, &body, &bufs, &[]).unwrap();
+                let s1 = f32::from_bytes(&client.read_one(s1_h).unwrap()).to_vec();
+                let s2 = f32::from_bytes(&client.read_one(s2_h).unwrap()).to_vec();
+                for r in 0..rows {
+                    let row = &x[r * cols..(r + 1) * cols];
+                    let ref1: f64 = row.iter().map(|&v| v as f64).sum();
+                    let ref2: f64 = row.iter().map(|&v| (v as f64).powi(2)).sum();
+                    assert!((s1[r] as f64 - ref1).abs() < 1e-4);
+                    assert!((s2[r] as f64 - ref2).abs() < 1e-3);
+                }
+            }
+        }
+
+        // 10. var_mean (K = 2, outer-only, `div_rn` zero-variance constant row!)
+        {
+            let fx = &fixtures["var_mean"];
+            let body = ComposedBody::new(&fx["descriptor"], &first_fixture_layout(fx)).unwrap();
+            let (rows, cols) = (64usize, 512usize);
+            let mut x: Vec<f32> = (0..rows * cols)
+                .map(|i| (((i * 13 + 7) % 25) as f32 - 12.0) * 0.25)
+                .collect();
+            x[..cols].fill(0.7f32);
+            let x_h = client.create_from_slice(f32::as_bytes(&x));
+            for cand in cube_pair(&body.problem(), "var_mean") {
+                let mean_h = client.empty(rows * 4);
+                let var_h = client.empty(rows * 4);
+                // Inductor var_mean buffer order: 0=x, 1=mean, 2=var
+                let bufs = vec![
+                    (x_h.clone(), ElemType::Float(FloatKind::F32), rows * cols),
+                    (mean_h.clone(), ElemType::Float(FloatKind::F32), rows),
+                    (var_h.clone(), ElemType::Float(FloatKind::F32), rows),
+                ];
+                launch(&client, cand, &body, &bufs, &[]).unwrap();
+                let mean = f32::from_bytes(&client.read_one(mean_h).unwrap()).to_vec();
+                let var = f32::from_bytes(&client.read_one(var_h).unwrap()).to_vec();
+                assert_eq!(mean[0], 0.7f32, "{} var_mean const row mean", cand.name());
+                assert_eq!(
+                    var[0],
+                    0.0f32,
+                    "{} var_mean const row exact zero var",
+                    cand.name()
+                );
+                for r in 1..rows {
+                    let row = &x[r * cols..(r + 1) * cols];
+                    let m: f64 = row.iter().map(|&v| v as f64).sum::<f64>() / cols as f64;
+                    let v: f64 =
+                        row.iter().map(|&u| (u as f64 - m).powi(2)).sum::<f64>() / cols as f64;
+                    assert!((mean[r] as f64 - m).abs() < 1e-5);
+                    assert!((var[r] as f64 - v).abs() < 1e-4);
+                }
+            }
+        }
+
+        // 11. Non-power-of-two D = 300 `div_rn` zero-variance constant row (discriminative against
+        //     `mul(sum, 1/300.0)` rounding drift where `(0.3f32 * 300.0f32) * (1.0f32 / 300.0f32) != 0.3f32`!).
+        {
+            let (rows, cols) = (8usize, 300usize);
+            let div_rn_desc = json!({
+                "schema": 3,
+                "index_dtype": "int64",
+                "numel": {"op": "constant", "value": rows},
+                "outer": {"op": "constant", "value": rows},
+                "reduction_extent": {"op": "constant", "value": cols},
+                "buffers": [
+                    buf_2d(rows, cols, "float32", "read"),
+                    buf_1d(rows, "float32", "write"),
+                    buf_1d(rows, "float32", "write"),
+                ],
+                "scalars": [],
+                "ops": [
+                    {"id": "x", "op": "load", "args": [], "buffer": 0, "dtype": "float32", "semantic_dtype": "float32", "index": idx_2d(cols)},
+                    {"id": "s1", "op": "reduction", "reduction_type": "sum", "args": ["x"], "dtype": "float32", "semantic_dtype": "float32", "source_dtype": "float32", "accumulator_dtype": "float32"},
+                    {"id": "n_c", "op": "constant", "args": [], "dtype": "float32", "semantic_dtype": "float32", "value": cols as f64},
+                    {"id": "mean", "op": "div_rn", "args": ["s1", "n_c"], "dtype": "float32", "semantic_dtype": "float32"},
+                    {"id": "d", "op": "sub", "args": ["x", "mean"], "dtype": "float32", "semantic_dtype": "float32"},
+                    {"id": "d2", "op": "mul", "args": ["d", "d"], "dtype": "float32", "semantic_dtype": "float32"},
+                    {"id": "s2", "op": "reduction", "reduction_type": "sum", "args": ["d2"], "dtype": "float32", "semantic_dtype": "float32", "source_dtype": "float32", "accumulator_dtype": "float32"},
+                    {"op": "store", "buffer": 1, "args": ["mean"], "dtype": "float32", "semantic_dtype": "float32", "index": {"op": "linear"}, "iteration_scope": "outer"},
+                    {"id": "var", "op": "truediv", "args": ["s2", "n_c"], "dtype": "float32", "semantic_dtype": "float32"},
+                    {"op": "store", "buffer": 2, "args": ["var"], "dtype": "float32", "semantic_dtype": "float32", "index": {"op": "linear"}, "iteration_scope": "outer"}
+                ]
+            });
+            let body = ComposedBody::new(&div_rn_desc, &layout_2d(rows, cols)).unwrap();
+            assert_eq!(body.retention.outer_live_slots[0].id, "mean");
+            // Value 0.3f32 across D = 300: sum(300 * 0.3) = 90.0f32 exact; 90.0f32 / 300.0f32 == 0.3f32
+            // under IEEE div_rn, whereas 90.0f32 * (1.0f32 / 300.0f32) != 0.3f32!
+            let x = vec![0.3f32; rows * cols];
+            let x_h = client.create_from_slice(f32::as_bytes(&x));
+            for cand in cube_pair(&body.problem(), "div_rn_d300") {
+                let mean_h = client.empty(rows * 4);
+                let var_h = client.empty(rows * 4);
+                let bufs = vec![
+                    (x_h.clone(), ElemType::Float(FloatKind::F32), rows * cols),
+                    (mean_h.clone(), ElemType::Float(FloatKind::F32), rows),
+                    (var_h.clone(), ElemType::Float(FloatKind::F32), rows),
+                ];
+                launch(&client, cand, &body, &bufs, &[]).unwrap();
+                let mean = f32::from_bytes(&client.read_one(mean_h).unwrap()).to_vec();
+                let var = f32::from_bytes(&client.read_one(var_h).unwrap()).to_vec();
+                for r in 0..rows {
+                    assert_eq!(mean[r], 0.3f32, "{} div_rn D=300 mean[{r}]", cand.name());
+                    assert_eq!(
+                        var[r],
+                        0.0f32,
+                        "{} div_rn D=300 exact zero var[{r}]",
+                        cand.name()
+                    );
+                }
+            }
+        }
     }
 }

@@ -1,16 +1,15 @@
 //! Prepared launch and compilation-deduplication blueprint for composed reductions.
 
 use cubecl::ir::ElemType;
-use cubek_microkernel::compose::{ComposeHeldShape, GroupReduce};
-use cubek_microkernel::reduce::ReduceOperation;
+use cubek_microkernel::compose::{ComposeHeldShape, ComposeSpec, GroupReduce};
 use cubek_std::routine::LaunchSettings;
 
 /// Physical retention mode of a prepared composed-reduction launch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ComposeMode {
-    /// Cross-stage live values retained in per-unit registers between Pass 1 and Pass 2.
+    /// Cross-stage live values retained in per-unit registers (with dead-slot reuse across barriers).
     Held(ComposeHeldShape),
-    /// Pass 2 reloads/recomputes Stage-0 values from memory with zero held register storage.
+    /// Subsequent stages reload/recompute values from memory with zero held register storage.
     Streaming,
 }
 
@@ -46,14 +45,13 @@ pub enum ComposeBlueprintKind {
 ///
 /// Two candidates compile identical device code exactly when their [`ComposeBlueprint`]s are
 /// equal (cube count is a runtime grid parameter and excluded from compilation equality).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ComposeBlueprint {
     pub kind: ComposeBlueprintKind,
     pub lane_count: usize,
     pub mode: ComposeMode,
-    pub operation: ReduceOperation,
+    pub spec: ComposeSpec,
     pub accumulator: ElemType,
-    pub outer_live_words: usize,
 }
 
 impl ComposeBlueprint {
