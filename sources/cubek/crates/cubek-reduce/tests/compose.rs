@@ -629,7 +629,7 @@ fn compose_uneven_and_long_extents_row_center_and_rms_dx() {
 fn compose_selection_transitions_across_topologies_and_held_to_streaming() {
     let hw = devices::m2_pro();
 
-    let short = ComposeRoutineProblem::dense(&[8192, 32], 1, ReduceOperation::Sum, F32, F32, 4, 1);
+    let short = ComposeRoutineProblem::dense(&[8192, 8], 1, ReduceOperation::Sum, F32, F32, 4, 1);
     let sel_short = ComposeCandidate::select_by_rule(&hw, &short).unwrap();
     assert!(sel_short.starts_with("unit-held"), "got {sel_short}");
 

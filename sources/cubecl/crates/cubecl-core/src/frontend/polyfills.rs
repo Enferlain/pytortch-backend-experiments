@@ -597,10 +597,16 @@ pub mod plane {
     pub fn plane_reduce<T: Scalar, N: Size, Op: PlaneOp<T, N>>(val: Vector<T, N>) -> Vector<T, N> {
         let plane_dim = plane_dim_checked();
         let mut acc = val;
-        let mut offset = 1;
-        while offset < plane_dim {
-            acc = Op::apply(acc, plane_shuffle_xor(acc, offset));
+        // Descending butterfly XOR (largest power-of-2 < plane_dim down to 1) folds any
+        // heavier active prefix onto the lighter/empty tail on the first shuffle so partial
+        // floating-point sums stay balanced on non-power-of-two extents (matching Triton/CUB).
+        let mut offset = 1u32;
+        while offset * 2 < plane_dim {
             offset *= 2;
+        }
+        while offset > 0 && offset < plane_dim {
+            acc = Op::apply(acc, plane_shuffle_xor(acc, offset));
+            offset /= 2;
         }
         acc
     }

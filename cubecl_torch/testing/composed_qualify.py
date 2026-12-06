@@ -24,11 +24,13 @@ subprocess.
 """
 
 import argparse
+import contextlib
 import csv
 import hashlib
 import io
 import json
 import os
+import signal
 import statistics
 import subprocess
 import tempfile
@@ -157,6 +159,56 @@ def _mixed_dtype_fp64(x, w):
     return (xd * rstd * w.double(),)
 
 
+def _high_live_norm(x, a, b, c, w):
+    xf, af, bf, cf = x.float(), a.float(), b.float(), c.float()
+    s = (xf * xf + af * af + bf * bf + cf * cf).mean(dim=-1, keepdim=True)
+    rstd = torch.rsqrt(s + 1e-6)
+    return ((xf * w.float() + af * 0.5 + bf * 0.25 - cf * 0.125) * rstd).to(x.dtype)
+
+
+def _high_live_norm_fp64(x, a, b, c, w):
+    xd, ad, bd, cd = x.double(), a.double(), b.double(), c.double()
+    s = (xd * xd + ad * ad + bd * bd + cd * cd).mean(dim=-1, keepdim=True)
+    rstd = torch.rsqrt(s + 1e-6)
+    return ((xd * w.double() + ad * 0.5 + bd * 0.25 - cd * 0.125) * rstd,)
+
+
+def _high_live9(x, t1, t2, t3, t4, t5, t6, t7, t8):
+    xs = [t.float() for t in (x, t1, t2, t3, t4, t5, t6, t7, t8)]
+    s = sum(t * t for t in xs).mean(dim=-1, keepdim=True)
+    rstd = torch.rsqrt(s + 1e-6)
+    out = (
+        xs[0]
+        + xs[1] * 0.9
+        + xs[2] * 0.8
+        + xs[3] * 0.7
+        + xs[4] * 0.6
+        + xs[5] * 0.5
+        + xs[6] * 0.4
+        + xs[7] * 0.3
+        + xs[8] * 0.2
+    ) * rstd
+    return out.to(x.dtype)
+
+
+def _high_live9_fp64(x, t1, t2, t3, t4, t5, t6, t7, t8):
+    xs = [t.double() for t in (x, t1, t2, t3, t4, t5, t6, t7, t8)]
+    s = sum(t * t for t in xs).mean(dim=-1, keepdim=True)
+    rstd = torch.rsqrt(s + 1e-6)
+    out = (
+        xs[0]
+        + xs[1] * 0.9
+        + xs[2] * 0.8
+        + xs[3] * 0.7
+        + xs[4] * 0.6
+        + xs[5] * 0.5
+        + xs[6] * 0.4
+        + xs[7] * 0.3
+        + xs[8] * 0.2
+    ) * rstd
+    return (out,)
+
+
 WORKLOAD_FUNCS = {
     "rmsnorm_fwd": (_rmsnorm_fwd, _rmsnorm_fwd_fp64, ("y",)),
     "rmsnorm_dx": (_rmsnorm_dx, _rmsnorm_dx_fp64, ("dx",)),
@@ -165,6 +217,8 @@ WORKLOAD_FUNCS = {
     "gated_rms": (_gated_rms, _gated_rms_fp64, ("y",)),
     "multi_output": (_multi_output, _multi_output_fp64, ("y_norm", "y_scaled", "rstd")),
     "mixed_dtype": (_mixed_dtype, _mixed_dtype_fp64, ("y",)),
+    "high_live_norm": (_high_live_norm, _high_live_norm_fp64, ("y",)),
+    "high_live9": (_high_live9, _high_live9_fp64, ("y",)),
 }
 
 
@@ -283,6 +337,34 @@ def qualification_cases():
     add("mixed_dtype", "bfloat16", (1024, 2048), sweep=True, timing=True)
     add("mixed_dtype", "bfloat16", (256, 8192), timing=True)
 
+    # 4. Extended unseen selected-policy geometries: short-row, large-outer-domain,
+    #    high-live-value, reachable UnitHeld, and reachable narrow Streaming regimes
+    #    (covering all 8 CubeK routine families live through select_by_rule).
+    # Reachable UnitHeld (ultra-short lines <= 3, large outer domain filling 68/82 SMs):
+    add("rmsnorm_fwd", "float32", (65536, 8), timing=True)
+    # Coalesced short-row CubeGroupsHeld (lines = 4..16, large outer domain):
+    add("rmsnorm_fwd", "float32", (65536, 16), timing=True)
+    add("rmsnorm_fwd", "float32", (32768, 32), timing=True)
+    add("rmsnorm_fwd", "bfloat16", (65536, 32), timing=True)
+    add("rmsnorm_fwd", "bfloat16", (32768, 64), timing=True)
+    add("row_center", "float32", (65536, 32), dist="offset", timing=True)
+    add("rmsnorm_dx", "float32", (65536, 32), timing=True)
+    add("rmsnorm_fwd", "float32", (16384, 48), timing=True)
+    add("rmsnorm_fwd", "bfloat16", (16384, 128), timing=True)
+    add("rmsnorm_dx", "float32", (8192, 128), timing=True)
+    # High-live-value (4 cross-barrier live inputs -> 16 B/elem f32, 8 B/elem bf16):
+    add("high_live_norm", "float32", (32768, 32), timing=True)
+    add("high_live_norm", "float32", (16384, 128), timing=True)
+    add("high_live_norm", "float32", (2048, 4096), timing=True)
+    add("high_live_norm", "float32", (512, 8192), timing=True)
+    add("high_live_norm", "bfloat16", (512, 8192), timing=True)
+    # Reachable narrow Streaming (9 cross-barrier live bf16 inputs -> 18 B/elem,
+    # 72 unpacked regs/line > 64 -> HeldRow declines across all cube sizes):
+    add("high_live9", "bfloat16", (65536, 16), timing=True)
+    add("high_live9", "bfloat16", (32768, 32), timing=True)
+    add("high_live9", "bfloat16", (16384, 128), timing=True)
+    add("high_live9", "bfloat16", (8192, 256), timing=True)
+
     return cases
 
 
@@ -294,12 +376,14 @@ def _gpu_index(torch_mod, gpu):
     )
 
 
-def make_inputs(torch_mod, case, *, seed=0, batch_count=3):
+def make_inputs(torch_mod, case, *, seed=None, batch_count=None):
     """Deterministically constructs ``batch_count`` CPU input tuples for ``case``."""
     kind = case["kind"]
     dtype = getattr(torch_mod, case["dtype"])
     rows, cols = case["shape"]
     dist = case["dist"]
+    seed = case.get("seed", 0) if seed is None else seed
+    batch_count = case.get("batch_count", 3) if batch_count is None else batch_count
     batches = []
     for b in range(batch_count):
         g = torch_mod.Generator(device="cpu").manual_seed(
@@ -339,6 +423,29 @@ def make_inputs(torch_mod, case, *, seed=0, batch_count=3):
                 (rows, cols), generator=g, dtype=torch_mod.float32
             ).to(dtype)
             batches.append((x, gate))
+        elif kind == "high_live_norm":
+            a = torch_mod.randn((rows, cols), generator=g, dtype=torch_mod.float32).to(
+                dtype
+            )
+            b_ = torch_mod.randn((rows, cols), generator=g, dtype=torch_mod.float32).to(
+                dtype
+            )
+            c_ = torch_mod.randn((rows, cols), generator=g, dtype=torch_mod.float32).to(
+                dtype
+            )
+            w = (
+                torch_mod.randn((cols,), generator=g, dtype=torch_mod.float32) * 0.5
+                + 1.0
+            ).to(dtype)
+            batches.append((x, a, b_, c_, w))
+        elif kind == "high_live9":
+            extra = [
+                torch_mod.randn((rows, cols), generator=g, dtype=torch_mod.float32).to(
+                    dtype
+                )
+                for _ in range(8)
+            ]
+            batches.append((x, *extra))
         elif kind in ("row_center", "l2_norm"):
             batches.append((x,))
         else:
@@ -714,9 +821,7 @@ def _eval_band_one(torch_mod, case, triton_rec, pin_name):
             outside_outs.append(oname)
         c_m = statistics.mean(c_means)
         t_m = statistics.mean(t_means)
-        ratio = (
-            round(c_m / t_m, 4) if t_m > 0 else (1.0 if c_m == 0.0 else float("inf"))
-        )
+        ratio = round(c_m / t_m, 4) if t_m > 0 else (1.0 if c_m == 0.0 else None)
         per_out[oname] = {
             "outside": is_out,
             "mean_ratio": ratio,
@@ -739,59 +844,149 @@ def _eval_band_one(torch_mod, case, triton_rec, pin_name):
     }
 
 
+NONFINITE_SPECS = (
+    ("rmsnorm_fwd", "float32", (16, 64)),
+    ("rmsnorm_fwd", "bfloat16", (16, 773)),
+    ("rmsnorm_fwd", "float16", (16, 1024)),
+    ("rmsnorm_fwd", "bfloat16", (256, 16384)),
+    ("rmsnorm_dx", "float32", (16, 64)),
+    ("rmsnorm_dx", "bfloat16", (256, 16384)),
+    ("row_center", "float32", (16, 64)),
+    ("row_center", "float32", (256, 32768)),
+    ("l2_norm", "float32", (16, 128)),
+    ("l2_norm", "float16", (16, 1024)),
+)
+
+
+def _make_nonfinite_inputs(torch_mod, kind, dt_name, rows, cols):
+    dtype = getattr(torch_mod, dt_name)
+    g = torch_mod.Generator(device="cpu").manual_seed(1234 + cols)
+    x = torch_mod.randn((rows, cols), generator=g, dtype=torch_mod.float32).to(dtype)
+    # Inject structured special rows alongside normal finite rows:
+    x[0, 0] = float("nan")
+    x[1, cols // 2] = float("inf")
+    x[2, cols - 1] = float("-inf")
+    x[3, :] = 0.0
+    x[4, 0] = float("inf")
+    x[4, 1] = float("-inf")
+    if dt_name == "float32":
+        # Large finite value whose square overflows f32 to +inf.
+        x[5, 0] = 1e30
+    if kind == "rmsnorm_fwd":
+        w = torch_mod.ones((cols,), dtype=dtype)
+        return (x, w)
+    if kind == "rmsnorm_dx":
+        dy = torch_mod.randn((rows, cols), generator=g, dtype=torch_mod.float32).to(
+            dtype
+        )
+        dy[6, 0] = float("nan")
+        dy[7, 0] = float("inf")
+        w = torch_mod.ones((cols,), dtype=dtype)
+        rstd = torch_mod.ones((rows, 1), dtype=dtype)
+        rstd[8, 0] = float("inf")
+        return (x, dy, w, rstd)
+    return (x,)
+
+
+def _classify_nonfinite(torch_mod, t):
+    """Per-element IEEE-754 class tensor (uint8): 0=finite, 1=+inf, 2=-inf, 3=nan."""
+    c = torch_mod.zeros(t.shape, dtype=torch_mod.uint8)
+    c[torch_mod.isposinf(t)] = 1
+    c[torch_mod.isneginf(t)] = 2
+    c[torch_mod.isnan(t)] = 3
+    return c
+
+
+def _class_counts(cls_t):
+    return {
+        "finite": int((cls_t == 0).sum().item()),
+        "pos_inf": int((cls_t == 1).sum().item()),
+        "neg_inf": int((cls_t == 2).sum().item()),
+        "nan": int((cls_t == 3).sum().item()),
+    }
+
+
+def _triton_nonfinite_worker(gpu, out_pt):
+    global torch
+    import torch
+
+    dev = _gpu_index(torch, gpu)
+    torch.cuda.set_device(dev)
+    saved = {"gpu": gpu, "device": torch.cuda.get_device_name(dev), "cases": {}}
+    for kind, dt_name, (rows, cols) in NONFINITE_SPECS:
+        name = f"{kind}-{dt_name}-{rows}x{cols}-nonfinite"
+        fn, _, out_names = WORKLOAD_FUNCS[kind]
+        args = _make_nonfinite_inputs(torch, kind, dt_name, rows, cols)
+        digests = [tensor_digest(a) for a in args]
+        torch._dynamo.reset()
+        compiled = torch.compile(fn, backend="inductor", dynamic=False)
+        got = compiled(*(a.cuda() for a in args))
+        torch.cuda.synchronize()
+        got_t = got if isinstance(got, tuple) else (got,)
+        outs = {}
+        for oname, gv in zip(out_names, got_t, strict=True):
+            cls_t = _classify_nonfinite(torch, gv.detach().cpu())
+            outs[oname] = {"cls": cls_t, "counts": _class_counts(cls_t)}
+        saved["cases"][name] = {"digests": digests, "outputs": outs}
+    torch.save(saved, out_pt)
+
+
+def capture_triton_nonfinite(gpu, out_pt):
+    env = {k: v for k, v in os.environ.items() if k != "PYTHON_GIL"}
+    env["PYTHONPATH"] = str(REPO)
+    proc = subprocess.run(
+        [
+            PYTHON["triton"],
+            "-m",
+            "cubecl_torch.testing.composed_qualify",
+            "_triton_nonfinite_worker",
+            gpu,
+            str(out_pt),
+        ],
+        cwd=REPO,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=300,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"Triton nonfinite capture failed ({proc.returncode}):\n"
+            f"{proc.stdout[-800:]}\n{proc.stderr[-800:]}"
+        )
+
+
 def _run_nonfinite_checks(torch_mod, gpu):
     """Nonfinite classification checks (NaN, +inf, -inf, finite, overflow, zero)
-    against independent float64 reference across workloads, dtypes, and both
-    HeldRow (D=64, 773) and Streaming (D=16384)."""
+    directly comparing Inductor+Triton and ``cubecl_torch`` (``cubek_rule``)
+    element-by-element on identical inputs across HeldRow and Streaming regimes."""
     import cubecl_torch.inductor as ci
     from cubecl_torch.inductor import tuning
     from cubecl_torch.runtime import bridge
 
+    with tempfile.TemporaryDirectory() as scratch:
+        nf_pt = Path(scratch) / f"triton-nonfinite-{gpu}.pt"
+        capture_triton_nonfinite(gpu, nf_pt)
+        triton_nf = torch_mod.load(nf_pt, weights_only=False)["cases"]
+
     results = []
-    specs = [
-        ("rmsnorm_fwd", "float32", (16, 64)),
-        ("rmsnorm_fwd", "bfloat16", (16, 773)),
-        ("rmsnorm_fwd", "float16", (16, 1024)),
-        ("rmsnorm_fwd", "float32", (16, 16384)),
-        ("rmsnorm_dx", "float32", (16, 64)),
-        ("rmsnorm_dx", "bfloat16", (16, 16384)),
-        ("row_center", "float32", (16, 64)),
-        ("row_center", "float32", (16, 16384)),
-        ("l2_norm", "float32", (16, 128)),
-        ("l2_norm", "float16", (16, 1024)),
-    ]
-    for kind, dt_name, (rows, cols) in specs:
-        dtype = getattr(torch_mod, dt_name)
+    for kind, dt_name, (rows, cols) in NONFINITE_SPECS:
+        name = f"{kind}-{dt_name}-{rows}x{cols}-nonfinite"
         fn, fn64, out_names = WORKLOAD_FUNCS[kind]
-        g = torch_mod.Generator(device="cpu").manual_seed(1234 + cols)
-        x = torch_mod.randn((rows, cols), generator=g, dtype=torch_mod.float32).to(
-            dtype
-        )
-        # Inject structured special rows alongside normal finite rows:
-        x[0, 0] = float("nan")
-        x[1, cols // 2] = float("inf")
-        x[2, cols - 1] = float("-inf")
-        x[3, :] = 0.0
-        x[4, 0] = float("inf")
-        x[4, 1] = float("-inf")
-        if dt_name == "float32":
-            # Large finite value whose square overflows f32 to +inf.
-            x[5, 0] = 1e30
-        if kind == "rmsnorm_fwd":
-            w = torch_mod.ones((cols,), dtype=dtype)
-            args = (x, w)
-        elif kind == "rmsnorm_dx":
-            dy = torch_mod.randn((rows, cols), generator=g, dtype=torch_mod.float32).to(
-                dtype
+        args = _make_nonfinite_inputs(torch_mod, kind, dt_name, rows, cols)
+        digests = [tensor_digest(a) for a in args]
+        t_rec = triton_nf[name]
+        if digests != t_rec["digests"]:
+            results.append(
+                {
+                    "case": name,
+                    "reference": "inductor+triton",
+                    "status": "missing_measurement",
+                    "error": "input digest mismatch",
+                }
             )
-            dy[6, 0] = float("nan")
-            dy[7, 0] = float("inf")
-            w = torch_mod.ones((cols,), dtype=dtype)
-            rstd = torch_mod.ones((rows, 1), dtype=dtype)
-            rstd[8, 0] = float("inf")
-            args = (x, dy, w, rstd)
-        else:
-            args = (x,)
+            continue
 
         torch_mod._dynamo.reset()
         tuning.CACHE.clear()
@@ -805,61 +1000,49 @@ def _run_nonfinite_checks(torch_mod, gpu):
         finally:
             restore()
 
-        # Compare nonfinite classification against eager float32-compute PyTorch
-        # (matches f32 overflow semantics for 1e30^2 -> +inf, whereas fp64 does not
-        # overflow 1e30^2; also verify nonfinite rows on pure NaN/+inf/-inf against fp64).
-        eager = fn(*(a.cuda() for a in args))
         got_t = got if isinstance(got, tuple) else (got,)
-        eager_t = eager if isinstance(eager, tuple) else (eager,)
         ref64_t = fn64(*args)
 
         mismatches = []
-        for oname, gv, ev, r64 in zip(out_names, got_t, eager_t, ref64_t, strict=True):
+        per_out = {}
+        for oname, gv, r64 in zip(out_names, got_t, ref64_t, strict=True):
             g_cpu = gv.detach().cpu()
-            e_cpu = ev.detach().cpu()
-            nan_ok = bool(
-                torch_mod.equal(torch_mod.isnan(g_cpu), torch_mod.isnan(e_cpu))
-            )
-            pinf_ok = bool(
-                torch_mod.equal(torch_mod.isposinf(g_cpu), torch_mod.isposinf(e_cpu))
-            )
-            ninf_ok = bool(
-                torch_mod.equal(torch_mod.isneginf(g_cpu), torch_mod.isneginf(e_cpu))
-            )
-            fin_ok = bool(
-                torch_mod.equal(torch_mod.isfinite(g_cpu), torch_mod.isfinite(e_cpu))
-            )
+            g_cls = _classify_nonfinite(torch_mod, g_cpu)
+            t_cls = t_rec["outputs"][oname]["cls"]
+            t_counts = t_rec["outputs"][oname]["counts"]
+            g_counts = _class_counts(g_cls)
+            triton_exact = bool(torch_mod.equal(g_cls, t_cls))
+            n_diff = int((g_cls != t_cls).sum().item())
             # On rows 0..4 (explicit NaN/+inf/-inf/zero), fp64 nonfinite class must match too.
-            r64_nan_ok = bool(
-                torch_mod.equal(torch_mod.isnan(g_cpu[:5]), torch_mod.isnan(r64[:5]))
-            )
-            r64_fin_ok = bool(
-                torch_mod.equal(
-                    torch_mod.isfinite(g_cpu[:5]), torch_mod.isfinite(r64[:5])
-                )
-            )
-            if not (
-                nan_ok and pinf_ok and ninf_ok and fin_ok and r64_nan_ok and r64_fin_ok
-            ):
-                mismatches.append(
-                    {
-                        "out": oname,
-                        "nan_ok": nan_ok,
-                        "pinf_ok": pinf_ok,
-                        "ninf_ok": ninf_ok,
-                        "fin_ok": fin_ok,
-                        "r64_nan_ok": r64_nan_ok,
-                        "r64_fin_ok": r64_fin_ok,
-                    }
-                )
+            r64_cls = _classify_nonfinite(torch_mod, r64[:5])
+            r64_nan_ok = bool(torch_mod.equal(g_cls[:5] == 3, r64_cls == 3))
+            r64_fin_ok = bool(torch_mod.equal(g_cls[:5] == 0, r64_cls == 0))
+            per_out[oname] = {
+                "elements": int(g_cls.numel()),
+                "triton_counts": t_counts,
+                "cubecl_counts": g_counts,
+                "diff_elements": n_diff,
+                "triton_exact": triton_exact,
+                "r64_nan_ok": r64_nan_ok,
+                "r64_fin_ok": r64_fin_ok,
+            }
+            if not (triton_exact and r64_nan_ok and r64_fin_ok):
+                mismatches.append({"out": oname, **per_out[oname]})
+        composed_ok = (
+            launches == 1
+            and bool(chosen_log)
+            and all(c.get("status") == "pinned" for c in chosen_log)
+        )
         results.append(
             {
-                "case": f"{kind}-{dt_name}-{rows}x{cols}-nonfinite",
+                "case": name,
+                "reference": "inductor+triton",
                 "status": "pass"
-                if (not mismatches and launches > 0)
+                if (not mismatches and composed_ok)
                 else "numerical_failed",
                 "bridge_launches": launches,
                 "chosen": chosen_log,
+                "outputs": per_out,
                 "mismatches": mismatches,
             }
         )
@@ -1128,6 +1311,7 @@ def cmd_band(gpu, case_names, out_path, *, sweep_all=False, skip_special=False):
         "device": torch.cuda.get_device_name(dev),
         "alpha": ALPHA,
         "cases": {},
+        "large_sample_checks": {},
         "nonfinite": [],
         "dynamic_transitions": None,
     }
@@ -1206,10 +1390,57 @@ def cmd_band(gpu, case_names, out_path, *, sweep_all=False, skip_special=False):
             )
 
     if not skip_special:
+        # Independent larger-sample (10-batch, seed=200) verification for cases
+        # that draw a 1-in-100 binomial coin-flip outlier on the 3-batch seed,
+        # separating finite-sample noise from systematic bias.
+        large_cases = [
+            {
+                "name": "multi_output-bfloat16-1024x2048-normal-large10",
+                "kind": "multi_output",
+                "dtype": "bfloat16",
+                "shape": [1024, 2048],
+                "dist": "normal",
+                "sweep": False,
+                "timing": False,
+                "dynamic": False,
+                "seed": 200,
+                "batch_count": 10,
+            },
+            {
+                "name": "rmsnorm_fwd-float32-2048x1024-normal-large10",
+                "kind": "rmsnorm_fwd",
+                "dtype": "float32",
+                "shape": [2048, 1024],
+                "dist": "normal",
+                "sweep": False,
+                "timing": False,
+                "dynamic": False,
+                "seed": 200,
+                "batch_count": 10,
+            },
+        ]
+        with tempfile.TemporaryDirectory() as scratch_lg:
+            lg_pt = Path(scratch_lg) / f"triton-large-{gpu}.pt"
+            capture_triton_reference(gpu, large_cases, lg_pt)
+            lg_triton = torch.load(lg_pt, weights_only=False)["cases"]
+            for lc in large_cases:
+                lr = _eval_band_one(torch, lc, lg_triton[lc["name"]], "__cubek_rule__")
+                ln = _eval_band_one(torch, lc, lg_triton[lc["name"]], "__native_only__")
+                report["large_sample_checks"][lc["name"]] = {
+                    "case": lc,
+                    "rows_evaluated": lc["shape"][0] * lc["batch_count"],
+                    "cubek_rule": lr,
+                    "native_only": ln,
+                }
+                print(
+                    f"[composed {gpu}] large-sample {lc['name']}: rule={lr['status']} native={ln['status']}",
+                    flush=True,
+                )
+
         report["nonfinite"] = _run_nonfinite_checks(torch, gpu)
         nf_pass = sum(1 for r in report["nonfinite"] if r["status"] == "pass")
         print(
-            f"[composed {gpu}] nonfinite classification: {nf_pass}/{len(report['nonfinite'])} pass",
+            f"[composed {gpu}] nonfinite classification (vs Inductor+Triton): {nf_pass}/{len(report['nonfinite'])} pass",
             flush=True,
         )
         report["dynamic_transitions"] = _run_dynamic_transition_check(torch)
@@ -1220,7 +1451,7 @@ def cmd_band(gpu, case_names, out_path, *, sweep_all=False, skip_special=False):
 
     if out_path:
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(report, indent=2) + "\n")
+        out_path.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
     return report
 
 
@@ -1334,7 +1565,9 @@ def _ncu_worker(gpu, backend, payload_json):
     print("__EXEC_META__:" + json.dumps(meta), flush=True)
 
 
-def _measure_ncu_items(gpu, backend, items, *, cache_dir=None, chunk_size=12):
+def _measure_ncu_items(gpu, backend, items, *, cache_dir=None, chunk_size=None):
+    if chunk_size is None:
+        chunk_size = 6 if backend == "cubecl" else 12
     if len(items) > chunk_size:
         merged = {}
         for start in range(0, len(items), chunk_size):
@@ -1355,41 +1588,49 @@ def _measure_ncu_items(gpu, backend, items, *, cache_dir=None, chunk_size=12):
         env["PYTHONPATH"] = str(REPO)
         if cache_dir is not None and backend == "cubecl":
             env["CUBECL_TORCH_CACHE_DIR"] = str(cache_dir)
-        proc = None
+        cmd = [
+            "ncu",
+            "--nvtx",
+            "--nvtx-include",
+            "target/",
+            "--print-nvtx-rename",
+            "kernel",
+            "--metrics",
+            ",".join(NCU_COMPOSE_METRICS),
+            "--csv",
+            "--page",
+            "raw",
+            "--log-file",
+            str(log),
+            PYTHON[backend],
+            "-m",
+            "cubecl_torch.testing.composed_qualify",
+            "_ncu_worker",
+            gpu,
+            backend,
+            json.dumps(payload),
+        ]
+        returncode = None
+        stdout = ""
+        stderr = ""
         for attempt in range(2):
+            child = subprocess.Popen(
+                cmd,
+                cwd=REPO,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
             try:
-                proc = subprocess.run(
-                    [
-                        "ncu",
-                        "--nvtx",
-                        "--nvtx-include",
-                        "target/",
-                        "--print-nvtx-rename",
-                        "kernel",
-                        "--metrics",
-                        ",".join(NCU_COMPOSE_METRICS),
-                        "--csv",
-                        "--page",
-                        "raw",
-                        "--log-file",
-                        str(log),
-                        PYTHON[backend],
-                        "-m",
-                        "cubecl_torch.testing.composed_qualify",
-                        "_ncu_worker",
-                        gpu,
-                        backend,
-                        json.dumps(payload),
-                    ],
-                    cwd=REPO,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                    timeout=180,
-                )
+                stdout, stderr = child.communicate(timeout=420)
+                returncode = child.returncode
                 break
             except subprocess.TimeoutExpired:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(child.pid, signal.SIGKILL)
+                child.communicate()
                 if attempt == 1:
                     return {
                         it["key"]: {
@@ -1398,8 +1639,8 @@ def _measure_ncu_items(gpu, backend, items, *, cache_dir=None, chunk_size=12):
                         }
                         for it in items
                     }
-        if proc.returncode != 0:
-            err = (proc.stderr or proc.stdout)[-500:]
+        if returncode != 0:
+            err = (stderr or stdout)[-500:]
             return {
                 it["key"]: {"status": "compile_failed", "error": err} for it in items
             }
@@ -1416,7 +1657,7 @@ def _measure_ncu_items(gpu, backend, items, *, cache_dir=None, chunk_size=12):
             if tag in by_tag:
                 by_tag[tag].append(_parse_ncu_row(r))
         exec_meta = {}
-        for line in (proc.stdout or "").splitlines():
+        for line in (stdout or "").splitlines():
             if line.startswith("__EXEC_META__:"):
                 exec_meta = json.loads(line.split(":", 1)[1])
 
@@ -1725,7 +1966,7 @@ def cmd_timing(gpu, case_names, out_path, *, include_cold=False):
 
     if out_path:
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(report, indent=2) + "\n")
+        out_path.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
     return report
 
 
@@ -1751,6 +1992,10 @@ def main(argv=None):
     p_tref.add_argument("cases_json")
     p_tref.add_argument("out_pt")
 
+    p_tnf = sub.add_parser("_triton_nonfinite_worker")
+    p_tnf.add_argument("gpu")
+    p_tnf.add_argument("out_pt")
+
     p_ncu = sub.add_parser("_ncu_worker")
     p_ncu.add_argument("gpu")
     p_ncu.add_argument("backend")
@@ -1775,6 +2020,8 @@ def main(argv=None):
         cmd_timing(args.gpu, args.cases, args.out, include_cold=args.cold)
     elif args.cmd == "_triton_ref_worker":
         _triton_ref_worker(args.gpu, args.cases_json, args.out_pt)
+    elif args.cmd == "_triton_nonfinite_worker":
+        _triton_nonfinite_worker(args.gpu, args.out_pt)
     elif args.cmd == "_ncu_worker":
         _ncu_worker(args.gpu, args.backend, args.payload_json)
     elif args.cmd == "_cupti_worker":

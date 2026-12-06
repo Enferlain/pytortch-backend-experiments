@@ -11,10 +11,12 @@ use cubek_std::Hardware;
 ///
 /// Every returned name is guaranteed to belong to [`ComposeCandidate::list(hw)`]:
 ///
-/// 1. Very short rows (`<= 8` lines) where 1 unit/row fills the device -> `UnitHeld` (letting
-///    wider `HeldRow` topologies try next before falling back to `Streaming`).
-/// 2. Sub-plane rows (`lines < plane_dim`) where listed sub-plane `CubeGroups` fill the device ->
-///    `CubeGroupsHeld`.
+/// 1. Ultra-short rows (`lines < min_sub_plane_group`, i.e., `<= 3` lines on 32-lane GPUs, or
+///    `<= 8` lines without a committed plane width) where 1 unit/row fills the device without
+///    strided warp coalescing losses -> `UnitHeld`.
+/// 2. Sub-plane rows (`min_sub_plane_group <= lines < plane_dim`) where listed sub-plane
+///    `CubeGroups` fill the device -> `CubeGroupsHeld` (preferring the largest group size
+///    `<= lines` so each thread reads ~1–2 contiguous lines at full warp coalescing).
 /// 3. Short-to-medium rows (`lines <= 2 * plane_dim`) where 1 plane/row fills the device ->
 ///    `PlaneHeld`.
 /// 4. Medium-to-long rows on plane-capable devices -> `CubeHeld` at the target plane count
@@ -32,8 +34,17 @@ pub(crate) fn select_candidate_name(
     let max_units = hw.properties.hardware.max_units_per_cube as usize;
     let unit_cube = 128usize.min(max_units).max(1);
 
-    // 1. Very short rows where one unit per row fills the GPU (HeldRow first).
-    if lines <= 8 {
+    let unit_max_lines = match hw.plane_dim() {
+        Ok(lanes) => sub_plane_group_units(lanes as usize)
+            .first()
+            .copied()
+            .unwrap_or(9)
+            .saturating_sub(1),
+        Err(_) => 8,
+    };
+
+    // 1. Ultra-short rows where one unit per row fills the GPU without strided warp uncoalescing.
+    if lines <= unit_max_lines {
         let held = ComposeSetting::UnitHeld {
             units_per_cube: unit_cube,
         };
@@ -48,12 +59,10 @@ pub(crate) fn select_candidate_name(
         let lanes = lanes_u32 as usize;
         let allowed_groups = sub_plane_group_units(lanes);
 
-        // 2. Sub-plane rows where listed sub-plane CubeGroups keep every lane busy and fill GPU.
+        // 2. Sub-plane rows where listed sub-plane CubeGroups keep every lane busy, preserve
+        //    contiguous 16-sector warp coalescing (~1-2 lines/unit), and fill the GPU.
         if !allowed_groups.is_empty() && lines < lanes {
-            let min_u = allowed_groups[0];
-            let max_u = *allowed_groups.last().unwrap();
-            let target_units = lines.div_ceil(4).next_power_of_two().clamp(min_u, max_u);
-            for units in ordered_sub_plane_units(target_units, allowed_groups, lines) {
+            for units in ordered_sub_plane_units(allowed_groups, lines) {
                 let held = ComposeSetting::CubeGroupsHeld { units };
                 if let Ok(prep) = prepare_setting(hw, problem, held)
                     && hw.halvings_short_of_filling(prep.launch()) == 0
@@ -99,7 +108,7 @@ pub(crate) fn select_candidate_name(
 
         // 5. All HeldRow topologies declined (or over budget): pick Streaming at the best-fit
         //    occupancy topology (narrow -> plane -> cube).
-        if lines <= 8 {
+        if lines <= unit_max_lines {
             let stream = ComposeSetting::UnitStreaming {
                 units_per_cube: unit_cube,
             };
@@ -110,10 +119,7 @@ pub(crate) fn select_candidate_name(
             }
         }
         if !allowed_groups.is_empty() && lines < lanes {
-            let min_u = allowed_groups[0];
-            let max_u = *allowed_groups.last().unwrap();
-            let target_units = lines.div_ceil(4).next_power_of_two().clamp(min_u, max_u);
-            for units in ordered_sub_plane_units(target_units, allowed_groups, lines) {
+            for units in ordered_sub_plane_units(allowed_groups, lines) {
                 let stream = ComposeSetting::CubeGroupsStreaming { units };
                 if let Ok(prep) = prepare_setting(hw, problem, stream)
                     && hw.halvings_short_of_filling(prep.launch()) == 0
@@ -206,17 +212,13 @@ pub(crate) fn select_candidate_name(
     })
 }
 
-/// Orders `allowed` starting with `target` (if present and `<= lines`) followed by the remaining
-/// listed values `<= lines` descending, so sub-plane groups never allocate permanently idle lanes.
-fn ordered_sub_plane_units(target: usize, allowed: &[usize], lines: usize) -> Vec<usize> {
-    let mut order = Vec::with_capacity(allowed.len());
-    if target <= lines && allowed.contains(&target) {
-        order.push(target);
-    }
-    for &u in allowed.iter().rev() {
-        if u <= lines && u != target {
-            order.push(u);
-        }
-    }
-    order
+/// Lists sub-plane group sizes `<= lines` descending (preferring 1–2 lines/unit for full warp
+/// coalescing and minimal per-unit register pressure, with zero permanently idle lanes).
+fn ordered_sub_plane_units(allowed: &[usize], lines: usize) -> Vec<usize> {
+    allowed
+        .iter()
+        .rev()
+        .copied()
+        .filter(|&u| u <= lines)
+        .collect()
 }

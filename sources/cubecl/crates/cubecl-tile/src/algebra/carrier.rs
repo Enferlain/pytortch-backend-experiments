@@ -133,7 +133,11 @@ fn smaller<T: CubePrimitive + CubePartialOrd>(lhs: T, rhs: T) -> T {
 }
 
 /// `value` combined under `monoid` across the units whose index differs only in `unit_bits`, by
-/// one shuffle for each bit.
+/// one shuffle for each bit, ordered from highest bit to lowest.
+///
+/// Descending XOR order (`half, half/2, ..., 1`) folds any heavier active prefix onto the
+/// lighter/empty tail at the first step so partial sums stay balanced on partial-tail rows
+/// (matching standard butterfly reductions such as Triton/CUB).
 #[cube]
 fn across_group<T: Carrier + CubePrimitive>(
     value: T,
@@ -141,8 +145,10 @@ fn across_group<T: Carrier + CubePrimitive>(
     #[comptime] monoid: Monoid,
 ) -> T {
     let mut total = value;
+    let width = comptime!(usize::BITS - unit_bits.leading_zeros());
     #[unroll]
-    for bit in 0..comptime!(usize::BITS - unit_bits.leading_zeros()) {
+    for step in 0..width {
+        let bit = comptime!(width - 1 - step);
         if unit_bits & (1 << bit) != 0 {
             total = monoid.combine::<T>(total, plane_shuffle_xor(total, 1u32 << bit));
         }

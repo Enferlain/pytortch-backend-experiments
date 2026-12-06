@@ -5,9 +5,10 @@
 //!
 //! - In-unit accumulation uses balanced multi-accumulator / pairwise trees (4-way in `HeldRow`
 //!   and `N == 1` streaming, pairwise oct-tree in `UnitStreaming`, 2-way in vectorized streaming).
-//! - Cross-unit reduction reuses `cubek-reduce`'s [`Accumulable::across_row`] (lanes-first
-//!   pairwise [`Monoid::reduce`] followed by scalar warp shuffle) and balanced plane-0 warp-shuffle
-//!   trees (matching `across_planes_scalar` in `reduce/cube/strided.rs`).
+//! - Cross-unit reduction folds vector lanes via pairwise [`Monoid::reduce`] and reduces across
+//!   units with scalar warp-shuffle trees (`Carrier::across` over `UnitShare::Plane` /
+//!   `UnitShare::Group`) and balanced plane-0 warp-shuffle trees (matching `across_planes_scalar`
+//!   in `reduce/cube/strided.rs`).
 //! - `OuterStage` runs once on the row leader and broadcasts `outer_live_words` 32-bit words
 //!   convergently via warp shuffle (`Plane` / sub-plane `CubeGroups`) or shared memory (`Cube` /
 //!   halving `CubeGroups`).
@@ -100,8 +101,11 @@ fn init_outer_words(#[comptime] outer_live_words: usize) -> Sequence<u32> {
 
 /// Balanced Pass-1 accumulation + `HeldRow` capture over `shape.lines_per_unit` strided lines.
 ///
-/// Uses 1, 2, or 4 interleaved vector accumulators combined pairwise so long unrolled shares keep
-/// high ILP and balanced floating-point summation order.
+/// Folds each line's vector lanes via [`Monoid::reduce`] inside the active guard and accumulates
+/// across lines using 1, 2, or 4 interleaved scalar accumulators combined pairwise. Folding inside
+/// the guard eliminates vector phis across `if row_active` / tail checks (allowing NVRTC to
+/// contract `(x0*x0 + x1*x1)` into `FFMA` even on 1–3 line rows) and cuts Pass-1 accumulator
+/// registers from `4 * N` to at most `4`.
 #[cube]
 #[allow(clippy::type_complexity)]
 fn held_pass1<Acc: Numeric, N: Size, S0: ComposeStage0>(
@@ -113,72 +117,35 @@ fn held_pass1<Acc: Numeric, N: Size, S0: ComposeStage0>(
     #[comptime] shape: ComposeHeldShape,
     #[comptime] operation: ReduceOperation,
 ) -> (
-    Vector<Acc, N>,
+    Acc,
     HeldRow<<S0::Held as crate::compose::HeldLineFamily>::Line<N>>,
 ) {
     let monoid = comptime!(operation.monoid());
     let read_map = comptime!(operation.read_map());
     let mut held = HeldRow::<<S0::Held as crate::compose::HeldLineFamily>::Line<N>>::new();
-    let id_vec = Vector::<Acc, N>::new(Monoid::identity::<Acc>(monoid));
+    let id = Monoid::identity::<Acc>(monoid);
     let n_lines = comptime!(shape.lines_per_unit);
     let units = comptime!(shape.units);
 
     if comptime!(n_lines <= 1) {
-        let mut acc = id_vec;
+        let mut acc = id;
         let mut slot = S0::empty_held::<N>(stage0);
-        if comptime!(shape.exact_multiple) {
-            if row_active {
-                let out: Stage0Output<Acc, N, _> = S0::eval_held::<Acc, N>(stage0, row, unit);
-                acc = read_mapped::<Acc, N>(out.reduced, read_map);
-                slot = out.held;
-            }
-        } else if row_active && unit < lines_per_row {
+        let run = if comptime!(shape.exact_multiple) {
+            row_active
+        } else {
+            row_active && unit < lines_per_row
+        };
+        if run {
             let out: Stage0Output<Acc, N, _> = S0::eval_held::<Acc, N>(stage0, row, unit);
-            acc = read_mapped::<Acc, N>(out.reduced, read_map);
+            let mapped = read_mapped::<Acc, N>(out.reduced, read_map);
+            acc = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
             slot = out.held;
         }
         held.push(slot);
         (acc, held)
     } else if comptime!(n_lines <= 3) {
-        let mut acc0 = id_vec;
-        let mut acc1 = id_vec;
-        #[unroll]
-        for i in 0..n_lines {
-            let line = unit + i * units;
-            if comptime!(shape.exact_multiple) {
-                let mut slot = S0::empty_held::<N>(stage0);
-                if row_active {
-                    let out: Stage0Output<Acc, N, _> = S0::eval_held::<Acc, N>(stage0, row, line);
-                    let mapped = read_mapped::<Acc, N>(out.reduced, read_map);
-                    if comptime!(i % 2 == 0) {
-                        acc0 = monoid.combine::<Vector<Acc, N>>(acc0, mapped);
-                    } else {
-                        acc1 = monoid.combine::<Vector<Acc, N>>(acc1, mapped);
-                    }
-                    slot = out.held;
-                }
-                held.push(slot);
-            } else {
-                let mut slot = S0::empty_held::<N>(stage0);
-                if row_active && line < lines_per_row {
-                    let out: Stage0Output<Acc, N, _> = S0::eval_held::<Acc, N>(stage0, row, line);
-                    let mapped = read_mapped::<Acc, N>(out.reduced, read_map);
-                    if comptime!(i % 2 == 0) {
-                        acc0 = monoid.combine::<Vector<Acc, N>>(acc0, mapped);
-                    } else {
-                        acc1 = monoid.combine::<Vector<Acc, N>>(acc1, mapped);
-                    }
-                    slot = out.held;
-                }
-                held.push(slot);
-            }
-        }
-        (monoid.combine::<Vector<Acc, N>>(acc0, acc1), held)
-    } else {
-        let mut acc0 = id_vec;
-        let mut acc1 = id_vec;
-        let mut acc2 = id_vec;
-        let mut acc3 = id_vec;
+        let mut acc0 = id;
+        let mut acc1 = id;
         #[unroll]
         for i in 0..n_lines {
             let line = unit + i * units;
@@ -191,22 +158,61 @@ fn held_pass1<Acc: Numeric, N: Size, S0: ComposeStage0>(
             if run {
                 let out: Stage0Output<Acc, N, _> = S0::eval_held::<Acc, N>(stage0, row, line);
                 let mapped = read_mapped::<Acc, N>(out.reduced, read_map);
-                if comptime!(i % 4 == 0) {
-                    acc0 = monoid.combine::<Vector<Acc, N>>(acc0, mapped);
-                } else if comptime!(i % 4 == 1) {
-                    acc1 = monoid.combine::<Vector<Acc, N>>(acc1, mapped);
-                } else if comptime!(i % 4 == 2) {
-                    acc2 = monoid.combine::<Vector<Acc, N>>(acc2, mapped);
+                let v = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
+                if comptime!(i == 0) {
+                    acc0 = v;
+                } else if comptime!(i == 1) {
+                    acc1 = v;
                 } else {
-                    acc3 = monoid.combine::<Vector<Acc, N>>(acc3, mapped);
+                    acc0 = monoid.combine::<Acc>(acc0, v);
                 }
                 slot = out.held;
             }
             held.push(slot);
         }
-        let p0 = monoid.combine::<Vector<Acc, N>>(acc0, acc1);
-        let p1 = monoid.combine::<Vector<Acc, N>>(acc2, acc3);
-        (monoid.combine::<Vector<Acc, N>>(p0, p1), held)
+        (monoid.combine::<Acc>(acc0, acc1), held)
+    } else {
+        let mut acc0 = id;
+        let mut acc1 = id;
+        let mut acc2 = id;
+        let mut acc3 = id;
+        #[unroll]
+        for i in 0..n_lines {
+            let line = unit + i * units;
+            let mut slot = S0::empty_held::<N>(stage0);
+            let run = if comptime!(shape.exact_multiple) {
+                row_active
+            } else {
+                row_active && line < lines_per_row
+            };
+            if run {
+                let out: Stage0Output<Acc, N, _> = S0::eval_held::<Acc, N>(stage0, row, line);
+                let mapped = read_mapped::<Acc, N>(out.reduced, read_map);
+                let v = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
+                if comptime!(i == 0) {
+                    acc0 = v;
+                } else if comptime!(i == 1) {
+                    acc1 = v;
+                } else if comptime!(i == 2) {
+                    acc2 = v;
+                } else if comptime!(i == 3) {
+                    acc3 = v;
+                } else if comptime!(i % 4 == 0) {
+                    acc0 = monoid.combine::<Acc>(acc0, v);
+                } else if comptime!(i % 4 == 1) {
+                    acc1 = monoid.combine::<Acc>(acc1, v);
+                } else if comptime!(i % 4 == 2) {
+                    acc2 = monoid.combine::<Acc>(acc2, v);
+                } else {
+                    acc3 = monoid.combine::<Acc>(acc3, v);
+                }
+                slot = out.held;
+            }
+            held.push(slot);
+        }
+        let p0 = monoid.combine::<Acc>(acc0, acc1);
+        let p1 = monoid.combine::<Acc>(acc2, acc3);
+        (monoid.combine::<Acc>(p0, p1), held)
     }
 }
 
@@ -223,45 +229,50 @@ fn held_pass1_active<Acc: Numeric, N: Size, S0: ComposeStage0>(
     #[comptime] shape: ComposeHeldShape,
     #[comptime] operation: ReduceOperation,
 ) -> (
-    Vector<Acc, N>,
+    Acc,
     HeldRow<<S0::Held as crate::compose::HeldLineFamily>::Line<N>>,
 ) {
     let monoid = comptime!(operation.monoid());
     let read_map = comptime!(operation.read_map());
     let mut held = HeldRow::<<S0::Held as crate::compose::HeldLineFamily>::Line<N>>::new();
-    let id_vec = Vector::<Acc, N>::new(Monoid::identity::<Acc>(monoid));
+    let id = Monoid::identity::<Acc>(monoid);
     let n_lines = comptime!(shape.lines_per_unit);
     let units = comptime!(shape.units);
 
     if comptime!(n_lines <= 1) {
-        let mut acc = id_vec;
+        let mut acc = id;
         if comptime!(shape.exact_multiple) {
             let out: Stage0Output<Acc, N, _> = S0::eval_held::<Acc, N>(stage0, row, unit);
-            acc = read_mapped::<Acc, N>(out.reduced, read_map);
+            let mapped = read_mapped::<Acc, N>(out.reduced, read_map);
+            acc = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
             held.push(out.held);
         } else {
             let mut slot = S0::empty_held::<N>(stage0);
             if unit < lines_per_row {
                 let out: Stage0Output<Acc, N, _> = S0::eval_held::<Acc, N>(stage0, row, unit);
-                acc = read_mapped::<Acc, N>(out.reduced, read_map);
+                let mapped = read_mapped::<Acc, N>(out.reduced, read_map);
+                acc = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
                 slot = out.held;
             }
             held.push(slot);
         }
         (acc, held)
     } else if comptime!(n_lines <= 3) {
-        let mut acc0 = id_vec;
-        let mut acc1 = id_vec;
+        let mut acc0 = id;
+        let mut acc1 = id;
         #[unroll]
         for i in 0..n_lines {
             let line = unit + i * units;
             if comptime!(shape.exact_multiple) {
                 let out: Stage0Output<Acc, N, _> = S0::eval_held::<Acc, N>(stage0, row, line);
                 let mapped = read_mapped::<Acc, N>(out.reduced, read_map);
-                if comptime!(i % 2 == 0) {
-                    acc0 = monoid.combine::<Vector<Acc, N>>(acc0, mapped);
+                let v = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
+                if comptime!(i == 0) {
+                    acc0 = v;
+                } else if comptime!(i == 1) {
+                    acc1 = v;
                 } else {
-                    acc1 = monoid.combine::<Vector<Acc, N>>(acc1, mapped);
+                    acc0 = monoid.combine::<Acc>(acc0, v);
                 }
                 held.push(out.held);
             } else {
@@ -269,36 +280,48 @@ fn held_pass1_active<Acc: Numeric, N: Size, S0: ComposeStage0>(
                 if line < lines_per_row {
                     let out: Stage0Output<Acc, N, _> = S0::eval_held::<Acc, N>(stage0, row, line);
                     let mapped = read_mapped::<Acc, N>(out.reduced, read_map);
-                    if comptime!(i % 2 == 0) {
-                        acc0 = monoid.combine::<Vector<Acc, N>>(acc0, mapped);
+                    let v = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
+                    if comptime!(i == 0) {
+                        acc0 = v;
+                    } else if comptime!(i == 1) {
+                        acc1 = v;
                     } else {
-                        acc1 = monoid.combine::<Vector<Acc, N>>(acc1, mapped);
+                        acc0 = monoid.combine::<Acc>(acc0, v);
                     }
                     slot = out.held;
                 }
                 held.push(slot);
             }
         }
-        (monoid.combine::<Vector<Acc, N>>(acc0, acc1), held)
+        (monoid.combine::<Acc>(acc0, acc1), held)
     } else {
-        let mut acc0 = id_vec;
-        let mut acc1 = id_vec;
-        let mut acc2 = id_vec;
-        let mut acc3 = id_vec;
+        let mut acc0 = id;
+        let mut acc1 = id;
+        let mut acc2 = id;
+        let mut acc3 = id;
         #[unroll]
         for i in 0..n_lines {
             let line = unit + i * units;
             if comptime!(shape.exact_multiple) {
                 let out: Stage0Output<Acc, N, _> = S0::eval_held::<Acc, N>(stage0, row, line);
                 let mapped = read_mapped::<Acc, N>(out.reduced, read_map);
-                if comptime!(i % 4 == 0) {
-                    acc0 = monoid.combine::<Vector<Acc, N>>(acc0, mapped);
+                let v = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
+                if comptime!(i == 0) {
+                    acc0 = v;
+                } else if comptime!(i == 1) {
+                    acc1 = v;
+                } else if comptime!(i == 2) {
+                    acc2 = v;
+                } else if comptime!(i == 3) {
+                    acc3 = v;
+                } else if comptime!(i % 4 == 0) {
+                    acc0 = monoid.combine::<Acc>(acc0, v);
                 } else if comptime!(i % 4 == 1) {
-                    acc1 = monoid.combine::<Vector<Acc, N>>(acc1, mapped);
+                    acc1 = monoid.combine::<Acc>(acc1, v);
                 } else if comptime!(i % 4 == 2) {
-                    acc2 = monoid.combine::<Vector<Acc, N>>(acc2, mapped);
+                    acc2 = monoid.combine::<Acc>(acc2, v);
                 } else {
-                    acc3 = monoid.combine::<Vector<Acc, N>>(acc3, mapped);
+                    acc3 = monoid.combine::<Acc>(acc3, v);
                 }
                 held.push(out.held);
             } else {
@@ -306,23 +329,32 @@ fn held_pass1_active<Acc: Numeric, N: Size, S0: ComposeStage0>(
                 if line < lines_per_row {
                     let out: Stage0Output<Acc, N, _> = S0::eval_held::<Acc, N>(stage0, row, line);
                     let mapped = read_mapped::<Acc, N>(out.reduced, read_map);
-                    if comptime!(i % 4 == 0) {
-                        acc0 = monoid.combine::<Vector<Acc, N>>(acc0, mapped);
+                    let v = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
+                    if comptime!(i == 0) {
+                        acc0 = v;
+                    } else if comptime!(i == 1) {
+                        acc1 = v;
+                    } else if comptime!(i == 2) {
+                        acc2 = v;
+                    } else if comptime!(i == 3) {
+                        acc3 = v;
+                    } else if comptime!(i % 4 == 0) {
+                        acc0 = monoid.combine::<Acc>(acc0, v);
                     } else if comptime!(i % 4 == 1) {
-                        acc1 = monoid.combine::<Vector<Acc, N>>(acc1, mapped);
+                        acc1 = monoid.combine::<Acc>(acc1, v);
                     } else if comptime!(i % 4 == 2) {
-                        acc2 = monoid.combine::<Vector<Acc, N>>(acc2, mapped);
+                        acc2 = monoid.combine::<Acc>(acc2, v);
                     } else {
-                        acc3 = monoid.combine::<Vector<Acc, N>>(acc3, mapped);
+                        acc3 = monoid.combine::<Acc>(acc3, v);
                     }
                     slot = out.held;
                 }
                 held.push(slot);
             }
         }
-        let p0 = monoid.combine::<Vector<Acc, N>>(acc0, acc1);
-        let p1 = monoid.combine::<Vector<Acc, N>>(acc2, acc3);
-        (monoid.combine::<Vector<Acc, N>>(p0, p1), held)
+        let p0 = monoid.combine::<Acc>(acc0, acc1);
+        let p1 = monoid.combine::<Acc>(acc2, acc3);
+        (monoid.combine::<Acc>(p0, p1), held)
     }
 }
 
@@ -597,10 +629,8 @@ pub fn unit_compose_held_microkernel<
     #[comptime] operation: ReduceOperation,
     #[comptime] outer_live_words: usize,
 ) {
-    let monoid = comptime!(operation.monoid());
-    let (acc, held) =
+    let (total, held) =
         held_pass1_active::<Acc, N, S0>(stage0, row, 0usize, lines_per_row, shape, operation);
-    let total = Monoid::reduce::<Acc, N>(acc, N::value(), monoid);
     let reduced = finalize_reduced::<Acc>(total, reduced_extent, operation);
     let mut outer_words = init_outer_words(outer_live_words);
     O::eval_outer::<Acc>(outer, row, reduced, &mut outer_words);
@@ -650,9 +680,9 @@ pub fn unit_compose_streaming_microkernel<
 
 /// One plane owns one row in registers (`HeldRow`).
 ///
-/// Reuses `Vector::<Acc, N>::across_row(..., UnitShare::Plane, ...)` and broadcasts `outer_live`
-/// from lane 0 via `plane_broadcast`. All lanes execute the warp shuffles convergently; only
-/// active rows (`row < rows`) execute stage loads/stores.
+/// Folds each lane's scalar accumulator via `Acc::across(..., UnitShare::Plane, ...)` and
+/// broadcasts `outer_live` from lane 0 via `plane_broadcast`. All lanes execute the warp shuffles
+/// convergently; only active rows (`row < rows`) execute stage loads/stores.
 #[cube]
 pub fn plane_compose_held_microkernel<
     Acc: Numeric,
@@ -675,10 +705,9 @@ pub fn plane_compose_held_microkernel<
     let monoid = comptime!(operation.monoid());
     let lane = UNIT_POS_PLANE as usize;
     let active = row < rows;
-    let (acc, held) =
+    let (lane_sum, held) =
         held_pass1::<Acc, N, S0>(stage0, row, lane, lines_per_row, active, shape, operation);
-    let total =
-        Vector::<Acc, N>::across_row(acc, UnitShare::Plane, monoid, N::value()).extract(0usize);
+    let total = Acc::across(lane_sum, UnitShare::Plane, monoid);
     let reduced = finalize_reduced::<Acc>(total, reduced_extent, operation);
     let mut outer_words = init_outer_words(outer_live_words);
     if active && UNIT_POS_PLANE == 0 {
@@ -753,9 +782,9 @@ pub fn plane_compose_streaming_microkernel<
 /// `OuterStage` on each active group's leader (`UNIT_POS_X == 0`), and broadcasts `outer_live`
 /// words to every unit in the group.
 #[cube]
-fn group_reduce_and_outer<Acc: Numeric, N: Size, O: ComposeOuterStage>(
+fn group_reduce_and_outer<Acc: Numeric, O: ComposeOuterStage>(
     outer: &mut O::Arg,
-    acc: Vector<Acc, N>,
+    lane_sum: Acc,
     row: usize,
     active: bool,
     reduced_extent: usize,
@@ -775,8 +804,7 @@ fn group_reduce_and_outer<Acc: Numeric, N: Size, O: ComposeOuterStage>(
             let share = comptime!(UnitShare::Group {
                 unit_bits: units - 1,
             });
-            let total =
-                Vector::<Acc, N>::across_row(acc, share, monoid, N::value()).extract(0usize);
+            let total = Acc::across(lane_sum, share, monoid);
             let reduced = finalize_reduced::<Acc>(total, reduced_extent, operation);
             if active && UNIT_POS_X == 0 {
                 O::eval_outer::<Acc>(outer, row, reduced, &mut outer_words);
@@ -793,7 +821,7 @@ fn group_reduce_and_outer<Acc: Numeric, N: Size, O: ComposeOuterStage>(
             let mut shared_outer =
                 Shared::<[u32]>::new_slice(comptime!((groups * outer_live_words).max(1)));
             let first = group * units;
-            slots[first + unit] = Monoid::reduce::<Acc, N>(acc, N::value(), monoid);
+            slots[first + unit] = lane_sum;
             sync_cube();
             #[unroll]
             for step in 1..comptime!(units.ilog2() as usize + 1) {
@@ -854,11 +882,11 @@ pub fn cube_groups_compose_held_microkernel<
 ) {
     let unit = UNIT_POS_X as usize;
     let active = row < rows;
-    let (acc, held) =
+    let (lane_sum, held) =
         held_pass1::<Acc, N, S0>(stage0, row, unit, lines_per_row, active, shape, operation);
-    let outer_words = group_reduce_and_outer::<Acc, N, O>(
+    let outer_words = group_reduce_and_outer::<Acc, O>(
         outer,
-        acc,
+        lane_sum,
         row,
         active,
         reduced_extent,
@@ -909,9 +937,10 @@ pub fn cube_groups_compose_streaming_microkernel<
             operation,
         );
     }
-    let outer_words = group_reduce_and_outer::<Acc, N, O>(
+    let lane_sum = Monoid::reduce::<Acc, N>(acc, N::value(), monoid);
+    let outer_words = group_reduce_and_outer::<Acc, O>(
         outer,
-        acc,
+        lane_sum,
         row,
         active,
         reduced_extent,
@@ -930,14 +959,14 @@ pub fn cube_groups_compose_streaming_microkernel<
 // 4. Cube ownership (1 multi-plane cube per row, balanced plane-0 shuffle tree)
 // ===========================================================================
 
-/// Reduces `acc` across `planes` planes (`CubeDim = (lanes, planes, 1)`) using `across_row` +
+/// Reduces `lane_sum` across `planes` planes (`CubeDim = (lanes, planes, 1)`) using `Acc::across` +
 /// a balanced plane-0 warp-shuffle tree (matching `across_planes_scalar` in
 /// `cubek-microkernel::reduce::cube::strided`), executes `OuterStage` on lane 0 of plane 0, and
 /// broadcasts `outer_live` words across the cube in two `sync_cube()` barriers total.
 #[cube]
-fn cube_reduce_and_outer<Acc: Numeric, N: Size, O: ComposeOuterStage>(
+fn cube_reduce_and_outer<Acc: Numeric, O: ComposeOuterStage>(
     outer: &mut O::Arg,
-    acc: Vector<Acc, N>,
+    lane_sum: Acc,
     row: usize,
     reduced_extent: usize,
     #[comptime] planes: usize,
@@ -945,8 +974,7 @@ fn cube_reduce_and_outer<Acc: Numeric, N: Size, O: ComposeOuterStage>(
     #[comptime] outer_live_words: usize,
 ) -> Sequence<u32> {
     let monoid = comptime!(operation.monoid());
-    let plane_total =
-        Vector::<Acc, N>::across_row(acc, UnitShare::Plane, monoid, N::value()).extract(0usize);
+    let plane_total = Acc::across(lane_sum, UnitShare::Plane, monoid);
 
     let mut staged = Shared::<[Acc]>::new_slice(planes);
     let mut shared_outer = Shared::<[u32]>::new_slice(comptime!(outer_live_words.max(1)));
@@ -1008,11 +1036,11 @@ pub fn cube_compose_held_microkernel<
     #[comptime] outer_live_words: usize,
 ) {
     let unit = PLANE_POS as usize * lanes + UNIT_POS_PLANE as usize;
-    let (acc, held) =
+    let (lane_sum, held) =
         held_pass1_active::<Acc, N, S0>(stage0, row, unit, lines_per_row, shape, operation);
-    let outer_words = cube_reduce_and_outer::<Acc, N, O>(
+    let outer_words = cube_reduce_and_outer::<Acc, O>(
         outer,
-        acc,
+        lane_sum,
         row,
         reduced_extent,
         planes,
@@ -1042,13 +1070,15 @@ pub fn cube_compose_streaming_microkernel<
     #[comptime] operation: ReduceOperation,
     #[comptime] outer_live_words: usize,
 ) {
+    let monoid = comptime!(operation.monoid());
     let unit = PLANE_POS as usize * lanes + UNIT_POS_PLANE as usize;
     let stride = comptime!(lanes * planes);
     let acc =
         streaming_strided_pass1::<Acc, N, S0>(stage0, row, unit, lines_per_row, stride, operation);
-    let outer_words = cube_reduce_and_outer::<Acc, N, O>(
+    let lane_sum = Monoid::reduce::<Acc, N>(acc, N::value(), monoid);
+    let outer_words = cube_reduce_and_outer::<Acc, O>(
         outer,
-        acc,
+        lane_sum,
         row,
         reduced_extent,
         planes,

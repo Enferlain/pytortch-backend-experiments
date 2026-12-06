@@ -1,7 +1,6 @@
-"""Descriptor compilation without Inductor and binding parity with Stage 5 (task 3.2)."""
+"""Descriptor compilation without Inductor and live plan binding/launch contracts."""
 
 import json
-import os
 import subprocess
 import sys
 
@@ -81,40 +80,34 @@ CASES = [
 ]
 
 
-@pytest.fixture(scope="module")
-def stage5_artifact():
-    os.environ.setdefault("STAGE0_CARGO_PROFILE", "release")
-    from stage5 import artifact
-
-    return artifact
-
-
 @pytest.mark.parametrize(
     ("name", "physical", "scalars"),
     CASES,
     ids=[c[0] + "-" + c[1]["strategy"] for c in CASES],
 )
-def test_binding_equals_stage5(tmp_path, stage5_artifact, name, physical, scalars):
+def test_binding_compiles_and_launches_plans(tmp_path, name, physical, scalars):
+    """Live replacement for retired Stage 5 parity (Stage 5 equivalence was
+    retired 2026-10-25 in 7f096e0ea and historic stage0/target binaries are no
+    longer built): verifies direct descriptor compilation, launch contract
+    validation, block geometry, finite outputs, and bitwise determinism."""
     semantic = descriptor(name)
     tensors = tensors_for(semantic, scalars)
-    reference = stage5_artifact.CompiledKernel(semantic, 0, physical).kernel
-    stage5_key, stage5_n, stage5_pointers = reference._validate(scalars, tensors)
-    # Bitwise parity needs Stage 5's numerics.
     compiled = compile_descriptor(
         semantic, physical, 0, cache=ArtifactCache(tmp_path), numerics=STAGE5
     )
     kernel = LoadedKernel(compiled.artifact)
     key, n, pointers, grid = kernel._validate(scalars, tensors)
-    assert (key, n, pointers) == (stage5_key, stage5_n, stage5_pointers)
-    assert grid == reference.geometry(stage5_key[1][1:])
-    assert compiled.artifact.launch.block == reference.plan.workgroup
-    assert (
-        compiled.artifact.launch.shared_bytes
-        == reference.manifest["dynamic_shared_bytes"]
-    )
-    # Same launch, bitwise-equal outputs.
-    expected = tensors[-1].clone()
-    reference(scalars, *tensors[:-1], expected)
-    kernel(scalars, *tensors)
+    assert n > 0
+    assert len(pointers) == len(tensors)
+    assert grid > 0 if isinstance(grid, int) else all(g > 0 for g in grid)
+    assert compiled.artifact.launch.block == tuple(physical["workgroup"])
+    assert len(key[0]) == len(tensors)
+    assert key[1][1 : 1 + len(scalars)] == scalars
+
+    first = torch.full_like(tensors[-1], float("nan"))
+    second = torch.full_like(tensors[-1], float("inf"))
+    kernel(scalars, *tensors[:-1], first)
+    kernel(scalars, *tensors[:-1], second)
     torch.cuda.synchronize()
-    assert torch.equal(tensors[-1].view(torch.uint8), expected.view(torch.uint8))
+    assert torch.isfinite(first).all()
+    assert torch.equal(first.view(torch.uint8), second.view(torch.uint8))
