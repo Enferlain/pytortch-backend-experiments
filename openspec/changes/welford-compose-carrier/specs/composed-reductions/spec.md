@@ -70,8 +70,13 @@ Numerical acceptance SHALL come from Triton's band against a high-precision refe
 
 #### Scenario: Coupled Welford special values, exact weight, and single row broadcast
 
-- **WHEN** a composed `welford_reduce` or `welford_combine` kernel runs on rows containing `NaN`, `+inf`, `-inf`, constant finite values, or empty partial lanes (including `weight == 0` partials) with outer-scope and reduction-scope stores
-- **THEN** weights equal the exact reduced element count up to `2^24`, constant finite rows produce exact mean and `m2 == 0.0`, `NaN` propagates to `mean` and `m2`, `±inf` never produces a finite mean or variance, empty partials act as exact identities, and every unit in a row consumes the same broadcast `(mean, m2, weight)`
+- **WHEN** a composed `welford_reduce` or `welford_combine` kernel runs on rows containing `NaN` (including singleton `D = 1` rows and single-nonempty-partial `welford_combine` inputs), `+inf`, `-inf`, constant finite values, or zero-weight empty partials in either operand position (with arbitrary finite or nonfinite payloads) with outer-scope and reduction-scope stores
+- **THEN** weights equal the exact reduced element count up to `2^24`, constant finite rows produce exact mean and `m2 == 0.0`, `NaN` propagates to both `mean` and `m2`, `±inf` never produces a finite mean or variance, zero-weight partials act as exact algebraic identities in both operand positions without corrupting valid or nonfinite operands (and two zero-weight partials yield `(0, 0, 0)`), and every unit in a row consumes the same broadcast `(mean, m2, weight)`
+
+#### Scenario: Split Welford stage independence and mixed native-producer / ecosystem-combine execution
+
+- **WHEN** a split Welford workload runs either with both stages on the ecosystem path (such as unmasked `GroupNorm 1x320x64x64`) or with a native masked producer handing `(mean, m2, weight)` partials to an ecosystem `welford_combine` stage (such as `GroupNorm 1x640x32x32`, `var_mean 8x300000`, or `var_mean 2x1048579`)
+- **THEN** each split stage satisfies the numerical, exact-weight, and special-value contracts both independently and end-to-end, while masked producer stages preserve their explicit named refusal on the composed path
 
 #### Scenario: Numerical acceptance against Triton band
 
@@ -109,7 +114,7 @@ retention/slot-reuse/recomputation choices without backend routine catalogs or p
 #### Scenario: Welford accumulator accounting inside existing candidate infrastructure
 
 - **WHEN** a composed reduction contains `welford_reduce` or `welford_combine` items alongside optional scalar items
-- **THEN** CubeK accounts for Welford's coupled accumulator registers and 3-scalar shared-slab projections inside `ComposeCandidate` preparation and `select_by_rule` without adding a parallel Welford candidate catalog
+- **THEN** CubeK distinguishes internal accumulator state arity from projected result arity and accounts for coupled accumulator plus temporary register pressure in both `HeldRow` and `Streaming` preparation (`ComposeCandidate`, `estimate_prepared`, and `select_by_rule`) alongside `result_arity`-sized shared slabs without adding a parallel Welford candidate catalog
 
 ### Requirement: Coverage refused with a specific reason
 
@@ -147,7 +152,7 @@ with any gap fixed in ecosystem sources or tracked on a bead.
 
 #### Scenario: Kernel and complete-device performance qualification
 
-- **WHEN** qualified composed-reduction candidates run single-, multi-, and Welford-reduction qualification workloads (including `native_layer_norm` at `D >= 1280`, unsplit `var_mean`, mixed `welford_reduce + sum`, unmasked split `GroupNorm` / `welford_combine` stages, and Milestone 1/2A reference workloads) against Inductor+Triton at fixed clocks
+- **WHEN** qualified composed-reduction candidates run single-, multi-, and Welford-reduction qualification workloads (including `native_layer_norm` at `D >= 1280`, unsplit `var_mean`, mixed `welford_reduce + sum`, split `GroupNorm` and `var_mean` stages both independently and end-to-end including mixed native masked-producer + ecosystem `welford_combine` execution, and Milestone 1/2A reference workloads) against Inductor+Triton at fixed clocks
 - **THEN** kernel-only and complete-device times match or beat Triton beyond noise, or any demonstrated gap and its root cause are recorded on a bead without backend admission workarounds
 
 #### Scenario: CUDA graph capture and concurrent streams
