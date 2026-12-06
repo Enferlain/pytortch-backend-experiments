@@ -26,11 +26,13 @@ use cubek_std::routine::{EstimatedProblem, LaunchSettings};
 /// [`select`](crate::compose::select) so `select_by_rule` only ever picks listed candidates.
 pub(crate) fn sub_plane_group_units(lanes: usize) -> &'static [usize] {
     if lanes >= 32 {
-        &[4, 8, 16]
+        &[2, 4, 8, 16]
     } else if lanes >= 16 {
-        &[4, 8]
+        &[2, 4, 8]
     } else if lanes >= 8 {
-        &[4]
+        &[2, 4]
+    } else if lanes >= 4 {
+        &[2]
     } else {
         &[]
     }
@@ -466,6 +468,7 @@ pub(crate) fn prepare_setting(
     let max_units = hw.properties.hardware.max_units_per_cube as usize;
     let max_items = spec.max_items_per_barrier();
     let total_outer_words = spec.total_outer_live_words;
+    let barrier_count = spec.barrier_count();
     let max_results = spec.max_result_arity();
     let max_bcast = spec.max_broadcast_words();
     let held_regs_per_elem = problem
@@ -486,7 +489,7 @@ pub(crate) fn prepare_setting(
                     why: "units_per_cube exceeds device max_units_per_cube",
                 });
             }
-            let shape = ComposeHeldShape::fit_for_regs(
+            let shape = ComposeHeldShape::fit_for_barriers(
                 hw,
                 lines_per_row,
                 1,
@@ -495,6 +498,7 @@ pub(crate) fn prepare_setting(
                 held_regs_per_elem,
                 max_items,
                 total_outer_words,
+                barrier_count,
             )
             .ok_or(Decline::Unserved {
                 why: "row exceeds HeldRow per-unit line or register budget",
@@ -573,7 +577,7 @@ pub(crate) fn prepare_setting(
                 });
             }
             let mode = if setting.is_held() {
-                let shape = ComposeHeldShape::fit_for_regs(
+                let shape = ComposeHeldShape::fit_for_barriers(
                     hw,
                     lines_per_row,
                     units,
@@ -582,6 +586,7 @@ pub(crate) fn prepare_setting(
                     held_regs_per_elem,
                     max_items,
                     total_outer_words,
+                    barrier_count,
                 )
                 .ok_or(Decline::Unserved {
                     why: "row exceeds HeldRow per-unit line or register budget",
@@ -619,7 +624,7 @@ pub(crate) fn prepare_setting(
                 });
             }
             let mode = if setting.is_held() {
-                let shape = ComposeHeldShape::fit_for_regs(
+                let shape = ComposeHeldShape::fit_for_barriers(
                     hw,
                     lines_per_row,
                     lanes,
@@ -628,6 +633,7 @@ pub(crate) fn prepare_setting(
                     held_regs_per_elem,
                     max_items,
                     total_outer_words,
+                    barrier_count,
                 )
                 .ok_or(Decline::Unserved {
                     why: "row exceeds HeldRow per-unit line or register budget",
@@ -674,7 +680,7 @@ pub(crate) fn prepare_setting(
                 });
             }
             let mode = if setting.is_held() {
-                let shape = ComposeHeldShape::fit_for_regs(
+                let shape = ComposeHeldShape::fit_for_barriers(
                     hw,
                     lines_per_row,
                     planes * lanes,
@@ -683,6 +689,7 @@ pub(crate) fn prepare_setting(
                     held_regs_per_elem,
                     max_items,
                     total_outer_words,
+                    barrier_count,
                 )
                 .ok_or(Decline::Unserved {
                     why: "row exceeds HeldRow per-unit line or register budget",

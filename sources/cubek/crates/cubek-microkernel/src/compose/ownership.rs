@@ -196,6 +196,43 @@ fn held_pass_barrier<Acc: Numeric, N: Size, P: ComposeProgram>(
         acc0
     } else if comptime!(n_lines <= 3) {
         let mut acc0 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
+        #[unroll]
+        for i in 0..n_lines {
+            let line = unit + i * units;
+            let run = if comptime!(shape.exact_multiple) {
+                row_active
+            } else {
+                row_active && line < lines_per_row
+            };
+            if run {
+                let mut inputs = Sequence::<Vector<Acc, N>>::new();
+                P::eval_barrier_held::<Acc, N>(
+                    arg,
+                    row,
+                    line,
+                    held.get_mut(i),
+                    outer_words,
+                    &mut inputs,
+                    barrier,
+                );
+                #[unroll]
+                for m in 0..m_items {
+                    let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
+                    let monoid = comptime!(op.monoid());
+                    let mapped = read_mapped::<Acc, N>(*inputs.index(m), comptime!(op.read_map()));
+                    let v = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
+                    if comptime!(i == 0) {
+                        *acc0.index_mut(m) = v;
+                    } else {
+                        let cur = *acc0.index(m);
+                        *acc0.index_mut(m) = monoid.combine::<Acc>(cur, v);
+                    }
+                }
+            }
+        }
+        acc0
+    } else if comptime!(n_lines <= 7) {
+        let mut acc0 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
         let mut acc1 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
         #[unroll]
         for i in 0..n_lines {
@@ -226,9 +263,12 @@ fn held_pass_barrier<Acc: Numeric, N: Size, P: ComposeProgram>(
                         *acc0.index_mut(m) = v;
                     } else if comptime!(i == 1) {
                         *acc1.index_mut(m) = v;
-                    } else {
+                    } else if comptime!(i % 2 == 0) {
                         let cur = *acc0.index(m);
                         *acc0.index_mut(m) = monoid.combine::<Acc>(cur, v);
+                    } else {
+                        let cur = *acc1.index(m);
+                        *acc1.index_mut(m) = monoid.combine::<Acc>(cur, v);
                     }
                 }
             }
@@ -367,6 +407,62 @@ fn held_pass_barrier_active<Acc: Numeric, N: Size, P: ComposeProgram>(
         acc0
     } else if comptime!(n_lines <= 3) {
         let mut acc0 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
+        #[unroll]
+        for i in 0..n_lines {
+            let line = unit + i * units;
+            if comptime!(shape.exact_multiple) {
+                let mut inputs = Sequence::<Vector<Acc, N>>::new();
+                P::eval_barrier_held::<Acc, N>(
+                    arg,
+                    row,
+                    line,
+                    held.get_mut(i),
+                    outer_words,
+                    &mut inputs,
+                    barrier,
+                );
+                #[unroll]
+                for m in 0..m_items {
+                    let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
+                    let monoid = comptime!(op.monoid());
+                    let mapped = read_mapped::<Acc, N>(*inputs.index(m), comptime!(op.read_map()));
+                    let v = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
+                    if comptime!(i == 0) {
+                        *acc0.index_mut(m) = v;
+                    } else {
+                        let cur = *acc0.index(m);
+                        *acc0.index_mut(m) = monoid.combine::<Acc>(cur, v);
+                    }
+                }
+            } else if line < lines_per_row {
+                let mut inputs = Sequence::<Vector<Acc, N>>::new();
+                P::eval_barrier_held::<Acc, N>(
+                    arg,
+                    row,
+                    line,
+                    held.get_mut(i),
+                    outer_words,
+                    &mut inputs,
+                    barrier,
+                );
+                #[unroll]
+                for m in 0..m_items {
+                    let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
+                    let monoid = comptime!(op.monoid());
+                    let mapped = read_mapped::<Acc, N>(*inputs.index(m), comptime!(op.read_map()));
+                    let v = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
+                    if comptime!(i == 0) {
+                        *acc0.index_mut(m) = v;
+                    } else {
+                        let cur = *acc0.index(m);
+                        *acc0.index_mut(m) = monoid.combine::<Acc>(cur, v);
+                    }
+                }
+            }
+        }
+        acc0
+    } else if comptime!(n_lines <= 7) {
+        let mut acc0 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
         let mut acc1 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
         #[unroll]
         for i in 0..n_lines {
@@ -392,9 +488,12 @@ fn held_pass_barrier_active<Acc: Numeric, N: Size, P: ComposeProgram>(
                         *acc0.index_mut(m) = v;
                     } else if comptime!(i == 1) {
                         *acc1.index_mut(m) = v;
-                    } else {
+                    } else if comptime!(i % 2 == 0) {
                         let cur = *acc0.index(m);
                         *acc0.index_mut(m) = monoid.combine::<Acc>(cur, v);
+                    } else {
+                        let cur = *acc1.index(m);
+                        *acc1.index_mut(m) = monoid.combine::<Acc>(cur, v);
                     }
                 }
             } else if line < lines_per_row {
@@ -418,9 +517,12 @@ fn held_pass_barrier_active<Acc: Numeric, N: Size, P: ComposeProgram>(
                         *acc0.index_mut(m) = v;
                     } else if comptime!(i == 1) {
                         *acc1.index_mut(m) = v;
-                    } else {
+                    } else if comptime!(i % 2 == 0) {
                         let cur = *acc0.index(m);
                         *acc0.index_mut(m) = monoid.combine::<Acc>(cur, v);
+                    } else {
+                        let cur = *acc1.index(m);
+                        *acc1.index_mut(m) = monoid.combine::<Acc>(cur, v);
                     }
                 }
             }

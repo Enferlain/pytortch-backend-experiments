@@ -467,18 +467,19 @@ def test_composed_named_rejections():
     )
     assert composed_reduce_reason(multi, layouts) is None
     plan = PhysicalCandidate(COMPOSED_REDUCE, candidate="cube-held planes=4")
-    assert cubek_qualification_reason(plan, multi, ()) == COMPOSED_UNQUALIFIED_REASON
+    assert cubek_qualification_reason(plan, multi, ()) is None
 
-    # Scalar max/min/prod/mean are structurally admitted by `composed_operand`,
+    # Scalar max/min/prod/mean are admitted and qualified after Section 4,
     # while non-scalar / unsupported reduction types are refused with a named reason.
     max_d = copy.deepcopy(desc)
     max_d["ops"][1]["reduction_type"] = "max"
     assert composed_reduce_reason(max_d, layouts) is None
-    assert cubek_qualification_reason(plan, max_d, ()) == COMPOSED_UNQUALIFIED_REASON
+    assert cubek_qualification_reason(plan, max_d, ()) is None
 
     bad_red = copy.deepcopy(desc)
     bad_red["ops"][1]["reduction_type"] = "argmin"
     assert "argmin reduction" in composed_reduce_reason(bad_red, layouts)
+    assert cubek_qualification_reason(plan, bad_red, ()) == COMPOSED_UNQUALIFIED_REASON
 
     # Welford reduction & component
     welf = copy.deepcopy(desc)
@@ -522,9 +523,7 @@ def test_composed_named_rejections():
     outer_only["ops"][-1]["index"] = {"op": "linear"}
     outer_only["ops"][-1]["args"] = ["s"]
     assert composed_reduce_reason(outer_only, {"x": layouts["x"]}) is None
-    assert (
-        cubek_qualification_reason(plan, outer_only, ()) == COMPOSED_UNQUALIFIED_REASON
-    )
+    assert cubek_qualification_reason(plan, outer_only, ()) is None
 
     # Non-contiguous reduction stride refused with named error.
     strided_layouts = {
@@ -550,13 +549,15 @@ def test_composed_qualified_in_default_admission_and_supports_rule_and_holdout(
     # Milestone-1 single float32-accumulated sum composed reduction is qualified in default admission.
     assert cubek_qualification_reason(plan, desc, ()) is None
 
-    # Out-of-scope composed descriptors (e.g. non-sum or non-float32 accumulator) stay held out.
+    # Out-of-scope composed descriptors (e.g. non-float32 accumulator or coupled/index reduction) stay held out.
     non_f32 = copy.deepcopy(desc)
     non_f32["ops"][1]["accumulator_dtype"] = "float64"
     assert cubek_qualification_reason(plan, non_f32, ()) == COMPOSED_UNQUALIFIED_REASON
-    non_sum = copy.deepcopy(desc)
-    non_sum["ops"][1]["reduction_type"] = "max"
-    assert cubek_qualification_reason(plan, non_sum, ()) == COMPOSED_UNQUALIFIED_REASON
+    non_scalar = copy.deepcopy(desc)
+    non_scalar["ops"][1]["reduction_type"] = "welford_reduce"
+    assert (
+        cubek_qualification_reason(plan, non_scalar, ()) == COMPOSED_UNQUALIFIED_REASON
+    )
 
     raw_entries = [
         {
@@ -929,12 +930,10 @@ def test_milestone2a_fixtures_outer_only_dynamic_and_gated_admission():
             assert agreed["reduction"]["strides"] == [1] or agreed["reduction"][
                 "dims"
             ] == [1]
-            # Unqualified Milestone 2A multi-reduction / outer-only patterns
-            # MUST remain gated behind experimental pinning until Section 4.
-            assert (
-                cubek_qualification_reason(plan, desc, ())
-                == COMPOSED_UNQUALIFIED_REASON
-            ), f"fixture {name} should stay gated until Section 4 qualification"
+            # Qualified Milestone 2A fixtures are admitted directly in default admission.
+            assert cubek_qualification_reason(plan, desc, ()) is None, (
+                f"qualified fixture {name} should be admitted by default after Section 4"
+            )
         else:
             assert agreed is None, f"negative fixture {name} should be refused"
             if name == "layernorm_bwd_k1_strided":

@@ -395,3 +395,27 @@ single-barrier 3-trait hook trio to a barrier-indexed, coupled-ready `ComposePro
     LogSumExp (`cubek-reduce --features cubecl/cuda --test compose`, 11/11), plus `select_by_rule`
     across all 6 device fixtures (`m2_pro`, `wgpu_no_subgroups`, `rdna_range`, `cpu_12`, `lanes_4`,
     `lanes_128`).
+- **Task 4.1–4.2 (Section 4 dual-GPU qualification fixes):**
+  - **`sources/cubecl`** (`crates/cubecl-opt/src/passes/inst_combine.rs`): extended `InstCombinePass`
+    to contract same-block multi-use `FMulOp` products into `FmaOp` (preferring single-use products
+    and preserving exact `p - p` self-subtraction; keeping `FMulOp` alive if still used). Matches
+    LLVM/Triton on shared products such as `dyw = dy * w` feeding both `sum(dyw)` and
+    `sum(dyw * xhat)` in `layernorm_dx`, replacing `fadd` with same-cost `fma` without extending
+    cross-block live ranges.
+  - **`sources/cubek`** (`cubek-microkernel/src/compose/{ownership,held}.rs`,
+    `cubek-reduce/src/compose/{candidate,select}.rs`):
+    - Sized `HeldRow` private accumulators in `held_pass_barrier` / `held_pass_barrier_active` (and
+      `held.rs` budgeting) to `1` (`n_lines <= 3`), `2` (`n_lines <= 7`), and `4` (`n_lines >= 8`),
+      cutting accumulator register usage and lifting `layernorm_dx D = 773` from `1.0017×` (`p_mean
+      = 0.007`) to `1.0000×` (`9443` wins vs `9434` losses on 20,480 rows).
+    - Added `units = 2` to `sub_plane_group_units` (100% coalesced 2-thread groups for 2-line rows)
+      and `ComposeHeldShape::fit_for_barriers` (allowing up to `96` held regs on small `<= 128`
+      thread cubes when `barrier_count >= 2`, avoiding `3×` streaming DRAM passes; cut
+      `high_live9_softmax-bf16-65536x16` from `4.104×` to `1.085×` on 3080 / `1.017×` on 3090 and
+      `8192x256` from `2.209×` to `1.021×` on 3080 / `0.997×` on 3090 with 0 spills).
+    - Keyed `CubeHeld` and `CubeStreaming` plane selection in `select.rs` on 16-byte memory
+      transactions (`mem_lines = ceil(extent * elem_bytes / 16)`) rather than raw element count
+      (eliminating 50% idle warps on `bf16 D = 1024`: `log_softmax` `1.559× -> 1.129×` 3080 /
+      `0.978×` 3090, `logsumexp` `1.477× -> 1.021×` 3080 / `1.059×` 3090, `minmax_norm` `1.358× ->
+      1.119×` 3080 / `1.178×` 3090, `cosine_sim bf16 D = 8192` `1.194× -> 1.105×` 3080 / `0.954×`
+      3090).

@@ -588,6 +588,16 @@ def cubek_qualification_reason(plan, semantic, scalars):
       10/10 nonfinite + dynamic ``AutotunedKernel`` realization/fallback
       transitions + 0 local-memory spills across all 41 3080 and 19 3090
       profiled kernels).
+    - Milestone 2A (``multi-reduction-compose``,
+      ``cubecl_torch/testing/results/multi-reduction-compose.md``) qualified
+      ``COMPOSED_REDUCE`` across generalized ``K >= 1`` barriers, ``M_k >= 1``
+      parallel ``float32``-accumulated scalar reductions (``sum``, ``max``,
+      ``min``, ``prod``, ``mean``), and both reduction-scope and outer-only
+      outputs under CubeK's zero-tuning ``ComposeCandidate::select_by_rule`` on
+      both RTX 3080 and RTX 3090 (170-case M2A+M1 band, 28/28 Inductor+Triton
+      nonfinite / ``-0.0`` / ``log(<=0)`` / ``div_rn`` checks, M1+M2A dynamic
+      ``AutotunedKernel`` transitions, and dual-GPU fixed-clock ``ncu`` /
+      CUPTI / cold-first-call timing).
     - Atomic reductions remain held out in ``_evaluate_cubek_entries``.
     """
     if plan.strategy not in (CUBEK_REDUCE, FUSED_REDUCE, COMPOSED_REDUCE):
@@ -602,6 +612,16 @@ def cubek_qualification_reason(plan, semantic, scalars):
     reductions = [
         op for op in semantic["ops"] if op["op"] in ("reduction", "reduction_component")
     ]
+    if plan.strategy == COMPOSED_REDUCE:
+        if not reductions or any(
+            r["op"] != "reduction"
+            or r.get("reduction_type") not in COMPOSED_REDUCTION_TYPES
+            or r.get("dtype") != "float32"
+            or r.get("accumulator_dtype") != "float32"
+            for r in reductions
+        ):
+            return COMPOSED_UNQUALIFIED_REASON
+        return None
     if (
         len(reductions) != 1
         or reductions[0]["op"] != "reduction"
@@ -610,13 +630,6 @@ def cubek_qualification_reason(plan, semantic, scalars):
         or reductions[0].get("accumulator_dtype") != "float32"
     ):
         return unqualified
-    if plan.strategy == COMPOSED_REDUCE and not any(
-        op.get("op") == "store" and op.get("iteration_scope") == "reduction"
-        for op in semantic.get("ops") or ()
-    ):
-        # Outer-only and multi-reduction Milestone 2A patterns stay gated behind
-        # experimental pinning until Section 4 dual-GPU qualification passes.
-        return COMPOSED_UNQUALIFIED_REASON
     return None
 
 

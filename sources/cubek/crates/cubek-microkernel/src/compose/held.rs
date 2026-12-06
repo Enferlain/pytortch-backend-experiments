@@ -27,17 +27,33 @@ impl ComposeHeldShape {
     /// capped at 255/thread — e.g. `128` regs/thread at 512 units/cube -> `<= 32` held regs).
     pub const MAX_HELD_REGISTERS: u32 = 64;
 
-    /// Per-unit held register budget given the cube's total thread count (`units_per_cube`).
-    pub fn max_held_registers_for_cube(units_per_cube: usize) -> u32 {
+    /// Per-unit held register budget given the cube's total thread count (`units_per_cube`) and
+    /// barrier count (`barrier_count`).
+    ///
+    /// Multi-barrier compositions (`barrier_count >= 2`) pay `barrier_count + 1 >= 3` full global
+    /// memory read passes when forced into `Streaming`, so on small cubes (`<= 128` units/cube,
+    /// where the hardware register ceiling is 255/thread) allowing up to 96 held registers keeps
+    /// high-live multi-barrier bodies single-pass with zero local spills.
+    pub fn max_held_registers_for_cube_and_barriers(
+        units_per_cube: usize,
+        barrier_count: usize,
+    ) -> u32 {
         if units_per_cube >= 1024 {
             16
         } else if units_per_cube >= 512 {
             32
         } else if units_per_cube >= 256 {
             48
+        } else if barrier_count >= 2 {
+            96
         } else {
             Self::MAX_HELD_REGISTERS
         }
+    }
+
+    /// Per-unit held register budget given the cube's total thread count (`units_per_cube`).
+    pub fn max_held_registers_for_cube(units_per_cube: usize) -> u32 {
+        Self::max_held_registers_for_cube_and_barriers(units_per_cube, 1)
     }
 
     /// Constructs a [`ComposeHeldShape`] for `lines_per_row` lines shared by `units` units,
@@ -62,6 +78,47 @@ impl ComposeHeldShape {
         )
     }
 
+    /// Like [`Self::fit_for_regs`], also taking `barrier_count` so multi-barrier compositions
+    /// (`barrier_count >= 2`) can use the relaxed small-cube held-register ceiling before paying
+    /// `K + 1 >= 3` streaming DRAM passes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fit_for_barriers(
+        hw: &Hardware,
+        lines_per_row: usize,
+        units: usize,
+        units_per_cube: usize,
+        vector_width: usize,
+        held_regs_per_elem: usize,
+        max_items_per_barrier: usize,
+        total_outer_live_words: usize,
+        barrier_count: usize,
+    ) -> Option<Self> {
+        if lines_per_row == 0 || units == 0 {
+            return None;
+        }
+        let lines_per_unit = lines_per_row.div_ceil(units);
+        if lines_per_unit > Self::MAX_LINES_PER_UNIT {
+            return None;
+        }
+        let shape = Self {
+            lines_per_unit,
+            units,
+            exact_multiple: lines_per_row.is_multiple_of(units),
+        };
+        if !shape.fits_registers_for_barriers(
+            hw,
+            units_per_cube,
+            vector_width,
+            held_regs_per_elem,
+            max_items_per_barrier,
+            total_outer_live_words,
+            barrier_count,
+        ) {
+            return None;
+        }
+        Some(shape)
+    }
+
     /// Like [`Self::fit_for_compose`], taking an explicit per-element 32-bit register count
     /// (`held_regs_per_elem`, e.g. from [`RetentionSummary::held_regs_per_elem`]) so heterogeneous
     /// held slot lists (`[bf16, f32]`, `[bf16, bf16]`, etc.) are budgeted accurately.
@@ -76,29 +133,17 @@ impl ComposeHeldShape {
         max_items_per_barrier: usize,
         total_outer_live_words: usize,
     ) -> Option<Self> {
-        if lines_per_row == 0 || units == 0 {
-            return None;
-        }
-        let lines_per_unit = lines_per_row.div_ceil(units);
-        if lines_per_unit > Self::MAX_LINES_PER_UNIT {
-            return None;
-        }
-        let shape = Self {
-            lines_per_unit,
-            units,
-            exact_multiple: lines_per_row.is_multiple_of(units),
-        };
-        if !shape.fits_registers_for_regs(
+        Self::fit_for_barriers(
             hw,
+            lines_per_row,
+            units,
             units_per_cube,
             vector_width,
             held_regs_per_elem,
             max_items_per_barrier,
             total_outer_live_words,
-        ) {
-            return None;
-        }
-        Some(shape)
+            1,
+        )
     }
 
     /// Like [`Self::fit_with_storage`], also accounting for extra accumulator registers when
@@ -186,9 +231,9 @@ impl ComposeHeldShape {
         self.fits_registers_with_storage(hw, self.units, vector_width, live_bytes_per_elem, 4)
     }
 
-    /// Whether `held_regs_per_elem` held slots plus parallel-accumulator and outer-broadcast
-    /// overhead fit within the conservative non-spilling register budget.
-    pub fn fits_registers_for_regs(
+    /// Like [`Self::fits_registers_for_regs`], also taking `barrier_count`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fits_registers_for_barriers(
         &self,
         hw: &Hardware,
         units_per_cube: usize,
@@ -196,6 +241,7 @@ impl ComposeHeldShape {
         held_regs_per_elem: usize,
         max_items_per_barrier: usize,
         total_outer_live_words: usize,
+        barrier_count: usize,
     ) -> bool {
         let held = u32::try_from(
             self.lines_per_unit
@@ -203,17 +249,19 @@ impl ComposeHeldShape {
                 .saturating_mul(held_regs_per_elem),
         )
         .unwrap_or(u32::MAX);
-        let accs_per_item = if self.lines_per_unit <= 1 {
+        let accs_per_item = if self.lines_per_unit <= 3 {
             1u32
-        } else if self.lines_per_unit <= 3 {
+        } else if self.lines_per_unit <= 7 {
             2u32
         } else {
             4u32
         };
-        let extra_acc = max_items_per_barrier.saturating_sub(1) as u32 * accs_per_item;
+        let extra_acc =
+            (max_items_per_barrier.saturating_sub(1) as u32).saturating_mul(accs_per_item);
         let extra_outer = total_outer_live_words.saturating_sub(2) as u32;
         let total = held.saturating_add(extra_acc).saturating_add(extra_outer);
-        let cube_cap = Self::max_held_registers_for_cube(units_per_cube);
+        let cube_cap =
+            Self::max_held_registers_for_cube_and_barriers(units_per_cube, barrier_count);
         let hw_cap = match hw.properties.hardware.vector_register_count {
             Some(vregs) => {
                 // On targets that explicitly state a small vector register file (e.g. CPUs),
@@ -225,6 +273,28 @@ impl ComposeHeldShape {
             None => cube_cap,
         };
         total <= hw_cap
+    }
+
+    /// Whether `held_regs_per_elem` held slots plus parallel-accumulator and outer-broadcast
+    /// overhead fit within the conservative non-spilling register budget.
+    pub fn fits_registers_for_regs(
+        &self,
+        hw: &Hardware,
+        units_per_cube: usize,
+        vector_width: usize,
+        held_regs_per_elem: usize,
+        max_items_per_barrier: usize,
+        total_outer_live_words: usize,
+    ) -> bool {
+        self.fits_registers_for_barriers(
+            hw,
+            units_per_cube,
+            vector_width,
+            held_regs_per_elem,
+            max_items_per_barrier,
+            total_outer_live_words,
+            1,
+        )
     }
 
     /// Whether the held live slots plus parallel-accumulator and outer-broadcast overhead fit

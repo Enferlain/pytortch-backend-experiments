@@ -209,6 +209,188 @@ def _high_live9_fp64(x, t1, t2, t3, t4, t5, t6, t7, t8):
     return (out,)
 
 
+def _softmax_fwd(x):
+    return torch.nn.functional.softmax(x, dim=-1)
+
+
+def _softmax_fwd_fp64(x):
+    return (torch.nn.functional.softmax(x.double(), dim=-1),)
+
+
+def _log_softmax_fwd(x):
+    return torch.nn.functional.log_softmax(x, dim=-1)
+
+
+def _log_softmax_fwd_fp64(x):
+    return (torch.nn.functional.log_softmax(x.double(), dim=-1),)
+
+
+def _logsumexp(x):
+    return torch.logsumexp(x, dim=-1)
+
+
+def _logsumexp_fp64(x):
+    return (torch.logsumexp(x.double(), dim=-1),)
+
+
+def _layernorm_fwd(x, w, b):
+    return torch.nn.functional.layer_norm(x, (x.shape[-1],), w, b, 1e-5)
+
+
+def _layernorm_fwd_fp64(x, w, b):
+    return (
+        torch.nn.functional.layer_norm(
+            x.double(), (x.shape[-1],), w.double(), b.double(), 1e-5
+        ),
+    )
+
+
+def _layernorm_dx(x, dy, w, mean, rstd):
+    xf = x.float()
+    xhat = (xf - mean.float()) * rstd.float()
+    dyw = dy.float() * w.float()
+    c1 = dyw.mean(dim=-1, keepdim=True)
+    c2 = (dyw * xhat).mean(dim=-1, keepdim=True)
+    return (rstd.float() * (dyw - c1 - xhat * c2)).to(x.dtype)
+
+
+def _layernorm_dx_fp64(x, dy, w, mean, rstd):
+    xd = x.double()
+    xhat = (xd - mean.double()) * rstd.double()
+    dyw = dy.double() * w.double()
+    c1 = dyw.mean(dim=-1, keepdim=True)
+    c2 = (dyw * xhat).mean(dim=-1, keepdim=True)
+    return (rstd.double() * (dyw - c1 - xhat * c2),)
+
+
+def _minmax_norm(x):
+    xf = x.float()
+    lo = xf.amin(-1, keepdim=True)
+    hi = xf.amax(-1, keepdim=True)
+    return ((xf - lo) / (hi - lo + 1e-5)).to(x.dtype)
+
+
+def _minmax_norm_fp64(x):
+    xd = x.double()
+    lo = xd.amin(-1, keepdim=True)
+    hi = xd.amax(-1, keepdim=True)
+    return ((xd - lo) / (hi - lo + 1e-5),)
+
+
+def _two_sum_stats(x):
+    xf = x.float()
+    return xf.sum(-1), (xf * xf).sum(-1)
+
+
+def _two_sum_stats_fp64(x):
+    xd = x.double()
+    return xd.sum(-1), (xd * xd).sum(-1)
+
+
+def _dual_norm(a, b):
+    af, bf = a.float(), b.float()
+    return (
+        af * torch.rsqrt((af * af).sum(-1, keepdim=True) + 1e-5)
+        + bf * torch.rsqrt((bf * bf).sum(-1, keepdim=True) + 1e-5)
+    ).to(a.dtype)
+
+
+def _dual_norm_fp64(a, b):
+    ad, bd = a.double(), b.double()
+    return (
+        ad * torch.rsqrt((ad * ad).sum(-1, keepdim=True) + 1e-5)
+        + bd * torch.rsqrt((bd * bd).sum(-1, keepdim=True) + 1e-5),
+    )
+
+
+def _two_pass_zscore(x):
+    xf = x.float()
+    mu = xf.mean(-1, keepdim=True)
+    d = xf - mu
+    return (d * torch.rsqrt((d * d).mean(-1, keepdim=True) + 1e-5)).to(x.dtype)
+
+
+def _two_pass_zscore_fp64(x):
+    xd = x.double()
+    mu = xd.mean(-1, keepdim=True)
+    d = xd - mu
+    return (d * torch.rsqrt((d * d).mean(-1, keepdim=True) + 1e-5),)
+
+
+def _cosine_sim(a, b):
+    return torch.nn.functional.cosine_similarity(a, b, dim=-1)
+
+
+def _cosine_sim_fp64(a, b):
+    return (torch.nn.functional.cosine_similarity(a.double(), b.double(), dim=-1),)
+
+
+def _var_mean(x):
+    return torch.var_mean(x, dim=-1, correction=0)
+
+
+def _var_mean_fp64(x):
+    xd = x.double()
+    mean = xd.mean(-1)
+    diff = xd - mean.unsqueeze(-1)
+    var = (diff * diff).mean(-1)
+    return var, mean
+
+
+def _high_live_softmax(x, a, b, c):
+    xf, af, bf, cf = x.float(), a.float(), b.float(), c.float()
+    s = torch.nn.functional.softmax(xf + af * 0.5 + bf * 0.25 + cf * 0.125, dim=-1)
+    return (s * (xf * 0.5 + af * 0.25 - bf * 0.125 + cf * 0.0625)).to(x.dtype)
+
+
+def _high_live_softmax_fp64(x, a, b, c):
+    xd, ad, bd, cd = x.double(), a.double(), b.double(), c.double()
+    s = torch.nn.functional.softmax(xd + ad * 0.5 + bd * 0.25 + cd * 0.125, dim=-1)
+    return (s * (xd * 0.5 + ad * 0.25 - bd * 0.125 + cd * 0.0625),)
+
+
+def _high_live9_softmax(x, t1, t2, t3, t4, t5, t6, t7, t8):
+    xs = [t.float() for t in (x, t1, t2, t3, t4, t5, t6, t7, t8)]
+    s = torch.nn.functional.softmax(sum(xs), dim=-1)
+    out = s * (
+        xs[0]
+        + xs[1] * 0.9
+        + xs[2] * 0.8
+        + xs[3] * 0.7
+        + xs[4] * 0.6
+        + xs[5] * 0.5
+        + xs[6] * 0.4
+        + xs[7] * 0.3
+        + xs[8] * 0.2
+    )
+    return out.to(x.dtype)
+
+
+def _high_live9_softmax_fp64(x, t1, t2, t3, t4, t5, t6, t7, t8):
+    xs = [t.double() for t in (x, t1, t2, t3, t4, t5, t6, t7, t8)]
+    s = torch.nn.functional.softmax(sum(xs), dim=-1)
+    out = s * (
+        xs[0]
+        + xs[1] * 0.9
+        + xs[2] * 0.8
+        + xs[3] * 0.7
+        + xs[4] * 0.6
+        + xs[5] * 0.5
+        + xs[6] * 0.4
+        + xs[7] * 0.3
+        + xs[8] * 0.2
+    )
+    return (out,)
+
+
+def _log_sum_outer(x):
+    return torch.log(x.float().sum(-1))
+
+
+def _log_sum_outer_fp64(x):
+    return (torch.log(x.double().sum(-1)),)
+
+
 WORKLOAD_FUNCS = {
     "rmsnorm_fwd": (_rmsnorm_fwd, _rmsnorm_fwd_fp64, ("y",)),
     "rmsnorm_dx": (_rmsnorm_dx, _rmsnorm_dx_fp64, ("dx",)),
@@ -219,11 +401,33 @@ WORKLOAD_FUNCS = {
     "mixed_dtype": (_mixed_dtype, _mixed_dtype_fp64, ("y",)),
     "high_live_norm": (_high_live_norm, _high_live_norm_fp64, ("y",)),
     "high_live9": (_high_live9, _high_live9_fp64, ("y",)),
+    # Milestone 2A multi-reduction workloads
+    "softmax_fwd": (_softmax_fwd, _softmax_fwd_fp64, ("y",)),
+    "log_softmax_fwd": (_log_softmax_fwd, _log_softmax_fwd_fp64, ("y",)),
+    "logsumexp": (_logsumexp, _logsumexp_fp64, ("y",)),
+    "layernorm_fwd": (_layernorm_fwd, _layernorm_fwd_fp64, ("y",)),
+    "layernorm_dx": (_layernorm_dx, _layernorm_dx_fp64, ("dx",)),
+    "minmax_norm": (_minmax_norm, _minmax_norm_fp64, ("y",)),
+    "two_sum_stats": (_two_sum_stats, _two_sum_stats_fp64, ("sum_x", "sum_x2")),
+    "dual_norm": (_dual_norm, _dual_norm_fp64, ("y",)),
+    "two_pass_zscore": (_two_pass_zscore, _two_pass_zscore_fp64, ("y",)),
+    "cosine_sim": (_cosine_sim, _cosine_sim_fp64, ("y",)),
+    "var_mean": (_var_mean, _var_mean_fp64, ("var", "mean")),
+    "high_live_softmax": (_high_live_softmax, _high_live_softmax_fp64, ("y",)),
+    "high_live9_softmax": (_high_live9_softmax, _high_live9_softmax_fp64, ("y",)),
+    "log_sum_outer": (_log_sum_outer, _log_sum_outer_fp64, ("y",)),
 }
 
 
-def qualification_cases():
-    """Returns the complete Section 4 composed-reduction qualification matrix."""
+def qualification_cases(suite="all"):
+    """Returns the Section 4 composed-reduction qualification matrix.
+
+    ``suite`` selects:
+    - ``"m1"``: Milestone 1 single-reduction cases (76 cases).
+    - ``"m2a"``: Milestone 2A multi-reduction cases plus core Milestone 1 reference
+      workloads.
+    - ``"all"``: All Milestone 1 + Milestone 2A cases.
+    """
     cases = []
 
     def add(
@@ -235,6 +439,8 @@ def qualification_cases():
         sweep=False,
         timing=False,
         dynamic=False,
+        milestone="m1",
+        m1_ref=False,
     ):
         rows, cols = shape
         name = f"{kind}-{dtype}-{rows}x{cols}-{dist}"
@@ -250,6 +456,8 @@ def qualification_cases():
                 "sweep": sweep,
                 "timing": timing,
                 "dynamic": dynamic,
+                "milestone": milestone,
+                "m1_ref": m1_ref,
             }
         )
 
@@ -365,7 +573,161 @@ def qualification_cases():
     add("high_live9", "bfloat16", (16384, 128), timing=True)
     add("high_live9", "bfloat16", (8192, 256), timing=True)
 
-    return cases
+    # Mark core Milestone 1 reference workloads for matched inclusion in M2A suites.
+    m1_ref_names = {
+        "rmsnorm_fwd-float32-65536x8-normal",
+        "rmsnorm_fwd-float32-2048x1024-normal",
+        "rmsnorm_fwd-float32-2048x4096-normal",
+        "rmsnorm_fwd-bfloat16-2048x4096-normal",
+        "rmsnorm_fwd-float32-256x16384-normal",
+        "rmsnorm_dx-bfloat16-2048x4096-normal",
+        "row_center-float32-2048x4096-offset",
+        "high_live_norm-float32-2048x4096-normal",
+        "high_live9-bfloat16-32768x32-normal",
+    }
+    for c in cases:
+        if c["name"] in m1_ref_names:
+            c["m1_ref"] = True
+
+    # -----------------------------------------------------------------------
+    # 5. Milestone 2A multi-reduction workloads
+    # -----------------------------------------------------------------------
+    def add_m2a(kind, dtype, shape, *, dist="normal", sweep=False, timing=False):
+        add(
+            kind,
+            dtype,
+            shape,
+            dist=dist,
+            sweep=sweep,
+            timing=timing,
+            milestone="m2a",
+        )
+
+    # 5a. Dependent max -> sum: softmax_fwd (f32/bf16/f16, short/medium/long/offset)
+    add_m2a("softmax_fwd", "float32", (65536, 8), timing=True)  # UnitHeld
+    add_m2a("softmax_fwd", "float32", (65536, 16), timing=True)  # CubeGroupsHeld
+    add_m2a("softmax_fwd", "float32", (4096, 37), sweep=True, timing=True)
+    add_m2a("softmax_fwd", "float32", (4096, 64), timing=True)
+    add_m2a("softmax_fwd", "float32", (2048, 773), timing=True)
+    add_m2a("softmax_fwd", "float32", (2048, 1024), timing=True)
+    add_m2a("softmax_fwd", "float32", (2048, 4096), sweep=True, timing=True)
+    add_m2a("softmax_fwd", "float32", (2048, 4096), dist="offset", timing=True)
+    add_m2a("softmax_fwd", "float32", (512, 8192), timing=True)
+    add_m2a("softmax_fwd", "float32", (256, 16384), sweep=True, timing=True)
+    add_m2a("softmax_fwd", "bfloat16", (65536, 32), timing=True)
+    add_m2a("softmax_fwd", "bfloat16", (2048, 773), sweep=True, timing=True)
+    add_m2a("softmax_fwd", "bfloat16", (2048, 1024), timing=True)
+    add_m2a("softmax_fwd", "bfloat16", (2048, 4096), timing=True)
+    add_m2a("softmax_fwd", "bfloat16", (512, 8192), sweep=True, timing=True)
+    add_m2a("softmax_fwd", "bfloat16", (256, 16384), timing=True)
+    add_m2a("softmax_fwd", "float16", (2048, 1024))
+    add_m2a("softmax_fwd", "float16", (2048, 4096), timing=True)
+    add_m2a("softmax_fwd", "float16", (256, 16384))
+
+    # 5b. Dependent max -> sum + log: log_softmax_fwd
+    add_m2a("log_softmax_fwd", "float32", (4096, 64), timing=True)
+    add_m2a("log_softmax_fwd", "float32", (2048, 773), sweep=True, timing=True)
+    add_m2a("log_softmax_fwd", "float32", (2048, 4096), timing=True)
+    add_m2a("log_softmax_fwd", "float32", (256, 16384), sweep=True, timing=True)
+    add_m2a("log_softmax_fwd", "bfloat16", (2048, 1024), timing=True)
+    add_m2a("log_softmax_fwd", "bfloat16", (2048, 4096), timing=True)
+    add_m2a("log_softmax_fwd", "float16", (2048, 4096))
+
+    # 5c. Dependent outer-only max -> sum + log: logsumexp
+    add_m2a("logsumexp", "float32", (65536, 16), timing=True)
+    add_m2a("logsumexp", "float32", (4096, 37), sweep=True)
+    add_m2a("logsumexp", "float32", (2048, 1024), timing=True)
+    add_m2a("logsumexp", "float32", (2048, 4096), sweep=True, timing=True)
+    add_m2a("logsumexp", "float32", (256, 16384), timing=True)
+    add_m2a("logsumexp", "bfloat16", (2048, 1024), timing=True)
+    add_m2a("logsumexp", "bfloat16", (512, 8192), timing=True)
+    add_m2a("logsumexp", "float16", (2048, 1024))
+
+    # 5d. Dependent sum -> div_rn -> sum (D <= 1024): layernorm_fwd
+    add_m2a("layernorm_fwd", "float32", (4096, 64), timing=True)
+    add_m2a("layernorm_fwd", "float32", (2048, 307), sweep=True, timing=True)
+    add_m2a("layernorm_fwd", "float32", (2048, 768), timing=True)
+    add_m2a("layernorm_fwd", "float32", (2048, 1024), sweep=True, timing=True)
+    add_m2a("layernorm_fwd", "float32", (2048, 1024), dist="offset", timing=True)
+    add_m2a("layernorm_fwd", "bfloat16", (2048, 307), timing=True)
+    add_m2a("layernorm_fwd", "bfloat16", (2048, 768), timing=True)
+    add_m2a("layernorm_fwd", "bfloat16", (2048, 1024), sweep=True, timing=True)
+    add_m2a("layernorm_fwd", "float16", (2048, 1024), timing=True)
+
+    # 5e. Independent M=2 parallel sums: layernorm_dx
+    add_m2a("layernorm_dx", "float32", (32768, 32), timing=True)
+    add_m2a("layernorm_dx", "float32", (2048, 773), sweep=True, timing=True)
+    add_m2a("layernorm_dx", "float32", (2048, 1024), timing=True)
+    add_m2a("layernorm_dx", "float32", (2048, 4096), timing=True)
+    add_m2a("layernorm_dx", "float32", (256, 16384), sweep=True, timing=True)
+    add_m2a("layernorm_dx", "bfloat16", (2048, 1024), timing=True)
+    add_m2a("layernorm_dx", "bfloat16", (2048, 4096), sweep=True, timing=True)
+    add_m2a("layernorm_dx", "bfloat16", (512, 8192), timing=True)
+    add_m2a("layernorm_dx", "bfloat16", (256, 16384), timing=True)
+    add_m2a("layernorm_dx", "float16", (2048, 4096))
+
+    # 5f. Independent min + max: minmax_norm
+    add_m2a("minmax_norm", "float32", (4096, 64), timing=True)
+    add_m2a("minmax_norm", "float32", (2048, 1024), sweep=True, timing=True)
+    add_m2a("minmax_norm", "float32", (2048, 4096), timing=True)
+    add_m2a("minmax_norm", "float32", (256, 16384), sweep=True, timing=True)
+    add_m2a("minmax_norm", "bfloat16", (2048, 1024), timing=True)
+    add_m2a("minmax_norm", "bfloat16", (2048, 4096), timing=True)
+
+    # 5g. Independent M=2 outer-only: two_sum_stats
+    add_m2a("two_sum_stats", "float32", (65536, 16), timing=True)
+    add_m2a("two_sum_stats", "float32", (2048, 1024), sweep=True, timing=True)
+    add_m2a("two_sum_stats", "float32", (2048, 4096), timing=True)
+    add_m2a("two_sum_stats", "float32", (256, 16384), timing=True)
+    add_m2a("two_sum_stats", "bfloat16", (2048, 1024), timing=True)
+
+    # 5h. Independent M=2 dual-input: dual_norm
+    add_m2a("dual_norm", "float32", (2048, 1024), sweep=True, timing=True)
+    add_m2a("dual_norm", "float32", (2048, 4096), timing=True)
+    add_m2a("dual_norm", "float32", (256, 16384), timing=True)
+    add_m2a("dual_norm", "bfloat16", (2048, 4096), timing=True)
+
+    # 5i. Dependent sum -> sum (arbitrary D): two_pass_zscore
+    add_m2a("two_pass_zscore", "float32", (4096, 64), timing=True)
+    add_m2a("two_pass_zscore", "float32", (2048, 773))
+    add_m2a("two_pass_zscore", "float32", (2048, 4096), sweep=True, timing=True)
+    add_m2a("two_pass_zscore", "float32", (2048, 4096), dist="offset", timing=True)
+    add_m2a("two_pass_zscore", "float32", (256, 16384), sweep=True, timing=True)
+    add_m2a("two_pass_zscore", "bfloat16", (2048, 4096), timing=True)
+
+    # 5j. Mixed parallel+dependent outer-only: cosine_sim
+    add_m2a("cosine_sim", "float32", (65536, 16), timing=True)
+    add_m2a("cosine_sim", "float32", (2048, 1024), sweep=True, timing=True)
+    add_m2a("cosine_sim", "float32", (2048, 4096), timing=True)
+    add_m2a("cosine_sim", "float32", (256, 16384), sweep=True, timing=True)
+    add_m2a("cosine_sim", "bfloat16", (2048, 1024), timing=True)
+    add_m2a("cosine_sim", "bfloat16", (512, 8192), timing=True)
+
+    # 5k. Dependent sum -> div_rn -> sum outer-only (D <= 1024): var_mean
+    add_m2a("var_mean", "float32", (4096, 64), timing=True)
+    add_m2a("var_mean", "float32", (2048, 307), sweep=True, timing=True)
+    add_m2a("var_mean", "float32", (2048, 1024), timing=True)
+    add_m2a("var_mean", "float32", (2048, 1024), dist="offset", timing=True)
+    add_m2a("var_mean", "bfloat16", (2048, 1024), timing=True)
+
+    # 5l. Unseen high-live multi-barrier & narrow-Streaming multi-barrier cases
+    add_m2a("high_live_softmax", "float32", (32768, 32), timing=True)
+    add_m2a("high_live_softmax", "float32", (16384, 128), timing=True)
+    add_m2a("high_live_softmax", "float32", (2048, 4096), timing=True)
+    add_m2a("high_live_softmax", "float32", (512, 8192), timing=True)
+    add_m2a("high_live_softmax", "bfloat16", (512, 8192), timing=True)
+    add_m2a("high_live9_softmax", "bfloat16", (65536, 16), timing=True)
+    add_m2a("high_live9_softmax", "bfloat16", (32768, 32), timing=True)
+    add_m2a("high_live9_softmax", "bfloat16", (16384, 128), timing=True)
+    add_m2a("high_live9_softmax", "bfloat16", (8192, 256), timing=True)
+
+    if suite == "m1":
+        return [c for c in cases if c["milestone"] == "m1"]
+    if suite == "m2a":
+        return [c for c in cases if c["milestone"] == "m2a" or c["m1_ref"]]
+    if suite == "all":
+        return cases
+    raise ValueError(f"unknown suite {suite!r}")
 
 
 def _gpu_index(torch_mod, gpu):
@@ -438,7 +800,7 @@ def make_inputs(torch_mod, case, *, seed=None, batch_count=None):
                 + 1.0
             ).to(dtype)
             batches.append((x, a, b_, c_, w))
-        elif kind == "high_live9":
+        elif kind in ("high_live9", "high_live9_softmax"):
             extra = [
                 torch_mod.randn((rows, cols), generator=g, dtype=torch_mod.float32).to(
                     dtype
@@ -446,7 +808,59 @@ def make_inputs(torch_mod, case, *, seed=None, batch_count=None):
                 for _ in range(8)
             ]
             batches.append((x, *extra))
-        elif kind in ("row_center", "l2_norm"):
+        elif kind == "layernorm_fwd":
+            w = (
+                torch_mod.randn((cols,), generator=g, dtype=torch_mod.float32) * 0.5
+                + 1.0
+            ).to(dtype)
+            b_ = (
+                torch_mod.randn((cols,), generator=g, dtype=torch_mod.float32) * 0.2
+            ).to(dtype)
+            batches.append((x, w, b_))
+        elif kind == "layernorm_dx":
+            dy = torch_mod.randn((rows, cols), generator=g, dtype=torch_mod.float32).to(
+                dtype
+            )
+            w = (
+                torch_mod.randn((cols,), generator=g, dtype=torch_mod.float32) * 0.5
+                + 1.0
+            ).to(dtype)
+            mean = (
+                torch_mod.randn((rows, 1), generator=g, dtype=torch_mod.float32) * 0.5
+            ).to(dtype)
+            rstd = (
+                torch_mod.rand((rows, 1), generator=g, dtype=torch_mod.float32) * 0.8
+                + 0.4
+            ).to(dtype)
+            batches.append((x, dy, w, mean, rstd))
+        elif kind in ("dual_norm", "cosine_sim"):
+            y_ = torch_mod.randn((rows, cols), generator=g, dtype=torch_mod.float32).to(
+                dtype
+            )
+            batches.append((x, y_))
+        elif kind == "high_live_softmax":
+            a = torch_mod.randn((rows, cols), generator=g, dtype=torch_mod.float32).to(
+                dtype
+            )
+            b_ = torch_mod.randn((rows, cols), generator=g, dtype=torch_mod.float32).to(
+                dtype
+            )
+            c_ = torch_mod.randn((rows, cols), generator=g, dtype=torch_mod.float32).to(
+                dtype
+            )
+            batches.append((x, a, b_, c_))
+        elif kind in (
+            "row_center",
+            "l2_norm",
+            "softmax_fwd",
+            "log_softmax_fwd",
+            "logsumexp",
+            "minmax_norm",
+            "two_sum_stats",
+            "two_pass_zscore",
+            "var_mean",
+            "log_sum_outer",
+        ):
             batches.append((x,))
         else:
             raise ValueError(f"unknown kind {kind}")
@@ -657,7 +1071,7 @@ def capture_triton_reference(gpu, cases, out_pt):
         capture_output=True,
         text=True,
         check=False,
-        timeout=600,
+        timeout=1200,
     )
     if proc.returncode != 0:
         raise RuntimeError(
@@ -845,6 +1259,7 @@ def _eval_band_one(torch_mod, case, triton_rec, pin_name):
 
 
 NONFINITE_SPECS = (
+    # Milestone 1 single-reduction nonfinite specs
     ("rmsnorm_fwd", "float32", (16, 64)),
     ("rmsnorm_fwd", "bfloat16", (16, 773)),
     ("rmsnorm_fwd", "float16", (16, 1024)),
@@ -855,6 +1270,25 @@ NONFINITE_SPECS = (
     ("row_center", "float32", (256, 32768)),
     ("l2_norm", "float32", (16, 128)),
     ("l2_norm", "float16", (16, 1024)),
+    # Milestone 2A multi-reduction nonfinite / -0.0 / log(<=0) / div_rn specs
+    ("softmax_fwd", "float32", (16, 64)),
+    ("softmax_fwd", "bfloat16", (16, 773)),
+    ("softmax_fwd", "float32", (256, 16384)),
+    ("log_softmax_fwd", "float32", (16, 64)),
+    ("log_softmax_fwd", "bfloat16", (16, 773)),
+    ("log_softmax_fwd", "float32", (256, 16384)),
+    ("logsumexp", "float32", (16, 64)),
+    ("logsumexp", "float32", (256, 16384)),
+    ("minmax_norm", "float32", (16, 64)),
+    ("minmax_norm", "float32", (256, 16384)),
+    ("layernorm_fwd", "float32", (16, 307)),
+    ("layernorm_fwd", "bfloat16", (16, 307)),
+    ("var_mean", "float32", (16, 307)),
+    ("layernorm_dx", "float32", (16, 64)),
+    ("layernorm_dx", "bfloat16", (256, 16384)),
+    ("cosine_sim", "float32", (16, 64)),
+    ("cosine_sim", "float32", (256, 16384)),
+    ("log_sum_outer", "float32", (16, 64)),
 )
 
 
@@ -869,22 +1303,49 @@ def _make_nonfinite_inputs(torch_mod, kind, dt_name, rows, cols):
     x[3, :] = 0.0
     x[4, 0] = float("inf")
     x[4, 1] = float("-inf")
+    x[5, :] = -0.0
+    x[6, :] = float("-inf")
+    x[7, :] = 1.0  # exact div_rn constant row (especially D=307) & zero-range row
+    x[8, :] = -1.0  # negative sum for log(<0)
     if dt_name == "float32":
         # Large finite value whose square overflows f32 to +inf.
-        x[5, 0] = 1e30
+        x[9, 0] = 1e30
     if kind == "rmsnorm_fwd":
         w = torch_mod.ones((cols,), dtype=dtype)
         return (x, w)
+    if kind == "layernorm_fwd":
+        w = torch_mod.ones((cols,), dtype=dtype)
+        b = (torch_mod.arange(cols, dtype=torch_mod.float32) * 0.01 - 0.5).to(dtype)
+        return (x, w, b)
     if kind == "rmsnorm_dx":
         dy = torch_mod.randn((rows, cols), generator=g, dtype=torch_mod.float32).to(
             dtype
         )
-        dy[6, 0] = float("nan")
-        dy[7, 0] = float("inf")
+        dy[10, 0] = float("nan")
+        dy[11, 0] = float("inf")
         w = torch_mod.ones((cols,), dtype=dtype)
         rstd = torch_mod.ones((rows, 1), dtype=dtype)
-        rstd[8, 0] = float("inf")
+        rstd[12, 0] = float("inf")
         return (x, dy, w, rstd)
+    if kind == "layernorm_dx":
+        dy = torch_mod.randn((rows, cols), generator=g, dtype=torch_mod.float32).to(
+            dtype
+        )
+        dy[10, 0] = float("nan")
+        dy[11, 0] = float("inf")
+        w = torch_mod.ones((cols,), dtype=dtype)
+        mean = torch_mod.zeros((rows, 1), dtype=dtype)
+        rstd = torch_mod.ones((rows, 1), dtype=dtype)
+        rstd[12, 0] = float("inf")
+        return (x, dy, w, mean, rstd)
+    if kind == "cosine_sim":
+        y = torch_mod.randn((rows, cols), generator=g, dtype=torch_mod.float32).to(
+            dtype
+        )
+        y[3, :] = 0.0
+        y[10, 0] = float("nan")
+        y[11, 0] = float("inf")
+        return (x, y)
     return (x,)
 
 
@@ -948,7 +1409,7 @@ def capture_triton_nonfinite(gpu, out_pt):
         capture_output=True,
         text=True,
         check=False,
-        timeout=300,
+        timeout=600,
     )
     if proc.returncode != 0:
         raise RuntimeError(
@@ -1013,10 +1474,18 @@ def _run_nonfinite_checks(torch_mod, gpu):
             g_counts = _class_counts(g_cls)
             triton_exact = bool(torch_mod.equal(g_cls, t_cls))
             n_diff = int((g_cls != t_cls).sum().item())
-            # On rows 0..4 (explicit NaN/+inf/-inf/zero), fp64 nonfinite class must match too.
-            r64_cls = _classify_nonfinite(torch_mod, r64[:5])
-            r64_nan_ok = bool(torch_mod.equal(g_cls[:5] == 3, r64_cls == 3))
-            r64_fin_ok = bool(torch_mod.equal(g_cls[:5] == 0, r64_cls == 0))
+            # On rows 0..8 (explicit NaN/+inf/-inf/0/-0/all-(-inf)/1/-1), fp64 nonfinite class must match too.
+            r64_cls = _classify_nonfinite(torch_mod, r64[:9])
+            r64_nan_ok = bool(torch_mod.equal(g_cls[:9] == 3, r64_cls == 3))
+            r64_fin_ok = bool(torch_mod.equal(g_cls[:9] == 0, r64_cls == 0))
+            div_rn_ok = True
+            if kind == "layernorm_fwd" and cols == 307:
+                div_rn_ok = bool(torch_mod.equal(g_cpu[7], args[2]))
+            elif kind == "var_mean" and cols == 307:
+                if oname == "var":
+                    div_rn_ok = g_cpu[7].item() == 0.0
+                elif oname == "mean":
+                    div_rn_ok = g_cpu[7].item() == 1.0
             per_out[oname] = {
                 "elements": int(g_cls.numel()),
                 "triton_counts": t_counts,
@@ -1025,8 +1494,9 @@ def _run_nonfinite_checks(torch_mod, gpu):
                 "triton_exact": triton_exact,
                 "r64_nan_ok": r64_nan_ok,
                 "r64_fin_ok": r64_fin_ok,
+                "div_rn_ok": div_rn_ok,
             }
-            if not (triton_exact and r64_nan_ok and r64_fin_ok):
+            if not (triton_exact and r64_nan_ok and r64_fin_ok and div_rn_ok):
                 mismatches.append({"out": oname, **per_out[oname]})
         composed_ok = (
             launches == 1
@@ -1054,6 +1524,8 @@ def _run_dynamic_transition_check(torch_mod):
     1. HeldRow (D=64) -> CubeHeld (D=2048) -> CubeStreaming (D=32768) -> HeldRow (D=64).
     2. supported (contiguous) -> unsupported (agreeing-but-noncontiguous) -> supported (contiguous)
        preserving native fallback without cache poisoning."""
+    global torch
+    torch = torch_mod
     import cubecl_torch.inductor as ci
     from cubecl_torch.compiler.plan import COMPOSED_REDUCE, CUBEK_RULE
     from cubecl_torch.inductor import tuning
@@ -1251,6 +1723,161 @@ def _run_dynamic_transition_check(torch_mod):
                 }
             )
 
+        # Part C (Milestone 2A): dynamic multi-barrier softmax (K=2) crossing
+        # HeldRow (64) -> CubeHeld (2048) -> CubeStreaming (65536) -> HeldRow (64)
+        # on ONE AutotunedKernel under default admission (no override).
+        if True:
+            torch_mod._dynamo.reset()
+            tuning.CACHE.clear()
+            compiled_sm = torch_mod.compile(
+                _softmax_fwd, backend=ci.compile_backend, dynamic=True
+            )
+            sm_transitions = []
+            for rows, cols in [(256, 64), (256, 2048), (256, 65536), (256, 64)]:
+                g = torch_mod.Generator(device="cpu").manual_seed(700 + rows + cols)
+                x = torch_mod.randn(
+                    (rows, cols), generator=g, dtype=torch_mod.float32
+                ).cuda()
+                before = bridge.launch_count()
+                y = compiled_sm(x)
+                torch_mod.cuda.synchronize()
+                launches = bridge.launch_count() - before
+                ref = _softmax_fwd_fp64(x.cpu())[0]
+                max_err = (y.cpu().double() - ref).abs().max().item()
+                k = next(
+                    v for v in tuning.CACHE.values() if v.semantic.get("schema") == 3
+                )
+                resolved = {}
+                if k.last is not None and hasattr(k.last.kernel, "_resolved"):
+                    resolved = {
+                        str(kk): vv[0] for kk, vv in k.last.kernel._resolved.items()
+                    }
+                sm_transitions.append(
+                    {
+                        "shape": [rows, cols],
+                        "bridge_launches": launches,
+                        "max_err": max_err,
+                        "plan": k.last.plan.to_dict() if k.last else None,
+                        "resolved_cache": resolved,
+                        "kernel_count": len(tuning.CACHE),
+                    }
+                )
+
+            # Part D (Milestone 2A): outer-only K=2 logsumexp symbolic-stride
+            # supported -> unsupported (noncontig) -> supported fallback.
+            sym_lse = {
+                "schema": 3,
+                "numel": s0,
+                "index_dtype": "int64",
+                "outer": s0,
+                "reduction_extent": s1,
+                "scalars": sym_desc["scalars"],
+                "buffers": [
+                    sym_desc["buffers"][0],
+                    {
+                        "access": "write",
+                        "dtype": "float32",
+                        "size": [s0],
+                        "stride": [{"op": "constant", "value": 1}],
+                        "offset": c0,
+                    },
+                ],
+                "ops": [
+                    sym_desc["ops"][0],
+                    {
+                        "id": "m",
+                        "op": "reduction",
+                        "reduction_type": "max",
+                        "args": ["x"],
+                        "dtype": "float32",
+                        "semantic_dtype": "float32",
+                        "source_dtype": "float32",
+                        "accumulator_dtype": "float32",
+                    },
+                    {
+                        "id": "d",
+                        "op": "sub",
+                        "args": ["x", "m"],
+                        "dtype": "float32",
+                        "semantic_dtype": "float32",
+                    },
+                    {
+                        "id": "e",
+                        "op": "exp",
+                        "args": ["d"],
+                        "dtype": "float32",
+                        "semantic_dtype": "float32",
+                    },
+                    {
+                        "id": "s",
+                        "op": "reduction",
+                        "reduction_type": "sum",
+                        "args": ["e"],
+                        "dtype": "float32",
+                        "semantic_dtype": "float32",
+                        "source_dtype": "float32",
+                        "accumulator_dtype": "float32",
+                    },
+                    {
+                        "id": "ls",
+                        "op": "log",
+                        "args": ["s"],
+                        "dtype": "float32",
+                        "semantic_dtype": "float32",
+                    },
+                    {
+                        "id": "out",
+                        "op": "add",
+                        "args": ["m", "ls"],
+                        "dtype": "float32",
+                        "semantic_dtype": "float32",
+                    },
+                    {
+                        "op": "store",
+                        "buffer": 1,
+                        "args": ["out"],
+                        "dtype": "float32",
+                        "semantic_dtype": "float32",
+                        "index": {"op": "linear"},
+                        "iteration_scope": "outer",
+                    },
+                ],
+            }
+            ak_lse = tuning.AutotunedKernel(
+                sym_lse,
+                torch_mod.device(f"cuda:{torch_mod.cuda.current_device()}"),
+                "first_use",
+                layouts={"x": sym_layout},
+            )
+            lse_seq = []
+            for label, (m, n, os_, rs_) in [
+                ("supported_contig_1", (16, 64, 64, 1)),
+                ("unsupported_noncontig", (16, 64, 1, 16)),
+                ("supported_extent1", (16, 1, 1, 1)),
+                ("supported_contig_2", (16, 64, 64, 1)),
+            ]:
+                x_flat = torch_mod.randn(
+                    (m * n,), device="cuda", dtype=torch_mod.float32
+                )
+                x_view = x_flat.as_strided((m, n), (os_, rs_))
+                y_out = torch_mod.empty((m,), device="cuda", dtype=torch_mod.float32)
+                before = bridge.launch_count()
+                ak_lse((m, n, os_, rs_), x_view, y_out)
+                torch_mod.cuda.synchronize()
+                launches = bridge.launch_count() - before
+                ref_out = torch_mod.logsumexp(x_view.double(), dim=-1)
+                max_err = (y_out.double() - ref_out).abs().max().item()
+                lse_seq.append(
+                    {
+                        "step": label,
+                        "scalars": [m, n, os_, rs_],
+                        "bridge_launches": launches,
+                        "selected_strategy": ak_lse.last.plan.strategy,
+                        "selected_candidate": ak_lse.last.plan.candidate,
+                        "max_err": max_err,
+                    }
+                )
+
         final_resolved = set(transitions[-1]["resolved_cache"].values())
         ok_a = (
             all(
@@ -1279,14 +1906,46 @@ def _run_dynamic_transition_check(torch_mod):
             and layout_seq[3]["bridge_launches"] == 1
             and all(s["max_err"] < 1e-4 for s in layout_seq)
         )
+        sm_resolved = set(sm_transitions[-1]["resolved_cache"].values())
+        ok_c = (
+            all(
+                t["bridge_launches"] == 1
+                and t["max_err"] < 1e-4
+                and t["kernel_count"] == 1
+                for t in sm_transitions
+            )
+            and all(
+                t["plan"]["strategy"] == COMPOSED_REDUCE
+                and t["plan"]["candidate"] == CUBEK_RULE
+                for t in sm_transitions
+            )
+            and any("-held" in c for c in sm_resolved)
+            and any("-streaming" in c for c in sm_resolved)
+            and len(sm_transitions[-1]["resolved_cache"]) >= 3
+        )
+        ok_d = (
+            lse_seq[0]["selected_strategy"] == COMPOSED_REDUCE
+            and lse_seq[0]["bridge_launches"] == 1
+            and lse_seq[1]["selected_strategy"] != COMPOSED_REDUCE
+            and lse_seq[1]["bridge_launches"] == 0
+            and lse_seq[2]["selected_strategy"] == COMPOSED_REDUCE
+            and lse_seq[2]["bridge_launches"] == 1
+            and lse_seq[3]["selected_strategy"] == COMPOSED_REDUCE
+            and lse_seq[3]["bridge_launches"] == 1
+            and all(s["max_err"] < 1e-4 for s in lse_seq)
+        )
         return {
-            "status": "pass" if (ok_a and ok_b) else "failed",
+            "status": "pass" if (ok_a and ok_b and ok_c and ok_d) else "failed",
             "realization_transitions": transitions,
             "layout_fallback_sequence": layout_seq,
+            "m2a_softmax_transitions": sm_transitions,
+            "m2a_logsumexp_layout_fallback": lse_seq,
         }
 
 
-def cmd_band(gpu, case_names, out_path, *, sweep_all=False, skip_special=False):
+def cmd_band(
+    gpu, case_names, out_path, *, suite="all", sweep_all=False, skip_special=False
+):
     global torch
     from cubecl_torch.runtime import guard
 
@@ -1300,7 +1959,7 @@ def cmd_band(gpu, case_names, out_path, *, sweep_all=False, skip_special=False):
     dev = _gpu_index(torch, gpu)
     torch.cuda.set_device(dev)
 
-    all_cases = qualification_cases()
+    all_cases = qualification_cases(suite=suite)
     if case_names:
         cases = [c for c in all_cases if c["name"] in case_names]
     else:
@@ -1567,15 +2226,21 @@ def _ncu_worker(gpu, backend, payload_json):
 
 def _measure_ncu_items(gpu, backend, items, *, cache_dir=None, chunk_size=None):
     if chunk_size is None:
-        chunk_size = 6 if backend == "cubecl" else 12
+        chunk_size = 10 if backend == "cubecl" else 16
     if len(items) > chunk_size:
         merged = {}
-        for start in range(0, len(items), chunk_size):
+        total_chunks = (len(items) + chunk_size - 1) // chunk_size
+        for ci_idx, start in enumerate(range(0, len(items), chunk_size), 1):
+            chunk = items[start : start + chunk_size]
+            print(
+                f"  [ncu {gpu} {backend}] chunk {ci_idx}/{total_chunks} ({chunk[0]['key']}..{chunk[-1]['key']})",
+                flush=True,
+            )
             merged.update(
                 _measure_ncu_items(
                     gpu,
                     backend,
-                    items[start : start + chunk_size],
+                    chunk,
                     cache_dir=cache_dir,
                     chunk_size=chunk_size,
                 )
@@ -1624,7 +2289,7 @@ def _measure_ncu_items(gpu, backend, items, *, cache_dir=None, chunk_size=None):
                 start_new_session=True,
             )
             try:
-                stdout, stderr = child.communicate(timeout=420)
+                stdout, stderr = child.communicate(timeout=180)
                 returncode = child.returncode
                 break
             except subprocess.TimeoutExpired:
@@ -1819,7 +2484,25 @@ def _cupti_worker(gpu, backend, payload_json, repeats):
     print("__CUPTI_OUT__:" + json.dumps(out), flush=True)
 
 
-def _measure_cupti_items(gpu, backend, items, repeats=40, *, cache_dir=None):
+def _measure_cupti_items(
+    gpu, backend, items, repeats=40, *, cache_dir=None, chunk_size=None
+):
+    if chunk_size is None:
+        chunk_size = 24 if backend == "cubecl" else 40
+    if len(items) > chunk_size:
+        merged = {}
+        for start in range(0, len(items), chunk_size):
+            merged.update(
+                _measure_cupti_items(
+                    gpu,
+                    backend,
+                    items[start : start + chunk_size],
+                    repeats=repeats,
+                    cache_dir=cache_dir,
+                    chunk_size=chunk_size,
+                )
+            )
+        return merged
     payload = {"items": items}
     with tempfile.TemporaryDirectory() as tmp_cache:
         eff_cache = str(cache_dir) if cache_dir is not None else tmp_cache
@@ -1845,7 +2528,7 @@ def _measure_cupti_items(gpu, backend, items, repeats=40, *, cache_dir=None):
             capture_output=True,
             text=True,
             check=False,
-            timeout=600,
+            timeout=900,
         )
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout)[-500:]
@@ -1869,10 +2552,10 @@ def _measure_cold_one(gpu, backend, case, pin=None):
     return res.get("cold", {})
 
 
-def cmd_timing(gpu, case_names, out_path, *, include_cold=False):
-    all_cases = [c for c in qualification_cases() if c["timing"]]
+def cmd_timing(gpu, case_names, out_path, *, suite="all", include_cold=False):
+    all_cases = [c for c in qualification_cases(suite=suite) if c["timing"]]
     if case_names:
-        all_cases = [c for c in qualification_cases() if c["name"] in case_names]
+        all_cases = [c for c in qualification_cases("all") if c["name"] in case_names]
 
     triton_items = [{"key": c["name"], "case": c} for c in all_cases]
     cubecl_items = []
@@ -1906,6 +2589,11 @@ def cmd_timing(gpu, case_names, out_path, *, include_cold=False):
         "rmsnorm_fwd-bfloat16-2048x4096-normal",
         "rmsnorm_dx-bfloat16-2048x4096-normal",
         "row_center-float32-2048x4096-offset",
+        "softmax_fwd-float32-2048x4096-normal",
+        "softmax_fwd-bfloat16-2048x4096-normal",
+        "layernorm_fwd-float32-2048x1024-normal",
+        "layernorm_dx-bfloat16-2048x4096-normal",
+        "cosine_sim-float32-2048x4096-normal",
     ]
     cold = {}
     if include_cold:
@@ -1976,6 +2664,7 @@ def main(argv=None):
 
     p_band = sub.add_parser("band")
     p_band.add_argument("--gpu", choices=list(DEVICES), default="3080")
+    p_band.add_argument("--suite", choices=("all", "m1", "m2a"), default="all")
     p_band.add_argument("--out", type=Path)
     p_band.add_argument("--sweep-all", action="store_true")
     p_band.add_argument("--skip-special", action="store_true")
@@ -1983,6 +2672,7 @@ def main(argv=None):
 
     p_time = sub.add_parser("timing")
     p_time.add_argument("--gpu", choices=list(DEVICES), default="3080")
+    p_time.add_argument("--suite", choices=("all", "m1", "m2a"), default="m2a")
     p_time.add_argument("--out", type=Path)
     p_time.add_argument("--cold", action="store_true")
     p_time.add_argument("cases", nargs="*")
@@ -2013,11 +2703,18 @@ def main(argv=None):
             args.gpu,
             args.cases,
             args.out,
+            suite=args.suite,
             sweep_all=args.sweep_all,
             skip_special=args.skip_special,
         )
     elif args.cmd == "timing":
-        cmd_timing(args.gpu, args.cases, args.out, include_cold=args.cold)
+        cmd_timing(
+            args.gpu,
+            args.cases,
+            args.out,
+            suite=args.suite,
+            include_cold=args.cold,
+        )
     elif args.cmd == "_triton_ref_worker":
         _triton_ref_worker(args.gpu, args.cases_json, args.out_pt)
     elif args.cmd == "_triton_nonfinite_worker":

@@ -193,6 +193,37 @@ fn rounded_products_are_never_contracted() {
     }
 }
 
+#[test]
+fn same_block_multi_use_product_contracts_without_breaking_self_sub() {
+    // Shared product `p = x * y` feeding both `p + z` and `p * w`: `p + z` contracts to
+    // `fma(x, y, z)` while keeping `p` alive for `p * w`.
+    let shared =
+        "builtin.func @f: builtin.function <(cube.f32, cube.f32, cube.f32, cube.f32) -> (cube.f32)> [] {
+        ^entry(x: cube.f32, y: cube.f32, z: cube.f32, w: cube.f32):
+        p = math.f_mul (x, y) [] []: <(cube.f32, cube.f32) -> (cube.f32)>;
+        s = math.f_add (p, z) [] []: <(cube.f32, cube.f32) -> (cube.f32)>;
+        q = math.f_mul (p, w) [] []: <(cube.f32, cube.f32) -> (cube.f32)>;
+        r = math.f_add (s, q) [] []: <(cube.f32, cube.f32) -> (cube.f32)>;
+        branch.return r
+    }";
+    let (_, _, printed) = run(shared, &["contract"]);
+    assert!(printed.contains("math.fma"), "{printed}");
+    assert!(
+        printed.contains("math.f_mul"),
+        "shared product must remain alive for other uses: {printed}"
+    );
+
+    // Self-subtraction `p - p` must NOT contract into `fma(x, y, -p)` (would lose exact 0).
+    let self_sub = "builtin.func @f: builtin.function <(cube.f32, cube.f32) -> (cube.f32)> [] {
+        ^entry(x: cube.f32, y: cube.f32):
+        p = math.f_mul (x, y) [] []: <(cube.f32, cube.f32) -> (cube.f32)>;
+        r = math.f_sub (p, p) [] []: <(cube.f32, cube.f32) -> (cube.f32)>;
+        branch.return r
+    }";
+    let (_, _, printed) = run(self_sub, &["contract"]);
+    assert!(!printed.contains("math.fma"), "{printed}");
+}
+
 fn folded(ty: &str, opcode: &str, operands: &[&str]) -> f64 {
     let names = ["a", "b", "c"];
     let constants: String = operands

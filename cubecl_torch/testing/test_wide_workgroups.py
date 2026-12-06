@@ -76,6 +76,9 @@ def test_wide_plans_are_catalogued_and_offered_from_2048():
 
 CANDIDATES = """
 from cubecl_torch.inductor import legality, tuning
+# Exercise the legacy native 512-unit wide-workgroup candidate rule directly
+# (Milestone 2A composed CubeK reductions otherwise supersede softmax and amax).
+legality.cubek_candidates = lambda *a, **k: ([], [])
 functions = {"softmax": lambda x: torch.softmax(x, -1), "amax": lambda x: x.amax(-1)}
 out = {}
 for name, fn in functions.items():
@@ -115,6 +118,9 @@ def test_wide_candidates_follow_the_extent(tmp_path):
 
 PINNED = """
 from cubecl_torch.inductor import legality, tuning
+# Exercise the legacy native 512-unit wide-workgroup plans directly (CubeK
+# reductions otherwise supersede sum, amax, amin, and softmax).
+legality.cubek_candidates = lambda *a, **k: ([], [])
 legality.numerical_reason = lambda *args: None
 select = tuning.AutotunedKernel.select
 pinned = {}

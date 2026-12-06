@@ -11,9 +11,9 @@ use cubek_std::Hardware;
 ///
 /// Every returned name is guaranteed to belong to [`ComposeCandidate::list(hw)`]:
 ///
-/// 1. Ultra-short rows (`lines < min_sub_plane_group`, i.e., `<= 3` lines on 32-lane GPUs, or
-///    `<= 8` lines without a committed plane width) where 1 unit/row fills the device without
-///    strided warp coalescing losses -> `UnitHeld`.
+/// 1. Ultra-short rows (`lines <= 3` on plane-capable GPUs, or `<= 8` without a committed plane
+///    width) where 1 unit/row fills the device without strided warp coalescing losses -> `UnitHeld`
+///    (streaming uses `lines < min_sub_plane_group`, i.e., `<= 1` line on 32-lane GPUs).
 /// 2. Sub-plane rows (`min_sub_plane_group <= lines < plane_dim`) where listed sub-plane
 ///    `CubeGroups` fill the device -> `CubeGroupsHeld` (preferring the largest group size
 ///    `<= lines` so each thread reads ~1–2 contiguous lines at full warp coalescing).
@@ -34,7 +34,8 @@ pub(crate) fn select_candidate_name(
     let max_units = hw.properties.hardware.max_units_per_cube as usize;
     let unit_cube = 128usize.min(max_units).max(1);
 
-    let unit_max_lines = match hw.plane_dim() {
+    let unit_held_max_lines = if hw.plane_dim().is_ok() { 3 } else { 8 };
+    let unit_stream_max_lines = match hw.plane_dim() {
         Ok(lanes) => sub_plane_group_units(lanes as usize)
             .first()
             .copied()
@@ -43,8 +44,11 @@ pub(crate) fn select_candidate_name(
         Err(_) => 8,
     };
 
-    // 1. Ultra-short rows where one unit per row fills the GPU without strided warp uncoalescing.
-    if lines <= unit_max_lines {
+    // 1. Ultra-short rows where one unit per row fills the GPU without strided warp uncoalescing
+    //    or multi-pass streaming amplification. If HeldRow declines (e.g. high-live multi-barrier
+    //    bodies), fall through to sub-plane CubeGroupsHeld (including units=2) for coalesced
+    //    register retention.
+    if lines <= unit_held_max_lines {
         let held = ComposeSetting::UnitHeld {
             units_per_cube: unit_cube,
         };
@@ -83,21 +87,28 @@ pub(crate) fn select_candidate_name(
             }
         }
 
-        // 4. Medium-to-long rows (or narrow HeldRow declines): CubeHeld preferred (escalating
-        //    plane count up to 32 when multi-barrier/high-recompute bodies fit registers).
-        let extent = problem.reduced_extent();
+        // 4. Medium-to-long rows (or narrow HeldRow declines): CubeHeld sized by 16-byte
+        //    memory-transaction equivalents (`mem_lines = ceil(extent * elem_bytes / 16)`),
+        //    targeting ~2 16-byte transactions per unit so low-precision vectorized rows
+        //    (e.g. bf16 D=1024 -> 128 mem_lines -> planes=2) avoid idle warps, while scalar
+        //    odd-extent rows with large line counts (`lines >= lanes * 16`, e.g. bf16 D=773)
+        //    keep `planes=4` so `lines_per_unit <= 8`.
+        let mem_lines = problem
+            .reduced_extent()
+            .saturating_mul(problem.storage_elem.size())
+            .div_ceil(16);
         let multi_or_recompute = problem.spec.barrier_count() > 1
             || problem.retention.streaming_recompute_ops_per_elem > 0;
-        let held_order: &[usize] = if extent >= 4096 {
+        let held_order: &[usize] = if mem_lines >= lanes * 32 {
             if multi_or_recompute {
                 &[16, 32, 8, 4, 2]
             } else {
                 &[16, 8, 4, 2]
             }
-        } else if extent >= 1024 {
+        } else if mem_lines >= lanes * 16 {
             &[8, 16, 4, 2]
-        } else if lines >= lanes * 4 {
-            &[4, 8, 16, 2]
+        } else if mem_lines >= lanes * 8 || lines >= lanes * 16 {
+            &[4, 8, 2, 16]
         } else {
             &[2, 4, 8, 16]
         };
@@ -114,7 +125,7 @@ pub(crate) fn select_candidate_name(
 
         // 5. All HeldRow topologies declined (or over budget): pick Streaming at the best-fit
         //    occupancy topology (narrow -> plane -> cube).
-        if lines <= unit_max_lines {
+        if lines <= unit_stream_max_lines {
             let stream = ComposeSetting::UnitStreaming {
                 units_per_cube: unit_cube,
             };
@@ -143,11 +154,11 @@ pub(crate) fn select_candidate_name(
             }
         }
 
-        let stream_order: &[usize] = if extent >= 8192 {
+        let stream_order: &[usize] = if mem_lines >= lanes * 64 {
             &[32, 16, 8, 4, 2]
-        } else if extent >= 2048 {
+        } else if mem_lines >= lanes * 16 {
             &[16, 8, 4, 2]
-        } else if extent >= 64 {
+        } else if mem_lines >= lanes * 2 {
             &[8, 4, 16, 2]
         } else {
             &[4, 2, 8, 16]

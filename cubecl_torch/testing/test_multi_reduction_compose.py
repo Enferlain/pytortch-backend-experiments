@@ -590,21 +590,10 @@ compiled_static = lambda fn: torch.compile(fn, backend=ci.compile_backend, dynam
 compiled_dynamic = lambda fn: torch.compile(fn, backend=ci.compile_backend, dynamic=True)
 
 
-def _pin_m2a_cubek_rule():
-    orig_qual = legality.cubek_qualification_reason
-    def _allow_m2a(plan, semantic, scalars):
-        if plan.strategy == COMPOSED_REDUCE:
-            return None
-        return orig_qual(plan, semantic, scalars)
-    legality.cubek_qualification_reason = _allow_m2a
-    return orig_qual
-
-
 if case == "dynamic_m2a_transitions":
     # Part A: Dynamic torch.compile softmax crossing HeldRow <-> Streaming on ONE AutotunedKernel
-    # without recompiling, verifying per-step launch_count deltas and live `_resolved` modes.
-    orig_qual = _pin_m2a_cubek_rule()
-    try:
+    # under DEFAULT admission (no override), verifying per-step launch_count and live `_resolved`.
+    if True:
         def fn(x):
             return torch.softmax(x, dim=-1)
 
@@ -780,8 +769,6 @@ if case == "dynamic_m2a_transitions":
             "resolved": resolved_names,
             "fallback_plan": ak_fb.last.plan.strategy,
         }))
-    finally:
-        legality.cubek_qualification_reason = orig_qual
     sys.exit(0)
 
 
@@ -825,9 +812,11 @@ elif case == "var_mean_d307":
 else:
     raise ValueError(f"unknown case {case}")
 
-# 1. Under default admission, Milestone 2A multi-reductions stay gated (native path runs).
+# 1. Under default admission, Milestone 2A multi-reductions route directly to COMPOSED_REDUCE.
+ref_out = fn(*inputs)
+torch.cuda.synchronize()
 compiled_fn = compiled_static(fn)
-ref_out = compiled_fn(*inputs)
+default_out = compiled_fn(*inputs)
 torch.cuda.synchronize()
 m2a_kernels = [
     (ak, sem, lay)
@@ -836,58 +825,60 @@ m2a_kernels = [
 ]
 assert m2a_kernels, f"no composed M2A kernel captured for {case}"
 for ak, sem, lay in m2a_kernels:
-    assert ak.last.plan.strategy != COMPOSED_REDUCE, (
-        f"{case} must stay gated under default admission, got {ak.last.plan}"
+    assert ak.last.plan.strategy == COMPOSED_REDUCE, (
+        f"{case} must admit COMPOSED_REDUCE under default admission, got {ak.last.plan}"
     )
 
-# 2. Under experimental pinning, execute each captured kernel through HeldRow, Streaming, & CUBEK_RULE!
-orig_qual = _pin_m2a_cubek_rule()
-try:
-    ak, sem, lay = m2a_kernels[-1]
-    agreed, why = legality.composed_operand(sem, lay)
-    assert why is None, why
-    info = bridge.composed_reduce_candidates(device, sem, agreed)
-    cands = []
-    for want_held in (True, False):
-        c = next((e["name"] for e in info["candidates"] if e["applicable"] and e["is_held"] == want_held), None)
-        if c is not None:
-            cands.append(c)
-    cands.append(CUBEK_RULE)
+tol = 2e-2 if case == "softmax_fwd_bf16" else 1e-4
+if isinstance(ref_out, tuple):
+    for g_t, r_t in zip(default_out, ref_out):
+        assert torch.allclose(g_t, r_t, atol=tol, rtol=tol, equal_nan=True), (case, "default")
+else:
+    assert torch.allclose(default_out, ref_out, atol=tol, rtol=tol, equal_nan=True), (case, "default")
 
-    # Run compiled function with pinned candidate via tuning.candidates override!
-    orig_cands = tuning.candidates
-    tol = 2e-2 if case == "softmax_fwd_bf16" else 1e-4
-    for cname in cands:
-        def _pinned(s, sc, ts, tgt, **kw):
-            if s is sem:
-                return [PhysicalCandidate(COMPOSED_REDUCE, candidate=cname)], []
-            return orig_cands(s, sc, ts, tgt, **kw)
-        tuning.candidates = _pinned
-        ak._legality.clear()
-        ak._local_keys.clear()
-        ak.selections.clear()
-        try:
-            got = compiled_fn(*inputs)
-            torch.cuda.synchronize()
-        finally:
-            tuning.candidates = orig_cands
-        assert ak.last.plan == PhysicalCandidate(COMPOSED_REDUCE, candidate=cname), ak.last.plan
-        if isinstance(ref_out, tuple):
-            for g_t, r_t in zip(got, ref_out):
-                assert torch.allclose(g_t, r_t, atol=tol, rtol=tol, equal_nan=True), (case, cname)
-            if case == "var_mean_d307":
-                assert got[0][0].item() == 0.0, f"{cname} var_mean D=307 const row var={got[0][0].item()}"
-                assert got[1][0].item() == 1.0, f"{cname} var_mean D=307 const row mean={got[1][0].item()}"
-        else:
-            assert torch.allclose(got, ref_out, atol=tol, rtol=tol, equal_nan=True), (case, cname)
-            if case == "layernorm_fwd_d307":
-                # Row 0 is constant 1.0 -> exact `mean == 1.0`, exact `x - mean == 0.0`, so `out[0] == b`!
-                assert torch.equal(got[0], b), f"{cname} layernorm_fwd D=307 const row drifted from b"
-            if case == "logsumexp_inf":
-                assert got[0].item() == float("-inf")
-                assert got[1].item() == float("inf")
-finally:
-    legality.cubek_qualification_reason = orig_qual
+# 2. Also exercise HeldRow, Streaming, and CUBEK_RULE explicitly via candidate pinning!
+ak, sem, lay = m2a_kernels[-1]
+agreed, why = legality.composed_operand(sem, lay)
+assert why is None, why
+info = bridge.composed_reduce_candidates(device, sem, agreed)
+cands = []
+for want_held in (True, False):
+    c = next((e["name"] for e in info["candidates"] if e["applicable"] and e["is_held"] == want_held), None)
+    if c is not None:
+        cands.append(c)
+cands.append(CUBEK_RULE)
+
+# Run compiled function with pinned candidate via tuning.candidates override!
+orig_cands = tuning.candidates
+for cname in cands:
+    def _pinned(s, sc, ts, tgt, **kw):
+        if s is sem:
+            return [PhysicalCandidate(COMPOSED_REDUCE, candidate=cname)], []
+        return orig_cands(s, sc, ts, tgt, **kw)
+    tuning.candidates = _pinned
+    ak._legality.clear()
+    ak._local_keys.clear()
+    ak.selections.clear()
+    try:
+        got = compiled_fn(*inputs)
+        torch.cuda.synchronize()
+    finally:
+        tuning.candidates = orig_cands
+    assert ak.last.plan == PhysicalCandidate(COMPOSED_REDUCE, candidate=cname), ak.last.plan
+    if isinstance(ref_out, tuple):
+        for g_t, r_t in zip(got, ref_out):
+            assert torch.allclose(g_t, r_t, atol=tol, rtol=tol, equal_nan=True), (case, cname)
+        if case == "var_mean_d307":
+            assert got[0][0].item() == 0.0, f"{cname} var_mean D=307 const row var={got[0][0].item()}"
+            assert got[1][0].item() == 1.0, f"{cname} var_mean D=307 const row mean={got[1][0].item()}"
+    else:
+        assert torch.allclose(got, ref_out, atol=tol, rtol=tol, equal_nan=True), (case, cname)
+        if case == "layernorm_fwd_d307":
+            # Row 0 is constant 1.0 -> exact `mean == 1.0`, exact `x - mean == 0.0`, so `out[0] == b`!
+            assert torch.equal(got[0], b), f"{cname} layernorm_fwd D=307 const row drifted from b"
+        if case == "logsumexp_inf":
+            assert got[0].item() == float("-inf")
+            assert got[1].item() == float("inf")
 
 print(json.dumps({"case": case, "ok": True, "candidates": cands}))
 """
