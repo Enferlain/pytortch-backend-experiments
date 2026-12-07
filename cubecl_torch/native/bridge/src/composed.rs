@@ -4286,7 +4286,7 @@ mod tests {
     #[test]
     fn analyzes_all_captured_multi_reduction_fixtures() {
         let fixtures = load_captured_fixtures();
-        assert_eq!(fixtures.len(), 14, "expected 14 captured fixtures");
+        assert_eq!(fixtures.len(), 22, "expected 22 captured fixtures");
 
         for (name, fx) in &fixtures {
             let desc = &fx["descriptor"];
@@ -4336,13 +4336,18 @@ mod tests {
                 let err = res
                     .expect_err(&format!("fixture {name} should be refused"))
                     .to_string();
+                let expect_m2b = fx["expected_admitted_m2b"].as_bool().unwrap_or(false);
                 match name.as_str() {
                     "layernorm_bwd_k1_strided" => assert!(
                         err.contains("non-contiguous reduction layout"),
                         "unexpected refusal for {name}: {err}"
                     ),
-                    "layernorm_fwd_welford" => assert!(
-                        err.contains("welford_reduce"),
+                    "group_norm_masked_stage0" => assert!(
+                        err.contains("masked") || err.contains("welford_combine"),
+                        "unexpected refusal for {name}: {err}"
+                    ),
+                    _ if expect_m2b => assert!(
+                        err.contains("welford_reduce") || err.contains("welford_combine"),
                         "unexpected refusal for {name}: {err}"
                     ),
                     other => panic!("unexpected negative fixture {other}: {err}"),

@@ -1,5 +1,5 @@
 """Capture and load reproducible schema-3 Inductor descriptor fixtures for
-Milestone 2A (multi-reduction-compose).
+Milestone 2A/2B (`multi-reduction-compose` and `welford-compose-carrier`).
 
 Run with the isolated CubeCL venv on a CUDA GPU to regenerate::
 
@@ -131,6 +131,7 @@ def _record(
     *,
     category: str,
     expected_admitted_m2a: bool,
+    expected_admitted_m2b: bool | None = None,
     expected_barriers: list[list[str]],
     expected_store_scopes: list[str],
     expected_layout: str,
@@ -147,10 +148,13 @@ def _record(
         raise AssertionError(
             f"{description}: expected store scopes {expected_store_scopes}, got {actual_scopes}"
         )
+    if expected_admitted_m2b is None:
+        expected_admitted_m2b = expected_admitted_m2a
     return {
         "category": category,
         "description": description,
         "expected_admitted_m2a": expected_admitted_m2a,
+        "expected_admitted_m2b": expected_admitted_m2b,
         "expected_barriers": actual_barriers,
         "expected_store_scopes": actual_scopes,
         "expected_layout": expected_layout,
@@ -161,7 +165,7 @@ def _record(
 
 
 def capture_all() -> dict:
-    """Compile every Milestone 2A fixture workload and return the JSON payload."""
+    """Compile every Milestone 2A/2B fixture workload and return the JSON payload."""
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is required to capture Inductor descriptors")
 
@@ -359,27 +363,200 @@ def capture_all() -> dict:
                 expected_layout="contiguous_row",
                 description="torch.var_mean(float32[64, 512], dim=-1, correction=0): div_rn + outer-only",
             )
-            # Negative fixtures: strided-column multi-reduction and coupled Welford.
+            # Negative Milestone 2A fixtures: strided-column multi-reduction (still refused in 2B)
+            # and coupled Welford (admitted in Milestone 2B unless masked).
             fixtures["layernorm_bwd_k1_strided"] = _record(
                 ln_bwd_k1,
                 category="negative_layout",
                 expected_admitted_m2a=False,
+                expected_admitted_m2b=False,
                 expected_barriers=[["sum", "sum"]],
                 expected_store_scopes=["outer", "outer"],
                 expected_layout="strided_column",
-                description="F.layer_norm backward K1 dw+db split stage 1 (strided column stride=1024, refused in 2A)",
+                description="F.layer_norm backward K1 dw+db split stage 1 (strided column stride=1024, refused in 2A/2B)",
             )
             fixtures["layernorm_fwd_welford"] = _record(
                 _capture_kernels(
                     lambda x, w, b: F.layer_norm(x, (1280,), w, b, 1e-5),
                     lambda: (x1280, w1280, b1280),
                 )[0],
-                category="negative_coupled",
+                category="welford",
                 expected_admitted_m2a=False,
+                expected_admitted_m2b=True,
                 expected_barriers=[["welford_reduce"]],
                 expected_store_scopes=["reduction"],
                 expected_layout="contiguous_row",
-                description="F.layer_norm(float32[64, 1280], D>=1280): coupled welford_reduce (deferred to 2B)",
+                description="F.layer_norm inference forward (float32[64, 1280], D>=1280): coupled welford_reduce",
+            )
+
+            # Milestone 2B coupled Welford fixtures: training LayerNorm (f32/bf16, dual-scope),
+            # unsplit var_mean, mixed welford_reduce + sum, unmasked split GroupNorm stage 0 & 1,
+            # unmasked split var_mean stage 1, and negative masked split GroupNorm stage 0.
+            def _ln1280_train_args(dtype):
+                gl = torch.Generator(device="cuda").manual_seed(2)
+                return (
+                    torch.randn(
+                        64, 1280, device="cuda", dtype=dtype, generator=gl
+                    ).requires_grad_(True),
+                    torch.randn(
+                        1280, device="cuda", dtype=dtype, generator=gl
+                    ).requires_grad_(True),
+                    torch.randn(
+                        1280, device="cuda", dtype=dtype, generator=gl
+                    ).requires_grad_(True),
+                )
+
+            ln1280_f32_ks = _capture_kernels(
+                lambda x, w, b: F.layer_norm(x, (1280,), w, b, 1e-5),
+                lambda: _ln1280_train_args(torch.float32),
+                backward=True,
+            )
+            fixtures["layernorm_fwd_welford_train_f32"] = _record(
+                next(
+                    k
+                    for k in ln1280_f32_ks
+                    if barrier_structure(k["descriptor"]) == [["welford_reduce"]]
+                    and store_scopes(k["descriptor"]) == ["outer", "outer", "reduction"]
+                ),
+                category="welford",
+                expected_admitted_m2a=False,
+                expected_admitted_m2b=True,
+                expected_barriers=[["welford_reduce"]],
+                expected_store_scopes=["outer", "outer", "reduction"],
+                expected_layout="contiguous_row",
+                description="F.layer_norm training forward (float32[64, 1280], welford_reduce + dual-scope stores)",
+            )
+            ln1280_bf16_ks = _capture_kernels(
+                lambda x, w, b: F.layer_norm(x, (1280,), w, b, 1e-5),
+                lambda: _ln1280_train_args(torch.bfloat16),
+                backward=True,
+            )
+            fixtures["layernorm_fwd_welford_train_bf16"] = _record(
+                next(
+                    k
+                    for k in ln1280_bf16_ks
+                    if barrier_structure(k["descriptor"]) == [["welford_reduce"]]
+                    and store_scopes(k["descriptor"]) == ["outer", "outer", "reduction"]
+                ),
+                category="welford",
+                expected_admitted_m2a=False,
+                expected_admitted_m2b=True,
+                expected_barriers=[["welford_reduce"]],
+                expected_store_scopes=["outer", "outer", "reduction"],
+                expected_layout="contiguous_row",
+                description="F.layer_norm training forward (bfloat16[64, 1280], welford_reduce + mixed-precision casts + dual-scope stores)",
+            )
+
+            x4096 = torch.randn(300, 4096, device="cuda", generator=g)
+            fixtures["var_mean_welford"] = _record(
+                _capture_kernels(
+                    lambda x: torch.var_mean(x, dim=-1, correction=0),
+                    lambda: (x4096,),
+                )[0],
+                category="welford_outer_only",
+                expected_admitted_m2a=False,
+                expected_admitted_m2b=True,
+                expected_barriers=[["welford_reduce"]],
+                expected_store_scopes=["outer", "outer"],
+                expected_layout="contiguous_row",
+                description="torch.var_mean(float32[300, 4096], dim=-1, correction=0): unsplit welford_reduce outer-only",
+            )
+            fixtures["welford_plus_sum"] = _record(
+                _capture_kernels(
+                    lambda x: (
+                        (x - x.mean(-1, keepdim=True))
+                        / (x.std(-1, correction=0, keepdim=True) + 1e-5),
+                        x.sum(-1),
+                    ),
+                    lambda: (x4096,),
+                )[0],
+                category="welford_mixed",
+                expected_admitted_m2a=False,
+                expected_admitted_m2b=True,
+                expected_barriers=[["sum", "welford_reduce"]],
+                expected_store_scopes=["outer", "reduction"],
+                expected_layout="contiguous_row",
+                description="Mixed sum + welford_reduce barrier on float32[300, 4096] with dual-scope stores",
+            )
+
+            gn320_x = torch.randn(1, 320, 64, 64, device="cuda", generator=g)
+            gn320_w = torch.randn(320, device="cuda", generator=g)
+            gn320_b = torch.randn(320, device="cuda", generator=g)
+            gn320_ks = _capture_kernels(
+                lambda x, w, b: F.group_norm(x, 32, w, b, 1e-5),
+                lambda: (gn320_x, gn320_w, gn320_b),
+            )
+            fixtures["group_norm_stage0"] = _record(
+                next(
+                    k
+                    for k in gn320_ks
+                    if barrier_structure(k["descriptor"]) == [["welford_reduce"]]
+                ),
+                category="welford_split_stage0",
+                expected_admitted_m2a=False,
+                expected_admitted_m2b=True,
+                expected_barriers=[["welford_reduce"]],
+                expected_store_scopes=["outer", "outer", "outer"],
+                expected_layout="contiguous_row",
+                description="F.group_norm(float32[1, 320, 64, 64], 32) unmasked split stage 0 (welford_reduce 160x8192)",
+            )
+            fixtures["group_norm_stage1"] = _record(
+                next(
+                    k
+                    for k in gn320_ks
+                    if barrier_structure(k["descriptor"]) == [["welford_combine"]]
+                ),
+                category="welford_split_stage1",
+                expected_admitted_m2a=False,
+                expected_admitted_m2b=True,
+                expected_barriers=[["welford_combine"]],
+                expected_store_scopes=["outer", "outer"],
+                expected_layout="contiguous_row",
+                description="F.group_norm(float32[1, 320, 64, 64], 32) unmasked split stage 1 (welford_combine 32x5)",
+            )
+
+            x300k = torch.randn(8, 300000, device="cuda", generator=g)
+            vm300k_ks = _capture_kernels(
+                lambda x: torch.var_mean(x, dim=-1, correction=0),
+                lambda: (x300k,),
+            )
+            fixtures["var_mean_stage1"] = _record(
+                next(
+                    k
+                    for k in vm300k_ks
+                    if barrier_structure(k["descriptor"]) == [["welford_combine"]]
+                    and not any(op["op"] == "masked" for op in k["descriptor"]["ops"])
+                ),
+                category="welford_split_stage1",
+                expected_admitted_m2a=False,
+                expected_admitted_m2b=True,
+                expected_barriers=[["welford_combine"]],
+                expected_store_scopes=["outer", "outer"],
+                expected_layout="contiguous_row",
+                description="torch.var_mean(float32[8, 300000], dim=-1, correction=0) unmasked split stage 1 (welford_combine 8x37)",
+            )
+
+            gn640_x = torch.randn(1, 640, 32, 32, device="cuda", generator=g)
+            gn640_w = torch.randn(640, device="cuda", generator=g)
+            gn640_b = torch.randn(640, device="cuda", generator=g)
+            gn640_ks = _capture_kernels(
+                lambda x, w, b: F.group_norm(x, 32, w, b, 1e-5),
+                lambda: (gn640_x, gn640_w, gn640_b),
+            )
+            fixtures["group_norm_masked_stage0"] = _record(
+                next(
+                    k
+                    for k in gn640_ks
+                    if barrier_structure(k["descriptor"]) == [["welford_combine"]]
+                    and any(op["op"] == "masked" for op in k["descriptor"]["ops"])
+                ),
+                category="negative_masked",
+                expected_admitted_m2a=False,
+                expected_admitted_m2b=False,
+                expected_barriers=[["welford_combine"]],
+                expected_store_scopes=["outer", "outer", "outer"],
+                expected_layout="masked",
+                description="F.group_norm(float32[1, 640, 32, 32], 32) ragged masked split stage 0 (refused in 2B, tracked on 4z8.25)",
             )
             return {
                 "schema_version": 1,

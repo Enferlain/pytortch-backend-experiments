@@ -419,3 +419,13 @@ single-barrier 3-trait hook trio to a barrier-indexed, coupled-ready `ComposePro
       `0.978×` 3090, `logsumexp` `1.477× -> 1.021×` 3080 / `1.059×` 3090, `minmax_norm` `1.358× ->
       1.119×` 3080 / `1.178×` 3090, `cosine_sim bf16 D = 8192` `1.194× -> 1.105×` 3080 / `0.954×`
       3090).
+
+## Coupled Welford carrier (`welford-compose-carrier`, Milestone 2B, bead `8im`)
+
+- **Task 1.1 (`sources/cubecl` `crates/cubecl-tile/src/algebra/welford.rs`, re-exported as `cubecl_tile::Welford`):**
+  - Added first-class coupled `Welford<E: Numeric, N: Size>` (`mean`, `m2`, `weight`, comptime-asserting float `E`) alongside `Indexed`, `TopK`, and `TopValues`:
+    - `identity()` (`(0, 0, 0)`), `single(x)` (setting `m2 = NaN` when `x` is `NaN` so `D = 1` singletons and single active lanes propagate `NaN` to both `mean` and `m2`), `from_partial(mean, m2, weight)` (sanitizing zero-weight partials to `(0, 0, 0)` regardless of payload and propagating `NaN` from `mean` to `m2` on non-empty partials),
+    - `accumulate_value(x)` (Triton-form post-peel incremental update),
+    - `combine(lhs, rhs)` (exact zero-weight partial identity semantics for `mean`, `m2`, and `weight` in both operand positions across valid/dirty/nonfinite payloads, equal-mean `delta = 0`, and Triton's left-to-right `((delta * delta) * w_a) * ratio` product),
+    - balanced pairwise `reduce_lanes()`, and descending butterfly XOR `across(share)` with leader broadcast (`plane_broadcast(..., 0)` / `plane_shuffle(..., UNIT_POS_PLANE & !unit_bits)`).
+  - Verified with `cargo test --manifest-path sources/cubecl/Cargo.toml -p cubecl-tile --features cubecl/cuda --lib algebra::welford`.

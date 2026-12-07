@@ -923,7 +923,7 @@ def test_milestone2a_fixtures_outer_only_dynamic_and_gated_admission():
 
     fixture_path = Path(__file__).parent / "data" / "multi_reduction_fixtures.json"
     fixtures = json.loads(fixture_path.read_text())["fixtures"]
-    assert len(fixtures) == 14
+    assert len(fixtures) == 22
 
     plan = PhysicalCandidate(COMPOSED_REDUCE, candidate="cube-held planes=4")
     for name, fx in fixtures.items():
@@ -944,8 +944,10 @@ def test_milestone2a_fixtures_outer_only_dynamic_and_gated_admission():
             assert agreed is None, f"negative fixture {name} should be refused"
             if name == "layernorm_bwd_k1_strided":
                 assert "non-contiguous reduction layout" in why
-            elif name == "layernorm_fwd_welford":
-                assert "welford_reduce" in why
+            elif name == "group_norm_masked_stage0":
+                assert "masked" in why or "welford_combine" in why
+            elif fx["expected_admitted_m2b"]:
+                assert "welford_reduce" in why or "welford_combine" in why, (name, why)
             else:
                 raise AssertionError(f"unexpected negative fixture {name}: {why}")
 

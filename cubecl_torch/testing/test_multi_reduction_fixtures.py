@@ -1,5 +1,6 @@
-"""Schema validity and round-trip replay tests for Milestone 2A multi-reduction
-Inductor descriptor fixtures (cubecl_torch/testing/data/multi_reduction_fixtures.json).
+"""Schema validity and round-trip replay tests for Milestone 2A/2B multi-reduction
+and Welford Inductor descriptor fixtures
+(cubecl_torch/testing/data/multi_reduction_fixtures.json).
 """
 
 from __future__ import annotations
@@ -33,6 +34,14 @@ REQUIRED_FIXTURES = {
     "var_mean",
     "layernorm_bwd_k1_strided",
     "layernorm_fwd_welford",
+    "layernorm_fwd_welford_train_f32",
+    "layernorm_fwd_welford_train_bf16",
+    "var_mean_welford",
+    "welford_plus_sum",
+    "group_norm_stage0",
+    "group_norm_stage1",
+    "var_mean_stage1",
+    "group_norm_masked_stage0",
 }
 
 
@@ -69,6 +78,7 @@ def test_fixture_bundle_completeness_and_schema():
         assert json.loads(descriptor.canonical(desc)) == desc, name
         assert mf.barrier_structure(desc) == fx["expected_barriers"], name
         assert mf.store_scopes(desc) == fx["expected_store_scopes"], name
+        assert isinstance(fx["expected_admitted_m2b"], bool), name
         assert len(fx["scalars"]) == len(desc["scalars"]), name
         assert isinstance(fx["layouts"], dict) and fx["layouts"], name
 
@@ -98,10 +108,44 @@ def test_fixture_bundle_completeness_and_schema():
         if op["op"] == "load"
     )
 
-    # Negative coupled fixture: welford_reduce.
+    # Milestone 2B coupled Welford fixtures (unmasked admitted in 2B; masked split stage 0 refused).
     welford = fixtures["layernorm_fwd_welford"]
     assert not welford["expected_admitted_m2a"]
+    assert welford["expected_admitted_m2b"]
     assert welford["expected_barriers"] == [["welford_reduce"]]
+
+    for name in (
+        "layernorm_fwd_welford_train_f32",
+        "layernorm_fwd_welford_train_bf16",
+        "var_mean_welford",
+        "welford_plus_sum",
+        "group_norm_stage0",
+        "group_norm_stage1",
+        "var_mean_stage1",
+    ):
+        fx = fixtures[name]
+        assert not fx["expected_admitted_m2a"], name
+        assert fx["expected_admitted_m2b"], name
+        ops = {op["op"] for op in fx["descriptor"]["ops"]}
+        assert "reduction_component" in ops, name
+        assert "masked" not in ops, name
+
+    assert (
+        fixtures["layernorm_fwd_welford_train_bf16"]["descriptor"]["buffers"][0][
+            "dtype"
+        ]
+        == "bfloat16"
+    )
+    assert fixtures["welford_plus_sum"]["expected_barriers"] == [
+        ["sum", "welford_reduce"]
+    ]
+    assert fixtures["group_norm_stage1"]["expected_barriers"] == [["welford_combine"]]
+    assert fixtures["var_mean_stage1"]["expected_barriers"] == [["welford_combine"]]
+
+    masked_gn = fixtures["group_norm_masked_stage0"]
+    assert not masked_gn["expected_admitted_m2a"]
+    assert not masked_gn["expected_admitted_m2b"]
+    assert any(op["op"] == "masked" for op in masked_gn["descriptor"]["ops"])
 
 
 def test_fixture_native_compiler_validation(tmp_path):
@@ -267,5 +311,109 @@ def test_fixture_gpu_replay_matches_eager(tmp_path):
         F.layer_norm(x1280, (1280,), w1280, b1280, 1e-5),
         rtol=1e-4,
         atol=1e-4,
+    )
+
+    # Milestone 2B Welford fixtures: training LayerNorm (f32/bf16), unsplit var_mean,
+    # mixed welford_reduce + sum, unmasked split GroupNorm (stage 0 -> stage 1),
+    # unmasked split var_mean stage 1, and masked split GroupNorm stage 0.
+    ln_w_mean, ln_w_rstd, ln_w_y = _run_fixture(
+        "layernorm_fwd_welford_train_f32", (x1280, w1280, b1280)
+    )
+    assert torch.allclose(
+        ln_w_y, F.layer_norm(x1280, (1280,), w1280, b1280, 1e-5), rtol=1e-4, atol=1e-4
+    )
+    assert torch.allclose(ln_w_mean.squeeze(-1), x1280.mean(-1), rtol=1e-5, atol=1e-5)
+    assert torch.allclose(
+        ln_w_rstd.squeeze(-1),
+        torch.rsqrt(x1280.var(-1, correction=0) + 1e-5),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
+    x1280_bf16 = x1280.to(torch.bfloat16)
+    w1280_bf16 = w1280.to(torch.bfloat16)
+    b1280_bf16 = b1280.to(torch.bfloat16)
+    ln_b_mean, ln_b_rstd, ln_b_y = _run_fixture(
+        "layernorm_fwd_welford_train_bf16", (x1280_bf16, w1280_bf16, b1280_bf16)
+    )
+    assert torch.allclose(
+        ln_b_y.float(),
+        F.layer_norm(x1280_bf16, (1280,), w1280_bf16, b1280_bf16, 1e-5).float(),
+        rtol=2e-2,
+        atol=2e-2,
+    )
+    assert torch.allclose(
+        ln_b_mean.squeeze(-1), x1280_bf16.float().mean(-1), rtol=1e-4, atol=1e-4
+    )
+    assert torch.allclose(
+        ln_b_rstd.squeeze(-1),
+        torch.rsqrt(x1280_bf16.float().var(-1, correction=0) + 1e-5),
+        rtol=1e-4,
+        atol=1e-4,
+    )
+
+    x4096 = torch.randn(300, 4096, device="cuda", generator=g)
+    vm_mean, vm_var = _run_fixture("var_mean_welford", (x4096,))
+    want_vm_var, want_vm_mean = torch.var_mean(x4096, dim=-1, correction=0)
+    assert torch.allclose(vm_mean, want_vm_mean, rtol=1e-5, atol=1e-5)
+    assert torch.allclose(vm_var, want_vm_var, rtol=1e-5, atol=1e-5)
+
+    wps_sum, wps_norm = _run_fixture("welford_plus_sum", (x4096,))
+    want_wps_norm = (x4096 - x4096.mean(-1, keepdim=True)) / (
+        x4096.std(-1, correction=0, keepdim=True) + 1e-5
+    )
+    assert torch.allclose(wps_sum, x4096.sum(-1), rtol=1e-4, atol=1e-4)
+    assert torch.allclose(wps_norm, want_wps_norm, rtol=1e-4, atol=1e-4)
+
+    gn320_x = torch.randn(1, 320, 64, 64, device="cuda", generator=g)
+    gn_pm, gn_pq, gn_pw = _run_fixture("group_norm_stage0", (gn320_x,))
+    assert torch.equal(gn_pw, torch.full_like(gn_pw, 8192.0))
+    gn_mean, gn_m2 = _run_fixture("group_norm_stage1", (gn_pm, gn_pq, gn_pw))
+    gn320_groups = gn320_x.view(1, 32, -1)
+    assert torch.allclose(
+        gn_mean.view(32), gn320_groups.mean(-1).view(32), rtol=1e-5, atol=1e-5
+    )
+    assert torch.allclose(
+        gn_m2.view(32) / gn320_groups.shape[-1],
+        gn320_groups.var(-1, correction=0).view(32),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
+    # Split var_mean stage 1 (8x37) on controlled partials with a ragged weight and zero-weight tail.
+    vm_pw = torch.full((8, 37), 8571.0, device="cuda")
+    vm_pw[:, -2] = 300000.0 - 35.0 * 8571.0
+    vm_pw[:, -1] = 0.0
+    vm_pm = torch.randn(8, 37, device="cuda", generator=g)
+    vm_pm[:, -1] = 0.0
+    vm_pq = torch.rand(8, 37, device="cuda", generator=g) * 1000.0
+    vm_pq[:, -1] = 0.0
+    vm1_mean, vm1_var = _run_fixture("var_mean_stage1", (vm_pm, vm_pq, vm_pw))
+    total_w = vm_pw.double().sum(-1)
+    want_m = (vm_pw.double() * vm_pm.double()).sum(-1) / total_w
+    want_v = (
+        vm_pq.double().sum(-1)
+        + (vm_pw.double() * (vm_pm.double() - want_m[:, None]) ** 2).sum(-1)
+    ) / total_w
+    assert torch.allclose(vm1_mean.double(), want_m, rtol=1e-5, atol=1e-5)
+    assert torch.allclose(vm1_var.double(), want_v, rtol=1e-5, atol=1e-5)
+
+    # Masked split GroupNorm stage 0 (1x640x32x32, 32 groups, 3 splits of 6827 -> total 20480/group).
+    gn640_x = torch.randn(1, 640, 32, 32, device="cuda", generator=g)
+    gnm_pm, gnm_pq, gnm_pw = _run_fixture("group_norm_masked_stage0", (gn640_x,))
+    assert torch.equal(
+        gnm_pw.view(32, 3).sum(-1), torch.full((32,), 20480.0, device="cuda")
+    )
+    gn640_groups = gn640_x.view(32, -1).double()
+    gnm_w = gnm_pw.view(32, 3).double()
+    gnm_m = gnm_pm.view(32, 3).double()
+    gnm_q = gnm_pq.view(32, 3).double()
+    comb_m = (gnm_w * gnm_m).sum(-1) / 20480.0
+    comb_v = (
+        gnm_q.sum(-1) + (gnm_w * (gnm_m - comb_m[:, None]) ** 2).sum(-1)
+    ) / 20480.0
+    assert torch.allclose(comb_m, gn640_groups.mean(-1), rtol=1e-5, atol=1e-5)
+    assert torch.allclose(
+        comb_v, gn640_groups.var(-1, correction=0), rtol=1e-5, atol=1e-5
     )
     assert replayed == REQUIRED_FIXTURES

@@ -302,6 +302,7 @@
     "schema": 3
    },
    "expected_admitted_m2a": true,
+   "expected_admitted_m2b": true,
    "expected_barriers": [
     [
      "sum",
@@ -672,6 +673,7 @@
     "schema": 3
    },
    "expected_admitted_m2a": true,
+   "expected_admitted_m2b": true,
    "expected_barriers": [
     [
      "sum",
@@ -734,6 +736,1378 @@
      "reduction": {
       "dims": [
        512
+      ],
+      "strides": [
+       1
+      ]
+     }
+    }
+   },
+   "scalars": []
+  },
+  "group_norm_masked_stage0": {
+   "category": "negative_masked",
+   "description": "F.group_norm(float32[1, 640, 32, 32], 32) ragged masked split stage 0 (refused in 2B, tracked on 4z8.25)",
+   "descriptor": {
+    "buffers": [
+     {
+      "access": "read",
+      "dtype": "float32",
+      "offset": {
+       "op": "constant",
+       "value": 0
+      },
+      "size": [
+       {
+        "op": "constant",
+        "value": 1
+       },
+       {
+        "op": "constant",
+        "value": 640
+       },
+       {
+        "op": "constant",
+        "value": 32
+       },
+       {
+        "op": "constant",
+        "value": 32
+       }
+      ],
+      "stride": [
+       {
+        "op": "constant",
+        "value": 655360
+       },
+       {
+        "op": "constant",
+        "value": 1024
+       },
+       {
+        "op": "constant",
+        "value": 32
+       },
+       {
+        "op": "constant",
+        "value": 1
+       }
+      ]
+     },
+     {
+      "access": "write",
+      "dtype": "float32",
+      "offset": {
+       "op": "constant",
+       "value": 0
+      },
+      "size": [
+       {
+        "op": "constant",
+        "value": 1
+       },
+       {
+        "op": "constant",
+        "value": 32
+       },
+       {
+        "op": "constant",
+        "value": 1
+       },
+       {
+        "op": "constant",
+        "value": 1
+       },
+       {
+        "op": "constant",
+        "value": 3
+       }
+      ],
+      "stride": [
+       {
+        "op": "constant",
+        "value": 96
+       },
+       {
+        "op": "constant",
+        "value": 3
+       },
+       {
+        "op": "constant",
+        "value": 96
+       },
+       {
+        "op": "constant",
+        "value": 96
+       },
+       {
+        "op": "constant",
+        "value": 1
+       }
+      ]
+     },
+     {
+      "access": "write",
+      "dtype": "float32",
+      "offset": {
+       "op": "constant",
+       "value": 0
+      },
+      "size": [
+       {
+        "op": "constant",
+        "value": 1
+       },
+       {
+        "op": "constant",
+        "value": 32
+       },
+       {
+        "op": "constant",
+        "value": 1
+       },
+       {
+        "op": "constant",
+        "value": 1
+       },
+       {
+        "op": "constant",
+        "value": 3
+       }
+      ],
+      "stride": [
+       {
+        "op": "constant",
+        "value": 96
+       },
+       {
+        "op": "constant",
+        "value": 3
+       },
+       {
+        "op": "constant",
+        "value": 96
+       },
+       {
+        "op": "constant",
+        "value": 96
+       },
+       {
+        "op": "constant",
+        "value": 1
+       }
+      ]
+     },
+     {
+      "access": "write",
+      "dtype": "float32",
+      "offset": {
+       "op": "constant",
+       "value": 0
+      },
+      "size": [
+       {
+        "op": "constant",
+        "value": 1
+       },
+       {
+        "op": "constant",
+        "value": 32
+       },
+       {
+        "op": "constant",
+        "value": 1
+       },
+       {
+        "op": "constant",
+        "value": 1
+       },
+       {
+        "op": "constant",
+        "value": 3
+       }
+      ],
+      "stride": [
+       {
+        "op": "constant",
+        "value": 96
+       },
+       {
+        "op": "constant",
+        "value": 3
+       },
+       {
+        "op": "constant",
+        "value": 96
+       },
+       {
+        "op": "constant",
+        "value": 96
+       },
+       {
+        "op": "constant",
+        "value": 1
+       }
+      ]
+     }
+    ],
+    "index_dtype": "int64",
+    "numel": {
+     "op": "constant",
+     "value": 96
+    },
+    "ops": [
+     {
+      "args": [],
+      "dtype": "int64",
+      "id": "tmp0",
+      "index": {
+       "args": [
+        {
+         "op": "reduction"
+        },
+        {
+         "args": [
+          {
+           "op": "constant",
+           "value": 6827
+          },
+          {
+           "args": [
+            {
+             "op": "linear"
+            },
+            {
+             "op": "constant",
+             "value": 3
+            }
+           ],
+           "op": "mod"
+          }
+         ],
+         "op": "mul"
+        }
+       ],
+       "op": "add"
+      },
+      "op": "index",
+      "semantic_dtype": "int64"
+     },
+     {
+      "args": [],
+      "dtype": "int64",
+      "id": "tmp1",
+      "op": "constant",
+      "semantic_dtype": "int64",
+      "value": 20480
+     },
+     {
+      "args": [
+       "tmp0",
+       "tmp1"
+      ],
+      "dtype": "bool",
+      "id": "tmp2",
+      "op": "lt",
+      "semantic_dtype": "bool"
+     },
+     {
+      "args": [
+       "tmp2"
+      ],
+      "body": [
+       {
+        "args": [],
+        "buffer": 0,
+        "dtype": "float32",
+        "id": "tmp3",
+        "index": {
+         "args": [
+          {
+           "args": [
+            {
+             "op": "constant",
+             "value": 20480
+            },
+            {
+             "args": [
+              {
+               "op": "linear"
+              },
+              {
+               "op": "constant",
+               "value": 3
+              }
+             ],
+             "op": "floor_div"
+            }
+           ],
+           "op": "mul"
+          },
+          {
+           "args": [
+            {
+             "args": [
+              {
+               "op": "reduction"
+              },
+              {
+               "args": [
+                {
+                 "op": "constant",
+                 "value": 6827
+                },
+                {
+                 "args": [
+                  {
+                   "op": "linear"
+                  },
+                  {
+                   "op": "constant",
+                   "value": 3
+                  }
+                 ],
+                 "op": "mod"
+                }
+               ],
+               "op": "mul"
+              }
+             ],
+             "op": "add"
+            },
+            {
+             "op": "constant",
+             "value": 20480
+            }
+           ],
+           "op": "mod"
+          }
+         ],
+         "op": "add"
+        },
+        "op": "load",
+        "semantic_dtype": "float32"
+       }
+      ],
+      "dtype": "float32",
+      "id": "tmp4",
+      "op": "masked",
+      "other": 0,
+      "result": "tmp3",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp2"
+      ],
+      "body": [
+       {
+        "args": [],
+        "dtype": "float32",
+        "id": "tmp5",
+        "op": "constant",
+        "semantic_dtype": "float32",
+        "value": 0.0
+       }
+      ],
+      "dtype": "float32",
+      "id": "tmp6",
+      "op": "masked",
+      "other": 0,
+      "result": "tmp5",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp2"
+      ],
+      "body": [
+       {
+        "args": [],
+        "dtype": "float32",
+        "id": "tmp7",
+        "op": "constant",
+        "semantic_dtype": "float32",
+        "value": 1.0
+       }
+      ],
+      "dtype": "float32",
+      "id": "tmp8",
+      "op": "masked",
+      "other": 0,
+      "result": "tmp7",
+      "semantic_dtype": "float32"
+     },
+     {
+      "accumulator_dtype": "float32",
+      "args": [
+       "tmp4",
+       "tmp6",
+       "tmp8"
+      ],
+      "dtype": "float32",
+      "id": "tmp9",
+      "op": "reduction",
+      "reduction_type": "welford_combine",
+      "semantic_dtype": "float32",
+      "source_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp9"
+      ],
+      "dtype": "float32",
+      "id": "tmp10",
+      "index": 0,
+      "op": "reduction_component",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp9"
+      ],
+      "dtype": "float32",
+      "id": "tmp11",
+      "index": 1,
+      "op": "reduction_component",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp9"
+      ],
+      "dtype": "float32",
+      "id": "tmp12",
+      "index": 2,
+      "op": "reduction_component",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp10"
+      ],
+      "buffer": 1,
+      "dtype": "float32",
+      "index": {
+       "op": "linear"
+      },
+      "iteration_scope": "outer",
+      "op": "store",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp11"
+      ],
+      "buffer": 2,
+      "dtype": "float32",
+      "index": {
+       "op": "linear"
+      },
+      "iteration_scope": "outer",
+      "op": "store",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp12"
+      ],
+      "buffer": 3,
+      "dtype": "float32",
+      "index": {
+       "op": "linear"
+      },
+      "iteration_scope": "outer",
+      "op": "store",
+      "semantic_dtype": "float32"
+     }
+    ],
+    "outer": {
+     "op": "constant",
+     "value": 96
+    },
+    "reduction_extent": {
+     "op": "constant",
+     "value": 6827
+    },
+    "scalars": [],
+    "schema": 3
+   },
+   "expected_admitted_m2a": false,
+   "expected_admitted_m2b": false,
+   "expected_barriers": [
+    [
+     "welford_combine"
+    ]
+   ],
+   "expected_layout": "masked",
+   "expected_store_scopes": [
+    "outer",
+    "outer",
+    "outer"
+   ],
+   "layouts": {
+    "tmp13": null,
+    "tmp16": null,
+    "tmp3": null
+   },
+   "scalars": []
+  },
+  "group_norm_stage0": {
+   "category": "welford_split_stage0",
+   "description": "F.group_norm(float32[1, 320, 64, 64], 32) unmasked split stage 0 (welford_reduce 160x8192)",
+   "descriptor": {
+    "buffers": [
+     {
+      "access": "read",
+      "dtype": "float32",
+      "offset": {
+       "op": "constant",
+       "value": 0
+      },
+      "size": [
+       {
+        "op": "constant",
+        "value": 1
+       },
+       {
+        "op": "constant",
+        "value": 320
+       },
+       {
+        "op": "constant",
+        "value": 64
+       },
+       {
+        "op": "constant",
+        "value": 64
+       }
+      ],
+      "stride": [
+       {
+        "op": "constant",
+        "value": 1310720
+       },
+       {
+        "op": "constant",
+        "value": 4096
+       },
+       {
+        "op": "constant",
+        "value": 64
+       },
+       {
+        "op": "constant",
+        "value": 1
+       }
+      ]
+     },
+     {
+      "access": "write",
+      "dtype": "float32",
+      "offset": {
+       "op": "constant",
+       "value": 0
+      },
+      "size": [
+       {
+        "op": "constant",
+        "value": 1
+       },
+       {
+        "op": "constant",
+        "value": 32
+       },
+       {
+        "op": "constant",
+        "value": 1
+       },
+       {
+        "op": "constant",
+        "value": 1
+       },
+       {
+        "op": "constant",
+        "value": 5
+       }
+      ],
+      "stride": [
+       {
+        "op": "constant",
+        "value": 160
+       },
+       {
+        "op": "constant",
+        "value": 5
+       },
+       {
+        "op": "constant",
+        "value": 160
+       },
+       {
+        "op": "constant",
+        "value": 160
+       },
+       {
+        "op": "constant",
+        "value": 1
+       }
+      ]
+     },
+     {
+      "access": "write",
+      "dtype": "float32",
+      "offset": {
+       "op": "constant",
+       "value": 0
+      },
+      "size": [
+       {
+        "op": "constant",
+        "value": 1
+       },
+       {
+        "op": "constant",
+        "value": 32
+       },
+       {
+        "op": "constant",
+        "value": 1
+       },
+       {
+        "op": "constant",
+        "value": 1
+       },
+       {
+        "op": "constant",
+        "value": 5
+       }
+      ],
+      "stride": [
+       {
+        "op": "constant",
+        "value": 160
+       },
+       {
+        "op": "constant",
+        "value": 5
+       },
+       {
+        "op": "constant",
+        "value": 160
+       },
+       {
+        "op": "constant",
+        "value": 160
+       },
+       {
+        "op": "constant",
+        "value": 1
+       }
+      ]
+     },
+     {
+      "access": "write",
+      "dtype": "float32",
+      "offset": {
+       "op": "constant",
+       "value": 0
+      },
+      "size": [
+       {
+        "op": "constant",
+        "value": 1
+       },
+       {
+        "op": "constant",
+        "value": 32
+       },
+       {
+        "op": "constant",
+        "value": 1
+       },
+       {
+        "op": "constant",
+        "value": 1
+       },
+       {
+        "op": "constant",
+        "value": 5
+       }
+      ],
+      "stride": [
+       {
+        "op": "constant",
+        "value": 160
+       },
+       {
+        "op": "constant",
+        "value": 5
+       },
+       {
+        "op": "constant",
+        "value": 160
+       },
+       {
+        "op": "constant",
+        "value": 160
+       },
+       {
+        "op": "constant",
+        "value": 1
+       }
+      ]
+     }
+    ],
+    "index_dtype": "int64",
+    "numel": {
+     "op": "constant",
+     "value": 160
+    },
+    "ops": [
+     {
+      "args": [],
+      "buffer": 0,
+      "dtype": "float32",
+      "id": "tmp0",
+      "index": {
+       "args": [
+        {
+         "op": "reduction"
+        },
+        {
+         "args": [
+          {
+           "op": "constant",
+           "value": 8192
+          },
+          {
+           "op": "linear"
+          }
+         ],
+         "op": "mul"
+        }
+       ],
+       "op": "add"
+      },
+      "op": "load",
+      "semantic_dtype": "float32"
+     },
+     {
+      "accumulator_dtype": "float32",
+      "args": [
+       "tmp0"
+      ],
+      "dtype": "float32",
+      "id": "tmp1",
+      "op": "reduction",
+      "reduction_type": "welford_reduce",
+      "semantic_dtype": "float32",
+      "source_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp1"
+      ],
+      "dtype": "float32",
+      "id": "tmp2",
+      "index": 0,
+      "op": "reduction_component",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp1"
+      ],
+      "dtype": "float32",
+      "id": "tmp3",
+      "index": 1,
+      "op": "reduction_component",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp1"
+      ],
+      "dtype": "float32",
+      "id": "tmp4",
+      "index": 2,
+      "op": "reduction_component",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp2"
+      ],
+      "buffer": 1,
+      "dtype": "float32",
+      "index": {
+       "op": "linear"
+      },
+      "iteration_scope": "outer",
+      "op": "store",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp3"
+      ],
+      "buffer": 2,
+      "dtype": "float32",
+      "index": {
+       "op": "linear"
+      },
+      "iteration_scope": "outer",
+      "op": "store",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp4"
+      ],
+      "buffer": 3,
+      "dtype": "float32",
+      "index": {
+       "op": "linear"
+      },
+      "iteration_scope": "outer",
+      "op": "store",
+      "semantic_dtype": "float32"
+     }
+    ],
+    "outer": {
+     "op": "constant",
+     "value": 160
+    },
+    "reduction_extent": {
+     "op": "constant",
+     "value": 8192
+    },
+    "scalars": [],
+    "schema": 3
+   },
+   "expected_admitted_m2a": false,
+   "expected_admitted_m2b": true,
+   "expected_barriers": [
+    [
+     "welford_reduce"
+    ]
+   ],
+   "expected_layout": "contiguous_row",
+   "expected_store_scopes": [
+    "outer",
+    "outer",
+    "outer"
+   ],
+   "layouts": {
+    "tmp0": {
+     "offset": 0,
+     "outer": {
+      "dims": [
+       160
+      ],
+      "strides": [
+       8192
+      ]
+     },
+     "reduction": {
+      "dims": [
+       8192
+      ],
+      "strides": [
+       1
+      ]
+     }
+    }
+   },
+   "scalars": []
+  },
+  "group_norm_stage1": {
+   "category": "welford_split_stage1",
+   "description": "F.group_norm(float32[1, 320, 64, 64], 32) unmasked split stage 1 (welford_combine 32x5)",
+   "descriptor": {
+    "buffers": [
+     {
+      "access": "read",
+      "dtype": "float32",
+      "offset": {
+       "op": "constant",
+       "value": 0
+      },
+      "size": [
+       {
+        "op": "constant",
+        "value": 1
+       },
+       {
+        "op": "constant",
+        "value": 32
+       },
+       {
+        "op": "constant",
+        "value": 1
+       },
+       {
+        "op": "constant",
+        "value": 1
+       },
+       {
+        "op": "constant",
+        "value": 5
+       }
+      ],
+      "stride": [
+       {
+        "op": "constant",
+        "value": 160
+       },
+       {
+        "op": "constant",
+        "value": 5
+       },
+       {
+        "op": "constant",
+        "value": 160
+       },
+       {
+        "op": "constant",
+        "value": 160
+       },
+       {
+        "op": "constant",
+        "value": 1
+       }
+      ]
+     },
+     {
+      "access": "read",
+      "dtype": "float32",
+      "offset": {
+       "op": "constant",
+       "value": 0
+      },
+      "size": [
+       {
+        "op": "constant",
+        "value": 1
+       },
+       {
+        "op": "constant",
+        "value": 32
+       },
+       {
+        "op": "constant",
+        "value": 1
+       },
+       {
+        "op": "constant",
+        "value": 1
+       },
+       {
+        "op": "constant",
+        "value": 5
+       }
+      ],
+      "stride": [
+       {
+        "op": "constant",
+        "value": 160
+       },
+       {
+        "op": "constant",
+        "value": 5
+       },
+       {
+        "op": "constant",
+        "value": 160
+       },
+       {
+        "op": "constant",
+        "value": 160
+       },
+       {
+        "op": "constant",
+        "value": 1
+       }
+      ]
+     },
+     {
+      "access": "read",
+      "dtype": "float32",
+      "offset": {
+       "op": "constant",
+       "value": 0
+      },
+      "size": [
+       {
+        "op": "constant",
+        "value": 1
+       },
+       {
+        "op": "constant",
+        "value": 32
+       },
+       {
+        "op": "constant",
+        "value": 1
+       },
+       {
+        "op": "constant",
+        "value": 1
+       },
+       {
+        "op": "constant",
+        "value": 5
+       }
+      ],
+      "stride": [
+       {
+        "op": "constant",
+        "value": 160
+       },
+       {
+        "op": "constant",
+        "value": 5
+       },
+       {
+        "op": "constant",
+        "value": 160
+       },
+       {
+        "op": "constant",
+        "value": 160
+       },
+       {
+        "op": "constant",
+        "value": 1
+       }
+      ]
+     },
+     {
+      "access": "write",
+      "dtype": "float32",
+      "offset": {
+       "op": "constant",
+       "value": 0
+      },
+      "size": [
+       {
+        "op": "constant",
+        "value": 1
+       },
+       {
+        "op": "constant",
+        "value": 32
+       },
+       {
+        "op": "constant",
+        "value": 1
+       },
+       {
+        "op": "constant",
+        "value": 1
+       }
+      ],
+      "stride": [
+       {
+        "op": "constant",
+        "value": 32
+       },
+       {
+        "op": "constant",
+        "value": 1
+       },
+       {
+        "op": "constant",
+        "value": 32
+       },
+       {
+        "op": "constant",
+        "value": 32
+       }
+      ]
+     },
+     {
+      "access": "write",
+      "dtype": "float32",
+      "offset": {
+       "op": "constant",
+       "value": 0
+      },
+      "size": [
+       {
+        "op": "constant",
+        "value": 1
+       },
+       {
+        "op": "constant",
+        "value": 32
+       },
+       {
+        "op": "constant",
+        "value": 1
+       },
+       {
+        "op": "constant",
+        "value": 1
+       }
+      ],
+      "stride": [
+       {
+        "op": "constant",
+        "value": 32
+       },
+       {
+        "op": "constant",
+        "value": 1
+       },
+       {
+        "op": "constant",
+        "value": 32
+       },
+       {
+        "op": "constant",
+        "value": 32
+       }
+      ]
+     }
+    ],
+    "index_dtype": "int64",
+    "numel": {
+     "op": "constant",
+     "value": 32
+    },
+    "ops": [
+     {
+      "args": [],
+      "buffer": 0,
+      "dtype": "float32",
+      "id": "tmp0",
+      "index": {
+       "args": [
+        {
+         "op": "reduction"
+        },
+        {
+         "args": [
+          {
+           "op": "constant",
+           "value": 5
+          },
+          {
+           "op": "linear"
+          }
+         ],
+         "op": "mul"
+        }
+       ],
+       "op": "add"
+      },
+      "op": "load",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [],
+      "buffer": 1,
+      "dtype": "float32",
+      "id": "tmp1",
+      "index": {
+       "args": [
+        {
+         "op": "reduction"
+        },
+        {
+         "args": [
+          {
+           "op": "constant",
+           "value": 5
+          },
+          {
+           "op": "linear"
+          }
+         ],
+         "op": "mul"
+        }
+       ],
+       "op": "add"
+      },
+      "op": "load",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [],
+      "buffer": 2,
+      "dtype": "float32",
+      "id": "tmp2",
+      "index": {
+       "args": [
+        {
+         "op": "reduction"
+        },
+        {
+         "args": [
+          {
+           "op": "constant",
+           "value": 5
+          },
+          {
+           "op": "linear"
+          }
+         ],
+         "op": "mul"
+        }
+       ],
+       "op": "add"
+      },
+      "op": "load",
+      "semantic_dtype": "float32"
+     },
+     {
+      "accumulator_dtype": "float32",
+      "args": [
+       "tmp0",
+       "tmp1",
+       "tmp2"
+      ],
+      "dtype": "float32",
+      "id": "tmp3",
+      "op": "reduction",
+      "reduction_type": "welford_combine",
+      "semantic_dtype": "float32",
+      "source_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp3"
+      ],
+      "dtype": "float32",
+      "id": "tmp4",
+      "index": 0,
+      "op": "reduction_component",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp3"
+      ],
+      "dtype": "float32",
+      "id": "tmp5",
+      "index": 1,
+      "op": "reduction_component",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp3"
+      ],
+      "dtype": "float32",
+      "id": "tmp6",
+      "index": 2,
+      "op": "reduction_component",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp4"
+      ],
+      "buffer": 3,
+      "dtype": "float32",
+      "index": {
+       "op": "linear"
+      },
+      "iteration_scope": "outer",
+      "op": "store",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp5"
+      ],
+      "buffer": 4,
+      "dtype": "float32",
+      "index": {
+       "op": "linear"
+      },
+      "iteration_scope": "outer",
+      "op": "store",
+      "semantic_dtype": "float32"
+     }
+    ],
+    "outer": {
+     "op": "constant",
+     "value": 32
+    },
+    "reduction_extent": {
+     "op": "constant",
+     "value": 5
+    },
+    "scalars": [],
+    "schema": 3
+   },
+   "expected_admitted_m2a": false,
+   "expected_admitted_m2b": true,
+   "expected_barriers": [
+    [
+     "welford_combine"
+    ]
+   ],
+   "expected_layout": "contiguous_row",
+   "expected_store_scopes": [
+    "outer",
+    "outer"
+   ],
+   "layouts": {
+    "tmp0": {
+     "offset": 0,
+     "outer": {
+      "dims": [
+       32
+      ],
+      "strides": [
+       5
+      ]
+     },
+     "reduction": {
+      "dims": [
+       5
+      ],
+      "strides": [
+       1
+      ]
+     }
+    },
+    "tmp1": {
+     "offset": 0,
+     "outer": {
+      "dims": [
+       32
+      ],
+      "strides": [
+       5
+      ]
+     },
+     "reduction": {
+      "dims": [
+       5
+      ],
+      "strides": [
+       1
+      ]
+     }
+    },
+    "tmp2": {
+     "offset": 0,
+     "outer": {
+      "dims": [
+       32
+      ],
+      "strides": [
+       5
+      ]
+     },
+     "reduction": {
+      "dims": [
+       5
       ],
       "strides": [
        1
@@ -1187,6 +2561,7 @@
     "schema": 3
    },
    "expected_admitted_m2a": true,
+   "expected_admitted_m2b": true,
    "expected_barriers": [
     [
      "sum",
@@ -1317,7 +2692,7 @@
   },
   "layernorm_bwd_k1_strided": {
    "category": "negative_layout",
-   "description": "F.layer_norm backward K1 dw+db split stage 1 (strided column stride=1024, refused in 2A)",
+   "description": "F.layer_norm backward K1 dw+db split stage 1 (strided column stride=1024, refused in 2A/2B)",
    "descriptor": {
     "buffers": [
      {
@@ -1778,6 +3153,7 @@
     "schema": 3
    },
    "expected_admitted_m2a": false,
+   "expected_admitted_m2b": false,
    "expected_barriers": [
     [
      "sum",
@@ -2309,6 +3685,7 @@
     "schema": 3
    },
    "expected_admitted_m2a": true,
+   "expected_admitted_m2b": true,
    "expected_barriers": [
     [
      "sum"
@@ -2404,8 +3781,8 @@
    "scalars": []
   },
   "layernorm_fwd_welford": {
-   "category": "negative_coupled",
-   "description": "F.layer_norm(float32[64, 1280], D>=1280): coupled welford_reduce (deferred to 2B)",
+   "category": "welford",
+   "description": "F.layer_norm inference forward (float32[64, 1280], D>=1280): coupled welford_reduce",
    "descriptor": {
     "buffers": [
      {
@@ -2731,6 +4108,7 @@
     "schema": 3
    },
    "expected_admitted_m2a": false,
+   "expected_admitted_m2b": true,
    "expected_barriers": [
     [
      "welford_reduce"
@@ -2742,6 +4120,1082 @@
    ],
    "layouts": {
     "store:3": {
+     "offset": 0,
+     "outer": {
+      "dims": [
+       64
+      ],
+      "strides": [
+       1280
+      ]
+     },
+     "reduction": {
+      "dims": [
+       1280
+      ],
+      "strides": [
+       1
+      ]
+     }
+    },
+    "tmp0": {
+     "offset": 0,
+     "outer": {
+      "dims": [
+       64
+      ],
+      "strides": [
+       1280
+      ]
+     },
+     "reduction": {
+      "dims": [
+       1280
+      ],
+      "strides": [
+       1
+      ]
+     }
+    },
+    "tmp12": {
+     "offset": 0,
+     "outer": {
+      "dims": [
+       64
+      ],
+      "strides": [
+       0
+      ]
+     },
+     "reduction": {
+      "dims": [
+       1280
+      ],
+      "strides": [
+       1
+      ]
+     }
+    },
+    "tmp14": {
+     "offset": 0,
+     "outer": {
+      "dims": [
+       64
+      ],
+      "strides": [
+       0
+      ]
+     },
+     "reduction": {
+      "dims": [
+       1280
+      ],
+      "strides": [
+       1
+      ]
+     }
+    }
+   },
+   "scalars": []
+  },
+  "layernorm_fwd_welford_train_bf16": {
+   "category": "welford",
+   "description": "F.layer_norm training forward (bfloat16[64, 1280], welford_reduce + mixed-precision casts + dual-scope stores)",
+   "descriptor": {
+    "buffers": [
+     {
+      "access": "read",
+      "dtype": "bfloat16",
+      "offset": {
+       "op": "constant",
+       "value": 0
+      },
+      "size": [
+       {
+        "op": "constant",
+        "value": 64
+       },
+       {
+        "op": "constant",
+        "value": 1280
+       }
+      ],
+      "stride": [
+       {
+        "op": "constant",
+        "value": 1280
+       },
+       {
+        "op": "constant",
+        "value": 1
+       }
+      ]
+     },
+     {
+      "access": "read",
+      "dtype": "bfloat16",
+      "offset": {
+       "op": "constant",
+       "value": 0
+      },
+      "size": [
+       {
+        "op": "constant",
+        "value": 1280
+       }
+      ],
+      "stride": [
+       {
+        "op": "constant",
+        "value": 1
+       }
+      ]
+     },
+     {
+      "access": "read",
+      "dtype": "bfloat16",
+      "offset": {
+       "op": "constant",
+       "value": 0
+      },
+      "size": [
+       {
+        "op": "constant",
+        "value": 1280
+       }
+      ],
+      "stride": [
+       {
+        "op": "constant",
+        "value": 1
+       }
+      ]
+     },
+     {
+      "access": "write",
+      "dtype": "float32",
+      "offset": {
+       "op": "constant",
+       "value": 0
+      },
+      "size": [
+       {
+        "op": "constant",
+        "value": 64
+       },
+       {
+        "op": "constant",
+        "value": 1
+       }
+      ],
+      "stride": [
+       {
+        "op": "constant",
+        "value": 1
+       },
+       {
+        "op": "constant",
+        "value": 1
+       }
+      ]
+     },
+     {
+      "access": "write",
+      "dtype": "float32",
+      "offset": {
+       "op": "constant",
+       "value": 0
+      },
+      "size": [
+       {
+        "op": "constant",
+        "value": 64
+       },
+       {
+        "op": "constant",
+        "value": 1
+       }
+      ],
+      "stride": [
+       {
+        "op": "constant",
+        "value": 1
+       },
+       {
+        "op": "constant",
+        "value": 1
+       }
+      ]
+     },
+     {
+      "access": "write",
+      "dtype": "bfloat16",
+      "offset": {
+       "op": "constant",
+       "value": 0
+      },
+      "size": [
+       {
+        "op": "constant",
+        "value": 64
+       },
+       {
+        "op": "constant",
+        "value": 1280
+       }
+      ],
+      "stride": [
+       {
+        "op": "constant",
+        "value": 1280
+       },
+       {
+        "op": "constant",
+        "value": 1
+       }
+      ]
+     }
+    ],
+    "index_dtype": "int64",
+    "numel": {
+     "op": "constant",
+     "value": 64
+    },
+    "ops": [
+     {
+      "args": [],
+      "buffer": 0,
+      "dtype": "bfloat16",
+      "id": "tmp0",
+      "index": {
+       "args": [
+        {
+         "op": "reduction"
+        },
+        {
+         "args": [
+          {
+           "op": "constant",
+           "value": 1280
+          },
+          {
+           "op": "linear"
+          }
+         ],
+         "op": "mul"
+        }
+       ],
+       "op": "add"
+      },
+      "op": "load",
+      "semantic_dtype": "bfloat16"
+     },
+     {
+      "args": [
+       "tmp0"
+      ],
+      "dtype": "float32",
+      "id": "tmp1",
+      "op": "cast",
+      "semantic_dtype": "bfloat16"
+     },
+     {
+      "args": [
+       "tmp1"
+      ],
+      "dtype": "float32",
+      "id": "tmp2",
+      "op": "cast",
+      "semantic_dtype": "float32"
+     },
+     {
+      "accumulator_dtype": "float32",
+      "args": [
+       "tmp2"
+      ],
+      "dtype": "float32",
+      "id": "tmp3",
+      "op": "reduction",
+      "reduction_type": "welford_reduce",
+      "semantic_dtype": "float32",
+      "source_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp3"
+      ],
+      "dtype": "float32",
+      "id": "tmp4",
+      "index": 0,
+      "op": "reduction_component",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp3"
+      ],
+      "dtype": "float32",
+      "id": "tmp5",
+      "index": 1,
+      "op": "reduction_component",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp3"
+      ],
+      "dtype": "float32",
+      "id": "tmp6",
+      "index": 2,
+      "op": "reduction_component",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp4"
+      ],
+      "buffer": 3,
+      "dtype": "float32",
+      "index": {
+       "op": "linear"
+      },
+      "iteration_scope": "outer",
+      "op": "store",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [],
+      "dtype": "float32",
+      "id": "tmp7",
+      "op": "constant",
+      "semantic_dtype": "float32",
+      "value": 1280.0
+     },
+     {
+      "args": [
+       "tmp5",
+       "tmp7"
+      ],
+      "dtype": "float32",
+      "id": "tmp8",
+      "op": "truediv",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [],
+      "dtype": "float32",
+      "id": "tmp9",
+      "op": "constant",
+      "semantic_dtype": "float32",
+      "value": 1e-05
+     },
+     {
+      "args": [
+       "tmp8",
+       "tmp9"
+      ],
+      "dtype": "float32",
+      "id": "tmp10",
+      "op": "add",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp10"
+      ],
+      "dtype": "float32",
+      "id": "tmp11",
+      "op": "rsqrt",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp11"
+      ],
+      "buffer": 4,
+      "dtype": "float32",
+      "index": {
+       "op": "linear"
+      },
+      "iteration_scope": "outer",
+      "op": "store",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp2",
+       "tmp4"
+      ],
+      "dtype": "float32",
+      "id": "tmp12",
+      "op": "sub",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp12",
+       "tmp11"
+      ],
+      "dtype": "float32",
+      "id": "tmp13",
+      "op": "mul",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [],
+      "buffer": 1,
+      "dtype": "bfloat16",
+      "id": "tmp14",
+      "index": {
+       "op": "reduction"
+      },
+      "op": "load",
+      "semantic_dtype": "bfloat16"
+     },
+     {
+      "args": [
+       "tmp14"
+      ],
+      "dtype": "float32",
+      "id": "tmp15",
+      "op": "cast",
+      "semantic_dtype": "bfloat16"
+     },
+     {
+      "args": [
+       "tmp15"
+      ],
+      "dtype": "float32",
+      "id": "tmp16",
+      "op": "cast",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp13",
+       "tmp16"
+      ],
+      "dtype": "float32",
+      "id": "tmp17",
+      "op": "mul",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [],
+      "buffer": 2,
+      "dtype": "bfloat16",
+      "id": "tmp18",
+      "index": {
+       "op": "reduction"
+      },
+      "op": "load",
+      "semantic_dtype": "bfloat16"
+     },
+     {
+      "args": [
+       "tmp18"
+      ],
+      "dtype": "float32",
+      "id": "tmp19",
+      "op": "cast",
+      "semantic_dtype": "bfloat16"
+     },
+     {
+      "args": [
+       "tmp19"
+      ],
+      "dtype": "float32",
+      "id": "tmp20",
+      "op": "cast",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp17",
+       "tmp20"
+      ],
+      "dtype": "float32",
+      "id": "tmp21",
+      "op": "add",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp21"
+      ],
+      "dtype": "float32",
+      "id": "tmp22",
+      "op": "cast",
+      "semantic_dtype": "bfloat16"
+     },
+     {
+      "args": [
+       "tmp22"
+      ],
+      "dtype": "bfloat16",
+      "id": "tmp23",
+      "op": "cast",
+      "semantic_dtype": "bfloat16"
+     },
+     {
+      "args": [
+       "tmp23"
+      ],
+      "buffer": 5,
+      "dtype": "bfloat16",
+      "index": {
+       "args": [
+        {
+         "op": "reduction"
+        },
+        {
+         "args": [
+          {
+           "op": "constant",
+           "value": 1280
+          },
+          {
+           "op": "linear"
+          }
+         ],
+         "op": "mul"
+        }
+       ],
+       "op": "add"
+      },
+      "iteration_scope": "reduction",
+      "op": "store",
+      "semantic_dtype": "bfloat16"
+     }
+    ],
+    "outer": {
+     "op": "constant",
+     "value": 64
+    },
+    "reduction_extent": {
+     "op": "constant",
+     "value": 1280
+    },
+    "scalars": [],
+    "schema": 3
+   },
+   "expected_admitted_m2a": false,
+   "expected_admitted_m2b": true,
+   "expected_barriers": [
+    [
+     "welford_reduce"
+    ]
+   ],
+   "expected_layout": "contiguous_row",
+   "expected_store_scopes": [
+    "outer",
+    "outer",
+    "reduction"
+   ],
+   "layouts": {
+    "store:5": {
+     "offset": 0,
+     "outer": {
+      "dims": [
+       64
+      ],
+      "strides": [
+       1280
+      ]
+     },
+     "reduction": {
+      "dims": [
+       1280
+      ],
+      "strides": [
+       1
+      ]
+     }
+    },
+    "tmp0": {
+     "offset": 0,
+     "outer": {
+      "dims": [
+       64
+      ],
+      "strides": [
+       1280
+      ]
+     },
+     "reduction": {
+      "dims": [
+       1280
+      ],
+      "strides": [
+       1
+      ]
+     }
+    },
+    "tmp14": {
+     "offset": 0,
+     "outer": {
+      "dims": [
+       64
+      ],
+      "strides": [
+       0
+      ]
+     },
+     "reduction": {
+      "dims": [
+       1280
+      ],
+      "strides": [
+       1
+      ]
+     }
+    },
+    "tmp18": {
+     "offset": 0,
+     "outer": {
+      "dims": [
+       64
+      ],
+      "strides": [
+       0
+      ]
+     },
+     "reduction": {
+      "dims": [
+       1280
+      ],
+      "strides": [
+       1
+      ]
+     }
+    }
+   },
+   "scalars": []
+  },
+  "layernorm_fwd_welford_train_f32": {
+   "category": "welford",
+   "description": "F.layer_norm training forward (float32[64, 1280], welford_reduce + dual-scope stores)",
+   "descriptor": {
+    "buffers": [
+     {
+      "access": "read",
+      "dtype": "float32",
+      "offset": {
+       "op": "constant",
+       "value": 0
+      },
+      "size": [
+       {
+        "op": "constant",
+        "value": 64
+       },
+       {
+        "op": "constant",
+        "value": 1280
+       }
+      ],
+      "stride": [
+       {
+        "op": "constant",
+        "value": 1280
+       },
+       {
+        "op": "constant",
+        "value": 1
+       }
+      ]
+     },
+     {
+      "access": "read",
+      "dtype": "float32",
+      "offset": {
+       "op": "constant",
+       "value": 0
+      },
+      "size": [
+       {
+        "op": "constant",
+        "value": 1280
+       }
+      ],
+      "stride": [
+       {
+        "op": "constant",
+        "value": 1
+       }
+      ]
+     },
+     {
+      "access": "read",
+      "dtype": "float32",
+      "offset": {
+       "op": "constant",
+       "value": 0
+      },
+      "size": [
+       {
+        "op": "constant",
+        "value": 1280
+       }
+      ],
+      "stride": [
+       {
+        "op": "constant",
+        "value": 1
+       }
+      ]
+     },
+     {
+      "access": "write",
+      "dtype": "float32",
+      "offset": {
+       "op": "constant",
+       "value": 0
+      },
+      "size": [
+       {
+        "op": "constant",
+        "value": 64
+       },
+       {
+        "op": "constant",
+        "value": 1
+       }
+      ],
+      "stride": [
+       {
+        "op": "constant",
+        "value": 1
+       },
+       {
+        "op": "constant",
+        "value": 1
+       }
+      ]
+     },
+     {
+      "access": "write",
+      "dtype": "float32",
+      "offset": {
+       "op": "constant",
+       "value": 0
+      },
+      "size": [
+       {
+        "op": "constant",
+        "value": 64
+       },
+       {
+        "op": "constant",
+        "value": 1
+       }
+      ],
+      "stride": [
+       {
+        "op": "constant",
+        "value": 1
+       },
+       {
+        "op": "constant",
+        "value": 1
+       }
+      ]
+     },
+     {
+      "access": "write",
+      "dtype": "float32",
+      "offset": {
+       "op": "constant",
+       "value": 0
+      },
+      "size": [
+       {
+        "op": "constant",
+        "value": 64
+       },
+       {
+        "op": "constant",
+        "value": 1280
+       }
+      ],
+      "stride": [
+       {
+        "op": "constant",
+        "value": 1280
+       },
+       {
+        "op": "constant",
+        "value": 1
+       }
+      ]
+     }
+    ],
+    "index_dtype": "int64",
+    "numel": {
+     "op": "constant",
+     "value": 64
+    },
+    "ops": [
+     {
+      "args": [],
+      "buffer": 0,
+      "dtype": "float32",
+      "id": "tmp0",
+      "index": {
+       "args": [
+        {
+         "op": "reduction"
+        },
+        {
+         "args": [
+          {
+           "op": "constant",
+           "value": 1280
+          },
+          {
+           "op": "linear"
+          }
+         ],
+         "op": "mul"
+        }
+       ],
+       "op": "add"
+      },
+      "op": "load",
+      "semantic_dtype": "float32"
+     },
+     {
+      "accumulator_dtype": "float32",
+      "args": [
+       "tmp0"
+      ],
+      "dtype": "float32",
+      "id": "tmp1",
+      "op": "reduction",
+      "reduction_type": "welford_reduce",
+      "semantic_dtype": "float32",
+      "source_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp1"
+      ],
+      "dtype": "float32",
+      "id": "tmp2",
+      "index": 0,
+      "op": "reduction_component",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp1"
+      ],
+      "dtype": "float32",
+      "id": "tmp3",
+      "index": 1,
+      "op": "reduction_component",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp1"
+      ],
+      "dtype": "float32",
+      "id": "tmp4",
+      "index": 2,
+      "op": "reduction_component",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp2"
+      ],
+      "buffer": 3,
+      "dtype": "float32",
+      "index": {
+       "op": "linear"
+      },
+      "iteration_scope": "outer",
+      "op": "store",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [],
+      "dtype": "float32",
+      "id": "tmp5",
+      "op": "constant",
+      "semantic_dtype": "float32",
+      "value": 1280.0
+     },
+     {
+      "args": [
+       "tmp3",
+       "tmp5"
+      ],
+      "dtype": "float32",
+      "id": "tmp6",
+      "op": "truediv",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [],
+      "dtype": "float32",
+      "id": "tmp7",
+      "op": "constant",
+      "semantic_dtype": "float32",
+      "value": 1e-05
+     },
+     {
+      "args": [
+       "tmp6",
+       "tmp7"
+      ],
+      "dtype": "float32",
+      "id": "tmp8",
+      "op": "add",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp8"
+      ],
+      "dtype": "float32",
+      "id": "tmp9",
+      "op": "rsqrt",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp9"
+      ],
+      "buffer": 4,
+      "dtype": "float32",
+      "index": {
+       "op": "linear"
+      },
+      "iteration_scope": "outer",
+      "op": "store",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp0",
+       "tmp2"
+      ],
+      "dtype": "float32",
+      "id": "tmp10",
+      "op": "sub",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp10",
+       "tmp9"
+      ],
+      "dtype": "float32",
+      "id": "tmp11",
+      "op": "mul",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [],
+      "buffer": 1,
+      "dtype": "float32",
+      "id": "tmp12",
+      "index": {
+       "op": "reduction"
+      },
+      "op": "load",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp11",
+       "tmp12"
+      ],
+      "dtype": "float32",
+      "id": "tmp13",
+      "op": "mul",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [],
+      "buffer": 2,
+      "dtype": "float32",
+      "id": "tmp14",
+      "index": {
+       "op": "reduction"
+      },
+      "op": "load",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp13",
+       "tmp14"
+      ],
+      "dtype": "float32",
+      "id": "tmp15",
+      "op": "add",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp15"
+      ],
+      "buffer": 5,
+      "dtype": "float32",
+      "index": {
+       "args": [
+        {
+         "op": "reduction"
+        },
+        {
+         "args": [
+          {
+           "op": "constant",
+           "value": 1280
+          },
+          {
+           "op": "linear"
+          }
+         ],
+         "op": "mul"
+        }
+       ],
+       "op": "add"
+      },
+      "iteration_scope": "reduction",
+      "op": "store",
+      "semantic_dtype": "float32"
+     }
+    ],
+    "outer": {
+     "op": "constant",
+     "value": 64
+    },
+    "reduction_extent": {
+     "op": "constant",
+     "value": 1280
+    },
+    "scalars": [],
+    "schema": 3
+   },
+   "expected_admitted_m2a": false,
+   "expected_admitted_m2b": true,
+   "expected_barriers": [
+    [
+     "welford_reduce"
+    ]
+   ],
+   "expected_layout": "contiguous_row",
+   "expected_store_scopes": [
+    "outer",
+    "outer",
+    "reduction"
+   ],
+   "layouts": {
+    "store:5": {
      "offset": 0,
      "outer": {
       "dims": [
@@ -3021,6 +5475,7 @@
     "schema": 3
    },
    "expected_admitted_m2a": true,
+   "expected_admitted_m2b": true,
    "expected_barriers": [
     [
      "max"
@@ -3297,6 +5752,7 @@
     "schema": 3
    },
    "expected_admitted_m2a": true,
+   "expected_admitted_m2b": true,
    "expected_barriers": [
     [
      "max"
@@ -3543,6 +5999,7 @@
     "schema": 3
    },
    "expected_admitted_m2a": true,
+   "expected_admitted_m2b": true,
    "expected_barriers": [
     [
      "min",
@@ -3787,6 +6244,7 @@
     "schema": 3
    },
    "expected_admitted_m2a": true,
+   "expected_admitted_m2b": true,
    "expected_barriers": [
     [
      "max"
@@ -4069,6 +6527,7 @@
     "schema": 3
    },
    "expected_admitted_m2a": true,
+   "expected_admitted_m2b": true,
    "expected_barriers": [
     [
      "max"
@@ -4371,6 +6830,7 @@
     "schema": 3
    },
    "expected_admitted_m2a": true,
+   "expected_admitted_m2b": true,
    "expected_barriers": [
     [
      "sum"
@@ -4606,6 +7066,7 @@
     "schema": 3
    },
    "expected_admitted_m2a": true,
+   "expected_admitted_m2b": true,
    "expected_barriers": [
     [
      "sum",
@@ -4879,6 +7340,7 @@
     "schema": 3
    },
    "expected_admitted_m2a": true,
+   "expected_admitted_m2b": true,
    "expected_barriers": [
     [
      "sum"
@@ -4906,6 +7368,995 @@
      "reduction": {
       "dims": [
        512
+      ],
+      "strides": [
+       1
+      ]
+     }
+    }
+   },
+   "scalars": []
+  },
+  "var_mean_stage1": {
+   "category": "welford_split_stage1",
+   "description": "torch.var_mean(float32[8, 300000], dim=-1, correction=0) unmasked split stage 1 (welford_combine 8x37)",
+   "descriptor": {
+    "buffers": [
+     {
+      "access": "read",
+      "dtype": "float32",
+      "offset": {
+       "op": "constant",
+       "value": 0
+      },
+      "size": [
+       {
+        "op": "constant",
+        "value": 8
+       },
+       {
+        "op": "constant",
+        "value": 37
+       }
+      ],
+      "stride": [
+       {
+        "op": "constant",
+        "value": 37
+       },
+       {
+        "op": "constant",
+        "value": 1
+       }
+      ]
+     },
+     {
+      "access": "read",
+      "dtype": "float32",
+      "offset": {
+       "op": "constant",
+       "value": 0
+      },
+      "size": [
+       {
+        "op": "constant",
+        "value": 8
+       },
+       {
+        "op": "constant",
+        "value": 37
+       }
+      ],
+      "stride": [
+       {
+        "op": "constant",
+        "value": 37
+       },
+       {
+        "op": "constant",
+        "value": 1
+       }
+      ]
+     },
+     {
+      "access": "read",
+      "dtype": "float32",
+      "offset": {
+       "op": "constant",
+       "value": 0
+      },
+      "size": [
+       {
+        "op": "constant",
+        "value": 8
+       },
+       {
+        "op": "constant",
+        "value": 37
+       }
+      ],
+      "stride": [
+       {
+        "op": "constant",
+        "value": 37
+       },
+       {
+        "op": "constant",
+        "value": 1
+       }
+      ]
+     },
+     {
+      "access": "write",
+      "dtype": "float32",
+      "offset": {
+       "op": "constant",
+       "value": 0
+      },
+      "size": [
+       {
+        "op": "constant",
+        "value": 8
+       }
+      ],
+      "stride": [
+       {
+        "op": "constant",
+        "value": 1
+       }
+      ]
+     },
+     {
+      "access": "write",
+      "dtype": "float32",
+      "offset": {
+       "op": "constant",
+       "value": 0
+      },
+      "size": [
+       {
+        "op": "constant",
+        "value": 8
+       }
+      ],
+      "stride": [
+       {
+        "op": "constant",
+        "value": 1
+       }
+      ]
+     }
+    ],
+    "index_dtype": "int64",
+    "numel": {
+     "op": "constant",
+     "value": 8
+    },
+    "ops": [
+     {
+      "args": [],
+      "buffer": 0,
+      "dtype": "float32",
+      "id": "tmp0",
+      "index": {
+       "args": [
+        {
+         "op": "reduction"
+        },
+        {
+         "args": [
+          {
+           "op": "constant",
+           "value": 37
+          },
+          {
+           "op": "linear"
+          }
+         ],
+         "op": "mul"
+        }
+       ],
+       "op": "add"
+      },
+      "op": "load",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [],
+      "buffer": 1,
+      "dtype": "float32",
+      "id": "tmp1",
+      "index": {
+       "args": [
+        {
+         "op": "reduction"
+        },
+        {
+         "args": [
+          {
+           "op": "constant",
+           "value": 37
+          },
+          {
+           "op": "linear"
+          }
+         ],
+         "op": "mul"
+        }
+       ],
+       "op": "add"
+      },
+      "op": "load",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [],
+      "buffer": 2,
+      "dtype": "float32",
+      "id": "tmp2",
+      "index": {
+       "args": [
+        {
+         "op": "reduction"
+        },
+        {
+         "args": [
+          {
+           "op": "constant",
+           "value": 37
+          },
+          {
+           "op": "linear"
+          }
+         ],
+         "op": "mul"
+        }
+       ],
+       "op": "add"
+      },
+      "op": "load",
+      "semantic_dtype": "float32"
+     },
+     {
+      "accumulator_dtype": "float32",
+      "args": [
+       "tmp0",
+       "tmp1",
+       "tmp2"
+      ],
+      "dtype": "float32",
+      "id": "tmp3",
+      "op": "reduction",
+      "reduction_type": "welford_combine",
+      "semantic_dtype": "float32",
+      "source_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp3"
+      ],
+      "dtype": "float32",
+      "id": "tmp4",
+      "index": 0,
+      "op": "reduction_component",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp3"
+      ],
+      "dtype": "float32",
+      "id": "tmp5",
+      "index": 1,
+      "op": "reduction_component",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp3"
+      ],
+      "dtype": "float32",
+      "id": "tmp6",
+      "index": 2,
+      "op": "reduction_component",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp4"
+      ],
+      "buffer": 3,
+      "dtype": "float32",
+      "index": {
+       "op": "linear"
+      },
+      "iteration_scope": "outer",
+      "op": "store",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [],
+      "dtype": "float32",
+      "id": "tmp7",
+      "op": "constant",
+      "semantic_dtype": "float32",
+      "value": 300000.0
+     },
+     {
+      "args": [
+       "tmp5",
+       "tmp7"
+      ],
+      "dtype": "float32",
+      "id": "tmp8",
+      "op": "truediv",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp8"
+      ],
+      "buffer": 4,
+      "dtype": "float32",
+      "index": {
+       "op": "linear"
+      },
+      "iteration_scope": "outer",
+      "op": "store",
+      "semantic_dtype": "float32"
+     }
+    ],
+    "outer": {
+     "op": "constant",
+     "value": 8
+    },
+    "reduction_extent": {
+     "op": "constant",
+     "value": 37
+    },
+    "scalars": [],
+    "schema": 3
+   },
+   "expected_admitted_m2a": false,
+   "expected_admitted_m2b": true,
+   "expected_barriers": [
+    [
+     "welford_combine"
+    ]
+   ],
+   "expected_layout": "contiguous_row",
+   "expected_store_scopes": [
+    "outer",
+    "outer"
+   ],
+   "layouts": {
+    "tmp0": {
+     "offset": 0,
+     "outer": {
+      "dims": [
+       8
+      ],
+      "strides": [
+       37
+      ]
+     },
+     "reduction": {
+      "dims": [
+       37
+      ],
+      "strides": [
+       1
+      ]
+     }
+    },
+    "tmp1": {
+     "offset": 0,
+     "outer": {
+      "dims": [
+       8
+      ],
+      "strides": [
+       37
+      ]
+     },
+     "reduction": {
+      "dims": [
+       37
+      ],
+      "strides": [
+       1
+      ]
+     }
+    },
+    "tmp2": {
+     "offset": 0,
+     "outer": {
+      "dims": [
+       8
+      ],
+      "strides": [
+       37
+      ]
+     },
+     "reduction": {
+      "dims": [
+       37
+      ],
+      "strides": [
+       1
+      ]
+     }
+    }
+   },
+   "scalars": []
+  },
+  "var_mean_welford": {
+   "category": "welford_outer_only",
+   "description": "torch.var_mean(float32[300, 4096], dim=-1, correction=0): unsplit welford_reduce outer-only",
+   "descriptor": {
+    "buffers": [
+     {
+      "access": "read",
+      "dtype": "float32",
+      "offset": {
+       "op": "constant",
+       "value": 0
+      },
+      "size": [
+       {
+        "op": "constant",
+        "value": 300
+       },
+       {
+        "op": "constant",
+        "value": 4096
+       }
+      ],
+      "stride": [
+       {
+        "op": "constant",
+        "value": 4096
+       },
+       {
+        "op": "constant",
+        "value": 1
+       }
+      ]
+     },
+     {
+      "access": "write",
+      "dtype": "float32",
+      "offset": {
+       "op": "constant",
+       "value": 0
+      },
+      "size": [
+       {
+        "op": "constant",
+        "value": 300
+       }
+      ],
+      "stride": [
+       {
+        "op": "constant",
+        "value": 1
+       }
+      ]
+     },
+     {
+      "access": "write",
+      "dtype": "float32",
+      "offset": {
+       "op": "constant",
+       "value": 0
+      },
+      "size": [
+       {
+        "op": "constant",
+        "value": 300
+       }
+      ],
+      "stride": [
+       {
+        "op": "constant",
+        "value": 1
+       }
+      ]
+     }
+    ],
+    "index_dtype": "int64",
+    "numel": {
+     "op": "constant",
+     "value": 300
+    },
+    "ops": [
+     {
+      "args": [],
+      "buffer": 0,
+      "dtype": "float32",
+      "id": "tmp0",
+      "index": {
+       "args": [
+        {
+         "op": "reduction"
+        },
+        {
+         "args": [
+          {
+           "op": "constant",
+           "value": 4096
+          },
+          {
+           "op": "linear"
+          }
+         ],
+         "op": "mul"
+        }
+       ],
+       "op": "add"
+      },
+      "op": "load",
+      "semantic_dtype": "float32"
+     },
+     {
+      "accumulator_dtype": "float32",
+      "args": [
+       "tmp0"
+      ],
+      "dtype": "float32",
+      "id": "tmp1",
+      "op": "reduction",
+      "reduction_type": "welford_reduce",
+      "semantic_dtype": "float32",
+      "source_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp1"
+      ],
+      "dtype": "float32",
+      "id": "tmp2",
+      "index": 0,
+      "op": "reduction_component",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp1"
+      ],
+      "dtype": "float32",
+      "id": "tmp3",
+      "index": 1,
+      "op": "reduction_component",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp1"
+      ],
+      "dtype": "float32",
+      "id": "tmp4",
+      "index": 2,
+      "op": "reduction_component",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp2"
+      ],
+      "buffer": 1,
+      "dtype": "float32",
+      "index": {
+       "op": "linear"
+      },
+      "iteration_scope": "outer",
+      "op": "store",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [],
+      "dtype": "float32",
+      "id": "tmp5",
+      "op": "constant",
+      "semantic_dtype": "float32",
+      "value": 4096.0
+     },
+     {
+      "args": [
+       "tmp3",
+       "tmp5"
+      ],
+      "dtype": "float32",
+      "id": "tmp6",
+      "op": "truediv",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp6"
+      ],
+      "buffer": 2,
+      "dtype": "float32",
+      "index": {
+       "op": "linear"
+      },
+      "iteration_scope": "outer",
+      "op": "store",
+      "semantic_dtype": "float32"
+     }
+    ],
+    "outer": {
+     "op": "constant",
+     "value": 300
+    },
+    "reduction_extent": {
+     "op": "constant",
+     "value": 4096
+    },
+    "scalars": [],
+    "schema": 3
+   },
+   "expected_admitted_m2a": false,
+   "expected_admitted_m2b": true,
+   "expected_barriers": [
+    [
+     "welford_reduce"
+    ]
+   ],
+   "expected_layout": "contiguous_row",
+   "expected_store_scopes": [
+    "outer",
+    "outer"
+   ],
+   "layouts": {
+    "tmp0": {
+     "offset": 0,
+     "outer": {
+      "dims": [
+       300
+      ],
+      "strides": [
+       4096
+      ]
+     },
+     "reduction": {
+      "dims": [
+       4096
+      ],
+      "strides": [
+       1
+      ]
+     }
+    }
+   },
+   "scalars": []
+  },
+  "welford_plus_sum": {
+   "category": "welford_mixed",
+   "description": "Mixed sum + welford_reduce barrier on float32[300, 4096] with dual-scope stores",
+   "descriptor": {
+    "buffers": [
+     {
+      "access": "read",
+      "dtype": "float32",
+      "offset": {
+       "op": "constant",
+       "value": 0
+      },
+      "size": [
+       {
+        "op": "constant",
+        "value": 300
+       },
+       {
+        "op": "constant",
+        "value": 4096
+       }
+      ],
+      "stride": [
+       {
+        "op": "constant",
+        "value": 4096
+       },
+       {
+        "op": "constant",
+        "value": 1
+       }
+      ]
+     },
+     {
+      "access": "write",
+      "dtype": "float32",
+      "offset": {
+       "op": "constant",
+       "value": 0
+      },
+      "size": [
+       {
+        "op": "constant",
+        "value": 300
+       }
+      ],
+      "stride": [
+       {
+        "op": "constant",
+        "value": 1
+       }
+      ]
+     },
+     {
+      "access": "write",
+      "dtype": "float32",
+      "offset": {
+       "op": "constant",
+       "value": 0
+      },
+      "size": [
+       {
+        "op": "constant",
+        "value": 300
+       },
+       {
+        "op": "constant",
+        "value": 4096
+       }
+      ],
+      "stride": [
+       {
+        "op": "constant",
+        "value": 4096
+       },
+       {
+        "op": "constant",
+        "value": 1
+       }
+      ]
+     }
+    ],
+    "index_dtype": "int64",
+    "numel": {
+     "op": "constant",
+     "value": 300
+    },
+    "ops": [
+     {
+      "args": [],
+      "buffer": 0,
+      "dtype": "float32",
+      "id": "tmp0",
+      "index": {
+       "args": [
+        {
+         "op": "reduction"
+        },
+        {
+         "args": [
+          {
+           "op": "constant",
+           "value": 4096
+          },
+          {
+           "op": "linear"
+          }
+         ],
+         "op": "mul"
+        }
+       ],
+       "op": "add"
+      },
+      "op": "load",
+      "semantic_dtype": "float32"
+     },
+     {
+      "accumulator_dtype": "float32",
+      "args": [
+       "tmp0"
+      ],
+      "dtype": "float32",
+      "id": "tmp1",
+      "op": "reduction",
+      "reduction_type": "sum",
+      "semantic_dtype": "float32",
+      "source_dtype": "float32"
+     },
+     {
+      "accumulator_dtype": "float32",
+      "args": [
+       "tmp0"
+      ],
+      "dtype": "float32",
+      "id": "tmp2",
+      "op": "reduction",
+      "reduction_type": "welford_reduce",
+      "semantic_dtype": "float32",
+      "source_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp2"
+      ],
+      "dtype": "float32",
+      "id": "tmp3",
+      "index": 0,
+      "op": "reduction_component",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp2"
+      ],
+      "dtype": "float32",
+      "id": "tmp4",
+      "index": 1,
+      "op": "reduction_component",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp2"
+      ],
+      "dtype": "float32",
+      "id": "tmp5",
+      "index": 2,
+      "op": "reduction_component",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp1"
+      ],
+      "buffer": 1,
+      "dtype": "float32",
+      "index": {
+       "op": "linear"
+      },
+      "iteration_scope": "outer",
+      "op": "store",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [],
+      "dtype": "float32",
+      "id": "tmp6",
+      "op": "constant",
+      "semantic_dtype": "float32",
+      "value": 4096.0
+     },
+     {
+      "args": [
+       "tmp1",
+       "tmp6"
+      ],
+      "dtype": "float32",
+      "id": "tmp7",
+      "op": "truediv",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp0",
+       "tmp7"
+      ],
+      "dtype": "float32",
+      "id": "tmp8",
+      "op": "sub",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp4",
+       "tmp6"
+      ],
+      "dtype": "float32",
+      "id": "tmp9",
+      "op": "truediv",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp9"
+      ],
+      "dtype": "float32",
+      "id": "tmp10",
+      "op": "sqrt",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [],
+      "dtype": "float32",
+      "id": "tmp11",
+      "op": "constant",
+      "semantic_dtype": "float32",
+      "value": 1e-05
+     },
+     {
+      "args": [
+       "tmp10",
+       "tmp11"
+      ],
+      "dtype": "float32",
+      "id": "tmp12",
+      "op": "add",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp8",
+       "tmp12"
+      ],
+      "dtype": "float32",
+      "id": "tmp13",
+      "op": "truediv",
+      "semantic_dtype": "float32"
+     },
+     {
+      "args": [
+       "tmp13"
+      ],
+      "buffer": 2,
+      "dtype": "float32",
+      "index": {
+       "args": [
+        {
+         "op": "reduction"
+        },
+        {
+         "args": [
+          {
+           "op": "constant",
+           "value": 4096
+          },
+          {
+           "op": "linear"
+          }
+         ],
+         "op": "mul"
+        }
+       ],
+       "op": "add"
+      },
+      "iteration_scope": "reduction",
+      "op": "store",
+      "semantic_dtype": "float32"
+     }
+    ],
+    "outer": {
+     "op": "constant",
+     "value": 300
+    },
+    "reduction_extent": {
+     "op": "constant",
+     "value": 4096
+    },
+    "scalars": [],
+    "schema": 3
+   },
+   "expected_admitted_m2a": false,
+   "expected_admitted_m2b": true,
+   "expected_barriers": [
+    [
+     "sum",
+     "welford_reduce"
+    ]
+   ],
+   "expected_layout": "contiguous_row",
+   "expected_store_scopes": [
+    "outer",
+    "reduction"
+   ],
+   "layouts": {
+    "store:2": {
+     "offset": 0,
+     "outer": {
+      "dims": [
+       300
+      ],
+      "strides": [
+       4096
+      ]
+     },
+     "reduction": {
+      "dims": [
+       4096
+      ],
+      "strides": [
+       1
+      ]
+     }
+    },
+    "tmp0": {
+     "offset": 0,
+     "outer": {
+      "dims": [
+       300
+      ],
+      "strides": [
+       4096
+      ]
+     },
+     "reduction": {
+      "dims": [
+       4096
       ],
       "strides": [
        1
