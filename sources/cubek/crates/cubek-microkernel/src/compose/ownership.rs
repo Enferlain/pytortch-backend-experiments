@@ -16,12 +16,12 @@
 
 use crate::compose::{
     BarrierSpec, ComposeHeldShape, ComposeProgram, ComposeSpec, HeldLineFamily, HeldRow,
-    RetentionSummary,
+    ReduceItemKind, RetentionSummary,
 };
 use crate::reduce::{ReduceOperation, read_mapped};
 use cubecl::ir::ElemType;
 use cubecl::tile::space::UnitShare;
-use cubecl::tile::{Carrier, Monoid};
+use cubecl::tile::{Carrier, Monoid, Welford};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_std::Hardware;
 
@@ -115,22 +115,787 @@ fn init_outer_words(#[comptime] total_outer_live_words: usize) -> Sequence<u32> 
     words
 }
 
-/// Allocates a compile-time [`Sequence<Acc>`] initialized to each item's monoid identity.
+/// Allocates a compile-time [`Sequence<Acc>`] initialized to each item's identity across all
+/// projected results in `barrier_spec` (`1` entry per scalar item, `3` entries `(0, 0, 0)` per
+/// coupled Welford item).
 #[cube]
 fn init_barrier_accs<Acc: Numeric>(#[comptime] barrier_spec: BarrierSpec) -> Sequence<Acc> {
     let mut accs = Sequence::<Acc>::new();
     let m_items = comptime!(barrier_spec.items.len());
     #[unroll]
     for m in 0usize..m_items {
-        let op = comptime!(
-            barrier_spec.items[m]
-                .scalar_operation()
-                .expect("Milestone 2A supports scalar reduction items")
-        );
-        let monoid = comptime!(op.monoid());
-        accs.push(Monoid::identity::<Acc>(monoid));
+        match comptime!(barrier_spec.items[m].kind) {
+            ReduceItemKind::Scalar(op) => {
+                accs.push(Monoid::identity::<Acc>(comptime!(op.monoid())));
+            }
+            ReduceItemKind::WelfordReduce | ReduceItemKind::WelfordCombine => {
+                let zero = Acc::from_int(0);
+                accs.push(zero);
+                accs.push(zero);
+                accs.push(zero);
+            }
+        }
     }
     accs
+}
+
+/// Allocates vector-width scalar accumulators for scalar items co-resident in a coupled barrier.
+#[cube]
+fn init_coupled_scalar_vecs<Acc: Numeric, N: Size>(
+    #[comptime] barrier_spec: BarrierSpec,
+) -> Sequence<Vector<Acc, N>> {
+    let mut accs = Sequence::<Vector<Acc, N>>::new();
+    let m_items = comptime!(barrier_spec.items.len());
+    #[unroll]
+    for m in 0usize..m_items {
+        if let ReduceItemKind::Scalar(op) = comptime!(barrier_spec.items[m].kind) {
+            accs.push(Vector::<Acc, N>::new(Monoid::identity::<Acc>(comptime!(
+                op.monoid()
+            ))));
+        }
+    }
+    accs
+}
+
+/// Allocates vector-width [`Welford<Acc, N>`] accumulators for Welford items in a coupled barrier.
+#[cube]
+fn init_coupled_welford_vecs<Acc: Numeric, N: Size>(
+    #[comptime] barrier_spec: BarrierSpec,
+) -> Sequence<Welford<Acc, N>> {
+    let mut accs = Sequence::<Welford<Acc, N>>::new();
+    let m_items = comptime!(barrier_spec.items.len());
+    #[unroll]
+    for m in 0usize..m_items {
+        if comptime!(barrier_spec.items[m].is_welford()) {
+            accs.push(Welford::<Acc, N>::identity());
+        }
+    }
+    accs
+}
+
+/// Initializes coupled barrier accumulators from the first active line's inputs (`Welford::single`
+/// peel for `WelfordReduce`, `Welford::from_partial` for `WelfordCombine`, direct mapped vector
+/// for co-resident `Scalar` items).
+#[cube]
+fn accum_coupled_first<Acc: Numeric, N: Size>(
+    inputs: &Sequence<Vector<Acc, N>>,
+    scalar_accs: &mut Sequence<Vector<Acc, N>>,
+    welford_accs: &mut Sequence<Welford<Acc, N>>,
+    #[comptime] barrier_spec: BarrierSpec,
+) {
+    let m_items = comptime!(barrier_spec.items.len());
+    #[unroll]
+    for m in 0usize..m_items {
+        let in_off = comptime!(barrier_spec.input_offset(m));
+        match comptime!(barrier_spec.items[m].kind) {
+            ReduceItemKind::Scalar(op) => {
+                let s_slot = comptime!(barrier_spec.scalar_slot(m));
+                let mapped = read_mapped::<Acc, N>(*inputs.index(in_off), comptime!(op.read_map()));
+                *scalar_accs.index_mut(s_slot) = mapped;
+            }
+            ReduceItemKind::WelfordReduce => {
+                let w_slot = comptime!(barrier_spec.welford_slot(m));
+                let x = *inputs.index(in_off);
+                *welford_accs.index_mut(w_slot) = Welford::<Acc, N>::single(x);
+            }
+            ReduceItemKind::WelfordCombine => {
+                let w_slot = comptime!(barrier_spec.welford_slot(m));
+                let p = Welford::<Acc, N>::from_partial(
+                    *inputs.index(in_off),
+                    *inputs.index(comptime!(in_off + 1)),
+                    *inputs.index(comptime!(in_off + 2)),
+                );
+                *welford_accs.index_mut(w_slot) = p;
+            }
+        }
+    }
+}
+
+/// Updates coupled barrier accumulators with a subsequent active line's inputs.
+#[cube]
+fn accum_coupled_next<Acc: Numeric, N: Size>(
+    inputs: &Sequence<Vector<Acc, N>>,
+    scalar_accs: &mut Sequence<Vector<Acc, N>>,
+    welford_accs: &mut Sequence<Welford<Acc, N>>,
+    #[comptime] barrier_spec: BarrierSpec,
+) {
+    let m_items = comptime!(barrier_spec.items.len());
+    #[unroll]
+    for m in 0usize..m_items {
+        let in_off = comptime!(barrier_spec.input_offset(m));
+        match comptime!(barrier_spec.items[m].kind) {
+            ReduceItemKind::Scalar(op) => {
+                let s_slot = comptime!(barrier_spec.scalar_slot(m));
+                let monoid = comptime!(op.monoid());
+                let mapped = read_mapped::<Acc, N>(*inputs.index(in_off), comptime!(op.read_map()));
+                let cur = *scalar_accs.index(s_slot);
+                *scalar_accs.index_mut(s_slot) = monoid.combine::<Vector<Acc, N>>(cur, mapped);
+            }
+            ReduceItemKind::WelfordReduce => {
+                let w_slot = comptime!(barrier_spec.welford_slot(m));
+                let x = *inputs.index(in_off);
+                let cur = *welford_accs.index(w_slot);
+                *welford_accs.index_mut(w_slot) = cur.accumulate_value(x);
+            }
+            ReduceItemKind::WelfordCombine => {
+                let w_slot = comptime!(barrier_spec.welford_slot(m));
+                let p = Welford::<Acc, N>::from_partial(
+                    *inputs.index(in_off),
+                    *inputs.index(comptime!(in_off + 1)),
+                    *inputs.index(comptime!(in_off + 2)),
+                );
+                let cur = *welford_accs.index(w_slot);
+                *welford_accs.index_mut(w_slot) = Welford::<Acc, N>::combine(cur, p);
+            }
+        }
+    }
+}
+
+/// Combines two independent coupled accumulator chains (`dst = combine(dst, src)`).
+#[cube]
+fn merge_coupled_chains<Acc: Numeric, N: Size>(
+    dst_scalar: &mut Sequence<Vector<Acc, N>>,
+    dst_welford: &mut Sequence<Welford<Acc, N>>,
+    src_scalar: &Sequence<Vector<Acc, N>>,
+    src_welford: &Sequence<Welford<Acc, N>>,
+    #[comptime] barrier_spec: BarrierSpec,
+) {
+    let m_items = comptime!(barrier_spec.items.len());
+    #[unroll]
+    for m in 0usize..m_items {
+        match comptime!(barrier_spec.items[m].kind) {
+            ReduceItemKind::Scalar(op) => {
+                let s_slot = comptime!(barrier_spec.scalar_slot(m));
+                let monoid = comptime!(op.monoid());
+                let a = *dst_scalar.index(s_slot);
+                let b = *src_scalar.index(s_slot);
+                *dst_scalar.index_mut(s_slot) = monoid.combine::<Vector<Acc, N>>(a, b);
+            }
+            ReduceItemKind::WelfordReduce | ReduceItemKind::WelfordCombine => {
+                let w_slot = comptime!(barrier_spec.welford_slot(m));
+                let a = *dst_welford.index(w_slot);
+                let b = *src_welford.index(w_slot);
+                *dst_welford.index_mut(w_slot) = Welford::<Acc, N>::combine(a, b);
+            }
+        }
+    }
+}
+
+/// Folds each unit's vector-lane accumulators once after the line loop and packs projected scalar
+/// partials into a flat `Sequence<Acc>` of length `barrier_spec.total_result_arity()`.
+#[cube]
+fn pack_coupled_partials<Acc: Numeric, N: Size>(
+    scalar_accs: &Sequence<Vector<Acc, N>>,
+    welford_accs: &Sequence<Welford<Acc, N>>,
+    #[comptime] barrier_spec: BarrierSpec,
+) -> Sequence<Acc> {
+    let m_items = comptime!(barrier_spec.items.len());
+    let mut out = Sequence::<Acc>::new();
+    #[unroll]
+    for m in 0usize..m_items {
+        match comptime!(barrier_spec.items[m].kind) {
+            ReduceItemKind::Scalar(op) => {
+                let s_slot = comptime!(barrier_spec.scalar_slot(m));
+                out.push(Monoid::reduce::<Acc, N>(
+                    *scalar_accs.index(s_slot),
+                    N::value(),
+                    comptime!(op.monoid()),
+                ));
+            }
+            ReduceItemKind::WelfordReduce | ReduceItemKind::WelfordCombine => {
+                let w_slot = comptime!(barrier_spec.welford_slot(m));
+                let folded = welford_accs.index(w_slot).reduce_lanes();
+                out.push(folded.scalar_mean());
+                out.push(folded.scalar_m2());
+                out.push(folded.scalar_weight());
+            }
+        }
+    }
+    out
+}
+
+/// Coupled-barrier `HeldRow` pass (active row, compile-time first-element peel):
+/// keeps `Welford<Acc, N>` per vector lane when `N > 1`, or `1`/`2`/`4` independent scalar
+/// Welford chains when `N == 1`, folding vector lanes once after the loop.
+#[cube]
+#[allow(clippy::if_same_then_else)]
+fn held_pass_barrier_coupled_active<Acc: Numeric, N: Size, P: ComposeProgram>(
+    arg: &P::Arg,
+    row: usize,
+    unit: usize,
+    lines_per_row: usize,
+    held: &mut HeldRow<<P::Held as HeldLineFamily>::Line<N>>,
+    outer_words: &Sequence<u32>,
+    #[comptime] shape: ComposeHeldShape,
+    #[comptime] barrier_spec: BarrierSpec,
+    #[comptime] barrier: usize,
+) -> Sequence<Acc> {
+    let n_lines = comptime!(shape.lines_per_unit);
+    let units = comptime!(shape.units);
+    let width = N::value();
+
+    if comptime!(width > 1 || n_lines <= 3) {
+        let mut s0 = init_coupled_scalar_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut w0 = init_coupled_welford_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        #[unroll]
+        for i in 0..n_lines {
+            let line = unit + i * units;
+            if comptime!(shape.exact_multiple) {
+                let mut inputs = Sequence::<Vector<Acc, N>>::new();
+                P::eval_barrier_held::<Acc, N>(
+                    arg,
+                    row,
+                    line,
+                    held.get_mut(i),
+                    outer_words,
+                    &mut inputs,
+                    barrier,
+                );
+                if comptime!(i == 0) {
+                    accum_coupled_first::<Acc, N>(
+                        &inputs,
+                        &mut s0,
+                        &mut w0,
+                        comptime!(barrier_spec.clone()),
+                    );
+                } else {
+                    accum_coupled_next::<Acc, N>(
+                        &inputs,
+                        &mut s0,
+                        &mut w0,
+                        comptime!(barrier_spec.clone()),
+                    );
+                }
+            } else if line < lines_per_row {
+                let mut inputs = Sequence::<Vector<Acc, N>>::new();
+                P::eval_barrier_held::<Acc, N>(
+                    arg,
+                    row,
+                    line,
+                    held.get_mut(i),
+                    outer_words,
+                    &mut inputs,
+                    barrier,
+                );
+                if comptime!(i == 0) {
+                    accum_coupled_first::<Acc, N>(
+                        &inputs,
+                        &mut s0,
+                        &mut w0,
+                        comptime!(barrier_spec.clone()),
+                    );
+                } else {
+                    accum_coupled_next::<Acc, N>(
+                        &inputs,
+                        &mut s0,
+                        &mut w0,
+                        comptime!(barrier_spec.clone()),
+                    );
+                }
+            }
+        }
+        pack_coupled_partials::<Acc, N>(&s0, &w0, barrier_spec)
+    } else if comptime!(n_lines <= 7) {
+        let mut s0 = init_coupled_scalar_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut w0 = init_coupled_welford_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut s1 = init_coupled_scalar_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut w1 = init_coupled_welford_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        #[unroll]
+        for i in 0..n_lines {
+            let line = unit + i * units;
+            if comptime!(shape.exact_multiple) {
+                let mut inputs = Sequence::<Vector<Acc, N>>::new();
+                P::eval_barrier_held::<Acc, N>(
+                    arg,
+                    row,
+                    line,
+                    held.get_mut(i),
+                    outer_words,
+                    &mut inputs,
+                    barrier,
+                );
+                if comptime!(i == 0) {
+                    accum_coupled_first::<Acc, N>(
+                        &inputs,
+                        &mut s0,
+                        &mut w0,
+                        comptime!(barrier_spec.clone()),
+                    );
+                } else if comptime!(i == 1) {
+                    accum_coupled_first::<Acc, N>(
+                        &inputs,
+                        &mut s1,
+                        &mut w1,
+                        comptime!(barrier_spec.clone()),
+                    );
+                } else if comptime!(i % 2 == 0) {
+                    accum_coupled_next::<Acc, N>(
+                        &inputs,
+                        &mut s0,
+                        &mut w0,
+                        comptime!(barrier_spec.clone()),
+                    );
+                } else {
+                    accum_coupled_next::<Acc, N>(
+                        &inputs,
+                        &mut s1,
+                        &mut w1,
+                        comptime!(barrier_spec.clone()),
+                    );
+                }
+            } else if line < lines_per_row {
+                let mut inputs = Sequence::<Vector<Acc, N>>::new();
+                P::eval_barrier_held::<Acc, N>(
+                    arg,
+                    row,
+                    line,
+                    held.get_mut(i),
+                    outer_words,
+                    &mut inputs,
+                    barrier,
+                );
+                if comptime!(i == 0) {
+                    accum_coupled_first::<Acc, N>(
+                        &inputs,
+                        &mut s0,
+                        &mut w0,
+                        comptime!(barrier_spec.clone()),
+                    );
+                } else if comptime!(i == 1) {
+                    accum_coupled_first::<Acc, N>(
+                        &inputs,
+                        &mut s1,
+                        &mut w1,
+                        comptime!(barrier_spec.clone()),
+                    );
+                } else if comptime!(i % 2 == 0) {
+                    accum_coupled_next::<Acc, N>(
+                        &inputs,
+                        &mut s0,
+                        &mut w0,
+                        comptime!(barrier_spec.clone()),
+                    );
+                } else {
+                    accum_coupled_next::<Acc, N>(
+                        &inputs,
+                        &mut s1,
+                        &mut w1,
+                        comptime!(barrier_spec.clone()),
+                    );
+                }
+            }
+        }
+        merge_coupled_chains::<Acc, N>(&mut s0, &mut w0, &s1, &w1, comptime!(barrier_spec.clone()));
+        pack_coupled_partials::<Acc, N>(&s0, &w0, barrier_spec)
+    } else {
+        let mut s0 = init_coupled_scalar_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut w0 = init_coupled_welford_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut s1 = init_coupled_scalar_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut w1 = init_coupled_welford_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut s2 = init_coupled_scalar_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut w2 = init_coupled_welford_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut s3 = init_coupled_scalar_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut w3 = init_coupled_welford_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        #[unroll]
+        for i in 0..n_lines {
+            let line = unit + i * units;
+            if comptime!(shape.exact_multiple) {
+                let mut inputs = Sequence::<Vector<Acc, N>>::new();
+                P::eval_barrier_held::<Acc, N>(
+                    arg,
+                    row,
+                    line,
+                    held.get_mut(i),
+                    outer_words,
+                    &mut inputs,
+                    barrier,
+                );
+                if comptime!(i == 0) {
+                    accum_coupled_first::<Acc, N>(
+                        &inputs,
+                        &mut s0,
+                        &mut w0,
+                        comptime!(barrier_spec.clone()),
+                    );
+                } else if comptime!(i == 1) {
+                    accum_coupled_first::<Acc, N>(
+                        &inputs,
+                        &mut s1,
+                        &mut w1,
+                        comptime!(barrier_spec.clone()),
+                    );
+                } else if comptime!(i == 2) {
+                    accum_coupled_first::<Acc, N>(
+                        &inputs,
+                        &mut s2,
+                        &mut w2,
+                        comptime!(barrier_spec.clone()),
+                    );
+                } else if comptime!(i == 3) {
+                    accum_coupled_first::<Acc, N>(
+                        &inputs,
+                        &mut s3,
+                        &mut w3,
+                        comptime!(barrier_spec.clone()),
+                    );
+                } else if comptime!(i % 4 == 0) {
+                    accum_coupled_next::<Acc, N>(
+                        &inputs,
+                        &mut s0,
+                        &mut w0,
+                        comptime!(barrier_spec.clone()),
+                    );
+                } else if comptime!(i % 4 == 1) {
+                    accum_coupled_next::<Acc, N>(
+                        &inputs,
+                        &mut s1,
+                        &mut w1,
+                        comptime!(barrier_spec.clone()),
+                    );
+                } else if comptime!(i % 4 == 2) {
+                    accum_coupled_next::<Acc, N>(
+                        &inputs,
+                        &mut s2,
+                        &mut w2,
+                        comptime!(barrier_spec.clone()),
+                    );
+                } else {
+                    accum_coupled_next::<Acc, N>(
+                        &inputs,
+                        &mut s3,
+                        &mut w3,
+                        comptime!(barrier_spec.clone()),
+                    );
+                }
+            } else if line < lines_per_row {
+                let mut inputs = Sequence::<Vector<Acc, N>>::new();
+                P::eval_barrier_held::<Acc, N>(
+                    arg,
+                    row,
+                    line,
+                    held.get_mut(i),
+                    outer_words,
+                    &mut inputs,
+                    barrier,
+                );
+                if comptime!(i == 0) {
+                    accum_coupled_first::<Acc, N>(
+                        &inputs,
+                        &mut s0,
+                        &mut w0,
+                        comptime!(barrier_spec.clone()),
+                    );
+                } else if comptime!(i == 1) {
+                    accum_coupled_first::<Acc, N>(
+                        &inputs,
+                        &mut s1,
+                        &mut w1,
+                        comptime!(barrier_spec.clone()),
+                    );
+                } else if comptime!(i == 2) {
+                    accum_coupled_first::<Acc, N>(
+                        &inputs,
+                        &mut s2,
+                        &mut w2,
+                        comptime!(barrier_spec.clone()),
+                    );
+                } else if comptime!(i == 3) {
+                    accum_coupled_first::<Acc, N>(
+                        &inputs,
+                        &mut s3,
+                        &mut w3,
+                        comptime!(barrier_spec.clone()),
+                    );
+                } else if comptime!(i % 4 == 0) {
+                    accum_coupled_next::<Acc, N>(
+                        &inputs,
+                        &mut s0,
+                        &mut w0,
+                        comptime!(barrier_spec.clone()),
+                    );
+                } else if comptime!(i % 4 == 1) {
+                    accum_coupled_next::<Acc, N>(
+                        &inputs,
+                        &mut s1,
+                        &mut w1,
+                        comptime!(barrier_spec.clone()),
+                    );
+                } else if comptime!(i % 4 == 2) {
+                    accum_coupled_next::<Acc, N>(
+                        &inputs,
+                        &mut s2,
+                        &mut w2,
+                        comptime!(barrier_spec.clone()),
+                    );
+                } else {
+                    accum_coupled_next::<Acc, N>(
+                        &inputs,
+                        &mut s3,
+                        &mut w3,
+                        comptime!(barrier_spec.clone()),
+                    );
+                }
+            }
+        }
+        merge_coupled_chains::<Acc, N>(&mut s0, &mut w0, &s1, &w1, comptime!(barrier_spec.clone()));
+        merge_coupled_chains::<Acc, N>(&mut s2, &mut w2, &s3, &w3, comptime!(barrier_spec.clone()));
+        merge_coupled_chains::<Acc, N>(&mut s0, &mut w0, &s2, &w2, comptime!(barrier_spec.clone()));
+        pack_coupled_partials::<Acc, N>(&s0, &w0, barrier_spec)
+    }
+}
+
+/// Coupled-barrier strided `Streaming` pass with branchless peeled first element:
+/// keeps `Welford<Acc, N>` per vector lane when `N > 1`, or 4 independent scalar chains when
+/// `N == 1`, folding vector lanes once after the loop.
+#[cube]
+fn streaming_strided_pass_coupled<Acc: Numeric, N: Size, P: ComposeProgram>(
+    arg: &P::Arg,
+    row: usize,
+    first: usize,
+    lines_per_row: usize,
+    outer_words: &Sequence<u32>,
+    #[comptime] stride: usize,
+    #[comptime] barrier_spec: BarrierSpec,
+    #[comptime] barrier: usize,
+) -> Sequence<Acc> {
+    let width = N::value();
+    if comptime!(width > 1) {
+        let mut s0 = init_coupled_scalar_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut w0 = init_coupled_welford_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        if first < lines_per_row {
+            let mut inputs = Sequence::<Vector<Acc, N>>::new();
+            P::eval_barrier_streaming::<Acc, N>(arg, row, first, outer_words, &mut inputs, barrier);
+            accum_coupled_first::<Acc, N>(
+                &inputs,
+                &mut s0,
+                &mut w0,
+                comptime!(barrier_spec.clone()),
+            );
+            // Use a `RangeLoopOp` (`for`) rather than `while` so `cubecl-cpp`'s multi-pass
+            // streaming `#pragma unroll 1` spill-prevention pass sees both passes.
+            let extra_steps = (lines_per_row - 1usize - first) / stride;
+            for step in 0usize..extra_steps {
+                let line = first + (step + 1usize) * stride;
+                let mut inputs = Sequence::<Vector<Acc, N>>::new();
+                P::eval_barrier_streaming::<Acc, N>(
+                    arg,
+                    row,
+                    line,
+                    outer_words,
+                    &mut inputs,
+                    barrier,
+                );
+                accum_coupled_next::<Acc, N>(
+                    &inputs,
+                    &mut s0,
+                    &mut w0,
+                    comptime!(barrier_spec.clone()),
+                );
+            }
+        }
+        pack_coupled_partials::<Acc, N>(&s0, &w0, barrier_spec)
+    } else {
+        let mut s0 = init_coupled_scalar_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut w0 = init_coupled_welford_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut s1 = init_coupled_scalar_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut w1 = init_coupled_welford_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut s2 = init_coupled_scalar_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut w2 = init_coupled_welford_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut s3 = init_coupled_scalar_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut w3 = init_coupled_welford_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let quad_stride = comptime!(stride * 4);
+
+        if first < lines_per_row {
+            let mut inputs = Sequence::<Vector<Acc, N>>::new();
+            P::eval_barrier_streaming::<Acc, N>(arg, row, first, outer_words, &mut inputs, barrier);
+            accum_coupled_first::<Acc, N>(
+                &inputs,
+                &mut s0,
+                &mut w0,
+                comptime!(barrier_spec.clone()),
+            );
+            let l1 = first + stride;
+            if l1 < lines_per_row {
+                let mut inputs = Sequence::<Vector<Acc, N>>::new();
+                P::eval_barrier_streaming::<Acc, N>(
+                    arg,
+                    row,
+                    l1,
+                    outer_words,
+                    &mut inputs,
+                    barrier,
+                );
+                accum_coupled_first::<Acc, N>(
+                    &inputs,
+                    &mut s1,
+                    &mut w1,
+                    comptime!(barrier_spec.clone()),
+                );
+                let l2 = first + stride * 2;
+                if l2 < lines_per_row {
+                    let mut inputs = Sequence::<Vector<Acc, N>>::new();
+                    P::eval_barrier_streaming::<Acc, N>(
+                        arg,
+                        row,
+                        l2,
+                        outer_words,
+                        &mut inputs,
+                        barrier,
+                    );
+                    accum_coupled_first::<Acc, N>(
+                        &inputs,
+                        &mut s2,
+                        &mut w2,
+                        comptime!(barrier_spec.clone()),
+                    );
+                    let l3 = first + stride * 3;
+                    if l3 < lines_per_row {
+                        let mut inputs = Sequence::<Vector<Acc, N>>::new();
+                        P::eval_barrier_streaming::<Acc, N>(
+                            arg,
+                            row,
+                            l3,
+                            outer_words,
+                            &mut inputs,
+                            barrier,
+                        );
+                        accum_coupled_first::<Acc, N>(
+                            &inputs,
+                            &mut s3,
+                            &mut w3,
+                            comptime!(barrier_spec.clone()),
+                        );
+
+                        let extra_quads = (lines_per_row - 1usize - l3) / quad_stride;
+                        for q in 0usize..extra_quads {
+                            let base = first + (q + 1usize) * quad_stride;
+                            let mut in0 = Sequence::<Vector<Acc, N>>::new();
+                            P::eval_barrier_streaming::<Acc, N>(
+                                arg,
+                                row,
+                                base,
+                                outer_words,
+                                &mut in0,
+                                barrier,
+                            );
+                            accum_coupled_next::<Acc, N>(
+                                &in0,
+                                &mut s0,
+                                &mut w0,
+                                comptime!(barrier_spec.clone()),
+                            );
+
+                            let mut in1 = Sequence::<Vector<Acc, N>>::new();
+                            P::eval_barrier_streaming::<Acc, N>(
+                                arg,
+                                row,
+                                base + stride,
+                                outer_words,
+                                &mut in1,
+                                barrier,
+                            );
+                            accum_coupled_next::<Acc, N>(
+                                &in1,
+                                &mut s1,
+                                &mut w1,
+                                comptime!(barrier_spec.clone()),
+                            );
+
+                            let mut in2 = Sequence::<Vector<Acc, N>>::new();
+                            P::eval_barrier_streaming::<Acc, N>(
+                                arg,
+                                row,
+                                base + stride * 2,
+                                outer_words,
+                                &mut in2,
+                                barrier,
+                            );
+                            accum_coupled_next::<Acc, N>(
+                                &in2,
+                                &mut s2,
+                                &mut w2,
+                                comptime!(barrier_spec.clone()),
+                            );
+
+                            let mut in3 = Sequence::<Vector<Acc, N>>::new();
+                            P::eval_barrier_streaming::<Acc, N>(
+                                arg,
+                                row,
+                                base + stride * 3,
+                                outer_words,
+                                &mut in3,
+                                barrier,
+                            );
+                            accum_coupled_next::<Acc, N>(
+                                &in3,
+                                &mut s3,
+                                &mut w3,
+                                comptime!(barrier_spec.clone()),
+                            );
+                        }
+                        let base = first + (extra_quads + 1usize) * quad_stride;
+                        if base < lines_per_row {
+                            let mut in0 = Sequence::<Vector<Acc, N>>::new();
+                            P::eval_barrier_streaming::<Acc, N>(
+                                arg,
+                                row,
+                                base,
+                                outer_words,
+                                &mut in0,
+                                barrier,
+                            );
+                            accum_coupled_next::<Acc, N>(
+                                &in0,
+                                &mut s0,
+                                &mut w0,
+                                comptime!(barrier_spec.clone()),
+                            );
+                            let r1 = base + stride;
+                            if r1 < lines_per_row {
+                                let mut in1 = Sequence::<Vector<Acc, N>>::new();
+                                P::eval_barrier_streaming::<Acc, N>(
+                                    arg,
+                                    row,
+                                    r1,
+                                    outer_words,
+                                    &mut in1,
+                                    barrier,
+                                );
+                                accum_coupled_next::<Acc, N>(
+                                    &in1,
+                                    &mut s1,
+                                    &mut w1,
+                                    comptime!(barrier_spec.clone()),
+                                );
+                                let r2 = base + stride * 2;
+                                if r2 < lines_per_row {
+                                    let mut in2 = Sequence::<Vector<Acc, N>>::new();
+                                    P::eval_barrier_streaming::<Acc, N>(
+                                        arg,
+                                        row,
+                                        r2,
+                                        outer_words,
+                                        &mut in2,
+                                        barrier,
+                                    );
+                                    accum_coupled_next::<Acc, N>(
+                                        &in2,
+                                        &mut s2,
+                                        &mut w2,
+                                        comptime!(barrier_spec.clone()),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        merge_coupled_chains::<Acc, N>(&mut s0, &mut w0, &s1, &w1, comptime!(barrier_spec.clone()));
+        merge_coupled_chains::<Acc, N>(&mut s2, &mut w2, &s3, &w3, comptime!(barrier_spec.clone()));
+        merge_coupled_chains::<Acc, N>(&mut s0, &mut w0, &s2, &w2, comptime!(barrier_spec.clone()));
+        pack_coupled_partials::<Acc, N>(&s0, &w0, barrier_spec)
+    }
 }
 
 /// Allocates a [`HeldRow`] pre-populated with `lines_per_unit` neutral slots so `let mut held = ...`
@@ -148,6 +913,218 @@ fn init_held_row<N: Size, P: ComposeProgram>(
     held
 }
 
+/// Coupled-barrier `HeldRow` pass with runtime `row_active` guard (`PlaneHeld`, `CubeGroupsHeld`),
+/// compile-time first-element peel (line indices `unit + i * units` are strictly increasing with `i`
+/// and `row_active` is constant across `i`).
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn held_pass_barrier_coupled<Acc: Numeric, N: Size, P: ComposeProgram>(
+    arg: &P::Arg,
+    row: usize,
+    unit: usize,
+    lines_per_row: usize,
+    row_active: bool,
+    held: &mut HeldRow<<P::Held as HeldLineFamily>::Line<N>>,
+    outer_words: &Sequence<u32>,
+    #[comptime] shape: ComposeHeldShape,
+    #[comptime] barrier_spec: BarrierSpec,
+    #[comptime] barrier: usize,
+) -> Sequence<Acc> {
+    let n_lines = comptime!(shape.lines_per_unit);
+    let units = comptime!(shape.units);
+    let width = N::value();
+
+    if comptime!(width > 1 || n_lines <= 3) {
+        let mut s0 = init_coupled_scalar_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut w0 = init_coupled_welford_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        #[unroll]
+        for i in 0..n_lines {
+            let line = unit + i * units;
+            let run = if comptime!(shape.exact_multiple) {
+                row_active
+            } else {
+                row_active && line < lines_per_row
+            };
+            if run {
+                let mut inputs = Sequence::<Vector<Acc, N>>::new();
+                P::eval_barrier_held::<Acc, N>(
+                    arg,
+                    row,
+                    line,
+                    held.get_mut(i),
+                    outer_words,
+                    &mut inputs,
+                    barrier,
+                );
+                if comptime!(i == 0) {
+                    accum_coupled_first::<Acc, N>(
+                        &inputs,
+                        &mut s0,
+                        &mut w0,
+                        comptime!(barrier_spec.clone()),
+                    );
+                } else {
+                    accum_coupled_next::<Acc, N>(
+                        &inputs,
+                        &mut s0,
+                        &mut w0,
+                        comptime!(barrier_spec.clone()),
+                    );
+                }
+            }
+        }
+        pack_coupled_partials::<Acc, N>(&s0, &w0, barrier_spec)
+    } else if comptime!(n_lines <= 7) {
+        let mut s0 = init_coupled_scalar_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut w0 = init_coupled_welford_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut s1 = init_coupled_scalar_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut w1 = init_coupled_welford_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        #[unroll]
+        for i in 0..n_lines {
+            let line = unit + i * units;
+            let run = if comptime!(shape.exact_multiple) {
+                row_active
+            } else {
+                row_active && line < lines_per_row
+            };
+            if run {
+                let mut inputs = Sequence::<Vector<Acc, N>>::new();
+                P::eval_barrier_held::<Acc, N>(
+                    arg,
+                    row,
+                    line,
+                    held.get_mut(i),
+                    outer_words,
+                    &mut inputs,
+                    barrier,
+                );
+                if comptime!(i == 0) {
+                    accum_coupled_first::<Acc, N>(
+                        &inputs,
+                        &mut s0,
+                        &mut w0,
+                        comptime!(barrier_spec.clone()),
+                    );
+                } else if comptime!(i == 1) {
+                    accum_coupled_first::<Acc, N>(
+                        &inputs,
+                        &mut s1,
+                        &mut w1,
+                        comptime!(barrier_spec.clone()),
+                    );
+                } else if comptime!(i % 2 == 0) {
+                    accum_coupled_next::<Acc, N>(
+                        &inputs,
+                        &mut s0,
+                        &mut w0,
+                        comptime!(barrier_spec.clone()),
+                    );
+                } else {
+                    accum_coupled_next::<Acc, N>(
+                        &inputs,
+                        &mut s1,
+                        &mut w1,
+                        comptime!(barrier_spec.clone()),
+                    );
+                }
+            }
+        }
+        merge_coupled_chains::<Acc, N>(&mut s0, &mut w0, &s1, &w1, comptime!(barrier_spec.clone()));
+        pack_coupled_partials::<Acc, N>(&s0, &w0, barrier_spec)
+    } else {
+        let mut s0 = init_coupled_scalar_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut w0 = init_coupled_welford_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut s1 = init_coupled_scalar_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut w1 = init_coupled_welford_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut s2 = init_coupled_scalar_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut w2 = init_coupled_welford_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut s3 = init_coupled_scalar_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut w3 = init_coupled_welford_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        #[unroll]
+        for i in 0..n_lines {
+            let line = unit + i * units;
+            let run = if comptime!(shape.exact_multiple) {
+                row_active
+            } else {
+                row_active && line < lines_per_row
+            };
+            if run {
+                let mut inputs = Sequence::<Vector<Acc, N>>::new();
+                P::eval_barrier_held::<Acc, N>(
+                    arg,
+                    row,
+                    line,
+                    held.get_mut(i),
+                    outer_words,
+                    &mut inputs,
+                    barrier,
+                );
+                if comptime!(i == 0) {
+                    accum_coupled_first::<Acc, N>(
+                        &inputs,
+                        &mut s0,
+                        &mut w0,
+                        comptime!(barrier_spec.clone()),
+                    );
+                } else if comptime!(i == 1) {
+                    accum_coupled_first::<Acc, N>(
+                        &inputs,
+                        &mut s1,
+                        &mut w1,
+                        comptime!(barrier_spec.clone()),
+                    );
+                } else if comptime!(i == 2) {
+                    accum_coupled_first::<Acc, N>(
+                        &inputs,
+                        &mut s2,
+                        &mut w2,
+                        comptime!(barrier_spec.clone()),
+                    );
+                } else if comptime!(i == 3) {
+                    accum_coupled_first::<Acc, N>(
+                        &inputs,
+                        &mut s3,
+                        &mut w3,
+                        comptime!(barrier_spec.clone()),
+                    );
+                } else if comptime!(i % 4 == 0) {
+                    accum_coupled_next::<Acc, N>(
+                        &inputs,
+                        &mut s0,
+                        &mut w0,
+                        comptime!(barrier_spec.clone()),
+                    );
+                } else if comptime!(i % 4 == 1) {
+                    accum_coupled_next::<Acc, N>(
+                        &inputs,
+                        &mut s1,
+                        &mut w1,
+                        comptime!(barrier_spec.clone()),
+                    );
+                } else if comptime!(i % 4 == 2) {
+                    accum_coupled_next::<Acc, N>(
+                        &inputs,
+                        &mut s2,
+                        &mut w2,
+                        comptime!(barrier_spec.clone()),
+                    );
+                } else {
+                    accum_coupled_next::<Acc, N>(
+                        &inputs,
+                        &mut s3,
+                        &mut w3,
+                        comptime!(barrier_spec.clone()),
+                    );
+                }
+            }
+        }
+        merge_coupled_chains::<Acc, N>(&mut s0, &mut w0, &s1, &w1, comptime!(barrier_spec.clone()));
+        merge_coupled_chains::<Acc, N>(&mut s2, &mut w2, &s3, &w3, comptime!(barrier_spec.clone()));
+        merge_coupled_chains::<Acc, N>(&mut s0, &mut w0, &s2, &w2, comptime!(barrier_spec.clone()));
+        pack_coupled_partials::<Acc, N>(&s0, &w0, barrier_spec)
+    }
+}
+
 /// Balanced Pass-1 accumulation + in-place `HeldRow` capture/update for Barrier `barrier` over
 /// `shape.lines_per_unit` strided lines (`row_active` runtime guard).
 #[cube]
@@ -163,186 +1140,204 @@ fn held_pass_barrier<Acc: Numeric, N: Size, P: ComposeProgram>(
     #[comptime] barrier_spec: BarrierSpec,
     #[comptime] barrier: usize,
 ) -> Sequence<Acc> {
-    let n_lines = comptime!(shape.lines_per_unit);
-    let units = comptime!(shape.units);
-    let m_items = comptime!(barrier_spec.items.len());
+    if comptime!(!barrier_spec.is_all_scalar()) {
+        held_pass_barrier_coupled::<Acc, N, P>(
+            arg,
+            row,
+            unit,
+            lines_per_row,
+            row_active,
+            held,
+            outer_words,
+            shape,
+            barrier_spec,
+            barrier,
+        )
+    } else {
+        let n_lines = comptime!(shape.lines_per_unit);
+        let units = comptime!(shape.units);
+        let m_items = comptime!(barrier_spec.items.len());
 
-    if comptime!(n_lines <= 1) {
-        let mut acc0 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
-        let run = if comptime!(shape.exact_multiple) {
-            row_active
-        } else {
-            row_active && unit < lines_per_row
-        };
-        if run {
-            let mut inputs = Sequence::<Vector<Acc, N>>::new();
-            P::eval_barrier_held::<Acc, N>(
-                arg,
-                row,
-                unit,
-                held.get_mut(0usize),
-                outer_words,
-                &mut inputs,
-                barrier,
-            );
+        if comptime!(n_lines <= 1) {
+            let mut acc0 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
+            let run = if comptime!(shape.exact_multiple) {
+                row_active
+            } else {
+                row_active && unit < lines_per_row
+            };
+            if run {
+                let mut inputs = Sequence::<Vector<Acc, N>>::new();
+                P::eval_barrier_held::<Acc, N>(
+                    arg,
+                    row,
+                    unit,
+                    held.get_mut(0usize),
+                    outer_words,
+                    &mut inputs,
+                    barrier,
+                );
+                #[unroll]
+                for m in 0..m_items {
+                    let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
+                    let mapped = read_mapped::<Acc, N>(*inputs.index(m), comptime!(op.read_map()));
+                    *acc0.index_mut(m) =
+                        Monoid::reduce::<Acc, N>(mapped, N::value(), comptime!(op.monoid()));
+                }
+            }
+            acc0
+        } else if comptime!(n_lines <= 3) {
+            let mut acc0 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
+            #[unroll]
+            for i in 0..n_lines {
+                let line = unit + i * units;
+                let run = if comptime!(shape.exact_multiple) {
+                    row_active
+                } else {
+                    row_active && line < lines_per_row
+                };
+                if run {
+                    let mut inputs = Sequence::<Vector<Acc, N>>::new();
+                    P::eval_barrier_held::<Acc, N>(
+                        arg,
+                        row,
+                        line,
+                        held.get_mut(i),
+                        outer_words,
+                        &mut inputs,
+                        barrier,
+                    );
+                    #[unroll]
+                    for m in 0..m_items {
+                        let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
+                        let monoid = comptime!(op.monoid());
+                        let mapped =
+                            read_mapped::<Acc, N>(*inputs.index(m), comptime!(op.read_map()));
+                        let v = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
+                        if comptime!(i == 0) {
+                            *acc0.index_mut(m) = v;
+                        } else {
+                            let cur = *acc0.index(m);
+                            *acc0.index_mut(m) = monoid.combine::<Acc>(cur, v);
+                        }
+                    }
+                }
+            }
+            acc0
+        } else if comptime!(n_lines <= 7) {
+            let mut acc0 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
+            let mut acc1 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
+            #[unroll]
+            for i in 0..n_lines {
+                let line = unit + i * units;
+                let run = if comptime!(shape.exact_multiple) {
+                    row_active
+                } else {
+                    row_active && line < lines_per_row
+                };
+                if run {
+                    let mut inputs = Sequence::<Vector<Acc, N>>::new();
+                    P::eval_barrier_held::<Acc, N>(
+                        arg,
+                        row,
+                        line,
+                        held.get_mut(i),
+                        outer_words,
+                        &mut inputs,
+                        barrier,
+                    );
+                    #[unroll]
+                    for m in 0..m_items {
+                        let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
+                        let monoid = comptime!(op.monoid());
+                        let mapped =
+                            read_mapped::<Acc, N>(*inputs.index(m), comptime!(op.read_map()));
+                        let v = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
+                        if comptime!(i == 0) {
+                            *acc0.index_mut(m) = v;
+                        } else if comptime!(i == 1) {
+                            *acc1.index_mut(m) = v;
+                        } else if comptime!(i % 2 == 0) {
+                            let cur = *acc0.index(m);
+                            *acc0.index_mut(m) = monoid.combine::<Acc>(cur, v);
+                        } else {
+                            let cur = *acc1.index(m);
+                            *acc1.index_mut(m) = monoid.combine::<Acc>(cur, v);
+                        }
+                    }
+                }
+            }
             #[unroll]
             for m in 0..m_items {
-                let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
-                let mapped = read_mapped::<Acc, N>(*inputs.index(m), comptime!(op.read_map()));
-                *acc0.index_mut(m) =
-                    Monoid::reduce::<Acc, N>(mapped, N::value(), comptime!(op.monoid()));
+                let monoid = comptime!(barrier_spec.items[m].scalar_operation().unwrap().monoid());
+                let a = *acc0.index(m);
+                let b = *acc1.index(m);
+                *acc0.index_mut(m) = monoid.combine::<Acc>(a, b);
             }
-        }
-        acc0
-    } else if comptime!(n_lines <= 3) {
-        let mut acc0 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
-        #[unroll]
-        for i in 0..n_lines {
-            let line = unit + i * units;
-            let run = if comptime!(shape.exact_multiple) {
-                row_active
-            } else {
-                row_active && line < lines_per_row
-            };
-            if run {
-                let mut inputs = Sequence::<Vector<Acc, N>>::new();
-                P::eval_barrier_held::<Acc, N>(
-                    arg,
-                    row,
-                    line,
-                    held.get_mut(i),
-                    outer_words,
-                    &mut inputs,
-                    barrier,
-                );
-                #[unroll]
-                for m in 0..m_items {
-                    let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
-                    let monoid = comptime!(op.monoid());
-                    let mapped = read_mapped::<Acc, N>(*inputs.index(m), comptime!(op.read_map()));
-                    let v = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
-                    if comptime!(i == 0) {
-                        *acc0.index_mut(m) = v;
-                    } else {
-                        let cur = *acc0.index(m);
-                        *acc0.index_mut(m) = monoid.combine::<Acc>(cur, v);
+            acc0
+        } else {
+            let mut acc0 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
+            let mut acc1 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
+            let mut acc2 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
+            let mut acc3 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
+            #[unroll]
+            for i in 0..n_lines {
+                let line = unit + i * units;
+                let run = if comptime!(shape.exact_multiple) {
+                    row_active
+                } else {
+                    row_active && line < lines_per_row
+                };
+                if run {
+                    let mut inputs = Sequence::<Vector<Acc, N>>::new();
+                    P::eval_barrier_held::<Acc, N>(
+                        arg,
+                        row,
+                        line,
+                        held.get_mut(i),
+                        outer_words,
+                        &mut inputs,
+                        barrier,
+                    );
+                    #[unroll]
+                    for m in 0..m_items {
+                        let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
+                        let monoid = comptime!(op.monoid());
+                        let mapped =
+                            read_mapped::<Acc, N>(*inputs.index(m), comptime!(op.read_map()));
+                        let v = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
+                        if comptime!(i == 0) {
+                            *acc0.index_mut(m) = v;
+                        } else if comptime!(i == 1) {
+                            *acc1.index_mut(m) = v;
+                        } else if comptime!(i == 2) {
+                            *acc2.index_mut(m) = v;
+                        } else if comptime!(i == 3) {
+                            *acc3.index_mut(m) = v;
+                        } else if comptime!(i % 4 == 0) {
+                            let cur = *acc0.index(m);
+                            *acc0.index_mut(m) = monoid.combine::<Acc>(cur, v);
+                        } else if comptime!(i % 4 == 1) {
+                            let cur = *acc1.index(m);
+                            *acc1.index_mut(m) = monoid.combine::<Acc>(cur, v);
+                        } else if comptime!(i % 4 == 2) {
+                            let cur = *acc2.index(m);
+                            *acc2.index_mut(m) = monoid.combine::<Acc>(cur, v);
+                        } else {
+                            let cur = *acc3.index(m);
+                            *acc3.index_mut(m) = monoid.combine::<Acc>(cur, v);
+                        }
                     }
                 }
             }
-        }
-        acc0
-    } else if comptime!(n_lines <= 7) {
-        let mut acc0 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
-        let mut acc1 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
-        #[unroll]
-        for i in 0..n_lines {
-            let line = unit + i * units;
-            let run = if comptime!(shape.exact_multiple) {
-                row_active
-            } else {
-                row_active && line < lines_per_row
-            };
-            if run {
-                let mut inputs = Sequence::<Vector<Acc, N>>::new();
-                P::eval_barrier_held::<Acc, N>(
-                    arg,
-                    row,
-                    line,
-                    held.get_mut(i),
-                    outer_words,
-                    &mut inputs,
-                    barrier,
-                );
-                #[unroll]
-                for m in 0..m_items {
-                    let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
-                    let monoid = comptime!(op.monoid());
-                    let mapped = read_mapped::<Acc, N>(*inputs.index(m), comptime!(op.read_map()));
-                    let v = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
-                    if comptime!(i == 0) {
-                        *acc0.index_mut(m) = v;
-                    } else if comptime!(i == 1) {
-                        *acc1.index_mut(m) = v;
-                    } else if comptime!(i % 2 == 0) {
-                        let cur = *acc0.index(m);
-                        *acc0.index_mut(m) = monoid.combine::<Acc>(cur, v);
-                    } else {
-                        let cur = *acc1.index(m);
-                        *acc1.index_mut(m) = monoid.combine::<Acc>(cur, v);
-                    }
-                }
+            #[unroll]
+            for m in 0..m_items {
+                let monoid = comptime!(barrier_spec.items[m].scalar_operation().unwrap().monoid());
+                let p0 = monoid.combine::<Acc>(*acc0.index(m), *acc1.index(m));
+                let p1 = monoid.combine::<Acc>(*acc2.index(m), *acc3.index(m));
+                *acc0.index_mut(m) = monoid.combine::<Acc>(p0, p1);
             }
+            acc0
         }
-        #[unroll]
-        for m in 0..m_items {
-            let monoid = comptime!(barrier_spec.items[m].scalar_operation().unwrap().monoid());
-            let a = *acc0.index(m);
-            let b = *acc1.index(m);
-            *acc0.index_mut(m) = monoid.combine::<Acc>(a, b);
-        }
-        acc0
-    } else {
-        let mut acc0 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
-        let mut acc1 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
-        let mut acc2 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
-        let mut acc3 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
-        #[unroll]
-        for i in 0..n_lines {
-            let line = unit + i * units;
-            let run = if comptime!(shape.exact_multiple) {
-                row_active
-            } else {
-                row_active && line < lines_per_row
-            };
-            if run {
-                let mut inputs = Sequence::<Vector<Acc, N>>::new();
-                P::eval_barrier_held::<Acc, N>(
-                    arg,
-                    row,
-                    line,
-                    held.get_mut(i),
-                    outer_words,
-                    &mut inputs,
-                    barrier,
-                );
-                #[unroll]
-                for m in 0..m_items {
-                    let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
-                    let monoid = comptime!(op.monoid());
-                    let mapped = read_mapped::<Acc, N>(*inputs.index(m), comptime!(op.read_map()));
-                    let v = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
-                    if comptime!(i == 0) {
-                        *acc0.index_mut(m) = v;
-                    } else if comptime!(i == 1) {
-                        *acc1.index_mut(m) = v;
-                    } else if comptime!(i == 2) {
-                        *acc2.index_mut(m) = v;
-                    } else if comptime!(i == 3) {
-                        *acc3.index_mut(m) = v;
-                    } else if comptime!(i % 4 == 0) {
-                        let cur = *acc0.index(m);
-                        *acc0.index_mut(m) = monoid.combine::<Acc>(cur, v);
-                    } else if comptime!(i % 4 == 1) {
-                        let cur = *acc1.index(m);
-                        *acc1.index_mut(m) = monoid.combine::<Acc>(cur, v);
-                    } else if comptime!(i % 4 == 2) {
-                        let cur = *acc2.index(m);
-                        *acc2.index_mut(m) = monoid.combine::<Acc>(cur, v);
-                    } else {
-                        let cur = *acc3.index(m);
-                        *acc3.index_mut(m) = monoid.combine::<Acc>(cur, v);
-                    }
-                }
-            }
-        }
-        #[unroll]
-        for m in 0..m_items {
-            let monoid = comptime!(barrier_spec.items[m].scalar_operation().unwrap().monoid());
-            let p0 = monoid.combine::<Acc>(*acc0.index(m), *acc1.index(m));
-            let p1 = monoid.combine::<Acc>(*acc2.index(m), *acc3.index(m));
-            *acc0.index_mut(m) = monoid.combine::<Acc>(p0, p1);
-        }
-        acc0
     }
 }
 
@@ -361,195 +1356,32 @@ fn held_pass_barrier_active<Acc: Numeric, N: Size, P: ComposeProgram>(
     #[comptime] barrier_spec: BarrierSpec,
     #[comptime] barrier: usize,
 ) -> Sequence<Acc> {
-    let n_lines = comptime!(shape.lines_per_unit);
-    let units = comptime!(shape.units);
-    let m_items = comptime!(barrier_spec.items.len());
-
-    if comptime!(n_lines <= 1) {
-        let mut acc0 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
-        if comptime!(shape.exact_multiple) {
-            let mut inputs = Sequence::<Vector<Acc, N>>::new();
-            P::eval_barrier_held::<Acc, N>(
-                arg,
-                row,
-                unit,
-                held.get_mut(0usize),
-                outer_words,
-                &mut inputs,
-                barrier,
-            );
-            #[unroll]
-            for m in 0..m_items {
-                let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
-                let mapped = read_mapped::<Acc, N>(*inputs.index(m), comptime!(op.read_map()));
-                *acc0.index_mut(m) =
-                    Monoid::reduce::<Acc, N>(mapped, N::value(), comptime!(op.monoid()));
-            }
-        } else if unit < lines_per_row {
-            let mut inputs = Sequence::<Vector<Acc, N>>::new();
-            P::eval_barrier_held::<Acc, N>(
-                arg,
-                row,
-                unit,
-                held.get_mut(0usize),
-                outer_words,
-                &mut inputs,
-                barrier,
-            );
-            #[unroll]
-            for m in 0..m_items {
-                let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
-                let mapped = read_mapped::<Acc, N>(*inputs.index(m), comptime!(op.read_map()));
-                *acc0.index_mut(m) =
-                    Monoid::reduce::<Acc, N>(mapped, N::value(), comptime!(op.monoid()));
-            }
-        }
-        acc0
-    } else if comptime!(n_lines <= 3) {
-        let mut acc0 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
-        #[unroll]
-        for i in 0..n_lines {
-            let line = unit + i * units;
-            if comptime!(shape.exact_multiple) {
-                let mut inputs = Sequence::<Vector<Acc, N>>::new();
-                P::eval_barrier_held::<Acc, N>(
-                    arg,
-                    row,
-                    line,
-                    held.get_mut(i),
-                    outer_words,
-                    &mut inputs,
-                    barrier,
-                );
-                #[unroll]
-                for m in 0..m_items {
-                    let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
-                    let monoid = comptime!(op.monoid());
-                    let mapped = read_mapped::<Acc, N>(*inputs.index(m), comptime!(op.read_map()));
-                    let v = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
-                    if comptime!(i == 0) {
-                        *acc0.index_mut(m) = v;
-                    } else {
-                        let cur = *acc0.index(m);
-                        *acc0.index_mut(m) = monoid.combine::<Acc>(cur, v);
-                    }
-                }
-            } else if line < lines_per_row {
-                let mut inputs = Sequence::<Vector<Acc, N>>::new();
-                P::eval_barrier_held::<Acc, N>(
-                    arg,
-                    row,
-                    line,
-                    held.get_mut(i),
-                    outer_words,
-                    &mut inputs,
-                    barrier,
-                );
-                #[unroll]
-                for m in 0..m_items {
-                    let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
-                    let monoid = comptime!(op.monoid());
-                    let mapped = read_mapped::<Acc, N>(*inputs.index(m), comptime!(op.read_map()));
-                    let v = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
-                    if comptime!(i == 0) {
-                        *acc0.index_mut(m) = v;
-                    } else {
-                        let cur = *acc0.index(m);
-                        *acc0.index_mut(m) = monoid.combine::<Acc>(cur, v);
-                    }
-                }
-            }
-        }
-        acc0
-    } else if comptime!(n_lines <= 7) {
-        let mut acc0 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
-        let mut acc1 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
-        #[unroll]
-        for i in 0..n_lines {
-            let line = unit + i * units;
-            if comptime!(shape.exact_multiple) {
-                let mut inputs = Sequence::<Vector<Acc, N>>::new();
-                P::eval_barrier_held::<Acc, N>(
-                    arg,
-                    row,
-                    line,
-                    held.get_mut(i),
-                    outer_words,
-                    &mut inputs,
-                    barrier,
-                );
-                #[unroll]
-                for m in 0..m_items {
-                    let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
-                    let monoid = comptime!(op.monoid());
-                    let mapped = read_mapped::<Acc, N>(*inputs.index(m), comptime!(op.read_map()));
-                    let v = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
-                    if comptime!(i == 0) {
-                        *acc0.index_mut(m) = v;
-                    } else if comptime!(i == 1) {
-                        *acc1.index_mut(m) = v;
-                    } else if comptime!(i % 2 == 0) {
-                        let cur = *acc0.index(m);
-                        *acc0.index_mut(m) = monoid.combine::<Acc>(cur, v);
-                    } else {
-                        let cur = *acc1.index(m);
-                        *acc1.index_mut(m) = monoid.combine::<Acc>(cur, v);
-                    }
-                }
-            } else if line < lines_per_row {
-                let mut inputs = Sequence::<Vector<Acc, N>>::new();
-                P::eval_barrier_held::<Acc, N>(
-                    arg,
-                    row,
-                    line,
-                    held.get_mut(i),
-                    outer_words,
-                    &mut inputs,
-                    barrier,
-                );
-                #[unroll]
-                for m in 0..m_items {
-                    let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
-                    let monoid = comptime!(op.monoid());
-                    let mapped = read_mapped::<Acc, N>(*inputs.index(m), comptime!(op.read_map()));
-                    let v = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
-                    if comptime!(i == 0) {
-                        *acc0.index_mut(m) = v;
-                    } else if comptime!(i == 1) {
-                        *acc1.index_mut(m) = v;
-                    } else if comptime!(i % 2 == 0) {
-                        let cur = *acc0.index(m);
-                        *acc0.index_mut(m) = monoid.combine::<Acc>(cur, v);
-                    } else {
-                        let cur = *acc1.index(m);
-                        *acc1.index_mut(m) = monoid.combine::<Acc>(cur, v);
-                    }
-                }
-            }
-        }
-        #[unroll]
-        for m in 0..m_items {
-            let monoid = comptime!(barrier_spec.items[m].scalar_operation().unwrap().monoid());
-            let a = *acc0.index(m);
-            let b = *acc1.index(m);
-            *acc0.index_mut(m) = monoid.combine::<Acc>(a, b);
-        }
-        acc0
+    if comptime!(!barrier_spec.is_all_scalar()) {
+        held_pass_barrier_coupled_active::<Acc, N, P>(
+            arg,
+            row,
+            unit,
+            lines_per_row,
+            held,
+            outer_words,
+            shape,
+            barrier_spec,
+            barrier,
+        )
     } else {
-        let mut acc0 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
-        let mut acc1 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
-        let mut acc2 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
-        let mut acc3 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
-        #[unroll]
-        for i in 0..n_lines {
-            let line = unit + i * units;
+        let n_lines = comptime!(shape.lines_per_unit);
+        let units = comptime!(shape.units);
+        let m_items = comptime!(barrier_spec.items.len());
+
+        if comptime!(n_lines <= 1) {
+            let mut acc0 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
             if comptime!(shape.exact_multiple) {
                 let mut inputs = Sequence::<Vector<Acc, N>>::new();
                 P::eval_barrier_held::<Acc, N>(
                     arg,
                     row,
-                    line,
-                    held.get_mut(i),
+                    unit,
+                    held.get_mut(0usize),
                     outer_words,
                     &mut inputs,
                     barrier,
@@ -557,38 +1389,17 @@ fn held_pass_barrier_active<Acc: Numeric, N: Size, P: ComposeProgram>(
                 #[unroll]
                 for m in 0..m_items {
                     let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
-                    let monoid = comptime!(op.monoid());
                     let mapped = read_mapped::<Acc, N>(*inputs.index(m), comptime!(op.read_map()));
-                    let v = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
-                    if comptime!(i == 0) {
-                        *acc0.index_mut(m) = v;
-                    } else if comptime!(i == 1) {
-                        *acc1.index_mut(m) = v;
-                    } else if comptime!(i == 2) {
-                        *acc2.index_mut(m) = v;
-                    } else if comptime!(i == 3) {
-                        *acc3.index_mut(m) = v;
-                    } else if comptime!(i % 4 == 0) {
-                        let cur = *acc0.index(m);
-                        *acc0.index_mut(m) = monoid.combine::<Acc>(cur, v);
-                    } else if comptime!(i % 4 == 1) {
-                        let cur = *acc1.index(m);
-                        *acc1.index_mut(m) = monoid.combine::<Acc>(cur, v);
-                    } else if comptime!(i % 4 == 2) {
-                        let cur = *acc2.index(m);
-                        *acc2.index_mut(m) = monoid.combine::<Acc>(cur, v);
-                    } else {
-                        let cur = *acc3.index(m);
-                        *acc3.index_mut(m) = monoid.combine::<Acc>(cur, v);
-                    }
+                    *acc0.index_mut(m) =
+                        Monoid::reduce::<Acc, N>(mapped, N::value(), comptime!(op.monoid()));
                 }
-            } else if line < lines_per_row {
+            } else if unit < lines_per_row {
                 let mut inputs = Sequence::<Vector<Acc, N>>::new();
                 P::eval_barrier_held::<Acc, N>(
                     arg,
                     row,
-                    line,
-                    held.get_mut(i),
+                    unit,
+                    held.get_mut(0usize),
                     outer_words,
                     &mut inputs,
                     barrier,
@@ -596,41 +1407,245 @@ fn held_pass_barrier_active<Acc: Numeric, N: Size, P: ComposeProgram>(
                 #[unroll]
                 for m in 0..m_items {
                     let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
-                    let monoid = comptime!(op.monoid());
                     let mapped = read_mapped::<Acc, N>(*inputs.index(m), comptime!(op.read_map()));
-                    let v = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
-                    if comptime!(i == 0) {
-                        *acc0.index_mut(m) = v;
-                    } else if comptime!(i == 1) {
-                        *acc1.index_mut(m) = v;
-                    } else if comptime!(i == 2) {
-                        *acc2.index_mut(m) = v;
-                    } else if comptime!(i == 3) {
-                        *acc3.index_mut(m) = v;
-                    } else if comptime!(i % 4 == 0) {
-                        let cur = *acc0.index(m);
-                        *acc0.index_mut(m) = monoid.combine::<Acc>(cur, v);
-                    } else if comptime!(i % 4 == 1) {
-                        let cur = *acc1.index(m);
-                        *acc1.index_mut(m) = monoid.combine::<Acc>(cur, v);
-                    } else if comptime!(i % 4 == 2) {
-                        let cur = *acc2.index(m);
-                        *acc2.index_mut(m) = monoid.combine::<Acc>(cur, v);
-                    } else {
-                        let cur = *acc3.index(m);
-                        *acc3.index_mut(m) = monoid.combine::<Acc>(cur, v);
+                    *acc0.index_mut(m) =
+                        Monoid::reduce::<Acc, N>(mapped, N::value(), comptime!(op.monoid()));
+                }
+            }
+            acc0
+        } else if comptime!(n_lines <= 3) {
+            let mut acc0 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
+            #[unroll]
+            for i in 0..n_lines {
+                let line = unit + i * units;
+                if comptime!(shape.exact_multiple) {
+                    let mut inputs = Sequence::<Vector<Acc, N>>::new();
+                    P::eval_barrier_held::<Acc, N>(
+                        arg,
+                        row,
+                        line,
+                        held.get_mut(i),
+                        outer_words,
+                        &mut inputs,
+                        barrier,
+                    );
+                    #[unroll]
+                    for m in 0..m_items {
+                        let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
+                        let monoid = comptime!(op.monoid());
+                        let mapped =
+                            read_mapped::<Acc, N>(*inputs.index(m), comptime!(op.read_map()));
+                        let v = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
+                        if comptime!(i == 0) {
+                            *acc0.index_mut(m) = v;
+                        } else {
+                            let cur = *acc0.index(m);
+                            *acc0.index_mut(m) = monoid.combine::<Acc>(cur, v);
+                        }
+                    }
+                } else if line < lines_per_row {
+                    let mut inputs = Sequence::<Vector<Acc, N>>::new();
+                    P::eval_barrier_held::<Acc, N>(
+                        arg,
+                        row,
+                        line,
+                        held.get_mut(i),
+                        outer_words,
+                        &mut inputs,
+                        barrier,
+                    );
+                    #[unroll]
+                    for m in 0..m_items {
+                        let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
+                        let monoid = comptime!(op.monoid());
+                        let mapped =
+                            read_mapped::<Acc, N>(*inputs.index(m), comptime!(op.read_map()));
+                        let v = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
+                        if comptime!(i == 0) {
+                            *acc0.index_mut(m) = v;
+                        } else {
+                            let cur = *acc0.index(m);
+                            *acc0.index_mut(m) = monoid.combine::<Acc>(cur, v);
+                        }
                     }
                 }
             }
+            acc0
+        } else if comptime!(n_lines <= 7) {
+            let mut acc0 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
+            let mut acc1 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
+            #[unroll]
+            for i in 0..n_lines {
+                let line = unit + i * units;
+                if comptime!(shape.exact_multiple) {
+                    let mut inputs = Sequence::<Vector<Acc, N>>::new();
+                    P::eval_barrier_held::<Acc, N>(
+                        arg,
+                        row,
+                        line,
+                        held.get_mut(i),
+                        outer_words,
+                        &mut inputs,
+                        barrier,
+                    );
+                    #[unroll]
+                    for m in 0..m_items {
+                        let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
+                        let monoid = comptime!(op.monoid());
+                        let mapped =
+                            read_mapped::<Acc, N>(*inputs.index(m), comptime!(op.read_map()));
+                        let v = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
+                        if comptime!(i == 0) {
+                            *acc0.index_mut(m) = v;
+                        } else if comptime!(i == 1) {
+                            *acc1.index_mut(m) = v;
+                        } else if comptime!(i % 2 == 0) {
+                            let cur = *acc0.index(m);
+                            *acc0.index_mut(m) = monoid.combine::<Acc>(cur, v);
+                        } else {
+                            let cur = *acc1.index(m);
+                            *acc1.index_mut(m) = monoid.combine::<Acc>(cur, v);
+                        }
+                    }
+                } else if line < lines_per_row {
+                    let mut inputs = Sequence::<Vector<Acc, N>>::new();
+                    P::eval_barrier_held::<Acc, N>(
+                        arg,
+                        row,
+                        line,
+                        held.get_mut(i),
+                        outer_words,
+                        &mut inputs,
+                        barrier,
+                    );
+                    #[unroll]
+                    for m in 0..m_items {
+                        let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
+                        let monoid = comptime!(op.monoid());
+                        let mapped =
+                            read_mapped::<Acc, N>(*inputs.index(m), comptime!(op.read_map()));
+                        let v = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
+                        if comptime!(i == 0) {
+                            *acc0.index_mut(m) = v;
+                        } else if comptime!(i == 1) {
+                            *acc1.index_mut(m) = v;
+                        } else if comptime!(i % 2 == 0) {
+                            let cur = *acc0.index(m);
+                            *acc0.index_mut(m) = monoid.combine::<Acc>(cur, v);
+                        } else {
+                            let cur = *acc1.index(m);
+                            *acc1.index_mut(m) = monoid.combine::<Acc>(cur, v);
+                        }
+                    }
+                }
+            }
+            #[unroll]
+            for m in 0..m_items {
+                let monoid = comptime!(barrier_spec.items[m].scalar_operation().unwrap().monoid());
+                let a = *acc0.index(m);
+                let b = *acc1.index(m);
+                *acc0.index_mut(m) = monoid.combine::<Acc>(a, b);
+            }
+            acc0
+        } else {
+            let mut acc0 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
+            let mut acc1 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
+            let mut acc2 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
+            let mut acc3 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
+            #[unroll]
+            for i in 0..n_lines {
+                let line = unit + i * units;
+                if comptime!(shape.exact_multiple) {
+                    let mut inputs = Sequence::<Vector<Acc, N>>::new();
+                    P::eval_barrier_held::<Acc, N>(
+                        arg,
+                        row,
+                        line,
+                        held.get_mut(i),
+                        outer_words,
+                        &mut inputs,
+                        barrier,
+                    );
+                    #[unroll]
+                    for m in 0..m_items {
+                        let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
+                        let monoid = comptime!(op.monoid());
+                        let mapped =
+                            read_mapped::<Acc, N>(*inputs.index(m), comptime!(op.read_map()));
+                        let v = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
+                        if comptime!(i == 0) {
+                            *acc0.index_mut(m) = v;
+                        } else if comptime!(i == 1) {
+                            *acc1.index_mut(m) = v;
+                        } else if comptime!(i == 2) {
+                            *acc2.index_mut(m) = v;
+                        } else if comptime!(i == 3) {
+                            *acc3.index_mut(m) = v;
+                        } else if comptime!(i % 4 == 0) {
+                            let cur = *acc0.index(m);
+                            *acc0.index_mut(m) = monoid.combine::<Acc>(cur, v);
+                        } else if comptime!(i % 4 == 1) {
+                            let cur = *acc1.index(m);
+                            *acc1.index_mut(m) = monoid.combine::<Acc>(cur, v);
+                        } else if comptime!(i % 4 == 2) {
+                            let cur = *acc2.index(m);
+                            *acc2.index_mut(m) = monoid.combine::<Acc>(cur, v);
+                        } else {
+                            let cur = *acc3.index(m);
+                            *acc3.index_mut(m) = monoid.combine::<Acc>(cur, v);
+                        }
+                    }
+                } else if line < lines_per_row {
+                    let mut inputs = Sequence::<Vector<Acc, N>>::new();
+                    P::eval_barrier_held::<Acc, N>(
+                        arg,
+                        row,
+                        line,
+                        held.get_mut(i),
+                        outer_words,
+                        &mut inputs,
+                        barrier,
+                    );
+                    #[unroll]
+                    for m in 0..m_items {
+                        let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
+                        let monoid = comptime!(op.monoid());
+                        let mapped =
+                            read_mapped::<Acc, N>(*inputs.index(m), comptime!(op.read_map()));
+                        let v = Monoid::reduce::<Acc, N>(mapped, N::value(), monoid);
+                        if comptime!(i == 0) {
+                            *acc0.index_mut(m) = v;
+                        } else if comptime!(i == 1) {
+                            *acc1.index_mut(m) = v;
+                        } else if comptime!(i == 2) {
+                            *acc2.index_mut(m) = v;
+                        } else if comptime!(i == 3) {
+                            *acc3.index_mut(m) = v;
+                        } else if comptime!(i % 4 == 0) {
+                            let cur = *acc0.index(m);
+                            *acc0.index_mut(m) = monoid.combine::<Acc>(cur, v);
+                        } else if comptime!(i % 4 == 1) {
+                            let cur = *acc1.index(m);
+                            *acc1.index_mut(m) = monoid.combine::<Acc>(cur, v);
+                        } else if comptime!(i % 4 == 2) {
+                            let cur = *acc2.index(m);
+                            *acc2.index_mut(m) = monoid.combine::<Acc>(cur, v);
+                        } else {
+                            let cur = *acc3.index(m);
+                            *acc3.index_mut(m) = monoid.combine::<Acc>(cur, v);
+                        }
+                    }
+                }
+            }
+            #[unroll]
+            for m in 0..m_items {
+                let monoid = comptime!(barrier_spec.items[m].scalar_operation().unwrap().monoid());
+                let p0 = monoid.combine::<Acc>(*acc0.index(m), *acc1.index(m));
+                let p1 = monoid.combine::<Acc>(*acc2.index(m), *acc3.index(m));
+                *acc0.index_mut(m) = monoid.combine::<Acc>(p0, p1);
+            }
+            acc0
         }
-        #[unroll]
-        for m in 0..m_items {
-            let monoid = comptime!(barrier_spec.items[m].scalar_operation().unwrap().monoid());
-            let p0 = monoid.combine::<Acc>(*acc0.index(m), *acc1.index(m));
-            let p1 = monoid.combine::<Acc>(*acc2.index(m), *acc3.index(m));
-            *acc0.index_mut(m) = monoid.combine::<Acc>(p0, p1);
-        }
-        acc0
     }
 }
 
@@ -788,7 +1803,7 @@ fn streaming_unit_pass_barrier<Acc: Numeric, N: Size, P: ComposeProgram>(
     #[comptime] barrier: usize,
 ) -> Sequence<Acc> {
     let m_items = comptime!(barrier_spec.items.len());
-    if comptime!(m_items == 1usize) {
+    if comptime!(barrier_spec.is_all_scalar() && m_items == 1usize) {
         let op = comptime!(barrier_spec.items[0].scalar_operation().unwrap());
         let acc = streaming_unit_pass_single::<Acc, N, P>(
             arg,
@@ -993,128 +2008,141 @@ fn streaming_strided_pass_barrier<Acc: Numeric, N: Size, P: ComposeProgram>(
     #[comptime] barrier_spec: BarrierSpec,
     #[comptime] barrier: usize,
 ) -> Sequence<Acc> {
-    let m_items = comptime!(barrier_spec.items.len());
-    if comptime!(m_items == 1usize) {
-        let op = comptime!(barrier_spec.items[0].scalar_operation().unwrap());
-        let acc = streaming_strided_pass_single::<Acc, N, P>(
+    if comptime!(!barrier_spec.is_all_scalar()) {
+        streaming_strided_pass_coupled::<Acc, N, P>(
             arg,
             row,
             first,
             lines_per_row,
             outer_words,
             stride,
-            op,
+            barrier_spec,
             barrier,
-        );
-        let mut out = Sequence::<Acc>::new();
-        out.push(Monoid::reduce::<Acc, N>(
-            acc,
-            N::value(),
-            comptime!(op.monoid()),
-        ));
-        out
+        )
     } else {
-        let mut acc0 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
-        let mut acc1 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
-        let mut acc2 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
-        let mut acc3 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
-        let quad_stride = comptime!(stride * 4);
-        let full_quads = lines_per_row / quad_stride;
-        for quad in 0..full_quads {
-            let base = first + quad * quad_stride;
-            accum_streaming_line::<Acc, N, P>(
+        let m_items = comptime!(barrier_spec.items.len());
+        if comptime!(m_items == 1usize) {
+            let op = comptime!(barrier_spec.items[0].scalar_operation().unwrap());
+            let acc = streaming_strided_pass_single::<Acc, N, P>(
                 arg,
                 row,
-                base,
+                first,
+                lines_per_row,
                 outer_words,
-                &mut acc0,
-                comptime!(barrier_spec.clone()),
+                stride,
+                op,
                 barrier,
             );
-            accum_streaming_line::<Acc, N, P>(
-                arg,
-                row,
-                base + stride,
-                outer_words,
-                &mut acc1,
-                comptime!(barrier_spec.clone()),
-                barrier,
-            );
-            accum_streaming_line::<Acc, N, P>(
-                arg,
-                row,
-                base + stride * 2,
-                outer_words,
-                &mut acc2,
-                comptime!(barrier_spec.clone()),
-                barrier,
-            );
-            accum_streaming_line::<Acc, N, P>(
-                arg,
-                row,
-                base + stride * 3,
-                outer_words,
-                &mut acc3,
-                comptime!(barrier_spec.clone()),
-                barrier,
-            );
-        }
-        let rem_base = first + full_quads * quad_stride;
-        if rem_base < lines_per_row {
-            accum_streaming_line::<Acc, N, P>(
-                arg,
-                row,
-                rem_base,
-                outer_words,
-                &mut acc0,
-                comptime!(barrier_spec.clone()),
-                barrier,
-            );
-            let l1 = rem_base + stride;
-            if l1 < lines_per_row {
+            let mut out = Sequence::<Acc>::new();
+            out.push(Monoid::reduce::<Acc, N>(
+                acc,
+                N::value(),
+                comptime!(op.monoid()),
+            ));
+            out
+        } else {
+            let mut acc0 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
+            let mut acc1 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
+            let mut acc2 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
+            let mut acc3 = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
+            let quad_stride = comptime!(stride * 4);
+            let full_quads = lines_per_row / quad_stride;
+            for quad in 0..full_quads {
+                let base = first + quad * quad_stride;
                 accum_streaming_line::<Acc, N, P>(
                     arg,
                     row,
-                    l1,
+                    base,
+                    outer_words,
+                    &mut acc0,
+                    comptime!(barrier_spec.clone()),
+                    barrier,
+                );
+                accum_streaming_line::<Acc, N, P>(
+                    arg,
+                    row,
+                    base + stride,
                     outer_words,
                     &mut acc1,
                     comptime!(barrier_spec.clone()),
                     barrier,
                 );
-                let l2 = rem_base + stride * 2;
-                if l2 < lines_per_row {
+                accum_streaming_line::<Acc, N, P>(
+                    arg,
+                    row,
+                    base + stride * 2,
+                    outer_words,
+                    &mut acc2,
+                    comptime!(barrier_spec.clone()),
+                    barrier,
+                );
+                accum_streaming_line::<Acc, N, P>(
+                    arg,
+                    row,
+                    base + stride * 3,
+                    outer_words,
+                    &mut acc3,
+                    comptime!(barrier_spec.clone()),
+                    barrier,
+                );
+            }
+            let rem_base = first + full_quads * quad_stride;
+            if rem_base < lines_per_row {
+                accum_streaming_line::<Acc, N, P>(
+                    arg,
+                    row,
+                    rem_base,
+                    outer_words,
+                    &mut acc0,
+                    comptime!(barrier_spec.clone()),
+                    barrier,
+                );
+                let l1 = rem_base + stride;
+                if l1 < lines_per_row {
                     accum_streaming_line::<Acc, N, P>(
                         arg,
                         row,
-                        l2,
+                        l1,
                         outer_words,
-                        &mut acc2,
+                        &mut acc1,
                         comptime!(barrier_spec.clone()),
                         barrier,
                     );
-                    let l3 = rem_base + stride * 3;
-                    if l3 < lines_per_row {
+                    let l2 = rem_base + stride * 2;
+                    if l2 < lines_per_row {
                         accum_streaming_line::<Acc, N, P>(
                             arg,
                             row,
-                            l3,
+                            l2,
                             outer_words,
-                            &mut acc3,
+                            &mut acc2,
                             comptime!(barrier_spec.clone()),
                             barrier,
                         );
+                        let l3 = rem_base + stride * 3;
+                        if l3 < lines_per_row {
+                            accum_streaming_line::<Acc, N, P>(
+                                arg,
+                                row,
+                                l3,
+                                outer_words,
+                                &mut acc3,
+                                comptime!(barrier_spec.clone()),
+                                barrier,
+                            );
+                        }
                     }
                 }
             }
+            #[unroll]
+            for m in 0..m_items {
+                let monoid = comptime!(barrier_spec.items[m].scalar_operation().unwrap().monoid());
+                let p0 = monoid.combine::<Acc>(*acc0.index(m), *acc1.index(m));
+                let p1 = monoid.combine::<Acc>(*acc2.index(m), *acc3.index(m));
+                *acc0.index_mut(m) = monoid.combine::<Acc>(p0, p1);
+            }
+            acc0
         }
-        #[unroll]
-        for m in 0..m_items {
-            let monoid = comptime!(barrier_spec.items[m].scalar_operation().unwrap().monoid());
-            let p0 = monoid.combine::<Acc>(*acc0.index(m), *acc1.index(m));
-            let p1 = monoid.combine::<Acc>(*acc2.index(m), *acc3.index(m));
-            *acc0.index_mut(m) = monoid.combine::<Acc>(p0, p1);
-        }
-        acc0
     }
 }
 
@@ -1179,12 +2207,21 @@ pub fn unit_compose_held_microkernel<Acc: Numeric, N: Size, P: ComposeProgram>(
         let mut results = Sequence::<Acc>::new();
         #[unroll]
         for m in 0usize..m_items {
-            let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
-            results.push(finalize_reduced::<Acc>(
-                *partials.index(m),
-                reduced_extent,
-                op,
-            ));
+            let res_off = comptime!(barrier_spec.result_offset(m));
+            match comptime!(barrier_spec.items[m].kind) {
+                ReduceItemKind::Scalar(op) => {
+                    results.push(finalize_reduced::<Acc>(
+                        *partials.index(res_off),
+                        reduced_extent,
+                        op,
+                    ));
+                }
+                ReduceItemKind::WelfordReduce | ReduceItemKind::WelfordCombine => {
+                    results.push(*partials.index(res_off));
+                    results.push(*partials.index(comptime!(res_off + 1)));
+                    results.push(*partials.index(comptime!(res_off + 2)));
+                }
+            }
         }
         P::eval_outer::<Acc>(arg, row, &results, &mut outer_words, barrier);
     }
@@ -1221,12 +2258,21 @@ pub fn unit_compose_streaming_microkernel<Acc: Numeric, N: Size, P: ComposeProgr
         let mut results = Sequence::<Acc>::new();
         #[unroll]
         for m in 0usize..m_items {
-            let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
-            results.push(finalize_reduced::<Acc>(
-                *partials.index(m),
-                reduced_extent,
-                op,
-            ));
+            let res_off = comptime!(barrier_spec.result_offset(m));
+            match comptime!(barrier_spec.items[m].kind) {
+                ReduceItemKind::Scalar(op) => {
+                    results.push(finalize_reduced::<Acc>(
+                        *partials.index(res_off),
+                        reduced_extent,
+                        op,
+                    ));
+                }
+                ReduceItemKind::WelfordReduce | ReduceItemKind::WelfordCombine => {
+                    results.push(*partials.index(res_off));
+                    results.push(*partials.index(comptime!(res_off + 1)));
+                    results.push(*partials.index(comptime!(res_off + 2)));
+                }
+            }
         }
         P::eval_outer::<Acc>(arg, row, &results, &mut outer_words, barrier);
     }
@@ -1263,10 +2309,25 @@ fn plane_barrier_reduce_and_outer<Acc: Numeric, P: ComposeProgram>(
     let mut results = Sequence::<Acc>::new();
     #[unroll]
     for m in 0usize..m_items {
-        let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
-        let monoid = comptime!(op.monoid());
-        let total = Acc::across(*lane_partials.index(m), UnitShare::Plane, monoid);
-        results.push(finalize_reduced::<Acc>(total, reduced_extent, op));
+        let res_off = comptime!(barrier_spec.result_offset(m));
+        match comptime!(barrier_spec.items[m].kind) {
+            ReduceItemKind::Scalar(op) => {
+                let monoid = comptime!(op.monoid());
+                let total = Acc::across(*lane_partials.index(res_off), UnitShare::Plane, monoid);
+                results.push(finalize_reduced::<Acc>(total, reduced_extent, op));
+            }
+            ReduceItemKind::WelfordReduce | ReduceItemKind::WelfordCombine => {
+                let lane_w = Welford::<Acc, Const<1>>::from_scalars(
+                    *lane_partials.index(res_off),
+                    *lane_partials.index(comptime!(res_off + 1)),
+                    *lane_partials.index(comptime!(res_off + 2)),
+                );
+                let total = Welford::<Acc, Const<1>>::across(lane_w, UnitShare::Plane);
+                results.push(total.scalar_mean());
+                results.push(total.scalar_m2());
+                results.push(total.scalar_weight());
+            }
+        }
     }
     if active && UNIT_POS_PLANE == 0 {
         P::eval_outer::<Acc>(arg, row, &results, outer_words, barrier);
@@ -1346,7 +2407,7 @@ pub fn plane_compose_streaming_microkernel<Acc: Numeric, N: Size, P: ComposeProg
     #[unroll]
     for barrier in 0usize..k_barriers {
         let barrier_spec = comptime!(spec.barriers[barrier].clone());
-        let m_items = comptime!(barrier_spec.items.len());
+        let total_results = comptime!(barrier_spec.total_result_arity());
         let mut lane_partials = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
         if active {
             let computed = streaming_strided_pass_barrier::<Acc, N, P>(
@@ -1360,8 +2421,8 @@ pub fn plane_compose_streaming_microkernel<Acc: Numeric, N: Size, P: ComposeProg
                 barrier,
             );
             #[unroll]
-            for m in 0usize..m_items {
-                *lane_partials.index_mut(m) = *computed.index(m);
+            for r in 0usize..total_results {
+                *lane_partials.index_mut(r) = *computed.index(r);
             }
         }
         plane_barrier_reduce_and_outer::<Acc, P>(
@@ -1410,10 +2471,25 @@ fn group_shuffles_barrier_reduce_and_outer<Acc: Numeric, P: ComposeProgram>(
     let mut results = Sequence::<Acc>::new();
     #[unroll]
     for m in 0usize..m_items {
-        let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
-        let monoid = comptime!(op.monoid());
-        let total = Acc::across(*lane_partials.index(m), share, monoid);
-        results.push(finalize_reduced::<Acc>(total, reduced_extent, op));
+        let res_off = comptime!(barrier_spec.result_offset(m));
+        match comptime!(barrier_spec.items[m].kind) {
+            ReduceItemKind::Scalar(op) => {
+                let monoid = comptime!(op.monoid());
+                let total = Acc::across(*lane_partials.index(res_off), share, monoid);
+                results.push(finalize_reduced::<Acc>(total, reduced_extent, op));
+            }
+            ReduceItemKind::WelfordReduce | ReduceItemKind::WelfordCombine => {
+                let lane_w = Welford::<Acc, Const<1>>::from_scalars(
+                    *lane_partials.index(res_off),
+                    *lane_partials.index(comptime!(res_off + 1)),
+                    *lane_partials.index(comptime!(res_off + 2)),
+                );
+                let total = Welford::<Acc, Const<1>>::across(lane_w, share);
+                results.push(total.scalar_mean());
+                results.push(total.scalar_m2());
+                results.push(total.scalar_weight());
+            }
+        }
     }
     if active && UNIT_POS_X == 0 {
         P::eval_outer::<Acc>(arg, row, &results, outer_words, barrier);
@@ -1446,15 +2522,16 @@ fn group_halving_barrier_reduce_and_outer<Acc: Numeric, P: ComposeProgram>(
     #[comptime] is_last_barrier: bool,
 ) {
     let m_items = comptime!(barrier_spec.items.len());
+    let total_results = comptime!(barrier_spec.total_result_arity());
     let bcast_offset = comptime!(barrier_spec.outer_word_offset);
     let bcast_words = comptime!(barrier_spec.outer_live_words);
     let unit = UNIT_POS_X as usize;
     let group = UNIT_POS_Y as usize;
 
     #[unroll]
-    for m in 0usize..m_items {
-        let base = (group * m_items + m) * units;
-        slots[base + unit] = *lane_partials.index(m);
+    for r in 0usize..total_results {
+        let base = (group * total_results + r) * units;
+        slots[base + unit] = *lane_partials.index(r);
     }
     sync_cube();
 
@@ -1464,11 +2541,35 @@ fn group_halving_barrier_reduce_and_outer<Acc: Numeric, P: ComposeProgram>(
         if unit < half {
             #[unroll]
             for m in 0usize..m_items {
-                let monoid = comptime!(barrier_spec.items[m].scalar_operation().unwrap().monoid());
-                let base = (group * m_items + m) * units;
-                let a = slots[base + unit];
-                let b = slots[base + unit + half];
-                slots[base + unit] = monoid.combine::<Acc>(a, b);
+                let res_off = comptime!(barrier_spec.result_offset(m));
+                match comptime!(barrier_spec.items[m].kind) {
+                    ReduceItemKind::Scalar(op) => {
+                        let monoid = comptime!(op.monoid());
+                        let base = (group * total_results + res_off) * units;
+                        let a = slots[base + unit];
+                        let b = slots[base + unit + half];
+                        slots[base + unit] = monoid.combine::<Acc>(a, b);
+                    }
+                    ReduceItemKind::WelfordReduce | ReduceItemKind::WelfordCombine => {
+                        let base_m = (group * total_results + res_off) * units;
+                        let base_q = (group * total_results + comptime!(res_off + 1)) * units;
+                        let base_w = (group * total_results + comptime!(res_off + 2)) * units;
+                        let a = Welford::<Acc, Const<1>>::from_scalars(
+                            slots[base_m + unit],
+                            slots[base_q + unit],
+                            slots[base_w + unit],
+                        );
+                        let b = Welford::<Acc, Const<1>>::from_scalars(
+                            slots[base_m + unit + half],
+                            slots[base_q + unit + half],
+                            slots[base_w + unit + half],
+                        );
+                        let c = Welford::<Acc, Const<1>>::combine(a, b);
+                        slots[base_m + unit] = c.scalar_mean();
+                        slots[base_q + unit] = c.scalar_m2();
+                        slots[base_w + unit] = c.scalar_weight();
+                    }
+                }
             }
         }
         sync_cube();
@@ -1478,9 +2579,21 @@ fn group_halving_barrier_reduce_and_outer<Acc: Numeric, P: ComposeProgram>(
         let mut results = Sequence::<Acc>::new();
         #[unroll]
         for m in 0usize..m_items {
-            let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
-            let base = (group * m_items + m) * units;
-            results.push(finalize_reduced::<Acc>(slots[base], reduced_extent, op));
+            let res_off = comptime!(barrier_spec.result_offset(m));
+            match comptime!(barrier_spec.items[m].kind) {
+                ReduceItemKind::Scalar(op) => {
+                    let base = (group * total_results + res_off) * units;
+                    results.push(finalize_reduced::<Acc>(slots[base], reduced_extent, op));
+                }
+                ReduceItemKind::WelfordReduce | ReduceItemKind::WelfordCombine => {
+                    let base_m = (group * total_results + res_off) * units;
+                    let base_q = (group * total_results + comptime!(res_off + 1)) * units;
+                    let base_w = (group * total_results + comptime!(res_off + 2)) * units;
+                    results.push(slots[base_m]);
+                    results.push(slots[base_q]);
+                    results.push(slots[base_w]);
+                }
+            }
         }
         P::eval_outer::<Acc>(arg, row, &results, outer_words, barrier);
         if comptime!(bcast_words > 0) {
@@ -1624,7 +2737,7 @@ pub fn cube_groups_compose_streaming_microkernel<Acc: Numeric, N: Size, P: Compo
             #[unroll]
             for barrier in 0usize..k_barriers {
                 let barrier_spec = comptime!(spec.barriers[barrier].clone());
-                let m_items = comptime!(barrier_spec.items.len());
+                let total_results = comptime!(barrier_spec.total_result_arity());
                 let mut lane_partials = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
                 if active {
                     let computed = streaming_strided_pass_barrier::<Acc, N, P>(
@@ -1638,8 +2751,8 @@ pub fn cube_groups_compose_streaming_microkernel<Acc: Numeric, N: Size, P: Compo
                         barrier,
                     );
                     #[unroll]
-                    for m in 0usize..m_items {
-                        *lane_partials.index_mut(m) = *computed.index(m);
+                    for r in 0usize..total_results {
+                        *lane_partials.index_mut(r) = *computed.index(r);
                     }
                 }
                 group_shuffles_barrier_reduce_and_outer::<Acc, P>(
@@ -1664,7 +2777,7 @@ pub fn cube_groups_compose_streaming_microkernel<Acc: Numeric, N: Size, P: Compo
             #[unroll]
             for barrier in 0usize..k_barriers {
                 let barrier_spec = comptime!(spec.barriers[barrier].clone());
-                let m_items = comptime!(barrier_spec.items.len());
+                let total_results = comptime!(barrier_spec.total_result_arity());
                 let is_last = comptime!(barrier + 1 == k_barriers);
                 let mut lane_partials = init_barrier_accs::<Acc>(comptime!(barrier_spec.clone()));
                 if active {
@@ -1679,8 +2792,8 @@ pub fn cube_groups_compose_streaming_microkernel<Acc: Numeric, N: Size, P: Compo
                         barrier,
                     );
                     #[unroll]
-                    for m in 0usize..m_items {
-                        *lane_partials.index_mut(m) = *computed.index(m);
+                    for r in 0usize..total_results {
+                        *lane_partials.index_mut(r) = *computed.index(r);
                     }
                 }
                 group_halving_barrier_reduce_and_outer::<Acc, P>(
@@ -1735,10 +2848,31 @@ fn cube_barrier_reduce_and_outer<Acc: Numeric, P: ComposeProgram>(
 
     #[unroll]
     for m in 0usize..m_items {
-        let monoid = comptime!(barrier_spec.items[m].scalar_operation().unwrap().monoid());
-        let plane_total = Acc::across(*lane_partials.index(m), UnitShare::Plane, monoid);
-        if UNIT_POS_PLANE == 0 {
-            staged[m * planes + PLANE_POS as usize] = plane_total;
+        let res_off = comptime!(barrier_spec.result_offset(m));
+        match comptime!(barrier_spec.items[m].kind) {
+            ReduceItemKind::Scalar(op) => {
+                let monoid = comptime!(op.monoid());
+                let plane_total =
+                    Acc::across(*lane_partials.index(res_off), UnitShare::Plane, monoid);
+                if UNIT_POS_PLANE == 0 {
+                    staged[res_off * planes + PLANE_POS as usize] = plane_total;
+                }
+            }
+            ReduceItemKind::WelfordReduce | ReduceItemKind::WelfordCombine => {
+                let lane_w = Welford::<Acc, Const<1>>::from_scalars(
+                    *lane_partials.index(res_off),
+                    *lane_partials.index(comptime!(res_off + 1)),
+                    *lane_partials.index(comptime!(res_off + 2)),
+                );
+                let plane_w = Welford::<Acc, Const<1>>::across(lane_w, UnitShare::Plane);
+                if UNIT_POS_PLANE == 0 {
+                    staged[res_off * planes + PLANE_POS as usize] = plane_w.scalar_mean();
+                    staged[comptime!(res_off + 1) * planes + PLANE_POS as usize] =
+                        plane_w.scalar_m2();
+                    staged[comptime!(res_off + 2) * planes + PLANE_POS as usize] =
+                        plane_w.scalar_weight();
+                }
+            }
         }
     }
     sync_cube();
@@ -1751,15 +2885,34 @@ fn cube_barrier_reduce_and_outer<Acc: Numeric, P: ComposeProgram>(
         let mut results = Sequence::<Acc>::new();
         #[unroll]
         for m in 0usize..m_items {
-            let op = comptime!(barrier_spec.items[m].scalar_operation().unwrap());
-            let monoid = comptime!(op.monoid());
-            let val = if lane < planes {
-                staged[m * planes + lane]
-            } else {
-                Monoid::identity::<Acc>(monoid)
-            };
-            let total = Acc::across(val, share, monoid);
-            results.push(finalize_reduced::<Acc>(total, reduced_extent, op));
+            let res_off = comptime!(barrier_spec.result_offset(m));
+            match comptime!(barrier_spec.items[m].kind) {
+                ReduceItemKind::Scalar(op) => {
+                    let monoid = comptime!(op.monoid());
+                    let val = if lane < planes {
+                        staged[res_off * planes + lane]
+                    } else {
+                        Monoid::identity::<Acc>(monoid)
+                    };
+                    let total = Acc::across(val, share, monoid);
+                    results.push(finalize_reduced::<Acc>(total, reduced_extent, op));
+                }
+                ReduceItemKind::WelfordReduce | ReduceItemKind::WelfordCombine => {
+                    let val = if lane < planes {
+                        Welford::<Acc, Const<1>>::from_scalars(
+                            staged[res_off * planes + lane],
+                            staged[comptime!(res_off + 1) * planes + lane],
+                            staged[comptime!(res_off + 2) * planes + lane],
+                        )
+                    } else {
+                        Welford::<Acc, Const<1>>::identity()
+                    };
+                    let total = Welford::<Acc, Const<1>>::across(val, share);
+                    results.push(total.scalar_mean());
+                    results.push(total.scalar_m2());
+                    results.push(total.scalar_weight());
+                }
+            }
         }
         if lane == 0 {
             P::eval_outer::<Acc>(arg, row, &results, outer_words, barrier);

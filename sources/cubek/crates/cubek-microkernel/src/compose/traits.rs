@@ -58,32 +58,71 @@ impl HeldLineFamily for NoHeldFamily {
 
 /// Reduction item algebra at one barrier.
 ///
-/// Milestone 2A covers scalar monoid reductions (`Sum`, `Mean`, `Prod`, `Max`, `Min`, etc.).
-/// Coupled multi-value accumulators (such as Welford `(mean, m2, weight)`) extend this enum
-/// without changing [`ComposeProgram`].
+/// Covers scalar monoid reductions (`Sum`, `Mean`, `Prod`, `Max`, `Min`, etc.) and coupled
+/// Welford online mean/variance reductions (`WelfordReduce`, `WelfordCombine`) without changing
+/// [`ComposeProgram`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReduceItemKind {
-    /// Single-scalar reduction (`input_arity = 1`, `result_arity = 1`).
+    /// Single-scalar reduction (`input_arity = 1`, `accumulator_state_arity = 1`, `result_arity = 1`).
     Scalar(ReduceOperation),
+    /// Coupled Welford reduction over scalar values (`input_arity = 1`,
+    /// `accumulator_state_arity = 3`, `result_arity = 3`: `[mean, m2, weight]`).
+    WelfordReduce,
+    /// Coupled Welford combine over `(mean, m2, weight)` partials (`input_arity = 3`,
+    /// `accumulator_state_arity = 3`, `result_arity = 3`: `[mean, m2, weight]`).
+    WelfordCombine,
 }
 
 /// Comptime specification of one reduction item inside a [`BarrierSpec`].
+///
+/// Explicitly separates:
+/// - `input_arity`: number of `Vector<Acc, N>` operand inputs pushed by `eval_barrier_*`.
+/// - `accumulator_state_arity`: number of `Acc` state fields kept live per accumulator stream
+///   inside the unit accumulation loop (governs per-unit register accounting).
+/// - `result_arity`: number of projected `Acc` scalar results delivered to `eval_outer` and staged
+///   in shared slabs (governs shared-memory slab sizing and `reduced_results` layout).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ReduceItemSpec {
     pub kind: ReduceItemKind,
     /// Number of `Vector<Acc, N>` operand inputs pushed by `eval_barrier_*` for this item.
     pub input_arity: usize,
+    /// Number of `Acc` state fields kept live per accumulator stream inside the unit loop.
+    pub accumulator_state_arity: usize,
     /// Number of projected `Acc` scalar results delivered to `eval_outer` for this item.
     pub result_arity: usize,
 }
 
 impl ReduceItemSpec {
-    /// Constructs a scalar reduction item (`input_arity = 1`, `result_arity = 1`).
+    /// Constructs a scalar reduction item (`input_arity = 1`, `accumulator_state_arity = 1`,
+    /// `result_arity = 1`).
     pub const fn scalar(operation: ReduceOperation) -> Self {
         Self {
             kind: ReduceItemKind::Scalar(operation),
             input_arity: 1,
+            accumulator_state_arity: 1,
             result_arity: 1,
+        }
+    }
+
+    /// Constructs a coupled Welford single-value reduction item (`input_arity = 1`,
+    /// `accumulator_state_arity = 3`, `result_arity = 3`: `[mean, m2, weight]`).
+    pub const fn welford_reduce() -> Self {
+        Self {
+            kind: ReduceItemKind::WelfordReduce,
+            input_arity: 1,
+            accumulator_state_arity: 3,
+            result_arity: 3,
+        }
+    }
+
+    /// Constructs a coupled Welford partial-combine reduction item (`input_arity = 3`,
+    /// `accumulator_state_arity = 3`, `result_arity = 3`: `[mean, m2, weight]`).
+    pub const fn welford_combine() -> Self {
+        Self {
+            kind: ReduceItemKind::WelfordCombine,
+            input_arity: 3,
+            accumulator_state_arity: 3,
+            result_arity: 3,
         }
     }
 
@@ -91,6 +130,55 @@ impl ReduceItemSpec {
     pub const fn scalar_operation(&self) -> Option<ReduceOperation> {
         match self.kind {
             ReduceItemKind::Scalar(op) => Some(op),
+            ReduceItemKind::WelfordReduce | ReduceItemKind::WelfordCombine => None,
+        }
+    }
+
+    /// Whether this item uses the coupled Welford `(mean, m2, weight)` accumulator.
+    pub const fn is_welford(&self) -> bool {
+        matches!(
+            self.kind,
+            ReduceItemKind::WelfordReduce | ReduceItemKind::WelfordCombine
+        )
+    }
+
+    /// Per-unit 32-bit accumulator-state registers kept live across the unit loop in `Streaming`
+    /// mode for `vector_width` lanes, `barrier_item_count` items in the barrier, and
+    /// `acc_regs_per_lane` 32-bit registers per accumulator scalar (`1` for `f32`/`f16`/`bf16`,
+    /// `2` for `f64`).
+    pub const fn streaming_accumulator_regs(
+        &self,
+        vector_width: usize,
+        barrier_item_count: usize,
+        acc_regs_per_lane: u32,
+    ) -> u32 {
+        let arity = if self.accumulator_state_arity > u32::MAX as usize {
+            u32::MAX
+        } else {
+            self.accumulator_state_arity as u32
+        };
+        let vw = if vector_width > u32::MAX as usize {
+            u32::MAX
+        } else {
+            vector_width as u32
+        };
+        match self.kind {
+            ReduceItemKind::Scalar(_) => {
+                let lanes = if barrier_item_count == 1 && vw > 1 {
+                    vw.saturating_mul(2)
+                } else {
+                    4
+                };
+                arity
+                    .saturating_mul(lanes)
+                    .saturating_mul(acc_regs_per_lane)
+            }
+            ReduceItemKind::WelfordReduce | ReduceItemKind::WelfordCombine => {
+                let lanes = if vw > 1 { vw } else { 4 };
+                arity
+                    .saturating_mul(lanes)
+                    .saturating_mul(acc_regs_per_lane)
+            }
         }
     }
 }
@@ -138,6 +226,134 @@ impl BarrierSpec {
     /// Sum of `result_arity` across all items in this barrier.
     pub fn total_result_arity(&self) -> usize {
         self.items.iter().map(|it| it.result_arity).sum()
+    }
+
+    /// Whether every item in this barrier is a scalar monoid reduction.
+    pub fn is_all_scalar(&self) -> bool {
+        self.items.iter().all(|it| it.scalar_operation().is_some())
+    }
+
+    /// Whether this barrier contains any coupled Welford item.
+    pub fn has_welford(&self) -> bool {
+        self.items.iter().any(ReduceItemSpec::is_welford)
+    }
+
+    /// Starting offset into `reduced_inputs` for item `item_idx`.
+    pub fn input_offset(&self, item_idx: usize) -> usize {
+        self.items
+            .iter()
+            .take(item_idx)
+            .map(|it| it.input_arity)
+            .sum()
+    }
+
+    /// Starting offset into `reduced_results` / `lane_partials` for item `item_idx`.
+    pub fn result_offset(&self, item_idx: usize) -> usize {
+        self.items
+            .iter()
+            .take(item_idx)
+            .map(|it| it.result_arity)
+            .sum()
+    }
+
+    /// Index among scalar items in `0..item_idx`.
+    pub fn scalar_slot(&self, item_idx: usize) -> usize {
+        self.items
+            .iter()
+            .take(item_idx)
+            .filter(|it| it.scalar_operation().is_some())
+            .count()
+    }
+
+    /// Index among coupled Welford items in `0..item_idx`.
+    pub fn welford_slot(&self, item_idx: usize) -> usize {
+        self.items
+            .iter()
+            .take(item_idx)
+            .filter(|it| it.is_welford())
+            .count()
+    }
+
+    /// Per-unit working temporary registers live simultaneously with accumulators inside a
+    /// coupled barrier's evaluation step (`total_input_arity` operand vectors + 1 scratch vector
+    /// for `delta`/`ratio`, scaled by `acc_regs_per_lane`). Scalar-only barriers return `0`
+    /// (already absorbed in base headroom).
+    pub fn coupled_working_temp_regs(&self, vector_width: usize, acc_regs_per_lane: u32) -> u32 {
+        if self.is_all_scalar() {
+            0
+        } else {
+            let total = self
+                .total_input_arity()
+                .saturating_add(1)
+                .saturating_mul(vector_width.max(1))
+                .saturating_mul(acc_regs_per_lane.max(1) as usize);
+            u32::try_from(total).unwrap_or(u32::MAX)
+        }
+    }
+
+    /// Extra per-unit accumulator + working-temporary registers above a single scalar item in
+    /// `HeldRow` mode. Preserves the exact Milestone 2A formula for scalar-only barriers.
+    pub fn held_extra_acc_and_temp_regs(
+        &self,
+        vector_width: usize,
+        scalar_chains: u32,
+        acc_regs_per_lane: u32,
+    ) -> u32 {
+        let acc_scale = acc_regs_per_lane.max(1);
+        if self.is_all_scalar() {
+            u32::try_from(self.items.len().saturating_sub(1))
+                .unwrap_or(u32::MAX)
+                .saturating_mul(scalar_chains)
+        } else {
+            let lanes = if vector_width > 1 {
+                u32::try_from(vector_width).unwrap_or(u32::MAX)
+            } else {
+                scalar_chains
+            };
+            let acc_regs: u32 = self
+                .items
+                .iter()
+                .map(|it| {
+                    u32::try_from(it.accumulator_state_arity)
+                        .unwrap_or(u32::MAX)
+                        .saturating_mul(lanes)
+                        .saturating_mul(acc_scale)
+                })
+                .fold(0u32, u32::saturating_add);
+            let temp_regs = self.coupled_working_temp_regs(vector_width, acc_scale);
+            acc_regs
+                .saturating_sub(scalar_chains)
+                .saturating_add(temp_regs)
+        }
+    }
+
+    /// Total per-unit accumulator + working-temporary registers live inside `Streaming` mode.
+    pub fn streaming_acc_and_temp_regs(&self, vector_width: usize, acc_regs_per_lane: u32) -> u32 {
+        let acc_scale = acc_regs_per_lane.max(1);
+        if self.is_all_scalar() {
+            let m = self.items.len();
+            self.items
+                .iter()
+                .map(|it| it.streaming_accumulator_regs(vector_width, m, acc_scale))
+                .fold(0u32, u32::saturating_add)
+        } else {
+            let lanes = if vector_width > 1 {
+                u32::try_from(vector_width).unwrap_or(u32::MAX)
+            } else {
+                4
+            };
+            let acc_regs: u32 = self
+                .items
+                .iter()
+                .map(|it| {
+                    u32::try_from(it.accumulator_state_arity)
+                        .unwrap_or(u32::MAX)
+                        .saturating_mul(lanes)
+                        .saturating_mul(acc_scale)
+                })
+                .fold(0u32, u32::saturating_add);
+            acc_regs.saturating_add(self.coupled_working_temp_regs(vector_width, acc_scale))
+        }
     }
 }
 
@@ -261,6 +477,39 @@ impl ComposeSpec {
         self.barriers
             .iter()
             .map(|b| b.outer_live_words)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Whether any barrier in this spec contains a coupled Welford reduction item.
+    pub fn has_welford(&self) -> bool {
+        self.barriers.iter().any(BarrierSpec::has_welford)
+    }
+
+    /// Peak extra accumulator + temporary registers above a single scalar item across all barriers
+    /// in `HeldRow` mode.
+    pub fn max_held_extra_acc_and_temp_regs(
+        &self,
+        vector_width: usize,
+        scalar_chains: u32,
+        acc_regs_per_lane: u32,
+    ) -> u32 {
+        self.barriers
+            .iter()
+            .map(|b| b.held_extra_acc_and_temp_regs(vector_width, scalar_chains, acc_regs_per_lane))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Peak total accumulator + temporary registers across all barriers in `Streaming` mode.
+    pub fn max_streaming_acc_and_temp_regs(
+        &self,
+        vector_width: usize,
+        acc_regs_per_lane: u32,
+    ) -> u32 {
+        self.barriers
+            .iter()
+            .map(|b| b.streaming_acc_and_temp_regs(vector_width, acc_regs_per_lane))
             .max()
             .unwrap_or(0)
     }

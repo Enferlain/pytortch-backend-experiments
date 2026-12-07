@@ -68,10 +68,12 @@ pub enum Domain {
 pub struct BarrierReduction {
     pub op_index: usize,
     pub id: String,
-    pub operand_id: String,
+    pub operand_ids: Vec<String>,
     pub reduction_type: String,
     pub accumulator_dtype: String,
     pub dtype: String,
+    /// Projected `(component_index, component_id, component_dtype)` ops referencing this reduction.
+    pub components: Vec<(usize, String, String)>,
 }
 
 /// One semantic cross-stage live SSA value, its lifetime `[def_stage, last_use_stage]`,
@@ -208,24 +210,10 @@ impl SemanticStageDag {
         replay::validate(descriptor)?;
         let ops = descriptor["ops"].as_array().ok_or("operations missing")?;
         for op in ops {
-            if op["op"].as_str() == Some("reduction")
-                && let Some(rt) = op["reduction_type"].as_str()
-                && matches!(rt, "welford_reduce" | "welford_combine")
-            {
-                parse_reduce_operation(rt)?;
-            }
-        }
-        for op in ops {
             let name = op["op"].as_str().unwrap_or("");
             if matches!(
                 name,
-                "masked"
-                    | "indirect"
-                    | "reduction_component"
-                    | "atomic_add"
-                    | "rand"
-                    | "randn"
-                    | "load_seed"
+                "masked" | "indirect" | "atomic_add" | "rand" | "randn" | "load_seed"
             ) {
                 return Err(format!("composed reduce: {name} is not covered").into());
             }
@@ -268,6 +256,35 @@ impl SemanticStageDag {
                     (dom, 0)
                 }
                 "reduction" => (Domain::Outer, max_arg_depth + 1),
+                "reduction_component" => {
+                    if args.len() != 1 {
+                        return Err(
+                            "composed reduce: reduction_component requires 1 argument".into()
+                        );
+                    }
+                    let parent_idx = index_by_id[args[0]];
+                    let parent = &ops[parent_idx];
+                    if parent["op"].as_str() != Some("reduction") {
+                        return Err(
+                            "composed reduce: reduction_component must reference a reduction op"
+                                .into(),
+                        );
+                    }
+                    let rt = parent["reduction_type"]
+                        .as_str()
+                        .ok_or("reduction_type missing")?;
+                    let item_spec = parse_reduce_item(rt)?;
+                    let comp_idx = op["index"]
+                        .as_u64()
+                        .ok_or("reduction_component index missing")?
+                        as usize;
+                    if comp_idx >= item_spec.result_arity {
+                        return Err(
+                            format!("reduction type {rt} has no component {comp_idx}").into()
+                        );
+                    }
+                    (Domain::Outer, max_arg_depth)
+                }
                 "store" => {
                     let scope = op["iteration_scope"]
                         .as_str()
@@ -313,10 +330,16 @@ impl SemanticStageDag {
             match name {
                 "reduction" => {
                     let id = op["id"].as_str().ok_or("reduction id missing")?.to_string();
-                    let operand_id = op["args"][0]
-                        .as_str()
+                    let operand_ids: Vec<String> = op["args"]
+                        .as_array()
                         .ok_or("reduction operand missing")?
-                        .to_string();
+                        .iter()
+                        .map(|a| {
+                            a.as_str()
+                                .ok_or_else(|| Error::from("reduction operand must be string"))
+                                .map(str::to_string)
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
                     let reduction_type = op["reduction_type"]
                         .as_str()
                         .ok_or("reduction_type missing")?
@@ -332,11 +355,34 @@ impl SemanticStageDag {
                     barriers[depth - 1].push(BarrierReduction {
                         op_index: i,
                         id,
-                        operand_id,
+                        operand_ids,
                         reduction_type,
                         accumulator_dtype,
                         dtype,
+                        components: Vec::new(),
                     });
+                }
+                "reduction_component" => {
+                    let parent_id = op["args"][0]
+                        .as_str()
+                        .ok_or("reduction_component parent missing")?;
+                    let comp_id = op["id"]
+                        .as_str()
+                        .ok_or("reduction_component id missing")?
+                        .to_string();
+                    let comp_idx = op["index"]
+                        .as_u64()
+                        .ok_or("reduction_component index missing")?
+                        as usize;
+                    let comp_dtype = op["dtype"]
+                        .as_str()
+                        .ok_or("reduction_component dtype missing")?
+                        .to_string();
+                    let parent = barriers[depth - 1]
+                        .iter_mut()
+                        .find(|r| r.id == parent_id)
+                        .ok_or("reduction_component parent not found in barrier")?;
+                    parent.components.push((comp_idx, comp_id, comp_dtype));
                 }
                 "store" => {
                     if domain == Domain::Outer {
@@ -455,7 +501,7 @@ impl SemanticStageDag {
             for (k, barrier) in barriers.iter().enumerate() {
                 let roots: Vec<usize> = barrier
                     .iter()
-                    .map(|r| index_by_id[r.operand_id.as_str()])
+                    .flat_map(|r| r.operand_ids.iter().map(|id| index_by_id[id.as_str()]))
                     .collect();
                 walk_element_stage(
                     &roots,
@@ -482,7 +528,13 @@ impl SemanticStageDag {
             // `m + log(s)`), mark that earlier outer value live into stage `k` so it persists in
             // `outer_words`.
             for k in (1..barrier_count).rev() {
-                let red_ids_k: HashSet<&str> = barriers[k].iter().map(|r| r.id.as_str()).collect();
+                let mut red_ids_k: HashSet<&str> = HashSet::new();
+                for r in &barriers[k] {
+                    red_ids_k.insert(r.id.as_str());
+                    for (_, cid, _) in &r.components {
+                        red_ids_k.insert(cid.as_str());
+                    }
+                }
                 let mut visited: HashSet<usize> = HashSet::new();
                 let mut stack: Vec<usize> = Vec::new();
                 for &s in &outer_stores_by_barrier[k] {
@@ -494,7 +546,11 @@ impl SemanticStageDag {
                     .keys()
                     .copied()
                     .filter(|&idx| {
-                        op_depths[idx] == k + 1 && ops[idx]["op"].as_str() != Some("reduction")
+                        op_depths[idx] == k + 1
+                            && !matches!(
+                                ops[idx]["op"].as_str(),
+                                Some("reduction" | "reduction_component")
+                            )
                     })
                     .collect();
                 for idx in needed_here {
@@ -551,6 +607,9 @@ impl SemanticStageDag {
                 for prev in barriers.iter().take(def_stage) {
                     for r in prev {
                         stop.insert(r.id.as_str());
+                        for (_, cid, _) in &r.components {
+                            stop.insert(cid.as_str());
+                        }
                     }
                 }
                 for &other in &elem_sorted {
@@ -591,6 +650,9 @@ impl SemanticStageDag {
                 for prev in barriers.iter().take(def_stage + 1) {
                     for r in prev {
                         stop.insert(r.id.as_str());
+                        for (_, cid, _) in &r.components {
+                            stop.insert(cid.as_str());
+                        }
                     }
                 }
                 for &other in &outer_sorted {
@@ -627,9 +689,10 @@ impl SemanticStageDag {
         })
     }
 
-    /// Validates Milestone-2A admission rules on the analyzed semantic stage DAG:
-    /// `K >= 1` barriers, `M_k >= 1` float32-accumulated scalar reductions (`sum`/`max`/`min`/
-    /// `prod`/`mean`) per barrier, and at least one output store (reduction-scope or outer-scope).
+    /// Validates Milestone-2A/2B admission rules on the analyzed semantic stage DAG:
+    /// `K >= 1` barriers, `M_k >= 1` float32-accumulated scalar (`sum`/`max`/`min`/`prod`/`mean`)
+    /// or coupled Welford (`welford_reduce`/`welford_combine`) reductions per barrier, and at
+    /// least one output store (reduction-scope or outer-scope).
     pub fn check_milestone2a(&self) -> Result<(), Error> {
         if self.barrier_count == 0 {
             return Err("composed reduce: kernel contains no reduction".into());
@@ -642,7 +705,16 @@ impl SemanticStageDag {
                 return Err(format!("composed reduce: barrier {k} contains no reductions").into());
             }
             for red in barrier {
-                parse_reduce_operation(&red.reduction_type)?;
+                let item = parse_reduce_item(&red.reduction_type)?;
+                if red.operand_ids.len() != item.input_arity {
+                    return Err(format!(
+                        "reduction type {} takes {} operand(s), got {}",
+                        red.reduction_type,
+                        item.input_arity,
+                        red.operand_ids.len()
+                    )
+                    .into());
+                }
                 if red.accumulator_dtype != "float32" {
                     return Err(format!(
                         "composed reduce: float32 accumulator required, found {} for {}",
@@ -656,17 +728,15 @@ impl SemanticStageDag {
     }
 }
 
-fn parse_reduce_operation(reduction_type: &str) -> Result<ReduceOperation, Error> {
+fn parse_reduce_item(reduction_type: &str) -> Result<ReduceItemSpec, Error> {
     match reduction_type {
-        "sum" => Ok(ReduceOperation::Sum),
-        "max" => Ok(ReduceOperation::Max),
-        "min" => Ok(ReduceOperation::Min),
-        "prod" => Ok(ReduceOperation::Prod),
-        "mean" => Ok(ReduceOperation::Mean),
-        "welford_reduce" | "welford_combine" => Err(format!(
-            "composed reduce: unsupported reduction {reduction_type} (coupled accumulators deferred to Milestone 2B)"
-        )
-        .into()),
+        "sum" => Ok(ReduceItemSpec::scalar(ReduceOperation::Sum)),
+        "max" => Ok(ReduceItemSpec::scalar(ReduceOperation::Max)),
+        "min" => Ok(ReduceItemSpec::scalar(ReduceOperation::Min)),
+        "prod" => Ok(ReduceItemSpec::scalar(ReduceOperation::Prod)),
+        "mean" => Ok(ReduceItemSpec::scalar(ReduceOperation::Mean)),
+        "welford_reduce" => Ok(ReduceItemSpec::welford_reduce()),
+        "welford_combine" => Ok(ReduceItemSpec::welford_combine()),
         other => Err(format!("composed reduce: unsupported reduction {other}").into()),
     }
 }
@@ -936,10 +1006,10 @@ fn stage_compute_cost(stage_ops: &[Value]) -> usize {
         .sum()
 }
 
-/// Checks that no emitted stage slice still contains a `"reduction"` op.
+/// Checks that no emitted stage slice still contains a `"reduction"` or `"reduction_component"` op.
 fn ensure_no_reduction_in_slice(stage_name: &str, slice: &[Value]) -> Result<(), Error> {
     for op in slice {
-        if op["op"].as_str() == Some("reduction") {
+        if matches!(op["op"].as_str(), Some("reduction" | "reduction_component")) {
             let id = op["id"].as_str().unwrap_or("<unnamed>");
             return Err(format!(
                 "composed reduce: stage slice {stage_name} crossed reduction barrier {id}"
@@ -1428,7 +1498,7 @@ impl RetentionPlan {
 
             let operand_ids: Vec<&str> = dag.barriers[k]
                 .iter()
-                .map(|r| r.operand_id.as_str())
+                .flat_map(|r| r.operand_ids.iter().map(String::as_str))
                 .collect();
 
             // PerElement(k) HeldRow slice.
@@ -1476,9 +1546,14 @@ impl RetentionPlan {
                 stage_compute_cost(&streaming_ops).saturating_sub(stage_compute_cost(&held_ops));
 
             // PerOuter(k) slice: outer stores at barrier k + outer_writes (stopping at barrier k
-            // reduction IDs and earlier broadcast outer slots).
-            let mut outer_stop: HashSet<&str> =
-                dag.barriers[k].iter().map(|r| r.id.as_str()).collect();
+            // reduction/component IDs and earlier broadcast outer slots).
+            let mut outer_stop: HashSet<&str> = HashSet::new();
+            for r in &dag.barriers[k] {
+                outer_stop.insert(r.id.as_str());
+                for (_, cid, _) in &r.components {
+                    outer_stop.insert(cid.as_str());
+                }
+            }
             for slot in &outer_reads_before {
                 outer_stop.insert(slot.id.as_str());
             }
@@ -1659,13 +1734,16 @@ pub(crate) fn eval_index_expr(expr: &Value, scalars: &[i64]) -> Result<i64, Stri
     }
 }
 
-/// Per-item operand metadata for one reduction inside a barrier.
+/// Per-item operand and projection metadata for one reduction inside a barrier.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BarrierOperandMeta {
-    pub operand_id: String,
-    pub operand_elem: ElemType,
+    pub operand_ids: Vec<String>,
+    pub operand_elems: Vec<ElemType>,
     pub reduction_id: String,
     pub reduction_elem: ElemType,
+    pub result_offset: usize,
+    pub result_arity: usize,
+    pub components: Vec<(usize, String, ElemType)>,
 }
 
 /// Complete analyzed composed-reduction descriptor paired with its agreed
@@ -1818,22 +1896,35 @@ impl ComposedBody {
         for (k, barrier) in dag.barriers.iter().enumerate() {
             let mut metas = Vec::with_capacity(barrier.len());
             let mut items = Vec::with_capacity(barrier.len());
+            let mut res_offset = 0usize;
             for red in barrier {
-                let operand_op = &ops[*index_by_id
-                    .get(red.operand_id.as_str())
-                    .ok_or("reduction operand op missing")?];
-                let operand_elem =
-                    replay::elem(operand_op["dtype"].as_str().ok_or("operand dtype")?)?;
+                let item_spec = parse_reduce_item(&red.reduction_type)?;
+                let mut operand_elems = Vec::with_capacity(red.operand_ids.len());
+                for op_id in &red.operand_ids {
+                    let operand_op = &ops[*index_by_id
+                        .get(op_id.as_str())
+                        .ok_or("reduction operand op missing")?];
+                    operand_elems.push(replay::elem(
+                        operand_op["dtype"].as_str().ok_or("operand dtype")?,
+                    )?);
+                }
                 let reduction_elem = replay::elem(&red.dtype)?;
+                let components: Vec<(usize, String, ElemType)> = red
+                    .components
+                    .iter()
+                    .map(|(idx, cid, cdtype)| Ok((*idx, cid.clone(), replay::elem(cdtype)?)))
+                    .collect::<Result<Vec<_>, Error>>()?;
                 metas.push(BarrierOperandMeta {
-                    operand_id: red.operand_id.clone(),
-                    operand_elem,
+                    operand_ids: red.operand_ids.clone(),
+                    operand_elems,
                     reduction_id: red.id.clone(),
                     reduction_elem,
+                    result_offset: res_offset,
+                    result_arity: item_spec.result_arity,
+                    components,
                 });
-                items.push(ReduceItemSpec::scalar(parse_reduce_operation(
-                    &red.reduction_type,
-                )?));
+                res_offset += item_spec.result_arity;
+                items.push(item_spec);
             }
             let stage = &retention.barriers[k];
             spec_barriers.push(BarrierSpec::with_outer_slice(
@@ -1849,7 +1940,7 @@ impl ComposedBody {
             has_final_element_stage: retention.has_final_element_stage,
         };
         let accumulator_elem = replay::elem(&dag.barriers[0][0].accumulator_dtype)?;
-        let first_operand_elem = barrier_items[0][0].operand_elem;
+        let first_operand_elem = barrier_items[0][0].operand_elems[0];
 
         // Inspect all Element-domain loads (`uses_reduction`) and reduction-scope stores to pick
         // the widest storage dtype (governs vector width ceiling so mixed-dtype bodies never
@@ -2531,10 +2622,17 @@ mod recorded_eval_barrier_held {
             })
             .collect();
 
-        let m_items = b_spec.items.len();
-        let mut requested: Vec<String> = Vec::with_capacity(m_items + b_spec.held_writes.len());
+        let mut operand_meta: Vec<(String, ElemType)> = Vec::new();
         for item in &b_spec.items {
-            requested.push(item.operand_id.clone());
+            for (op_id, &op_elem) in item.operand_ids.iter().zip(&item.operand_elems) {
+                operand_meta.push((op_id.clone(), op_elem));
+            }
+        }
+        let total_inputs = operand_meta.len();
+        let mut requested: Vec<String> =
+            Vec::with_capacity(total_inputs + b_spec.held_writes.len());
+        for (op_id, _) in &operand_meta {
+            requested.push(op_id.clone());
         }
         for slot in &b_spec.held_writes {
             requested.push(slot.id.clone());
@@ -2554,10 +2652,10 @@ mod recorded_eval_barrier_held {
         )
         .expect("barrier held vector replay");
 
-        for (item, vals) in b_spec.items.iter().zip(collected.iter().take(m_items)) {
+        for ((_, op_elem), vals) in operand_meta.iter().zip(collected.iter().take(total_inputs)) {
             let reduced_lanes: Vec<IrValue> = vals
                 .iter()
-                .map(|&v| cast_if_needed(scope, v, item.operand_elem, acc_elem))
+                .map(|&v| cast_if_needed(scope, v, *op_elem, acc_elem))
                 .collect();
             let reduced_vec = construct_vec(scope, lanes, acc_elem, reduced_lanes);
             reduced_inputs
@@ -2567,7 +2665,7 @@ mod recorded_eval_barrier_held {
         for (slot, vals) in b_spec
             .held_writes
             .iter()
-            .zip(collected.into_iter().skip(m_items))
+            .zip(collected.into_iter().skip(total_inputs))
         {
             let new_vec = construct_vec(scope, lanes, slot.elem, vals);
             assign::expand_element(scope, ExpandValue::from(new_vec), held.slots[slot.slot_idx]);
@@ -2616,11 +2714,13 @@ mod recorded_eval_barrier_streaming {
 
         let outer_seeds = unpack_outer_seeds(scope, outer_words, &b_spec.outer_reads_before);
         let per_lane_seeds = vec![outer_seeds; lanes];
-        let requested: Vec<String> = b_spec
-            .items
-            .iter()
-            .map(|it| it.operand_id.clone())
-            .collect();
+        let mut operand_meta: Vec<(String, ElemType)> = Vec::new();
+        for item in &b_spec.items {
+            for (op_id, &op_elem) in item.operand_ids.iter().zip(&item.operand_elems) {
+                operand_meta.push((op_id.clone(), op_elem));
+            }
+        }
+        let requested: Vec<String> = operand_meta.iter().map(|(id, _)| id.clone()).collect();
 
         let collected = replay::emit_vector_line(
             scope,
@@ -2636,10 +2736,10 @@ mod recorded_eval_barrier_streaming {
         )
         .expect("barrier streaming vector replay");
 
-        for (item, vals) in b_spec.items.iter().zip(collected) {
+        for ((_, op_elem), vals) in operand_meta.iter().zip(collected) {
             let reduced_lanes: Vec<IrValue> = vals
                 .iter()
-                .map(|&v| cast_if_needed(scope, v, item.operand_elem, acc_elem))
+                .map(|&v| cast_if_needed(scope, v, *op_elem, acc_elem))
                 .collect();
             let reduced_vec = construct_vec(scope, lanes, acc_elem, reduced_lanes);
             reduced_inputs
@@ -2684,12 +2784,22 @@ mod recorded_eval_outer {
         let acc_elem = Acc::elem_type(scope);
 
         let mut seeds = unpack_outer_seeds(scope, outer_words, &b_spec.outer_reads_before);
-        for (i, item) in b_spec.items.iter().enumerate() {
-            let acc_val = reduced_results
-                .__expand_index_method(scope, i.into_expand(scope))
+        for item in &b_spec.items {
+            let primary_val = reduced_results
+                .__expand_index_method(scope, item.result_offset.into_expand(scope))
                 .read_value(scope);
-            let red_val = cast_if_needed(scope, acc_val, acc_elem, item.reduction_elem);
+            let red_val = cast_if_needed(scope, primary_val, acc_elem, item.reduction_elem);
             seeds.insert(item.reduction_id.clone(), red_val);
+            for (comp_idx, comp_id, comp_elem) in &item.components {
+                let comp_acc = reduced_results
+                    .__expand_index_method(
+                        scope,
+                        (item.result_offset + *comp_idx).into_expand(scope),
+                    )
+                    .read_value(scope);
+                let comp_val = cast_if_needed(scope, comp_acc, acc_elem, *comp_elem);
+                seeds.insert(comp_id.clone(), comp_val);
+            }
         }
         let requested: Vec<String> = b_spec.outer_writes.iter().map(|s| s.id.clone()).collect();
         let results =
@@ -3521,15 +3631,63 @@ mod tests {
             "unexpected strided error: {strided_err}"
         );
 
-        // Coupled welford_reduce refused with named Milestone 2B error.
+        // Coupled welford_reduce is admitted in Milestone 2B, while argmax and malformed
+        // Welford descriptors are refused with named errors.
         let mut welford = row_center_desc(8, 64);
         welford["ops"][1]["reduction_type"] = json!("welford_reduce");
-        let welford_err = ComposedBody::new(&welford, &layout_2d(8, 64))
+        assert!(ComposedBody::new(&welford, &layout_2d(8, 64)).is_ok());
+
+        let mut argmax = row_center_desc(8, 64);
+        argmax["ops"][1]["reduction_type"] = json!("argmax");
+        let argmax_err = ComposedBody::new(&argmax, &layout_2d(8, 64))
             .unwrap_err()
             .to_string();
         assert!(
-            welford_err.contains("welford_reduce"),
-            "unexpected welford error: {welford_err}"
+            argmax_err.contains("argmax"),
+            "unexpected argmax error: {argmax_err}"
+        );
+
+        let mut bad_combine = row_center_desc(8, 64);
+        bad_combine["ops"][1]["reduction_type"] = json!("welford_combine");
+        let bad_combine_err = ComposedBody::new(&bad_combine, &layout_2d(8, 64))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            bad_combine_err.contains("takes 3 operand(s), got 1"),
+            "unexpected bad welford_combine error: {bad_combine_err}"
+        );
+
+        let mut bad_comp = row_center_desc(8, 64);
+        bad_comp["ops"][1]["reduction_type"] = json!("welford_reduce");
+        bad_comp["ops"].as_array_mut().unwrap().insert(
+            2,
+            json!({
+                "id": "bad_c",
+                "op": "reduction_component",
+                "args": ["s"],
+                "index": 3,
+                "dtype": "float32",
+                "semantic_dtype": "float32"
+            }),
+        );
+        let bad_comp_err = ComposedBody::new(&bad_comp, &layout_2d(8, 64))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            bad_comp_err.contains("has no component 3"),
+            "unexpected bad reduction_component error: {bad_comp_err}"
+        );
+
+        let mut int_welford = row_center_desc(8, 64);
+        int_welford["ops"][1]["reduction_type"] = json!("welford_reduce");
+        int_welford["ops"][1]["accumulator_dtype"] = json!("int32");
+        int_welford["ops"][1]["dtype"] = json!("int32");
+        let int_welford_err = ComposedBody::new(&int_welford, &layout_2d(8, 64))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            int_welford_err.contains("floating-point") || int_welford_err.contains("int32"),
+            "unexpected int welford error: {int_welford_err}"
         );
     }
 
@@ -4291,7 +4449,7 @@ mod tests {
         for (name, fx) in &fixtures {
             let desc = &fx["descriptor"];
             let layout = first_fixture_layout(fx);
-            let expect_admit = fx["expected_admitted_m2a"].as_bool().unwrap();
+            let expect_admit = fx["expected_admitted_m2b"].as_bool().unwrap();
             let res = ComposedBody::new(desc, &layout);
             if expect_admit {
                 let body = res.unwrap_or_else(|e| panic!("fixture {name} should be admitted: {e}"));
@@ -4336,18 +4494,13 @@ mod tests {
                 let err = res
                     .expect_err(&format!("fixture {name} should be refused"))
                     .to_string();
-                let expect_m2b = fx["expected_admitted_m2b"].as_bool().unwrap_or(false);
                 match name.as_str() {
                     "layernorm_bwd_k1_strided" => assert!(
                         err.contains("non-contiguous reduction layout"),
                         "unexpected refusal for {name}: {err}"
                     ),
                     "group_norm_masked_stage0" => assert!(
-                        err.contains("masked") || err.contains("welford_combine"),
-                        "unexpected refusal for {name}: {err}"
-                    ),
-                    _ if expect_m2b => assert!(
-                        err.contains("welford_reduce") || err.contains("welford_combine"),
+                        err.contains("masked"),
                         "unexpected refusal for {name}: {err}"
                     ),
                     other => panic!("unexpected negative fixture {other}: {err}"),
@@ -4923,6 +5076,603 @@ mod tests {
                         cand.name()
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_launches_welford_vertical_slice() {
+        use cubecl::cuda::CudaDevice;
+        use cubek_std::Hardware;
+
+        let fixtures = load_captured_fixtures();
+        let client = cubecl::Device::Cuda(CudaDevice::new(0)).client();
+        let hw = Hardware::from_client(&client);
+        let candidates = ComposeCandidate::list(&hw);
+
+        let cube_pair = |prob: &ComposeRoutineProblem, label: &str| {
+            let held = candidates
+                .iter()
+                .find(|c| c.name().starts_with("cube-held") && c.try_prepare_problem(prob).is_ok())
+                .unwrap_or_else(|| panic!("missing cube-held for {label}"));
+            let stream = candidates
+                .iter()
+                .find(|c| {
+                    c.name().starts_with("cube-streaming") && c.try_prepare_problem(prob).is_ok()
+                })
+                .unwrap_or_else(|| panic!("missing cube-streaming for {label}"));
+            [held, stream]
+        };
+
+        // 1. layernorm_fwd_welford_train_f32 (64x1280, dual-scope mean/rstd/y + special rows)
+        {
+            let fx = &fixtures["layernorm_fwd_welford_train_f32"];
+            let body = ComposedBody::new(&fx["descriptor"], &first_fixture_layout(fx)).unwrap();
+            let (rows, cols) = (64usize, 1280usize);
+            let mut x: Vec<f32> = (0..rows * cols)
+                .map(|i| 100.0 + (((i * 19 + 7) % 31) as f32 - 15.0) * 0.25)
+                .collect();
+            let w: Vec<f32> = (0..cols)
+                .map(|c| 0.5 + ((c * 11 + 3) % 17) as f32 * 0.1)
+                .collect();
+            let b: Vec<f32> = (0..cols)
+                .map(|c| (((c * 7 + 5) % 13) as f32 - 6.0) * 0.1)
+                .collect();
+            // Special rows:
+            // row 0: constant 0.375
+            x[0..cols].fill(0.375);
+            // row 1: huge constant 3e19
+            x[cols..2 * cols].fill(3e19);
+            // row 2..4: NaN at first, mid, last
+            x[2 * cols] = f32::NAN;
+            x[3 * cols + cols / 2] = f32::NAN;
+            x[4 * cols + cols - 1] = f32::NAN;
+            // row 5..6: +inf and -inf
+            x[5 * cols + 17] = f32::INFINITY;
+            x[6 * cols + 19] = f32::NEG_INFINITY;
+
+            let x_h = client.create_from_slice(f32::as_bytes(&x));
+            let w_h = client.create_from_slice(f32::as_bytes(&w));
+            let b_h = client.create_from_slice(f32::as_bytes(&b));
+            for cand in cube_pair(&body.problem(), "layernorm_fwd_welford_train_f32") {
+                let m_h = client.empty(rows * 4);
+                let r_h = client.empty(rows * 4);
+                let y_h = client.empty(rows * cols * 4);
+                let bufs = vec![
+                    (x_h.clone(), ElemType::Float(FloatKind::F32), rows * cols),
+                    (w_h.clone(), ElemType::Float(FloatKind::F32), cols),
+                    (b_h.clone(), ElemType::Float(FloatKind::F32), cols),
+                    (m_h.clone(), ElemType::Float(FloatKind::F32), rows),
+                    (r_h.clone(), ElemType::Float(FloatKind::F32), rows),
+                    (y_h.clone(), ElemType::Float(FloatKind::F32), rows * cols),
+                ];
+                launch(&client, cand, &body, &bufs, &[]).unwrap();
+                let mean = f32::from_bytes(&client.read_one(m_h).unwrap()).to_vec();
+                let rstd = f32::from_bytes(&client.read_one(r_h).unwrap()).to_vec();
+                let y = f32::from_bytes(&client.read_one(y_h).unwrap()).to_vec();
+
+                // Constant row 0: exact mean, rstd == rsqrt(1e-5)
+                assert_eq!(mean[0], 0.375, "{} const row mean", cand.name());
+                let want_rstd0 = (1e-5f64).sqrt().recip() as f32;
+                assert!((rstd[0] - want_rstd0).abs() / want_rstd0 < 1e-5);
+                // Huge constant row 1: exact mean 3e19, exact m2 == 0 -> same rstd
+                assert_eq!(mean[1], 3e19, "{} huge const row mean", cand.name());
+                assert!((rstd[1] - want_rstd0).abs() / want_rstd0 < 1e-5);
+                // NaN rows 2..4 -> both mean and rstd are NaN
+                for r in 2..=4 {
+                    assert!(
+                        mean[r].is_nan() && rstd[r].is_nan(),
+                        "{} nan row {r}: mean={} rstd={}",
+                        cand.name(),
+                        mean[r],
+                        rstd[r]
+                    );
+                }
+                // ±inf rows 5..6 -> never both finite
+                for r in 5..=6 {
+                    assert!(
+                        !(mean[r].is_finite() && rstd[r].is_finite()),
+                        "{} inf row {r}: mean={} rstd={}",
+                        cand.name(),
+                        mean[r],
+                        rstd[r]
+                    );
+                }
+                // Finite rows 7..rows: match fp64
+                for r in 7..rows {
+                    let row = &x[r * cols..(r + 1) * cols];
+                    let ref_m: f64 = row.iter().map(|&v| v as f64).sum::<f64>() / cols as f64;
+                    let ref_v: f64 =
+                        row.iter().map(|&v| (v as f64 - ref_m).powi(2)).sum::<f64>() / cols as f64;
+                    let ref_r = (ref_v + 1e-5).sqrt().recip();
+                    assert!(
+                        (mean[r] as f64 - ref_m).abs() < 1e-4,
+                        "{} row {r}",
+                        cand.name()
+                    );
+                    assert!(
+                        (rstd[r] as f64 - ref_r).abs() < 1e-4,
+                        "{} row {r}",
+                        cand.name()
+                    );
+                    for c in [0usize, 1, cols / 2, cols - 1] {
+                        let ref_y = (row[c] as f64 - ref_m) * ref_r * w[c] as f64 + b[c] as f64;
+                        assert!(
+                            (y[r * cols + c] as f64 - ref_y).abs() < 1e-3,
+                            "{} y[{r},{c}] got {} want {ref_y}",
+                            cand.name(),
+                            y[r * cols + c]
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. var_mean_welford (300x4096, outer-only) & welford_plus_sum (300x4096, mixed sum + welford)
+        {
+            let (rows, cols) = (300usize, 4096usize);
+            let x: Vec<f32> = (0..rows * cols)
+                .map(|i| 50.0 + (((i * 23 + 11) % 37) as f32 - 18.0) * 0.25)
+                .collect();
+            let x_h = client.create_from_slice(f32::as_bytes(&x));
+
+            let fx_vm = &fixtures["var_mean_welford"];
+            let body_vm =
+                ComposedBody::new(&fx_vm["descriptor"], &first_fixture_layout(fx_vm)).unwrap();
+            for cand in cube_pair(&body_vm.problem(), "var_mean_welford") {
+                let m_h = client.empty(rows * 4);
+                let v_h = client.empty(rows * 4);
+                let bufs = vec![
+                    (x_h.clone(), ElemType::Float(FloatKind::F32), rows * cols),
+                    (m_h.clone(), ElemType::Float(FloatKind::F32), rows),
+                    (v_h.clone(), ElemType::Float(FloatKind::F32), rows),
+                ];
+                launch(&client, cand, &body_vm, &bufs, &[]).unwrap();
+                let mean = f32::from_bytes(&client.read_one(m_h).unwrap()).to_vec();
+                let var = f32::from_bytes(&client.read_one(v_h).unwrap()).to_vec();
+                for r in [0usize, 1, 149, 299] {
+                    let row = &x[r * cols..(r + 1) * cols];
+                    let ref_m: f64 = row.iter().map(|&v| v as f64).sum::<f64>() / cols as f64;
+                    let ref_v: f64 =
+                        row.iter().map(|&v| (v as f64 - ref_m).powi(2)).sum::<f64>() / cols as f64;
+                    assert!(
+                        (mean[r] as f64 - ref_m).abs() < 1e-4,
+                        "{} row {r}",
+                        cand.name()
+                    );
+                    assert!(
+                        (var[r] as f64 - ref_v).abs() < 1e-3,
+                        "{} row {r}",
+                        cand.name()
+                    );
+                }
+            }
+
+            let fx_mix = &fixtures["welford_plus_sum"];
+            let body_mix =
+                ComposedBody::new(&fx_mix["descriptor"], &first_fixture_layout(fx_mix)).unwrap();
+            for cand in cube_pair(&body_mix.problem(), "welford_plus_sum") {
+                let s_h = client.empty(rows * 4);
+                let y_h = client.empty(rows * cols * 4);
+                let bufs = vec![
+                    (x_h.clone(), ElemType::Float(FloatKind::F32), rows * cols),
+                    (s_h.clone(), ElemType::Float(FloatKind::F32), rows),
+                    (y_h.clone(), ElemType::Float(FloatKind::F32), rows * cols),
+                ];
+                launch(&client, cand, &body_mix, &bufs, &[]).unwrap();
+                let sum = f32::from_bytes(&client.read_one(s_h).unwrap()).to_vec();
+                let y = f32::from_bytes(&client.read_one(y_h).unwrap()).to_vec();
+                for r in [0usize, 1, 149, 299] {
+                    let row = &x[r * cols..(r + 1) * cols];
+                    let ref_s: f64 = row.iter().map(|&v| v as f64).sum();
+                    let ref_m = ref_s / cols as f64;
+                    let ref_v: f64 =
+                        row.iter().map(|&v| (v as f64 - ref_m).powi(2)).sum::<f64>() / cols as f64;
+                    assert!(
+                        (sum[r] as f64 - ref_s).abs() / ref_s.abs().max(1.0) < 1e-5,
+                        "{} sum[{r}] got {} want {ref_s}",
+                        cand.name(),
+                        sum[r]
+                    );
+                    let ref_y0 = (row[0] as f64 - ref_m) / (ref_v.sqrt() + 1e-5);
+                    assert!(
+                        (y[r * cols] as f64 - ref_y0).abs() < 1e-3,
+                        "{} y[{r},0] got {} want {ref_y0}",
+                        cand.name(),
+                        y[r * cols]
+                    );
+                }
+            }
+        }
+
+        // 3. Split welford_combine (var_mean_stage1, 8x37) with dirty zero-weight partials in both
+        //    positions, singleton NaN partial (NaN, 0.0, 1.0), singleton +inf partial, constant row,
+        //    and general finite partials!
+        {
+            let fx = &fixtures["var_mean_stage1"];
+            let body = ComposedBody::new(&fx["descriptor"], &first_fixture_layout(fx)).unwrap();
+            let (rows, splits) = (8usize, 37usize);
+            let mut pm = vec![0.0f32; rows * splits];
+            let mut pq = vec![0.0f32; rows * splits];
+            let mut pw = vec![0.0f32; rows * splits];
+
+            // Row 0: normal split totaling 300000 with last split weight == 0 (dirty payload!)
+            for s in 0..35 {
+                pm[s] = 10.0 + (s as f32) * 0.5;
+                pq[s] = 200.0 + (s as f32) * 3.0;
+                pw[s] = 8571.0;
+            }
+            pm[35] = -5.0;
+            pq[35] = 42.0;
+            pw[35] = 300_000.0 - 35.0 * 8571.0;
+            pm[36] = f32::NAN;
+            pq[36] = f32::INFINITY;
+            pw[36] = 0.0;
+
+            // Row 1: dirty zero-weight lhs slots (0..10) + valid constant splits (10..37)
+            for s in 0..10 {
+                pm[splits + s] = 1e38;
+                pq[splits + s] = f32::NAN;
+                pw[splits + s] = 0.0;
+            }
+            for s in 10..37 {
+                pm[splits + s] = 0.375;
+                pq[splits + s] = 0.0;
+                pw[splits + s] = 100.0;
+            }
+
+            // Row 2: singleton nonempty NaN partial (NaN, 0.0, 1.0) at split 5 + 36 empty splits
+            //        -> MUST reconcile to NaN in BOTH mean and var!
+            pm[2 * splits + 5] = f32::NAN;
+            pq[2 * splits + 5] = 0.0;
+            pw[2 * splits + 5] = 1.0;
+
+            // Row 3: singleton +inf partial at split 0 + 36 dirty empty splits -> mean == +inf (NOT NaN!)
+            pm[3 * splits] = f32::INFINITY;
+            pq[3 * splits] = 0.0;
+            pw[3 * splits] = 1.0;
+            for s in 1..splits {
+                pm[3 * splits + s] = f32::NAN;
+                pq[3 * splits + s] = f32::NEG_INFINITY;
+                pw[3 * splits + s] = 0.0;
+            }
+
+            // Rows 4..8: general finite splits
+            for r in 4..rows {
+                for s in 0..splits {
+                    pm[r * splits + s] = ((r * 7 + s * 3) % 19) as f32 - 9.0;
+                    pq[r * splits + s] = ((r + s) % 11) as f32 * 50.0;
+                    pw[r * splits + s] = if s == splits - 1 {
+                        300_000.0 - 36.0 * 8109.0
+                    } else {
+                        8109.0
+                    };
+                }
+            }
+
+            let pm_h = client.create_from_slice(f32::as_bytes(&pm));
+            let pq_h = client.create_from_slice(f32::as_bytes(&pq));
+            let pw_h = client.create_from_slice(f32::as_bytes(&pw));
+            for cand in cube_pair(&body.problem(), "var_mean_stage1") {
+                let m_h = client.empty(rows * 4);
+                let v_h = client.empty(rows * 4);
+                let bufs = vec![
+                    (pm_h.clone(), ElemType::Float(FloatKind::F32), rows * splits),
+                    (pq_h.clone(), ElemType::Float(FloatKind::F32), rows * splits),
+                    (pw_h.clone(), ElemType::Float(FloatKind::F32), rows * splits),
+                    (m_h.clone(), ElemType::Float(FloatKind::F32), rows),
+                    (v_h.clone(), ElemType::Float(FloatKind::F32), rows),
+                ];
+                launch(&client, cand, &body, &bufs, &[]).unwrap();
+                let mean = f32::from_bytes(&client.read_one(m_h).unwrap()).to_vec();
+                let var = f32::from_bytes(&client.read_one(v_h).unwrap()).to_vec();
+
+                // Row 0: matches fp64 (ignoring dirty empty split 36)
+                let w0: f64 = pw[0..36].iter().map(|&v| v as f64).sum();
+                let m0: f64 = (0..36).map(|s| pw[s] as f64 * pm[s] as f64).sum::<f64>() / w0;
+                let v0: f64 = ((0..36).map(|s| pq[s] as f64).sum::<f64>()
+                    + (0..36)
+                        .map(|s| pw[s] as f64 * (pm[s] as f64 - m0).powi(2))
+                        .sum::<f64>())
+                    / 300_000.0;
+                assert!(
+                    (mean[0] as f64 - m0).abs() < 1e-4,
+                    "{} row 0 mean",
+                    cand.name()
+                );
+                assert!(
+                    (var[0] as f64 - v0).abs() < 1e-3,
+                    "{} row 0 var",
+                    cand.name()
+                );
+
+                // Row 1: exact constant 0.375, m2 == 0.0 -> var == 0.0
+                assert_eq!(mean[1], 0.375, "{} row 1 const mean", cand.name());
+                assert_eq!(var[1], 0.0, "{} row 1 const var", cand.name());
+
+                // Row 2: singleton nonempty NaN partial -> BOTH mean and var are NaN!
+                assert!(
+                    mean[2].is_nan() && var[2].is_nan(),
+                    "{} row 2 singleton NaN: mean={} var={}",
+                    cand.name(),
+                    mean[2],
+                    var[2]
+                );
+
+                // Row 3: singleton +inf + 36 dirty empty -> mean == +inf (NOT NaN!)
+                assert!(
+                    mean[3].is_infinite() && mean[3].is_sign_positive() && var[3] == 0.0,
+                    "{} row 3 singleton +inf: mean={} var={}",
+                    cand.name(),
+                    mean[3],
+                    var[3]
+                );
+
+                // Rows 4..8: match fp64
+                for r in 4..rows {
+                    let base = r * splits;
+                    let wr: f64 = pw[base..base + splits].iter().map(|&v| v as f64).sum();
+                    let mr: f64 = (0..splits)
+                        .map(|s| pw[base + s] as f64 * pm[base + s] as f64)
+                        .sum::<f64>()
+                        / wr;
+                    let vr: f64 = ((0..splits).map(|s| pq[base + s] as f64).sum::<f64>()
+                        + (0..splits)
+                            .map(|s| pw[base + s] as f64 * (pm[base + s] as f64 - mr).powi(2))
+                            .sum::<f64>())
+                        / 300_000.0;
+                    assert!(
+                        (mean[r] as f64 - mr).abs() < 1e-4,
+                        "{} row {r}",
+                        cand.name()
+                    );
+                    assert!((var[r] as f64 - vr).abs() < 1e-3, "{} row {r}", cand.name());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_launches_welford_all_topologies_and_split_stages() {
+        use cubecl::cuda::CudaDevice;
+        use cubek_std::Hardware;
+
+        let fixtures = load_captured_fixtures();
+        let client = cubecl::Device::Cuda(CudaDevice::new(0)).client();
+        let hw = Hardware::from_client(&client);
+        let candidates = ComposeCandidate::list(&hw);
+
+        // 1. layernorm_fwd_welford_train_bf16 (64x1280 bf16, dual-scope stores, select_by_rule).
+        {
+            let fx = &fixtures["layernorm_fwd_welford_train_bf16"];
+            let body = ComposedBody::new(&fx["descriptor"], &first_fixture_layout(fx)).unwrap();
+            let prob = body.problem();
+            let (rows, cols) = (64usize, 1280usize);
+            let mut x_f32: Vec<f32> = (0..rows * cols)
+                .map(|i| 12.0 + (((i * 17 + 5) % 29) as f32 - 14.0) * 0.25)
+                .collect();
+            x_f32[..cols].fill(0.5);
+            let x_bf16: Vec<u16> = x_f32.iter().map(|&v| f32_to_bf16(v)).collect();
+            let w_bf16: Vec<u16> = (0..cols)
+                .map(|c| f32_to_bf16(0.5 + (c % 7) as f32 * 0.125))
+                .collect();
+            let b_bf16: Vec<u16> = (0..cols)
+                .map(|c| f32_to_bf16(((c % 5) as f32 - 2.0) * 0.125))
+                .collect();
+            let x_h = client.create_from_slice(u16::as_bytes(&x_bf16));
+            let w_h = client.create_from_slice(u16::as_bytes(&w_bf16));
+            let b_h = client.create_from_slice(u16::as_bytes(&b_bf16));
+
+            let sel_name = ComposeCandidate::select_by_rule(&hw, &prob).unwrap();
+            let sel = candidates.iter().find(|c| c.name() == sel_name).unwrap();
+            let stream = candidates
+                .iter()
+                .find(|c| {
+                    c.name().starts_with("cube-streaming") && c.try_prepare_problem(&prob).is_ok()
+                })
+                .unwrap();
+
+            for cand in [sel, stream] {
+                let m_h = client.empty(rows * 4);
+                let r_h = client.empty(rows * 4);
+                let y_h = client.empty(rows * cols * 2);
+                let bufs = vec![
+                    (x_h.clone(), ElemType::Float(FloatKind::BF16), rows * cols),
+                    (w_h.clone(), ElemType::Float(FloatKind::BF16), cols),
+                    (b_h.clone(), ElemType::Float(FloatKind::BF16), cols),
+                    (m_h.clone(), ElemType::Float(FloatKind::F32), rows),
+                    (r_h.clone(), ElemType::Float(FloatKind::F32), rows),
+                    (y_h.clone(), ElemType::Float(FloatKind::BF16), rows * cols),
+                ];
+                launch(&client, cand, &body, &bufs, &[]).unwrap();
+                let mean = f32::from_bytes(&client.read_one(m_h).unwrap()).to_vec();
+                let rstd = f32::from_bytes(&client.read_one(r_h).unwrap()).to_vec();
+                let y: Vec<f32> = u16::from_bytes(&client.read_one(y_h).unwrap())
+                    .iter()
+                    .map(|&b| bf16_to_f32(b))
+                    .collect();
+                assert_eq!(mean[0], 0.5, "{} bf16 const mean", cand.name());
+                let want_rstd0 = (1e-5f64).sqrt().recip();
+                assert!((rstd[0] as f64 - want_rstd0).abs() / want_rstd0 < 1e-2);
+                for r in [1usize, 17, rows - 1] {
+                    let row: Vec<f64> = x_bf16[r * cols..(r + 1) * cols]
+                        .iter()
+                        .map(|&b| bf16_to_f32(b) as f64)
+                        .collect();
+                    let rm: f64 = row.iter().sum::<f64>() / cols as f64;
+                    let rv: f64 = row.iter().map(|&v| (v - rm).powi(2)).sum::<f64>() / cols as f64;
+                    let rr = (rv + 1e-5).sqrt().recip();
+                    assert!(
+                        (mean[r] as f64 - rm).abs() < 0.1,
+                        "{} bf16 row {r}",
+                        cand.name()
+                    );
+                    assert!(
+                        (rstd[r] as f64 - rr).abs() < 0.05,
+                        "{} bf16 row {r}",
+                        cand.name()
+                    );
+                    let ry0 = (row[0] - rm) * rr * (bf16_to_f32(w_bf16[0]) as f64)
+                        + (bf16_to_f32(b_bf16[0]) as f64);
+                    assert!(
+                        (y[r * cols] as f64 - ry0).abs() < 0.1,
+                        "{} bf16 y[{r},0]",
+                        cand.name()
+                    );
+                }
+            }
+        }
+
+        // 2. End-to-end 2-stage unmasked GroupNorm: group_norm_stage0 (160x8192) -> group_norm_stage1 (32x5).
+        {
+            let fx0 = &fixtures["group_norm_stage0"];
+            let body0 = ComposedBody::new(&fx0["descriptor"], &first_fixture_layout(fx0)).unwrap();
+            let prob0 = body0.problem();
+            let (rows0, cols0) = (160usize, 8192usize);
+            let x: Vec<f32> = (0..rows0 * cols0)
+                .map(|i| 5.0 + (((i * 29 + 13) % 41) as f32 - 20.0) * 0.125)
+                .collect();
+            let x_h = client.create_from_slice(f32::as_bytes(&x));
+            let pm_h = client.empty(rows0 * 4);
+            let pq_h = client.empty(rows0 * 4);
+            let pw_h = client.empty(rows0 * 4);
+            let sel0_name = ComposeCandidate::select_by_rule(&hw, &prob0).unwrap();
+            let sel0 = candidates.iter().find(|c| c.name() == sel0_name).unwrap();
+            let bufs0 = vec![
+                (x_h.clone(), ElemType::Float(FloatKind::F32), rows0 * cols0),
+                (pm_h.clone(), ElemType::Float(FloatKind::F32), rows0),
+                (pq_h.clone(), ElemType::Float(FloatKind::F32), rows0),
+                (pw_h.clone(), ElemType::Float(FloatKind::F32), rows0),
+            ];
+            launch(&client, sel0, &body0, &bufs0, &[]).unwrap();
+
+            // Stage 1: 32x5 welford_combine -> outputs (mean, m2) across select_by_rule AND every applicable topology!
+            let fx1 = &fixtures["group_norm_stage1"];
+            let body1 = ComposedBody::new(&fx1["descriptor"], &first_fixture_layout(fx1)).unwrap();
+            let prob1 = body1.problem();
+            let (groups, splits) = (32usize, 5usize);
+            let sel1_name = ComposeCandidate::select_by_rule(&hw, &prob1).unwrap();
+            let mut ran_prefixes: Vec<String> = Vec::new();
+            for cand in &candidates {
+                if cand.try_prepare_problem(&prob1).is_err() {
+                    continue;
+                }
+                let mean_h = client.empty(groups * 4);
+                let m2_h = client.empty(groups * 4);
+                let bufs1 = vec![
+                    (pm_h.clone(), ElemType::Float(FloatKind::F32), rows0),
+                    (pq_h.clone(), ElemType::Float(FloatKind::F32), rows0),
+                    (pw_h.clone(), ElemType::Float(FloatKind::F32), rows0),
+                    (mean_h.clone(), ElemType::Float(FloatKind::F32), groups),
+                    (m2_h.clone(), ElemType::Float(FloatKind::F32), groups),
+                ];
+                launch(&client, cand, &body1, &bufs1, &[]).unwrap();
+                let mean = f32::from_bytes(&client.read_one(mean_h).unwrap()).to_vec();
+                let m2 = f32::from_bytes(&client.read_one(m2_h).unwrap()).to_vec();
+                let group_len = splits * cols0;
+                for g in [0usize, 1, 15, groups - 1] {
+                    let slice = &x[g * group_len..(g + 1) * group_len];
+                    let ref_m: f64 =
+                        slice.iter().map(|&v| v as f64).sum::<f64>() / group_len as f64;
+                    let ref_q: f64 = slice.iter().map(|&v| (v as f64 - ref_m).powi(2)).sum();
+                    assert!(
+                        (mean[g] as f64 - ref_m).abs() < 1e-4,
+                        "{} group_norm[{g}] mean got {} want {ref_m}",
+                        cand.name(),
+                        mean[g]
+                    );
+                    assert!(
+                        (m2[g] as f64 - ref_q).abs() / ref_q.max(1.0) < 1e-4,
+                        "{} group_norm[{g}] m2 got {} want {ref_q}",
+                        cand.name(),
+                        m2[g]
+                    );
+                }
+                ran_prefixes.push(cand.name().to_string());
+            }
+            assert!(
+                ran_prefixes.iter().any(|n| n == &sel1_name),
+                "select_by_rule {sel1_name} did not run"
+            );
+            for prefix in [
+                "unit-held",
+                "unit-streaming",
+                "cube-groups-held",
+                "cube-groups-streaming",
+                "plane-held",
+                "plane-streaming",
+                "cube-held",
+                "cube-streaming",
+            ] {
+                assert!(
+                    ran_prefixes.iter().any(|n| n.starts_with(prefix)),
+                    "group_norm_stage1 (32x5) missing {prefix}; ran: {ran_prefixes:?}"
+                );
+            }
+        }
+
+        // 3. Short rows (D = 1, 5, 31, 33) via select_by_rule confirming Unit/CubeGroups/Plane
+        //    topologies replay Welford descriptors cleanly through the bridge.
+        for cols in [1usize, 5, 31, 33] {
+            let rows = 32usize;
+            let desc = json!({
+                "schema": 3,
+                "index_dtype": "int64",
+                "numel": {"op": "constant", "value": rows},
+                "outer": {"op": "constant", "value": rows},
+                "reduction_extent": {"op": "constant", "value": cols},
+                "buffers": [
+                    buf_2d(rows, cols, "float32", "read"),
+                    buf_1d(rows, "float32", "write"),
+                    buf_1d(rows, "float32", "write"),
+                ],
+                "scalars": [],
+                "ops": [
+                    {"id": "x", "op": "load", "args": [], "buffer": 0, "dtype": "float32", "semantic_dtype": "float32", "index": idx_2d(cols)},
+                    {"id": "w", "op": "reduction", "reduction_type": "welford_reduce", "args": ["x"], "dtype": "float32", "semantic_dtype": "float32", "source_dtype": "float32", "accumulator_dtype": "float32"},
+                    {"id": "m", "op": "reduction_component", "args": ["w"], "index": 0, "dtype": "float32", "semantic_dtype": "float32"},
+                    {"id": "q", "op": "reduction_component", "args": ["w"], "index": 1, "dtype": "float32", "semantic_dtype": "float32"},
+                    {"op": "store", "buffer": 1, "args": ["m"], "dtype": "float32", "semantic_dtype": "float32", "index": {"op": "linear"}, "iteration_scope": "outer"},
+                    {"op": "store", "buffer": 2, "args": ["q"], "dtype": "float32", "semantic_dtype": "float32", "index": {"op": "linear"}, "iteration_scope": "outer"}
+                ]
+            });
+            let body = ComposedBody::new(&desc, &layout_2d(rows, cols)).unwrap();
+            let prob = body.problem();
+            let sel_name = ComposeCandidate::select_by_rule(&hw, &prob).unwrap();
+            let sel = candidates.iter().find(|c| c.name() == sel_name).unwrap();
+            let mut x: Vec<f32> = (0..rows * cols)
+                .map(|i| (((i * 11 + 3) % 17) as f32 - 8.0) * 0.25)
+                .collect();
+            x[0] = f32::NAN;
+            let x_h = client.create_from_slice(f32::as_bytes(&x));
+            let m_h = client.empty(rows * 4);
+            let q_h = client.empty(rows * 4);
+            let bufs = vec![
+                (x_h, ElemType::Float(FloatKind::F32), rows * cols),
+                (m_h.clone(), ElemType::Float(FloatKind::F32), rows),
+                (q_h.clone(), ElemType::Float(FloatKind::F32), rows),
+            ];
+            launch(&client, sel, &body, &bufs, &[]).unwrap();
+            let mean = f32::from_bytes(&client.read_one(m_h).unwrap()).to_vec();
+            let m2 = f32::from_bytes(&client.read_one(q_h).unwrap()).to_vec();
+            assert!(
+                mean[0].is_nan() && m2[0].is_nan(),
+                "{sel_name} D={cols} NaN row: mean={} m2={}",
+                mean[0],
+                m2[0]
+            );
+            for r in 1..rows {
+                let row = &x[r * cols..(r + 1) * cols];
+                let rm: f64 = row.iter().map(|&v| v as f64).sum::<f64>() / cols as f64;
+                let rq: f64 = row.iter().map(|&v| (v as f64 - rm).powi(2)).sum();
+                assert!(
+                    (mean[r] as f64 - rm).abs() < 1e-4,
+                    "{sel_name} D={cols} row {r}"
+                );
+                assert!(
+                    (m2[r] as f64 - rq).abs() < 1e-3,
+                    "{sel_name} D={cols} row {r}"
+                );
             }
         }
     }

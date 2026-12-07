@@ -1479,6 +1479,7 @@ fn compose_mean_prod_and_varying_mk_across_barriers_on_gpu() {
             vec![ReduceItemSpec {
                 kind: cubek_microkernel::compose::ReduceItemKind::Scalar(ReduceOperation::Sum),
                 input_arity: 1,
+                accumulator_state_arity: 1,
                 result_arity: 0,
             }],
             0,
@@ -1804,6 +1805,11 @@ fn compose_select_by_rule_always_returns_listed_candidate_across_devices() {
     ];
     let shapes: &[(usize, usize, usize)] = &[
         (33, 1, 4),
+        (32, 3, 4),
+        (32, 5, 4),
+        (33, 31, 4),
+        (33, 33, 4),
+        (8, 37, 4),
         (8192, 16, 4),
         (8192, 64, 4),
         (8192, 320, 4),
@@ -1859,6 +1865,50 @@ fn compose_select_by_rule_always_returns_listed_candidate_across_devices() {
                 ),
             ],
             total_outer_live_words: 2,
+            has_final_element_stage: false,
+        },
+        // Coupled Welford specs (Milestone 2B): WelfordReduce + epilogue, WelfordCombine outer-only,
+        // mixed [Sum, WelfordReduce], and K = 2 WelfordReduce -> Sum.
+        ComposeSpec {
+            barriers: vec![BarrierSpec::with_outer_slice(
+                vec![ReduceItemSpec::welford_reduce()],
+                0,
+                2,
+            )],
+            total_outer_live_words: 2,
+            has_final_element_stage: true,
+        },
+        ComposeSpec {
+            barriers: vec![BarrierSpec::with_outer_slice(
+                vec![ReduceItemSpec::welford_combine()],
+                0,
+                0,
+            )],
+            total_outer_live_words: 0,
+            has_final_element_stage: false,
+        },
+        ComposeSpec {
+            barriers: vec![BarrierSpec::with_outer_slice(
+                vec![
+                    ReduceItemSpec::scalar(ReduceOperation::Sum),
+                    ReduceItemSpec::welford_reduce(),
+                ],
+                0,
+                2,
+            )],
+            total_outer_live_words: 2,
+            has_final_element_stage: true,
+        },
+        ComposeSpec {
+            barriers: vec![
+                BarrierSpec::with_outer_slice(vec![ReduceItemSpec::welford_reduce()], 0, 1),
+                BarrierSpec::with_outer_slice(
+                    vec![ReduceItemSpec::scalar(ReduceOperation::Sum)],
+                    1,
+                    0,
+                ),
+            ],
+            total_outer_live_words: 1,
             has_final_element_stage: false,
         },
     ];
@@ -1978,4 +2028,1232 @@ fn compose_d1_and_max_abs_on_gpu() {
         }
     }
     assert!(tested_held && tested_stream);
+}
+
+// ===========================================================================
+// Milestone 2B: Coupled Welford ComposeProgram tests (WelfordReduce,
+// WelfordCombine, mixed Scalar + WelfordReduce, and K = 2 multi-barrier)
+// ===========================================================================
+
+#[derive(CubeType, CubeLaunch)]
+struct WelfordNormArg {
+    x: &'static [f32],
+    mean_out: &'static mut [f32],
+    m2_out: &'static mut [f32],
+    weight_out: &'static mut [f32],
+    norm_out: &'static mut [f32],
+    lines_per_row: usize,
+    eps: f32,
+}
+
+struct WelfordNormProgram;
+
+#[cube]
+impl ComposeProgram for WelfordNormProgram {
+    type Arg = WelfordNormArg;
+    type Held = VectorHeldFamily<f32>;
+
+    fn empty_held<N: Size>(_arg: &Self::Arg) -> Vector<f32, N> {
+        Vector::new(0.0f32)
+    }
+
+    fn eval_barrier_held<Acc: Numeric, N: Size>(
+        arg: &Self::Arg,
+        row: usize,
+        line: usize,
+        held: &mut Vector<f32, N>,
+        _outer_words: &Sequence<u32>,
+        reduced_inputs: &mut Sequence<Vector<Acc, N>>,
+        #[comptime] _barrier: usize,
+    ) {
+        let idx = row * arg.lines_per_row + line;
+        let x = arg.x.as_vectorized().with_vector_size::<N>()[idx];
+        *held = x;
+        reduced_inputs.push(Vector::<Acc, N>::cast_from(x));
+    }
+
+    fn eval_barrier_streaming<Acc: Numeric, N: Size>(
+        arg: &Self::Arg,
+        row: usize,
+        line: usize,
+        _outer_words: &Sequence<u32>,
+        reduced_inputs: &mut Sequence<Vector<Acc, N>>,
+        #[comptime] _barrier: usize,
+    ) {
+        let idx = row * arg.lines_per_row + line;
+        let x = arg.x.as_vectorized().with_vector_size::<N>()[idx];
+        reduced_inputs.push(Vector::<Acc, N>::cast_from(x));
+    }
+
+    fn eval_outer<Acc: Numeric>(
+        arg: &mut Self::Arg,
+        row: usize,
+        reduced_results: &Sequence<Acc>,
+        outer_words: &mut Sequence<u32>,
+        #[comptime] _barrier: usize,
+    ) {
+        let mean = f32::cast_from(*reduced_results.index(0usize));
+        let m2 = f32::cast_from(*reduced_results.index(1usize));
+        let weight = f32::cast_from(*reduced_results.index(2usize));
+        let rstd = (m2 / weight + arg.eps).sqrt().recip();
+        arg.mean_out[row] = mean;
+        arg.m2_out[row] = m2;
+        arg.weight_out[row] = weight;
+        *outer_words.index_mut(0usize) = u32::reinterpret(mean);
+        *outer_words.index_mut(1usize) = u32::reinterpret(rstd);
+    }
+
+    fn eval_final_held<N: Size>(
+        arg: &mut Self::Arg,
+        row: usize,
+        line: usize,
+        held: &Vector<f32, N>,
+        outer_words: &Sequence<u32>,
+    ) {
+        let mean = f32::reinterpret(*outer_words.index(0usize));
+        let rstd = f32::reinterpret(*outer_words.index(1usize));
+        let idx = row * arg.lines_per_row + line;
+        let y = (*held - Vector::<f32, N>::new(mean)) * Vector::<f32, N>::new(rstd);
+        arg.norm_out.as_vectorized_mut().with_vector_size_mut::<N>()[idx] = y;
+    }
+
+    fn eval_final_streaming<N: Size>(
+        arg: &mut Self::Arg,
+        row: usize,
+        line: usize,
+        outer_words: &Sequence<u32>,
+    ) {
+        let mean = f32::reinterpret(*outer_words.index(0usize));
+        let rstd = f32::reinterpret(*outer_words.index(1usize));
+        let idx = row * arg.lines_per_row + line;
+        let x = arg.x.as_vectorized().with_vector_size::<N>()[idx];
+        let y = (x - Vector::<f32, N>::new(mean)) * Vector::<f32, N>::new(rstd);
+        arg.norm_out.as_vectorized_mut().with_vector_size_mut::<N>()[idx] = y;
+    }
+}
+
+#[derive(CubeType, CubeLaunch)]
+struct WelfordCombineArg {
+    in_mean: &'static [f32],
+    in_m2: &'static [f32],
+    in_weight: &'static [f32],
+    out_mean: &'static mut [f32],
+    out_m2: &'static mut [f32],
+    out_weight: &'static mut [f32],
+    lines_per_row: usize,
+}
+
+struct WelfordCombineProgram;
+
+#[cube]
+impl ComposeProgram for WelfordCombineProgram {
+    type Arg = WelfordCombineArg;
+    type Held = cubek_reduce::compose::NoHeldFamily;
+
+    fn empty_held<N: Size>(_arg: &Self::Arg) -> u32 {
+        0u32
+    }
+
+    fn eval_barrier_held<Acc: Numeric, N: Size>(
+        arg: &Self::Arg,
+        row: usize,
+        line: usize,
+        _held: &mut u32,
+        _outer_words: &Sequence<u32>,
+        reduced_inputs: &mut Sequence<Vector<Acc, N>>,
+        #[comptime] _barrier: usize,
+    ) {
+        let idx = row * arg.lines_per_row + line;
+        let m = arg.in_mean.as_vectorized().with_vector_size::<N>()[idx];
+        let q = arg.in_m2.as_vectorized().with_vector_size::<N>()[idx];
+        let w = arg.in_weight.as_vectorized().with_vector_size::<N>()[idx];
+        reduced_inputs.push(Vector::<Acc, N>::cast_from(m));
+        reduced_inputs.push(Vector::<Acc, N>::cast_from(q));
+        reduced_inputs.push(Vector::<Acc, N>::cast_from(w));
+    }
+
+    fn eval_barrier_streaming<Acc: Numeric, N: Size>(
+        arg: &Self::Arg,
+        row: usize,
+        line: usize,
+        _outer_words: &Sequence<u32>,
+        reduced_inputs: &mut Sequence<Vector<Acc, N>>,
+        #[comptime] _barrier: usize,
+    ) {
+        let idx = row * arg.lines_per_row + line;
+        let m = arg.in_mean.as_vectorized().with_vector_size::<N>()[idx];
+        let q = arg.in_m2.as_vectorized().with_vector_size::<N>()[idx];
+        let w = arg.in_weight.as_vectorized().with_vector_size::<N>()[idx];
+        reduced_inputs.push(Vector::<Acc, N>::cast_from(m));
+        reduced_inputs.push(Vector::<Acc, N>::cast_from(q));
+        reduced_inputs.push(Vector::<Acc, N>::cast_from(w));
+    }
+
+    fn eval_outer<Acc: Numeric>(
+        arg: &mut Self::Arg,
+        row: usize,
+        reduced_results: &Sequence<Acc>,
+        _outer_words: &mut Sequence<u32>,
+        #[comptime] _barrier: usize,
+    ) {
+        arg.out_mean[row] = f32::cast_from(*reduced_results.index(0usize));
+        arg.out_m2[row] = f32::cast_from(*reduced_results.index(1usize));
+        arg.out_weight[row] = f32::cast_from(*reduced_results.index(2usize));
+    }
+
+    fn eval_final_held<N: Size>(
+        _arg: &mut Self::Arg,
+        _row: usize,
+        _line: usize,
+        _held: &u32,
+        _outer_words: &Sequence<u32>,
+    ) {
+    }
+
+    fn eval_final_streaming<N: Size>(
+        _arg: &mut Self::Arg,
+        _row: usize,
+        _line: usize,
+        _outer_words: &Sequence<u32>,
+    ) {
+    }
+}
+
+#[derive(CubeType, CubeLaunch)]
+struct WelfordPlusSumArg {
+    x: &'static [f32],
+    sum_out: &'static mut [f32],
+    mean_out: &'static mut [f32],
+    m2_out: &'static mut [f32],
+    weight_out: &'static mut [f32],
+    lines_per_row: usize,
+}
+
+struct WelfordPlusSumProgram;
+
+#[cube]
+impl ComposeProgram for WelfordPlusSumProgram {
+    type Arg = WelfordPlusSumArg;
+    type Held = cubek_reduce::compose::NoHeldFamily;
+
+    fn empty_held<N: Size>(_arg: &Self::Arg) -> u32 {
+        0u32
+    }
+
+    fn eval_barrier_held<Acc: Numeric, N: Size>(
+        arg: &Self::Arg,
+        row: usize,
+        line: usize,
+        _held: &mut u32,
+        _outer_words: &Sequence<u32>,
+        reduced_inputs: &mut Sequence<Vector<Acc, N>>,
+        #[comptime] _barrier: usize,
+    ) {
+        let idx = row * arg.lines_per_row + line;
+        let x = arg.x.as_vectorized().with_vector_size::<N>()[idx];
+        let xv = Vector::<Acc, N>::cast_from(x);
+        reduced_inputs.push(xv);
+        reduced_inputs.push(xv);
+    }
+
+    fn eval_barrier_streaming<Acc: Numeric, N: Size>(
+        arg: &Self::Arg,
+        row: usize,
+        line: usize,
+        _outer_words: &Sequence<u32>,
+        reduced_inputs: &mut Sequence<Vector<Acc, N>>,
+        #[comptime] _barrier: usize,
+    ) {
+        let idx = row * arg.lines_per_row + line;
+        let x = arg.x.as_vectorized().with_vector_size::<N>()[idx];
+        let xv = Vector::<Acc, N>::cast_from(x);
+        reduced_inputs.push(xv);
+        reduced_inputs.push(xv);
+    }
+
+    fn eval_outer<Acc: Numeric>(
+        arg: &mut Self::Arg,
+        row: usize,
+        reduced_results: &Sequence<Acc>,
+        _outer_words: &mut Sequence<u32>,
+        #[comptime] _barrier: usize,
+    ) {
+        // Item 0: Scalar(Sum) at offset 0; Item 1: WelfordReduce at offsets 1..4.
+        arg.sum_out[row] = f32::cast_from(*reduced_results.index(0usize));
+        arg.mean_out[row] = f32::cast_from(*reduced_results.index(1usize));
+        arg.m2_out[row] = f32::cast_from(*reduced_results.index(2usize));
+        arg.weight_out[row] = f32::cast_from(*reduced_results.index(3usize));
+    }
+
+    fn eval_final_held<N: Size>(
+        _arg: &mut Self::Arg,
+        _row: usize,
+        _line: usize,
+        _held: &u32,
+        _outer_words: &Sequence<u32>,
+    ) {
+    }
+
+    fn eval_final_streaming<N: Size>(
+        _arg: &mut Self::Arg,
+        _row: usize,
+        _line: usize,
+        _outer_words: &Sequence<u32>,
+    ) {
+    }
+}
+
+#[derive(CubeType, CubeLaunch)]
+struct WelfordTwoBarrierArg {
+    x: &'static [f32],
+    mean_out: &'static mut [f32],
+    m2_out: &'static mut [f32],
+    l1_out: &'static mut [f32],
+    lines_per_row: usize,
+}
+
+struct WelfordTwoBarrierProgram;
+
+#[cube]
+impl ComposeProgram for WelfordTwoBarrierProgram {
+    type Arg = WelfordTwoBarrierArg;
+    type Held = VectorHeldFamily<f32>;
+
+    fn empty_held<N: Size>(_arg: &Self::Arg) -> Vector<f32, N> {
+        Vector::new(0.0f32)
+    }
+
+    fn eval_barrier_held<Acc: Numeric, N: Size>(
+        arg: &Self::Arg,
+        row: usize,
+        line: usize,
+        held: &mut Vector<f32, N>,
+        outer_words: &Sequence<u32>,
+        reduced_inputs: &mut Sequence<Vector<Acc, N>>,
+        #[comptime] barrier: usize,
+    ) {
+        if comptime!(barrier == 0) {
+            let idx = row * arg.lines_per_row + line;
+            let x = arg.x.as_vectorized().with_vector_size::<N>()[idx];
+            *held = x;
+            reduced_inputs.push(Vector::<Acc, N>::cast_from(x));
+        } else {
+            let mean = f32::reinterpret(*outer_words.index(0usize));
+            let diff = (*held - Vector::<f32, N>::new(mean)).abs();
+            reduced_inputs.push(Vector::<Acc, N>::cast_from(diff));
+        }
+    }
+
+    fn eval_barrier_streaming<Acc: Numeric, N: Size>(
+        arg: &Self::Arg,
+        row: usize,
+        line: usize,
+        outer_words: &Sequence<u32>,
+        reduced_inputs: &mut Sequence<Vector<Acc, N>>,
+        #[comptime] barrier: usize,
+    ) {
+        let idx = row * arg.lines_per_row + line;
+        let x = arg.x.as_vectorized().with_vector_size::<N>()[idx];
+        if comptime!(barrier == 0) {
+            reduced_inputs.push(Vector::<Acc, N>::cast_from(x));
+        } else {
+            let mean = f32::reinterpret(*outer_words.index(0usize));
+            let diff = (x - Vector::<f32, N>::new(mean)).abs();
+            reduced_inputs.push(Vector::<Acc, N>::cast_from(diff));
+        }
+    }
+
+    fn eval_outer<Acc: Numeric>(
+        arg: &mut Self::Arg,
+        row: usize,
+        reduced_results: &Sequence<Acc>,
+        outer_words: &mut Sequence<u32>,
+        #[comptime] barrier: usize,
+    ) {
+        if comptime!(barrier == 0) {
+            let mean = f32::cast_from(*reduced_results.index(0usize));
+            let m2 = f32::cast_from(*reduced_results.index(1usize));
+            arg.mean_out[row] = mean;
+            arg.m2_out[row] = m2;
+            *outer_words.index_mut(0usize) = u32::reinterpret(mean);
+        } else {
+            arg.l1_out[row] = f32::cast_from(*reduced_results.index(0usize));
+        }
+    }
+
+    fn eval_final_held<N: Size>(
+        _arg: &mut Self::Arg,
+        _row: usize,
+        _line: usize,
+        _held: &Vector<f32, N>,
+        _outer_words: &Sequence<u32>,
+    ) {
+    }
+
+    fn eval_final_streaming<N: Size>(
+        _arg: &mut Self::Arg,
+        _row: usize,
+        _line: usize,
+        _outer_words: &Sequence<u32>,
+    ) {
+    }
+}
+
+#[test]
+fn welford_reduce_combine_mixed_and_multi_barrier_candidates() {
+    let client = cubecl::test_device().client();
+    let hw = Hardware::from_client(&client);
+    let candidates = ComposeCandidate::list(&hw);
+
+    // 1. WelfordReduce + fused normalization epilogue (vectorized D = 1280 and scalar odd D = 129).
+    for (rows, cols) in [(8usize, 1280usize), (8usize, 129usize)] {
+        let mut x: Vec<f32> = (0..rows * cols)
+            .map(|i| 25.0 + (((i * 17 + 5) % 29) as f32 - 14.0) * 0.25)
+            .collect();
+        x[0..cols].fill(0.375);
+        x[cols] = f32::NAN;
+        x[2 * cols + cols / 2] = f32::INFINITY;
+
+        let spec = ComposeSpec {
+            barriers: vec![BarrierSpec::new(vec![ReduceItemSpec::welford_reduce()], 2)],
+            total_outer_live_words: 2,
+            has_final_element_stage: true,
+        };
+        let prob = ComposeRoutineProblem::dense_composed(
+            &[rows, cols],
+            1,
+            spec,
+            F32,
+            F32,
+            RetentionSummary::simple(F32, 4, 4, 4),
+        );
+        let x_gpu = upload_f32(&client, &x);
+        let mut ran_held = 0usize;
+        let mut ran_stream = 0usize;
+        for cand in &candidates {
+            if cand.try_prepare_problem(&prob).is_err() {
+                continue;
+            }
+            let mean_gpu = upload_f32(&client, &vec![0.0f32; rows]);
+            let m2_gpu = upload_f32(&client, &vec![0.0f32; rows]);
+            let w_gpu = upload_f32(&client, &vec![0.0f32; rows]);
+            let y_gpu = upload_f32(&client, &vec![0.0f32; rows * cols]);
+            cand.launch::<WelfordNormProgram>(&client, &prob, |prep| {
+                let lines = prob.lines_per_row(prep.lane_count());
+                WelfordNormArgLaunch::new(
+                    unsafe { BufferArg::from_raw_parts(x_gpu.handle.clone(), rows * cols) },
+                    unsafe { BufferArg::from_raw_parts(mean_gpu.handle.clone(), rows) },
+                    unsafe { BufferArg::from_raw_parts(m2_gpu.handle.clone(), rows) },
+                    unsafe { BufferArg::from_raw_parts(w_gpu.handle.clone(), rows) },
+                    unsafe { BufferArg::from_raw_parts(y_gpu.handle.clone(), rows * cols) },
+                    lines,
+                    1e-5f32,
+                )
+            })
+            .unwrap();
+            let mean = read_f32(&client, &mean_gpu);
+            let m2 = read_f32(&client, &m2_gpu);
+            let w = read_f32(&client, &w_gpu);
+            let y = read_f32(&client, &y_gpu);
+            assert_eq!(w, vec![cols as f32; rows], "{} D={cols}", cand.name());
+            assert_eq!(mean[0], 0.375, "{} D={cols} const mean", cand.name());
+            assert_eq!(m2[0], 0.0, "{} D={cols} const m2", cand.name());
+            assert!(
+                mean[1].is_nan() && m2[1].is_nan(),
+                "{} D={cols} nan",
+                cand.name()
+            );
+            assert!(
+                !(mean[2].is_finite() && m2[2].is_finite()),
+                "{} D={cols} inf",
+                cand.name()
+            );
+            for r in 3..rows {
+                let row = &x[r * cols..(r + 1) * cols];
+                let rm: f64 = row.iter().map(|&v| v as f64).sum::<f64>() / cols as f64;
+                let rq: f64 = row.iter().map(|&v| (v as f64 - rm).powi(2)).sum::<f64>();
+                let rr = (rq / cols as f64 + 1e-5).sqrt().recip();
+                assert!(
+                    (mean[r] as f64 - rm).abs() < 1e-4,
+                    "{} D={cols} r={r}",
+                    cand.name()
+                );
+                assert!(
+                    (m2[r] as f64 - rq).abs() < 1e-2,
+                    "{} D={cols} r={r}",
+                    cand.name()
+                );
+                for c in [0usize, cols / 2, cols - 1] {
+                    let ry = (row[c] as f64 - rm) * rr;
+                    assert!((y[r * cols + c] as f64 - ry).abs() < 1e-3);
+                }
+            }
+            if cand.is_held() {
+                ran_held += 1;
+            } else {
+                ran_stream += 1;
+            }
+        }
+        assert!(
+            ran_held > 0 && ran_stream > 0,
+            "D={cols}: held={ran_held} stream={ran_stream}"
+        );
+    }
+
+    // 2. WelfordCombine (rows=4, splits=37) with dirty empty partials, singleton NaN, and +inf.
+    {
+        let (rows, splits) = (4usize, 37usize);
+        let mut pm = vec![0.0f32; rows * splits];
+        let mut pq = vec![0.0f32; rows * splits];
+        let mut pw = vec![0.0f32; rows * splits];
+        // row 0: finite + dirty empty last
+        for s in 0..36 {
+            pm[s] = (s as f32) * 0.5 - 4.0;
+            pq[s] = 10.0 + s as f32;
+            pw[s] = 8.0;
+        }
+        pm[36] = f32::NAN;
+        pq[36] = f32::INFINITY;
+        pw[36] = 0.0;
+        // row 1: singleton NaN partial (NaN, 0.0, 1.0) + 36 empty -> (NaN, NaN, 1.0)
+        pm[splits + 3] = f32::NAN;
+        pw[splits + 3] = 1.0;
+        // row 2: singleton +inf + 36 dirty empty -> (+inf, 0.0, 1.0)
+        pm[2 * splits] = f32::INFINITY;
+        pw[2 * splits] = 1.0;
+        for s in 1..splits {
+            pm[2 * splits + s] = f32::NAN;
+            pq[2 * splits + s] = 1e38;
+            pw[2 * splits + s] = 0.0;
+        }
+        // row 3: constant 1.25 with empty prefix -> exact (1.25, 0.0, 270.0)
+        for s in 0..10 {
+            pm[3 * splits + s] = 1e38;
+            pw[3 * splits + s] = 0.0;
+        }
+        for s in 10..splits {
+            pm[3 * splits + s] = 1.25;
+            pw[3 * splits + s] = 10.0;
+        }
+
+        let spec = ComposeSpec {
+            barriers: vec![BarrierSpec::new(vec![ReduceItemSpec::welford_combine()], 0)],
+            total_outer_live_words: 0,
+            has_final_element_stage: false,
+        };
+        let prob = ComposeRoutineProblem::dense_composed(
+            &[rows, splits],
+            1,
+            spec,
+            F32,
+            F32,
+            RetentionSummary::simple(F32, 0, 12, 0),
+        );
+        let pm_gpu = upload_f32(&client, &pm);
+        let pq_gpu = upload_f32(&client, &pq);
+        let pw_gpu = upload_f32(&client, &pw);
+        let mut ran = 0usize;
+        for cand in &candidates {
+            if cand.try_prepare_problem(&prob).is_err() {
+                continue;
+            }
+            let om_gpu = upload_f32(&client, &vec![0.0f32; rows]);
+            let oq_gpu = upload_f32(&client, &vec![0.0f32; rows]);
+            let ow_gpu = upload_f32(&client, &vec![0.0f32; rows]);
+            cand.launch::<WelfordCombineProgram>(&client, &prob, |prep| {
+                let lines = prob.lines_per_row(prep.lane_count());
+                WelfordCombineArgLaunch::new(
+                    unsafe { BufferArg::from_raw_parts(pm_gpu.handle.clone(), rows * splits) },
+                    unsafe { BufferArg::from_raw_parts(pq_gpu.handle.clone(), rows * splits) },
+                    unsafe { BufferArg::from_raw_parts(pw_gpu.handle.clone(), rows * splits) },
+                    unsafe { BufferArg::from_raw_parts(om_gpu.handle.clone(), rows) },
+                    unsafe { BufferArg::from_raw_parts(oq_gpu.handle.clone(), rows) },
+                    unsafe { BufferArg::from_raw_parts(ow_gpu.handle.clone(), rows) },
+                    lines,
+                )
+            })
+            .unwrap();
+            let om = read_f32(&client, &om_gpu);
+            let oq = read_f32(&client, &oq_gpu);
+            let ow = read_f32(&client, &ow_gpu);
+            assert_eq!(ow[0], 36.0 * 8.0, "{}", cand.name());
+            assert!(
+                om[1].is_nan() && oq[1].is_nan() && ow[1] == 1.0,
+                "{}",
+                cand.name()
+            );
+            assert!(
+                om[2].is_infinite() && om[2].is_sign_positive() && oq[2] == 0.0 && ow[2] == 1.0,
+                "{}",
+                cand.name()
+            );
+            assert_eq!((om[3], oq[3], ow[3]), (1.25, 0.0, 270.0), "{}", cand.name());
+            ran += 1;
+        }
+        assert!(ran > 0);
+    }
+
+    // 3. Mixed [Scalar(Sum), WelfordReduce] in one barrier + K = 2 Welford -> Sum multi-barrier.
+    {
+        let (rows, cols) = (8usize, 512usize);
+        let x: Vec<f32> = (0..rows * cols)
+            .map(|i| (((i * 11 + 3) % 23) as f32 - 11.0) * 0.25)
+            .collect();
+        let x_gpu = upload_f32(&client, &x);
+
+        let mix_spec = ComposeSpec {
+            barriers: vec![BarrierSpec::new(
+                vec![
+                    ReduceItemSpec::scalar(ReduceOperation::Sum),
+                    ReduceItemSpec::welford_reduce(),
+                ],
+                0,
+            )],
+            total_outer_live_words: 0,
+            has_final_element_stage: false,
+        };
+        let mix_prob = ComposeRoutineProblem::dense_composed(
+            &[rows, cols],
+            1,
+            mix_spec,
+            F32,
+            F32,
+            RetentionSummary::simple(F32, 0, 4, 0),
+        );
+        let mut mix_ran = 0usize;
+        for cand in &candidates {
+            if cand.try_prepare_problem(&mix_prob).is_err() {
+                continue;
+            }
+            let s_gpu = upload_f32(&client, &vec![0.0f32; rows]);
+            let m_gpu = upload_f32(&client, &vec![0.0f32; rows]);
+            let q_gpu = upload_f32(&client, &vec![0.0f32; rows]);
+            let w_gpu = upload_f32(&client, &vec![0.0f32; rows]);
+            cand.launch::<WelfordPlusSumProgram>(&client, &mix_prob, |prep| {
+                let lines = mix_prob.lines_per_row(prep.lane_count());
+                WelfordPlusSumArgLaunch::new(
+                    unsafe { BufferArg::from_raw_parts(x_gpu.handle.clone(), rows * cols) },
+                    unsafe { BufferArg::from_raw_parts(s_gpu.handle.clone(), rows) },
+                    unsafe { BufferArg::from_raw_parts(m_gpu.handle.clone(), rows) },
+                    unsafe { BufferArg::from_raw_parts(q_gpu.handle.clone(), rows) },
+                    unsafe { BufferArg::from_raw_parts(w_gpu.handle.clone(), rows) },
+                    lines,
+                )
+            })
+            .unwrap();
+            let s = read_f32(&client, &s_gpu);
+            let m = read_f32(&client, &m_gpu);
+            let q = read_f32(&client, &q_gpu);
+            let w = read_f32(&client, &w_gpu);
+            for r in 0..rows {
+                let row = &x[r * cols..(r + 1) * cols];
+                let rs: f64 = row.iter().map(|&v| v as f64).sum();
+                let rm = rs / cols as f64;
+                let rq: f64 = row.iter().map(|&v| (v as f64 - rm).powi(2)).sum();
+                assert!((s[r] as f64 - rs).abs() < 1e-3);
+                assert!((m[r] as f64 - rm).abs() < 1e-4);
+                assert!((q[r] as f64 - rq).abs() < 1e-2);
+                assert_eq!(w[r], cols as f32);
+            }
+            mix_ran += 1;
+        }
+        assert!(mix_ran > 0);
+
+        // K = 2 multi-barrier: WelfordReduce (barrier 0) -> Sum(|x - mean|) (barrier 1)
+        let k2_spec = ComposeSpec {
+            barriers: vec![
+                BarrierSpec::with_outer_slice(vec![ReduceItemSpec::welford_reduce()], 0, 1),
+                BarrierSpec::with_outer_slice(
+                    vec![ReduceItemSpec::scalar(ReduceOperation::Sum)],
+                    1,
+                    0,
+                ),
+            ],
+            total_outer_live_words: 1,
+            has_final_element_stage: false,
+        };
+        let k2_prob = ComposeRoutineProblem::dense_composed(
+            &[rows, cols],
+            1,
+            k2_spec,
+            F32,
+            F32,
+            RetentionSummary::simple(F32, 4, 4, 0),
+        );
+        let mut k2_ran = 0usize;
+        for cand in &candidates {
+            if cand.try_prepare_problem(&k2_prob).is_err() {
+                continue;
+            }
+            let m_gpu = upload_f32(&client, &vec![0.0f32; rows]);
+            let q_gpu = upload_f32(&client, &vec![0.0f32; rows]);
+            let l1_gpu = upload_f32(&client, &vec![0.0f32; rows]);
+            cand.launch::<WelfordTwoBarrierProgram>(&client, &k2_prob, |prep| {
+                let lines = k2_prob.lines_per_row(prep.lane_count());
+                WelfordTwoBarrierArgLaunch::new(
+                    unsafe { BufferArg::from_raw_parts(x_gpu.handle.clone(), rows * cols) },
+                    unsafe { BufferArg::from_raw_parts(m_gpu.handle.clone(), rows) },
+                    unsafe { BufferArg::from_raw_parts(q_gpu.handle.clone(), rows) },
+                    unsafe { BufferArg::from_raw_parts(l1_gpu.handle.clone(), rows) },
+                    lines,
+                )
+            })
+            .unwrap();
+            let m = read_f32(&client, &m_gpu);
+            let q = read_f32(&client, &q_gpu);
+            let l1 = read_f32(&client, &l1_gpu);
+            for r in 0..rows {
+                let row = &x[r * cols..(r + 1) * cols];
+                let rm: f64 = row.iter().map(|&v| v as f64).sum::<f64>() / cols as f64;
+                let rq: f64 = row.iter().map(|&v| (v as f64 - rm).powi(2)).sum();
+                let rl1: f64 = row.iter().map(|&v| (v as f64 - rm).abs()).sum();
+                assert!((m[r] as f64 - rm).abs() < 1e-4);
+                assert!((q[r] as f64 - rq).abs() < 1e-2);
+                assert!((l1[r] as f64 - rl1).abs() < 1e-2);
+            }
+            k2_ran += 1;
+        }
+        assert!(k2_ran > 0);
+    }
+}
+
+#[test]
+fn welford_all_topologies_halving_d1_and_short_rows() {
+    let client = cubecl::test_device().client();
+    let hw = Hardware::from_client(&client);
+    let candidates = ComposeCandidate::list(&hw);
+
+    // 1. All 4 ownership topologies x HeldRow/Streaming (8 prefixes) on WelfordNormProgram (8x32),
+    //    and verify coupled register accounting declines unit-held at 8x64 (16 held lines + Welford).
+    {
+        let (rows, cols) = (8usize, 32usize);
+        let mut x: Vec<f32> = (0..rows * cols)
+            .map(|i| 10.0 + (((i * 13 + 7) % 23) as f32 - 11.0) * 0.25)
+            .collect();
+        x[0..cols].fill(0.375);
+        x[cols + 3] = f32::NAN;
+        let spec = ComposeSpec {
+            barriers: vec![BarrierSpec::new(vec![ReduceItemSpec::welford_reduce()], 2)],
+            total_outer_live_words: 2,
+            has_final_element_stage: true,
+        };
+        let prob = ComposeRoutineProblem::dense_composed(
+            &[rows, cols],
+            1,
+            spec.clone(),
+            F32,
+            F32,
+            RetentionSummary::simple(F32, 4, 4, 4),
+        );
+        let prob_64 = ComposeRoutineProblem::dense_composed(
+            &[rows, 64],
+            1,
+            spec,
+            F32,
+            F32,
+            RetentionSummary::simple(F32, 4, 4, 4),
+        );
+        assert!(
+            candidates
+                .iter()
+                .filter(|c| c.name().starts_with("unit-held"))
+                .all(|c| c.try_prepare_problem(&prob_64).is_err()),
+            "coupled Welford accounting must decline unit-held on 8x64 (16 held lines + Welford)"
+        );
+        let x_gpu = upload_f32(&client, &x);
+        let mut ran: Vec<String> = Vec::new();
+        for cand in &candidates {
+            if cand.try_prepare_problem(&prob).is_err() {
+                continue;
+            }
+            let mean_gpu = upload_f32(&client, &vec![0.0f32; rows]);
+            let m2_gpu = upload_f32(&client, &vec![0.0f32; rows]);
+            let w_gpu = upload_f32(&client, &vec![0.0f32; rows]);
+            let y_gpu = upload_f32(&client, &vec![0.0f32; rows * cols]);
+            cand.launch::<WelfordNormProgram>(&client, &prob, |prep| {
+                let lines = prob.lines_per_row(prep.lane_count());
+                WelfordNormArgLaunch::new(
+                    unsafe { BufferArg::from_raw_parts(x_gpu.handle.clone(), rows * cols) },
+                    unsafe { BufferArg::from_raw_parts(mean_gpu.handle.clone(), rows) },
+                    unsafe { BufferArg::from_raw_parts(m2_gpu.handle.clone(), rows) },
+                    unsafe { BufferArg::from_raw_parts(w_gpu.handle.clone(), rows) },
+                    unsafe { BufferArg::from_raw_parts(y_gpu.handle.clone(), rows * cols) },
+                    lines,
+                    1e-5f32,
+                )
+            })
+            .unwrap();
+            let mean = read_f32(&client, &mean_gpu);
+            let m2 = read_f32(&client, &m2_gpu);
+            let w = read_f32(&client, &w_gpu);
+            assert_eq!(w, vec![cols as f32; rows], "{}", cand.name());
+            assert_eq!((mean[0], m2[0]), (0.375, 0.0), "{}", cand.name());
+            assert!(mean[1].is_nan() && m2[1].is_nan(), "{}", cand.name());
+            for r in 2..rows {
+                let row = &x[r * cols..(r + 1) * cols];
+                let rm: f64 = row.iter().map(|&v| v as f64).sum::<f64>() / cols as f64;
+                let rq: f64 = row.iter().map(|&v| (v as f64 - rm).powi(2)).sum::<f64>();
+                assert!((mean[r] as f64 - rm).abs() < 1e-4, "{}", cand.name());
+                assert!((m2[r] as f64 - rq).abs() < 1e-2, "{}", cand.name());
+            }
+            ran.push(cand.name().to_string());
+        }
+        for prefix in [
+            "unit-held",
+            "unit-streaming",
+            "cube-groups-held",
+            "cube-groups-streaming",
+            "plane-held",
+            "plane-streaming",
+            "cube-held",
+            "cube-streaming",
+        ] {
+            assert!(
+                ran.iter().any(|n| n.starts_with(prefix)),
+                "Welford missing {prefix} on 8x32; ran: {ran:?}"
+            );
+        }
+    }
+
+    // 2. D = 1 singleton Welford (finite, NaN, +inf, -inf) across all applicable candidates.
+    {
+        let rows = 33usize;
+        let mut x: Vec<f32> = (0..rows).map(|r| (r as f32) * 0.5 - 8.0).collect();
+        x[0] = f32::NAN;
+        x[1] = f32::INFINITY;
+        x[2] = f32::NEG_INFINITY;
+        let spec = ComposeSpec {
+            barriers: vec![BarrierSpec::new(vec![ReduceItemSpec::welford_reduce()], 2)],
+            total_outer_live_words: 2,
+            has_final_element_stage: true,
+        };
+        let prob = ComposeRoutineProblem::dense_composed(
+            &[rows, 1],
+            1,
+            spec,
+            F32,
+            F32,
+            RetentionSummary::simple(F32, 4, 4, 4),
+        );
+        let x_gpu = upload_f32(&client, &x);
+        let mut ran = 0usize;
+        for cand in &candidates {
+            if cand.try_prepare_problem(&prob).is_err() {
+                continue;
+            }
+            let mean_gpu = upload_f32(&client, &vec![0.0f32; rows]);
+            let m2_gpu = upload_f32(&client, &vec![0.0f32; rows]);
+            let w_gpu = upload_f32(&client, &vec![0.0f32; rows]);
+            let y_gpu = upload_f32(&client, &vec![0.0f32; rows]);
+            cand.launch::<WelfordNormProgram>(&client, &prob, |prep| {
+                let lines = prob.lines_per_row(prep.lane_count());
+                WelfordNormArgLaunch::new(
+                    unsafe { BufferArg::from_raw_parts(x_gpu.handle.clone(), rows) },
+                    unsafe { BufferArg::from_raw_parts(mean_gpu.handle.clone(), rows) },
+                    unsafe { BufferArg::from_raw_parts(m2_gpu.handle.clone(), rows) },
+                    unsafe { BufferArg::from_raw_parts(w_gpu.handle.clone(), rows) },
+                    unsafe { BufferArg::from_raw_parts(y_gpu.handle.clone(), rows) },
+                    lines,
+                    1e-5f32,
+                )
+            })
+            .unwrap();
+            let mean = read_f32(&client, &mean_gpu);
+            let m2 = read_f32(&client, &m2_gpu);
+            let w = read_f32(&client, &w_gpu);
+            assert_eq!(w, vec![1.0f32; rows], "{} D=1 weight", cand.name());
+            assert!(
+                mean[0].is_nan() && m2[0].is_nan(),
+                "{} D=1 singleton NaN: mean={} m2={}",
+                cand.name(),
+                mean[0],
+                m2[0]
+            );
+            assert!(
+                mean[1].is_infinite() && mean[1].is_sign_positive() && m2[1] == 0.0,
+                "{} D=1 +inf",
+                cand.name()
+            );
+            assert!(
+                mean[2].is_infinite() && mean[2].is_sign_negative() && m2[2] == 0.0,
+                "{} D=1 -inf",
+                cand.name()
+            );
+            for r in 3..rows {
+                assert_eq!(mean[r], x[r], "{} D=1 mean[{r}]", cand.name());
+                assert_eq!(m2[r], 0.0, "{} D=1 m2[{r}]", cand.name());
+            }
+            ran += 1;
+        }
+        assert!(ran >= 4, "expected multiple topologies on D=1, got {ran}");
+    }
+
+    // 3. Short & sub-plane WelfordCombine shapes (32x3, 32x5, 8x37) via select_by_rule.
+    for (rows, splits) in [(32usize, 3usize), (32usize, 5usize), (8usize, 37usize)] {
+        let mut pm = vec![0.0f32; rows * splits];
+        let mut pq = vec![0.0f32; rows * splits];
+        let mut pw = vec![0.0f32; rows * splits];
+        for r in 0..rows {
+            for s in 0..splits {
+                pm[r * splits + s] = ((r * 5 + s * 7) % 19) as f32 - 9.0;
+                pq[r * splits + s] = ((r + s) % 11) as f32 * 4.0;
+                pw[r * splits + s] = if r == 0 && s == splits - 1 { 0.0 } else { 16.0 };
+            }
+        }
+        // Row 0 last split is dirty zero-weight.
+        pm[splits - 1] = f32::NAN;
+        pq[splits - 1] = f32::INFINITY;
+
+        let spec = ComposeSpec {
+            barriers: vec![BarrierSpec::new(vec![ReduceItemSpec::welford_combine()], 0)],
+            total_outer_live_words: 0,
+            has_final_element_stage: false,
+        };
+        let prob = ComposeRoutineProblem::dense_composed(
+            &[rows, splits],
+            1,
+            spec,
+            F32,
+            F32,
+            RetentionSummary::simple(F32, 0, 12, 0),
+        );
+        let sel_name = ComposeCandidate::select_by_rule(&hw, &prob).unwrap();
+        let cand = candidates.iter().find(|c| c.name() == sel_name).unwrap();
+        let pm_gpu = upload_f32(&client, &pm);
+        let pq_gpu = upload_f32(&client, &pq);
+        let pw_gpu = upload_f32(&client, &pw);
+        let om_gpu = upload_f32(&client, &vec![0.0f32; rows]);
+        let oq_gpu = upload_f32(&client, &vec![0.0f32; rows]);
+        let ow_gpu = upload_f32(&client, &vec![0.0f32; rows]);
+        cand.launch::<WelfordCombineProgram>(&client, &prob, |prep| {
+            let lines = prob.lines_per_row(prep.lane_count());
+            WelfordCombineArgLaunch::new(
+                unsafe { BufferArg::from_raw_parts(pm_gpu.handle.clone(), rows * splits) },
+                unsafe { BufferArg::from_raw_parts(pq_gpu.handle.clone(), rows * splits) },
+                unsafe { BufferArg::from_raw_parts(pw_gpu.handle.clone(), rows * splits) },
+                unsafe { BufferArg::from_raw_parts(om_gpu.handle.clone(), rows) },
+                unsafe { BufferArg::from_raw_parts(oq_gpu.handle.clone(), rows) },
+                unsafe { BufferArg::from_raw_parts(ow_gpu.handle.clone(), rows) },
+                lines,
+            )
+        })
+        .unwrap();
+        let om = read_f32(&client, &om_gpu);
+        let oq = read_f32(&client, &oq_gpu);
+        let ow = read_f32(&client, &ow_gpu);
+        for r in 0..rows {
+            let mut w_acc = 0.0f64;
+            let mut m_acc = 0.0f64;
+            let mut q_acc = 0.0f64;
+            for s in 0..splits {
+                let w = pw[r * splits + s] as f64;
+                if w == 0.0 {
+                    continue;
+                }
+                let m = pm[r * splits + s] as f64;
+                let q = pq[r * splits + s] as f64;
+                if w_acc == 0.0 {
+                    w_acc = w;
+                    m_acc = m;
+                    q_acc = q;
+                } else {
+                    let nw = w_acc + w;
+                    let delta = m - m_acc;
+                    m_acc += delta * (w / nw);
+                    q_acc += q + delta * delta * w_acc * (w / nw);
+                    w_acc = nw;
+                }
+            }
+            assert_eq!(
+                ow[r], w_acc as f32,
+                "{sel_name} ({rows}x{splits}) row {r} w"
+            );
+            assert!(
+                (om[r] as f64 - m_acc).abs() < 1e-4,
+                "{sel_name} ({rows}x{splits}) row {r} m"
+            );
+            assert!(
+                (oq[r] as f64 - q_acc).abs() < 1e-2,
+                "{sel_name} ({rows}x{splits}) row {r} q"
+            );
+        }
+    }
+
+    // 4. Portable GroupReduce::Halving (no plane ops) for WelfordReduce, WelfordCombine,
+    //    mixed [Sum, WelfordReduce], and K = 2 Welford -> Sum.
+    {
+        let no_plane_hw = devices::lacking_every_feature(Hardware::from_client(&client));
+        let halving_cands: Vec<ComposeCandidate> = ComposeCandidate::list(&no_plane_hw)
+            .into_iter()
+            .filter(|c| {
+                c.name() == "cube-groups-held units=16"
+                    || c.name() == "cube-groups-streaming units=16"
+            })
+            .collect();
+        assert_eq!(halving_cands.len(), 2);
+
+        let (rows, cols) = (16usize, 64usize);
+        let x: Vec<f32> = (0..rows * cols)
+            .map(|i| (((i * 11 + 5) % 19) as f32 - 9.0) * 0.25)
+            .collect();
+        let x_gpu = upload_f32(&client, &x);
+
+        let mix_spec = ComposeSpec {
+            barriers: vec![BarrierSpec::new(
+                vec![
+                    ReduceItemSpec::scalar(ReduceOperation::Sum),
+                    ReduceItemSpec::welford_reduce(),
+                ],
+                0,
+            )],
+            total_outer_live_words: 0,
+            has_final_element_stage: false,
+        };
+        let mix_prob = ComposeRoutineProblem::dense_composed(
+            &[rows, cols],
+            1,
+            mix_spec,
+            F32,
+            F32,
+            RetentionSummary::simple(F32, 0, 4, 0),
+        );
+        let k2_spec = ComposeSpec {
+            barriers: vec![
+                BarrierSpec::with_outer_slice(vec![ReduceItemSpec::welford_reduce()], 0, 1),
+                BarrierSpec::with_outer_slice(
+                    vec![ReduceItemSpec::scalar(ReduceOperation::Sum)],
+                    1,
+                    0,
+                ),
+            ],
+            total_outer_live_words: 1,
+            has_final_element_stage: false,
+        };
+        let k2_prob = ComposeRoutineProblem::dense_composed(
+            &[rows, cols],
+            1,
+            k2_spec,
+            F32,
+            F32,
+            RetentionSummary::simple(F32, 4, 4, 0),
+        );
+        let norm_spec = ComposeSpec {
+            barriers: vec![BarrierSpec::new(vec![ReduceItemSpec::welford_reduce()], 2)],
+            total_outer_live_words: 2,
+            has_final_element_stage: true,
+        };
+        let norm_prob = ComposeRoutineProblem::dense_composed(
+            &[rows, cols],
+            1,
+            norm_spec,
+            F32,
+            F32,
+            RetentionSummary::simple(F32, 4, 4, 4),
+        );
+        let combine_splits = 17usize;
+        let mut h_pm = vec![0.0f32; rows * combine_splits];
+        let mut h_pq = vec![0.0f32; rows * combine_splits];
+        let mut h_pw = vec![0.0f32; rows * combine_splits];
+        for r in 0..rows {
+            for s in 0..combine_splits {
+                h_pm[r * combine_splits + s] = ((r * 3 + s * 5) % 17) as f32 - 8.0;
+                h_pq[r * combine_splits + s] = ((r + s) % 9) as f32 * 3.0;
+                h_pw[r * combine_splits + s] = if s == combine_splits - 1 { 0.0 } else { 8.0 };
+            }
+            // Dirty last split with weight == 0 must behave as exact identity.
+            h_pm[r * combine_splits + combine_splits - 1] = f32::NAN;
+            h_pq[r * combine_splits + combine_splits - 1] = f32::INFINITY;
+        }
+        let h_pm_gpu = upload_f32(&client, &h_pm);
+        let h_pq_gpu = upload_f32(&client, &h_pq);
+        let h_pw_gpu = upload_f32(&client, &h_pw);
+        let combine_spec = ComposeSpec {
+            barriers: vec![BarrierSpec::new(vec![ReduceItemSpec::welford_combine()], 0)],
+            total_outer_live_words: 0,
+            has_final_element_stage: false,
+        };
+        let combine_prob = ComposeRoutineProblem::dense_composed(
+            &[rows, combine_splits],
+            1,
+            combine_spec,
+            F32,
+            F32,
+            RetentionSummary::simple(F32, 0, 12, 0),
+        );
+        for cand in &halving_cands {
+            // WelfordReduce + has_final_element_stage=true (bcast_words=2)
+            let nm_gpu = upload_f32(&client, &vec![0.0f32; rows]);
+            let nq_gpu = upload_f32(&client, &vec![0.0f32; rows]);
+            let nw_gpu = upload_f32(&client, &vec![0.0f32; rows]);
+            let ny_gpu = upload_f32(&client, &vec![0.0f32; rows * cols]);
+            cand.launch::<WelfordNormProgram>(&client, &norm_prob, |prep| {
+                let lines = norm_prob.lines_per_row(prep.lane_count());
+                WelfordNormArgLaunch::new(
+                    unsafe { BufferArg::from_raw_parts(x_gpu.handle.clone(), rows * cols) },
+                    unsafe { BufferArg::from_raw_parts(nm_gpu.handle.clone(), rows) },
+                    unsafe { BufferArg::from_raw_parts(nq_gpu.handle.clone(), rows) },
+                    unsafe { BufferArg::from_raw_parts(nw_gpu.handle.clone(), rows) },
+                    unsafe { BufferArg::from_raw_parts(ny_gpu.handle.clone(), rows * cols) },
+                    lines,
+                    1e-5f32,
+                )
+            })
+            .unwrap();
+            let nm = read_f32(&client, &nm_gpu);
+            let nq = read_f32(&client, &nq_gpu);
+            let nw = read_f32(&client, &nw_gpu);
+            let ny = read_f32(&client, &ny_gpu);
+            for r in 0..rows {
+                let row = &x[r * cols..(r + 1) * cols];
+                let rm: f64 = row.iter().map(|&v| v as f64).sum::<f64>() / cols as f64;
+                let rq: f64 = row.iter().map(|&v| (v as f64 - rm).powi(2)).sum();
+                let rr = (rq / cols as f64 + 1e-5).sqrt().recip();
+                assert!(
+                    (nm[r] as f64 - rm).abs() < 1e-4,
+                    "halving norm {}",
+                    cand.name()
+                );
+                assert!(
+                    (nq[r] as f64 - rq).abs() < 1e-2,
+                    "halving norm {}",
+                    cand.name()
+                );
+                assert_eq!(nw[r], cols as f32, "halving norm {}", cand.name());
+                assert!(
+                    (ny[r * cols] as f64 - (row[0] as f64 - rm) * rr).abs() < 1e-3,
+                    "halving norm y {}",
+                    cand.name()
+                );
+            }
+
+            // WelfordCombine with dirty zero-weight partial
+            let cm_gpu = upload_f32(&client, &vec![0.0f32; rows]);
+            let cq_gpu = upload_f32(&client, &vec![0.0f32; rows]);
+            let cw_gpu = upload_f32(&client, &vec![0.0f32; rows]);
+            cand.launch::<WelfordCombineProgram>(&client, &combine_prob, |prep| {
+                let lines = combine_prob.lines_per_row(prep.lane_count());
+                WelfordCombineArgLaunch::new(
+                    unsafe {
+                        BufferArg::from_raw_parts(h_pm_gpu.handle.clone(), rows * combine_splits)
+                    },
+                    unsafe {
+                        BufferArg::from_raw_parts(h_pq_gpu.handle.clone(), rows * combine_splits)
+                    },
+                    unsafe {
+                        BufferArg::from_raw_parts(h_pw_gpu.handle.clone(), rows * combine_splits)
+                    },
+                    unsafe { BufferArg::from_raw_parts(cm_gpu.handle.clone(), rows) },
+                    unsafe { BufferArg::from_raw_parts(cq_gpu.handle.clone(), rows) },
+                    unsafe { BufferArg::from_raw_parts(cw_gpu.handle.clone(), rows) },
+                    lines,
+                )
+            })
+            .unwrap();
+            let cm = read_f32(&client, &cm_gpu);
+            let cq = read_f32(&client, &cq_gpu);
+            let cw = read_f32(&client, &cw_gpu);
+            for r in 0..rows {
+                let mut w_acc = 0.0f64;
+                let mut m_acc = 0.0f64;
+                let mut q_acc = 0.0f64;
+                for s in 0..(combine_splits - 1) {
+                    let w = h_pw[r * combine_splits + s] as f64;
+                    let m = h_pm[r * combine_splits + s] as f64;
+                    let q = h_pq[r * combine_splits + s] as f64;
+                    if w_acc == 0.0 {
+                        w_acc = w;
+                        m_acc = m;
+                        q_acc = q;
+                    } else {
+                        let nw = w_acc + w;
+                        let delta = m - m_acc;
+                        m_acc += delta * (w / nw);
+                        q_acc += q + delta * delta * w_acc * (w / nw);
+                        w_acc = nw;
+                    }
+                }
+                assert_eq!(cw[r], w_acc as f32, "halving combine {}", cand.name());
+                assert!(
+                    (cm[r] as f64 - m_acc).abs() < 1e-4,
+                    "halving combine {}",
+                    cand.name()
+                );
+                assert!(
+                    (cq[r] as f64 - q_acc).abs() < 1e-2,
+                    "halving combine {}",
+                    cand.name()
+                );
+            }
+
+            let s_gpu = upload_f32(&client, &vec![0.0f32; rows]);
+            let m_gpu = upload_f32(&client, &vec![0.0f32; rows]);
+            let q_gpu = upload_f32(&client, &vec![0.0f32; rows]);
+            let w_gpu = upload_f32(&client, &vec![0.0f32; rows]);
+            cand.launch::<WelfordPlusSumProgram>(&client, &mix_prob, |prep| {
+                let lines = mix_prob.lines_per_row(prep.lane_count());
+                WelfordPlusSumArgLaunch::new(
+                    unsafe { BufferArg::from_raw_parts(x_gpu.handle.clone(), rows * cols) },
+                    unsafe { BufferArg::from_raw_parts(s_gpu.handle.clone(), rows) },
+                    unsafe { BufferArg::from_raw_parts(m_gpu.handle.clone(), rows) },
+                    unsafe { BufferArg::from_raw_parts(q_gpu.handle.clone(), rows) },
+                    unsafe { BufferArg::from_raw_parts(w_gpu.handle.clone(), rows) },
+                    lines,
+                )
+            })
+            .unwrap();
+            let s = read_f32(&client, &s_gpu);
+            let m = read_f32(&client, &m_gpu);
+            let q = read_f32(&client, &q_gpu);
+            let w = read_f32(&client, &w_gpu);
+            for r in 0..rows {
+                let row = &x[r * cols..(r + 1) * cols];
+                let rs: f64 = row.iter().map(|&v| v as f64).sum();
+                let rm = rs / cols as f64;
+                let rq: f64 = row.iter().map(|&v| (v as f64 - rm).powi(2)).sum();
+                assert!((s[r] as f64 - rs).abs() < 1e-4, "halving {}", cand.name());
+                assert!((m[r] as f64 - rm).abs() < 1e-4, "halving {}", cand.name());
+                assert!((q[r] as f64 - rq).abs() < 1e-2, "halving {}", cand.name());
+                assert_eq!(w[r], cols as f32, "halving {}", cand.name());
+            }
+
+            let m2_gpu = upload_f32(&client, &vec![0.0f32; rows]);
+            let q2_gpu = upload_f32(&client, &vec![0.0f32; rows]);
+            let l1_gpu = upload_f32(&client, &vec![0.0f32; rows]);
+            cand.launch::<WelfordTwoBarrierProgram>(&client, &k2_prob, |prep| {
+                let lines = k2_prob.lines_per_row(prep.lane_count());
+                WelfordTwoBarrierArgLaunch::new(
+                    unsafe { BufferArg::from_raw_parts(x_gpu.handle.clone(), rows * cols) },
+                    unsafe { BufferArg::from_raw_parts(m2_gpu.handle.clone(), rows) },
+                    unsafe { BufferArg::from_raw_parts(q2_gpu.handle.clone(), rows) },
+                    unsafe { BufferArg::from_raw_parts(l1_gpu.handle.clone(), rows) },
+                    lines,
+                )
+            })
+            .unwrap();
+            let m2 = read_f32(&client, &m2_gpu);
+            let q2 = read_f32(&client, &q2_gpu);
+            let l1 = read_f32(&client, &l1_gpu);
+            for r in 0..rows {
+                let row = &x[r * cols..(r + 1) * cols];
+                let rm: f64 = row.iter().map(|&v| v as f64).sum::<f64>() / cols as f64;
+                let rq: f64 = row.iter().map(|&v| (v as f64 - rm).powi(2)).sum();
+                let rl1: f64 = row.iter().map(|&v| (v as f64 - rm).abs()).sum();
+                assert!(
+                    (m2[r] as f64 - rm).abs() < 1e-4,
+                    "halving k2 {}",
+                    cand.name()
+                );
+                assert!(
+                    (q2[r] as f64 - rq).abs() < 1e-2,
+                    "halving k2 {}",
+                    cand.name()
+                );
+                assert!(
+                    (l1[r] as f64 - rl1).abs() < 1e-2,
+                    "halving k2 {}",
+                    cand.name()
+                );
+            }
+        }
+    }
 }

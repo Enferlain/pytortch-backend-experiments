@@ -226,15 +226,22 @@ fn is_multipass_streaming_loop(ctx: &Context, op: &RangeLoopOp) -> bool {
     if count_mem_loops(ctx, parent, 2) >= 2 {
         return true;
     }
-    // `PlaneStreaming` and `CubeGroupsStreaming` wrap Pass 1 and Pass 2 in two
-    // separate `if active { ... }` `IfOp` blocks inside the kernel body.
-    if let Some(parent_region) = parent.deref(ctx).get_parent_region() {
+    // `PlaneStreaming`, `CubeGroupsStreaming`, and peeled coupled streaming loops
+    // wrap Pass 1 / Pass 2 in one or more `IfOp` guards (`if active { if first < ... { for ... } }`).
+    // Walk up enclosing `IfOp` blocks so any sibling memory-touching pass triggers `#pragma unroll 1`.
+    let mut cur_block = parent;
+    while let Some(parent_region) = cur_block.deref(ctx).get_parent_region() {
         let parent_op = parent_region.deref(ctx).get_parent_op();
-        if Operation::get_op_dyn(parent_op, ctx).is::<IfOp>()
-            && let Some(outer_block) = parent_op.deref(ctx).get_parent_block()
-        {
-            return count_mem_loops(ctx, outer_block, 2) >= 2;
+        if !Operation::get_op_dyn(parent_op, ctx).is::<IfOp>() {
+            break;
         }
+        let Some(outer_block) = parent_op.deref(ctx).get_parent_block() else {
+            break;
+        };
+        if count_mem_loops(ctx, outer_block, 2) >= 2 {
+            return true;
+        }
+        cur_block = outer_block;
     }
     false
 }

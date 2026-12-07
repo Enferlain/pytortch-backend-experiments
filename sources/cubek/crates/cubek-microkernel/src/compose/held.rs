@@ -1,5 +1,6 @@
 //! Generalized per-unit register retention (`HeldRow`) and register-budget sizing.
 
+use crate::compose::ComposeSpec;
 use cubecl::{self as cubecl, CubeType, cube, prelude::*};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{ArithmeticInstruction, UnitWork};
@@ -76,6 +77,89 @@ impl ComposeHeldShape {
             live_bytes_per_elem,
             4,
         )
+    }
+
+    /// Per-unit register budget for accumulator + working-temporary registers in `Streaming` mode
+    /// given `units_per_cube` (`__launch_bounds__` hardware ceiling minus base addressing/epilogue
+    /// overhead).
+    pub fn max_streaming_registers_for_cube(hw: &Hardware, units_per_cube: usize) -> u32 {
+        let cube_cap = if units_per_cube >= 1024 {
+            36
+        } else if units_per_cube >= 512 {
+            80
+        } else if units_per_cube >= 256 {
+            128
+        } else {
+            160
+        };
+        match hw.properties.hardware.vector_register_count {
+            Some(vregs) => {
+                let words_per_vreg = (hw.properties.hardware.load_width / 32).max(1);
+                let scalar_regs = vregs.saturating_mul(words_per_vreg);
+                (scalar_regs.saturating_mul(3) / 4).min(cube_cap)
+            }
+            None => cube_cap,
+        }
+    }
+
+    /// Whether `spec`'s coupled accumulator + temporary registers fit within the non-spilling
+    /// `Streaming` register budget for `units_per_cube` on `hw`.
+    ///
+    /// Scalar-only specs preserve Milestone 1/2A streaming admission unconditionally.
+    pub fn fits_streaming_registers(
+        hw: &Hardware,
+        units_per_cube: usize,
+        vector_width: usize,
+        acc_regs_per_lane: u32,
+        spec: &ComposeSpec,
+    ) -> bool {
+        if !spec.has_welford() {
+            return true;
+        }
+        let acc_and_temp = spec.max_streaming_acc_and_temp_regs(vector_width, acc_regs_per_lane);
+        let extra_outer =
+            u32::try_from(spec.total_outer_live_words.saturating_sub(2)).unwrap_or(u32::MAX);
+        let total = acc_and_temp.saturating_add(extra_outer);
+        total <= Self::max_streaming_registers_for_cube(hw, units_per_cube)
+    }
+
+    /// Constructs a [`ComposeHeldShape`] accounting for full [`ComposeSpec`] internal accumulator
+    /// state arity, coupled working-temporary register pressure, held live slots, and persistent
+    /// outer broadcast words.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fit_for_spec(
+        hw: &Hardware,
+        lines_per_row: usize,
+        units: usize,
+        units_per_cube: usize,
+        vector_width: usize,
+        held_regs_per_elem: usize,
+        acc_regs_per_lane: u32,
+        spec: &ComposeSpec,
+    ) -> Option<Self> {
+        if lines_per_row == 0 || units == 0 {
+            return None;
+        }
+        let lines_per_unit = lines_per_row.div_ceil(units);
+        if lines_per_unit > Self::MAX_LINES_PER_UNIT {
+            return None;
+        }
+        let shape = Self {
+            lines_per_unit,
+            units,
+            exact_multiple: lines_per_row.is_multiple_of(units),
+        };
+        if !shape.fits_registers_for_spec(
+            hw,
+            units_per_cube,
+            vector_width,
+            held_regs_per_elem,
+            acc_regs_per_lane,
+            spec,
+        ) {
+            return None;
+        }
+        Some(shape)
     }
 
     /// Like [`Self::fit_for_regs`], also taking `barrier_count` so multi-barrier compositions
@@ -229,6 +313,53 @@ impl ComposeHeldShape {
         live_bytes_per_elem: usize,
     ) -> bool {
         self.fits_registers_with_storage(hw, self.units, vector_width, live_bytes_per_elem, 4)
+    }
+
+    /// Whether `held_regs_per_elem` held slots plus `spec`'s coupled accumulator state,
+    /// working-temporary, and persistent outer-broadcast register pressure fit within the
+    /// conservative non-spilling register budget.
+    pub fn fits_registers_for_spec(
+        &self,
+        hw: &Hardware,
+        units_per_cube: usize,
+        vector_width: usize,
+        held_regs_per_elem: usize,
+        acc_regs_per_lane: u32,
+        spec: &ComposeSpec,
+    ) -> bool {
+        let held = u32::try_from(
+            self.lines_per_unit
+                .saturating_mul(vector_width)
+                .saturating_mul(held_regs_per_elem),
+        )
+        .unwrap_or(u32::MAX);
+        let scalar_chains = if self.lines_per_unit <= 3 {
+            1u32
+        } else if self.lines_per_unit <= 7 {
+            2u32
+        } else {
+            4u32
+        };
+        let extra_acc_and_temp =
+            spec.max_held_extra_acc_and_temp_regs(vector_width, scalar_chains, acc_regs_per_lane);
+        let extra_outer =
+            u32::try_from(spec.total_outer_live_words.saturating_sub(2)).unwrap_or(u32::MAX);
+        let total = held
+            .saturating_add(extra_acc_and_temp)
+            .saturating_add(extra_outer);
+        let cube_cap = Self::max_held_registers_for_cube_and_barriers(
+            units_per_cube,
+            spec.barrier_count().max(1),
+        );
+        let hw_cap = match hw.properties.hardware.vector_register_count {
+            Some(vregs) => {
+                let words_per_vreg = (hw.properties.hardware.load_width / 32).max(1);
+                let scalar_regs = vregs.saturating_mul(words_per_vreg);
+                (scalar_regs / 2).min(cube_cap)
+            }
+            None => cube_cap,
+        };
+        total <= hw_cap
     }
 
     /// Like [`Self::fits_registers_for_regs`], also taking `barrier_count`.
@@ -430,5 +561,56 @@ mod tests {
         let uneven = ComposeHeldShape::fit(&hw, 750, 256, 4, 4).expect("750 lines fits");
         assert_eq!(uneven.lines_per_unit, 3);
         assert!(!uneven.exact_multiple);
+    }
+
+    #[test]
+    fn coupled_welford_accounting_enforces_held_and_streaming_budgets() {
+        use crate::compose::{BarrierSpec, ComposeSpec, ReduceItemSpec};
+        let hw = devices::m2_pro();
+        let welford_reduce = ComposeSpec {
+            barriers: vec![BarrierSpec::new(vec![ReduceItemSpec::welford_reduce()], 2)],
+            total_outer_live_words: 2,
+            has_final_element_stage: true,
+        };
+        let welford_combine = ComposeSpec {
+            barriers: vec![BarrierSpec::new(vec![ReduceItemSpec::welford_combine()], 0)],
+            total_outer_live_words: 0,
+            has_final_element_stage: false,
+        };
+
+        // f32 (N=4, acc_regs_per_lane=1): WelfordReduce uses 3*4 = 12 state + 2*4 = 8 temp = 20 regs.
+        assert_eq!(welford_reduce.max_streaming_acc_and_temp_regs(4, 1), 20);
+        // f64 (N=2, acc_regs_per_lane=2): WelfordReduce uses 3*2*2 = 12 state + 2*2*2 = 8 temp = 20 regs.
+        assert_eq!(welford_reduce.max_streaming_acc_and_temp_regs(2, 2), 20);
+        // WelfordCombine uses 3*4 = 12 state + 4*4 = 16 temp = 28 regs (distinct from result_arity=3).
+        assert_eq!(welford_combine.max_streaming_acc_and_temp_regs(4, 1), 28);
+        assert_eq!(welford_combine.max_result_arity(), 3);
+
+        // bf16 (N=8): WelfordReduce uses 24 state + 16 temp = 40 regs -> declines 1024-thread
+        // Streaming (cap 36) to avoid spilling at 64 hw regs/thread, while fitting 512-thread (cap 80).
+        assert_eq!(welford_reduce.max_streaming_acc_and_temp_regs(8, 1), 40);
+        assert!(!ComposeHeldShape::fits_streaming_registers(
+            &hw,
+            1024,
+            8,
+            1,
+            &welford_reduce
+        ));
+        assert!(ComposeHeldShape::fits_streaming_registers(
+            &hw,
+            512,
+            8,
+            1,
+            &welford_reduce
+        ));
+
+        // HeldRow: bf16 D=4096 (512 lines, N=8), 256 units (cap 48) -> 16 held + 39 acc/temp = 55 > 48: declines.
+        assert!(
+            ComposeHeldShape::fit_for_spec(&hw, 512, 256, 256, 8, 1, 1, &welford_reduce).is_none()
+        );
+        // HeldRow: f32 D=4096 (1024 lines, N=4), 512 units (cap 32) -> 8 held + 19 acc/temp = 27 <= 32: fits.
+        assert!(
+            ComposeHeldShape::fit_for_spec(&hw, 1024, 512, 512, 4, 1, 1, &welford_reduce).is_some()
+        );
     }
 }

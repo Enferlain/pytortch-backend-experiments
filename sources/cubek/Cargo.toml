@@ -105,3 +105,10 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.cubecl-llvm]
 opt-level = 3
+
+# Build against the co-developed local CubeCL checkout in this repository.
+[patch."https://github.com/tracel-ai/cubecl"]
+cubecl = { path = "../cubecl/crates/cubecl" }
+cubecl-common = { path = "../cubecl/crates/cubecl-common" }
+cubecl-environment = { path = "../cubecl/crates/cubecl-environment" }
+cubecl-ir = { path = "../cubecl/crates/cubecl-ir" }

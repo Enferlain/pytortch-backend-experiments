@@ -13,7 +13,8 @@ use cubecl::prelude::LaunchArg;
 use cubecl::tile::launch::Decline;
 use cubecl::{CubeCount, CubeDim};
 use cubek_microkernel::compose::{
-    ComposeHeldShape, ComposeProgram, GroupReduce, cube_compose_shared_bytes_for_items,
+    ComposeHeldShape, ComposeProgram, GroupReduce, ReduceItemKind,
+    cube_compose_shared_bytes_for_items,
 };
 use cubek_std::Hardware;
 use cubek_std::microkernel::{
@@ -445,20 +446,52 @@ pub(crate) fn prepare_setting(
             });
         }
         for item in &barrier.items {
-            let Some(op) = item.scalar_operation() else {
-                return Err(Decline::Unserved {
-                    why: "composed reduction currently supports scalar reduction items only",
-                });
-            };
-            if item.input_arity != 1 || item.result_arity != 1 {
-                return Err(Decline::Unserved {
-                    why: "scalar reduction items require input_arity == 1 and result_arity == 1",
-                });
-            }
-            if op.carrier().carries_indices() || op.written_per_row() != 1 {
-                return Err(Decline::Unserved {
-                    why: "composed reduction currently supports single-value carriers only",
-                });
+            match item.kind {
+                ReduceItemKind::Scalar(op) => {
+                    if item.input_arity != 1
+                        || item.accumulator_state_arity != 1
+                        || item.result_arity != 1
+                    {
+                        return Err(Decline::Unserved {
+                            why: "scalar reduction items require input_arity == 1, accumulator_state_arity == 1, and result_arity == 1",
+                        });
+                    }
+                    if op.carrier().carries_indices() || op.written_per_row() != 1 {
+                        return Err(Decline::Unserved {
+                            why: "composed reduction currently supports single-value scalar carriers only",
+                        });
+                    }
+                }
+                ReduceItemKind::WelfordReduce => {
+                    if !problem.accumulator.is_float() {
+                        return Err(Decline::Unserved {
+                            why: "Welford composed reduction requires a floating-point accumulator",
+                        });
+                    }
+                    if item.input_arity != 1
+                        || item.accumulator_state_arity != 3
+                        || item.result_arity != 3
+                    {
+                        return Err(Decline::Unserved {
+                            why: "WelfordReduce requires input_arity == 1, accumulator_state_arity == 3, and result_arity == 3",
+                        });
+                    }
+                }
+                ReduceItemKind::WelfordCombine => {
+                    if !problem.accumulator.is_float() {
+                        return Err(Decline::Unserved {
+                            why: "Welford composed reduction requires a floating-point accumulator",
+                        });
+                    }
+                    if item.input_arity != 3
+                        || item.accumulator_state_arity != 3
+                        || item.result_arity != 3
+                    {
+                        return Err(Decline::Unserved {
+                            why: "WelfordCombine requires input_arity == 3, accumulator_state_arity == 3, and result_arity == 3",
+                        });
+                    }
+                }
             }
         }
     }
@@ -466,14 +499,13 @@ pub(crate) fn prepare_setting(
     let lane_count = problem.vector_size(hw);
     let lines_per_row = problem.lines_per_row(lane_count);
     let max_units = hw.properties.hardware.max_units_per_cube as usize;
-    let max_items = spec.max_items_per_barrier();
-    let total_outer_words = spec.total_outer_live_words;
-    let barrier_count = spec.barrier_count();
     let max_results = spec.max_result_arity();
     let max_bcast = spec.max_broadcast_words();
     let held_regs_per_elem = problem
         .retention
         .held_regs_per_elem(problem.storage_elem.size());
+    let acc_regs_per_lane =
+        u32::try_from(problem.accumulator.size().div_ceil(4).max(1)).unwrap_or(u32::MAX);
     let make_bp = |kind: ComposeBlueprintKind, mode: ComposeMode| ComposeBlueprint {
         kind,
         lane_count,
@@ -489,16 +521,15 @@ pub(crate) fn prepare_setting(
                     why: "units_per_cube exceeds device max_units_per_cube",
                 });
             }
-            let shape = ComposeHeldShape::fit_for_barriers(
+            let shape = ComposeHeldShape::fit_for_spec(
                 hw,
                 lines_per_row,
                 1,
                 units_per_cube,
                 lane_count,
                 held_regs_per_elem,
-                max_items,
-                total_outer_words,
-                barrier_count,
+                acc_regs_per_lane,
+                spec,
             )
             .ok_or(Decline::Unserved {
                 why: "row exceeds HeldRow per-unit line or register budget",
@@ -523,6 +554,17 @@ pub(crate) fn prepare_setting(
             if units_per_cube == 0 || units_per_cube > max_units {
                 return Err(Decline::Unserved {
                     why: "units_per_cube exceeds device max_units_per_cube",
+                });
+            }
+            if !ComposeHeldShape::fits_streaming_registers(
+                hw,
+                units_per_cube,
+                lane_count,
+                acc_regs_per_lane,
+                spec,
+            ) {
+                return Err(Decline::Unserved {
+                    why: "coupled streaming accumulators exceed per-unit register budget",
                 });
             }
             let cubes = rows.div_ceil(units_per_cube);
@@ -577,22 +619,32 @@ pub(crate) fn prepare_setting(
                 });
             }
             let mode = if setting.is_held() {
-                let shape = ComposeHeldShape::fit_for_barriers(
+                let shape = ComposeHeldShape::fit_for_spec(
                     hw,
                     lines_per_row,
                     units,
                     units * groups,
                     lane_count,
                     held_regs_per_elem,
-                    max_items,
-                    total_outer_words,
-                    barrier_count,
+                    acc_regs_per_lane,
+                    spec,
                 )
                 .ok_or(Decline::Unserved {
                     why: "row exceeds HeldRow per-unit line or register budget",
                 })?;
                 ComposeMode::Held(shape)
             } else {
+                if !ComposeHeldShape::fits_streaming_registers(
+                    hw,
+                    units * groups,
+                    lane_count,
+                    acc_regs_per_lane,
+                    spec,
+                ) {
+                    return Err(Decline::Unserved {
+                        why: "coupled streaming accumulators exceed per-unit register budget",
+                    });
+                }
                 ComposeMode::Streaming
             };
             let cubes = rows.div_ceil(groups);
@@ -624,22 +676,32 @@ pub(crate) fn prepare_setting(
                 });
             }
             let mode = if setting.is_held() {
-                let shape = ComposeHeldShape::fit_for_barriers(
+                let shape = ComposeHeldShape::fit_for_spec(
                     hw,
                     lines_per_row,
                     lanes,
                     lanes * planes_per_cube,
                     lane_count,
                     held_regs_per_elem,
-                    max_items,
-                    total_outer_words,
-                    barrier_count,
+                    acc_regs_per_lane,
+                    spec,
                 )
                 .ok_or(Decline::Unserved {
                     why: "row exceeds HeldRow per-unit line or register budget",
                 })?;
                 ComposeMode::Held(shape)
             } else {
+                if !ComposeHeldShape::fits_streaming_registers(
+                    hw,
+                    lanes * planes_per_cube,
+                    lane_count,
+                    acc_regs_per_lane,
+                    spec,
+                ) {
+                    return Err(Decline::Unserved {
+                        why: "coupled streaming accumulators exceed per-unit register budget",
+                    });
+                }
                 ComposeMode::Streaming
             };
             let cubes = rows.div_ceil(planes_per_cube);
@@ -680,22 +742,32 @@ pub(crate) fn prepare_setting(
                 });
             }
             let mode = if setting.is_held() {
-                let shape = ComposeHeldShape::fit_for_barriers(
+                let shape = ComposeHeldShape::fit_for_spec(
                     hw,
                     lines_per_row,
                     planes * lanes,
                     planes * lanes,
                     lane_count,
                     held_regs_per_elem,
-                    max_items,
-                    total_outer_words,
-                    barrier_count,
+                    acc_regs_per_lane,
+                    spec,
                 )
                 .ok_or(Decline::Unserved {
                     why: "row exceeds HeldRow per-unit line or register budget",
                 })?;
                 ComposeMode::Held(shape)
             } else {
+                if !ComposeHeldShape::fits_streaming_registers(
+                    hw,
+                    planes * lanes,
+                    lane_count,
+                    acc_regs_per_lane,
+                    spec,
+                ) {
+                    return Err(Decline::Unserved {
+                        why: "coupled streaming accumulators exceed per-unit register budget",
+                    });
+                }
                 ComposeMode::Streaming
             };
             let launch = LaunchSettings {
@@ -736,26 +808,42 @@ fn estimate_prepared(
     let write_bytes = rows_per_cube * row_elems * problem.retention.write_bytes_per_elem as u64;
     let run_bytes = (blueprint.lane_count() * problem.storage_elem.size()).max(1);
 
-    let max_items = problem.spec.max_items_per_barrier().max(1);
+    let acc_regs_per_lane =
+        u32::try_from(problem.accumulator.size().div_ceil(4).max(1)).unwrap_or(u32::MAX);
+    let extra_outer =
+        u32::try_from(problem.spec.total_outer_live_words.saturating_sub(2)).unwrap_or(u32::MAX);
     let work = match blueprint.mode() {
         ComposeMode::Held(shape) => {
+            let scalar_chains = if shape.lines_per_unit <= 3 {
+                1u32
+            } else if shape.lines_per_unit <= 7 {
+                2u32
+            } else {
+                4u32
+            };
             let mut uw = shape.unit_work_with_storage(
                 blueprint.lane_count(),
                 problem.live_bytes_per_elem(),
                 problem.storage_elem.size(),
             );
+            let extra = problem.spec.max_held_extra_acc_and_temp_regs(
+                blueprint.lane_count(),
+                scalar_chains,
+                acc_regs_per_lane,
+            );
             uw.registers = uw
                 .registers
-                .saturating_add((max_items.saturating_sub(1) * 4) as u32);
+                .saturating_add(extra)
+                .saturating_add(extra_outer);
             uw
         }
         ComposeMode::Streaming => UnitWork {
             instruction: ArithmeticInstruction::Vector,
-            registers: if max_items == 1 {
-                (blueprint.lane_count() * 2).max(4) as u32
-            } else {
-                (max_items * 4) as u32
-            },
+            registers: problem
+                .spec
+                .max_streaming_acc_and_temp_regs(blueprint.lane_count(), acc_regs_per_lane)
+                .saturating_add(extra_outer)
+                .max(4),
         },
     };
     let stages = (problem
