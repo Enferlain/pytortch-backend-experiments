@@ -25,14 +25,21 @@ LEGACY_FLOAT32_SUM_MIN = 2048
 # Reduction types the compiler has a combiner for, and the plans whose
 # arithmetic is specific to sum. Mirrors Combiner in native/src/reduction/combiner.rs.
 REDUCTION_TYPES = frozenset({"sum", "max", "min", "welford_reduce", "welford_combine"})
-# Scalar reduction ops admitted by the Inductor frontend (`admission.py`) and
-# shared schema-3 descriptor validator (`native/src/reduction/combiner.rs`) and
-# qualified for Milestone 2A composed reductions. (`sources/cubek` and
-# `composed.rs` also wire `Prod`/`Mean` at the ecosystem/bridge contract level
-# for future frontend admission; Inductor lowers `mean` to `sum / N`.)
+# Reduction ops structurally supported by `COMPOSED_REDUCE` (Inductor frontend
+# `admission.py` + shared schema-3 descriptor validator + CubeK compose).
+# (`sources/cubek` and `composed.rs` also wire `Prod`/`Mean` at the ecosystem/
+# bridge contract level for future frontend admission; Inductor lowers `mean`
+# to `sum / N`.)
 # Note: `admission.py` and `native/src/reduction/analysis.rs` currently enforce
 # a 1-to-4 reduction limit per schema-3 cooperative kernel.
-COMPOSED_REDUCTION_TYPES = frozenset({"sum", "max", "min"})
+COMPOSED_REDUCTION_TYPES = frozenset(
+    {"sum", "max", "min", "welford_reduce", "welford_combine"}
+)
+# Reduction ops qualified for default `COMPOSED_REDUCE` admission.
+# Milestone 2B Welford ops (`welford_reduce`, `welford_combine`) stay gated
+# behind experimental pinning until Section 4 dual-GPU qualification passes.
+COMPOSED_QUALIFIED_REDUCTION_TYPES = frozenset({"sum", "max", "min"})
+WELFORD_REDUCTION_TYPES = frozenset({"welford_reduce", "welford_combine"})
 EXACT_REDUCTION_TYPES = frozenset({"max", "min"})
 SUM_ONLY_STRATEGIES = frozenset(
     {
@@ -431,11 +438,12 @@ def fused_operand(semantic, layouts):
 
 
 def composed_reduce_reason(semantic, layouts, scalars=()):
-    """What Milestone 2A of the composed ecosystem reduce covers
-    (multi-reduction-compose): one or more float32-accumulated scalar
-    reductions (``sum``, ``max``, ``min``; 1 to 4 per schema-3 kernel under
-    ``admission.py`` and ``native/src/reduction/analysis.rs``) across one or
-    more independent or dependent barrier layers, with any combination of
+    """What the composed ecosystem reduce structurally covers (Milestones 2A/2B):
+    one or more float32-accumulated scalar (``sum``, ``max``, ``min``) or
+    coupled Welford (``welford_reduce``, ``welford_combine`` with
+    ``reduction_component`` projections) reductions (1 to 4 per schema-3 kernel
+    under ``admission.py`` and ``native/src/reduction/analysis.rs``) across one
+    or more independent or dependent barrier layers, with any combination of
     ``"reduction"``-scope and ``"outer"``-scope stores (including outer-only
     outputs), no masked/indirect/atomic/RNG effects, and an agreed contiguous
     full-domain layout across all full-domain loads and reduction-scope stores
@@ -460,30 +468,15 @@ def composed_operand(semantic, layouts, scalars=()):
     if effects.get("rng") or effects.get("mutation"):
         return refused("composed reduce: random numbers or mutation are not covered")
     ops = semantic.get("ops") or ()
-    # Refuse coupled Welford reductions with a specific Milestone 2B reason
-    # before generic op checks (real Inductor Welford graphs also carry
-    # `reduction_component` ops).
-    for op in ops:
-        if op.get("op") == "reduction" and op.get("reduction_type") in (
-            "welford_reduce",
-            "welford_combine",
-        ):
-            rt = op["reduction_type"]
-            return refused(
-                f"composed reduce: unsupported reduction {rt} "
-                "(coupled/Welford reductions are deferred to Milestone 2B)"
-            )
     for op in ops:
         name = op.get("op")
         if name in ("masked", "indirect", "atomic_add", "rand", "randn", "load_seed"):
             return refused(f"composed reduce: {name} is not covered")
-    reductions = [
-        op for op in ops if op.get("op") in ("reduction", "reduction_component")
-    ]
+    reductions = [op for op in ops if op.get("op") == "reduction"]
+    components = [op for op in ops if op.get("op") == "reduction_component"]
     if not reductions:
         return refused("composed reduce: kernel contains no reduction")
-    if any(op.get("op") == "reduction_component" for op in reductions):
-        return refused("composed reduce: coupled/Welford reductions are not covered")
+    reduction_by_id = {op.get("id"): op for op in reductions if "id" in op}
     for reduction in reductions:
         rtype = reduction.get("reduction_type")
         if rtype not in COMPOSED_REDUCTION_TYPES:
@@ -497,6 +490,31 @@ def composed_operand(semantic, layouts, scalars=()):
             return refused(
                 f"composed reduce: float32 accumulator required, found "
                 f"{reduction.get('accumulator_dtype')} for {rtype}"
+            )
+        expected_args = 3 if rtype == "welford_combine" else 1
+        actual_args = len(reduction.get("args") or ())
+        if actual_args != expected_args:
+            return refused(
+                f"composed reduce: {rtype} takes {expected_args} operand(s), got {actual_args}"
+            )
+    for comp in components:
+        args = comp.get("args") or ()
+        target = reduction_by_id.get(args[0]) if len(args) == 1 else None
+        if (
+            target is None
+            or target.get("reduction_type") not in WELFORD_REDUCTION_TYPES
+        ):
+            return refused(
+                "composed reduce: reduction_component requires a Welford reduction"
+            )
+        idx = comp.get("index")
+        if type(idx) is not int or idx not in (0, 1, 2):
+            return refused(
+                f"composed reduce: reduction_component index {idx!r} out of range (expected 0..3)"
+            )
+        if comp.get("dtype") not in BRIDGE_FLOATS:
+            return refused(
+                f"composed reduce: unsupported reduction_component dtype {comp.get('dtype')}"
             )
 
     def _index_uses_reduction(node):
@@ -625,7 +643,7 @@ def cubek_qualification_reason(plan, semantic, scalars):
     if plan.strategy == COMPOSED_REDUCE:
         if not reductions or any(
             r["op"] != "reduction"
-            or r.get("reduction_type") not in COMPOSED_REDUCTION_TYPES
+            or r.get("reduction_type") not in COMPOSED_QUALIFIED_REDUCTION_TYPES
             or r.get("dtype") != "float32"
             or r.get("accumulator_dtype") != "float32"
             for r in reductions

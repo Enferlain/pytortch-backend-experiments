@@ -479,7 +479,7 @@ def test_composed_named_rejections():
         assert composed_reduce_reason(rt_d, layouts) is None
         assert cubek_qualification_reason(plan, rt_d, ()) is None
 
-    for unsupported_rt in ("prod", "mean", "argmin"):
+    for unsupported_rt in ("prod", "mean", "argmax", "argmin"):
         bad_red = copy.deepcopy(desc)
         bad_red["ops"][1]["reduction_type"] = unsupported_rt
         assert f"{unsupported_rt} reduction" in composed_reduce_reason(bad_red, layouts)
@@ -487,9 +487,11 @@ def test_composed_named_rejections():
             cubek_qualification_reason(plan, bad_red, ()) == COMPOSED_UNQUALIFIED_REASON
         )
 
-    # Welford reduction & component
-    welf = copy.deepcopy(desc)
-    welf["ops"].insert(
+    # Coupled Welford reductions & reduction_component projections (Milestone 2B):
+    # structurally admitted when valid, gated by `cubek_qualification_reason`
+    # pending Section 4, while malformed projections/arities/integer dtypes are refused.
+    welf_bad_comp = copy.deepcopy(desc)
+    welf_bad_comp["ops"].insert(
         2,
         {
             "id": "wc",
@@ -500,11 +502,39 @@ def test_composed_named_rejections():
             "semantic_dtype": "float32",
         },
     )
-    assert "Welford" in composed_reduce_reason(welf, layouts)
+    assert "reduction_component requires a Welford reduction" in composed_reduce_reason(
+        welf_bad_comp, layouts
+    )
 
     welf_op = copy.deepcopy(desc)
     welf_op["ops"][1]["reduction_type"] = "welford_reduce"
-    assert "welford_reduce" in composed_reduce_reason(welf_op, layouts)
+    assert composed_reduce_reason(welf_op, layouts) is None
+    assert cubek_qualification_reason(plan, welf_op, ()) == COMPOSED_UNQUALIFIED_REASON
+
+    welf_bad_idx = copy.deepcopy(welf_op)
+    welf_bad_idx["ops"].insert(
+        2,
+        {
+            "id": "wc",
+            "op": "reduction_component",
+            "args": ["s"],
+            "index": 3,
+            "dtype": "float32",
+            "semantic_dtype": "float32",
+        },
+    )
+    assert "out of range" in composed_reduce_reason(welf_bad_idx, layouts)
+
+    welf_bad_arity = copy.deepcopy(desc)
+    welf_bad_arity["ops"][1]["reduction_type"] = "welford_combine"
+    assert "takes 3 operand(s), got 1" in composed_reduce_reason(
+        welf_bad_arity, layouts
+    )
+
+    welf_int = copy.deepcopy(welf_op)
+    welf_int["ops"][1]["dtype"] = "int32"
+    welf_int["ops"][1]["accumulator_dtype"] = "int32"
+    assert "unsupported reduction dtype" in composed_reduce_reason(welf_int, layouts)
 
     # Masked / indirect / RNG / mutation
     for op_name in ("masked", "indirect", "rand", "load_seed", "atomic_add"):
@@ -940,14 +970,25 @@ def test_milestone2a_fixtures_outer_only_dynamic_and_gated_admission():
             assert cubek_qualification_reason(plan, desc, ()) is None, (
                 f"qualified fixture {name} should be admitted by default after Section 4"
             )
+        elif fx["expected_admitted_m2b"]:
+            assert why is None, (
+                f"M2B Welford fixture {name} refused unexpectedly: {why}"
+            )
+            assert agreed is not None
+            assert agreed["reduction"]["strides"] == [1] or agreed["reduction"][
+                "dims"
+            ] == [1]
+            # Milestone 2B Welford fixtures stay gated pending Section 4 dual-GPU qualification.
+            assert (
+                cubek_qualification_reason(plan, desc, ())
+                == COMPOSED_UNQUALIFIED_REASON
+            ), f"M2B fixture {name} must remain gated before Section 4"
         else:
             assert agreed is None, f"negative fixture {name} should be refused"
             if name == "layernorm_bwd_k1_strided":
                 assert "non-contiguous reduction layout" in why
             elif name == "group_norm_masked_stage0":
-                assert "masked" in why or "welford_combine" in why
-            elif fx["expected_admitted_m2b"]:
-                assert "welford_reduce" in why or "welford_combine" in why, (name, why)
+                assert "masked" in why, f"expected masked refusal, got: {why}"
             else:
                 raise AssertionError(f"unexpected negative fixture {name}: {why}")
 
