@@ -238,6 +238,14 @@ impl BarrierSpec {
         self.items.iter().any(ReduceItemSpec::is_welford)
     }
 
+    /// Whether every coupled Welford item in this barrier is `WelfordReduce` (uniform per-lane
+    /// weight carried in a single scalar register instead of `N` vector lanes).
+    pub fn all_welford_are_reduce(&self) -> bool {
+        self.items
+            .iter()
+            .all(|it| !it.is_welford() || matches!(it.kind, ReduceItemKind::WelfordReduce))
+    }
+
     /// Starting offset into `reduced_inputs` for item `item_idx`.
     pub fn input_offset(&self, item_idx: usize) -> usize {
         self.items
@@ -293,17 +301,62 @@ impl BarrierSpec {
 
     /// Extra per-unit accumulator + working-temporary registers above a single scalar item in
     /// `HeldRow` mode. Preserves the exact Milestone 2A formula for scalar-only barriers.
+    ///
+    /// When `lines_per_unit == 1`, a coupled barrier performs only a single peeled load and folds
+    /// `reduce_lanes()` immediately with zero loop-carried `Welford<Acc, N>` state (only the
+    /// projected scalar results plus any extra `WelfordCombine` inputs beyond the held slot).
     pub fn held_extra_acc_and_temp_regs(
         &self,
         vector_width: usize,
         scalar_chains: u32,
         acc_regs_per_lane: u32,
+        lines_per_unit: usize,
     ) -> u32 {
         let acc_scale = acc_regs_per_lane.max(1);
         if self.is_all_scalar() {
             u32::try_from(self.items.len().saturating_sub(1))
                 .unwrap_or(u32::MAX)
                 .saturating_mul(scalar_chains)
+        } else if lines_per_unit <= 1 {
+            // Single-line peel: `Welford::single(x)` / `from_partial(...)` folds `reduce_lanes()`
+            // immediately without carrying `Welford<Acc, N>` across a loop.
+            let extra_results = u32::try_from(self.total_result_arity().saturating_sub(1))
+                .unwrap_or(u32::MAX)
+                .saturating_mul(acc_scale);
+            let combine_extra_inputs = if self.all_welford_are_reduce() {
+                0u32
+            } else {
+                u32::try_from(
+                    self.total_input_arity()
+                        .saturating_sub(1)
+                        .saturating_mul(vector_width.max(1)),
+                )
+                .unwrap_or(u32::MAX)
+                .saturating_mul(acc_scale)
+            };
+            extra_results.saturating_add(combine_extra_inputs)
+        } else if lines_per_unit == 2 && self.all_welford_are_reduce() {
+            // Two-line pairwise `Welford::combine(single(v0), single(v1))`: line 0 and line 1 are
+            // already in `held`, weights are compile-time constants (`1`/`2`), and `reduce_lanes()`
+            // runs immediately after the single combine with no loop-carried state or reload temp.
+            let lanes = if vector_width > 1 {
+                u32::try_from(vector_width).unwrap_or(u32::MAX)
+            } else {
+                scalar_chains
+            };
+            let acc_regs: u32 = self
+                .items
+                .iter()
+                .map(|it| {
+                    let item_regs = if it.is_welford() {
+                        lanes.saturating_mul(2)
+                    } else {
+                        lanes
+                    };
+                    item_regs.saturating_mul(acc_scale)
+                })
+                .fold(0u32, u32::saturating_add);
+            acc_regs.saturating_sub(scalar_chains)
         } else {
             let lanes = if vector_width > 1 {
                 u32::try_from(vector_width).unwrap_or(u32::MAX)
@@ -314,10 +367,17 @@ impl BarrierSpec {
                 .items
                 .iter()
                 .map(|it| {
-                    u32::try_from(it.accumulator_state_arity)
-                        .unwrap_or(u32::MAX)
-                        .saturating_mul(lanes)
-                        .saturating_mul(acc_scale)
+                    let item_regs =
+                        if vector_width > 1 && matches!(it.kind, ReduceItemKind::WelfordReduce) {
+                            // Uniform-weight `WelfordReduce` folds/CSEs per-lane weights across
+                            // vector lanes (`mean` + `m2` vectors + 1 shared weight scalar).
+                            lanes.saturating_mul(2).saturating_add(1)
+                        } else {
+                            u32::try_from(it.accumulator_state_arity)
+                                .unwrap_or(u32::MAX)
+                                .saturating_mul(lanes)
+                        };
+                    item_regs.saturating_mul(acc_scale)
                 })
                 .fold(0u32, u32::saturating_add);
             let temp_regs = self.coupled_working_temp_regs(vector_width, acc_scale);
@@ -342,14 +402,24 @@ impl BarrierSpec {
             } else {
                 4
             };
+            let all_reduce = self.all_welford_are_reduce();
             let acc_regs: u32 = self
                 .items
                 .iter()
                 .map(|it| {
-                    u32::try_from(it.accumulator_state_arity)
-                        .unwrap_or(u32::MAX)
-                        .saturating_mul(lanes)
-                        .saturating_mul(acc_scale)
+                    let item_regs = if vector_width > 1
+                        && all_reduce
+                        && matches!(it.kind, ReduceItemKind::WelfordReduce)
+                    {
+                        // Scalar-weight WelfordReduce streaming path (matches `ownership.rs`:
+                        // only used when `all_welford_are_reduce()`).
+                        lanes.saturating_mul(2).saturating_add(1)
+                    } else {
+                        u32::try_from(it.accumulator_state_arity)
+                            .unwrap_or(u32::MAX)
+                            .saturating_mul(lanes)
+                    };
+                    item_regs.saturating_mul(acc_scale)
                 })
                 .fold(0u32, u32::saturating_add);
             acc_regs.saturating_add(self.coupled_working_temp_regs(vector_width, acc_scale))
@@ -493,10 +563,18 @@ impl ComposeSpec {
         vector_width: usize,
         scalar_chains: u32,
         acc_regs_per_lane: u32,
+        lines_per_unit: usize,
     ) -> u32 {
         self.barriers
             .iter()
-            .map(|b| b.held_extra_acc_and_temp_regs(vector_width, scalar_chains, acc_regs_per_lane))
+            .map(|b| {
+                b.held_extra_acc_and_temp_regs(
+                    vector_width,
+                    scalar_chains,
+                    acc_regs_per_lane,
+                    lines_per_unit,
+                )
+            })
             .max()
             .unwrap_or(0)
     }

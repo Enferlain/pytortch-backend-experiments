@@ -448,9 +448,8 @@ def test_composed_admits_rmsnorm_and_non_normalization_while_fused_refuses():
 def test_composed_named_rejections():
     desc, layouts = _row_center()
 
-    # Multiple scalar reductions (e.g. parallel or dependent barriers) are now
-    # structurally admitted by `composed_operand`, while still gated in default
-    # admission by `cubek_qualification_reason`.
+    # Multiple scalar reductions (e.g. parallel or dependent barriers) are
+    # structurally admitted by `composed_operand` and qualified in default admission.
     multi = copy.deepcopy(desc)
     multi["ops"].insert(
         2,
@@ -488,8 +487,8 @@ def test_composed_named_rejections():
         )
 
     # Coupled Welford reductions & reduction_component projections (Milestone 2B):
-    # structurally admitted when valid, gated by `cubek_qualification_reason`
-    # pending Section 4, while malformed projections/arities/integer dtypes are refused.
+    # structurally admitted and qualified in default admission when valid, while
+    # malformed projections/arities/integer dtypes are refused.
     welf_bad_comp = copy.deepcopy(desc)
     welf_bad_comp["ops"].insert(
         2,
@@ -509,7 +508,7 @@ def test_composed_named_rejections():
     welf_op = copy.deepcopy(desc)
     welf_op["ops"][1]["reduction_type"] = "welford_reduce"
     assert composed_reduce_reason(welf_op, layouts) is None
-    assert cubek_qualification_reason(plan, welf_op, ()) == COMPOSED_UNQUALIFIED_REASON
+    assert cubek_qualification_reason(plan, welf_op, ()) is None
 
     welf_bad_idx = copy.deepcopy(welf_op)
     welf_bad_idx["ops"].insert(
@@ -549,8 +548,8 @@ def test_composed_named_rejections():
     assert "random numbers or mutation" in composed_reduce_reason(eff, layouts)
 
     # Outer-only reduction (0 reduction-scope stores) is structurally admitted
-    # on a contiguous full-domain load layout, while gated by qualification and
-    # refusing an outer-scope store whose index references `reduction`.
+    # and qualified on a contiguous full-domain load layout, while refusing an
+    # outer-scope store whose index references `reduction`.
     outer_only = copy.deepcopy(desc)
     outer_only["ops"][-1]["iteration_scope"] = "outer"
     assert "outer-scope store index references reduction" in composed_reduce_reason(
@@ -585,14 +584,35 @@ def test_composed_qualified_in_default_admission_and_supports_rule_and_holdout(
     # Milestone-1 single float32-accumulated sum composed reduction is qualified in default admission.
     assert cubek_qualification_reason(plan, desc, ()) is None
 
-    # Out-of-scope composed descriptors (e.g. non-float32 accumulator or coupled/index reduction) stay held out.
+    # Out-of-scope composed descriptors (e.g. non-float32 accumulator or index reduction) stay held out.
     non_f32 = copy.deepcopy(desc)
     non_f32["ops"][1]["accumulator_dtype"] = "float64"
     assert cubek_qualification_reason(plan, non_f32, ()) == COMPOSED_UNQUALIFIED_REASON
-    non_scalar = copy.deepcopy(desc)
-    non_scalar["ops"][1]["reduction_type"] = "welford_reduce"
+    index_red = copy.deepcopy(desc)
+    index_red["ops"][1]["reduction_type"] = "argmax"
     assert (
-        cubek_qualification_reason(plan, non_scalar, ()) == COMPOSED_UNQUALIFIED_REASON
+        cubek_qualification_reason(plan, index_red, ()) == COMPOSED_UNQUALIFIED_REASON
+    )
+    # Milestone 2B coupled Welford reduction with `reduction_component` is qualified in default admission.
+    welf_desc = copy.deepcopy(desc)
+    welf_desc["ops"][1]["reduction_type"] = "welford_reduce"
+    welf_desc["ops"].insert(
+        2,
+        {
+            "id": "wm",
+            "op": "reduction_component",
+            "args": ["s"],
+            "index": 0,
+            "dtype": "float32",
+            "semantic_dtype": "float32",
+        },
+    )
+    assert cubek_qualification_reason(plan, welf_desc, ()) is None
+    welf_bad_comp_dtype = copy.deepcopy(welf_desc)
+    welf_bad_comp_dtype["ops"][2]["dtype"] = "float64"
+    assert (
+        cubek_qualification_reason(plan, welf_bad_comp_dtype, ())
+        == COMPOSED_UNQUALIFIED_REASON
     )
 
     raw_entries = [
@@ -978,11 +998,10 @@ def test_milestone2a_fixtures_outer_only_dynamic_and_gated_admission():
             assert agreed["reduction"]["strides"] == [1] or agreed["reduction"][
                 "dims"
             ] == [1]
-            # Milestone 2B Welford fixtures stay gated pending Section 4 dual-GPU qualification.
-            assert (
-                cubek_qualification_reason(plan, desc, ())
-                == COMPOSED_UNQUALIFIED_REASON
-            ), f"M2B fixture {name} must remain gated before Section 4"
+            # Milestone 2B Welford fixtures are admitted directly in default admission after Section 4.
+            assert cubek_qualification_reason(plan, desc, ()) is None, (
+                f"M2B fixture {name} should be admitted by default after Section 4"
+            )
         else:
             assert agreed is None, f"negative fixture {name} should be refused"
             if name == "layernorm_bwd_k1_strided":

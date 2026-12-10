@@ -340,8 +340,12 @@ impl ComposeHeldShape {
         } else {
             4u32
         };
-        let extra_acc_and_temp =
-            spec.max_held_extra_acc_and_temp_regs(vector_width, scalar_chains, acc_regs_per_lane);
+        let extra_acc_and_temp = spec.max_held_extra_acc_and_temp_regs(
+            vector_width,
+            scalar_chains,
+            acc_regs_per_lane,
+            self.lines_per_unit,
+        );
         let extra_outer =
             u32::try_from(spec.total_outer_live_words.saturating_sub(2)).unwrap_or(u32::MAX);
         let total = held
@@ -578,37 +582,51 @@ mod tests {
             has_final_element_stage: false,
         };
 
-        // f32 (N=4, acc_regs_per_lane=1): WelfordReduce uses 3*4 = 12 state + 2*4 = 8 temp = 20 regs.
-        assert_eq!(welford_reduce.max_streaming_acc_and_temp_regs(4, 1), 20);
-        // f64 (N=2, acc_regs_per_lane=2): WelfordReduce uses 3*2*2 = 12 state + 2*2*2 = 8 temp = 20 regs.
-        assert_eq!(welford_reduce.max_streaming_acc_and_temp_regs(2, 2), 20);
+        // f32 (N=4, acc_regs_per_lane=1): scalar-weight WelfordReduce uses (2*4 + 1) = 9 state + 2*4 = 8 temp = 17 regs.
+        assert_eq!(welford_reduce.max_streaming_acc_and_temp_regs(4, 1), 17);
+        // f64 (N=2, acc_regs_per_lane=2): scalar-weight WelfordReduce uses (2*2 + 1)*2 = 10 state + 2*2*2 = 8 temp = 18 regs.
+        assert_eq!(welford_reduce.max_streaming_acc_and_temp_regs(2, 2), 18);
         // WelfordCombine uses 3*4 = 12 state + 4*4 = 16 temp = 28 regs (distinct from result_arity=3).
         assert_eq!(welford_combine.max_streaming_acc_and_temp_regs(4, 1), 28);
         assert_eq!(welford_combine.max_result_arity(), 3);
 
-        // bf16 (N=8): WelfordReduce uses 24 state + 16 temp = 40 regs -> declines 1024-thread
-        // Streaming (cap 36) to avoid spilling at 64 hw regs/thread, while fitting 512-thread (cap 80).
-        assert_eq!(welford_reduce.max_streaming_acc_and_temp_regs(8, 1), 40);
-        assert!(!ComposeHeldShape::fits_streaming_registers(
+        // bf16 (N=8): scalar-weight WelfordReduce uses (2*8 + 1) = 17 state + 16 temp = 33 regs <= 36 ->
+        // fits 1024-thread Streaming (planes=32, 8192 lanes on D=16384), while WelfordCombine (24+32=56)
+        // declines 1024-thread Streaming (cap 36) to avoid spills, fitting 512-thread (cap 80).
+        assert_eq!(welford_reduce.max_streaming_acc_and_temp_regs(8, 1), 33);
+        assert!(ComposeHeldShape::fits_streaming_registers(
             &hw,
             1024,
             8,
             1,
             &welford_reduce
         ));
+        assert!(!ComposeHeldShape::fits_streaming_registers(
+            &hw,
+            1024,
+            8,
+            1,
+            &welford_combine
+        ));
         assert!(ComposeHeldShape::fits_streaming_registers(
             &hw,
             512,
             8,
             1,
-            &welford_reduce
+            &welford_combine
         ));
 
-        // HeldRow: bf16 D=4096 (512 lines, N=8), 256 units (cap 48) -> 16 held + 39 acc/temp = 55 > 48: declines.
+        // HeldRow single-line peel (lines_per_unit == 1): bf16 D=4096 (512 lines, N=8), 512 units (cap 32)
+        // -> 8 held + 2 scalar extra = 10 <= 32: fits (no loop-carried Welford<Acc, 8> state)!
         assert!(
-            ComposeHeldShape::fit_for_spec(&hw, 512, 256, 256, 8, 1, 1, &welford_reduce).is_none()
+            ComposeHeldShape::fit_for_spec(&hw, 512, 512, 512, 8, 1, 1, &welford_reduce).is_some()
         );
-        // HeldRow: f32 D=4096 (1024 lines, N=4), 512 units (cap 32) -> 8 held + 19 acc/temp = 27 <= 32: fits.
+        // HeldRow multi-line (lines_per_unit == 4): bf16 D=8192 (1024 lines, N=8), 256 units (cap 48)
+        // -> 32 held + 31 = 63 > 48: declines!
+        assert!(
+            ComposeHeldShape::fit_for_spec(&hw, 1024, 256, 256, 8, 1, 1, &welford_reduce).is_none()
+        );
+        // HeldRow: f32 D=4096 (1024 lines, N=4), 512 units (cap 32) -> 8 held + 7 pairwise acc = 15 <= 32: fits.
         assert!(
             ComposeHeldShape::fit_for_spec(&hw, 1024, 512, 512, 4, 1, 1, &welford_reduce).is_some()
         );

@@ -830,6 +830,7 @@ fn estimate_prepared(
                 blueprint.lane_count(),
                 scalar_chains,
                 acc_regs_per_lane,
+                shape.lines_per_unit,
             );
             uw.registers = uw
                 .registers

@@ -401,10 +401,10 @@ def test_welford_reduce_constant_rows_singleton_nan_and_inf(cols):
                 m_out[r].item(),
                 q_out[r].item(),
             )
-        # ±inf rows: D == 1 is exact (±inf, 0.0, 1.0); D > 1 MUST have BOTH mean and m2 nonfinite.
+        # ±inf rows: D == 1 has exact (±inf, NaN, 1.0) matching PyTorch eager; D > 1 MUST have BOTH mean and m2 nonfinite.
         if cols == 1:
-            assert m_out[5].item() == float("inf") and q_out[5].item() == 0.0
-            assert m_out[6].item() == float("-inf") and q_out[6].item() == 0.0
+            assert m_out[5].item() == float("inf") and torch.isnan(q_out[5])
+            assert m_out[6].item() == float("-inf") and torch.isnan(q_out[6])
         else:
             for r in (5, 6):
                 assert not torch.isfinite(m_out[r]) and not torch.isfinite(q_out[r]), (
@@ -414,16 +414,14 @@ def test_welford_reduce_constant_rows_singleton_nan_and_inf(cols):
                     m_out[r].item(),
                     q_out[r].item(),
                 )
-        # All +inf row: D == 1 is exact (+inf, 0.0); D > 1 has nonfinite mean and nonfinite/zero m2.
+        # All +inf row: D == 1 is (+inf, NaN); D > 1 has BOTH mean and m2 nonfinite.
         if cols == 1:
-            assert m_out[7].item() == float("inf") and q_out[7].item() == 0.0, (
+            assert m_out[7].item() == float("inf") and torch.isnan(q_out[7]), (
                 cols,
                 cname,
             )
         else:
-            assert not torch.isfinite(m_out[7]) and (
-                q_out[7].item() == 0.0 or not torch.isfinite(q_out[7])
-            ), (
+            assert not torch.isfinite(m_out[7]) and not torch.isfinite(q_out[7]), (
                 cols,
                 cname,
                 m_out[7].item(),
@@ -854,8 +852,8 @@ def test_mixed_welford_plus_sum_and_unmasked_split_group_norm():
 
 
 # ---------------------------------------------------------------------------
-# 3. Live torch.compile Inductor tests:
-#    - Default gating vs experimental pinning before Section 4
+# 3. Live torch.compile Inductor tests (all exercising default M2B admission):
+#    - Default-admitted native_layer_norm (training mode, D=1280)
 #    - Mixed native masked-producer + ecosystem welford_combine end-to-end
 #      (GroupNorm 1x640x32x32 & var_mean 8x300000)
 #    - Dynamic AutotunedKernel HeldRow <-> Streaming & contiguous <-> strided
@@ -885,95 +883,74 @@ compiled_static = lambda fn: torch.compile(fn, backend=ci.compile_backend, dynam
 compiled_dynamic = lambda fn: torch.compile(fn, backend=ci.compile_backend, dynamic=True)
 
 
-def _enable_welford_qualification():
-    orig_qual = legality.cubek_qualification_reason
-    def _qual(plan, semantic, scalars):
-        if plan.strategy == COMPOSED_REDUCE:
-            reds = [op for op in semantic["ops"] if op["op"] == "reduction"]
-            if reds and all(
-                r.get("reduction_type") in legality.COMPOSED_REDUCTION_TYPES
-                and r.get("dtype") in legality.BRIDGE_FLOATS
-                and r.get("accumulator_dtype") == "float32"
-                for r in reds
-            ):
-                return None
-        return orig_qual(plan, semantic, scalars)
-    legality.cubek_qualification_reason = _qual
-    return orig_qual
-
-
 if case == "mixed_masked_producer_and_ecosystem_combine":
-    # Mixed split execution:
+    # Mixed split execution under default Milestone 2B admission:
     # - GroupNorm 1x640x32x32 (groups=32 -> 32x20480): Stage 0 is MASKED welford_combine
     #   (must be refused by composed_operand with 'masked' and execute on native path),
     #   while Stage 1 is UNMASKED contiguous welford_combine (executes on COMPOSED_REDUCE)!
     # - var_mean 8x300000: Stage 0 is MASKED welford_combine (native path),
     #   while Stage 1 is UNMASKED contiguous welford_combine (COMPOSED_REDUCE)!
-    orig_qual = _enable_welford_qualification()
-    try:
-        # Part 1: GroupNorm 1x640x32x32
-        torch.manual_seed(101)
-        x_gn = torch.randn(1, 640, 32, 32, device="cuda", dtype=torch.float32)
-        w_gn = torch.randn(640, device="cuda", dtype=torch.float32)
-        b_gn = torch.randn(640, device="cuda", dtype=torch.float32)
-        def gn_fn(x, w, b):
-            return F.group_norm(x, 32, w, b, 1e-5)
-        ref_gn = gn_fn(x_gn.double(), w_gn.double(), b_gn.double()).float()
-        c_gn = compiled_static(gn_fn)
-        got_gn = c_gn(x_gn, w_gn, b_gn)
-        torch.cuda.synchronize()
-        assert torch.allclose(got_gn, ref_gn, atol=1e-4, rtol=1e-4)
+    # Part 1: GroupNorm 1x640x32x32
+    torch.manual_seed(101)
+    x_gn = torch.randn(1, 640, 32, 32, device="cuda", dtype=torch.float32)
+    w_gn = torch.randn(640, device="cuda", dtype=torch.float32)
+    b_gn = torch.randn(640, device="cuda", dtype=torch.float32)
+    def gn_fn(x, w, b):
+        return F.group_norm(x, 32, w, b, 1e-5)
+    ref_gn = gn_fn(x_gn.double(), w_gn.double(), b_gn.double()).float()
+    c_gn = compiled_static(gn_fn)
+    got_gn = c_gn(x_gn, w_gn, b_gn)
+    torch.cuda.synchronize()
+    assert torch.allclose(got_gn, ref_gn, atol=1e-4, rtol=1e-4)
 
-        gn_masked = []
-        gn_comb = []
-        for ak, sem, lay in captured:
-            agreed, why = legality.composed_operand(sem, lay)
-            if why is not None and "masked" in why:
-                gn_masked.append((ak, why))
-            elif why is None and any(
-                op.get("op") == "reduction" and op.get("reduction_type") == "welford_combine"
-                for op in sem["ops"]
-            ):
-                gn_comb.append((ak, sem, lay))
-        assert gn_masked, "expected masked Stage 0 refused with 'masked'"
-        assert gn_comb, "expected unmasked Stage 1 welford_combine admitted to COMPOSED_REDUCE"
-        for ak, _ in gn_masked:
-            assert ak.last.plan.strategy != COMPOSED_REDUCE, ak.last.plan
-        for ak, _, _ in gn_comb:
-            assert ak.last.plan.strategy == COMPOSED_REDUCE, ak.last.plan
+    gn_masked = []
+    gn_comb = []
+    for ak, sem, lay in captured:
+        agreed, why = legality.composed_operand(sem, lay)
+        if why is not None and "masked" in why:
+            gn_masked.append((ak, why))
+        elif why is None and any(
+            op.get("op") == "reduction" and op.get("reduction_type") == "welford_combine"
+            for op in sem["ops"]
+        ):
+            gn_comb.append((ak, sem, lay))
+    assert gn_masked, "expected masked Stage 0 refused with 'masked'"
+    assert gn_comb, "expected unmasked Stage 1 welford_combine admitted to COMPOSED_REDUCE"
+    for ak, _ in gn_masked:
+        assert ak.last.plan.strategy != COMPOSED_REDUCE, ak.last.plan
+    for ak, _, _ in gn_comb:
+        assert ak.last.plan.strategy == COMPOSED_REDUCE, ak.last.plan
 
-        # Part 2: var_mean 8x300000 (masked Stage 0 on native + unmasked Stage 1 on COMPOSED_REDUCE)
-        captured.clear()
-        torch.manual_seed(202)
-        x_vm = torch.randn(8, 300000, device="cuda", dtype=torch.float32) + 3.0
-        def vm_fn(x):
-            return torch.var_mean(x, dim=-1, correction=0)
-        ref_v, ref_m = torch.var_mean(x_vm.double(), dim=-1, correction=0)
-        c_vm = compiled_static(vm_fn)
-        got_v, got_m = c_vm(x_vm)
-        torch.cuda.synchronize()
-        assert (got_m.double() - ref_m).abs().max().item() < 1e-4
-        assert (got_v.double() - ref_v).abs().max().item() < 1e-3
+    # Part 2: var_mean 8x300000 (masked Stage 0 on native + unmasked Stage 1 on COMPOSED_REDUCE)
+    captured.clear()
+    torch.manual_seed(202)
+    x_vm = torch.randn(8, 300000, device="cuda", dtype=torch.float32) + 3.0
+    def vm_fn(x):
+        return torch.var_mean(x, dim=-1, correction=0)
+    ref_v, ref_m = torch.var_mean(x_vm.double(), dim=-1, correction=0)
+    c_vm = compiled_static(vm_fn)
+    got_v, got_m = c_vm(x_vm)
+    torch.cuda.synchronize()
+    assert (got_m.double() - ref_m).abs().max().item() < 1e-4
+    assert (got_v.double() - ref_v).abs().max().item() < 1e-3
 
-        vm_masked = []
-        vm_comb = []
-        for ak, sem, lay in captured:
-            agreed, why = legality.composed_operand(sem, lay)
-            if why is not None and "masked" in why:
-                vm_masked.append((ak, why))
-            elif why is None and any(
-                op.get("op") == "reduction" and op.get("reduction_type") == "welford_combine"
-                for op in sem["ops"]
-            ):
-                vm_comb.append((ak, sem, lay))
-        assert vm_masked, "expected masked var_mean Stage 0 refused with 'masked'"
-        assert vm_comb, "expected unmasked var_mean Stage 1 welford_combine on COMPOSED_REDUCE"
-        for ak, _ in vm_masked:
-            assert ak.last.plan.strategy != COMPOSED_REDUCE, ak.last.plan
-        for ak, _, _ in vm_comb:
-            assert ak.last.plan.strategy == COMPOSED_REDUCE, ak.last.plan
-    finally:
-        legality.cubek_qualification_reason = orig_qual
+    vm_masked = []
+    vm_comb = []
+    for ak, sem, lay in captured:
+        agreed, why = legality.composed_operand(sem, lay)
+        if why is not None and "masked" in why:
+            vm_masked.append((ak, why))
+        elif why is None and any(
+            op.get("op") == "reduction" and op.get("reduction_type") == "welford_combine"
+            for op in sem["ops"]
+        ):
+            vm_comb.append((ak, sem, lay))
+    assert vm_masked, "expected masked var_mean Stage 0 refused with 'masked'"
+    assert vm_comb, "expected unmasked var_mean Stage 1 welford_combine on COMPOSED_REDUCE"
+    for ak, _ in vm_masked:
+        assert ak.last.plan.strategy != COMPOSED_REDUCE, ak.last.plan
+    for ak, _, _ in vm_comb:
+        assert ak.last.plan.strategy == COMPOSED_REDUCE, ak.last.plan
 
     print(json.dumps({
         "ok": True,
@@ -986,8 +963,8 @@ if case == "mixed_masked_producer_and_ecosystem_combine":
 
 
 if case == "dynamic_welford_transitions":
-    orig_qual = _enable_welford_qualification()
-    try:
+    # Runs directly under default Milestone 2B admission (no qualification override).
+    if True:
         # Part A: Dynamic torch.compile LayerNorm (training mode -> welford_reduce!)
         # crossing HeldRow (D=64) -> Streaming (D=32768) -> HeldRow (D=128) on ONE AutotunedKernel.
         def ln_fn(x):
@@ -1198,22 +1175,22 @@ if case == "dynamic_welford_transitions":
         assert torch.allclose(mb3, xb3.mean(-1), atol=1e-4, rtol=1e-4)
         ref_qb3 = ((xb3.double() - xb3.double().mean(-1, keepdim=True)) ** 2).sum(-1)
         assert (qb3.double() - ref_qb3).abs().max().item() < 1e-2
-    finally:
-        legality.cubek_qualification_reason = orig_qual
 
     print(json.dumps({"ok": True, "resolved": resolved_names}))
     sys.exit(0)
 
 
-if case == "default_gated_vs_pinned_layernorm_welford":
-    # Verify default admission keeps Welford gated before Section 4 (native path),
-    # while experimental pinning routes it cleanly through COMPOSED_REDUCE!
+if case == "default_admitted_layernorm_welford":
+    # Verify default admission routes native_layer_norm (training mode, D=1280)
+    # directly through COMPOSED_REDUCE without any experimental qualification override,
+    # and matches eager PyTorch output.
     w = torch.randn(1280, device="cuda", dtype=torch.float32)
     b = torch.randn(1280, device="cuda", dtype=torch.float32)
     x = torch.randn(64, 1280, device="cuda", dtype=torch.float32)
     def ln_fn(x, w, b):
         return torch.ops.aten.native_layer_norm.default(x, [1280], w, b, 1e-5)
 
+    y_ref, m_ref, r_ref = ln_fn(x, w, b)
     c_ln = compiled_static(ln_fn)
     y_def, m_def, r_def = c_ln(x, w, b)
     torch.cuda.synchronize()
@@ -1226,27 +1203,13 @@ if case == "default_gated_vs_pinned_layernorm_welford":
     assert welf_ks, "expected welford_reduce kernel"
     ak, sem, lay = welf_ks[-1]
     default_plan = ak.last.plan.strategy
-    assert default_plan != COMPOSED_REDUCE, (
-        f"Welford must remain gated in default admission before Section 4, got {default_plan}"
+    assert default_plan == COMPOSED_REDUCE, (
+        f"Welford must be admitted by default after Section 4, got {default_plan}"
     )
-
-    # Pin COMPOSED_REDUCE CUBEK_RULE via qualification override + cache clear
-    orig_qual = _enable_welford_qualification()
-    ak._legality.clear()
-    ak._local_keys.clear()
-    ak.selections.clear()
-    try:
-        y_pin, m_pin, r_pin = c_ln(x, w, b)
-        torch.cuda.synchronize()
-        pinned_plan = ak.last.plan.strategy
-    finally:
-        legality.cubek_qualification_reason = orig_qual
-
-    assert pinned_plan == COMPOSED_REDUCE, pinned_plan
-    assert torch.allclose(y_pin, y_def, atol=1e-4, rtol=1e-4)
-    assert torch.allclose(m_pin, m_def, atol=1e-4, rtol=1e-4)
-    assert torch.allclose(r_pin, r_def, atol=1e-4, rtol=1e-4)
-    print(json.dumps({"ok": True, "default_plan": default_plan, "pinned_plan": pinned_plan}))
+    assert torch.allclose(y_def, y_ref, atol=1e-4, rtol=1e-4)
+    assert torch.allclose(m_def, m_ref, atol=1e-4, rtol=1e-4)
+    assert torch.allclose(r_def, r_ref, atol=1e-4, rtol=1e-4)
+    print(json.dumps({"ok": True, "default_plan": default_plan, "candidate": ak.last.plan.candidate}))
     sys.exit(0)
 
 raise ValueError(f"unknown case {case}")
@@ -1277,7 +1240,7 @@ def _run_m2b_capture(case, tmp_path):
 @pytest.mark.parametrize(
     "case",
     [
-        "default_gated_vs_pinned_layernorm_welford",
+        "default_admitted_layernorm_welford",
         "mixed_masked_producer_and_ecosystem_combine",
         "dynamic_welford_transitions",
     ],

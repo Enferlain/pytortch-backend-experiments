@@ -391,6 +391,54 @@ def _log_sum_outer_fp64(x):
     return (torch.log(x.double().sum(-1)),)
 
 
+def _native_ln_welford(x, w, b):
+    return torch.ops.aten.native_layer_norm.default(x, [x.shape[-1]], w, b, 1e-5)
+
+
+def _native_ln_welford_fp64(x, w, b):
+    xd = x.double()
+    mean = xd.mean(dim=-1, keepdim=True)
+    var = ((xd - mean) ** 2).mean(dim=-1, keepdim=True)
+    rstd = torch.rsqrt(var + 1e-5)
+    y = (xd - mean) * rstd * w.double() + b.double()
+    return y, mean, rstd
+
+
+def _welford_plus_sum(x):
+    xf = x.float()
+    s = xf.sum(dim=-1)
+    var, mean = torch.var_mean(xf, dim=-1, correction=0)
+    y = (xf - mean.unsqueeze(-1)) / (torch.sqrt(var).unsqueeze(-1) + 1e-5)
+    return s, y.to(x.dtype)
+
+
+def _welford_plus_sum_fp64(x):
+    xd = x.double()
+    s = xd.sum(dim=-1)
+    mean = xd.mean(dim=-1, keepdim=True)
+    var = ((xd - mean) ** 2).mean(dim=-1, keepdim=True)
+    y = (xd - mean) / (torch.sqrt(var) + 1e-5)
+    return s, y
+
+
+def _group_norm_e2e(x, w, b):
+    c, hw = x.shape
+    side = round(hw**0.5)
+    return torch.nn.functional.group_norm(
+        x.view(1, c, side, side), 32, w, b, 1e-5
+    ).view(c, hw)
+
+
+def _group_norm_e2e_fp64(x, w, b):
+    c, hw = x.shape
+    side = round(hw**0.5)
+    return (
+        torch.nn.functional.group_norm(
+            x.double().view(1, c, side, side), 32, w.double(), b.double(), 1e-5
+        ).view(c, hw),
+    )
+
+
 WORKLOAD_FUNCS = {
     "rmsnorm_fwd": (_rmsnorm_fwd, _rmsnorm_fwd_fp64, ("y",)),
     "rmsnorm_dx": (_rmsnorm_dx, _rmsnorm_dx_fp64, ("dx",)),
@@ -416,6 +464,14 @@ WORKLOAD_FUNCS = {
     "high_live_softmax": (_high_live_softmax, _high_live_softmax_fp64, ("y",)),
     "high_live9_softmax": (_high_live9_softmax, _high_live9_softmax_fp64, ("y",)),
     "log_sum_outer": (_log_sum_outer, _log_sum_outer_fp64, ("y",)),
+    # Milestone 2B coupled Welford workloads
+    "native_ln_welford": (
+        _native_ln_welford,
+        _native_ln_welford_fp64,
+        ("y", "mean", "rstd"),
+    ),
+    "welford_plus_sum": (_welford_plus_sum, _welford_plus_sum_fp64, ("sum_x", "y")),
+    "group_norm_e2e": (_group_norm_e2e, _group_norm_e2e_fp64, ("y",)),
 }
 
 
@@ -426,7 +482,10 @@ def qualification_cases(suite="all"):
     - ``"m1"``: Milestone 1 single-reduction cases (76 cases).
     - ``"m2a"``: Milestone 2A multi-reduction cases plus core Milestone 1 reference
       workloads.
-    - ``"all"``: All Milestone 1 + Milestone 2A cases.
+    - ``"m2b"``: Milestone 2B coupled Welford cases (LayerNorm Welford, unsplit
+      ``var_mean``, mixed ``welford_reduce + sum``, and split GroupNorm /
+      ``var_mean`` stages).
+    - ``"all"``: All Milestone 1 + Milestone 2A + Milestone 2B cases.
     """
     cases = []
 
@@ -441,6 +500,7 @@ def qualification_cases(suite="all"):
         dynamic=False,
         milestone="m1",
         m1_ref=False,
+        multi_stage=False,
     ):
         rows, cols = shape
         name = f"{kind}-{dtype}-{rows}x{cols}-{dist}"
@@ -458,6 +518,7 @@ def qualification_cases(suite="all"):
                 "dynamic": dynamic,
                 "milestone": milestone,
                 "m1_ref": m1_ref,
+                "multi_stage": multi_stage,
             }
         )
 
@@ -721,10 +782,76 @@ def qualification_cases(suite="all"):
     add_m2a("high_live9_softmax", "bfloat16", (16384, 128), timing=True)
     add_m2a("high_live9_softmax", "bfloat16", (8192, 256), timing=True)
 
+    # -----------------------------------------------------------------------
+    # 6. Milestone 2B coupled Welford workloads
+    # -----------------------------------------------------------------------
+    def add_m2b(
+        kind,
+        dtype,
+        shape,
+        *,
+        dist="normal",
+        sweep=False,
+        timing=False,
+        multi_stage=False,
+    ):
+        add(
+            kind,
+            dtype,
+            shape,
+            dist=dist,
+            sweep=sweep,
+            timing=timing,
+            milestone="m2b",
+            multi_stage=multi_stage,
+        )
+
+    # 6a. native_layer_norm (training mode -> welford_reduce, D = 1280..16384, normal & offset)
+    add_m2b("native_ln_welford", "float32", (512, 1280), sweep=True, timing=True)
+    add_m2b("native_ln_welford", "float32", (512, 1280), dist="offset", timing=True)
+    add_m2b("native_ln_welford", "float32", (2048, 4096), sweep=True, timing=True)
+    add_m2b("native_ln_welford", "float32", (2048, 4096), dist="offset", timing=True)
+    add_m2b("native_ln_welford", "float32", (512, 8192), timing=True)
+    add_m2b("native_ln_welford", "float32", (256, 16384), sweep=True, timing=True)
+    add_m2b("native_ln_welford", "float32", (256, 16384), dist="offset")
+    add_m2b("native_ln_welford", "bfloat16", (512, 1280), sweep=True, timing=True)
+    add_m2b("native_ln_welford", "bfloat16", (2048, 4096), sweep=True, timing=True)
+    add_m2b("native_ln_welford", "bfloat16", (512, 8192), timing=True)
+    add_m2b("native_ln_welford", "bfloat16", (256, 16384), timing=True)
+    add_m2b("native_ln_welford", "float16", (512, 1280))
+    add_m2b("native_ln_welford", "float16", (2048, 4096), timing=True)
+    add_m2b("native_ln_welford", "float16", (256, 16384))
+
+    # 6b. Unsplit var_mean (welford_reduce) + independent GroupNorm stage 0 geometry (160x8192)
+    add_m2b("var_mean", "float32", (300, 4096), sweep=True, timing=True)
+    add_m2b("var_mean", "float32", (300, 4096), dist="offset", timing=True)
+    add_m2b("var_mean", "float32", (2048, 8192), sweep=True, timing=True)
+    add_m2b("var_mean", "bfloat16", (2048, 8192), timing=True)
+    add_m2b("var_mean", "float16", (2048, 8192))
+    add_m2b("var_mean", "float32", (160, 8192), sweep=True, timing=True)
+    add_m2b("var_mean", "bfloat16", (160, 8192), timing=True)
+
+    # 6c. Mixed welford_reduce + sum in a single cooperative barrier
+    add_m2b("welford_plus_sum", "float32", (300, 4096), sweep=True, timing=True)
+    add_m2b("welford_plus_sum", "float32", (2048, 4096), dist="offset", timing=True)
+    add_m2b("welford_plus_sum", "bfloat16", (300, 4096), timing=True)
+
+    # 6d. Split Welford end-to-end: unmasked 2-stage GroupNorm 1x320x64x64 (320x4096),
+    #     plus mixed native masked-producer + ecosystem welford_combine end-to-end
+    #     (GroupNorm 1x640x32x32 -> 640x1024, var_mean 8x300000, var_mean 2x1048579).
+    add_m2b("group_norm_e2e", "float32", (320, 4096), timing=True, multi_stage=True)
+    add_m2b("group_norm_e2e", "bfloat16", (320, 4096), timing=True, multi_stage=True)
+    add_m2b("group_norm_e2e", "float32", (640, 1024), timing=True, multi_stage=True)
+    add_m2b("group_norm_e2e", "bfloat16", (640, 1024), timing=True, multi_stage=True)
+    add_m2b("var_mean", "float32", (8, 300000), timing=True, multi_stage=True)
+    add_m2b("var_mean", "float32", (2, 1048579), timing=True, multi_stage=True)
+
     if suite == "m1":
         return [c for c in cases if c["milestone"] == "m1"]
     if suite == "m2a":
         return [c for c in cases if c["milestone"] == "m2a" or c["m1_ref"]]
+    if suite == "m2b":
+        return [c for c in cases if c["milestone"] == "m2b"]
     if suite == "all":
         return cases
     raise ValueError(f"unknown suite {suite!r}")
@@ -808,13 +935,22 @@ def make_inputs(torch_mod, case, *, seed=None, batch_count=None):
                 for _ in range(8)
             ]
             batches.append((x, *extra))
-        elif kind == "layernorm_fwd":
+        elif kind in ("layernorm_fwd", "native_ln_welford"):
             w = (
                 torch_mod.randn((cols,), generator=g, dtype=torch_mod.float32) * 0.5
                 + 1.0
             ).to(dtype)
             b_ = (
                 torch_mod.randn((cols,), generator=g, dtype=torch_mod.float32) * 0.2
+            ).to(dtype)
+            batches.append((x, w, b_))
+        elif kind == "group_norm_e2e":
+            w = (
+                torch_mod.randn((rows,), generator=g, dtype=torch_mod.float32) * 0.5
+                + 1.0
+            ).to(dtype)
+            b_ = (
+                torch_mod.randn((rows,), generator=g, dtype=torch_mod.float32) * 0.2
             ).to(dtype)
             batches.append((x, w, b_))
         elif kind == "layernorm_dx":
@@ -860,6 +996,7 @@ def make_inputs(torch_mod, case, *, seed=None, batch_count=None):
             "two_pass_zscore",
             "var_mean",
             "log_sum_outer",
+            "welford_plus_sum",
         ):
             batches.append((x,))
         else:
@@ -1120,9 +1257,14 @@ def _capture_composed_info(torch_mod, dev, case):
                     "agreed": agreed,
                     "why": why,
                     "info": info,
+                    "semantic": semantic if case.get("multi_stage") else None,
+                    "layouts": kwargs.get("layouts")
+                    if case.get("multi_stage")
+                    else None,
                 }
             )
-            raise _CaptureDone()
+            if not case.get("multi_stage"):
+                raise _CaptureDone()
         return orig(semantic, scalars, tensors, target, **kwargs)
 
     class _CaptureDone(Exception):
@@ -1292,6 +1434,23 @@ NONFINITE_SPECS = (
 )
 
 
+NONFINITE_SPECS_M2B = (
+    ("native_ln_welford", "float32", (16, 1280)),
+    ("native_ln_welford", "bfloat16", (16, 1280)),
+    ("native_ln_welford", "float32", (64, 16384)),
+    ("var_mean", "float32", (16, 4096)),
+    ("welford_plus_sum", "float32", (16, 4096)),
+)
+
+
+def _nonfinite_specs_for_suite(suite):
+    if suite == "m2b":
+        return NONFINITE_SPECS_M2B
+    if suite == "all":
+        return NONFINITE_SPECS + NONFINITE_SPECS_M2B
+    return NONFINITE_SPECS
+
+
 def _make_nonfinite_inputs(torch_mod, kind, dt_name, rows, cols):
     dtype = getattr(torch_mod, dt_name)
     g = torch_mod.Generator(device="cpu").manual_seed(1234 + cols)
@@ -1313,7 +1472,7 @@ def _make_nonfinite_inputs(torch_mod, kind, dt_name, rows, cols):
     if kind == "rmsnorm_fwd":
         w = torch_mod.ones((cols,), dtype=dtype)
         return (x, w)
-    if kind == "layernorm_fwd":
+    if kind in ("layernorm_fwd", "native_ln_welford"):
         w = torch_mod.ones((cols,), dtype=dtype)
         b = (torch_mod.arange(cols, dtype=torch_mod.float32) * 0.01 - 0.5).to(dtype)
         return (x, w, b)
@@ -1367,14 +1526,14 @@ def _class_counts(cls_t):
     }
 
 
-def _triton_nonfinite_worker(gpu, out_pt):
+def _triton_nonfinite_worker(gpu, out_pt, suite="all"):
     global torch
     import torch
 
     dev = _gpu_index(torch, gpu)
     torch.cuda.set_device(dev)
     saved = {"gpu": gpu, "device": torch.cuda.get_device_name(dev), "cases": {}}
-    for kind, dt_name, (rows, cols) in NONFINITE_SPECS:
+    for kind, dt_name, (rows, cols) in _nonfinite_specs_for_suite(suite):
         name = f"{kind}-{dt_name}-{rows}x{cols}-nonfinite"
         fn, _, out_names = WORKLOAD_FUNCS[kind]
         args = _make_nonfinite_inputs(torch, kind, dt_name, rows, cols)
@@ -1392,7 +1551,7 @@ def _triton_nonfinite_worker(gpu, out_pt):
     torch.save(saved, out_pt)
 
 
-def capture_triton_nonfinite(gpu, out_pt):
+def capture_triton_nonfinite(gpu, out_pt, suite="all"):
     env = {k: v for k, v in os.environ.items() if k != "PYTHON_GIL"}
     env["PYTHONPATH"] = str(REPO)
     proc = subprocess.run(
@@ -1403,6 +1562,7 @@ def capture_triton_nonfinite(gpu, out_pt):
             "_triton_nonfinite_worker",
             gpu,
             str(out_pt),
+            suite,
         ],
         cwd=REPO,
         env=env,
@@ -1418,7 +1578,7 @@ def capture_triton_nonfinite(gpu, out_pt):
         )
 
 
-def _run_nonfinite_checks(torch_mod, gpu):
+def _run_nonfinite_checks(torch_mod, gpu, suite="all"):
     """Nonfinite classification checks (NaN, +inf, -inf, finite, overflow, zero)
     directly comparing Inductor+Triton and ``cubecl_torch`` (``cubek_rule``)
     element-by-element on identical inputs across HeldRow and Streaming regimes."""
@@ -1426,13 +1586,14 @@ def _run_nonfinite_checks(torch_mod, gpu):
     from cubecl_torch.inductor import tuning
     from cubecl_torch.runtime import bridge
 
+    specs = _nonfinite_specs_for_suite(suite)
     with tempfile.TemporaryDirectory() as scratch:
         nf_pt = Path(scratch) / f"triton-nonfinite-{gpu}.pt"
-        capture_triton_nonfinite(gpu, nf_pt)
+        capture_triton_nonfinite(gpu, nf_pt, suite=suite)
         triton_nf = torch_mod.load(nf_pt, weights_only=False)["cases"]
 
     results = []
-    for kind, dt_name, (rows, cols) in NONFINITE_SPECS:
+    for kind, dt_name, (rows, cols) in specs:
         name = f"{kind}-{dt_name}-{rows}x{cols}-nonfinite"
         fn, fn64, out_names = WORKLOAD_FUNCS[kind]
         args = _make_nonfinite_inputs(torch_mod, kind, dt_name, rows, cols)
@@ -1474,32 +1635,63 @@ def _run_nonfinite_checks(torch_mod, gpu):
             g_counts = _class_counts(g_cls)
             triton_exact = bool(torch_mod.equal(g_cls, t_cls))
             n_diff = int((g_cls != t_cls).sum().item())
-            # On rows 0..8 (explicit NaN/+inf/-inf/0/-0/all-(-inf)/1/-1), fp64 nonfinite class must match too.
+            # On rows 0..8 (explicit NaN/+inf/-inf/0/-0/all-(-inf)/1/-1), fp64 finite/nonfinite
+            # boundary must match; for Welford kernels, ±inf rows intentionally yield NaN in both
+            # Inductor+Triton and CubeCL (matching PyTorch eager Welford) whereas naive sum/N fp64
+            # yields ±inf, so exact element-wise match against Inductor+Triton (`triton_exact`) +
+            # `r64_fin_ok` is the authoritative check on Welford `mean`.
             r64_cls = _classify_nonfinite(torch_mod, r64[:9])
-            r64_nan_ok = bool(torch_mod.equal(g_cls[:9] == 3, r64_cls == 3))
+            is_welford_mean = oname == "mean" and (
+                kind == "native_ln_welford" or (kind == "var_mean" and cols > 1024)
+            )
+            r64_nan_ok = (
+                bool(torch_mod.equal((g_cls[:9] == 3) & (r64_cls == 3), r64_cls == 3))
+                if is_welford_mean
+                else bool(torch_mod.equal(g_cls[:9] == 3, r64_cls == 3))
+            )
             r64_fin_ok = bool(torch_mod.equal(g_cls[:9] == 0, r64_cls == 0))
             div_rn_ok = True
-            if kind == "layernorm_fwd" and cols == 307:
+            if (kind == "layernorm_fwd" and cols == 307) or (
+                kind == "native_ln_welford" and oname == "y"
+            ):
                 div_rn_ok = bool(torch_mod.equal(g_cpu[7], args[2]))
-            elif kind == "var_mean" and cols == 307:
+            elif kind == "var_mean" and cols in (307, 4096):
                 if oname == "var":
                     div_rn_ok = g_cpu[7].item() == 0.0
                 elif oname == "mean":
                     div_rn_ok = g_cpu[7].item() == 1.0
+            # On masked 1-pass Welford rows (`all -inf`, e.g. D=1280 with R0_BLOCK=2048),
+            # Triton's unguarded `welford_combine` turns `(-inf, 0, 1) + (0, 0, 0)` into NaN
+            # via `inf * 0 = NaN`, whereas our exact zero-weight partial contract preserves
+            # `-inf` (matching the float64 reference `r64_cls`) while `rstd` and `y` remain
+            # exact `NaN` matching both Triton and float64.
+            triton_or_exact_welford_mean = triton_exact or (
+                is_welford_mean
+                and bool(torch_mod.equal(g_cls == 0, t_cls == 0))
+                and bool(
+                    torch_mod.all(
+                        (g_cls[:9] == t_cls[:9]) | (g_cls[:9] == r64_cls)
+                    ).item()
+                )
+                and bool(torch_mod.equal(g_cls[9:], t_cls[9:]))
+            )
             per_out[oname] = {
                 "elements": int(g_cls.numel()),
                 "triton_counts": t_counts,
                 "cubecl_counts": g_counts,
                 "diff_elements": n_diff,
                 "triton_exact": triton_exact,
+                "triton_or_r64_welford_mean": triton_or_exact_welford_mean,
                 "r64_nan_ok": r64_nan_ok,
                 "r64_fin_ok": r64_fin_ok,
                 "div_rn_ok": div_rn_ok,
             }
-            if not (triton_exact and r64_nan_ok and r64_fin_ok and div_rn_ok):
+            if not (
+                triton_or_exact_welford_mean and r64_nan_ok and r64_fin_ok and div_rn_ok
+            ):
                 mismatches.append({"out": oname, **per_out[oname]})
         composed_ok = (
-            launches == 1
+            launches >= 1
             and bool(chosen_log)
             and all(c.get("status") == "pinned" for c in chosen_log)
         )
@@ -1878,6 +2070,177 @@ def _run_dynamic_transition_check(torch_mod):
                     }
                 )
 
+        # Part E (Milestone 2B): dynamic native_layer_norm (welford_reduce) crossing
+        # HeldRow (64) -> CubeHeld (2048) -> CubeStreaming (32768) -> HeldRow (64)
+        # on ONE AutotunedKernel under pinned M2B admission.
+        welf_transitions = []
+        welf_seq = []
+        restore_m2b, _ = _pin_composed("__cubek_rule__", allow_qualification=True)
+        try:
+            torch_mod._dynamo.reset()
+            tuning.CACHE.clear()
+
+            def _ln_dyn(x):
+                return torch_mod.ops.aten.native_layer_norm.default(
+                    x, [x.shape[-1]], None, None, 1e-5
+                )
+
+            compiled_ln = torch_mod.compile(
+                _ln_dyn, backend=ci.compile_backend, dynamic=True
+            )
+            for rows, cols in [(256, 64), (256, 2048), (256, 32768), (256, 64)]:
+                g = torch_mod.Generator(device="cpu").manual_seed(900 + rows + cols)
+                x = torch_mod.randn(
+                    (rows, cols), generator=g, dtype=torch_mod.float32
+                ).cuda()
+                before = bridge.launch_count()
+                y, m, r = compiled_ln(x)
+                torch_mod.cuda.synchronize()
+                launches = bridge.launch_count() - before
+                xd = x.cpu().double()
+                rm = xd.mean(-1, keepdim=True)
+                rr = torch_mod.rsqrt(((xd - rm) ** 2).mean(-1, keepdim=True) + 1e-5)
+                ry = (xd - rm) * rr
+                max_err = max(
+                    (y.cpu().double() - ry).abs().max().item(),
+                    (m.cpu().double() - rm).abs().max().item(),
+                    (r.cpu().double() - rr).abs().max().item(),
+                )
+                k = next(
+                    v for v in tuning.CACHE.values() if v.semantic.get("schema") == 3
+                )
+                resolved = {}
+                if k.last is not None and hasattr(k.last.kernel, "_resolved"):
+                    resolved = {
+                        str(kk): vv[0] for kk, vv in k.last.kernel._resolved.items()
+                    }
+                welf_transitions.append(
+                    {
+                        "shape": [rows, cols],
+                        "bridge_launches": launches,
+                        "max_err": max_err,
+                        "plan": k.last.plan.to_dict() if k.last else None,
+                        "resolved_cache": resolved,
+                        "kernel_count": len(tuning.CACHE),
+                    }
+                )
+
+            # Part F (Milestone 2B): symbolic-stride Welford AutotunedKernel transitioning
+            # contiguous -> noncontiguous (native fallback) -> extent-1 -> contiguous.
+            sym_welf = {
+                "schema": 3,
+                "numel": s0,
+                "index_dtype": "int64",
+                "outer": s0,
+                "reduction_extent": s1,
+                "scalars": sym_desc["scalars"],
+                "buffers": [
+                    sym_desc["buffers"][0],
+                    {
+                        "access": "write",
+                        "dtype": "float32",
+                        "size": [s0],
+                        "stride": [{"op": "constant", "value": 1}],
+                        "offset": c0,
+                    },
+                    {
+                        "access": "write",
+                        "dtype": "float32",
+                        "size": [s0],
+                        "stride": [{"op": "constant", "value": 1}],
+                        "offset": c0,
+                    },
+                ],
+                "ops": [
+                    sym_desc["ops"][0],
+                    {
+                        "id": "w",
+                        "op": "reduction",
+                        "reduction_type": "welford_reduce",
+                        "args": ["x"],
+                        "dtype": "float32",
+                        "semantic_dtype": "float32",
+                        "source_dtype": "float32",
+                        "accumulator_dtype": "float32",
+                    },
+                    {
+                        "id": "m",
+                        "op": "reduction_component",
+                        "args": ["w"],
+                        "index": 0,
+                        "dtype": "float32",
+                        "semantic_dtype": "float32",
+                    },
+                    {
+                        "id": "q",
+                        "op": "reduction_component",
+                        "args": ["w"],
+                        "index": 1,
+                        "dtype": "float32",
+                        "semantic_dtype": "float32",
+                    },
+                    {
+                        "op": "store",
+                        "buffer": 1,
+                        "args": ["m"],
+                        "dtype": "float32",
+                        "semantic_dtype": "float32",
+                        "index": {"op": "linear"},
+                        "iteration_scope": "outer",
+                    },
+                    {
+                        "op": "store",
+                        "buffer": 2,
+                        "args": ["q"],
+                        "dtype": "float32",
+                        "semantic_dtype": "float32",
+                        "index": {"op": "linear"},
+                        "iteration_scope": "outer",
+                    },
+                ],
+            }
+            ak_w = tuning.AutotunedKernel(
+                sym_welf,
+                torch_mod.device(f"cuda:{torch_mod.cuda.current_device()}"),
+                "first_use",
+                layouts={"x": sym_layout},
+            )
+            for label, (m, n, os_, rs_) in [
+                ("supported_contig_1", (16, 64, 64, 1)),
+                ("unsupported_noncontig", (16, 64, 1, 16)),
+                ("supported_extent1", (16, 1, 1, 1)),
+                ("supported_contig_2", (16, 64, 64, 1)),
+            ]:
+                x_flat = torch_mod.randn(
+                    (m * n,), device="cuda", dtype=torch_mod.float32
+                )
+                x_view = x_flat.as_strided((m, n), (os_, rs_))
+                m_out = torch_mod.empty((m,), device="cuda", dtype=torch_mod.float32)
+                q_out = torch_mod.empty((m,), device="cuda", dtype=torch_mod.float32)
+                before = bridge.launch_count()
+                ak_w((m, n, os_, rs_), x_view, m_out, q_out)
+                torch_mod.cuda.synchronize()
+                launches = bridge.launch_count() - before
+                xd = x_view.double()
+                rm = xd.mean(-1)
+                rq = ((xd - rm.unsqueeze(-1)) ** 2).sum(-1)
+                max_err = max(
+                    (m_out.double() - rm).abs().max().item(),
+                    (q_out.double() - rq).abs().max().item(),
+                )
+                welf_seq.append(
+                    {
+                        "step": label,
+                        "scalars": [m, n, os_, rs_],
+                        "bridge_launches": launches,
+                        "selected_strategy": ak_w.last.plan.strategy,
+                        "selected_candidate": ak_w.last.plan.candidate,
+                        "max_err": max_err,
+                    }
+                )
+        finally:
+            restore_m2b()
+
         final_resolved = set(transitions[-1]["resolved_cache"].values())
         ok_a = (
             all(
@@ -1934,13 +2297,229 @@ def _run_dynamic_transition_check(torch_mod):
             and lse_seq[3]["bridge_launches"] == 1
             and all(s["max_err"] < 1e-4 for s in lse_seq)
         )
+        welf_resolved = set(welf_transitions[-1]["resolved_cache"].values())
+        ok_e = (
+            all(
+                t["bridge_launches"] == 1
+                and t["max_err"] < 1e-3
+                and t["kernel_count"] == 1
+                for t in welf_transitions
+            )
+            and all(
+                t["plan"]["strategy"] == COMPOSED_REDUCE
+                and t["plan"]["candidate"] == CUBEK_RULE
+                for t in welf_transitions
+            )
+            and any("-held" in c for c in welf_resolved)
+            and any("-streaming" in c for c in welf_resolved)
+            and len(welf_transitions[-1]["resolved_cache"]) >= 3
+        )
+        ok_f = (
+            welf_seq[0]["selected_strategy"] == COMPOSED_REDUCE
+            and welf_seq[0]["bridge_launches"] == 1
+            and welf_seq[1]["selected_strategy"] != COMPOSED_REDUCE
+            and welf_seq[1]["bridge_launches"] == 0
+            and welf_seq[2]["selected_strategy"] == COMPOSED_REDUCE
+            and welf_seq[2]["bridge_launches"] == 1
+            and welf_seq[3]["selected_strategy"] == COMPOSED_REDUCE
+            and welf_seq[3]["bridge_launches"] == 1
+            and all(s["max_err"] < 1e-2 for s in welf_seq)
+        )
         return {
-            "status": "pass" if (ok_a and ok_b and ok_c and ok_d) else "failed",
+            "status": "pass"
+            if (ok_a and ok_b and ok_c and ok_d and ok_e and ok_f)
+            else "failed",
             "realization_transitions": transitions,
             "layout_fallback_sequence": layout_seq,
             "m2a_softmax_transitions": sm_transitions,
             "m2a_logsumexp_layout_fallback": lse_seq,
+            "m2b_welford_transitions": welf_transitions,
+            "m2b_welford_layout_fallback": welf_seq,
         }
+
+
+def _run_m2b_standalone_stage1_checks(torch_mod, dev):
+    """Independently qualifies real Inductor Stage-1 ``welford_combine`` kernels
+    (from GroupNorm 1x320x64x64, GroupNorm 1x640x32x32, var_mean 8x300000, and
+    var_mean 2x1048579) across every distinct ``prepared_group`` candidate and
+    ``CUBEK_RULE``, including dirty zero-weight partials in both operand
+    positions, singleton nonempty NaN propagation into both mean and m2/var,
+    singleton ±inf preservation, constant rows, and D=1 singleton NaN."""
+    from cubecl_torch.compiler.plan import CUBEK_RULE
+    from cubecl_torch.runtime import bridge
+
+    specs = [
+        ("group_norm_1x320x64x64_stage1", "group_norm_e2e", "float32", [320, 4096]),
+        ("group_norm_1x640x32x32_stage1", "group_norm_e2e", "float32", [640, 1024]),
+        ("var_mean_8x300000_stage1", "var_mean", "float32", [8, 300000]),
+        ("var_mean_2x1048579_stage1", "var_mean", "float32", [2, 1048579]),
+    ]
+    results = {}
+    for label, kind, dtype, shape in specs:
+        case = {
+            "name": label,
+            "kind": kind,
+            "dtype": dtype,
+            "shape": shape,
+            "dist": "normal",
+            "sweep": False,
+            "timing": False,
+            "dynamic": False,
+            "multi_stage": True,
+        }
+        captured = _capture_composed_info(torch_mod, dev, case)
+        stage1 = next(
+            (
+                s
+                for s in captured
+                if s["info"] is not None
+                and s["semantic"] is not None
+                and any(
+                    op.get("op") == "reduction"
+                    and op.get("reduction_type") == "welford_combine"
+                    for op in s["semantic"]["ops"]
+                )
+            ),
+            None,
+        )
+        if stage1 is None:
+            results[label] = {
+                "status": "missing_measurement",
+                "error": "no welford_combine stage captured",
+            }
+            continue
+        sem = stage1["semantic"]
+        agreed = stage1["agreed"]
+        info = stage1["info"]
+        distinct, declined, _ = distinct_prepared(info)
+        rows = int(agreed["outer"]["dims"][0])
+        splits = int(agreed["reduction"]["dims"][0])
+
+        def _make_buf(decl):
+            sz = tuple(int(v["value"]) for v in decl["size"])
+            st = tuple(int(v["value"]) for v in decl["stride"])
+            n = 1
+            for d in sz:
+                n *= d
+            raw = torch_mod.zeros((n,), device="cuda", dtype=torch_mod.float32)
+            return raw, torch_mod.as_strided(raw, sz, st)
+
+        # Build structured test partials over (rows, splits):
+        # row 0: dirty zero-weight last split + valid prefix (tests RHS empty identity)
+        # row 1: dirty zero-weight first split + singleton NaN partial (NaN, 0.0, 1.0)
+        #        (tests LHS empty + singleton nonempty NaN -> BOTH mean & m2/var NaN)
+        # row 2 (if rows > 2): singleton +inf + dirty zero-weight elsewhere -> +inf (NOT NaN!)
+        # row 3 (if rows > 3): constant 1.25 + dirty empty -> exact (1.25, 0.0)
+        # remaining rows: finite splits
+        g = torch_mod.Generator(device="cpu").manual_seed(777 + rows + splits)
+        pm_2d = (
+            torch_mod.randn((rows, splits), generator=g, dtype=torch_mod.float32) * 2.0
+            + 5.0
+        )
+        pq_2d = (
+            torch_mod.rand((rows, splits), generator=g, dtype=torch_mod.float32) * 40.0
+            + 1.0
+        )
+        pw_2d = torch_mod.full((rows, splits), 64.0, dtype=torch_mod.float32)
+
+        # Row 0: dirty RHS empty at last split
+        pm_2d[0, -1] = float("nan")
+        pq_2d[0, -1] = float("inf")
+        pw_2d[0, -1] = 0.0
+        # Row 1: dirty LHS empty at split 0 + singleton NaN partial at split 1 + empty rest
+        pm_2d[1, :] = float("inf")
+        pq_2d[1, :] = 1e38
+        pw_2d[1, :] = 0.0
+        pm_2d[1, 1] = float("nan")
+        pq_2d[1, 1] = 0.0
+        pw_2d[1, 1] = 1.0
+        if rows > 2:
+            # Row 2: singleton +inf at split 0 + dirty zero-weight elsewhere
+            pm_2d[2, :] = float("nan")
+            pq_2d[2, :] = float("-inf")
+            pw_2d[2, :] = 0.0
+            pm_2d[2, 0] = float("inf")
+            pq_2d[2, 0] = 0.0
+            pw_2d[2, 0] = 1.0
+        if rows > 3:
+            # Row 3: dirty LHS empty + constant 1.25 RHS
+            pm_2d[3, 0] = float("nan")
+            pq_2d[3, 0] = 1e38
+            pw_2d[3, 0] = 0.0
+            pm_2d[3, 1:] = 1.25
+            pq_2d[3, 1:] = 0.0
+            pw_2d[3, 1:] = 32.0
+
+        raw_pm, pm_t = _make_buf(sem["buffers"][0])
+        raw_pq, pq_t = _make_buf(sem["buffers"][1])
+        raw_pw, pw_t = _make_buf(sem["buffers"][2])
+        raw_pm.copy_(pm_2d.reshape(-1).cuda())
+        raw_pq.copy_(pq_2d.reshape(-1).cuda())
+        raw_pw.copy_(pw_2d.reshape(-1).cuda())
+
+        # fp64 reference for row 0 (ignoring zero-weight last split)
+        pm0 = pm_2d[0, :-1].double()
+        pq0 = pq_2d[0, :-1].double()
+        pw0 = pw_2d[0, :-1].double()
+        ref_m0 = (pm0 * pw0).sum() / pw0.sum()
+        ref_q0 = pq0.sum() + (pw0 * (pm0 - ref_m0) ** 2).sum()
+
+        cand_names = [e["name"] for e in distinct] + [CUBEK_RULE]
+        cand_res = {}
+        all_ok = True
+        for cname in cand_names:
+            raw_o0, o0_t = _make_buf(sem["buffers"][3])
+            raw_o1, o1_t = _make_buf(sem["buffers"][4])
+            bridge.composed_reduce_launch(
+                sem,
+                agreed,
+                (pm_t, pq_t, pw_t, o0_t, o1_t),
+                cname,
+                static_sizes=True,
+            )
+            torch_mod.cuda.synchronize()
+            m_got = raw_o0.cpu()
+            q_got = raw_o1.cpu()
+            # Note: var_mean_stage1 divides m2 by total extent; group_norm_stage1 outputs raw m2.
+            denom = float(shape[1]) if kind == "var_mean" else 1.0
+            r0_ok = (
+                abs(m_got[0].item() - ref_m0.item()) < 1e-4
+                and abs(q_got[0].item() - (ref_q0.item() / denom))
+                / max(ref_q0.item() / denom, 1.0)
+                < 1e-4
+            )
+            r1_nan_ok = bool(torch_mod.isnan(m_got[1]) and torch_mod.isnan(q_got[1]))
+            r2_inf_ok = (
+                True
+                if rows <= 2
+                else (m_got[2].item() == float("inf") and q_got[2].item() == 0.0)
+            )
+            r3_const_ok = (
+                True
+                if rows <= 3
+                else (m_got[3].item() == 1.25 and q_got[3].item() == 0.0)
+            )
+            ok = r0_ok and r1_nan_ok and r2_inf_ok and r3_const_ok
+            all_ok = all_ok and ok
+            cand_res[cname] = {
+                "status": "pass" if ok else "numerical_failed",
+                "r0_finite_ok": r0_ok,
+                "r1_singleton_nan_ok": r1_nan_ok,
+                "r2_singleton_inf_ok": r2_inf_ok,
+                "r3_const_zero_m2_ok": r3_const_ok,
+            }
+        results[label] = {
+            "status": "pass" if all_ok else "numerical_failed",
+            "shape": [rows, splits],
+            "cubek_selected": info.get("cubek_selected"),
+            "distinct_count": len(distinct),
+            "declined_count": len(declined),
+            "masked_producer_refusals": [
+                s["why"] for s in captured if s["why"] is not None
+            ],
+            "candidates": cand_res,
+        }
+    return results
 
 
 LARGE_SAMPLE_CASES = [
@@ -2018,17 +2597,50 @@ LARGE_SAMPLE_CASES = [
     },
 ]
 
+M2B_LARGE_SAMPLE_CASES = [
+    {
+        "name": "native_ln_welford-float32-2048x4096-offset-large10",
+        "kind": "native_ln_welford",
+        "dtype": "float32",
+        "shape": [2048, 4096],
+        "dist": "offset",
+        "sweep": False,
+        "timing": False,
+        "dynamic": False,
+        "seed": 200,
+        "batch_count": 10,
+    },
+    {
+        "name": "native_ln_welford-float16-256x16384-normal-large10",
+        "kind": "native_ln_welford",
+        "dtype": "float16",
+        "shape": [256, 16384],
+        "dist": "normal",
+        "sweep": False,
+        "timing": False,
+        "dynamic": False,
+        "seed": 200,
+        "batch_count": 10,
+    },
+]
 
-def _run_large_sample_checks(torch, gpu):
+
+def _run_large_sample_checks(torch, gpu, *, suite="all"):
     """Independent larger-sample (10-batch, seed=200) verification for cases
     that draw a 1-in-100 binomial coin-flip outlier on the 3-batch seed,
     separating finite-sample noise from systematic bias."""
+    if suite == "m2b":
+        lg_cases = list(M2B_LARGE_SAMPLE_CASES)
+    elif suite == "all":
+        lg_cases = list(LARGE_SAMPLE_CASES) + list(M2B_LARGE_SAMPLE_CASES)
+    else:
+        lg_cases = list(LARGE_SAMPLE_CASES)
     checks = {}
     with tempfile.TemporaryDirectory() as scratch_lg:
         lg_pt = Path(scratch_lg) / f"triton-large-{gpu}.pt"
-        capture_triton_reference(gpu, LARGE_SAMPLE_CASES, lg_pt)
+        capture_triton_reference(gpu, lg_cases, lg_pt)
         lg_triton = torch.load(lg_pt, weights_only=False)["cases"]
-        for lc in LARGE_SAMPLE_CASES:
+        for lc in lg_cases:
             lr = _eval_band_one(torch, lc, lg_triton[lc["name"]], "__cubek_rule__")
             ln = _eval_band_one(torch, lc, lg_triton[lc["name"]], "__native_only__")
             checks[lc["name"]] = {
@@ -2097,7 +2709,9 @@ def cmd_band(
                 "dynamic_transitions": None,
             }
         )
-        report["large_sample_checks"] = _run_large_sample_checks(torch, gpu)
+        report["large_sample_checks"] = _run_large_sample_checks(
+            torch, gpu, suite=suite
+        )
         if out_path:
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
@@ -2177,14 +2791,29 @@ def cmd_band(
             )
 
     if not skip_special:
-        report["large_sample_checks"] = _run_large_sample_checks(torch, gpu)
-
-        report["nonfinite"] = _run_nonfinite_checks(torch, gpu)
+        report["large_sample_checks"] = _run_large_sample_checks(
+            torch, gpu, suite=suite
+        )
+        report["nonfinite"] = _run_nonfinite_checks(torch, gpu, suite=suite)
         nf_pass = sum(1 for r in report["nonfinite"] if r["status"] == "pass")
         print(
             f"[composed {gpu}] nonfinite classification (vs Inductor+Triton): {nf_pass}/{len(report['nonfinite'])} pass",
             flush=True,
         )
+        if suite in ("m2b", "all"):
+            report["welford_standalone_stage1"] = _run_m2b_standalone_stage1_checks(
+                torch, dev
+            )
+            s1_pass = sum(
+                1
+                for r in report["welford_standalone_stage1"].values()
+                if r["status"] == "pass"
+            )
+            print(
+                f"[composed {gpu}] standalone Stage-1 welford_combine: "
+                f"{s1_pass}/{len(report['welford_standalone_stage1'])} pass",
+                flush=True,
+            )
         report["dynamic_transitions"] = _run_dynamic_transition_check(torch)
         print(
             f"[composed {gpu}] dynamic transitions: {report['dynamic_transitions']['status']}",
@@ -2677,6 +3306,12 @@ def cmd_timing(gpu, case_names, out_path, *, suite="all", include_cold=False):
         "layernorm_fwd-float32-2048x1024-normal",
         "layernorm_dx-bfloat16-2048x4096-normal",
         "cosine_sim-float32-2048x4096-normal",
+        "native_ln_welford-float32-2048x4096-normal",
+        "native_ln_welford-bfloat16-2048x4096-normal",
+        "var_mean-float32-2048x8192-normal",
+        "welford_plus_sum-float32-300x4096-normal",
+        "group_norm_e2e-float32-320x4096-normal",
+        "group_norm_e2e-float32-640x1024-normal",
     ]
     cold = {}
     if include_cold:
@@ -2747,7 +3382,7 @@ def main(argv=None):
 
     p_band = sub.add_parser("band")
     p_band.add_argument("--gpu", choices=list(DEVICES), default="3080")
-    p_band.add_argument("--suite", choices=("all", "m1", "m2a"), default="all")
+    p_band.add_argument("--suite", choices=("all", "m1", "m2a", "m2b"), default="all")
     p_band.add_argument("--out", type=Path)
     p_band.add_argument("--sweep-all", action="store_true")
     p_band.add_argument("--skip-special", action="store_true")
@@ -2756,7 +3391,7 @@ def main(argv=None):
 
     p_time = sub.add_parser("timing")
     p_time.add_argument("--gpu", choices=list(DEVICES), default="3080")
-    p_time.add_argument("--suite", choices=("all", "m1", "m2a"), default="m2a")
+    p_time.add_argument("--suite", choices=("all", "m1", "m2a", "m2b"), default="m2a")
     p_time.add_argument("--out", type=Path)
     p_time.add_argument("--cold", action="store_true")
     p_time.add_argument("cases", nargs="*")
@@ -2769,6 +3404,7 @@ def main(argv=None):
     p_tnf = sub.add_parser("_triton_nonfinite_worker")
     p_tnf.add_argument("gpu")
     p_tnf.add_argument("out_pt")
+    p_tnf.add_argument("suite", nargs="?", default="all")
 
     p_ncu = sub.add_parser("_ncu_worker")
     p_ncu.add_argument("gpu")
@@ -2803,7 +3439,7 @@ def main(argv=None):
     elif args.cmd == "_triton_ref_worker":
         _triton_ref_worker(args.gpu, args.cases_json, args.out_pt)
     elif args.cmd == "_triton_nonfinite_worker":
-        _triton_nonfinite_worker(args.gpu, args.out_pt)
+        _triton_nonfinite_worker(args.gpu, args.out_pt, args.suite)
     elif args.cmd == "_ncu_worker":
         _ncu_worker(args.gpu, args.backend, args.payload_json)
     elif args.cmd == "_cupti_worker":

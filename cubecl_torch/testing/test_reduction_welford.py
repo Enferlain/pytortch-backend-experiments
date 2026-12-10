@@ -677,8 +677,11 @@ def test_vector_chain_plan_reproduces_triton(tmp_path):
     (no row won or lost)."""
     code = """
 from cubecl_torch.compiler.plan import PhysicalCandidate
-from cubecl_torch.inductor import tuning
+from cubecl_torch.inductor import legality, tuning
 from cubecl_torch.testing import welford_band
+# Exercise the legacy native 8-wide vector-chain plan directly (Milestone 2B
+# coupled Welford CubeK composed reductions otherwise supersede LayerNorm).
+legality.cubek_candidates = lambda *a, **k: ([], [])
 plan = PhysicalCandidate("independent_planes", (32, 4, 1), 8,
     outputs_per_workgroup=4, plane_width=32, private_accumulators=8)
 select = tuning.AutotunedKernel.select

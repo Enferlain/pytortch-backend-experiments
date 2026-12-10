@@ -1,0 +1,6240 @@
+{
+  "gpu": "3090",
+  "device": "NVIDIA GeForce RTX 3090",
+  "cases": {
+    "native_ln_welford-float32-512x1280-normal": {
+      "case": {
+        "name": "native_ln_welford-float32-512x1280-normal",
+        "kind": "native_ln_welford",
+        "dtype": "float32",
+        "shape": [
+          512,
+          1280
+        ],
+        "dist": "normal",
+        "sweep": true,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": false
+      },
+      "cubek_selected": "cube-held planes=8",
+      "ncu_triton": {
+        "status": "ok",
+        "kernel_only_us": 10.24,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 10.24,
+            "grid": 256,
+            "block": 512,
+            "regs": 34,
+            "smem_static": 0,
+            "smem_dynamic": 384,
+            "dram_pct": 47.4,
+            "warps_pct": 79.5,
+            "gld_sectors": 245760,
+            "gld_reqs": 15360,
+            "gld_spr": 16.0,
+            "gst_sectors": 82432,
+            "gst_reqs": 5632,
+            "gst_spr": 14.64,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": []
+      },
+      "ncu_cubek_rule": {
+        "status": "ok",
+        "kernel_only_us": 12.224,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 12.224,
+            "grid": 512,
+            "block": 256,
+            "regs": 40,
+            "smem_static": 0,
+            "smem_dynamic": 104,
+            "dram_pct": 45.0,
+            "warps_pct": 88.9,
+            "gld_sectors": 245760,
+            "gld_reqs": 15360,
+            "gld_spr": 16.0,
+            "gst_sectors": 82944,
+            "gst_reqs": 6144,
+            "gst_spr": 13.5,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 1,
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=8",
+            "admitted_candidate": "cube-held planes=8",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 4,
+            "cube_count": [
+              512,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              8,
+              1
+            ],
+            "cubek_selected": "cube-held planes=8"
+          }
+        ]
+      },
+      "ncu_native_only": {
+        "status": "ok",
+        "kernel_only_us": 9.664,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 9.664,
+            "grid": 512,
+            "block": 256,
+            "regs": 30,
+            "smem_static": 0,
+            "smem_dynamic": 96,
+            "dram_pct": 42.3,
+            "warps_pct": 87.1,
+            "gld_sectors": 327680,
+            "gld_reqs": 20480,
+            "gld_spr": 16.0,
+            "gst_sectors": 82944,
+            "gst_reqs": 6144,
+            "gst_spr": 13.5,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared",
+              "independent_planes",
+              "independent_planes"
+            ]
+          }
+        ]
+      },
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 1517.5,
+        "complete_device_us": 8.299,
+        "cupti_kernel_us": 8.299,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 135.25,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_red_fused_native_layer_norm_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 1691.5,
+        "complete_device_us": 10.162,
+        "cupti_kernel_us": 10.162,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 475.9,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_4_1356426b"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=8",
+            "admitted_candidate": "cube-held planes=8",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 4,
+            "cube_count": [
+              512,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              8,
+              1
+            ],
+            "cubek_selected": "cube-held planes=8"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 1141.3,
+        "complete_device_us": 8.274,
+        "cupti_kernel_us": 8.274,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 428.09,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_74da40e2630b1dde"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared",
+              "independent_planes",
+              "independent_planes"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": 1.194,
+      "native_ratio_vs_triton": 0.944
+    },
+    "native_ln_welford-float32-512x1280-offset": {
+      "case": {
+        "name": "native_ln_welford-float32-512x1280-offset",
+        "kind": "native_ln_welford",
+        "dtype": "float32",
+        "shape": [
+          512,
+          1280
+        ],
+        "dist": "offset",
+        "sweep": false,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": false
+      },
+      "cubek_selected": "cube-held planes=8",
+      "ncu_triton": {
+        "status": "ok",
+        "kernel_only_us": 10.624,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 10.624,
+            "grid": 256,
+            "block": 512,
+            "regs": 34,
+            "smem_static": 0,
+            "smem_dynamic": 384,
+            "dram_pct": 42.9,
+            "warps_pct": 79.1,
+            "gld_sectors": 245760,
+            "gld_reqs": 15360,
+            "gld_spr": 16.0,
+            "gst_sectors": 82432,
+            "gst_reqs": 5632,
+            "gst_spr": 14.64,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": []
+      },
+      "ncu_cubek_rule": {
+        "status": "ok",
+        "kernel_only_us": 12.032,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 12.032,
+            "grid": 512,
+            "block": 256,
+            "regs": 40,
+            "smem_static": 0,
+            "smem_dynamic": 104,
+            "dram_pct": 35.3,
+            "warps_pct": 89.0,
+            "gld_sectors": 245760,
+            "gld_reqs": 15360,
+            "gld_spr": 16.0,
+            "gst_sectors": 82944,
+            "gst_reqs": 6144,
+            "gst_spr": 13.5,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 1,
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=8",
+            "admitted_candidate": "cube-held planes=8",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 4,
+            "cube_count": [
+              512,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              8,
+              1
+            ],
+            "cubek_selected": "cube-held planes=8"
+          }
+        ]
+      },
+      "ncu_native_only": {
+        "status": "ok",
+        "kernel_only_us": 10.336,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 10.336,
+            "grid": 512,
+            "block": 256,
+            "regs": 30,
+            "smem_static": 0,
+            "smem_dynamic": 96,
+            "dram_pct": 46.0,
+            "warps_pct": 87.1,
+            "gld_sectors": 327680,
+            "gld_reqs": 20480,
+            "gld_spr": 16.0,
+            "gst_sectors": 82944,
+            "gst_reqs": 6144,
+            "gst_spr": 13.5,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared",
+              "independent_planes",
+              "independent_planes"
+            ]
+          }
+        ]
+      },
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 71.6,
+        "complete_device_us": 8.08,
+        "cupti_kernel_us": 8.08,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 138.21,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_red_fused_native_layer_norm_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 259.0,
+        "complete_device_us": 9.858,
+        "cupti_kernel_us": 9.858,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 461.2,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_4_1356426b"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=8",
+            "admitted_candidate": "cube-held planes=8",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 4,
+            "cube_count": [
+              512,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              8,
+              1
+            ],
+            "cubek_selected": "cube-held planes=8"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 277.3,
+        "complete_device_us": 31.429,
+        "cupti_kernel_us": 31.429,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 408.72,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_74da40e2630b1dde"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared",
+              "independent_planes",
+              "independent_planes"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": 1.133,
+      "native_ratio_vs_triton": 0.973
+    },
+    "native_ln_welford-float32-2048x4096-normal": {
+      "case": {
+        "name": "native_ln_welford-float32-2048x4096-normal",
+        "kind": "native_ln_welford",
+        "dtype": "float32",
+        "shape": [
+          2048,
+          4096
+        ],
+        "dist": "normal",
+        "sweep": true,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": false
+      },
+      "cubek_selected": "cube-held planes=16",
+      "ncu_triton": {
+        "status": "ok",
+        "kernel_only_us": 87.424,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 87.424,
+            "grid": 2048,
+            "block": 512,
+            "regs": 40,
+            "smem_static": 0,
+            "smem_dynamic": 192,
+            "dram_pct": 84.5,
+            "warps_pct": 83.8,
+            "gld_sectors": 4194304,
+            "gld_reqs": 262144,
+            "gld_spr": 16.0,
+            "gst_sectors": 1052672,
+            "gst_reqs": 69632,
+            "gst_spr": 15.12,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": []
+      },
+      "ncu_cubek_rule": {
+        "status": "ok",
+        "kernel_only_us": 85.76,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 85.76,
+            "grid": 2048,
+            "block": 512,
+            "regs": 40,
+            "smem_static": 0,
+            "smem_dynamic": 200,
+            "dram_pct": 87.6,
+            "warps_pct": 87.3,
+            "gld_sectors": 3145728,
+            "gld_reqs": 196608,
+            "gld_spr": 16.0,
+            "gst_sectors": 1052672,
+            "gst_reqs": 69632,
+            "gst_spr": 15.12,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 1,
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 4,
+            "cube_count": [
+              2048,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "ncu_native_only": {
+        "status": "ok",
+        "kernel_only_us": 86.88,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 86.88,
+            "grid": 2048,
+            "block": 512,
+            "regs": 35,
+            "smem_static": 0,
+            "smem_dynamic": 192,
+            "dram_pct": 86.3,
+            "warps_pct": 79.7,
+            "gld_sectors": 4194304,
+            "gld_reqs": 262144,
+            "gld_spr": 16.0,
+            "gst_sectors": 1052672,
+            "gst_reqs": 69632,
+            "gst_spr": 15.12,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 753.8,
+        "complete_device_us": 144.955,
+        "cupti_kernel_us": 144.955,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 116.66,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_red_fused_native_layer_norm_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 367.8,
+        "complete_device_us": 2361.89,
+        "cupti_kernel_us": 2361.89,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 453.02,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_4_c2966412"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 4,
+            "cube_count": [
+              2048,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 733.6,
+        "complete_device_us": 224.239,
+        "cupti_kernel_us": 224.239,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 420.66,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_2bdcca295aac0ec9"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": 0.981,
+      "native_ratio_vs_triton": 0.994
+    },
+    "native_ln_welford-float32-2048x4096-offset": {
+      "case": {
+        "name": "native_ln_welford-float32-2048x4096-offset",
+        "kind": "native_ln_welford",
+        "dtype": "float32",
+        "shape": [
+          2048,
+          4096
+        ],
+        "dist": "offset",
+        "sweep": false,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": false
+      },
+      "cubek_selected": "cube-held planes=16",
+      "ncu_triton": {
+        "status": "ok",
+        "kernel_only_us": 101.664,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 101.664,
+            "grid": 2048,
+            "block": 512,
+            "regs": 40,
+            "smem_static": 0,
+            "smem_dynamic": 192,
+            "dram_pct": 75.8,
+            "warps_pct": 81.8,
+            "gld_sectors": 4194304,
+            "gld_reqs": 262144,
+            "gld_spr": 16.0,
+            "gst_sectors": 1052672,
+            "gst_reqs": 69632,
+            "gst_spr": 15.12,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": []
+      },
+      "ncu_cubek_rule": {
+        "status": "ok",
+        "kernel_only_us": 82.88,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 82.88,
+            "grid": 2048,
+            "block": 512,
+            "regs": 40,
+            "smem_static": 0,
+            "smem_dynamic": 200,
+            "dram_pct": 87.4,
+            "warps_pct": 88.0,
+            "gld_sectors": 3145728,
+            "gld_reqs": 196608,
+            "gld_spr": 16.0,
+            "gst_sectors": 1052672,
+            "gst_reqs": 69632,
+            "gst_spr": 15.12,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 1,
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 4,
+            "cube_count": [
+              2048,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "ncu_native_only": {
+        "status": "ok",
+        "kernel_only_us": 86.176,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 86.176,
+            "grid": 2048,
+            "block": 512,
+            "regs": 35,
+            "smem_static": 0,
+            "smem_dynamic": 192,
+            "dram_pct": 84.8,
+            "warps_pct": 80.0,
+            "gld_sectors": 4194304,
+            "gld_reqs": 262144,
+            "gld_spr": 16.0,
+            "gst_sectors": 1052672,
+            "gst_reqs": 69632,
+            "gst_spr": 15.12,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 72.6,
+        "complete_device_us": 131.493,
+        "cupti_kernel_us": 131.493,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 144.26,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_red_fused_native_layer_norm_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 282.1,
+        "complete_device_us": 83.647,
+        "cupti_kernel_us": 83.647,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 438.16,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_4_c2966412"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 4,
+            "cube_count": [
+              2048,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 328.1,
+        "complete_device_us": 130.617,
+        "cupti_kernel_us": 130.617,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 411.18,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_2bdcca295aac0ec9"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": 0.815,
+      "native_ratio_vs_triton": 0.848
+    },
+    "native_ln_welford-float32-512x8192-normal": {
+      "case": {
+        "name": "native_ln_welford-float32-512x8192-normal",
+        "kind": "native_ln_welford",
+        "dtype": "float32",
+        "shape": [
+          512,
+          8192
+        ],
+        "dist": "normal",
+        "sweep": false,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": false
+      },
+      "cubek_selected": "cube-held planes=16",
+      "ncu_triton": {
+        "status": "ok",
+        "kernel_only_us": 49.408,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 49.408,
+            "grid": 512,
+            "block": 512,
+            "regs": 50,
+            "smem_static": 0,
+            "smem_dynamic": 192,
+            "dram_pct": 75.1,
+            "warps_pct": 54.3,
+            "gld_sectors": 2097152,
+            "gld_reqs": 131072,
+            "gld_spr": 16.0,
+            "gst_sectors": 525312,
+            "gst_reqs": 33792,
+            "gst_spr": 15.55,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": []
+      },
+      "ncu_cubek_rule": {
+        "status": "ok",
+        "kernel_only_us": 43.552,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 43.552,
+            "grid": 512,
+            "block": 512,
+            "regs": 56,
+            "smem_static": 0,
+            "smem_dynamic": 200,
+            "dram_pct": 81.3,
+            "warps_pct": 57.5,
+            "gld_sectors": 1572864,
+            "gld_reqs": 98304,
+            "gld_spr": 16.0,
+            "gst_sectors": 525312,
+            "gst_reqs": 33792,
+            "gst_spr": 15.55,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 1,
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 11,
+            "is_held": true,
+            "lane_count": 4,
+            "cube_count": [
+              512,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "ncu_native_only": {
+        "status": "ok",
+        "kernel_only_us": 49.792,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 49.792,
+            "grid": 512,
+            "block": 512,
+            "regs": 35,
+            "smem_static": 0,
+            "smem_dynamic": 192,
+            "dram_pct": 84.5,
+            "warps_pct": 83.3,
+            "gld_sectors": 2097152,
+            "gld_reqs": 131072,
+            "gld_spr": 16.0,
+            "gst_sectors": 525312,
+            "gst_reqs": 33792,
+            "gst_spr": 15.55,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 1095.8,
+        "complete_device_us": 47.886,
+        "cupti_kernel_us": 47.886,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 140.04,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_red_fused_native_layer_norm_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 585.0,
+        "complete_device_us": 81.393,
+        "cupti_kernel_us": 81.393,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 423.78,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_4_0371255a"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 11,
+            "is_held": true,
+            "lane_count": 4,
+            "cube_count": [
+              512,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 315.8,
+        "complete_device_us": 96.323,
+        "cupti_kernel_us": 96.323,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 436.1,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_197eba582fe61675"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": 0.881,
+      "native_ratio_vs_triton": 1.008
+    },
+    "native_ln_welford-float32-256x16384-normal": {
+      "case": {
+        "name": "native_ln_welford-float32-256x16384-normal",
+        "kind": "native_ln_welford",
+        "dtype": "float32",
+        "shape": [
+          256,
+          16384
+        ],
+        "dist": "normal",
+        "sweep": true,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": false
+      },
+      "cubek_selected": "cube-streaming planes=32",
+      "ncu_triton": {
+        "status": "ok",
+        "kernel_only_us": 55.168,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 55.168,
+            "grid": 256,
+            "block": 1024,
+            "regs": 64,
+            "smem_static": 0,
+            "smem_dynamic": 384,
+            "dram_pct": 69.8,
+            "warps_pct": 57.1,
+            "gld_sectors": 2097152,
+            "gld_reqs": 131072,
+            "gld_spr": 16.0,
+            "gst_sectors": 524800,
+            "gst_reqs": 33280,
+            "gst_spr": 15.77,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": []
+      },
+      "ncu_cubek_rule": {
+        "status": "ok",
+        "kernel_only_us": 55.776,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 55.776,
+            "grid": 256,
+            "block": 1024,
+            "regs": 29,
+            "smem_static": 0,
+            "smem_dynamic": 392,
+            "dram_pct": 75.4,
+            "warps_pct": 61.4,
+            "gld_sectors": 2097152,
+            "gld_reqs": 131072,
+            "gld_spr": 16.0,
+            "gst_sectors": 524800,
+            "gst_reqs": 33280,
+            "gst_spr": 15.77,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 1,
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-streaming planes=32",
+            "admitted_candidate": "cube-streaming planes=32",
+            "status": "pinned",
+            "prepared_group": 11,
+            "is_held": false,
+            "lane_count": 4,
+            "cube_count": [
+              256,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              32,
+              1
+            ],
+            "cubek_selected": "cube-streaming planes=32"
+          }
+        ]
+      },
+      "ncu_native_only": {
+        "status": "ok",
+        "kernel_only_us": 64.192,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 64.192,
+            "grid": 256,
+            "block": 512,
+            "regs": 35,
+            "smem_static": 0,
+            "smem_dynamic": 192,
+            "dram_pct": 84.5,
+            "warps_pct": 90.1,
+            "gld_sectors": 2097152,
+            "gld_reqs": 131072,
+            "gld_spr": 16.0,
+            "gst_sectors": 524800,
+            "gst_reqs": 33280,
+            "gst_spr": 15.77,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 1339.3,
+        "complete_device_us": 91.547,
+        "cupti_kernel_us": 91.547,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 125.05,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_red_fused_native_layer_norm_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 346.2,
+        "complete_device_us": 118.671,
+        "cupti_kernel_us": 118.671,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 580.66,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_streaming_kernel_acc_f32_n_4_92b2b30d"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-streaming planes=32",
+            "admitted_candidate": "cube-streaming planes=32",
+            "status": "pinned",
+            "prepared_group": 11,
+            "is_held": false,
+            "lane_count": 4,
+            "cube_count": [
+              256,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              32,
+              1
+            ],
+            "cubek_selected": "cube-streaming planes=32"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 310.7,
+        "complete_device_us": 122.652,
+        "cupti_kernel_us": 122.652,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 411.16,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_49a0f571a251b90f"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": 1.011,
+      "native_ratio_vs_triton": 1.164
+    },
+    "native_ln_welford-bfloat16-512x1280-normal": {
+      "case": {
+        "name": "native_ln_welford-bfloat16-512x1280-normal",
+        "kind": "native_ln_welford",
+        "dtype": "bfloat16",
+        "shape": [
+          512,
+          1280
+        ],
+        "dist": "normal",
+        "sweep": true,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": false
+      },
+      "cubek_selected": "cube-held planes=8",
+      "ncu_triton": {
+        "status": "ok",
+        "kernel_only_us": 8.48,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 8.48,
+            "grid": 256,
+            "block": 512,
+            "regs": 39,
+            "smem_static": 0,
+            "smem_dynamic": 16384,
+            "dram_pct": 21.3,
+            "warps_pct": 81.9,
+            "gld_sectors": 122880,
+            "gld_reqs": 10240,
+            "gld_spr": 12.0,
+            "gst_sectors": 41472,
+            "gst_reqs": 3072,
+            "gst_spr": 13.5,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": []
+      },
+      "ncu_cubek_rule": {
+        "status": "ok",
+        "kernel_only_us": 8.032,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 8.032,
+            "grid": 512,
+            "block": 256,
+            "regs": 40,
+            "smem_static": 0,
+            "smem_dynamic": 104,
+            "dram_pct": 29.5,
+            "warps_pct": 83.7,
+            "gld_sectors": 122880,
+            "gld_reqs": 7680,
+            "gld_spr": 16.0,
+            "gst_sectors": 41984,
+            "gst_reqs": 3584,
+            "gst_spr": 11.71,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 1,
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=8",
+            "admitted_candidate": "cube-held planes=8",
+            "status": "pinned",
+            "prepared_group": 11,
+            "is_held": true,
+            "lane_count": 8,
+            "cube_count": [
+              512,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              8,
+              1
+            ],
+            "cubek_selected": "cube-held planes=8"
+          }
+        ]
+      },
+      "ncu_native_only": {
+        "status": "ok",
+        "kernel_only_us": 7.2,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 7.2,
+            "grid": 512,
+            "block": 256,
+            "regs": 33,
+            "smem_static": 0,
+            "smem_dynamic": 96,
+            "dram_pct": 30.1,
+            "warps_pct": 82.2,
+            "gld_sectors": 163840,
+            "gld_reqs": 10240,
+            "gld_spr": 16.0,
+            "gst_sectors": 41984,
+            "gst_reqs": 3584,
+            "gst_spr": 11.71,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared",
+              "independent_planes"
+            ]
+          }
+        ]
+      },
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 595.5,
+        "complete_device_us": 10.815,
+        "cupti_kernel_us": 10.815,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 129.08,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_red_fused_native_layer_norm_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 417.2,
+        "complete_device_us": 13.787,
+        "cupti_kernel_us": 13.787,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 435.57,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_8_aa855ebc"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=8",
+            "admitted_candidate": "cube-held planes=8",
+            "status": "pinned",
+            "prepared_group": 11,
+            "is_held": true,
+            "lane_count": 8,
+            "cube_count": [
+              512,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              8,
+              1
+            ],
+            "cubek_selected": "cube-held planes=8"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 900.7,
+        "complete_device_us": 13.428,
+        "cupti_kernel_us": 13.428,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 498.9,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_f1f1805822fbf81e"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared",
+              "independent_planes"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": 0.947,
+      "native_ratio_vs_triton": 0.849
+    },
+    "native_ln_welford-bfloat16-2048x4096-normal": {
+      "case": {
+        "name": "native_ln_welford-bfloat16-2048x4096-normal",
+        "kind": "native_ln_welford",
+        "dtype": "bfloat16",
+        "shape": [
+          2048,
+          4096
+        ],
+        "dist": "normal",
+        "sweep": true,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": false
+      },
+      "cubek_selected": "cube-held planes=16",
+      "ncu_triton": {
+        "status": "ok",
+        "kernel_only_us": 44.736,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 44.736,
+            "grid": 2048,
+            "block": 512,
+            "regs": 32,
+            "smem_static": 0,
+            "smem_dynamic": 192,
+            "dram_pct": 82.3,
+            "warps_pct": 90.8,
+            "gld_sectors": 2097152,
+            "gld_reqs": 131072,
+            "gld_spr": 16.0,
+            "gst_sectors": 528384,
+            "gst_reqs": 36864,
+            "gst_spr": 14.33,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": []
+      },
+      "ncu_cubek_rule": {
+        "status": "ok",
+        "kernel_only_us": 43.84,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 43.84,
+            "grid": 2048,
+            "block": 512,
+            "regs": 40,
+            "smem_static": 0,
+            "smem_dynamic": 200,
+            "dram_pct": 81.3,
+            "warps_pct": 93.3,
+            "gld_sectors": 1572864,
+            "gld_reqs": 98304,
+            "gld_spr": 16.0,
+            "gst_sectors": 528384,
+            "gst_reqs": 36864,
+            "gst_spr": 14.33,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 1,
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 8,
+            "cube_count": [
+              2048,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "ncu_native_only": {
+        "status": "ok",
+        "kernel_only_us": 45.216,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 45.216,
+            "grid": 2048,
+            "block": 512,
+            "regs": 33,
+            "smem_static": 0,
+            "smem_dynamic": 192,
+            "dram_pct": 82.1,
+            "warps_pct": 91.7,
+            "gld_sectors": 2097152,
+            "gld_reqs": 131072,
+            "gld_spr": 16.0,
+            "gst_sectors": 528384,
+            "gst_reqs": 36864,
+            "gst_spr": 14.33,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 819.2,
+        "complete_device_us": 84.726,
+        "cupti_kernel_us": 84.726,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 153.4,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_red_fused_native_layer_norm_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 458.5,
+        "complete_device_us": 87.675,
+        "cupti_kernel_us": 87.675,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 444.1,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_8_b47bdce9"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 8,
+            "cube_count": [
+              2048,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 342.8,
+        "complete_device_us": 84.275,
+        "cupti_kernel_us": 84.275,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 430.15,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_89d41556d4dc3c33"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": 0.98,
+      "native_ratio_vs_triton": 1.011
+    },
+    "native_ln_welford-bfloat16-512x8192-normal": {
+      "case": {
+        "name": "native_ln_welford-bfloat16-512x8192-normal",
+        "kind": "native_ln_welford",
+        "dtype": "bfloat16",
+        "shape": [
+          512,
+          8192
+        ],
+        "dist": "normal",
+        "sweep": false,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": false
+      },
+      "cubek_selected": "cube-held planes=16",
+      "ncu_triton": {
+        "status": "ok",
+        "kernel_only_us": 23.872,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 23.872,
+            "grid": 512,
+            "block": 512,
+            "regs": 40,
+            "smem_static": 0,
+            "smem_dynamic": 192,
+            "dram_pct": 73.0,
+            "warps_pct": 81.6,
+            "gld_sectors": 1048576,
+            "gld_reqs": 65536,
+            "gld_spr": 16.0,
+            "gst_sectors": 263168,
+            "gst_reqs": 17408,
+            "gst_spr": 15.12,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": []
+      },
+      "ncu_cubek_rule": {
+        "status": "ok",
+        "kernel_only_us": 24.192,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 24.192,
+            "grid": 512,
+            "block": 512,
+            "regs": 56,
+            "smem_static": 0,
+            "smem_dynamic": 200,
+            "dram_pct": 73.0,
+            "warps_pct": 59.6,
+            "gld_sectors": 786432,
+            "gld_reqs": 49152,
+            "gld_spr": 16.0,
+            "gst_sectors": 263168,
+            "gst_reqs": 17408,
+            "gst_spr": 15.12,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 1,
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 10,
+            "is_held": true,
+            "lane_count": 8,
+            "cube_count": [
+              512,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "ncu_native_only": {
+        "status": "ok",
+        "kernel_only_us": 24.8,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 24.8,
+            "grid": 512,
+            "block": 512,
+            "regs": 40,
+            "smem_static": 0,
+            "smem_dynamic": 192,
+            "dram_pct": 72.7,
+            "warps_pct": 84.4,
+            "gld_sectors": 1048576,
+            "gld_reqs": 65536,
+            "gld_spr": 16.0,
+            "gst_sectors": 263168,
+            "gst_reqs": 17408,
+            "gst_spr": 15.12,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 851.1,
+        "complete_device_us": 44.962,
+        "cupti_kernel_us": 44.962,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 180.75,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_red_fused_native_layer_norm_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 418.0,
+        "complete_device_us": 110.618,
+        "cupti_kernel_us": 110.618,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 464.39,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_8_13186c1c"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 10,
+            "is_held": true,
+            "lane_count": 8,
+            "cube_count": [
+              512,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 371.5,
+        "complete_device_us": 121.334,
+        "cupti_kernel_us": 121.334,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 433.22,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_149dbe65a675ccd2"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": 1.013,
+      "native_ratio_vs_triton": 1.039
+    },
+    "native_ln_welford-bfloat16-256x16384-normal": {
+      "case": {
+        "name": "native_ln_welford-bfloat16-256x16384-normal",
+        "kind": "native_ln_welford",
+        "dtype": "bfloat16",
+        "shape": [
+          256,
+          16384
+        ],
+        "dist": "normal",
+        "sweep": false,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": false
+      },
+      "cubek_selected": "cube-streaming planes=32",
+      "ncu_triton": {
+        "status": "ok",
+        "kernel_only_us": 25.312,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 25.312,
+            "grid": 256,
+            "block": 1024,
+            "regs": 51,
+            "smem_static": 0,
+            "smem_dynamic": 384,
+            "dram_pct": 66.7,
+            "warps_pct": 60.8,
+            "gld_sectors": 1048576,
+            "gld_reqs": 65536,
+            "gld_spr": 16.0,
+            "gst_sectors": 262656,
+            "gst_reqs": 16896,
+            "gst_spr": 15.55,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": []
+      },
+      "ncu_cubek_rule": {
+        "status": "ok",
+        "kernel_only_us": 28.992,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 28.992,
+            "grid": 256,
+            "block": 1024,
+            "regs": 45,
+            "smem_static": 0,
+            "smem_dynamic": 392,
+            "dram_pct": 60.7,
+            "warps_pct": 62.0,
+            "gld_sectors": 1048576,
+            "gld_reqs": 65536,
+            "gld_spr": 16.0,
+            "gst_sectors": 262656,
+            "gst_reqs": 16896,
+            "gst_spr": 15.55,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 1,
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-streaming planes=32",
+            "admitted_candidate": "cube-streaming planes=32",
+            "status": "pinned",
+            "prepared_group": 11,
+            "is_held": false,
+            "lane_count": 8,
+            "cube_count": [
+              256,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              32,
+              1
+            ],
+            "cubek_selected": "cube-streaming planes=32"
+          }
+        ]
+      },
+      "ncu_native_only": {
+        "status": "ok",
+        "kernel_only_us": 28.672,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 28.672,
+            "grid": 256,
+            "block": 512,
+            "regs": 40,
+            "smem_static": 0,
+            "smem_dynamic": 192,
+            "dram_pct": 71.5,
+            "warps_pct": 80.5,
+            "gld_sectors": 1048576,
+            "gld_reqs": 65536,
+            "gld_spr": 16.0,
+            "gst_sectors": 262656,
+            "gst_reqs": 16896,
+            "gst_spr": 15.55,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 1225.9,
+        "complete_device_us": 44.819,
+        "cupti_kernel_us": 44.819,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 126.93,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_red_fused_native_layer_norm_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 439.1,
+        "complete_device_us": 72.926,
+        "cupti_kernel_us": 72.926,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 485.59,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_streaming_kernel_acc_f32_n_8_3c1154e2"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-streaming planes=32",
+            "admitted_candidate": "cube-streaming planes=32",
+            "status": "pinned",
+            "prepared_group": 11,
+            "is_held": false,
+            "lane_count": 8,
+            "cube_count": [
+              256,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              32,
+              1
+            ],
+            "cubek_selected": "cube-streaming planes=32"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 379.4,
+        "complete_device_us": 85.566,
+        "cupti_kernel_us": 85.566,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 457.09,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_27844d0fa2701212"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": 1.145,
+      "native_ratio_vs_triton": 1.133
+    },
+    "native_ln_welford-float16-2048x4096-normal": {
+      "case": {
+        "name": "native_ln_welford-float16-2048x4096-normal",
+        "kind": "native_ln_welford",
+        "dtype": "float16",
+        "shape": [
+          2048,
+          4096
+        ],
+        "dist": "normal",
+        "sweep": false,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": false
+      },
+      "cubek_selected": "cube-held planes=16",
+      "ncu_triton": {
+        "status": "ok",
+        "kernel_only_us": 42.4,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 42.4,
+            "grid": 2048,
+            "block": 512,
+            "regs": 32,
+            "smem_static": 0,
+            "smem_dynamic": 192,
+            "dram_pct": 83.0,
+            "warps_pct": 89.9,
+            "gld_sectors": 2097152,
+            "gld_reqs": 131072,
+            "gld_spr": 16.0,
+            "gst_sectors": 528384,
+            "gst_reqs": 36864,
+            "gst_spr": 14.33,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": []
+      },
+      "ncu_cubek_rule": {
+        "status": "ok",
+        "kernel_only_us": 43.072,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 43.072,
+            "grid": 2048,
+            "block": 512,
+            "regs": 40,
+            "smem_static": 0,
+            "smem_dynamic": 200,
+            "dram_pct": 82.4,
+            "warps_pct": 92.1,
+            "gld_sectors": 1572864,
+            "gld_reqs": 98304,
+            "gld_spr": 16.0,
+            "gst_sectors": 528384,
+            "gst_reqs": 36864,
+            "gst_spr": 14.33,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 1,
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 8,
+            "cube_count": [
+              2048,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "ncu_native_only": {
+        "status": "ok",
+        "kernel_only_us": 43.904,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 43.904,
+            "grid": 2048,
+            "block": 512,
+            "regs": 33,
+            "smem_static": 0,
+            "smem_dynamic": 192,
+            "dram_pct": 83.2,
+            "warps_pct": 91.1,
+            "gld_sectors": 2097152,
+            "gld_reqs": 131072,
+            "gld_spr": 16.0,
+            "gst_sectors": 528384,
+            "gst_reqs": 36864,
+            "gst_spr": 14.33,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 767.2,
+        "complete_device_us": 101.316,
+        "cupti_kernel_us": 101.316,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 120.93,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_red_fused_native_layer_norm_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 409.9,
+        "complete_device_us": 83.575,
+        "cupti_kernel_us": 83.575,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 500.23,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_8_db9db6b6"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 8,
+            "cube_count": [
+              2048,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 335.7,
+        "complete_device_us": 82.649,
+        "cupti_kernel_us": 82.649,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 449.21,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_3836de08604c5f22"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": 1.016,
+      "native_ratio_vs_triton": 1.035
+    },
+    "var_mean-float32-300x4096-normal": {
+      "case": {
+        "name": "var_mean-float32-300x4096-normal",
+        "kind": "var_mean",
+        "dtype": "float32",
+        "shape": [
+          300,
+          4096
+        ],
+        "dist": "normal",
+        "sweep": true,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": false
+      },
+      "cubek_selected": "cube-held planes=16",
+      "ncu_triton": {
+        "status": "ok",
+        "kernel_only_us": 9.984,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 9.984,
+            "grid": 300,
+            "block": 512,
+            "regs": 32,
+            "smem_static": 0,
+            "smem_dynamic": 192,
+            "dram_pct": 58.0,
+            "warps_pct": 82.8,
+            "gld_sectors": 153600,
+            "gld_reqs": 9600,
+            "gld_spr": 16.0,
+            "gst_sectors": 600,
+            "gst_reqs": 600,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": []
+      },
+      "ncu_cubek_rule": {
+        "status": "ok",
+        "kernel_only_us": 10.848,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 10.848,
+            "grid": 300,
+            "block": 512,
+            "regs": 28,
+            "smem_static": 0,
+            "smem_dynamic": 196,
+            "dram_pct": 54.5,
+            "warps_pct": 75.3,
+            "gld_sectors": 153600,
+            "gld_reqs": 9600,
+            "gld_spr": 16.0,
+            "gst_sectors": 600,
+            "gst_reqs": 600,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 1,
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 13,
+            "is_held": true,
+            "lane_count": 4,
+            "cube_count": [
+              300,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "ncu_native_only": {
+        "status": "ok",
+        "kernel_only_us": 10.4,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 10.4,
+            "grid": 300,
+            "block": 512,
+            "regs": 30,
+            "smem_static": 0,
+            "smem_dynamic": 192,
+            "dram_pct": 59.9,
+            "warps_pct": 83.1,
+            "gld_sectors": 153600,
+            "gld_reqs": 9600,
+            "gld_spr": 16.0,
+            "gst_sectors": 600,
+            "gst_reqs": 600,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 374.7,
+        "complete_device_us": 14.442,
+        "cupti_kernel_us": 14.442,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 95.8,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_red_fused_var_mean_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 281.0,
+        "complete_device_us": 16.752,
+        "cupti_kernel_us": 16.752,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 346.83,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_4_1ce3db30"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 13,
+            "is_held": true,
+            "lane_count": 4,
+            "cube_count": [
+              300,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 257.2,
+        "complete_device_us": 12.018,
+        "cupti_kernel_us": 12.018,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 309.69,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_3dd3be3ec15f72ff"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": 1.087,
+      "native_ratio_vs_triton": 1.042
+    },
+    "var_mean-float32-300x4096-offset": {
+      "case": {
+        "name": "var_mean-float32-300x4096-offset",
+        "kind": "var_mean",
+        "dtype": "float32",
+        "shape": [
+          300,
+          4096
+        ],
+        "dist": "offset",
+        "sweep": false,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": false
+      },
+      "cubek_selected": "cube-held planes=16",
+      "ncu_triton": {
+        "status": "ok",
+        "kernel_only_us": 9.984,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 9.984,
+            "grid": 300,
+            "block": 512,
+            "regs": 32,
+            "smem_static": 0,
+            "smem_dynamic": 192,
+            "dram_pct": 59.9,
+            "warps_pct": 83.2,
+            "gld_sectors": 153600,
+            "gld_reqs": 9600,
+            "gld_spr": 16.0,
+            "gst_sectors": 600,
+            "gst_reqs": 600,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": []
+      },
+      "ncu_cubek_rule": {
+        "status": "ok",
+        "kernel_only_us": 10.816,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 10.816,
+            "grid": 300,
+            "block": 512,
+            "regs": 28,
+            "smem_static": 0,
+            "smem_dynamic": 196,
+            "dram_pct": 54.3,
+            "warps_pct": 75.6,
+            "gld_sectors": 153600,
+            "gld_reqs": 9600,
+            "gld_spr": 16.0,
+            "gst_sectors": 600,
+            "gst_reqs": 600,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 1,
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 13,
+            "is_held": true,
+            "lane_count": 4,
+            "cube_count": [
+              300,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "ncu_native_only": {
+        "status": "ok",
+        "kernel_only_us": 10.112,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 10.112,
+            "grid": 300,
+            "block": 512,
+            "regs": 30,
+            "smem_static": 0,
+            "smem_dynamic": 192,
+            "dram_pct": 58.3,
+            "warps_pct": 82.9,
+            "gld_sectors": 153600,
+            "gld_reqs": 9600,
+            "gld_spr": 16.0,
+            "gst_sectors": 600,
+            "gst_reqs": 600,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 46.2,
+        "complete_device_us": 14.517,
+        "cupti_kernel_us": 14.517,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 100.02,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_red_fused_var_mean_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 1237.4,
+        "complete_device_us": 9.029,
+        "cupti_kernel_us": 9.029,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 315.33,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_4_1ce3db30"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 13,
+            "is_held": true,
+            "lane_count": 4,
+            "cube_count": [
+              300,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 252.5,
+        "complete_device_us": 7.832,
+        "cupti_kernel_us": 7.832,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 316.5,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_3dd3be3ec15f72ff"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": 1.083,
+      "native_ratio_vs_triton": 1.013
+    },
+    "var_mean-float32-2048x8192-normal": {
+      "case": {
+        "name": "var_mean-float32-2048x8192-normal",
+        "kind": "var_mean",
+        "dtype": "float32",
+        "shape": [
+          2048,
+          8192
+        ],
+        "dist": "normal",
+        "sweep": true,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": false
+      },
+      "cubek_selected": "cube-held planes=16",
+      "ncu_triton": {
+        "status": "ok",
+        "kernel_only_us": 83.68,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 83.68,
+            "grid": 2048,
+            "block": 512,
+            "regs": 38,
+            "smem_static": 0,
+            "smem_dynamic": 192,
+            "dram_pct": 91.0,
+            "warps_pct": 95.2,
+            "gld_sectors": 2097152,
+            "gld_reqs": 131072,
+            "gld_spr": 16.0,
+            "gst_sectors": 4096,
+            "gst_reqs": 4096,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": []
+      },
+      "ncu_cubek_rule": {
+        "status": "ok",
+        "kernel_only_us": 83.264,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 83.264,
+            "grid": 2048,
+            "block": 512,
+            "regs": 32,
+            "smem_static": 0,
+            "smem_dynamic": 196,
+            "dram_pct": 89.8,
+            "warps_pct": 89.8,
+            "gld_sectors": 2097152,
+            "gld_reqs": 131072,
+            "gld_spr": 16.0,
+            "gst_sectors": 4096,
+            "gst_reqs": 4096,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 1,
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 4,
+            "cube_count": [
+              2048,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "ncu_native_only": {
+        "status": "ok",
+        "kernel_only_us": 83.328,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 83.328,
+            "grid": 2048,
+            "block": 512,
+            "regs": 35,
+            "smem_static": 0,
+            "smem_dynamic": 192,
+            "dram_pct": 90.8,
+            "warps_pct": 96.3,
+            "gld_sectors": 2097152,
+            "gld_reqs": 131072,
+            "gld_spr": 16.0,
+            "gst_sectors": 4096,
+            "gst_reqs": 4096,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 373.6,
+        "complete_device_us": 149.427,
+        "cupti_kernel_us": 149.427,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 104.94,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_red_fused_var_mean_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 315.5,
+        "complete_device_us": 79.152,
+        "cupti_kernel_us": 79.152,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 363.21,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_4_4d5f3033"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 4,
+            "cube_count": [
+              2048,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 238.9,
+        "complete_device_us": 80.967,
+        "cupti_kernel_us": 80.967,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 295.55,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_b7f700a4c8dc1ed9"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": 0.995,
+      "native_ratio_vs_triton": 0.996
+    },
+    "var_mean-bfloat16-2048x8192-normal": {
+      "case": {
+        "name": "var_mean-bfloat16-2048x8192-normal",
+        "kind": "var_mean",
+        "dtype": "bfloat16",
+        "shape": [
+          2048,
+          8192
+        ],
+        "dist": "normal",
+        "sweep": false,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": false
+      },
+      "cubek_selected": "cube-held planes=16",
+      "ncu_triton": {
+        "status": "ok",
+        "kernel_only_us": 44.48,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 44.48,
+            "grid": 2048,
+            "block": 512,
+            "regs": 25,
+            "smem_static": 0,
+            "smem_dynamic": 64,
+            "dram_pct": 87.7,
+            "warps_pct": 94.4,
+            "gld_sectors": 2097152,
+            "gld_reqs": 262144,
+            "gld_spr": 8.0,
+            "gst_sectors": 4096,
+            "gst_reqs": 4096,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": []
+      },
+      "ncu_cubek_rule": {
+        "status": "ok",
+        "kernel_only_us": 42.848,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 42.848,
+            "grid": 2048,
+            "block": 512,
+            "regs": 48,
+            "smem_static": 0,
+            "smem_dynamic": 68,
+            "dram_pct": 88.2,
+            "warps_pct": 60.2,
+            "gld_sectors": 1048576,
+            "gld_reqs": 65536,
+            "gld_spr": 16.0,
+            "gst_sectors": 4096,
+            "gst_reqs": 4096,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 1,
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 8,
+            "cube_count": [
+              2048,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "ncu_native_only": {
+        "status": "ok",
+        "kernel_only_us": 46.656,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 46.656,
+            "grid": 2048,
+            "block": 512,
+            "regs": 18,
+            "smem_static": 0,
+            "smem_dynamic": 64,
+            "dram_pct": 83.3,
+            "warps_pct": 94.7,
+            "gld_sectors": 2097152,
+            "gld_reqs": 262144,
+            "gld_spr": 8.0,
+            "gst_sectors": 4096,
+            "gst_reqs": 4096,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "shared_tree_reduction_baseline",
+              "shared_tree",
+              "plane_shared",
+              "shared_tree",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "independent_planes",
+              "independent_planes"
+            ]
+          }
+        ]
+      },
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 553.4,
+        "complete_device_us": 76.589,
+        "cupti_kernel_us": 76.589,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 134.37,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_red_fused_var_mean_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 316.7,
+        "complete_device_us": 58.425,
+        "cupti_kernel_us": 58.425,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 385.49,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_8_cc789494"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 8,
+            "cube_count": [
+              2048,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 5248.6,
+        "complete_device_us": 44.764,
+        "cupti_kernel_us": 44.764,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 466.62,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_a204097a10379647"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "shared_tree_reduction_baseline",
+              "shared_tree",
+              "plane_shared",
+              "shared_tree",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "independent_planes",
+              "independent_planes"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": 0.963,
+      "native_ratio_vs_triton": 1.049
+    },
+    "var_mean-float32-160x8192-normal": {
+      "case": {
+        "name": "var_mean-float32-160x8192-normal",
+        "kind": "var_mean",
+        "dtype": "float32",
+        "shape": [
+          160,
+          8192
+        ],
+        "dist": "normal",
+        "sweep": true,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": false
+      },
+      "cubek_selected": "cube-held planes=16",
+      "ncu_triton": {
+        "status": "ok",
+        "kernel_only_us": 10.656,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 10.656,
+            "grid": 160,
+            "block": 512,
+            "regs": 38,
+            "smem_static": 0,
+            "smem_dynamic": 192,
+            "dram_pct": 61.4,
+            "warps_pct": 56.1,
+            "gld_sectors": 163840,
+            "gld_reqs": 10240,
+            "gld_spr": 16.0,
+            "gst_sectors": 320,
+            "gst_reqs": 320,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": []
+      },
+      "ncu_cubek_rule": {
+        "status": "ok",
+        "kernel_only_us": 11.072,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 11.072,
+            "grid": 160,
+            "block": 512,
+            "regs": 32,
+            "smem_static": 0,
+            "smem_dynamic": 196,
+            "dram_pct": 57.1,
+            "warps_pct": 51.1,
+            "gld_sectors": 163840,
+            "gld_reqs": 10240,
+            "gld_spr": 16.0,
+            "gst_sectors": 320,
+            "gst_reqs": 320,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 1,
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 4,
+            "cube_count": [
+              160,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "ncu_native_only": {
+        "status": "ok",
+        "kernel_only_us": 11.136,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 11.136,
+            "grid": 160,
+            "block": 512,
+            "regs": 35,
+            "smem_static": 0,
+            "smem_dynamic": 192,
+            "dram_pct": 57.9,
+            "warps_pct": 62.2,
+            "gld_sectors": 163840,
+            "gld_reqs": 10240,
+            "gld_spr": 16.0,
+            "gst_sectors": 320,
+            "gst_reqs": 320,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 385.9,
+        "complete_device_us": 14.224,
+        "cupti_kernel_us": 14.224,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 94.54,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_red_fused_var_mean_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 305.8,
+        "complete_device_us": 9.292,
+        "cupti_kernel_us": 9.292,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 361.97,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_4_ae8cf91e"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 4,
+            "cube_count": [
+              160,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 361.0,
+        "complete_device_us": 7.513,
+        "cupti_kernel_us": 7.513,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 340.78,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_f4d20e4dfa99947e"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": 1.039,
+      "native_ratio_vs_triton": 1.045
+    },
+    "var_mean-bfloat16-160x8192-normal": {
+      "case": {
+        "name": "var_mean-bfloat16-160x8192-normal",
+        "kind": "var_mean",
+        "dtype": "bfloat16",
+        "shape": [
+          160,
+          8192
+        ],
+        "dist": "normal",
+        "sweep": false,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": false
+      },
+      "cubek_selected": "cube-held planes=16",
+      "ncu_triton": {
+        "status": "ok",
+        "kernel_only_us": 6.816,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 6.816,
+            "grid": 160,
+            "block": 512,
+            "regs": 28,
+            "smem_static": 0,
+            "smem_dynamic": 64,
+            "dram_pct": 42.9,
+            "warps_pct": 60.4,
+            "gld_sectors": 163840,
+            "gld_reqs": 10240,
+            "gld_spr": 16.0,
+            "gst_sectors": 320,
+            "gst_reqs": 320,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": []
+      },
+      "ncu_cubek_rule": {
+        "status": "ok",
+        "kernel_only_us": 7.328,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 7.328,
+            "grid": 160,
+            "block": 512,
+            "regs": 48,
+            "smem_static": 0,
+            "smem_dynamic": 68,
+            "dram_pct": 41.8,
+            "warps_pct": 55.3,
+            "gld_sectors": 81920,
+            "gld_reqs": 5120,
+            "gld_spr": 16.0,
+            "gst_sectors": 320,
+            "gst_reqs": 320,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 1,
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 8,
+            "cube_count": [
+              160,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "ncu_native_only": {
+        "status": "ok",
+        "kernel_only_us": 7.424,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 7.424,
+            "grid": 160,
+            "block": 512,
+            "regs": 18,
+            "smem_static": 0,
+            "smem_dynamic": 64,
+            "dram_pct": 42.7,
+            "warps_pct": 61.6,
+            "gld_sectors": 163840,
+            "gld_reqs": 20480,
+            "gld_spr": 8.0,
+            "gst_sectors": 320,
+            "gst_reqs": 320,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "shared_tree_reduction_baseline",
+              "shared_tree",
+              "plane_shared",
+              "shared_tree",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "independent_planes",
+              "independent_planes"
+            ]
+          }
+        ]
+      },
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 500.3,
+        "complete_device_us": 5.952,
+        "cupti_kernel_us": 5.952,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 106.12,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_red_fused_var_mean_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 335.1,
+        "complete_device_us": 5.994,
+        "cupti_kernel_us": 5.994,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 392.08,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_8_36e1f214"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 8,
+            "cube_count": [
+              160,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 2706.6,
+        "complete_device_us": 4.592,
+        "cupti_kernel_us": 4.592,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 461.38,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_5f4e25549d2e8cec"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "shared_tree_reduction_baseline",
+              "shared_tree",
+              "plane_shared",
+              "shared_tree",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "independent_planes",
+              "independent_planes"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": 1.075,
+      "native_ratio_vs_triton": 1.089
+    },
+    "welford_plus_sum-float32-300x4096-normal": {
+      "case": {
+        "name": "welford_plus_sum-float32-300x4096-normal",
+        "kind": "welford_plus_sum",
+        "dtype": "float32",
+        "shape": [
+          300,
+          4096
+        ],
+        "dist": "normal",
+        "sweep": true,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": false
+      },
+      "cubek_selected": "cube-held planes=16",
+      "ncu_triton": {
+        "status": "ok",
+        "kernel_only_us": 12.576,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 12.576,
+            "grid": 300,
+            "block": 512,
+            "regs": 38,
+            "smem_static": 0,
+            "smem_dynamic": 192,
+            "dram_pct": 78.7,
+            "warps_pct": 82.8,
+            "gld_sectors": 307200,
+            "gld_reqs": 19200,
+            "gld_spr": 16.0,
+            "gst_sectors": 153900,
+            "gst_reqs": 9900,
+            "gst_spr": 15.55,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": []
+      },
+      "ncu_cubek_rule": {
+        "status": "ok",
+        "kernel_only_us": 14.656,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 14.656,
+            "grid": 300,
+            "block": 512,
+            "regs": 42,
+            "smem_static": 0,
+            "smem_dynamic": 264,
+            "dram_pct": 63.5,
+            "warps_pct": 57.4,
+            "gld_sectors": 153600,
+            "gld_reqs": 9600,
+            "gld_spr": 16.0,
+            "gst_sectors": 153900,
+            "gst_reqs": 9900,
+            "gst_spr": 15.55,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 1,
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 4,
+            "cube_count": [
+              300,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "ncu_native_only": {
+        "status": "ok",
+        "kernel_only_us": 15.168,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 15.168,
+            "grid": 300,
+            "block": 256,
+            "regs": 37,
+            "smem_static": 0,
+            "smem_dynamic": 96,
+            "dram_pct": 60.1,
+            "warps_pct": 56.2,
+            "gld_sectors": 460800,
+            "gld_reqs": 115200,
+            "gld_spr": 4.0,
+            "gst_sectors": 153900,
+            "gst_reqs": 38700,
+            "gst_spr": 3.98,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 698.5,
+        "complete_device_us": 20.586,
+        "cupti_kernel_us": 20.586,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 128.43,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_red_fused_add_div_sqrt_sub_sum_unsqueeze_var_mean_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 375.1,
+        "complete_device_us": 13.606,
+        "cupti_kernel_us": 13.606,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 376.72,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_4_32f1724f"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 4,
+            "cube_count": [
+              300,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 289.6,
+        "complete_device_us": 13.609,
+        "cupti_kernel_us": 13.609,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 277.91,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_88539a9e13043e45"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": 1.165,
+      "native_ratio_vs_triton": 1.206
+    },
+    "welford_plus_sum-float32-2048x4096-offset": {
+      "case": {
+        "name": "welford_plus_sum-float32-2048x4096-offset",
+        "kind": "welford_plus_sum",
+        "dtype": "float32",
+        "shape": [
+          2048,
+          4096
+        ],
+        "dist": "offset",
+        "sweep": false,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": false
+      },
+      "cubek_selected": "cube-held planes=16",
+      "ncu_triton": {
+        "status": "ok",
+        "kernel_only_us": 85.024,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 85.024,
+            "grid": 2048,
+            "block": 512,
+            "regs": 38,
+            "smem_static": 0,
+            "smem_dynamic": 192,
+            "dram_pct": 86.1,
+            "warps_pct": 88.5,
+            "gld_sectors": 2097152,
+            "gld_reqs": 131072,
+            "gld_spr": 16.0,
+            "gst_sectors": 1050624,
+            "gst_reqs": 67584,
+            "gst_spr": 15.55,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": []
+      },
+      "ncu_cubek_rule": {
+        "status": "ok",
+        "kernel_only_us": 86.208,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 86.208,
+            "grid": 2048,
+            "block": 512,
+            "regs": 42,
+            "smem_static": 0,
+            "smem_dynamic": 264,
+            "dram_pct": 85.1,
+            "warps_pct": 61.7,
+            "gld_sectors": 1048576,
+            "gld_reqs": 65536,
+            "gld_spr": 16.0,
+            "gst_sectors": 1050624,
+            "gst_reqs": 67584,
+            "gst_spr": 15.55,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 1,
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 4,
+            "cube_count": [
+              2048,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "ncu_native_only": {
+        "status": "ok",
+        "kernel_only_us": 99.936,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 99.936,
+            "grid": 2048,
+            "block": 256,
+            "regs": 37,
+            "smem_static": 0,
+            "smem_dynamic": 96,
+            "dram_pct": 84.9,
+            "warps_pct": 87.9,
+            "gld_sectors": 3145728,
+            "gld_reqs": 786432,
+            "gld_spr": 4.0,
+            "gst_sectors": 1050624,
+            "gst_reqs": 264192,
+            "gst_spr": 3.98,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 735.3,
+        "complete_device_us": 189.905,
+        "cupti_kernel_us": 189.905,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 112.8,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_red_fused_add_div_sqrt_sub_sum_unsqueeze_var_mean_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 368.1,
+        "complete_device_us": 208.369,
+        "cupti_kernel_us": 208.369,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 356.56,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_4_42db280b"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 4,
+            "cube_count": [
+              2048,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 268.7,
+        "complete_device_us": 183.163,
+        "cupti_kernel_us": 183.163,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 311.84,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_116e946715bb3824"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": 1.014,
+      "native_ratio_vs_triton": 1.175
+    },
+    "welford_plus_sum-bfloat16-300x4096-normal": {
+      "case": {
+        "name": "welford_plus_sum-bfloat16-300x4096-normal",
+        "kind": "welford_plus_sum",
+        "dtype": "bfloat16",
+        "shape": [
+          300,
+          4096
+        ],
+        "dist": "normal",
+        "sweep": false,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": false
+      },
+      "cubek_selected": "cube-held planes=16",
+      "ncu_triton": {
+        "status": "ok",
+        "kernel_only_us": 9.696,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 9.696,
+            "grid": 300,
+            "block": 512,
+            "regs": 39,
+            "smem_static": 0,
+            "smem_dynamic": 192,
+            "dram_pct": 43.8,
+            "warps_pct": 81.2,
+            "gld_sectors": 153600,
+            "gld_reqs": 9600,
+            "gld_spr": 16.0,
+            "gst_sectors": 77100,
+            "gst_reqs": 5100,
+            "gst_spr": 15.12,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": []
+      },
+      "ncu_cubek_rule": {
+        "status": "ok",
+        "kernel_only_us": 11.68,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 11.68,
+            "grid": 300,
+            "block": 512,
+            "regs": 47,
+            "smem_static": 0,
+            "smem_dynamic": 264,
+            "dram_pct": 43.6,
+            "warps_pct": 59.0,
+            "gld_sectors": 76800,
+            "gld_reqs": 4800,
+            "gld_spr": 16.0,
+            "gst_sectors": 77100,
+            "gst_reqs": 5100,
+            "gst_spr": 15.12,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 1,
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 11,
+            "is_held": true,
+            "lane_count": 8,
+            "cube_count": [
+              300,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "ncu_native_only": {
+        "status": "ok",
+        "kernel_only_us": 11.808,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 11.808,
+            "grid": 300,
+            "block": 256,
+            "regs": 38,
+            "smem_static": 0,
+            "smem_dynamic": 96,
+            "dram_pct": 36.1,
+            "warps_pct": 53.8,
+            "gld_sectors": 230400,
+            "gld_reqs": 115200,
+            "gld_spr": 2.0,
+            "gst_sectors": 77100,
+            "gst_reqs": 38700,
+            "gst_spr": 1.99,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 729.6,
+        "complete_device_us": 6.655,
+        "cupti_kernel_us": 6.655,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 129.89,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_red_fused__to_copy_add_div_sqrt_sub_sum_unsqueeze_var_mean_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 413.6,
+        "complete_device_us": 9.594,
+        "cupti_kernel_us": 9.594,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 357.43,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_8_3cdc8b67"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 11,
+            "is_held": true,
+            "lane_count": 8,
+            "cube_count": [
+              300,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 290.0,
+        "complete_device_us": 9.198,
+        "cupti_kernel_us": 9.198,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 316.26,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_c7690b71512a6f1b"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": 1.205,
+      "native_ratio_vs_triton": 1.218
+    },
+    "group_norm_e2e-float32-320x4096-normal": {
+      "case": {
+        "name": "group_norm_e2e-float32-320x4096-normal",
+        "kind": "group_norm_e2e",
+        "dtype": "float32",
+        "shape": [
+          320,
+          4096
+        ],
+        "dist": "normal",
+        "sweep": false,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": true
+      },
+      "cubek_selected": "cube-held planes=16",
+      "ncu_triton": {
+        "status": "ok",
+        "kernel_only_us": 26.752,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 10.304,
+            "grid": 160,
+            "block": 512,
+            "regs": 38,
+            "smem_static": 0,
+            "smem_dynamic": 192,
+            "dram_pct": 60.8,
+            "warps_pct": 55.8,
+            "gld_sectors": 163840,
+            "gld_reqs": 10240,
+            "gld_spr": 16.0,
+            "gst_sectors": 480,
+            "gst_reqs": 480,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          },
+          {
+            "us": 2.784,
+            "grid": 32,
+            "block": 64,
+            "regs": 20,
+            "smem_static": 0,
+            "smem_dynamic": 0,
+            "dram_pct": 0.5,
+            "warps_pct": 4.1,
+            "gld_sectors": 288,
+            "gld_reqs": 192,
+            "gld_spr": 1.5,
+            "gst_sectors": 64,
+            "gst_reqs": 64,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          },
+          {
+            "us": 13.664,
+            "grid": 1280,
+            "block": 128,
+            "regs": 24,
+            "smem_static": 0,
+            "smem_dynamic": 0,
+            "dram_pct": 74.6,
+            "warps_pct": 65.5,
+            "gld_sectors": 184320,
+            "gld_reqs": 30720,
+            "gld_spr": 6.0,
+            "gst_sectors": 163840,
+            "gst_reqs": 10240,
+            "gst_spr": 16.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": []
+      },
+      "ncu_cubek_rule": {
+        "status": "ok",
+        "kernel_only_us": 29.792,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 10.88,
+            "grid": 160,
+            "block": 512,
+            "regs": 32,
+            "smem_static": 0,
+            "smem_dynamic": 196,
+            "dram_pct": 56.6,
+            "warps_pct": 51.0,
+            "gld_sectors": 163840,
+            "gld_reqs": 10240,
+            "gld_spr": 16.0,
+            "gst_sectors": 480,
+            "gst_reqs": 480,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          },
+          {
+            "us": 3.68,
+            "grid": 32,
+            "block": 64,
+            "regs": 27,
+            "smem_static": 0,
+            "smem_dynamic": 28,
+            "dram_pct": 1.7,
+            "warps_pct": 3.9,
+            "gld_sectors": 144,
+            "gld_reqs": 96,
+            "gld_spr": 1.5,
+            "gst_sectors": 64,
+            "gst_reqs": 64,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          },
+          {
+            "us": 15.232,
+            "grid": 5120,
+            "block": 256,
+            "regs": 16,
+            "smem_static": 0,
+            "smem_dynamic": 0,
+            "dram_pct": 67.2,
+            "warps_pct": 81.1,
+            "gld_sectors": 368640,
+            "gld_reqs": 245760,
+            "gld_spr": 1.5,
+            "gst_sectors": 163840,
+            "gst_reqs": 40960,
+            "gst_spr": 4.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 2,
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 4,
+            "cube_count": [
+              160,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          },
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=2",
+            "admitted_candidate": "cube-held planes=2",
+            "status": "pinned",
+            "prepared_group": 14,
+            "is_held": true,
+            "lane_count": 1,
+            "cube_count": [
+              32,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              2,
+              1
+            ],
+            "cubek_selected": "cube-held planes=2"
+          }
+        ]
+      },
+      "ncu_native_only": {
+        "status": "ok",
+        "kernel_only_us": 30.976,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 11.36,
+            "grid": 160,
+            "block": 512,
+            "regs": 35,
+            "smem_static": 0,
+            "smem_dynamic": 192,
+            "dram_pct": 58.2,
+            "warps_pct": 62.2,
+            "gld_sectors": 163840,
+            "gld_reqs": 10240,
+            "gld_spr": 16.0,
+            "gst_sectors": 480,
+            "gst_reqs": 480,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          },
+          {
+            "us": 3.52,
+            "grid": 32,
+            "block": 256,
+            "regs": 22,
+            "smem_static": 0,
+            "smem_dynamic": 96,
+            "dram_pct": 0.7,
+            "warps_pct": 16.1,
+            "gld_sectors": 144,
+            "gld_reqs": 96,
+            "gld_spr": 1.5,
+            "gst_sectors": 64,
+            "gst_reqs": 64,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          },
+          {
+            "us": 16.096,
+            "grid": 5120,
+            "block": 256,
+            "regs": 16,
+            "smem_static": 0,
+            "smem_dynamic": 0,
+            "dram_pct": 69.2,
+            "warps_pct": 81.9,
+            "gld_sectors": 368640,
+            "gld_reqs": 245760,
+            "gld_spr": 1.5,
+            "gst_sectors": 163840,
+            "gst_reqs": 40960,
+            "gst_spr": 4.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          },
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "shared_tree_reduction_baseline",
+              "shared_tree_multi_accumulator",
+              "shared_tree_multi_accumulator",
+              "plane_shared",
+              "plane_shared_load_batch",
+              "plane_shared_load_batch",
+              "shared_tree",
+              "plane_shared",
+              "shared_tree",
+              "plane_shared",
+              "plane_shared",
+              "independent_planes",
+              "independent_planes"
+            ]
+          }
+        ]
+      },
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 1191.1,
+        "complete_device_us": 41.136,
+        "cupti_kernel_us": 41.136,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 3.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 165.91,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_per_fused_native_group_norm_view_1",
+          "triton_poi_fused_native_group_norm_view_2",
+          "triton_red_fused_native_group_norm_view_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 1363.9,
+        "complete_device_us": 24.918,
+        "cupti_kernel_us": 24.918,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 3.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 862.9,
+        "bridge_launches_per_call": 2.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_1_a2d9bb20",
+          "cube_compose_held_kernel_acc_f32_n_4_dcf7f2ae",
+          "cubecl5_fa62e686a19b5b7c"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 4,
+            "cube_count": [
+              160,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          },
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=2",
+            "admitted_candidate": "cube-held planes=2",
+            "status": "pinned",
+            "prepared_group": 14,
+            "is_held": true,
+            "lane_count": 1,
+            "cube_count": [
+              32,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              2,
+              1
+            ],
+            "cubek_selected": "cube-held planes=2"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 2009.7,
+        "complete_device_us": 44.593,
+        "cupti_kernel_us": 44.593,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 3.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 755.28,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_b80465687ef4e747",
+          "cubecl5_ce5625f784e8bfb9",
+          "cubecl5_fa62e686a19b5b7c"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          },
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "shared_tree_reduction_baseline",
+              "shared_tree_multi_accumulator",
+              "shared_tree_multi_accumulator",
+              "plane_shared",
+              "plane_shared_load_batch",
+              "plane_shared_load_batch",
+              "shared_tree",
+              "plane_shared",
+              "shared_tree",
+              "plane_shared",
+              "plane_shared",
+              "independent_planes",
+              "independent_planes"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": 1.114,
+      "native_ratio_vs_triton": 1.158
+    },
+    "group_norm_e2e-bfloat16-320x4096-normal": {
+      "case": {
+        "name": "group_norm_e2e-bfloat16-320x4096-normal",
+        "kind": "group_norm_e2e",
+        "dtype": "bfloat16",
+        "shape": [
+          320,
+          4096
+        ],
+        "dist": "normal",
+        "sweep": false,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": true
+      },
+      "cubek_selected": "cube-held planes=16",
+      "ncu_triton": {
+        "status": "ok",
+        "kernel_only_us": 17.664,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 7.872,
+            "grid": 160,
+            "block": 512,
+            "regs": 37,
+            "smem_static": 0,
+            "smem_dynamic": 192,
+            "dram_pct": 41.5,
+            "warps_pct": 56.8,
+            "gld_sectors": 81920,
+            "gld_reqs": 10240,
+            "gld_spr": 8.0,
+            "gst_sectors": 480,
+            "gst_reqs": 480,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          },
+          {
+            "us": 2.656,
+            "grid": 32,
+            "block": 64,
+            "regs": 20,
+            "smem_static": 0,
+            "smem_dynamic": 0,
+            "dram_pct": 0.3,
+            "warps_pct": 4.1,
+            "gld_sectors": 288,
+            "gld_reqs": 192,
+            "gld_spr": 1.5,
+            "gst_sectors": 64,
+            "gst_reqs": 64,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          },
+          {
+            "us": 7.136,
+            "grid": 1280,
+            "block": 128,
+            "regs": 25,
+            "smem_static": 0,
+            "smem_dynamic": 0,
+            "dram_pct": 59.9,
+            "warps_pct": 69.5,
+            "gld_sectors": 102400,
+            "gld_reqs": 25600,
+            "gld_spr": 4.0,
+            "gst_sectors": 81920,
+            "gst_reqs": 5120,
+            "gst_spr": 16.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": []
+      },
+      "ncu_cubek_rule": {
+        "status": "ok",
+        "kernel_only_us": 26.112,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 7.968,
+            "grid": 160,
+            "block": 512,
+            "regs": 36,
+            "smem_static": 0,
+            "smem_dynamic": 196,
+            "dram_pct": 39.5,
+            "warps_pct": 52.7,
+            "gld_sectors": 81920,
+            "gld_reqs": 5120,
+            "gld_spr": 16.0,
+            "gst_sectors": 480,
+            "gst_reqs": 480,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          },
+          {
+            "us": 7.456,
+            "grid": 32,
+            "block": 64,
+            "regs": 27,
+            "smem_static": 0,
+            "smem_dynamic": 28,
+            "dram_pct": 4.9,
+            "warps_pct": 3.9,
+            "gld_sectors": 144,
+            "gld_reqs": 96,
+            "gld_spr": 1.5,
+            "gst_sectors": 64,
+            "gst_reqs": 64,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          },
+          {
+            "us": 10.688,
+            "grid": 2560,
+            "block": 128,
+            "regs": 22,
+            "smem_static": 0,
+            "smem_dynamic": 0,
+            "dram_pct": 43.4,
+            "warps_pct": 79.4,
+            "gld_sectors": 256000,
+            "gld_reqs": 215040,
+            "gld_spr": 1.19,
+            "gst_sectors": 81920,
+            "gst_reqs": 40960,
+            "gst_spr": 2.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 2,
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 13,
+            "is_held": true,
+            "lane_count": 8,
+            "cube_count": [
+              160,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          },
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=2",
+            "admitted_candidate": "cube-held planes=2",
+            "status": "pinned",
+            "prepared_group": 14,
+            "is_held": true,
+            "lane_count": 1,
+            "cube_count": [
+              32,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              2,
+              1
+            ],
+            "cubek_selected": "cube-held planes=2"
+          }
+        ]
+      },
+      "ncu_native_only": {
+        "status": "ok",
+        "kernel_only_us": 21.312,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 7.136,
+            "grid": 160,
+            "block": 512,
+            "regs": 26,
+            "smem_static": 0,
+            "smem_dynamic": 192,
+            "dram_pct": 43.8,
+            "warps_pct": 61.5,
+            "gld_sectors": 81920,
+            "gld_reqs": 5120,
+            "gld_spr": 16.0,
+            "gst_sectors": 480,
+            "gst_reqs": 480,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          },
+          {
+            "us": 3.808,
+            "grid": 32,
+            "block": 256,
+            "regs": 22,
+            "smem_static": 0,
+            "smem_dynamic": 96,
+            "dram_pct": 0.5,
+            "warps_pct": 16.0,
+            "gld_sectors": 144,
+            "gld_reqs": 96,
+            "gld_spr": 1.5,
+            "gst_sectors": 64,
+            "gst_reqs": 64,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          },
+          {
+            "us": 10.368,
+            "grid": 2560,
+            "block": 128,
+            "regs": 22,
+            "smem_static": 0,
+            "smem_dynamic": 0,
+            "dram_pct": 45.2,
+            "warps_pct": 79.7,
+            "gld_sectors": 256000,
+            "gld_reqs": 215040,
+            "gld_spr": 1.19,
+            "gst_sectors": 81920,
+            "gst_reqs": 40960,
+            "gst_spr": 2.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          },
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "shared_tree_reduction_baseline",
+              "shared_tree_multi_accumulator",
+              "shared_tree_multi_accumulator",
+              "plane_shared",
+              "plane_shared_load_batch",
+              "plane_shared_load_batch",
+              "shared_tree",
+              "plane_shared",
+              "shared_tree",
+              "plane_shared",
+              "plane_shared",
+              "independent_planes",
+              "independent_planes"
+            ]
+          }
+        ]
+      },
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 878.5,
+        "complete_device_us": 17.847,
+        "cupti_kernel_us": 17.847,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 3.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 230.14,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_per_fused_native_group_norm_view_1",
+          "triton_poi_fused_native_group_norm_view_2",
+          "triton_red_fused_native_group_norm_view_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 1239.3,
+        "complete_device_us": 21.753,
+        "cupti_kernel_us": 21.753,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 3.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 834.14,
+        "bridge_launches_per_call": 2.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_1_a2d9bb20",
+          "cube_compose_held_kernel_acc_f32_n_8_c1b3a0e2",
+          "cubecl5_a001fdcf3c8fb34e"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 13,
+            "is_held": true,
+            "lane_count": 8,
+            "cube_count": [
+              160,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          },
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=2",
+            "admitted_candidate": "cube-held planes=2",
+            "status": "pinned",
+            "prepared_group": 14,
+            "is_held": true,
+            "lane_count": 1,
+            "cube_count": [
+              32,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              2,
+              1
+            ],
+            "cubek_selected": "cube-held planes=2"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 510.9,
+        "complete_device_us": 21.194,
+        "cupti_kernel_us": 21.194,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 3.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 711.5,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_a001fdcf3c8fb34e",
+          "cubecl5_b50fcc280c93d493",
+          "cubecl5_b80465687ef4e747"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          },
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "shared_tree_reduction_baseline",
+              "shared_tree_multi_accumulator",
+              "shared_tree_multi_accumulator",
+              "plane_shared",
+              "plane_shared_load_batch",
+              "plane_shared_load_batch",
+              "shared_tree",
+              "plane_shared",
+              "shared_tree",
+              "plane_shared",
+              "plane_shared",
+              "independent_planes",
+              "independent_planes"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": 1.478,
+      "native_ratio_vs_triton": 1.207
+    },
+    "group_norm_e2e-float32-640x1024-normal": {
+      "case": {
+        "name": "group_norm_e2e-float32-640x1024-normal",
+        "kind": "group_norm_e2e",
+        "dtype": "float32",
+        "shape": [
+          640,
+          1024
+        ],
+        "dist": "normal",
+        "sweep": false,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": true
+      },
+      "cubek_selected": "cube-held planes=2",
+      "ncu_triton": {
+        "status": "ok",
+        "kernel_only_us": 18.432,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 8.864,
+            "grid": 96,
+            "block": 512,
+            "regs": 36,
+            "smem_static": 0,
+            "smem_dynamic": 192,
+            "dram_pct": 35.4,
+            "warps_pct": 38.5,
+            "gld_sectors": 86977,
+            "gld_reqs": 20544,
+            "gld_spr": 4.23,
+            "gst_sectors": 288,
+            "gst_reqs": 288,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          },
+          {
+            "us": 2.656,
+            "grid": 32,
+            "block": 64,
+            "regs": 20,
+            "smem_static": 0,
+            "smem_dynamic": 0,
+            "dram_pct": 0.3,
+            "warps_pct": 4.1,
+            "gld_sectors": 240,
+            "gld_reqs": 192,
+            "gld_spr": 1.25,
+            "gst_sectors": 64,
+            "gst_reqs": 64,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          },
+          {
+            "us": 6.912,
+            "grid": 640,
+            "block": 128,
+            "regs": 24,
+            "smem_static": 0,
+            "smem_dynamic": 0,
+            "dram_pct": 59.8,
+            "warps_pct": 53.2,
+            "gld_sectors": 92160,
+            "gld_reqs": 15360,
+            "gld_spr": 6.0,
+            "gst_sectors": 81920,
+            "gst_reqs": 5120,
+            "gst_spr": 16.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": []
+      },
+      "ncu_cubek_rule": {
+        "status": "ok",
+        "kernel_only_us": 114.56,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 10.816,
+            "grid": 96,
+            "block": 256,
+            "regs": 48,
+            "smem_static": 0,
+            "smem_dynamic": 96,
+            "dram_pct": 29.3,
+            "warps_pct": 19.6,
+            "gld_sectors": 87566,
+            "gld_reqs": 20544,
+            "gld_spr": 4.26,
+            "gst_sectors": 288,
+            "gst_reqs": 288,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          },
+          {
+            "us": 7.84,
+            "grid": 32,
+            "block": 64,
+            "regs": 27,
+            "smem_static": 0,
+            "smem_dynamic": 28,
+            "dram_pct": 2.3,
+            "warps_pct": 4.1,
+            "gld_sectors": 120,
+            "gld_reqs": 96,
+            "gld_spr": 1.25,
+            "gst_sectors": 64,
+            "gst_reqs": 64,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          },
+          {
+            "us": 95.904,
+            "grid": 1280,
+            "block": 128,
+            "regs": 22,
+            "smem_static": 0,
+            "smem_dynamic": 0,
+            "dram_pct": 73.0,
+            "warps_pct": 69.7,
+            "gld_sectors": 168960,
+            "gld_reqs": 107520,
+            "gld_spr": 1.57,
+            "gst_sectors": 81920,
+            "gst_reqs": 20480,
+            "gst_spr": 4.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 1,
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=2",
+            "admitted_candidate": "cube-held planes=2",
+            "status": "pinned",
+            "prepared_group": 14,
+            "is_held": true,
+            "lane_count": 1,
+            "cube_count": [
+              32,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              2,
+              1
+            ],
+            "cubek_selected": "cube-held planes=2"
+          }
+        ]
+      },
+      "ncu_native_only": {
+        "status": "ok",
+        "kernel_only_us": 23.936,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 10.944,
+            "grid": 96,
+            "block": 256,
+            "regs": 48,
+            "smem_static": 0,
+            "smem_dynamic": 96,
+            "dram_pct": 29.7,
+            "warps_pct": 19.6,
+            "gld_sectors": 87306,
+            "gld_reqs": 20544,
+            "gld_spr": 4.25,
+            "gst_sectors": 288,
+            "gst_reqs": 288,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          },
+          {
+            "us": 2.88,
+            "grid": 8,
+            "block": 128,
+            "regs": 22,
+            "smem_static": 0,
+            "smem_dynamic": 0,
+            "dram_pct": 3.5,
+            "warps_pct": 8.3,
+            "gld_sectors": 120,
+            "gld_reqs": 96,
+            "gld_spr": 1.25,
+            "gst_sectors": 64,
+            "gst_reqs": 64,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          },
+          {
+            "us": 10.112,
+            "grid": 1280,
+            "block": 128,
+            "regs": 22,
+            "smem_static": 0,
+            "smem_dynamic": 0,
+            "dram_pct": 54.6,
+            "warps_pct": 61.1,
+            "gld_sectors": 168960,
+            "gld_reqs": 107520,
+            "gld_spr": 1.57,
+            "gst_sectors": 81920,
+            "gst_reqs": 20480,
+            "gst_spr": 4.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "shared_tree_reduction_baseline",
+              "shared_tree_multi_accumulator",
+              "shared_tree_multi_accumulator",
+              "plane_shared",
+              "plane_shared_load_batch",
+              "plane_shared_load_batch",
+              "shared_tree",
+              "plane_shared",
+              "shared_tree",
+              "plane_shared",
+              "plane_shared",
+              "independent_planes",
+              "independent_planes"
+            ]
+          }
+        ]
+      },
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 1146.2,
+        "complete_device_us": 29.428,
+        "cupti_kernel_us": 29.428,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 3.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 208.85,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_per_fused_native_group_norm_view_1",
+          "triton_poi_fused_native_group_norm_view_2",
+          "triton_red_fused_native_group_norm_view_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 1604.5,
+        "complete_device_us": 47.881,
+        "cupti_kernel_us": 47.881,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 3.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 834.41,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_1_08d1b841",
+          "cubecl5_6d3b5ce0f76e0c7e",
+          "cubecl5_bf370ae33647fade"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=2",
+            "admitted_candidate": "cube-held planes=2",
+            "status": "pinned",
+            "prepared_group": 14,
+            "is_held": true,
+            "lane_count": 1,
+            "cube_count": [
+              32,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              2,
+              1
+            ],
+            "cubek_selected": "cube-held planes=2"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 2148.9,
+        "complete_device_us": 22.12,
+        "cupti_kernel_us": 22.12,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 3.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 676.48,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_6d3b5ce0f76e0c7e",
+          "cubecl5_bf370ae33647fade",
+          "cubecl5_e9c9000ae8fe6768"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "shared_tree_reduction_baseline",
+              "shared_tree_multi_accumulator",
+              "shared_tree_multi_accumulator",
+              "plane_shared",
+              "plane_shared_load_batch",
+              "plane_shared_load_batch",
+              "shared_tree",
+              "plane_shared",
+              "shared_tree",
+              "plane_shared",
+              "plane_shared",
+              "independent_planes",
+              "independent_planes"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": 6.215,
+      "native_ratio_vs_triton": 1.299
+    },
+    "group_norm_e2e-bfloat16-640x1024-normal": {
+      "case": {
+        "name": "group_norm_e2e-bfloat16-640x1024-normal",
+        "kind": "group_norm_e2e",
+        "dtype": "bfloat16",
+        "shape": [
+          640,
+          1024
+        ],
+        "dist": "normal",
+        "sweep": false,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": true
+      },
+      "cubek_selected": "cube-held planes=2",
+      "ncu_triton": {
+        "status": "ok",
+        "kernel_only_us": 16.96,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 8.8,
+            "grid": 96,
+            "block": 512,
+            "regs": 36,
+            "smem_static": 0,
+            "smem_dynamic": 192,
+            "dram_pct": 22.8,
+            "warps_pct": 38.4,
+            "gld_sectors": 53838,
+            "gld_reqs": 20544,
+            "gld_spr": 2.62,
+            "gst_sectors": 288,
+            "gst_reqs": 288,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          },
+          {
+            "us": 2.72,
+            "grid": 32,
+            "block": 64,
+            "regs": 20,
+            "smem_static": 0,
+            "smem_dynamic": 0,
+            "dram_pct": 3.4,
+            "warps_pct": 4.1,
+            "gld_sectors": 240,
+            "gld_reqs": 192,
+            "gld_spr": 1.25,
+            "gst_sectors": 64,
+            "gst_reqs": 64,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          },
+          {
+            "us": 5.44,
+            "grid": 640,
+            "block": 128,
+            "regs": 25,
+            "smem_static": 0,
+            "smem_dynamic": 0,
+            "dram_pct": 42.3,
+            "warps_pct": 54.4,
+            "gld_sectors": 51200,
+            "gld_reqs": 12800,
+            "gld_spr": 4.0,
+            "gst_sectors": 40960,
+            "gst_reqs": 2560,
+            "gst_spr": 16.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": []
+      },
+      "ncu_cubek_rule": {
+        "status": "ok",
+        "kernel_only_us": 26.048,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 15.232,
+            "grid": 96,
+            "block": 256,
+            "regs": 39,
+            "smem_static": 0,
+            "smem_dynamic": 96,
+            "dram_pct": 12.4,
+            "warps_pct": 19.5,
+            "gld_sectors": 53549,
+            "gld_reqs": 20544,
+            "gld_spr": 2.61,
+            "gst_sectors": 288,
+            "gst_reqs": 288,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          },
+          {
+            "us": 3.712,
+            "grid": 32,
+            "block": 64,
+            "regs": 27,
+            "smem_static": 0,
+            "smem_dynamic": 28,
+            "dram_pct": 1.5,
+            "warps_pct": 3.9,
+            "gld_sectors": 120,
+            "gld_reqs": 96,
+            "gld_spr": 1.25,
+            "gst_sectors": 64,
+            "gst_reqs": 64,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          },
+          {
+            "us": 7.104,
+            "grid": 1280,
+            "block": 128,
+            "regs": 22,
+            "smem_static": 0,
+            "smem_dynamic": 0,
+            "dram_pct": 27.0,
+            "warps_pct": 67.8,
+            "gld_sectors": 128000,
+            "gld_reqs": 107520,
+            "gld_spr": 1.19,
+            "gst_sectors": 40960,
+            "gst_reqs": 20480,
+            "gst_spr": 2.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 1,
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=2",
+            "admitted_candidate": "cube-held planes=2",
+            "status": "pinned",
+            "prepared_group": 14,
+            "is_held": true,
+            "lane_count": 1,
+            "cube_count": [
+              32,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              2,
+              1
+            ],
+            "cubek_selected": "cube-held planes=2"
+          }
+        ]
+      },
+      "ncu_native_only": {
+        "status": "ok",
+        "kernel_only_us": 25.408,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 15.264,
+            "grid": 96,
+            "block": 256,
+            "regs": 39,
+            "smem_static": 0,
+            "smem_dynamic": 96,
+            "dram_pct": 12.1,
+            "warps_pct": 19.5,
+            "gld_sectors": 53495,
+            "gld_reqs": 20544,
+            "gld_spr": 2.6,
+            "gst_sectors": 288,
+            "gst_reqs": 288,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          },
+          {
+            "us": 3.04,
+            "grid": 8,
+            "block": 128,
+            "regs": 22,
+            "smem_static": 0,
+            "smem_dynamic": 0,
+            "dram_pct": 0.5,
+            "warps_pct": 8.3,
+            "gld_sectors": 120,
+            "gld_reqs": 96,
+            "gld_spr": 1.25,
+            "gst_sectors": 64,
+            "gst_reqs": 64,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          },
+          {
+            "us": 7.104,
+            "grid": 1280,
+            "block": 128,
+            "regs": 22,
+            "smem_static": 0,
+            "smem_dynamic": 0,
+            "dram_pct": 30.3,
+            "warps_pct": 65.5,
+            "gld_sectors": 128000,
+            "gld_reqs": 107520,
+            "gld_spr": 1.19,
+            "gst_sectors": 40960,
+            "gst_reqs": 20480,
+            "gst_spr": 2.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "shared_tree_reduction_baseline",
+              "shared_tree_multi_accumulator",
+              "shared_tree_multi_accumulator",
+              "plane_shared",
+              "plane_shared_load_batch",
+              "plane_shared_load_batch",
+              "shared_tree",
+              "plane_shared",
+              "shared_tree",
+              "plane_shared",
+              "plane_shared",
+              "independent_planes",
+              "independent_planes"
+            ]
+          }
+        ]
+      },
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 1108.3,
+        "complete_device_us": 35.584,
+        "cupti_kernel_us": 35.584,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 3.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 214.47,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_per_fused_native_group_norm_view_1",
+          "triton_poi_fused_native_group_norm_view_2",
+          "triton_red_fused_native_group_norm_view_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 1737.6,
+        "complete_device_us": 23.637,
+        "cupti_kernel_us": 23.637,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 3.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 893.59,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_1_08d1b841",
+          "cubecl5_2bd16f3c5ef412c6",
+          "cubecl5_b35555f3fd16dbba"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=2",
+            "admitted_candidate": "cube-held planes=2",
+            "status": "pinned",
+            "prepared_group": 14,
+            "is_held": true,
+            "lane_count": 1,
+            "cube_count": [
+              32,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              2,
+              1
+            ],
+            "cubek_selected": "cube-held planes=2"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 538.2,
+        "complete_device_us": 43.425,
+        "cupti_kernel_us": 43.425,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 3.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 601.06,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_2bd16f3c5ef412c6",
+          "cubecl5_b35555f3fd16dbba",
+          "cubecl5_e9c9000ae8fe6768"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "shared_tree_reduction_baseline",
+              "shared_tree_multi_accumulator",
+              "shared_tree_multi_accumulator",
+              "plane_shared",
+              "plane_shared_load_batch",
+              "plane_shared_load_batch",
+              "shared_tree",
+              "plane_shared",
+              "shared_tree",
+              "plane_shared",
+              "plane_shared",
+              "independent_planes",
+              "independent_planes"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": 1.536,
+      "native_ratio_vs_triton": 1.498
+    },
+    "var_mean-float32-8x300000-normal": {
+      "case": {
+        "name": "var_mean-float32-8x300000-normal",
+        "kind": "var_mean",
+        "dtype": "float32",
+        "shape": [
+          8,
+          300000
+        ],
+        "dist": "normal",
+        "sweep": false,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": true
+      },
+      "cubek_selected": "cube-held planes=2",
+      "ncu_triton": {
+        "status": "ok",
+        "kernel_only_us": 21.312,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 18.432,
+            "grid": 296,
+            "block": 512,
+            "regs": 40,
+            "smem_static": 0,
+            "smem_dynamic": 192,
+            "dram_pct": 62.2,
+            "warps_pct": 87.1,
+            "gld_sectors": 340074,
+            "gld_reqs": 75176,
+            "gld_spr": 4.52,
+            "gst_sectors": 888,
+            "gst_reqs": 888,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          },
+          {
+            "us": 2.88,
+            "grid": 8,
+            "block": 64,
+            "regs": 21,
+            "smem_static": 0,
+            "smem_dynamic": 24,
+            "dram_pct": 1.9,
+            "warps_pct": 4.1,
+            "gld_sectors": 153,
+            "gld_reqs": 48,
+            "gld_spr": 3.19,
+            "gst_sectors": 16,
+            "gst_reqs": 16,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": []
+      },
+      "ncu_cubek_rule": {
+        "status": "ok",
+        "kernel_only_us": 21.6,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 17.92,
+            "grid": 296,
+            "block": 256,
+            "regs": 40,
+            "smem_static": 0,
+            "smem_dynamic": 96,
+            "dram_pct": 66.1,
+            "warps_pct": 57.4,
+            "gld_sectors": 341276,
+            "gld_reqs": 75176,
+            "gld_spr": 4.54,
+            "gst_sectors": 888,
+            "gst_reqs": 888,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          },
+          {
+            "us": 3.68,
+            "grid": 8,
+            "block": 64,
+            "regs": 27,
+            "smem_static": 0,
+            "smem_dynamic": 28,
+            "dram_pct": 1.8,
+            "warps_pct": 3.9,
+            "gld_sectors": 153,
+            "gld_reqs": 48,
+            "gld_spr": 3.19,
+            "gst_sectors": 16,
+            "gst_reqs": 16,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 1,
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=2",
+            "admitted_candidate": "cube-held planes=2",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 1,
+            "cube_count": [
+              8,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              2,
+              1
+            ],
+            "cubek_selected": "cube-held planes=2"
+          }
+        ]
+      },
+      "ncu_native_only": {
+        "status": "ok",
+        "kernel_only_us": 25.472,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 18.048,
+            "grid": 296,
+            "block": 256,
+            "regs": 40,
+            "smem_static": 0,
+            "smem_dynamic": 96,
+            "dram_pct": 64.3,
+            "warps_pct": 56.2,
+            "gld_sectors": 341384,
+            "gld_reqs": 75176,
+            "gld_spr": 4.54,
+            "gst_sectors": 888,
+            "gst_reqs": 888,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          },
+          {
+            "us": 7.424,
+            "grid": 8,
+            "block": 64,
+            "regs": 16,
+            "smem_static": 0,
+            "smem_dynamic": 768,
+            "dram_pct": 2.8,
+            "warps_pct": 4.1,
+            "gld_sectors": 153,
+            "gld_reqs": 48,
+            "gld_spr": 3.19,
+            "gst_sectors": 16,
+            "gst_reqs": 16,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "shared_tree_reduction_baseline",
+              "shared_tree_multi_accumulator",
+              "shared_tree_multi_accumulator",
+              "plane_shared",
+              "plane_shared_load_batch",
+              "plane_shared_load_batch",
+              "shared_tree",
+              "plane_shared",
+              "shared_tree",
+              "plane_shared",
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 896.0,
+        "complete_device_us": 239.255,
+        "cupti_kernel_us": 239.255,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 2.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 176.44,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_per_fused_var_mean_1",
+          "triton_red_fused_var_mean_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 2106.1,
+        "complete_device_us": 18.631,
+        "cupti_kernel_us": 18.631,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 2.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 523.4,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_1_52012bcf",
+          "cubecl5_58088f224da9fabc"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=2",
+            "admitted_candidate": "cube-held planes=2",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 1,
+            "cube_count": [
+              8,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              2,
+              1
+            ],
+            "cubek_selected": "cube-held planes=2"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 1701.7,
+        "complete_device_us": 35.054,
+        "cupti_kernel_us": 35.054,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 2.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 456.51,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_58088f224da9fabc",
+          "cubecl5_5a1c9cd1b251d3ec"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "shared_tree_reduction_baseline",
+              "shared_tree_multi_accumulator",
+              "shared_tree_multi_accumulator",
+              "plane_shared",
+              "plane_shared_load_batch",
+              "plane_shared_load_batch",
+              "shared_tree",
+              "plane_shared",
+              "shared_tree",
+              "plane_shared",
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": 1.014,
+      "native_ratio_vs_triton": 1.195
+    },
+    "var_mean-float32-2x1048579-normal": {
+      "case": {
+        "name": "var_mean-float32-2x1048579-normal",
+        "kind": "var_mean",
+        "dtype": "float32",
+        "shape": [
+          2,
+          1048579
+        ],
+        "dist": "normal",
+        "sweep": false,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": true
+      },
+      "cubek_selected": "cube-held planes=8",
+      "ncu_triton": {
+        "status": "ok",
+        "kernel_only_us": 19.648,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 16.576,
+            "grid": 258,
+            "block": 512,
+            "regs": 40,
+            "smem_static": 0,
+            "smem_dynamic": 192,
+            "dram_pct": 59.2,
+            "warps_pct": 90.7,
+            "gld_sectors": 296210,
+            "gld_reqs": 65786,
+            "gld_spr": 4.5,
+            "gst_sectors": 774,
+            "gst_reqs": 774,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          },
+          {
+            "us": 3.072,
+            "grid": 2,
+            "block": 64,
+            "regs": 28,
+            "smem_static": 0,
+            "smem_dynamic": 24,
+            "dram_pct": 0.5,
+            "warps_pct": 4.1,
+            "gld_sectors": 111,
+            "gld_reqs": 30,
+            "gld_spr": 3.7,
+            "gst_sectors": 4,
+            "gst_reqs": 4,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": []
+      },
+      "ncu_cubek_rule": {
+        "status": "ok",
+        "kernel_only_us": 20.192,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 16.416,
+            "grid": 258,
+            "block": 256,
+            "regs": 40,
+            "smem_static": 0,
+            "smem_dynamic": 96,
+            "dram_pct": 57.8,
+            "warps_pct": 50.0,
+            "gld_sectors": 296643,
+            "gld_reqs": 65786,
+            "gld_spr": 4.51,
+            "gst_sectors": 774,
+            "gst_reqs": 774,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          },
+          {
+            "us": 3.776,
+            "grid": 2,
+            "block": 256,
+            "regs": 27,
+            "smem_static": 0,
+            "smem_dynamic": 100,
+            "dram_pct": 1.3,
+            "warps_pct": 13.3,
+            "gld_sectors": 108,
+            "gld_reqs": 30,
+            "gld_spr": 3.6,
+            "gst_sectors": 4,
+            "gst_reqs": 4,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 1,
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=8",
+            "admitted_candidate": "cube-held planes=8",
+            "status": "pinned",
+            "prepared_group": 14,
+            "is_held": true,
+            "lane_count": 1,
+            "cube_count": [
+              2,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              8,
+              1
+            ],
+            "cubek_selected": "cube-held planes=8"
+          }
+        ]
+      },
+      "ncu_native_only": {
+        "status": "ok",
+        "kernel_only_us": 20.192,
+        "total_local_spill_sectors": 0,
+        "launches": [
+          {
+            "us": 16.832,
+            "grid": 258,
+            "block": 256,
+            "regs": 40,
+            "smem_static": 0,
+            "smem_dynamic": 96,
+            "dram_pct": 61.9,
+            "warps_pct": 49.5,
+            "gld_sectors": 298504,
+            "gld_reqs": 65786,
+            "gld_spr": 4.54,
+            "gst_sectors": 774,
+            "gst_reqs": 774,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          },
+          {
+            "us": 3.36,
+            "grid": 2,
+            "block": 256,
+            "regs": 16,
+            "smem_static": 0,
+            "smem_dynamic": 3072,
+            "dram_pct": 0.6,
+            "warps_pct": 16.0,
+            "gld_sectors": 106,
+            "gld_reqs": 30,
+            "gld_spr": 3.53,
+            "gst_sectors": 4,
+            "gst_reqs": 4,
+            "gst_spr": 1.0,
+            "local_ld_sectors": 0,
+            "local_st_sectors": 0
+          }
+        ],
+        "bridge_launches": 0,
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "shared_tree_reduction_baseline",
+              "shared_tree_multi_accumulator",
+              "shared_tree_multi_accumulator",
+              "plane_shared",
+              "plane_shared_load_batch",
+              "plane_shared_load_batch",
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 487.6,
+        "complete_device_us": 15.96,
+        "cupti_kernel_us": 15.96,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 2.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 169.06,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_per_fused_var_mean_1",
+          "triton_red_fused_var_mean_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 1093.3,
+        "complete_device_us": 17.465,
+        "cupti_kernel_us": 17.465,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 2.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 609.64,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_1_e4bfb9cf",
+          "cubecl5_717f2274dfbf0c17"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=8",
+            "admitted_candidate": "cube-held planes=8",
+            "status": "pinned",
+            "prepared_group": 14,
+            "is_held": true,
+            "lane_count": 1,
+            "cube_count": [
+              2,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              8,
+              1
+            ],
+            "cubek_selected": "cube-held planes=8"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 1174.9,
+        "complete_device_us": 16.919,
+        "cupti_kernel_us": 16.919,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 2.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 516.26,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_717f2274dfbf0c17",
+          "cubecl5_cee50fadcfd45f6c"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "shared_tree_reduction_baseline",
+              "shared_tree_multi_accumulator",
+              "shared_tree_multi_accumulator",
+              "plane_shared",
+              "plane_shared_load_batch",
+              "plane_shared_load_batch",
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": 1.028,
+      "native_ratio_vs_triton": 1.028
+    }
+  },
+  "cold_first_call": {
+    "native_ln_welford-float32-2048x4096-normal": {
+      "triton_ms": 1761.3,
+      "cubek_rule_ms": 1701.6,
+      "native_only_ms": 1520.1
+    },
+    "native_ln_welford-bfloat16-2048x4096-normal": {
+      "triton_ms": 1971.8,
+      "cubek_rule_ms": 1848.8,
+      "native_only_ms": 1609.3
+    },
+    "var_mean-float32-2048x8192-normal": {
+      "triton_ms": 1300.9,
+      "cubek_rule_ms": 1659.8,
+      "native_only_ms": 1453.4
+    },
+    "welford_plus_sum-float32-300x4096-normal": {
+      "triton_ms": 1608.8,
+      "cubek_rule_ms": 1761.5,
+      "native_only_ms": 1831.6
+    },
+    "group_norm_e2e-float32-320x4096-normal": {
+      "triton_ms": 2789.1,
+      "cubek_rule_ms": 2818.3,
+      "native_only_ms": 4631.1
+    },
+    "group_norm_e2e-float32-640x1024-normal": {
+      "triton_ms": 2454.7,
+      "cubek_rule_ms": 3230.1,
+      "native_only_ms": 5028.5
+    }
+  }
+}

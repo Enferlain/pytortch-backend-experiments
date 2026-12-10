@@ -35,10 +35,9 @@ REDUCTION_TYPES = frozenset({"sum", "max", "min", "welford_reduce", "welford_com
 COMPOSED_REDUCTION_TYPES = frozenset(
     {"sum", "max", "min", "welford_reduce", "welford_combine"}
 )
-# Reduction ops qualified for default `COMPOSED_REDUCE` admission.
-# Milestone 2B Welford ops (`welford_reduce`, `welford_combine`) stay gated
-# behind experimental pinning until Section 4 dual-GPU qualification passes.
-COMPOSED_QUALIFIED_REDUCTION_TYPES = frozenset({"sum", "max", "min"})
+# Reduction ops qualified for default `COMPOSED_REDUCE` admission
+# (Milestone 1 sum, Milestone 2A sum/max/min, Milestone 2B welford_reduce/welford_combine).
+COMPOSED_QUALIFIED_REDUCTION_TYPES = COMPOSED_REDUCTION_TYPES
 WELFORD_REDUCTION_TYPES = frozenset({"welford_reduce", "welford_combine"})
 EXACT_REDUCTION_TYPES = frozenset({"max", "min"})
 SUM_ONLY_STRATEGIES = frozenset(
@@ -626,6 +625,17 @@ def cubek_qualification_reason(plan, semantic, scalars):
       ``log(<=0)`` / ``div_rn`` checks, M1+M2A dynamic ``AutotunedKernel``
       transitions, and dual-GPU fixed-clock ``ncu`` / CUPTI / cold-first-call
       timing).
+    - Milestone 2B (``welford-compose-carrier``,
+      ``cubecl_torch/testing/results/welford-compose-carrier.md``) qualified
+      ``COMPOSED_REDUCE`` across coupled ``float32``-accumulated Welford
+      reductions (``welford_reduce``, ``welford_combine``, mixed
+      ``welford_reduce + sum`` barriers, and ``reduction_component``
+      projections) under CubeK's zero-tuning ``ComposeCandidate::select_by_rule``
+      on both RTX 3080 and RTX 3090 (30-case M2B band + 10-batch large-sample
+      confirmation, 5/5 Inductor+Triton nonfinite checks, 4/4 standalone
+      Stage-1 ``welford_combine`` checks, dynamic Welford transitions, and
+      dual-GPU fixed-clock ``ncu`` / CUPTI / cold-first-call timing with 0
+      local-memory spills).
     - Atomic reductions remain held out in ``_evaluate_cubek_entries``.
     """
     if plan.strategy not in (CUBEK_REDUCE, FUSED_REDUCE, COMPOSED_REDUCE):
@@ -641,12 +651,17 @@ def cubek_qualification_reason(plan, semantic, scalars):
         op for op in semantic["ops"] if op["op"] in ("reduction", "reduction_component")
     ]
     if plan.strategy == COMPOSED_REDUCE:
-        if not reductions or any(
-            r["op"] != "reduction"
-            or r.get("reduction_type") not in COMPOSED_QUALIFIED_REDUCTION_TYPES
-            or r.get("dtype") != "float32"
-            or r.get("accumulator_dtype") != "float32"
-            for r in reductions
+        red_ops = [op for op in reductions if op["op"] == "reduction"]
+        comp_ops = [op for op in reductions if op["op"] == "reduction_component"]
+        if (
+            not red_ops
+            or any(
+                r.get("reduction_type") not in COMPOSED_QUALIFIED_REDUCTION_TYPES
+                or r.get("dtype") != "float32"
+                or r.get("accumulator_dtype") != "float32"
+                for r in red_ops
+            )
+            or any(c.get("dtype") != "float32" for c in comp_ops)
         ):
             return COMPOSED_UNQUALIFIED_REASON
         return None

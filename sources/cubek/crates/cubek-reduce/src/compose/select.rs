@@ -99,7 +99,21 @@ pub(crate) fn select_candidate_name(
             .div_ceil(16);
         let multi_or_recompute = problem.spec.barrier_count() > 1
             || problem.retention.streaming_recompute_ops_per_elem > 0;
-        let held_order: &[usize] = if mem_lines >= lanes * 32 {
+        let held_order: &[usize] = if problem.spec.has_welford() {
+            // Pairwise `lines_per_unit == 2` `Welford::combine` gives full-row pairwise tree
+            // accuracy at `planes <= 16` (`block <= 512`, 100% Ampere occupancy = 3 blocks/SM)
+            // without paying the 1-block/SM occupancy drop of `planes = 32` (`block = 1024`),
+            // while avoiding idle warps on medium rows (`D = 1280` -> `planes = 8`).
+            if lines >= lanes * 16 {
+                &[16, 8, 4, 2, 32]
+            } else if lines > lanes * 4 {
+                &[8, 4, 16, 2]
+            } else if lines > lanes * 2 {
+                &[4, 8, 2, 16]
+            } else {
+                &[2, 4, 8, 16]
+            }
+        } else if mem_lines >= lanes * 32 {
             if multi_or_recompute {
                 &[16, 32, 8, 4, 2]
             } else {
@@ -154,7 +168,17 @@ pub(crate) fn select_candidate_name(
             }
         }
 
-        let stream_order: &[usize] = if mem_lines >= lanes * 64 {
+        let stream_order: &[usize] = if problem.spec.has_welford() {
+            if lines >= lanes * 32 || mem_lines >= lanes * 64 {
+                &[32, 16, 8, 4, 2]
+            } else if lines >= lanes * 16 || mem_lines >= lanes * 16 {
+                &[16, 8, 4, 2]
+            } else if lines >= lanes * 4 {
+                &[8, 4, 16, 2]
+            } else {
+                &[4, 2, 8, 16]
+            }
+        } else if mem_lines >= lanes * 64 {
             &[32, 16, 8, 4, 2]
         } else if mem_lines >= lanes * 16 {
             &[16, 8, 4, 2]

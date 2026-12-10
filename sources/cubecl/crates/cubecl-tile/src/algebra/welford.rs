@@ -66,19 +66,18 @@ impl<E: Numeric, N: Size> Welford<E, N> {
         }
     }
 
-    /// Lifts one value per lane into a weight-1 partial `(x, m2, 1)`.
+    /// Lifts one value per lane into a weight-1 partial `(x, x - x, 1)`.
     ///
-    /// For finite `x` and `±inf`, `m2` is `0.0`. For `NaN`, `m2` is `NaN` so even a singleton
-    /// row (`D = 1`) or single active lane combined with empty lanes propagates `NaN` into both
-    /// `mean` and `m2`.
+    /// For any finite `x`, `x - x` is exact `0.0`. For `NaN` and `±inf`, IEEE-754 `x - x` yields
+    /// `NaN` so even a singleton row (`D = 1`) or a 1-pass combine tree over `all ±inf` never
+    /// produces a finite `m2` / `var` / `rstd` (matching `PyTorch` eager and float64 reference).
+    #[allow(clippy::eq_op)]
     pub fn single(x: Vector<E, N>) -> Self {
         float_only::<E>();
-        let zero = Vector::<E, N>::new(E::from_int(0));
         let one = Vector::<E, N>::new(E::from_int(1));
-        let is_nan = nan_lanes::<E, N>(x);
         Welford::<E, N> {
             mean: x,
-            m2: select_many(is_nan, x, zero),
+            m2: x - x,
             weight: one,
         }
     }
@@ -506,11 +505,11 @@ mod tests {
         // NaN propagates to BOTH mean and m2!
         assert!(means[2].is_nan());
         assert!(m2s[2].is_nan());
-        // ±inf keep non-finite mean, m2 == 0.0
+        // ±inf keep non-finite mean and m2 == NaN (inf - inf = NaN, matching PyTorch eager)
         assert!(means[3].is_infinite() && means[3].is_sign_positive());
-        assert_eq!(m2s[3], 0.0);
+        assert!(m2s[3].is_nan());
         assert!(means[4].is_infinite() && means[4].is_sign_negative());
-        assert_eq!(m2s[4], 0.0);
+        assert!(m2s[4].is_nan());
 
         // from_partial: zero-weight dirty/nonfinite payloads sanitize to (0,0,0),
         // nonempty NaN mean with m2=0 reconciles to (NaN, NaN, w).

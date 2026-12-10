@@ -2870,12 +2870,12 @@ fn welford_all_topologies_halving_d1_and_short_rows() {
                 m2[0]
             );
             assert!(
-                mean[1].is_infinite() && mean[1].is_sign_positive() && m2[1] == 0.0,
+                mean[1].is_infinite() && mean[1].is_sign_positive() && m2[1].is_nan(),
                 "{} D=1 +inf",
                 cand.name()
             );
             assert!(
-                mean[2].is_infinite() && mean[2].is_sign_negative() && m2[2] == 0.0,
+                mean[2].is_infinite() && mean[2].is_sign_negative() && m2[2].is_nan(),
                 "{} D=1 -inf",
                 cand.name()
             );
