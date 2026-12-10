@@ -10,11 +10,11 @@ composed-reduction realizations under PyTorch's runtime contracts and Triton's a
 
 ### Requirement: Generic composed reduction offered to the ecosystem
 
-For a schema-3 kernel with 1–4 `float32`-accumulated scalar reductions (`sum`, `max`, or `min`,
-matching frontend and shared descriptor validation; `mean` lowers to `sum / N`) across independent
-or dependent barrier layers, with per-element operations and reduction-scope or outer-only stores,
-the backend SHALL offer ecosystem composed-reduction candidates derived directly from the recorded
-body without workload-specific templates.
+For a schema-3 kernel with 1–4 `float32`-accumulated reductions (`sum`, `max`, `min`,
+`welford_reduce`, or `welford_combine`, matching frontend and shared descriptor validation; `mean`
+lowers to `sum / N`) across independent or dependent barrier layers, with per-element operations
+and reduction-scope or outer-only stores, the backend SHALL offer ecosystem composed-reduction
+candidates derived directly from the recorded body without workload-specific templates.
 
 #### Scenario: RMSNorm forward with dual-scope stores
 
@@ -46,13 +46,18 @@ body without workload-specific templates.
 - **WHEN** a kernel combining parallel and dependent reduction barriers or producing only outer-scope stores (such as `cosine_similarity`, `logsumexp`, or persistent `var_mean`) is compiled on a supported memory layout
 - **THEN** the candidate set includes ecosystem composed-reduction candidates without requiring a reduction-scope store
 
+#### Scenario: Coupled Welford reductions and mixed Welford+scalar barriers
+
+- **WHEN** an unmasked schema-3 kernel containing `welford_reduce` (such as LayerNorm forward at `D >= 1280`, unsplit `var_mean` at `D >= 1280`, or a mixed barrier combining `welford_reduce` with `sum`) or `welford_combine` (such as an unmasked split GroupNorm or split `var_mean` combine stage) with `reduction_component` projections is compiled on a supported contiguous layout
+- **THEN** the candidate set includes ecosystem composed-reduction candidates derived generically from the recorded body without workload-specific templates
+
 ### Requirement: Semantic equivalence across producer and consumer regions
 
 A composed reduction SHALL preserve the exact semantics of all recorded loads, intermediates,
-casts, broadcasts, explicit rounding ops (`div_rn`, `mul_rn`, `fma`), nonfinite propagation, and
-index expressions across all barrier stages and stores under the backend's numerics policy,
-regardless of register retention, dead-slot reuse, reload, or recomputation. Numerical acceptance
-SHALL come from Triton's band against a high-precision reference.
+casts, broadcasts, explicit rounding ops (`div_rn`, `mul_rn`, `fma`), nonfinite propagation,
+coupled Welford `(mean, m2, weight)` updates/combines, and index expressions across all stages
+under the backend's numerics policy, regardless of retention, dead-slot reuse, or recomputation.
+Numerical acceptance SHALL come from Triton's band against a high-precision reference.
 
 #### Scenario: Exact evaluation of shared intermediates and broadcasts
 
@@ -69,16 +74,26 @@ SHALL come from Triton's band against a high-precision reference.
 - **WHEN** a two-pass variance kernel uses `div_rn` for its mean between `sum` barriers or a `max`/`min` composed reduction runs on inputs containing `NaN`, `+inf`, `-inf`, and signed zeros
 - **THEN** `div_rn` preserves IEEE nearest-even division (keeping zero variance on constant rows), `max`/`min` propagate `NaN` rather than dropping it, and per-element nonfinite classifications match Inductor+Triton
 
+#### Scenario: Coupled Welford special values, exact weight, and single row broadcast
+
+- **WHEN** a composed `welford_reduce` or `welford_combine` kernel runs on rows containing `NaN` (including singleton `D = 1` rows and single-nonempty-partial `welford_combine` inputs), `+inf`, `-inf`, constant finite values, or zero-weight empty partials in either operand position (with arbitrary finite or nonfinite payloads) with outer-scope and reduction-scope stores
+- **THEN** weights equal the exact reduced element count up to `2^24`, constant finite rows produce exact mean and `m2 == 0.0`, `NaN` propagates to both `mean` and `m2`, `±inf` never produces a finite mean or variance, zero-weight partials act as exact algebraic identities in both operand positions without corrupting valid or nonfinite operands (and two zero-weight partials yield `(0, 0, 0)`), and every unit in a row consumes the same broadcast `(mean, m2, weight)`
+
+#### Scenario: Split Welford stage independence and mixed native-producer / ecosystem-combine execution
+
+- **WHEN** a split Welford workload runs either with both stages on the ecosystem path (such as unmasked `GroupNorm 1x320x64x64`) or with a native masked producer handing `(mean, m2, weight)` partials to an ecosystem `welford_combine` stage (such as `GroupNorm 1x640x32x32`, `var_mean 8x300000`, or `var_mean 2x1048579`)
+- **THEN** each split stage satisfies the numerical, exact-weight, and special-value contracts both independently and end-to-end, while masked producer stages preserve their explicit named refusal on the composed path
+
 #### Scenario: Numerical acceptance against Triton band
 
-- **WHEN** qualified composed-reduction candidates run single- and multi-reduction qualification workloads on random inputs
+- **WHEN** qualified composed-reduction candidates run single-, multi-, and Welford-reduction qualification workloads on random and offset inputs
 - **THEN** their numerical verdict is taken from the paired band test against Inductor+Triton on both GPUs rather than agreement with a native plan
 
 ### Requirement: Ecosystem-owned physical realization and selection
 
-The backend SHALL pass barrier regions, reduction items (supporting scalar monoids and extensible
-to coupled accumulators with result projections), cross-barrier liveness alternatives, and actual
-memory layout to CubeK, consuming CubeK's candidate enumeration, cost estimation, and zero-tuning
+The backend SHALL pass barrier regions, reduction items (both scalar monoids and coupled Welford
+accumulators with result projections), cross-barrier liveness alternatives, and actual memory
+layout to CubeK, consuming CubeK's candidate enumeration, cost estimation, and zero-tuning
 selection generically. CubeK SHALL own traversal, synchronization, cooperative ownership, and
 retention/slot-reuse/recomputation choices without backend routine catalogs or per-shape hacks.
 
@@ -102,16 +117,21 @@ retention/slot-reuse/recomputation choices without backend routine catalogs or p
 - **WHEN** a kernel has multiple independent or dependent reductions
 - **THEN** the semantic representation records only the barrier dependencies and cross-barrier liveness cuts, leaving shared-pass synchronization versus alternative multi-pass or independently scheduled realizations to CubeK
 
+#### Scenario: Welford accumulator accounting inside existing candidate infrastructure
+
+- **WHEN** a composed reduction contains `welford_reduce` or `welford_combine` items alongside optional scalar items
+- **THEN** CubeK distinguishes internal accumulator state arity from projected result arity and accounts for coupled accumulator plus temporary register pressure in both `HeldRow` and `Streaming` preparation (`ComposeCandidate`, `estimate_prepared`, and `select_by_rule`) alongside `result_arity`-sized shared slabs without adding a parallel Welford candidate catalog
+
 ### Requirement: Coverage refused with a specific reason
 
-A reduction kernel outside Milestone 2A composed-reduction coverage SHALL receive no
+A reduction kernel outside Milestone 2B composed-reduction coverage SHALL receive no
 composed-reduction candidate, and the rejection record SHALL name the unsupported reduction
-operation or coupled accumulator, effect, control-flow construct, or layout conflict.
+operation, effect, control-flow construct, or layout conflict.
 
 #### Scenario: Multiple reductions or non-sum reduction
 
-- **WHEN** a kernel containing a coupled multi-value reduction not yet implemented in Milestone 2A (such as `welford_reduce` or `welford_combine`) or an unsupported non-scalar reduction operation is compiled
-- **THEN** no Milestone 2A composed-reduction candidate is offered and the rejection names the unsupported reduction type
+- **WHEN** a kernel containing an unsupported reduction operation (such as `argmax`, `argmin`, or an integer reduction) is compiled
+- **THEN** no Milestone 2B composed-reduction candidate is offered and the rejection names the unsupported reduction type
 
 #### Scenario: Disagreeing full-domain load layouts
 
@@ -125,7 +145,7 @@ operation or coupled accumulator, effect, control-flow construct, or layout conf
 
 #### Scenario: Unsupported control flow or effects
 
-- **WHEN** a reduction kernel contains a masked region, indirect index, RNG, or buffer mutation
+- **WHEN** a reduction kernel contains a masked region (such as a ragged split Welford stage), indirect index, RNG, or buffer mutation
 - **THEN** no composed-reduction candidate is offered and the rejection names the unsupported construct or effect
 
 ### Requirement: Runtime bridge and Triton floor compliance
@@ -138,10 +158,10 @@ with any gap fixed in ecosystem sources or tracked on a bead.
 
 #### Scenario: Kernel and complete-device performance qualification
 
-- **WHEN** qualified composed-reduction candidates run single- and multi-reduction qualification workloads (including Softmax forward, LogSoftmax, LogSumExp, persistent LayerNorm forward, LayerNorm backward `dx`, `var_mean`, `cosine_similarity`, `minmax_norm`, and Milestone 1 reference workloads) against Inductor+Triton at fixed clocks
+- **WHEN** qualified composed-reduction candidates run single-, multi-, and Welford-reduction qualification workloads (including `native_layer_norm` at `D >= 1280`, unsplit `var_mean`, mixed `welford_reduce + sum`, split `GroupNorm` and `var_mean` stages both independently and end-to-end including mixed native masked-producer + ecosystem `welford_combine` execution, and Milestone 1/2A reference workloads) against Inductor+Triton at fixed clocks
 - **THEN** kernel-only and complete-device times match or beat Triton beyond noise, or any demonstrated gap and its root cause are recorded on a bead without backend admission workarounds
 
 #### Scenario: CUDA graph capture and concurrent streams
 
-- **WHEN** a single- or multi-reduction composed kernel is captured into a PyTorch CUDA graph or invoked concurrently from multiple free-threaded Python threads on separate streams
+- **WHEN** a single-, multi-, or Welford composed kernel is captured into a PyTorch CUDA graph or invoked concurrently from multiple free-threaded Python threads on separate streams
 - **THEN** graph replay produces identical outputs against captured storage and concurrent launches complete without stream or context corruption
