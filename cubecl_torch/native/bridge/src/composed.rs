@@ -1746,6 +1746,16 @@ pub struct BarrierOperandMeta {
     pub components: Vec<(usize, String, ElemType)>,
 }
 
+/// Pre-serialized stage operation JSON payloads owned once per [`ComposedBody`]
+/// so warm launches clone cheap `Arc<str>` handles instead of cloning
+/// `serde_json::Value` trees and re-serializing on every call.
+#[derive(Clone, Debug)]
+pub struct BarrierOpsJson {
+    pub held_ops: std::sync::Arc<str>,
+    pub streaming_ops: std::sync::Arc<str>,
+    pub outer_ops: std::sync::Arc<str>,
+}
+
 /// Complete analyzed composed-reduction descriptor paired with its agreed
 /// full-domain layout, [`ComposeSpec`], and physical [`RetentionPlan`].
 #[derive(Clone, Debug)]
@@ -1756,6 +1766,9 @@ pub struct ComposedBody {
     pub compose_spec: ComposeSpec,
     pub retention_summary: RetentionSummary,
     pub barrier_items: Vec<Vec<BarrierOperandMeta>>,
+    pub barrier_ops_json: Vec<BarrierOpsJson>,
+    pub final_held_ops_json: Option<std::sync::Arc<str>>,
+    pub final_streaming_ops_json: Option<std::sync::Arc<str>>,
     pub accumulator_elem: ElemType,
     pub storage_elem: ElemType,
     #[allow(dead_code)]
@@ -2041,12 +2054,48 @@ impl ComposedBody {
             streaming_recompute_ops_per_elem: retention.streaming_recompute_ops_per_elem,
         };
 
+        let barrier_ops_json: Vec<BarrierOpsJson> = retention
+            .barriers
+            .iter()
+            .map(|stage| BarrierOpsJson {
+                held_ops: std::sync::Arc::from(
+                    serde_json::to_string(&stage.held_ops)
+                        .expect("barrier held ops JSON serialization"),
+                ),
+                streaming_ops: std::sync::Arc::from(
+                    serde_json::to_string(&stage.streaming_ops)
+                        .expect("barrier streaming ops JSON serialization"),
+                ),
+                outer_ops: std::sync::Arc::from(
+                    serde_json::to_string(&stage.outer_ops)
+                        .expect("barrier outer ops JSON serialization"),
+                ),
+            })
+            .collect();
+        let (final_held_ops_json, final_streaming_ops_json) = if retention.has_final_element_stage {
+            (
+                Some(std::sync::Arc::from(
+                    serde_json::to_string(&retention.final_held_ops)
+                        .expect("final held ops JSON serialization"),
+                )),
+                Some(std::sync::Arc::from(
+                    serde_json::to_string(&retention.final_streaming_ops)
+                        .expect("final streaming ops JSON serialization"),
+                )),
+            )
+        } else {
+            (None, None)
+        };
+
         Ok(Self {
             dag,
             retention,
             compose_spec,
             retention_summary,
             barrier_items,
+            barrier_ops_json,
+            final_held_ops_json,
+            final_streaming_ops_json,
             accumulator_elem,
             storage_elem,
             read_bytes_per_elem,
@@ -2399,8 +2448,8 @@ fn runtime_scalar_values(scope: &Scope, runtime_scalars: &SequenceExpand<i64>) -
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BarrierProgramSpec {
-    pub elem_ops_json: String,
-    pub outer_ops_json: String,
+    pub elem_ops_json: std::sync::Arc<str>,
+    pub outer_ops_json: std::sync::Arc<str>,
     pub items: Vec<BarrierOperandMeta>,
     pub held_reads: Vec<RetainedSlot>,
     pub held_writes: Vec<RetainedSlot>,
@@ -2411,7 +2460,7 @@ pub struct BarrierProgramSpec {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FinalProgramSpec {
-    pub ops_json: String,
+    pub ops_json: std::sync::Arc<str>,
     pub held_reads: Vec<RetainedSlot>,
     pub outer_reads: Vec<OuterLiveSlot>,
     pub buf_vec_widths: Vec<usize>,
@@ -3022,8 +3071,12 @@ pub fn launch_with_aligns(
                         lane_count,
                     );
                     BarrierProgramSpec {
-                        elem_ops_json: Value::Array(elem_ops.clone()).to_string(),
-                        outer_ops_json: Value::Array(stage.outer_ops.clone()).to_string(),
+                        elem_ops_json: if is_held {
+                            std::sync::Arc::clone(&body.barrier_ops_json[k].held_ops)
+                        } else {
+                            std::sync::Arc::clone(&body.barrier_ops_json[k].streaming_ops)
+                        },
+                        outer_ops_json: std::sync::Arc::clone(&body.barrier_ops_json[k].outer_ops),
                         items: body.barrier_items[k].clone(),
                         held_reads: if is_held {
                             stage.held_reads.clone()
@@ -3057,8 +3110,21 @@ pub fn launch_with_aligns(
                     runtime_scalars,
                     lane_count,
                 );
+                let ops_json = if is_held {
+                    std::sync::Arc::clone(
+                        body.final_held_ops_json
+                            .as_ref()
+                            .expect("precomputed final held ops JSON"),
+                    )
+                } else {
+                    std::sync::Arc::clone(
+                        body.final_streaming_ops_json
+                            .as_ref()
+                            .expect("precomputed final streaming ops JSON"),
+                    )
+                };
                 Some(FinalProgramSpec {
-                    ops_json: Value::Array(ops.clone()).to_string(),
+                    ops_json,
                     held_reads: if is_held {
                         body.retention.final_held_reads.clone()
                     } else {

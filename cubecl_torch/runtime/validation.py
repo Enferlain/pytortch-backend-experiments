@@ -45,6 +45,8 @@ def _is_bool_like(val):
 class _ThreadToken:
     """Empty TLS lifetime sentinel (no ``__del__``, no weakref callbacks)."""
 
+    __slots__ = ("__weakref__",)
+
 
 class ShardedCounter:
     """Lock-free hot-path monotonic counter for free-threaded CPython.
@@ -61,6 +63,7 @@ class ShardedCounter:
         self._retired = 0
         self._offset = initial
         self._entries = []
+        self._prune_threshold = 64
         self._tls = threading.local()
 
     def _register_thread(self):
@@ -70,7 +73,7 @@ class ShardedCounter:
         entry = (token, box)
         self._tls.entry = entry
         with self._lock:
-            if len(self._entries) >= 64:
+            if len(self._entries) >= self._prune_threshold:
                 self._snapshot_raw_locked()
             self._entries.append((ref, box))
         return entry
@@ -93,6 +96,7 @@ class ShardedCounter:
                 total += val
         self._retired = retired
         self._entries = alive
+        self._prune_threshold = max(64, len(alive) * 2)
         return total
 
     def inc(self):

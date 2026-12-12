@@ -11,7 +11,7 @@ use cubecl_server::compiler::{
     ArtifactId, ArtifactRoot, ArtifactStore, CompilationError, CompilationTarget, StoreNames,
 };
 use cubecl_server::kernel::BufferIOAttr;
-use cudarc::driver::sys::CUfunc_st;
+use cudarc::driver::sys::{CUfunc_st, CUfunction_attribute};
 use std::ffi::{CStr, CString, c_char};
 use std::sync::Arc;
 
@@ -112,6 +112,37 @@ impl CompilationTarget for CudaModules {
                 reason: format!("Unable to fetch the function from the module: {err:?}"),
                 backtrace: BackTrace::capture(),
             })?;
+        // Configure dynamic shared memory once at module load instead of on
+        // every kernel launch: `shared_mem_bytes` is immutable for this loaded
+        // function.
+        if artifact.shared_mem_bytes > 0 {
+            let shared_bytes = i32::try_from(artifact.shared_mem_bytes).map_err(|_| {
+                CompilationError::Generic {
+                    reason: format!(
+                        "Dynamic shared memory size {} exceeds i32::MAX",
+                        artifact.shared_mem_bytes
+                    ),
+                    backtrace: BackTrace::capture(),
+                }
+            })?;
+            // SAFETY: `func` is a valid function handle just fetched from `module`.
+            unsafe {
+                cudarc::driver::result::function::set_function_attribute(
+                    func,
+                    CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                    shared_bytes,
+                )
+            }
+            .map_err(|err| match poisons_device(err.0) {
+                true => driver_error("cuFuncSetAttribute", err).into(),
+                false => CompilationError::Generic {
+                    reason: format!(
+                        "Unable to configure dynamic shared memory ({shared_bytes} bytes): {err}"
+                    ),
+                    backtrace: BackTrace::capture(),
+                },
+            })?;
+        }
 
         Ok(CudaCompiledKernel {
             cube_dim: id.kernel.cube_dim().into(),

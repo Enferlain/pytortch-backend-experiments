@@ -950,6 +950,202 @@ def _measure_threaded(torch, device, *, threads, rounds, launches):
     }
 
 
+def _profile_unseen_dynamic(torch, device, *, unseen_count):
+    """Phased breakdown of previously unseen dynamic geometry misses on
+    ``ln_welford`` (distinguishing AutotunedKernel signature, contract
+    validation, layout resolution, Rust candidate enumeration / ComposedBody
+    re-parsing, qualification, and launch FFI)."""
+    from cubecl_torch.compiler.plan import COMPOSED_REDUCE, PhysicalCandidate
+    from cubecl_torch.inductor import compile_backend, legality
+    from cubecl_torch.runtime import bridge, validation
+
+    dev_idx = device.index
+    m_base = 64
+    x0 = torch.randn((m_base, 4096), device=device, dtype=torch.float32)
+    w = torch.randn((4096,), device=device, dtype=torch.float32)
+    b = torch.randn((4096,), device=device, dtype=torch.float32)
+
+    def ln_unseen_profile_fn(inp, weight, bias):
+        return torch.nn.functional.layer_norm(inp, (inp.shape[-1],), weight, bias, 1e-5)
+
+    _, ak = _compile_and_capture(
+        torch,
+        compile_backend,
+        ln_unseen_profile_fn,
+        (x0, w, b),
+        device=device,
+        dynamic_dims=((0, 0),),
+    )
+    ck = ak.last.kernel
+    torch.cuda.synchronize(device)
+
+    # Disjoint unseen M range (above wrapper + e2e ranges).
+    base_unseen = m_base + 1 + 4 * unseen_count
+    unseen = [base_unseen + i for i in range(unseen_count)]
+    max_m = max(unseen)
+    big_x = torch.randn((max_m, 4096), device=device, dtype=torch.float32)
+    big_y = torch.empty_like(big_x)
+    big_m = torch.empty((max_m, 1), device=device, dtype=torch.float32)
+    big_r = torch.empty((max_m, 1), device=device, dtype=torch.float32)
+
+    phases = {
+        "ak_signature": [],
+        "ck_validate_bridge": [],
+        "ck_composed_operand": [],
+        "ck_validate_domain": [],
+        "ck_json_dumps_layout": [],
+        "ck_bridge_candidates_ffi": [],
+        "ck_qualification": [],
+        "ck_launch_ffi": [],
+        "ck_total": [],
+        "ak_plus_ck_total": [],
+    }
+    selected_cname = None
+    for m in unseen:
+        ts = _ordered_ln_tensors(
+            ak.semantic, big_x[:m], w, b, big_y[:m], big_m[:m], big_r[:m]
+        )
+        scalars = (m,)
+
+        t_ak0 = time.perf_counter_ns()
+        t0 = t_ak0
+        _ = legality.signature(
+            ak.semantic,
+            scalars,
+            ts,
+            column_template=ak._column_template,
+            layouts=ak.layouts,
+        )
+        t1 = time.perf_counter_ns()
+        phases["ak_signature"].append((t1 - t0) / 1000.0)
+
+        t_ck0 = time.perf_counter_ns()
+        packed, _, ptrs, span_bytes = ck.contract._validate_bridge(scalars, ts)
+        t1 = time.perf_counter_ns()
+        phases["ck_validate_bridge"].append((t1 - t_ck0) / 1000.0)
+
+        t0 = time.perf_counter_ns()
+        resolved_layout, reason = legality.composed_operand(
+            ck._semantic, ck._raw_layouts, packed
+        )
+        if reason is not None:
+            raise RuntimeError(reason)
+        t1 = time.perf_counter_ns()
+        phases["ck_composed_operand"].append((t1 - t0) / 1000.0)
+
+        t0 = time.perf_counter_ns()
+        err = validation.validate_composed_domain(ck._semantic, resolved_layout, packed)
+        if err is not None:
+            raise RuntimeError(err)
+        t1 = time.perf_counter_ns()
+        phases["ck_validate_domain"].append((t1 - t0) / 1000.0)
+
+        t0 = time.perf_counter_ns()
+        lay_json = json.dumps(resolved_layout, sort_keys=True, separators=(",", ":"))
+        lay_bytes = lay_json.encode()
+        t1 = time.perf_counter_ns()
+        phases["ck_json_dumps_layout"].append((t1 - t0) / 1000.0)
+
+        t0 = time.perf_counter_ns()
+        info = bridge._composed_reduce_candidates_cached(
+            dev_idx, ck._sem_json, lay_json, packed
+        )
+        t1 = time.perf_counter_ns()
+        phases["ck_bridge_candidates_ffi"].append((t1 - t0) / 1000.0)
+
+        selected_cname = info["cubek_selected"]
+        t0 = time.perf_counter_ns()
+        qual = legality.cubek_qualification_reason(
+            PhysicalCandidate(COMPOSED_REDUCE, candidate=selected_cname),
+            ck._semantic,
+            packed,
+        )
+        if qual is not None:
+            raise RuntimeError(qual)
+        t1 = time.perf_counter_ns()
+        phases["ck_qualification"].append((t1 - t0) / 1000.0)
+
+        cand_bytes = selected_cname.encode()
+        t0 = time.perf_counter_ns()
+        bridge._composed_reduce_launch_validated(
+            dev_idx,
+            ck._sem_bytes,
+            lay_bytes,
+            cand_bytes,
+            ts,
+            ptrs,
+            span_bytes,
+            packed,
+            **ck._options,
+        )
+        t1 = time.perf_counter_ns()
+        phases["ck_launch_ffi"].append((t1 - t0) / 1000.0)
+        phases["ck_total"].append((t1 - t_ck0) / 1000.0)
+        phases["ak_plus_ck_total"].append((t1 - t_ak0) / 1000.0)
+
+    torch.cuda.synchronize(device)
+
+    # Separate unseen M range launching directly via bridge_composed_reduce_launch
+    # (without calling bridge_composed_reduce_candidates first) to separate
+    # ComposedBody::new descriptor re-parsing from 20-candidate enumeration.
+    direct_base = base_unseen + unseen_count
+    half = max(1, unseen_count // 2)
+    direct_rows = [direct_base + i for i in range(2 * half)]
+    max_m2 = max(direct_rows)
+    big_x2 = torch.randn((max_m2, 4096), device=device, dtype=torch.float32)
+    big_y2 = torch.empty_like(big_x2)
+    big_m2 = torch.empty((max_m2, 1), device=device, dtype=torch.float32)
+    big_r2 = torch.empty((max_m2, 1), device=device, dtype=torch.float32)
+    direct_rule = []
+    direct_concrete = []
+    concrete_bytes = selected_cname.encode()
+    rule_bytes = b"cubek_rule"
+    for i, m in enumerate(direct_rows):
+        ts = _ordered_ln_tensors(
+            ak.semantic, big_x2[:m], w, b, big_y2[:m], big_m2[:m], big_r2[:m]
+        )
+        packed, _, ptrs, span_bytes = ck.contract._validate_bridge((m,), ts)
+        resolved_layout, _ = legality.composed_operand(
+            ck._semantic, ck._raw_layouts, packed
+        )
+        lay_bytes = json.dumps(
+            resolved_layout, sort_keys=True, separators=(",", ":")
+        ).encode()
+        use_rule = i % 2 == 0
+        t0 = time.perf_counter_ns()
+        bridge._composed_reduce_launch_validated(
+            dev_idx,
+            ck._sem_bytes,
+            lay_bytes,
+            rule_bytes if use_rule else concrete_bytes,
+            ts,
+            ptrs,
+            span_bytes,
+            packed,
+            **ck._options,
+        )
+        t1 = time.perf_counter_ns()
+        if use_rule:
+            direct_rule.append((t1 - t0) / 1000.0)
+        else:
+            direct_concrete.append((t1 - t0) / 1000.0)
+    torch.cuda.synchronize(device)
+
+    out = {"distinct_shapes": unseen_count, "selected_candidate": selected_cname}
+    for name, vals in phases.items():
+        s = _summary(vals)
+        s["mean_us"] = round(statistics.mean(vals), 3)
+        out[name] = s
+    for name, vals in (
+        ("rust_direct_unseen_cubek_rule_no_enum", direct_rule),
+        ("rust_direct_unseen_concrete_no_enum", direct_concrete),
+    ):
+        s = _summary(vals)
+        s["mean_us"] = round(statistics.mean(vals), 3)
+        out[name] = s
+    return out
+
+
 def _run_triton_subprocess(device_name, *, rounds, launches, unseen_count, triton_py):
     """Runs the matched Inductor+Triton E2E suite in the Triton venv."""
     with tempfile.NamedTemporaryFile(
@@ -1042,6 +1238,11 @@ def main(argv=None):
         help="Capture cProfile cumtime table for one E2E workload.",
     )
     parser.add_argument(
+        "--profile-unseen",
+        action="store_true",
+        help="Run a phased micro-breakdown of previously unseen dynamic geometry misses.",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Validate arguments and print planned benchmark matrix without touching GPU.",
@@ -1069,6 +1270,7 @@ def main(argv=None):
             "unseen_count": args.unseen_count,
             "threads": args.threads,
             "with_triton": args.with_triton,
+            "profile_unseen": args.profile_unseen,
             "workloads": {
                 "raw_ffi": list(RAW_FFI_WORKLOADS),
                 "wrapper": list(WRAPPER_WORKLOADS),
@@ -1159,6 +1361,12 @@ def main(argv=None):
                     threads=args.threads,
                     rounds=args.rounds,
                     launches=args.launches,
+                )
+            if args.profile_unseen:
+                result["unseen_dynamic_profile"] = _profile_unseen_dynamic(
+                    torch,
+                    device,
+                    unseen_count=args.unseen_count,
                 )
         else:
             e2e_res, cprof = _measure_e2e(

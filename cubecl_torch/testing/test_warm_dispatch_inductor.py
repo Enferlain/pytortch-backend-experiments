@@ -1056,9 +1056,11 @@ def test_sharded_counter_concurrent_reads_retirement_and_resets():
 
     def resetter():
         try:
-            for _ in range(80):
+            count = 0
+            while not stop.is_set() or count < 80:
                 counter.set(0)
                 _ = counter.value
+                count += 1
         except BaseException as exc:  # noqa: BLE001
             errors.append(exc)
 
@@ -1086,10 +1088,9 @@ def test_sharded_counter_concurrent_reads_retirement_and_resets():
     all_threads = (*readers, gc_thread, res, spawner)
     for t in all_threads:
         t.start()
-    res.join(timeout=15.0)
     spawner.join(timeout=15.0)
     stop.set()
-    for t in (*readers, gc_thread):
+    for t in (*readers, gc_thread, res):
         t.join(timeout=15.0)
     assert not any(t.is_alive() for t in all_threads), "counter deadlocked"
     assert not errors, errors

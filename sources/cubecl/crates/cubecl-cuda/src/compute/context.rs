@@ -12,7 +12,7 @@ use cubecl_server::compiler::{ArtifactId, KernelLoader};
 use cubecl_server::kernel::CubeKernel;
 use cubecl_server::logging::ServerLogger;
 use cudarc::driver::DriverError;
-use cudarc::driver::sys::{CUctx_st, CUfunction_attribute, CUstream};
+use cudarc::driver::sys::{CUctx_st, CUstream};
 use std::os::raw::c_void;
 
 #[derive(Debug)]
@@ -121,17 +121,12 @@ impl CudaContext {
         resources: &mut [*mut c_void],
     ) -> Result<(), LaunchError> {
         let cube_dim = kernel.cube_dim;
-        // SAFETY: `kernel.func` is a valid function handle from a loaded module.
-        // `stream.sys` is a valid CUDA stream. `bindings` contains valid device pointers
-        // for all kernel arguments. The dispatch and cube dimensions are validated by
-        // the caller.
+        // SAFETY: `kernel.func` is a valid function handle from a loaded module
+        // whose max dynamic shared memory attribute was configured once at load.
+        // `stream.sys` is a valid CUDA stream. `resources` contains valid device
+        // pointers for all kernel arguments. The dispatch and cube dimensions
+        // are validated by the caller.
         unsafe {
-            cudarc::driver::result::function::set_function_attribute(
-                kernel.func,
-                CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                kernel.shared_mem_bytes as i32,
-            )
-            .map_err(|err| launch_failed("cuFuncSetAttribute", err))?;
             // Every argument is ready: a window waiting for this launch starts here.
             self.profiler.launching(stream.sys);
             cudarc::driver::result::launch_kernel(
