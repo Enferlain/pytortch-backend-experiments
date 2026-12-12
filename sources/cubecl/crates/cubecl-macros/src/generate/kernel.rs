@@ -264,6 +264,35 @@ impl Launch {
         )
     }
 
+    /// Registers runtime arguments into `launcher` without retaining compilation args
+    /// (for launching an already-prepared kernel).
+    pub fn arg_registers_discard(&self) -> TokenStream {
+        let launch_arg = prelude_type("LaunchArg");
+        let io_attr = prelude_type("BufferIOAttr");
+        let mut defined = quote! {};
+
+        self.runtime_params().for_each(|input| {
+            let declared = match &input.ty {
+                syn::Type::Reference(r) if r.mutability.is_none() => {
+                    quote![#io_attr::ReadOnly]
+                }
+                _ => quote![#io_attr::ReadWrite],
+            };
+            let ty = strip_ref(input.ty.clone());
+            let ty = anon_lifetime_to_static(ty);
+            let ident = &input.name;
+            let name = ident.to_string();
+
+            defined.extend(quote! {
+                launcher.name_argument(#name);
+                launcher.declare_io(#declared);
+                let _ = <#ty as #launch_arg>::register(#ident, &mut launcher);
+            });
+        });
+
+        defined
+    }
+
     pub fn io_mappings(&self) -> TokenStream {
         let launch_arg = prelude_type("LaunchArg");
         let mut define = quote! {};

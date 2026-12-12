@@ -1,9 +1,12 @@
 //! Launches one routine at one of its settings, on the device it was listed for
 //! ([`ReduceSettingLauncher`]).
 
+use crate::PrepareLaunchError;
 use crate::kernels::{
-    HypercubeAtomicReduceRoutine, ReduceBlueprint, ReduceRoutine, ReduceRoutineProblem,
-    ReduceTensors, launch_zeroed_atomic, launch_zeroed_atomic_unbound,
+    HypercubeAtomicReduceRoutine, NonAtomicBlueprint, PreparedReduceLaunch,
+    PreparedReduceUnboundLaunch, ReduceBlueprint, ReduceRoutine, ReduceRoutineProblem,
+    ReduceTensors, launch_zeroed_atomic, launch_zeroed_atomic_unbound, prepare_stored_atomic,
+    prepare_stored_non_atomic, prepare_unbound_to_non_atomic,
 };
 use core::marker::PhantomData;
 use cubecl::prelude::{LaunchArg, TensorBinding};
@@ -71,10 +74,7 @@ where
     }
 
     /// The estimate of the launch this setting prepares for `problem` on this device.
-    pub(crate) fn estimate_problem(
-        &self,
-        problem: &ReduceRoutineProblem,
-    ) -> Option<KernelEstimate>
+    pub(crate) fn estimate_problem(&self, problem: &ReduceRoutineProblem) -> Option<KernelEstimate>
     where
         R: Routine<Problem = ReduceRoutineProblem>,
     {
@@ -122,9 +122,40 @@ where
         let (blueprint, grid) = R::prepare(&self.hw, tensors.problem(), &self.settings)?;
         R::launch_unbound_to::<I, O>(tensors, blueprint, grid, input, output)
     }
+
+    /// Prepares a reusable stored-buffer [`PreparedReduceLaunch`] for `tensors` at this setting.
+    pub(crate) fn prepare_launch(
+        &self,
+        tensors: &ReduceTensors,
+        wrap: impl FnOnce(ReduceBlueprint<M>) -> NonAtomicBlueprint,
+    ) -> Result<PreparedReduceLaunch, PrepareLaunchError> {
+        let (blueprint, grid) = R::prepare(&self.hw, tensors.problem(), &self.settings)?;
+        prepare_stored_non_atomic(tensors, blueprint, grid, wrap)
+    }
+
+    /// Prepares a reusable fused [`PreparedReduceUnboundLaunch`] for `tensors` at this setting.
+    pub(crate) fn prepare_launch_unbound_to<I: TileOperand, O: DestinationLaunch>(
+        &self,
+        tensors: &ReduceTensors<Geometry, Geometry>,
+        input: impl FnOnce(Unbound) -> <I::Arg as LaunchArg>::RuntimeArg,
+        output: impl FnOnce(Unbound) -> O::Operand,
+        wrap: impl FnOnce(ReduceBlueprint<M>) -> NonAtomicBlueprint,
+    ) -> Result<PreparedReduceUnboundLaunch<I, O>, PrepareLaunchError> {
+        let (blueprint, grid) = R::prepare(&self.hw, tensors.problem(), &self.settings)?;
+        prepare_unbound_to_non_atomic::<M, I, O>(tensors, blueprint, grid, input, output, wrap)
+    }
 }
 
 impl ReduceSettingLauncher<HypercubeAtomicReduceRoutine> {
+    /// Prepares a reusable zeroed atomic [`PreparedReduceLaunch`] for `tensors` at this setting.
+    pub(crate) fn prepare_launch_zeroed(
+        &self,
+        tensors: &ReduceTensors,
+    ) -> Result<PreparedReduceLaunch, PrepareLaunchError> {
+        let prepared =
+            HypercubeAtomicReduceRoutine::prepare(&self.hw, tensors.problem(), &self.settings)?;
+        prepare_stored_atomic(&self.hw, tensors, prepared)
+    }
     /// `tensors` summed at this setting into their output, which the zeroing sets first. Both
     /// routines prepare before either launches.
     ///

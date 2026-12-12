@@ -195,6 +195,11 @@ impl NarrowBindings {
     pub fn contains_position(&self, position: usize) -> bool {
         holds_position(self.positions, position)
     }
+
+    /// Whether every binding marked narrow in `self` is also marked narrow in `actual`.
+    pub fn is_subset_of(&self, actual: Self) -> bool {
+        (self.positions & !actual.positions) == 0
+    }
 }
 
 /// The bit of binding `position` in a [`NarrowBindings`], `None` past the 64 it holds.
@@ -333,5 +338,25 @@ mod tests {
         bindings.insert_position(64);
         assert!(!bindings.contains_position(64));
         assert_eq!(bindings, NarrowBindings::default());
+    }
+
+    #[test]
+    fn narrow_bindings_subset_check() {
+        let mut prepared = NarrowBindings::default();
+        prepared.insert_position(0);
+        prepared.insert_position(2);
+
+        let mut exact = NarrowBindings::default();
+        exact.insert_position(0);
+        exact.insert_position(2);
+        assert!(prepared.is_subset_of(exact));
+
+        let mut superset = exact;
+        superset.insert_position(3);
+        assert!(prepared.is_subset_of(superset));
+
+        let mut missing = NarrowBindings::default();
+        missing.insert_position(0);
+        assert!(!prepared.is_subset_of(missing));
     }
 }

@@ -1,8 +1,10 @@
 //! A routine at one of its settings, whichever routine it is ([`ReduceCandidate`]).
 
+use crate::PrepareLaunchError;
 use crate::kernels::{
     CubeStagedReduceRoutine, HypercubeAtomicReduceRoutine, HypercubeLastArrivalReduceRoutine,
-    PlaneShuffleReduceRoutine, ReduceKey, ReducePrepared, ReduceRoutineBlueprint,
+    NonAtomicBlueprint, PlaneShuffleReduceRoutine, PreparedReduceLaunch,
+    PreparedReduceUnboundLaunch, ReduceKey, ReducePrepared, ReduceRoutineBlueprint,
     ReduceRoutineProblem, ReduceSettingLauncher, ReduceTensors, UnitDirectReduceRoutine,
 };
 use cubecl::prelude::{LaunchArg, TensorBinding};
@@ -142,6 +144,28 @@ impl ReduceCandidate {
     ) -> Result<(), Decline> {
         self.launcher
             .launch_unbound_to::<I, O>(tensors, input, output)
+    }
+
+    /// Prepares a reusable stored-buffer [`PreparedReduceLaunch`] for `tensors` at this
+    /// candidate's setting, running problem preparation, tile derivation, and
+    /// [`Client::prepare_kernel`](cubecl::client::Client::prepare_kernel) once.
+    pub fn prepare_launch(
+        &self,
+        tensors: &ReduceTensors,
+    ) -> Result<PreparedReduceLaunch, PrepareLaunchError> {
+        self.launcher.prepare_launch(tensors)
+    }
+
+    /// Prepares a reusable fused [`PreparedReduceUnboundLaunch`] for `tensors` whose input and
+    /// output are bound through `I` and `O`.
+    pub fn prepare_launch_unbound_to<I: TileOperand, O: DestinationLaunch>(
+        &self,
+        tensors: &ReduceTensors<Geometry, Geometry>,
+        input: impl FnOnce(Unbound) -> <I::Arg as LaunchArg>::RuntimeArg,
+        output: impl FnOnce(Unbound) -> O::Operand,
+    ) -> Result<PreparedReduceUnboundLaunch<I, O>, PrepareLaunchError> {
+        self.launcher
+            .prepare_launch_unbound_to::<I, O>(tensors, input, output)
     }
 }
 
@@ -350,6 +374,71 @@ impl ReduceCandidateLauncher {
             ReduceCandidateLauncherDispatch::HypercubeAtomic(_) => Err(Decline::Unserved {
                 why: "atomic hypercube adds partials across cubes and cannot fuse an output destination",
             }),
+        }
+    }
+
+    pub fn prepare_launch(
+        &self,
+        tensors: &ReduceTensors,
+    ) -> Result<PreparedReduceLaunch, PrepareLaunchError> {
+        match &self.dispatch {
+            ReduceCandidateLauncherDispatch::UnitDirect(candidate) => {
+                candidate.prepare_launch(tensors, NonAtomicBlueprint::UnitDirect)
+            }
+            ReduceCandidateLauncherDispatch::PlaneShuffle(candidate) => {
+                candidate.prepare_launch(tensors, NonAtomicBlueprint::PlaneShuffle)
+            }
+            ReduceCandidateLauncherDispatch::CubeStaged(candidate) => {
+                candidate.prepare_launch(tensors, NonAtomicBlueprint::CubeStaged)
+            }
+            ReduceCandidateLauncherDispatch::HypercubeLastArrival(candidate) => {
+                candidate.prepare_launch(tensors, NonAtomicBlueprint::HypercubeLastArrival)
+            }
+            ReduceCandidateLauncherDispatch::HypercubeAtomic(candidate) => {
+                candidate.prepare_launch_zeroed(tensors)
+            }
+        }
+    }
+
+    pub fn prepare_launch_unbound_to<I: TileOperand, O: DestinationLaunch>(
+        &self,
+        tensors: &ReduceTensors<Geometry, Geometry>,
+        input: impl FnOnce(Unbound) -> <I::Arg as LaunchArg>::RuntimeArg,
+        output: impl FnOnce(Unbound) -> O::Operand,
+    ) -> Result<PreparedReduceUnboundLaunch<I, O>, PrepareLaunchError> {
+        match &self.dispatch {
+            ReduceCandidateLauncherDispatch::UnitDirect(candidate) => candidate
+                .prepare_launch_unbound_to::<I, O>(
+                    tensors,
+                    input,
+                    output,
+                    NonAtomicBlueprint::UnitDirect,
+                ),
+            ReduceCandidateLauncherDispatch::PlaneShuffle(candidate) => candidate
+                .prepare_launch_unbound_to::<I, O>(
+                    tensors,
+                    input,
+                    output,
+                    NonAtomicBlueprint::PlaneShuffle,
+                ),
+            ReduceCandidateLauncherDispatch::CubeStaged(candidate) => candidate
+                .prepare_launch_unbound_to::<I, O>(
+                    tensors,
+                    input,
+                    output,
+                    NonAtomicBlueprint::CubeStaged,
+                ),
+            ReduceCandidateLauncherDispatch::HypercubeLastArrival(candidate) => candidate
+                .prepare_launch_unbound_to::<I, O>(
+                    tensors,
+                    input,
+                    output,
+                    NonAtomicBlueprint::HypercubeLastArrival,
+                ),
+            ReduceCandidateLauncherDispatch::HypercubeAtomic(_) => Err(Decline::Unserved {
+                why: "atomic hypercube adds partials across cubes and cannot fuse an output destination",
+            }
+            .into()),
         }
     }
 

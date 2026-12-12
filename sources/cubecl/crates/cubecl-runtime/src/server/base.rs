@@ -6,8 +6,8 @@ use crate::{
     compiler::CompilationError,
     config::{CubeClRuntimeConfig, RuntimeConfig, compilation::BoundsCheckMode},
     execution::LaunchMode,
-    id::GraphId,
-    kernel::CubeKernel,
+    id::{GraphId, KernelId},
+    kernel::{CubeKernel, KernelDefinition, KernelMetadata, PrecompiledSource},
     logging::ServerLogger,
     memory_management::{
         ManagedMemoryHandle, ManagedMemoryId, MemoryAllocationMode, StreamMemoryReport,
@@ -851,6 +851,193 @@ pub trait StreamAllocator: Send + Sync {
     fn free(&self, ptr: u64, stream: u64);
 }
 
+/// Adapter that lets an `Arc<dyn CubeKernel>` satisfy `Box<dyn CubeKernel>` for
+/// the single portable default [`Server::launch_prepared`] fallback, reusing the
+/// cached `KernelId` and name so fallback launches skip rebuilding/hashing `Info`.
+struct SharedKernel {
+    kernel: Arc<dyn CubeKernel>,
+    kernel_id: KernelId,
+    name: &'static str,
+}
+
+impl KernelMetadata for SharedKernel {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn id(&self) -> KernelId {
+        self.kernel_id.clone()
+    }
+
+    fn address_type(&self) -> ElemType {
+        self.kernel.address_type()
+    }
+}
+
+impl CubeKernel for SharedKernel {
+    fn define(&self) -> KernelDefinition {
+        self.kernel.define()
+    }
+
+    fn source(&self) -> Option<PrecompiledSource> {
+        self.kernel.source()
+    }
+}
+
+enum PreparedKernelInner {
+    /// Single portable fallback stored directly inside [`PreparedKernel`] — zero
+    /// per-backend handle tables duplicated across HIP, Metal, wgpu, or CPU servers.
+    Fallback {
+        kernel: Arc<dyn CubeKernel>,
+        kernel_id: KernelId,
+        name: &'static str,
+    },
+    /// Backend-specialized immutable compiled executable scoped to `device_id`.
+    Backend {
+        device_id: DeviceId,
+        kernel_id: KernelId,
+        name: &'static str,
+        executable: Arc<dyn core::any::Any + Send + Sync>,
+    },
+}
+
+/// A value-owned prepared kernel returned by [`Client::prepare_kernel`] /
+/// [`Server::prepare_kernel`] and executed via [`Client::launch_prepared`] /
+/// [`Server::launch_prepared`].
+///
+/// Cheap to clone (`Arc` increment). Dropping a `PreparedKernel` never races with
+/// in-flight launches because each submitted launch retains its own `Arc` clone
+/// until the server finishes enqueueing it.
+#[derive(Clone)]
+pub struct PreparedKernel {
+    inner: Arc<PreparedKernelInner>,
+}
+
+impl PreparedKernel {
+    /// Constructs a portable fallback prepared kernel storing `kernel` directly.
+    pub fn fallback(kernel: Box<dyn CubeKernel>) -> Self {
+        let kernel_id = kernel.id();
+        let name = kernel.name();
+        Self {
+            inner: Arc::new(PreparedKernelInner::Fallback {
+                kernel: Arc::from(kernel),
+                kernel_id,
+                name,
+            }),
+        }
+    }
+
+    /// Constructs a backend-specialized prepared kernel holding an immutable
+    /// backend executable scoped to `device_id`.
+    pub fn backend<T: Send + Sync + 'static>(
+        device_id: DeviceId,
+        kernel_id: KernelId,
+        name: &'static str,
+        executable: T,
+    ) -> Self {
+        Self {
+            inner: Arc::new(PreparedKernelInner::Backend {
+                device_id,
+                kernel_id,
+                name,
+                executable: Arc::new(executable),
+            }),
+        }
+    }
+
+    /// Returns `(kernel_id, executable)` when this prepared kernel is a backend
+    /// specialization for `device_id` whose payload has type `T`.
+    pub fn downcast_backend<T: Send + Sync + 'static>(
+        &self,
+        device_id: DeviceId,
+    ) -> Option<(&KernelId, &T)> {
+        match &*self.inner {
+            PreparedKernelInner::Backend {
+                device_id: prepared_device,
+                kernel_id,
+                executable,
+                ..
+            } if *prepared_device == device_id => {
+                executable.downcast_ref::<T>().map(|exec| (kernel_id, exec))
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns a `Box<dyn CubeKernel>` wrapper when this prepared kernel uses the
+    /// portable fallback representation, or `None` for a backend specialization.
+    pub fn fallback_kernel(&self) -> Option<Box<dyn CubeKernel>> {
+        match &*self.inner {
+            PreparedKernelInner::Fallback {
+                kernel,
+                kernel_id,
+                name,
+            } => Some(Box::new(SharedKernel {
+                kernel: Arc::clone(kernel),
+                kernel_id: kernel_id.clone(),
+                name,
+            })),
+            PreparedKernelInner::Backend { .. } => None,
+        }
+    }
+
+    /// The [`KernelId`] this prepared kernel was compiled with.
+    pub fn kernel_id(&self) -> &KernelId {
+        match &*self.inner {
+            PreparedKernelInner::Fallback { kernel_id, .. }
+            | PreparedKernelInner::Backend { kernel_id, .. } => kernel_id,
+        }
+    }
+
+    /// The kernel name for diagnostics and execution logging.
+    pub fn name(&self) -> &'static str {
+        match &*self.inner {
+            PreparedKernelInner::Fallback { name, .. }
+            | PreparedKernelInner::Backend { name, .. } => name,
+        }
+    }
+
+    /// The [`DeviceId`] this prepared kernel is specialized for, or `None` for the
+    /// portable fallback representation.
+    pub fn device_id(&self) -> Option<DeviceId> {
+        match &*self.inner {
+            PreparedKernelInner::Fallback { .. } => None,
+            PreparedKernelInner::Backend { device_id, .. } => Some(*device_id),
+        }
+    }
+
+    /// Whether this prepared kernel carries a backend-specialized executable rather
+    /// than the portable fallback.
+    pub fn is_backend(&self) -> bool {
+        matches!(&*self.inner, PreparedKernelInner::Backend { .. })
+    }
+}
+
+impl Debug for PreparedKernel {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match &*self.inner {
+            PreparedKernelInner::Fallback {
+                kernel_id, name, ..
+            } => f
+                .debug_struct("PreparedKernel::Fallback")
+                .field("name", name)
+                .field("kernel_id", kernel_id)
+                .finish(),
+            PreparedKernelInner::Backend {
+                device_id,
+                kernel_id,
+                name,
+                ..
+            } => f
+                .debug_struct("PreparedKernel::Backend")
+                .field("device_id", device_id)
+                .field("name", name)
+                .field("kernel_id", kernel_id)
+                .finish(),
+        }
+    }
+}
+
 /// The compute server is responsible for handling resources and computations over resources.
 ///
 /// Everything in the server is mutable, therefore it should be solely accessed through the
@@ -981,6 +1168,57 @@ pub trait Server:
         stream_id: StreamId,
         launch_mode: LaunchMode,
     );
+
+    /// Prepares `kernel` for repeated launches via [`launch_prepared`](Self::launch_prepared).
+    ///
+    /// Backends that specialize this method compile and load `kernel` once (firing any
+    /// installed compilation observer, disk cache, and validation identical to
+    /// [`launch`](Self::launch)) and return a value-owned [`PreparedKernel`] carrying
+    /// the immutable compiled executable.
+    ///
+    /// The single portable default stores `kernel` directly inside [`PreparedKernel`]
+    /// so backends without a specialization (HIP, Metal, wgpu, CPU) work automatically
+    /// without per-backend handle tables.
+    fn prepare_kernel(
+        &mut self,
+        kernel: Box<dyn CubeKernel>,
+        stream_id: StreamId,
+    ) -> Result<PreparedKernel, ServerError> {
+        let _ = stream_id;
+        Ok(PreparedKernel::fallback(kernel))
+    }
+
+    /// Executes a kernel previously prepared by [`prepare_kernel`](Self::prepare_kernel).
+    ///
+    /// # Panics
+    ///
+    /// The portable default panics if given a backend-specialized [`PreparedKernel`]
+    /// created by another backend's [`Server::prepare_kernel`] specialization.
+    ///
+    /// # Safety
+    ///
+    /// Same safety contract as [`launch`](Self::launch), and `bindings` must match
+    /// the argument ABI the prepared kernel was compiled for.
+    unsafe fn launch_prepared(
+        &mut self,
+        prepared: &PreparedKernel,
+        count: CubeCount,
+        bindings: KernelArguments,
+        stream_id: StreamId,
+        launch_mode: LaunchMode,
+    ) {
+        if let Some(kernel) = prepared.fallback_kernel() {
+            // SAFETY: caller upholds the same contract as `Server::launch`.
+            unsafe { self.launch(kernel, count, bindings, stream_id, launch_mode) };
+        } else {
+            panic!(
+                "PreparedKernel `{}` specialized for {:?} was passed to a Server without a \
+                 matching `launch_prepared` implementation",
+                prepared.name(),
+                prepared.device_id(),
+            );
+        }
+    }
 
     /// Flush all outstanding tasks in the server.
     ///
@@ -2955,5 +3193,83 @@ mod tests {
         assert_eq!(written.len(), 1, "the undeclared resource reads as written");
         assert!(core::ptr::eq(written[0], args.buffers().next().unwrap()));
         assert_eq!(args.buffers_read(None).count(), 2);
+    }
+
+    #[test_log::test]
+    fn prepared_kernel_fallback_delegates_metadata_and_definition() {
+        use cubecl_ir::{Scope, settings::KernelSettings};
+
+        struct DummyKernel(u32);
+
+        impl KernelMetadata for DummyKernel {
+            fn name(&self) -> &'static str {
+                "dummy_prepared_kernel"
+            }
+
+            fn id(&self) -> KernelId {
+                KernelId::new::<Self>().with_info(self.0)
+            }
+
+            fn address_type(&self) -> ElemType {
+                ElemType::UInt(cubecl_ir::UIntKind::U32)
+            }
+        }
+
+        impl CubeKernel for DummyKernel {
+            fn define(&self) -> KernelDefinition {
+                KernelDefinition {
+                    body: Scope::dummy(),
+                    info: cubecl_ir::metadata::Info::default(),
+                    settings: KernelSettings::new(
+                        cubecl_ir::settings::Dim3::new_single(),
+                        cubecl_ir::settings::ExecutionMode::Checked,
+                        cubecl_ir::AddressType::U32,
+                    ),
+                }
+            }
+        }
+
+        let prepared = PreparedKernel::fallback(Box::new(DummyKernel(42)));
+        assert!(!prepared.is_backend());
+        assert_eq!(prepared.device_id(), None);
+        assert_eq!(prepared.name(), "dummy_prepared_kernel");
+        assert_eq!(
+            prepared.kernel_id(),
+            &KernelId::new::<DummyKernel>().with_info(42u32)
+        );
+
+        let cloned = prepared.clone();
+        let boxed = cloned.fallback_kernel().expect("fallback kernel present");
+        assert_eq!(boxed.name(), "dummy_prepared_kernel");
+        assert_eq!(boxed.id(), *prepared.kernel_id());
+        assert_eq!(
+            boxed.address_type(),
+            ElemType::UInt(cubecl_ir::UIntKind::U32)
+        );
+    }
+
+    #[test_log::test]
+    fn prepared_kernel_backend_downcast_checks_device_and_type() {
+        struct FakeExec(u64);
+        struct OtherExec;
+
+        let dev0 = DeviceId::new(0, 0);
+        let dev1 = DeviceId::new(0, 1);
+        let kid = KernelId::new::<FakeExec>().with_info(7u32);
+        let prepared = PreparedKernel::backend(dev0, kid.clone(), "fake_exec", FakeExec(99));
+
+        assert!(prepared.is_backend());
+        assert_eq!(prepared.device_id(), Some(dev0));
+        assert_eq!(prepared.name(), "fake_exec");
+        assert!(prepared.fallback_kernel().is_none());
+
+        let (got_id, exec) = prepared
+            .downcast_backend::<FakeExec>(dev0)
+            .expect("matching device and type");
+        assert_eq!(got_id, &kid);
+        assert_eq!(exec.0, 99);
+
+        assert!(prepared.downcast_backend::<FakeExec>(dev1).is_none());
+        assert!(prepared.downcast_backend::<OtherExec>(dev0).is_none());
     }
 }

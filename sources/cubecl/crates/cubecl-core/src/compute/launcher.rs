@@ -8,13 +8,13 @@ use alloc::string::{String, ToString};
 use core::cell::RefCell;
 use cubecl_ir::{
     AddressType, ElemType, Scope,
-    settings::{KernelSettings, NarrowBindings},
+    settings::{ExecutionMode, KernelSettings, NarrowBindings},
 };
 use cubecl_runtime::id::static_sizes_requested;
 use cubecl_runtime::kernel::BufferIOAttr;
 use cubecl_runtime::server::{
     ArgumentOverflow, BufferBinding, CubeCount, KernelResource, LaunchError, PeerAccess,
-    PeerBinding, TensorMapBinding,
+    PeerBinding, PreparedKernel, ServerError, TensorMapBinding,
 };
 use cubecl_runtime::{client::Client, kernel::CubeKernel, server::KernelArguments};
 
@@ -154,6 +154,97 @@ impl KernelLauncher {
         let kernel = Box::new(kernel);
 
         client.launch(kernel, cube_count, bindings)
+    }
+
+    /// Compiles and loads `kernel` once on `client`, discarding the argument
+    /// registrations accumulated in this launcher (draining the thread-local
+    /// `InfoBuilder` without dispatching work).
+    #[track_caller]
+    pub fn prepare<K: CubeKernel>(
+        self,
+        kernel: K,
+        client: &Client,
+    ) -> Result<PreparedKernel, ServerError> {
+        self.discard();
+        client.prepare_kernel(Box::new(kernel))
+    }
+
+    /// Launches a previously prepared kernel of concrete type `K` with the runtime
+    /// bindings registered in this launcher.
+    ///
+    /// Enforces kernel type identity (`K`), [`ExecutionMode`] parity, `narrow_bindings`
+    /// safety, and `static_sizes` compatibility against `prepared.kernel_id()` before
+    /// enqueueing, attaching a [`LaunchError`] to `bindings.argument_error` on any
+    /// mismatch so the server refuses the launch cleanly and taints its outputs.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure the registered runtime arguments match the
+    /// `CompilationArg` and `#[define]` ABI that `prepared` was compiled with (for
+    /// example, identical alias/non-alias, `ComptimeOption` presence, and element
+    /// types), since warm prepared launches skip full `CompilationArg` equality checks.
+    #[track_caller]
+    pub unsafe fn launch_prepared<K: 'static>(
+        mut self,
+        cube_count: CubeCount,
+        prepared: &PreparedKernel,
+        expected_mode: ExecutionMode,
+        client: &Client,
+    ) {
+        if let Some(overflow) = &mut self.overflow {
+            overflow.kernel = prepared.name().to_string();
+        }
+        let kernel_id = prepared.kernel_id();
+        let type_ok = kernel_id.is_kernel::<K>();
+        let mode_ok = kernel_id.mode() == expected_mode;
+        let expected_narrow = kernel_id.narrow_bindings();
+        let narrow_ok = expected_narrow.is_subset_of(self.settings.narrow_bindings);
+        let static_sizes_ok = match kernel_id.static_sizes() {
+            Some(expected) => self.settings.static_sizes.as_ref() == Some(expected),
+            None => true,
+        };
+        let mut bindings = self.into_bindings();
+        if bindings.argument_error.is_none() {
+            if !type_ok {
+                bindings.argument_error = Some(LaunchError::Unknown {
+                    reason: alloc::format!(
+                        "PreparedKernel `{}` does not match target kernel type `{}`",
+                        prepared.name(),
+                        core::any::type_name::<K>()
+                    ),
+                    backtrace: cubecl_environment::backtrace::BackTrace::capture(),
+                });
+            } else if !mode_ok {
+                bindings.argument_error = Some(LaunchError::Unknown {
+                    reason: alloc::format!(
+                        "PreparedKernel `{}` was prepared with mode {:?} and cannot launch as {:?}",
+                        prepared.name(),
+                        kernel_id.mode(),
+                        expected_mode
+                    ),
+                    backtrace: cubecl_environment::backtrace::BackTrace::capture(),
+                });
+            } else if !narrow_ok {
+                bindings.argument_error = Some(LaunchError::Unknown {
+                    reason: alloc::format!(
+                        "Kernel `{}` was prepared with narrow bindings that a runtime buffer \
+                         exceeds (> 4 GiB)",
+                        prepared.name()
+                    ),
+                    backtrace: cubecl_environment::backtrace::BackTrace::capture(),
+                });
+            } else if !static_sizes_ok {
+                bindings.argument_error = Some(LaunchError::Unknown {
+                    reason: alloc::format!(
+                        "Kernel `{}` was prepared with static_sizes and launched with different \
+                         tensor shapes, strides, or index scalars",
+                        prepared.name()
+                    ),
+                    backtrace: cubecl_environment::backtrace::BackTrace::capture(),
+                });
+            }
+        }
+        client.launch_prepared(prepared, cube_count, bindings)
     }
 
     /// Drop a launcher that will never launch, releasing what it registered.
@@ -409,6 +500,34 @@ impl KernelLauncher {
         }
         Self {
             address_type: settings.address_type,
+            settings,
+            resources: Vec::new(),
+            declared_io: Vec::new(),
+            declaring: BufferIOAttr::ReadWrite,
+            argument: "",
+            overflow: None,
+            #[cfg(not(feature = "std"))]
+            info: InfoBuilder::default(),
+            #[cfg(not(feature = "std"))]
+            scope: Scope::dummy(),
+        }
+    }
+
+    /// Creates a launcher for rebinding runtime arguments onto an already
+    /// prepared kernel. `check_static_sizes` mirrors whether the prepared
+    /// kernel was compiled with `static_sizes`, independent of the caller's
+    /// current thread-local `with_static_sizes` flag.
+    pub fn new_prepared(address_type: AddressType, check_static_sizes: bool) -> Self {
+        let mut settings = KernelSettings::new(
+            cubecl_ir::settings::Dim3::new_single(),
+            cubecl_ir::settings::ExecutionMode::Unchecked,
+            address_type,
+        );
+        if check_static_sizes {
+            settings.static_sizes = Some(Default::default());
+        }
+        Self {
+            address_type,
             settings,
             resources: Vec::new(),
             declared_io: Vec::new(),

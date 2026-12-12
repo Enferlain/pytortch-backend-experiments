@@ -12,9 +12,9 @@ use cubecl_core::{
     prelude::*,
     server::{
         BufferBinding, CommunicationTiming, ComputeWait, CopyDescriptor, Handle, KernelArguments,
-        KernelResource, LaunchError, PeerAccess, PeerBinding, ProfileError, ProfilingToken,
-        Reduction, SendOutcome, SendReport, ServerCommunication, ServerError, ServerUtilities,
-        TensorMapBinding, TensorMapMeta,
+        KernelResource, LaunchError, PeerAccess, PeerBinding, PreparedKernel, ProfileError,
+        ProfilingToken, Reduction, SendOutcome, SendReport, ServerCommunication, ServerError,
+        ServerUtilities, TensorMapBinding, TensorMapMeta,
     },
     zspace::SmallVec,
 };
@@ -116,6 +116,20 @@ fn create_info(command: &mut Command<'_>, words: &[u64]) -> Result<Handle, Serve
         .write(sys, dst, words)?;
     Ok(handle)
 }
+
+/// Immutable CUDA executable stored inside a backend [`PreparedKernel`].
+#[derive(Debug)]
+struct CudaPrepared {
+    compiled: CudaCompiledKernel,
+}
+
+// SAFETY: `CUfunction` (`*mut CUfunc_st`) is an immutable opaque CUDA driver
+// handle belonging to a module kept resident by `CudaContext`'s `KernelLoader`
+// for the lifetime of the device context (never unloaded by `CudaContext`).
+// It is only dereferenced on the matching `device_id` inside serialized server
+// access via `DeviceHandle`.
+unsafe impl Send for CudaPrepared {}
+unsafe impl Sync for CudaPrepared {}
 
 #[derive(Debug)]
 pub struct CudaServer {
@@ -257,91 +271,89 @@ impl Server for CudaServer {
         let Some(loaded) = self.load_or_fail(kernel, &id, &bindings, stream_id, launch_mode) else {
             return;
         };
-        // A discarded launch stops right here, after compilation and before anything
-        // that touches a buffer: resolving resources, building tensor maps,
-        // uploading metadata or reading a dynamic cube count would materialize
-        // memory the run exists to leave unmapped.
-        // A planning run's launch builds what the launch path allocates — its
-        // metadata buffer, the staging that uploads it — and stops before the
-        // dispatch, so the recorded run allocates none of it.
-        if launch_mode == LaunchMode::Resolve {
-            // A failure here is the recorded run's to report: it repeats this
-            // launch and needs what failed to build.
-            let _ = self.launch_checked(
-                id.kernel,
-                &loaded,
-                (1, 1, 1),
+        self.dispatch_loaded(&id.kernel, &loaded, count, bindings, stream_id, launch_mode);
+    }
+
+    fn prepare_kernel(
+        &mut self,
+        kernel: Box<dyn CubeKernel>,
+        _stream_id: StreamId,
+    ) -> Result<PreparedKernel, ServerError> {
+        self.ctx
+            .unsafe_set_current()
+            .map_err(|err| ServerError::Generic {
+                reason: format!(
+                    "making the context of {:?} current failed: {err}",
+                    self.device_id
+                ),
+                backtrace: BackTrace::capture(),
+            })?;
+        let name = kernel.name();
+        let id = ArtifactId {
+            kernel: kernel.id(),
+            variant: (),
+        };
+        let compiled = self
+            .ctx
+            .load_kernel(&*kernel, &id, &self.streams.logger)
+            .map_err(ServerError::Launch)?;
+        Ok(PreparedKernel::backend(
+            self.device_id,
+            id.kernel,
+            name,
+            CudaPrepared { compiled },
+        ))
+    }
+
+    unsafe fn launch_prepared(
+        &mut self,
+        prepared: &PreparedKernel,
+        count: CubeCount,
+        bindings: KernelArguments,
+        stream_id: StreamId,
+        launch_mode: LaunchMode,
+    ) {
+        if let Some((kernel_id, cuda)) = prepared.downcast_backend::<CudaPrepared>(self.device_id) {
+            self.dispatch_loaded(
+                kernel_id,
+                &cuda.compiled,
+                count,
                 bindings,
                 stream_id,
                 launch_mode,
             );
             return;
         }
-        if launch_mode.discards_launch() {
+        if let Some(boxed) = prepared.fallback_kernel() {
+            // SAFETY: caller upholds `Server::launch` contract.
+            unsafe { self.launch(boxed, count, bindings, stream_id, launch_mode) };
             return;
         }
-        let kernel_id = id.kernel;
-        let io = loaded.io.as_deref();
-        // What the launch does with memory of other devices, settled with
-        // their owners however the launch ends.
-        let peers = PeerLaunch::new(&bindings, io);
-
-        // The count resolves before the scope opens, because entering the
-        // scope replaces whatever claim the outputs carry — and a count that
-        // resolves to zero enqueues nothing, so those claims must be left
-        // exactly as they were, which no exit can restore once entry took
-        // them.
-        let count = match self.resolve_cube_count(count, stream_id) {
-            Ok(count) => count,
-            Err(err) => {
-                // The launch cannot run, so its outputs take the failure
-                // exactly as a failed launch's would: a tainted or unreadable
-                // count buffer travels to everything downstream of it.
-                let mut written = self.write_set();
-                written.extend(bindings.buffers_written(io).cloned());
-                peers.failed(&err);
-                failed_writing(self, stream_id, written, err);
-                return;
-            }
+        let reason = if prepared.device_id() == Some(self.device_id) {
+            format!(
+                "PreparedKernel `{}` carries a non-CUDA backend payload and cannot launch on {:?}",
+                prepared.name(),
+                self.device_id,
+            )
+        } else {
+            format!(
+                "PreparedKernel `{}` was prepared for {:?} and cannot launch on {:?}",
+                prepared.name(),
+                prepared.device_id(),
+                self.device_id,
+            )
         };
-        // Zero threads: the driver rejects a zero grid dim, and a launch of
-        // zero threads writes nothing — no scope opens, so a claim an earlier
-        // failure holds on the outputs stays exactly where it was.
-        if count.0 == 0 || count.1 == 0 || count.2 == 0 {
-            return;
-        }
-
-        // The scope claims what the launch writes until the body proves the
-        // work enqueued, so a failure — or a panic — anywhere in it leaves a
-        // read of those buffers failing on the error rather than copying
-        // bytes nothing wrote. An input that already carries a failure skips
-        // the launch instead, and the scope settles that too.
-        let mut written = self.write_set();
-        written.extend(bindings.buffers_written(io).cloned());
-        let Some(written) = peers.refuse_forbidden_writes(self, stream_id, &bindings, io, written)
-        else {
-            return;
+        let err = ServerError::Generic {
+            reason,
+            backtrace: BackTrace::capture(),
         };
-        // A peer input that carries a failure stops the launch as a failed
-        // input of this device would: nothing runs on its stale bytes.
-        if let Some(error) = peers.input_failure() {
-            peers.failed(&error);
-            failed_writing(self, stream_id, written, error);
-            return;
-        }
-        let outcome = ExecuteScope::launching(
-            self,
-            kernel_id.clone(),
-            stream_id,
-            bindings.buffers_read(io),
-            written,
-        )
-        .execute(|server| {
-            server.launch_checked(kernel_id, &loaded, count, bindings, stream_id, launch_mode)
-        });
-        match outcome {
-            ScopedOutcome::Executed(()) => peers.enqueued(),
-            ScopedOutcome::Failed(error) | ScopedOutcome::Skipped(error) => peers.failed(&error),
+        if !launch_mode.discards_launch() {
+            let mut written = self.write_set();
+            written.extend(bindings.buffers_written(None).cloned());
+            PeerLaunch::new(&bindings, None).failed(&err);
+            failed_writing(self, stream_id, written, err);
+        } else {
+            self.profile_failure(&err);
         }
     }
 
@@ -1069,9 +1081,107 @@ impl CudaServer {
         }
     }
 
+    /// Dispatches an already-loaded `CudaCompiledKernel` through the shared
+    /// `LaunchMode`, `PeerLaunch`, `ExecuteScope`, and `launch_checked` pipeline.
+    fn dispatch_loaded(
+        &mut self,
+        kernel_id: &KernelId,
+        loaded: &CudaCompiledKernel,
+        count: CubeCount,
+        bindings: KernelArguments,
+        stream_id: StreamId,
+        launch_mode: LaunchMode,
+    ) {
+        // A discarded launch stops right here, after compilation and before anything
+        // that touches a buffer: resolving resources, building tensor maps,
+        // uploading metadata or reading a dynamic cube count would materialize
+        // memory the run exists to leave unmapped.
+        // A planning run's launch builds what the launch path allocates — its
+        // metadata buffer, the staging that uploads it — and stops before the
+        // dispatch, so the recorded run allocates none of it.
+        if launch_mode == LaunchMode::Resolve {
+            // A failure here is the recorded run's to report: it repeats this
+            // launch and needs what failed to build.
+            let _ = self.launch_checked(
+                kernel_id,
+                loaded,
+                (1, 1, 1),
+                bindings,
+                stream_id,
+                launch_mode,
+            );
+            return;
+        }
+        if launch_mode.discards_launch() {
+            return;
+        }
+        let io = loaded.io.as_deref();
+        // What the launch does with memory of other devices, settled with
+        // their owners however the launch ends.
+        let peers = PeerLaunch::new(&bindings, io);
+
+        // The count resolves before the scope opens, because entering the
+        // scope replaces whatever claim the outputs carry — and a count that
+        // resolves to zero enqueues nothing, so those claims must be left
+        // exactly as they were, which no exit can restore once entry took
+        // them.
+        let count = match self.resolve_cube_count(count, stream_id) {
+            Ok(count) => count,
+            Err(err) => {
+                // The launch cannot run, so its outputs take the failure
+                // exactly as a failed launch's would: a tainted or unreadable
+                // count buffer travels to everything downstream of it.
+                let mut written = self.write_set();
+                written.extend(bindings.buffers_written(io).cloned());
+                peers.failed(&err);
+                failed_writing(self, stream_id, written, err);
+                return;
+            }
+        };
+        // Zero threads: the driver rejects a zero grid dim, and a launch of
+        // zero threads writes nothing — no scope opens, so a claim an earlier
+        // failure holds on the outputs stays exactly where it was.
+        if count.0 == 0 || count.1 == 0 || count.2 == 0 {
+            return;
+        }
+
+        // The scope claims what the launch writes until the body proves the
+        // work enqueued, so a failure — or a panic — anywhere in it leaves a
+        // read of those buffers failing on the error rather than copying
+        // bytes nothing wrote. An input that already carries a failure skips
+        // the launch instead, and the scope settles that too.
+        let mut written = self.write_set();
+        written.extend(bindings.buffers_written(io).cloned());
+        let Some(written) = peers.refuse_forbidden_writes(self, stream_id, &bindings, io, written)
+        else {
+            return;
+        };
+        // A peer input that carries a failure stops the launch as a failed
+        // input of this device would: nothing runs on its stale bytes.
+        if let Some(error) = peers.input_failure() {
+            peers.failed(&error);
+            failed_writing(self, stream_id, written, error);
+            return;
+        }
+        let outcome = ExecuteScope::launching(
+            self,
+            kernel_id.clone(),
+            stream_id,
+            bindings.buffers_read(io),
+            written,
+        )
+        .execute(|server| {
+            server.launch_checked(kernel_id, loaded, count, bindings, stream_id, launch_mode)
+        });
+        match outcome {
+            ScopedOutcome::Executed(()) => peers.enqueued(),
+            ScopedOutcome::Failed(error) | ScopedOutcome::Skipped(error) => peers.failed(&error),
+        }
+    }
+
     fn launch_checked(
         &mut self,
-        kernel_id: KernelId,
+        kernel_id: &KernelId,
         kernel: &CudaCompiledKernel,
         count: (u32, u32, u32),
         bindings: KernelArguments,
@@ -1160,7 +1270,7 @@ impl CudaServer {
             return Ok(());
         }
 
-        command.kernel(&kernel_id, kernel, count, &mut resources)?;
+        command.kernel(kernel_id, kernel, count, &mut resources)?;
         command.hold_peers(peers);
 
         Ok(())

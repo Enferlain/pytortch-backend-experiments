@@ -1,5 +1,6 @@
 //! Opaque composed-reduction candidate enumeration, preparation, estimation, and launch.
 
+use crate::PrepareLaunchError;
 use crate::compose::kernels::{
     cube_compose_held_kernel, cube_compose_streaming_kernel, cube_groups_compose_held_kernel,
     cube_groups_compose_streaming_kernel, plane_compose_held_kernel,
@@ -10,6 +11,7 @@ use crate::compose::{
 };
 use cubecl::client::Client;
 use cubecl::prelude::LaunchArg;
+use cubecl::server::PreparedKernel;
 use cubecl::tile::launch::Decline;
 use cubecl::{CubeCount, CubeDim};
 use cubek_microkernel::compose::{
@@ -380,6 +382,499 @@ impl ComposeCandidate {
         }
         Ok(())
     }
+
+    /// Prepares this candidate for `problem` on `client`, running candidate
+    /// preparation and kernel compilation/loading once.
+    ///
+    /// The returned [`PreparedComposeLaunch`] reuses the prepared blueprint and
+    /// [`PreparedKernel`] across launches while rebinding fresh runtime buffers,
+    /// runtime computation scalars (through `P::Arg`), and — when compiled without
+    /// `static_sizes` — dynamic row counts / grids.
+    pub fn prepare_launch<P: ComposeProgram>(
+        &self,
+        client: &Client,
+        problem: &ComposeRoutineProblem,
+        program: impl FnOnce(&ComposePrepared) -> <P::Arg as LaunchArg>::RuntimeArg,
+    ) -> Result<PreparedComposeLaunch<P>, PrepareLaunchError> {
+        let prepared = self.try_prepare_problem(problem)?;
+        let rows = problem.row_count();
+        let lane_count = prepared.lane_count();
+        let lines_per_row = problem.lines_per_row(lane_count);
+        let reduced_extent = problem.reduced_extent();
+        let program_arg = program(&prepared);
+        let launch = prepared.launch();
+        let bp = prepared.blueprint();
+        let spec = bp.spec.clone();
+
+        let kernel = match (bp.kind, bp.mode) {
+            (ComposeBlueprintKind::Unit { units_per_cube }, ComposeMode::Held(shape)) => {
+                unit_compose_held_kernel::prepare_unchecked::<P>(
+                    client,
+                    launch.cube_dim,
+                    lane_count,
+                    program_arg,
+                    rows,
+                    lines_per_row,
+                    reduced_extent,
+                    units_per_cube,
+                    shape,
+                    spec,
+                    bp.accumulator,
+                )?
+            }
+            (ComposeBlueprintKind::Unit { units_per_cube }, ComposeMode::Streaming) => {
+                unit_compose_streaming_kernel::prepare_unchecked::<P>(
+                    client,
+                    launch.cube_dim,
+                    lane_count,
+                    program_arg,
+                    rows,
+                    lines_per_row,
+                    reduced_extent,
+                    units_per_cube,
+                    spec,
+                    bp.accumulator,
+                )?
+            }
+            (
+                ComposeBlueprintKind::Plane {
+                    planes_per_cube, ..
+                },
+                ComposeMode::Held(shape),
+            ) => plane_compose_held_kernel::prepare_unchecked::<P>(
+                client,
+                launch.cube_dim,
+                lane_count,
+                program_arg,
+                rows,
+                lines_per_row,
+                reduced_extent,
+                planes_per_cube,
+                shape,
+                spec,
+                bp.accumulator,
+            )?,
+            (
+                ComposeBlueprintKind::Plane {
+                    lanes,
+                    planes_per_cube,
+                },
+                ComposeMode::Streaming,
+            ) => plane_compose_streaming_kernel::prepare_unchecked::<P>(
+                client,
+                launch.cube_dim,
+                lane_count,
+                program_arg,
+                rows,
+                lines_per_row,
+                reduced_extent,
+                lanes,
+                planes_per_cube,
+                spec,
+                bp.accumulator,
+            )?,
+            (
+                ComposeBlueprintKind::CubeGroups {
+                    groups,
+                    group_reduce,
+                    ..
+                },
+                ComposeMode::Held(shape),
+            ) => cube_groups_compose_held_kernel::prepare_unchecked::<P>(
+                client,
+                launch.cube_dim,
+                lane_count,
+                program_arg,
+                rows,
+                lines_per_row,
+                reduced_extent,
+                shape,
+                groups,
+                group_reduce,
+                spec,
+                bp.accumulator,
+            )?,
+            (
+                ComposeBlueprintKind::CubeGroups {
+                    units,
+                    groups,
+                    group_reduce,
+                },
+                ComposeMode::Streaming,
+            ) => cube_groups_compose_streaming_kernel::prepare_unchecked::<P>(
+                client,
+                launch.cube_dim,
+                lane_count,
+                program_arg,
+                rows,
+                lines_per_row,
+                reduced_extent,
+                units,
+                groups,
+                group_reduce,
+                spec,
+                bp.accumulator,
+            )?,
+            (ComposeBlueprintKind::Cube { lanes, planes }, ComposeMode::Held(shape)) => {
+                cube_compose_held_kernel::prepare_unchecked::<P>(
+                    client,
+                    launch.cube_dim,
+                    lane_count,
+                    program_arg,
+                    rows,
+                    lines_per_row,
+                    reduced_extent,
+                    lanes,
+                    planes,
+                    shape,
+                    spec,
+                    bp.accumulator,
+                )?
+            }
+            (ComposeBlueprintKind::Cube { lanes, planes }, ComposeMode::Streaming) => {
+                cube_compose_streaming_kernel::prepare_unchecked::<P>(
+                    client,
+                    launch.cube_dim,
+                    lane_count,
+                    program_arg,
+                    rows,
+                    lines_per_row,
+                    reduced_extent,
+                    lanes,
+                    planes,
+                    spec,
+                    bp.accumulator,
+                )?
+            }
+        };
+
+        Ok(PreparedComposeLaunch {
+            prepared,
+            kernel,
+            max_cube_count_x: self.hw.properties.hardware.max_cube_count.0.max(1) as usize,
+            max_cube_count_y: self.hw.properties.hardware.max_cube_count.1.max(1),
+            initial_rows: rows,
+            initial_lines_per_row: lines_per_row,
+            initial_reduced_extent: reduced_extent,
+            _program: core::marker::PhantomData,
+        })
+    }
+}
+
+/// Reusable prepared launch for a [`ComposeCandidate`] and [`ComposeProgram`] `P`.
+///
+/// Reuses the prepared blueprint, vectorization, launch geometry, and compiled
+/// [`PreparedKernel`] across calls while rebinding runtime buffer handles, runtime
+/// computation scalars (through `P::Arg`), and — when prepared without `static_sizes`
+/// — dynamic row counts and compatible reduced extents.
+pub struct PreparedComposeLaunch<P: ComposeProgram> {
+    prepared: ComposePrepared,
+    kernel: PreparedKernel,
+    max_cube_count_x: usize,
+    max_cube_count_y: u32,
+    initial_rows: usize,
+    initial_lines_per_row: usize,
+    initial_reduced_extent: usize,
+    _program: core::marker::PhantomData<fn() -> P>,
+}
+
+impl<P: ComposeProgram> Clone for PreparedComposeLaunch<P> {
+    fn clone(&self) -> Self {
+        Self {
+            prepared: self.prepared.clone(),
+            kernel: self.kernel.clone(),
+            max_cube_count_x: self.max_cube_count_x,
+            max_cube_count_y: self.max_cube_count_y,
+            initial_rows: self.initial_rows,
+            initial_lines_per_row: self.initial_lines_per_row,
+            initial_reduced_extent: self.initial_reduced_extent,
+            _program: core::marker::PhantomData,
+        }
+    }
+}
+
+impl<P: ComposeProgram> core::fmt::Debug for PreparedComposeLaunch<P> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PreparedComposeLaunch")
+            .field("prepared", &self.prepared)
+            .field("kernel", &self.kernel)
+            .field("initial_rows", &self.initial_rows)
+            .field("initial_reduced_extent", &self.initial_reduced_extent)
+            .finish()
+    }
+}
+
+impl<P: ComposeProgram> PreparedComposeLaunch<P> {
+    /// The prepared blueprint and initial launch settings.
+    pub fn prepared(&self) -> &ComposePrepared {
+        &self.prepared
+    }
+
+    /// The underlying value-owned [`PreparedKernel`].
+    pub fn kernel(&self) -> &PreparedKernel {
+        &self.kernel
+    }
+
+    /// Whether the prepared kernel was compiled with `static_sizes` enabled.
+    pub fn is_static_sizes(&self) -> bool {
+        self.kernel.kernel_id().static_sizes().is_some()
+    }
+
+    /// Row count this launch was prepared with.
+    pub fn initial_rows(&self) -> usize {
+        self.initial_rows
+    }
+
+    /// Reduced extent this launch was prepared with.
+    pub fn initial_reduced_extent(&self) -> usize {
+        self.initial_reduced_extent
+    }
+
+    /// Launches this prepared composed reduction at its prepared geometry with
+    /// fresh runtime `program_arg` (buffers and/or runtime computation scalars).
+    pub fn launch(&self, client: &Client, program_arg: <P::Arg as LaunchArg>::RuntimeArg) {
+        self.dispatch_raw(
+            client,
+            self.prepared.launch().cube_count.clone(),
+            self.initial_rows,
+            self.initial_lines_per_row,
+            self.initial_reduced_extent,
+            program_arg,
+        );
+    }
+
+    /// Launches this prepared composed reduction with an updated runtime `rows`
+    /// count, recomputing `CubeCount` from the prepared topology's `rows_per_cube`.
+    ///
+    /// Refuses with [`Decline::Unserved`] if `rows == 0`, if the grid exceeds 2D
+    /// grid capacity, or if this launch was compiled with `static_sizes` and
+    /// `rows != self.initial_rows()`.
+    pub fn launch_with_rows(
+        &self,
+        client: &Client,
+        rows: usize,
+        program_arg: <P::Arg as LaunchArg>::RuntimeArg,
+    ) -> Result<(), Decline> {
+        if rows == 0 {
+            return Err(Decline::Unserved {
+                why: "composed reduction requires at least one row",
+            });
+        }
+        if self.is_static_sizes() && rows != self.initial_rows {
+            return Err(Decline::Unserved {
+                why: "static_sizes prepared composed launch cannot change row count",
+            });
+        }
+        let cube_count = if rows == self.initial_rows {
+            self.prepared.launch().cube_count.clone()
+        } else {
+            let cubes = rows.div_ceil(self.prepared.blueprint().rows_per_cube());
+            cube_count_for_limits(self.max_cube_count_x, self.max_cube_count_y, cubes)?
+        };
+        self.dispatch_raw(
+            client,
+            cube_count,
+            rows,
+            self.initial_lines_per_row,
+            self.initial_reduced_extent,
+            program_arg,
+        );
+        Ok(())
+    }
+
+    /// Launches this prepared composed reduction with updated runtime
+    /// `(rows, reduced_extent)` when compatible with the prepared blueprint.
+    ///
+    /// Refuses with [`Decline::Unserved`] if extents are zero, if `static_sizes`
+    /// is enabled and extents changed, if `reduced_extent` is not a multiple of
+    /// `lane_count` when vectorized, or if a `HeldRow` kernel's compiled
+    /// [`ComposeHeldShape`] cannot legally cover `lines_per_row`.
+    pub fn launch_dynamic(
+        &self,
+        client: &Client,
+        rows: usize,
+        reduced_extent: usize,
+        program_arg: <P::Arg as LaunchArg>::RuntimeArg,
+    ) -> Result<(), Decline> {
+        if rows == 0 || reduced_extent == 0 {
+            return Err(Decline::Unserved {
+                why: "composed reduction requires non-empty outer and reduction extents",
+            });
+        }
+        if self.is_static_sizes()
+            && (rows != self.initial_rows || reduced_extent != self.initial_reduced_extent)
+        {
+            return Err(Decline::Unserved {
+                why: "static_sizes prepared composed launch cannot change extents",
+            });
+        }
+        let bp = self.prepared.blueprint();
+        let lane_count = bp.lane_count.max(1);
+        let lines_per_row = if reduced_extent == self.initial_reduced_extent {
+            self.initial_lines_per_row
+        } else {
+            if lane_count > 1 && !reduced_extent.is_multiple_of(lane_count) {
+                return Err(Decline::Unserved {
+                    why: "dynamic reduced_extent is not aligned to prepared vector lane_count",
+                });
+            }
+            let lines = reduced_extent.div_ceil(lane_count);
+            if let ComposeMode::Held(shape) = bp.mode {
+                let capacity = shape.lines_per_unit * shape.units;
+                if shape.exact_multiple {
+                    if lines != capacity {
+                        return Err(Decline::Unserved {
+                            why: "exact-multiple HeldRow prepared kernel requires matching lines_per_row",
+                        });
+                    }
+                } else if lines > capacity {
+                    return Err(Decline::Unserved {
+                        why: "dynamic reduced_extent exceeds prepared HeldRow lines_per_unit capacity",
+                    });
+                }
+            }
+            lines
+        };
+        let cube_count = if rows == self.initial_rows {
+            self.prepared.launch().cube_count.clone()
+        } else {
+            let cubes = rows.div_ceil(bp.rows_per_cube());
+            cube_count_for_limits(self.max_cube_count_x, self.max_cube_count_y, cubes)?
+        };
+        self.dispatch_raw(
+            client,
+            cube_count,
+            rows,
+            lines_per_row,
+            reduced_extent,
+            program_arg,
+        );
+        Ok(())
+    }
+
+    fn dispatch_raw(
+        &self,
+        client: &Client,
+        cube_count: CubeCount,
+        rows: usize,
+        lines_per_row: usize,
+        reduced_extent: usize,
+        program_arg: <P::Arg as LaunchArg>::RuntimeArg,
+    ) {
+        let bp = self.prepared.blueprint();
+        let lane_count = bp.lane_count;
+        // SAFETY: `prepare_launch` validated the blueprint, shared-memory budget,
+        // and alignment; dynamic callers validated non-zero extents, grid limits,
+        // vector divisibility, and HeldRow capacity above.
+        unsafe {
+            match (bp.kind, bp.mode) {
+                (ComposeBlueprintKind::Unit { .. }, ComposeMode::Held(_)) => {
+                    unit_compose_held_kernel::launch_prepared_unchecked::<P>(
+                        client,
+                        &self.kernel,
+                        cube_count,
+                        lane_count,
+                        program_arg,
+                        rows,
+                        lines_per_row,
+                        reduced_extent,
+                        bp.accumulator,
+                    );
+                }
+                (ComposeBlueprintKind::Unit { .. }, ComposeMode::Streaming) => {
+                    unit_compose_streaming_kernel::launch_prepared_unchecked::<P>(
+                        client,
+                        &self.kernel,
+                        cube_count,
+                        lane_count,
+                        program_arg,
+                        rows,
+                        lines_per_row,
+                        reduced_extent,
+                        bp.accumulator,
+                    );
+                }
+                (ComposeBlueprintKind::Plane { .. }, ComposeMode::Held(_)) => {
+                    plane_compose_held_kernel::launch_prepared_unchecked::<P>(
+                        client,
+                        &self.kernel,
+                        cube_count,
+                        lane_count,
+                        program_arg,
+                        rows,
+                        lines_per_row,
+                        reduced_extent,
+                        bp.accumulator,
+                    );
+                }
+                (ComposeBlueprintKind::Plane { .. }, ComposeMode::Streaming) => {
+                    plane_compose_streaming_kernel::launch_prepared_unchecked::<P>(
+                        client,
+                        &self.kernel,
+                        cube_count,
+                        lane_count,
+                        program_arg,
+                        rows,
+                        lines_per_row,
+                        reduced_extent,
+                        bp.accumulator,
+                    );
+                }
+                (ComposeBlueprintKind::CubeGroups { .. }, ComposeMode::Held(_)) => {
+                    cube_groups_compose_held_kernel::launch_prepared_unchecked::<P>(
+                        client,
+                        &self.kernel,
+                        cube_count,
+                        lane_count,
+                        program_arg,
+                        rows,
+                        lines_per_row,
+                        reduced_extent,
+                        bp.accumulator,
+                    );
+                }
+                (ComposeBlueprintKind::CubeGroups { .. }, ComposeMode::Streaming) => {
+                    cube_groups_compose_streaming_kernel::launch_prepared_unchecked::<P>(
+                        client,
+                        &self.kernel,
+                        cube_count,
+                        lane_count,
+                        program_arg,
+                        rows,
+                        lines_per_row,
+                        reduced_extent,
+                        bp.accumulator,
+                    );
+                }
+                (ComposeBlueprintKind::Cube { .. }, ComposeMode::Held(_)) => {
+                    cube_compose_held_kernel::launch_prepared_unchecked::<P>(
+                        client,
+                        &self.kernel,
+                        cube_count,
+                        lane_count,
+                        program_arg,
+                        rows,
+                        lines_per_row,
+                        reduced_extent,
+                        bp.accumulator,
+                    );
+                }
+                (ComposeBlueprintKind::Cube { .. }, ComposeMode::Streaming) => {
+                    cube_compose_streaming_kernel::launch_prepared_unchecked::<P>(
+                        client,
+                        &self.kernel,
+                        cube_count,
+                        lane_count,
+                        program_arg,
+                        rows,
+                        lines_per_row,
+                        reduced_extent,
+                        bp.accumulator,
+                    );
+                }
+            }
+        }
+    }
 }
 
 impl core::fmt::Display for ComposeCandidate {
@@ -390,18 +885,28 @@ impl core::fmt::Display for ComposeCandidate {
 
 /// Builds a 1D (or 2D when `cubes > max_cube_count.0`) [`CubeCount`] for `cubes` total cubes.
 fn cube_count_for(hw: &Hardware, cubes: usize) -> Result<CubeCount, Decline> {
+    let max_x = hw.properties.hardware.max_cube_count.0.max(1) as usize;
+    let max_y = hw.properties.hardware.max_cube_count.1.max(1);
+    cube_count_for_limits(max_x, max_y, cubes)
+}
+
+fn cube_count_for_limits(max_x: usize, max_y: u32, cubes: usize) -> Result<CubeCount, Decline> {
     if cubes == 0 {
         return Err(Decline::Unserved {
             why: "composed reduction requires at least one row",
         });
     }
-    let max_x = hw.properties.hardware.max_cube_count.0.max(1) as usize;
     if cubes <= max_x {
         Ok(CubeCount::new_1d(cubes as u32))
     } else {
         let gy = u32::try_from(cubes.div_ceil(max_x)).map_err(|_| Decline::Unserved {
             why: "composed reduction cube count exceeds 2D grid capacity",
         })?;
+        if gy > max_y {
+            return Err(Decline::Unserved {
+                why: "composed reduction cube count exceeds 2D grid capacity",
+            });
+        }
         Ok(CubeCount::new_2d(max_x as u32, gy))
     }
 }

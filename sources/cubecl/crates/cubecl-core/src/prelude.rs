@@ -15,14 +15,14 @@ pub use cubecl_ir::{
     prelude::TypeHandle,
     settings::{ExecutionMode, FloatContraction, FpCompilation, KernelSettings},
 };
+#[cfg(feature = "std")]
+pub use cubecl_runtime::id::{with_fp_compilation, with_static_sizes};
 pub use cubecl_runtime::{
     client::Client,
     id::{KernelId, current_fp_compilation, static_sizes_requested},
     kernel::*,
-    server::{CubeCount, CubeDim, LaunchError},
+    server::{CubeCount, CubeDim, LaunchError, PreparedKernel, ServerError},
 };
-#[cfg(feature = "std")]
-pub use cubecl_runtime::id::{with_fp_compilation, with_static_sizes};
 
 pub use crate::io::{read_checked, write_checked};
 pub use crate::{__expand_seq, define, define_scalar, define_size, seq, size};

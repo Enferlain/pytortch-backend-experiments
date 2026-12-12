@@ -44,3 +44,14 @@ pub enum ReduceError {
     )]
     IndicesUnsupported { operation: &'static str },
 }
+
+/// Why preparing a reusable reduce or composed-reduce launch failed.
+#[derive(Error, Debug, Clone)]
+pub enum PrepareLaunchError {
+    /// The candidate declined the problem on this device.
+    #[error("The reduce candidate declined the problem: {0}")]
+    Declined(#[from] Decline),
+    /// Compiling or loading the kernel on the compute server failed.
+    #[error("Preparing the kernel on the compute server failed: {0}")]
+    Server(#[from] cubecl::server::ServerError),
+}

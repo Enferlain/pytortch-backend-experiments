@@ -11,11 +11,11 @@ use cubecl_common::{
     format::{DebugRaw, format_str},
     hash::{StableHash, StableHasher},
 };
+pub use cubecl_ir::settings::{FpCompilation, StaticSizes};
 use cubecl_ir::{
     AddressType,
     settings::{DebugInfo, Dim3, ExecutionMode, FloatContraction, NarrowBindings},
 };
-pub use cubecl_ir::settings::{FpCompilation, StaticSizes};
 use derive_more::{Eq, PartialEq};
 
 #[cfg(feature = "std")]
@@ -278,6 +278,11 @@ impl KernelId {
             address_type,
             ..self
         }
+    }
+
+    /// Whether this id was constructed for kernel type `T` (`KernelId::new::<T>()`).
+    pub fn is_kernel<T: 'static>(&self) -> bool {
+        self.type_id == TypeId::of::<T>()
     }
 }
 

@@ -20,6 +20,10 @@ impl ToTokens for Launch {
         let name = &self.func.sig.name;
         let launch = self.launch();
         let launch_unchecked = self.launch_unchecked();
+        let prepare = self.prepare();
+        let prepare_unchecked = self.prepare_unchecked();
+        let launch_prepared = self.launch_prepared();
+        let launch_prepared_unchecked = self.launch_prepared_unchecked();
         let aliases = self.create_type_alias();
         let dummy = self.create_dummy_kernel();
         let kernel = self.kernel_definition();
@@ -40,6 +44,10 @@ impl ToTokens for Launch {
                 #kernel
                 #launch
                 #launch_unchecked
+                #prepare
+                #prepare_unchecked
+                #launch_prepared
+                #launch_prepared_unchecked
                 #dummy
                 #harness
             }
@@ -135,6 +143,134 @@ impl Launch {
             }
         } else {
             TokenStream::new()
+        }
+    }
+
+    fn prepare(&self) -> TokenStream {
+        if self.args.launch.is_present() {
+            self.prepare_fn(format_ident!("prepare"), ExecutionMode::Checked)
+        } else {
+            TokenStream::new()
+        }
+    }
+
+    fn prepare_unchecked(&self) -> TokenStream {
+        if self.args.launch_unchecked.is_present() {
+            self.prepare_fn(format_ident!("prepare_unchecked"), ExecutionMode::Unchecked)
+        } else {
+            TokenStream::new()
+        }
+    }
+
+    fn prepare_fn(&self, fn_name: Ident, execution_mode: ExecutionMode) -> TokenStream {
+        let compute_client = prelude_type("Client");
+        let cube_dim = prelude_type("CubeDim");
+        let address_type = prelude_type("AddressType");
+        let prepared_kernel = prelude_type("PreparedKernel");
+        let server_error = prelude_type("ServerError");
+
+        let kernel_doc = format!(
+            "Prepare the kernel [{}()] once on the given runtime for repeated prepared launches",
+            self.func.sig.name
+        );
+        let (impl_generics, _, where_clause) = self.kernel_generics.split_for_impl();
+        let args = self.launch_args();
+        let body = self.launch_body(execution_mode);
+
+        let address_type = match self.args.address_type {
+            AddressType::Dynamic => quote![__address_type: #address_type,],
+            _ => quote![],
+        };
+
+        quote! {
+            #[allow(dead_code, clippy::too_many_arguments)]
+            #[doc = #kernel_doc]
+            pub fn #fn_name #impl_generics(
+                __client: &#compute_client,
+                __cube_dim: #cube_dim,
+                #address_type
+                #(#args),*
+            ) -> ::core::result::Result<#prepared_kernel, #server_error> #where_clause {
+                #body
+                launcher.prepare(__kernel, __client)
+            }
+        }
+    }
+
+    fn launch_prepared(&self) -> TokenStream {
+        if self.args.launch.is_present() {
+            self.launch_prepared_fn(format_ident!("launch_prepared"), ExecutionMode::Checked)
+        } else {
+            TokenStream::new()
+        }
+    }
+
+    fn launch_prepared_unchecked(&self) -> TokenStream {
+        if self.args.launch_unchecked.is_present() {
+            self.launch_prepared_fn(
+                format_ident!("launch_prepared_unchecked"),
+                ExecutionMode::Unchecked,
+            )
+        } else {
+            TokenStream::new()
+        }
+    }
+
+    fn launch_prepared_fn(&self, fn_name: Ident, execution_mode: ExecutionMode) -> TokenStream {
+        let compute_client = prelude_type("Client");
+        let cube_count = prelude_type("CubeCount");
+        let prepared_kernel = prelude_type("PreparedKernel");
+        let kernel_launcher = prelude_type("KernelLauncher");
+
+        let kernel_doc = format!(
+            "Launch a previously prepared [{}()] kernel with fresh runtime arguments.\n\n\
+             # Safety\n\n\
+             - `__prepared` must have been prepared for this kernel with compatible\n\
+               compilation arguments (`CompilationArg` layout, `#[define]` types/sizes,\n\
+               aliasing, and `ComptimeOption` presence).\n\
+             - For unchecked launches, all unchecked kernel bounds safety requirements apply.",
+            self.func.sig.name
+        );
+        let (impl_generics, _, where_clause) = self.kernel_generics.split_for_impl();
+        let kernel_name = self.kernel_name();
+        let kernel_generics = self.kernel_call_generics();
+        let kernel_generics = kernel_generics.split_for_impl();
+        let kernel_generics = kernel_generics.1.as_turbofish();
+        let args = self.prepared_launch_args();
+        let mappings = self.func.sig.define_mappings();
+        let generic_registers =
+            self.func
+                .analysis
+                .register_types(mappings, quote![scope], false, true);
+        let registers = self.arg_registers_discard();
+
+        quote! {
+            #[allow(dead_code, unused_variables, clippy::too_many_arguments)]
+            #[doc = #kernel_doc]
+            pub unsafe fn #fn_name #impl_generics(
+                __client: &#compute_client,
+                __prepared: &#prepared_kernel,
+                __cube_count: #cube_count,
+                #(#args),*
+            ) #where_clause {
+                let mut launcher = #kernel_launcher::new_prepared(
+                    __prepared.kernel_id().address_type(),
+                    __prepared.kernel_id().static_sizes().is_some(),
+                );
+                launcher.with_scope(|scope| {
+                    scope.device_properties(__client.properties_shared());
+                    #generic_registers
+                });
+                #registers
+                unsafe {
+                    launcher.launch_prepared::<#kernel_name #kernel_generics>(
+                        __cube_count,
+                        __prepared,
+                        #execution_mode,
+                        __client,
+                    )
+                }
+            }
         }
     }
 
@@ -304,6 +440,13 @@ impl Launch {
             arg.mutability = None;
         }
         args
+    }
+
+    fn prepared_launch_args(&self) -> Vec<KernelParam> {
+        self.launch_args()
+            .into_iter()
+            .filter(|it| !it.is_const || !it.defines.is_empty())
+            .collect()
     }
 
     pub fn kernel_name(&self) -> Ident {

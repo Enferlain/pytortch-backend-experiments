@@ -11,8 +11,8 @@ use crate::{
         BufferBinding, Collective, CommunicationId, CommunicationSkips, CommunicationTiming,
         ComputeWait, CopyDescriptor, CubeCount, Handle, IoError, KernelArguments, KernelResource,
         MemoryLayout, MemoryLayoutDescriptor, MemoryLayoutStrategy, PeerAccess, PeerBinding,
-        PeerMemory, ProfileError, ProfilingToken, ReduceOperation, Reduction, SendOutcome, Server,
-        ServerError, ServerStorage, ServerUtilities, StreamAllocator,
+        PeerMemory, PreparedKernel, ProfileError, ProfilingToken, ReduceOperation, Reduction,
+        SendOutcome, Server, ServerError, ServerStorage, ServerUtilities, StreamAllocator,
     },
     storage::{HostRange, ManagedResource, StorageAllocator},
     throughput::{
@@ -1610,26 +1610,27 @@ impl Client {
         handle
     }
 
+    /// Prepares `count` and `bindings` for dispatch: resolves peer bindings and
+    /// verifies that every local buffer belongs to this client's service. Returns
+    /// `None` when the static grid has a zero dimension (no work to dispatch).
     #[track_caller]
-    unsafe fn launch_inner(
+    fn prepare_launch_args(
         &self,
-        kernel: Box<dyn CubeKernel>,
-        count: CubeCount,
+        count: &CubeCount,
         mut bindings: KernelArguments,
-        stream_id: StreamId,
-    ) {
+    ) -> Option<(KernelArguments, Option<FlushOnDrop<'_>>)> {
         // No work, and some drivers reject a zero grid dim.
-        if let CubeCount::Static(x, y, z) = &count
+        if let CubeCount::Static(x, y, z) = count
             && (*x == 0 || *y == 0 || *z == 0)
         {
-            return;
+            return None;
         }
-        if let CubeCount::Dynamic(binding) = &count {
+        if let CubeCount::Dynamic(binding) = count {
             self.expect_local(binding);
         }
         // A kernel with a `Peer` parameter may wait on another device, so it is
         // flushed now: a host blocked on that device would never flush it.
-        let _reach_device_now = bindings
+        let reach_device_now = bindings
             .peers()
             .next()
             .is_some()
@@ -1650,6 +1651,20 @@ impl Client {
                 self.expect_local(binding);
             }
         }
+        Some((bindings, reach_device_now))
+    }
+
+    #[track_caller]
+    unsafe fn launch_inner(
+        &self,
+        kernel: Box<dyn CubeKernel>,
+        count: CubeCount,
+        bindings: KernelArguments,
+        stream_id: StreamId,
+    ) {
+        let Some((bindings, _reach_device_now)) = self.prepare_launch_args(&count, bindings) else {
+            return;
+        };
 
         // Decided here, where the launch is issued, from the stream it goes
         // out on: the server receives the verdict, not what decided it.
@@ -1724,6 +1739,126 @@ impl Client {
     #[track_caller]
     pub fn launch(&self, kernel: Box<dyn CubeKernel>, count: CubeCount, bindings: KernelArguments) {
         unsafe { self.launch_inner(kernel, count, bindings, self.stream_id()) }
+    }
+
+    /// Prepares `kernel` once for repeated launches via
+    /// [`launch_prepared`](Self::launch_prepared).
+    ///
+    /// On backends specializing [`Server::prepare_kernel`] (such as CUDA),
+    /// compilation, persistent disk caching, compilation observation, and module
+    /// loading happen once here. Backends without a specialization store `kernel`
+    /// inside the returned [`PreparedKernel`] via the single portable fallback.
+    #[track_caller]
+    pub fn prepare_kernel(
+        &self,
+        kernel: Box<dyn CubeKernel>,
+    ) -> Result<PreparedKernel, ServerError> {
+        let stream_id = self.stream_id();
+        let issued = crate::execution::IssuedLaunch::new(crate::execution::LaunchPurpose::issued());
+        self.device
+            .submit_blocking(move |server| issued.run(|| server.prepare_kernel(kernel, stream_id)))
+            .closed_as_error()
+    }
+
+    #[track_caller]
+    unsafe fn launch_prepared_inner(
+        &self,
+        prepared: &PreparedKernel,
+        count: CubeCount,
+        bindings: KernelArguments,
+        stream_id: StreamId,
+    ) {
+        let Some((bindings, _reach_device_now)) = self.prepare_launch_args(&count, bindings) else {
+            return;
+        };
+
+        let launch_mode = match self.is_planning() {
+            true => crate::execution::LaunchMode::planning(self.service_stream()),
+            false => crate::execution::LaunchMode::new(self.service_stream()),
+        };
+        let issued = crate::execution::IssuedLaunch::new(crate::execution::LaunchPurpose::issued());
+        let timed = !launch_mode.discards_launch();
+        let name = prepared.name();
+
+        let execution = crate::logging::issue(|| ExecutionKind::Kernel {
+            place: ExecutionPlace {
+                service: self.service_id(),
+                stream: StreamRole::Compute(stream_id),
+            },
+            name,
+        });
+        let Some(execution) = execution.filter(|execution| timed && execution.wants_timing())
+        else {
+            unsafe {
+                self.submit_launch_prepared(
+                    prepared.clone(),
+                    count,
+                    bindings,
+                    issued,
+                    stream_id,
+                    launch_mode,
+                )
+            };
+            return;
+        };
+
+        let slot = Arc::new(cubecl_environment::sync::Mutex::new(Some((
+            prepared.clone(),
+            count,
+            bindings,
+        ))));
+        let to_launch = slot.clone();
+        let context = self.device.clone();
+        let issued_profiled = issued.clone();
+        let profiled = self.profile_opened(
+            WindowOpens::AtLaunch,
+            move || {
+                let (prepared, count, bindings) = to_launch
+                    .lock()
+                    .take()
+                    .expect("the slot should be filled above, and emptied only here");
+                context
+                    .submit_blocking(move |state| {
+                        issued_profiled.run(|| unsafe {
+                            state.launch_prepared(
+                                &prepared,
+                                count,
+                                bindings,
+                                stream_id,
+                                launch_mode,
+                            )
+                        })
+                    })
+                    .unwrap_or_resume()
+            },
+            name,
+        );
+        match profiled {
+            Ok(((), profile)) => execution.deliver_profile(profile),
+            Err(err) => warn_refused_profile(name, &err),
+        }
+        unsafe { self.launch_prepared_unprofiled(&slot, issued, stream_id, launch_mode) };
+    }
+
+    /// Launches a kernel previously prepared by [`prepare_kernel`](Self::prepare_kernel)
+    /// with fresh `count` and `bindings`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a backend-specialized [`PreparedKernel`] from another backend is
+    /// launched on a server that uses the portable default `launch_prepared`
+    /// implementation, or if any local binding belongs to another client's service.
+    /// On backends that specialize `launch_prepared` (such as CUDA), a same-backend
+    /// wrong-device `PreparedKernel` is refused cleanly by tainting the launch's
+    /// output buffers.
+    #[track_caller]
+    pub fn launch_prepared(
+        &self,
+        prepared: &PreparedKernel,
+        count: CubeCount,
+        bindings: KernelArguments,
+    ) {
+        unsafe { self.launch_prepared_inner(prepared, count, bindings, self.stream_id()) }
     }
 
     /// Whether the bytes behind `handles` can be trusted, right now and with
@@ -2566,6 +2701,48 @@ impl Client {
             issued.run(|| unsafe { state.launch(kernel, count, bindings, stream_id, launch_mode) });
         });
     }
+
+    /// Launches the prepared kernel `slot` still holds, with no profile around it,
+    /// and does nothing once the slot was emptied.
+    ///
+    /// # Safety
+    ///
+    /// Same safety contract as [`launch_unprofiled`](Self::launch_unprofiled).
+    unsafe fn launch_prepared_unprofiled(
+        &self,
+        slot: &PreparedLaunchSlot,
+        issued: crate::execution::IssuedLaunch,
+        stream_id: StreamId,
+        launch_mode: crate::execution::LaunchMode,
+    ) {
+        let Some((prepared, count, bindings)) = slot.lock().take() else {
+            return;
+        };
+        unsafe {
+            self.submit_launch_prepared(prepared, count, bindings, issued, stream_id, launch_mode)
+        };
+    }
+
+    /// Queues `prepared` on the device, counted to `issued`.
+    ///
+    /// # Safety
+    ///
+    /// Same safety contract as [`submit_launch`](Self::submit_launch).
+    unsafe fn submit_launch_prepared(
+        &self,
+        prepared: PreparedKernel,
+        count: CubeCount,
+        bindings: KernelArguments,
+        issued: crate::execution::IssuedLaunch,
+        stream_id: StreamId,
+        launch_mode: crate::execution::LaunchMode,
+    ) {
+        self.device.submit(move |state| {
+            issued.run(|| unsafe {
+                state.launch_prepared(&prepared, count, bindings, stream_id, launch_mode)
+            });
+        });
+    }
 }
 
 /// Says a launch of `name` went untimed: its observer asked for a measurement the device
@@ -2579,6 +2756,10 @@ fn warn_refused_profile(name: &str, err: &ProfileError) {
 /// A kernel's arguments on their way to the device, taken by whichever path launches it.
 type LaunchSlot =
     cubecl_environment::sync::Mutex<Option<(Box<dyn CubeKernel>, CubeCount, KernelArguments)>>;
+
+/// A prepared kernel's arguments on their way to the device, taken by whichever path launches it.
+type PreparedLaunchSlot =
+    cubecl_environment::sync::Mutex<Option<(PreparedKernel, CubeCount, KernelArguments)>>;
 
 /// A blocking call whose answer is already a [`ServerError`] result reads a service that was
 /// closed as one more error rather than a panic: a client still issuing work as the process

@@ -514,7 +514,22 @@ enum ValuesLaunch {
 impl TileTensorLaunch {
     /// `tensor`, holding `element`, bound `width` wide, as `spec` reads it, under no scales.
     pub fn new(tensor: TensorArg, element: ElemType, width: usize, spec: TileSpec) -> Self {
-        Self::of(ValuesLaunch::Tensor { tensor, width }, element, spec)
+        Self::of_shared(
+            ValuesLaunch::Tensor { tensor, width },
+            element,
+            Arc::new(spec),
+        )
+    }
+
+    /// Like [`new`](Self::new), sharing an already-allocated `Arc<TileSpec>` to avoid
+    /// cloning the spec on repeated prepared launches.
+    pub fn new_shared(
+        tensor: TensorArg,
+        element: ElemType,
+        width: usize,
+        spec: Arc<TileSpec>,
+    ) -> Self {
+        Self::of_shared(ValuesLaunch::Tensor { tensor, width }, element, spec)
     }
 
     /// This tensor map with the stage it fills read `width` values a line: the engine lands a box
@@ -762,6 +777,10 @@ impl TileTensorLaunch {
     }
 
     fn of(values: ValuesLaunch, element: ElemType, spec: TileSpec) -> Self {
+        Self::of_shared(values, element, Arc::new(spec))
+    }
+
+    fn of_shared(values: ValuesLaunch, element: ElemType, spec: Arc<TileSpec>) -> Self {
         assert!(
             spec.packing().as_stored() || element == u32::elem_type_native(),
             "TileTensorLaunch: a packed operand is bound at the u32 words its buffer holds, not \
@@ -769,7 +788,7 @@ impl TileTensorLaunch {
         );
         Self {
             values,
-            spec: Arc::new(spec),
+            spec,
             element,
             scales: Vec::new(),
             index: None,
