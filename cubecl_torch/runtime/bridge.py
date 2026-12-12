@@ -30,7 +30,6 @@ and the NVRTC library and headers of ``runtime/toolkit.py``.
 
 import ctypes as C
 import json
-import math
 import operator
 import os
 import re
@@ -41,7 +40,7 @@ from pathlib import Path
 
 import torch
 
-from cubecl_torch.runtime import native, toolkit
+from cubecl_torch.runtime import native, toolkit, validation
 
 
 class BridgeError(RuntimeError):
@@ -49,8 +48,8 @@ class BridgeError(RuntimeError):
 
 
 # Whether launches record their tensors on the launch stream unless the call
-# says otherwise.
-RECORD_STREAM = os.environ.get("CUBECL_TORCH_BRIDGE_RECORD_STREAM", "") == "1"
+# says otherwise (aligned with runtime/launch.py via runtime/validation.py).
+RECORD_STREAM = validation.RECORD_STREAM
 
 # CubeK vectorizes by shape and strides alone, so each stored operand address
 # must be aligned to its widest vector.
@@ -622,14 +621,7 @@ def _workspace_args(device, info, candidate_name, workspace):
     return (0, 0, 0, 0, 0, 0, ())
 
 
-def _span_bytes(tensor):
-    """The bytes from ``tensor.data_ptr()`` its elements reach."""
-    if tensor.numel() == 0:
-        return 0
-    last = sum(
-        (n - 1) * st for n, st in zip(tensor.shape, tensor.stride(), strict=True)
-    )
-    return (last + 1) * tensor.element_size()
+_span_bytes = validation.tensor_span_bytes
 
 
 SUPPORTED_FLOATS = frozenset({torch.float32, torch.float16, torch.bfloat16})
@@ -983,14 +975,10 @@ def _validate_composed_runtime(semantic, layout, tensors, packed_scalars):
         span = _span_bytes(t)
         storage = t.untyped_storage()
         available = storage.nbytes() - t.storage_offset() * t.element_size()
-        desc_span_elems = (
-            desc_offset
-            + 1
-            + sum((s - 1) * st for s, st in zip(desc_size, desc_stride, strict=True))
-            if all(desc_size)
-            else 0
+        desc_span_bytes = (
+            validation.span_elems(desc_size, desc_stride, desc_offset)
+            * t.element_size()
         )
-        desc_span_bytes = desc_span_elems * t.element_size()
         required = max(span, desc_span_bytes)
         if required > available:
             raise BridgeError(
@@ -1003,48 +991,24 @@ def _validate_composed_runtime(semantic, layout, tensors, packed_scalars):
             write_indices.append(i)
 
     # Descriptor access declarations do not prove runtime memory independence:
-    # an output must never share storage with any input, and two outputs may
-    # share storage only as disjoint byte intervals.
-    write_set = set(write_indices)
-    for i in write_indices:
-        if spans[i] == 0:
-            continue
-        for j in range(len(tensors)):
-            if j == i or storage_ptrs[i] != storage_ptrs[j]:
-                continue
-            if j not in write_set:
-                raise BridgeError(f"output buffer {i} aliases input buffer {j} storage")
-            if spans[j] > 0 and max(ptrs[i], ptrs[j]) < min(
-                ptrs[i] + spans[i], ptrs[j] + spans[j]
-            ):
-                raise BridgeError(f"output buffers {i} and {j} overlap in storage")
+    # unified stronger aliasing check shared with LoadedKernel._validate.
+    write_set = frozenset(write_indices)
+    alias_err = validation.check_output_aliasing(
+        storage_ptrs, ptrs, spans, write_indices, write_set
+    )
+    if alias_err is not None:
+        kind, out_i, other_j = alias_err
+        if kind == "input_alias":
+            raise BridgeError(
+                f"output buffer {out_i} aliases input buffer {other_j} storage"
+            )
+        raise BridgeError(f"output buffers {out_i} and {other_j} overlap in storage")
 
     # Explicitly validate logical-domain vs physical-layout agreement and
     # contiguous reduction stride.
-    try:
-        expected_outer = evaluate(semantic["outer"], packed_scalars)
-        expected_red = evaluate(semantic["reduction_extent"], packed_scalars)
-        layout_outer = math.prod(layout["outer"]["dims"])
-        red_dims = layout["reduction"]["dims"]
-        red_strides = layout["reduction"]["strides"]
-    except (ValueError, KeyError, IndexError, TypeError, ZeroDivisionError) as exc:
-        raise BridgeError(
-            f"composed_reduce_launch invalid extent or layout: {exc}"
-        ) from exc
-    if len(red_dims) != 1 or len(red_strides) != 1:
-        raise BridgeError("composed_reduce_launch requires one reduction dimension")
-    if red_strides[0] != 1 and red_dims[0] > 1:
-        raise BridgeError(
-            f"composed reduce: non-contiguous reduction layout (stride {red_strides[0]})"
-        )
-    if layout_outer != expected_outer:
-        raise BridgeError(
-            f"layout outer extent {layout_outer} disagrees with descriptor outer {expected_outer}"
-        )
-    if red_dims[0] != expected_red:
-        raise BridgeError(
-            f"layout reduction extent {red_dims[0]} disagrees with descriptor reduction_extent {expected_red}"
-        )
+    domain_err = validation.validate_composed_domain(semantic, layout, packed_scalars)
+    if domain_err is not None:
+        raise BridgeError(domain_err)
     return device, ptrs, spans
 
 

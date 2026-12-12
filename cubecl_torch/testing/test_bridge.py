@@ -158,7 +158,9 @@ def test_record_stream_default_from_environment():
         return out.stdout.strip()
 
     env = {
-        k: v for k, v in os.environ.items() if k != "CUBECL_TORCH_BRIDGE_RECORD_STREAM"
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("CUBECL_TORCH_BRIDGE_RECORD_STREAM", "CUBECL_RECORD_STREAM")
     }
     assert default(env) == "False"
     assert default({**env, "CUBECL_TORCH_BRIDGE_RECORD_STREAM": "1"}) == "True"

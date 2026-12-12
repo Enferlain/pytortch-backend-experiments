@@ -45,12 +45,14 @@ def test_zero_grid_is_uncounted_noop(scalar):
 
 
 def test_layout_cache_is_bounded(scalar):
-    for n in (0, 1, 255, 256, 257, 4099, *range(270, 340)):
+    from cubecl_torch.runtime.launch import MAX_LAYOUT_CACHE
+
+    for n in (0, 1, 255, 256, 257, 4099, *range(270, 270 + MAX_LAYOUT_CACHE + 10)):
         x = torch.randn(n + 3, device="cuda")[3:]
         y = torch.empty_like(x)
         scalar((n,), x, y)
         torch.testing.assert_close(y, x + 1)
-    assert len(scalar.kernel._layouts) == 64
+    assert len(scalar.kernel._layouts) == MAX_LAYOUT_CACHE
     assert scalar.kernel._call_pointers is None
 
 

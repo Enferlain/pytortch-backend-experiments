@@ -1,0 +1,491 @@
+"""Tests for Group 2 of warm-runtime-dispatch (unified validation, opt-in
+record_stream on LoadedKernel, internal metadata survival across GC/eviction,
+device restoration, and free-threaded concurrent launches).
+"""
+
+import gc
+import os
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+import pytest
+import torch
+
+from cubecl_torch.compiler.build import compile_descriptor
+from cubecl_torch.compiler.plan import PhysicalCandidate
+from cubecl_torch.inductor.kernels import CompiledKernel
+from cubecl_torch.runtime import bridge, launch, validation
+from cubecl_torch.runtime.launch import LaunchContractError, LoadedKernel
+from cubecl_torch.testing.fixtures import captured, physical
+
+REPO = Path(__file__).resolve().parents[2]
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+
+
+def _two_output_descriptor():
+    """Minimal pointwise schema-4 descriptor with 1 input and 2 distinct outputs."""
+    import copy
+
+    sem = copy.deepcopy(captured("add-float32"))
+    sem["buffers"].append(copy.deepcopy(sem["buffers"][1]))
+    sem["ops"].extend(
+        [
+            {
+                "args": [],
+                "dtype": "float32",
+                "id": "tmp3",
+                "op": "constant",
+                "semantic_dtype": "float32",
+                "value": 2.0,
+            },
+            {
+                "args": ["tmp0", "tmp3"],
+                "dtype": "float32",
+                "id": "tmp4",
+                "op": "add",
+                "semantic_dtype": "float32",
+            },
+            {
+                "args": ["tmp4"],
+                "buffer": 2,
+                "dtype": "float32",
+                "index": {"op": "linear"},
+                "op": "store",
+                "semantic_dtype": "float32",
+            },
+        ]
+    )
+    return sem
+
+
+def test_unified_validation_output_byte_interval_overlap_and_disjoint():
+    """LoadedKernel enforces the stronger byte-interval output overlap contract:
+    partially overlapping output views (different start pointers in shared
+    storage) are refused, while disjoint slices of shared storage succeed."""
+    kernel = physical(_two_output_descriptor(), "scalar_pointwise_baseline")
+    n = 64
+    x = torch.arange(n, device="cuda", dtype=torch.float32)
+
+    # Partially overlapping outputs: base[0:64] and base[32:96] have different
+    # data_ptr()s, but their byte intervals overlap by 32*4 = 128 bytes.
+    base = torch.zeros(128, device="cuda", dtype=torch.float32)
+    with pytest.raises(LaunchContractError, match="disjoint") as exc_info:
+        kernel((n,), x, base[0:n], base[32 : 32 + n])
+    assert exc_info.value.kind == "alias"
+
+    # Symmetric order (second output starts before first).
+    with pytest.raises(LaunchContractError, match="disjoint") as exc_info:
+        kernel((n,), x, base[32 : 32 + n], base[0:n])
+    assert exc_info.value.kind == "alias"
+
+    # Output sharing storage with input (even at a disjoint slice) is refused.
+    shared = torch.arange(128, device="cuda", dtype=torch.float32)
+    with pytest.raises(LaunchContractError, match="disjoint") as exc_info:
+        kernel((n,), shared[0:n], shared[n : 2 * n], base[0:n])
+    assert exc_info.value.kind == "alias"
+
+    # Disjoint output slices of one shared storage are accepted.
+    out1 = base[0:n]
+    out2 = base[n : 2 * n]
+    kernel((n,), x, out1, out2)
+    torch.testing.assert_close(out1, x + 1.0)
+    torch.testing.assert_close(out2, x + 2.0)
+
+
+def test_unified_validation_byte_span_bounds():
+    """Storage bounds check refuses a tensor whose required descriptor span
+    exceeds available storage bytes from storage_offset."""
+    import copy
+
+    sem = copy.deepcopy(captured("add-float32"))
+    # Declare offset=4 on buffer 0 so required span is (4 + 64) * 4 = 272 B.
+    sem["buffers"][0]["offset"] = {"op": "constant", "value": 4}
+    kernel = physical(sem, "scalar_pointwise_baseline")
+    # 64-element storage (256 B available from offset 0) is 16 B too short.
+    short_x = torch.zeros(64, device="cuda", dtype=torch.float32)
+    y = torch.zeros(64, device="cuda", dtype=torch.float32)
+    with pytest.raises(LaunchContractError, match="original storage") as exc_info:
+        kernel((64,), short_x, y)
+    assert exc_info.value.kind == "layout"
+
+    # 68-element storage sliced at [0:64] has 272 B available -> accepted.
+    long_backing = torch.zeros(68, device="cuda", dtype=torch.float32)
+    kernel((64,), long_backing[:64], y)
+
+
+def test_layout_cache_bounded_fifo_and_operand_scalar_hit():
+    """Dynamic _layouts cache stays bounded at MAX_LAYOUT_CACHE (256), and
+    varying an ordinary float64 operand scalar reuses the cached geometry
+    layout without growing _layouts."""
+    from cubecl_torch.testing.test_contracts_scalar_values import add_scalar
+
+    compiled = physical(add_scalar(), "scalar_pointwise_baseline")
+    lk = compiled.kernel
+    # 1. Sweep > MAX_LAYOUT_CACHE distinct dynamic geometry extents.
+    cap = launch.MAX_LAYOUT_CACHE
+    buf_x = torch.randn(cap + 40, device="cuda", dtype=torch.float32)
+    buf_y = torch.empty_like(buf_x)
+    for n in range(1, cap + 30):
+        lk((n, 1.5), buf_x[:n], buf_y[:n])
+    assert len(lk._layouts) <= cap
+    assert len(lk._layouts_snap) <= cap
+
+    # 2. Varying ordinary float64 operand scalar on a fixed geometry must not
+    # add new entries to _layouts.
+    n_fixed = 64
+    lk((n_fixed, 0.25), buf_x[:n_fixed], buf_y[:n_fixed])
+    before = len(lk._layouts)
+    for i in range(50):
+        alpha = 0.01 * (i + 1)
+        lk((n_fixed, alpha), buf_x[:n_fixed], buf_y[:n_fixed])
+        torch.testing.assert_close(buf_y[:n_fixed], buf_x[:n_fixed] + alpha)
+    assert len(lk._layouts) == before
+
+
+@pytest.mark.parametrize("recorder", ["runtime", "caller"])
+def test_loaded_kernel_freed_while_queued(recorder):
+    """Cross-stream storage reuse under memory pressure: mirrors
+    test_bridge.test_freed_while_queued for LoadedKernel.
+
+    An input allocated on the default stream is consumed on a delayed side
+    stream and immediately dropped while the default stream allocates the same
+    size aggressively. Under default policy (record_stream=False) caller
+    recording protects it; under opt-in policy (record_stream=True) runtime
+    recording protects it.
+    """
+    kernel = physical(captured("add-float32"), "scalar_pointwise_baseline")
+    n = 1 << 20
+    side = torch.cuda.Stream()
+    outputs = []
+    for i in range(16):
+        x = torch.full((n,), float(i), device="cuda", dtype=torch.float32)
+        y = torch.empty(n, device="cuda", dtype=torch.float32)
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            torch.cuda._sleep(2_000_000)
+            kernel((n,), x, y, record_stream=(recorder == "runtime"))
+        if recorder == "caller":
+            x.record_stream(side)
+        del x
+        # Same size on default stream: would immediately overwrite x if unrecorded.
+        torch.full((n,), -7.0, device="cuda", dtype=torch.float32)
+        outputs.append((i, y))
+    torch.cuda.synchronize()
+    for i, y in outputs:
+        torch.testing.assert_close(y, torch.full_like(y, float(i + 1)))
+
+
+def test_record_stream_env_default_launch():
+    """launch.RECORD_STREAM defaults to False and opts in via
+    CUBECL_RECORD_STREAM=1 or CUBECL_TORCH_BRIDGE_RECORD_STREAM=1."""
+    script = "from cubecl_torch.runtime import launch; print(launch.RECORD_STREAM)"
+
+    def query(env):
+        out = subprocess.run(
+            [sys.executable, "-c", script],
+            env={**env, "PYTHONPATH": str(REPO)},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return out.stdout.strip()
+
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("CUBECL_RECORD_STREAM", "CUBECL_TORCH_BRIDGE_RECORD_STREAM")
+    }
+    assert query(clean_env) == "False"
+    assert query({**clean_env, "CUBECL_RECORD_STREAM": "1"}) == "True"
+    assert query({**clean_env, "CUBECL_TORCH_BRIDGE_RECORD_STREAM": "1"}) == "True"
+
+
+def test_internal_metadata_survives_gc_and_fifo_eviction():
+    """Internally owned _metadata tensors remain valid beyond both LoadedKernel
+    destruction and FIFO metadata cache eviction when created on the default
+    stream and consumed on a delayed side stream under default (non-recording)
+    caller policy."""
+    from cubecl_torch.testing.test_contracts_scalar_values import add_scalar
+
+    sem = add_scalar()
+    plan = PhysicalCandidate("scalar_pointwise_baseline").to_dict()
+    artifact = compile_descriptor(sem, plan).artifact
+
+    # Part A: Create/warm metadata on default stream A, consume on delayed side
+    # stream B, then destroy LoadedKernel and allocate aggressively on stream A.
+    side = torch.cuda.Stream()
+    outputs = []
+    for i in range(8):
+        lk = LoadedKernel(artifact, device=0)
+        x = torch.full((4096,), float(i), device="cuda:0", dtype=torch.float32)
+        y_warm = torch.empty_like(x)
+        y = torch.empty_like(x)
+        alpha = 0.25 * (i + 1)
+        # Populate _metadata on default stream A.
+        lk((4096, alpha), x, y_warm, record_stream=False)
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            torch.cuda._sleep(3_000_000)
+            lk((4096, alpha), x, y, record_stream=False)
+        x.record_stream(side)
+        del lk, y_warm
+        gc.collect()
+        # Same-stream (default stream A) allocations of metadata size would
+        # immediately recycle info's block if info.record_stream(side) were missing.
+        for _ in range(16):
+            torch.full((16,), 0xDEAD, dtype=torch.uint64, device="cuda:0")
+        outputs.append((i, alpha, y))
+    torch.cuda.synchronize()
+    for i, alpha, y in outputs:
+        torch.testing.assert_close(y, torch.full_like(y, float(i) + alpha))
+
+    # Part B: Populate _metadata on default stream A, consume cached entries on
+    # delayed side stream B, then force FIFO eviction (> MAX_METADATA_CACHE) and
+    # allocate aggressively on default stream A while side stream B is queued.
+    lk = LoadedKernel(artifact, device=0)
+    cap = launch.MAX_METADATA_CACHE
+    x_buf = torch.ones(4096, device="cuda:0", dtype=torch.float32)
+    y_warm = torch.empty_like(x_buf)
+    first_alphas = [0.001 * (i + 1) for i in range(16)]
+    for alpha in first_alphas:
+        lk((4096, alpha), x_buf, y_warm, record_stream=False)
+    queued = []
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        torch.cuda._sleep(5_000_000)
+        for alpha in first_alphas:
+            y = torch.empty_like(x_buf)
+            lk((4096, alpha), x_buf, y, record_stream=False)
+            queued.append((alpha, y))
+    x_buf.record_stream(side)
+    # Evict the first 16 entries on default stream A while side stream B runs.
+    for i in range(16, cap + 32):
+        alpha = 0.001 * (i + 1)
+        lk((4096, alpha), x_buf, y_warm, record_stream=False)
+    for _ in range(64):
+        torch.full((16,), 0xBEEF, dtype=torch.uint64, device="cuda:0")
+    assert len(lk._metadata) <= cap
+    assert len(lk._metadata_snap) <= cap
+    torch.cuda.synchronize()
+    for alpha, y in queued:
+        torch.testing.assert_close(y, torch.full_like(y, 1.0 + alpha))
+
+
+def test_cross_device_preserves_current_device():
+    """Launching a LoadedKernel on another GPU leaves the calling thread's
+    current device unchanged on both valid and refused launches."""
+    if torch.cuda.device_count() < 2:
+        pytest.skip("requires at least 2 CUDA devices")
+    torch.cuda.set_device(0)
+    plan = PhysicalCandidate("scalar_pointwise_baseline").to_dict()
+    kernel_dev1 = CompiledKernel(captured("add-float32"), 1, plan).kernel
+    x1 = torch.randn(256, device="cuda:1", dtype=torch.float32)
+    y1 = torch.empty_like(x1)
+    kernel_dev1((256,), x1, y1)
+    assert torch.cuda.current_device() == 0
+    torch.cuda.synchronize(1)
+    torch.testing.assert_close(y1, x1 + 1.0)
+
+    # Refused launch on cuda:1 must also leave current_device == 0.
+    x0 = torch.randn(256, device="cuda:0", dtype=torch.float32)
+    with pytest.raises(LaunchContractError, match="device"):
+        kernel_dev1((256,), x0, y1)
+    assert torch.cuda.current_device() == 0
+
+
+def test_free_threaded_concurrent_loaded_kernel_valid_and_errors():
+    """Concurrent free-threaded launches (valid + erroring threads on brand-new
+    threads and separate streams) never race on launch args or error scratch."""
+    assert not sys._is_gil_enabled()
+    plan = PhysicalCandidate("scalar_pointwise_baseline").to_dict()
+    kernel = CompiledKernel(captured("add-float32"), 0, plan).kernel
+    start_count = kernel.launch_count
+    n_threads = 6
+    iters = 40
+    barrier = threading.Barrier(n_threads)
+    failures = []
+
+    def worker(tid):
+        try:
+            # Brand-new thread: deliberately do NOT call torch.cuda.set_device
+            # before first launch so LoadedKernel's per-thread context binding
+            # is exercised.
+            stream = torch.cuda.Stream(device=0)
+            barrier.wait()
+            with torch.cuda.stream(stream):
+                for step in range(iters):
+                    if tid % 2 == 0:
+                        n = 128 + tid * 16 + (step % 8)
+                        x = torch.full((n,), float(tid * 100 + step), device="cuda:0")
+                        y = torch.empty_like(x)
+                        kernel((n,), x, y)
+                        stream.synchronize()
+                        torch.testing.assert_close(y, x + 1.0)
+                    else:
+                        # Trigger deterministic contract errors concurrently.
+                        x = torch.randn(128, device="cuda:0", dtype=torch.float16)
+                        y = torch.empty(128, device="cuda:0", dtype=torch.float32)
+                        with pytest.raises(LaunchContractError) as exc_info:
+                            kernel((128,), x, y)
+                        assert exc_info.value.kind == "dtype"
+                        # Also exercise valid launch on erroring threads so
+                        # scratch state after error is cleanly reusable.
+                        xv = torch.full((128,), float(step), device="cuda:0")
+                        yv = torch.empty_like(xv)
+                        kernel((128,), xv, yv)
+                        stream.synchronize()
+                        torch.testing.assert_close(yv, xv + 1.0)
+        except BaseException as exc:  # noqa: BLE001
+            failures.append(exc)
+            barrier.abort()
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(n_threads)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not failures, f"worker failure: {failures[0]!r}"
+    assert kernel.launch_count == start_count + n_threads * iters
+
+
+def test_runtime_validation_layer_independence():
+    """Importing runtime.launch and runtime.validation loads no compiler,
+    Inductor, or Dynamo modules."""
+    script = (
+        "import sys; "
+        "import cubecl_torch.runtime.launch, cubecl_torch.runtime.validation; "
+        "bad = [m for m in sys.modules if m.startswith(("
+        "'torch._inductor', 'torch._dynamo', 'cubecl_torch.compiler', 'cubecl_torch.inductor'"
+        "))]; "
+        "assert not bad, bad; print('OK')"
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", script],
+        env={**os.environ, "PYTHONPATH": str(REPO)},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert out.stdout.strip() == "OK"
+
+
+def test_bridge_and_loaded_kernel_validation_parity():
+    """Shared validation helpers enforce consistent aliasing and domain checks."""
+    # Direct check_output_aliasing unit parity.
+    assert validation.check_output_aliasing(
+        [100, 100], [1000, 1064], [128, 128], (0, 1), frozenset({0, 1})
+    ) == ("output_overlap", 0, 1)
+    assert (
+        validation.check_output_aliasing(
+            [100, 100], [1000, 1128], [128, 128], (0, 1), frozenset({0, 1})
+        )
+        is None
+    )
+    assert validation.check_output_aliasing(
+        [100, 100], [1000, 2000], [128, 128], (1,), frozenset({1})
+    ) == ("input_alias", 1, 0)
+    assert bridge.RECORD_STREAM == launch.RECORD_STREAM
+
+
+def test_static_layout_with_float_operand_scalar_and_nonzero_offset():
+    """Static-geometry kernel with a runtime float64 operand scalar uses
+    _static_layout while still validating scalars and binding updated operand
+    values; non-zero storage_offset byte-span bounds are enforced."""
+    import copy
+
+    from cubecl_torch.testing.test_contracts_scalar_values import add_scalar
+
+    sem = copy.deepcopy(add_scalar())
+    # Make geometry static (constant 64) while keeping float64 operand slot 1.
+    c64 = {"op": "constant", "value": 64}
+    sem["numel"] = c64
+    for b in sem["buffers"]:
+        b["size"] = [c64]
+    # Remove unused int slot 0 and reindex float64 slot to 0.
+    sem["scalars"] = [{"id": 0, "dtype": "float64", "positive": False}]
+    for op_node in sem["ops"]:
+        if op_node.get("op") == "scalar_value":
+            op_node["slot"] = 0
+    lk = physical(sem, "scalar_pointwise_baseline").kernel
+    assert lk._static_layout is not None
+    assert lk._geom_slots == ()
+
+    backing = torch.arange(80, device="cuda", dtype=torch.float32)
+    x_view = backing[16:80]  # non-zero storage_offset=16
+    y = torch.empty(64, device="cuda", dtype=torch.float32)
+    for alpha in (0.5, -2.25, 3.75):
+        lk((alpha,), x_view, y)
+        torch.testing.assert_close(y, x_view + alpha)
+    # Invalid scalar type still refused on static-layout path.
+    with pytest.raises(LaunchContractError) as exc_info:
+        lk(("not-a-float",), x_view, y)
+    assert exc_info.value.kind == "scalar"
+
+
+def test_prepared_concurrent_call_does_not_leak_prepared_state():
+    """Concurrent ordinary __call__ during prepared() does not stall on
+    prepared() or leak tensor refs into self._prepared after prepared exits."""
+    plan = PhysicalCandidate("scalar_pointwise_baseline").to_dict()
+    lk = CompiledKernel(captured("add-float32"), 0, plan).kernel
+    x = torch.randn(256, device="cuda:0")
+    y = torch.empty_like(x)
+    entered = threading.Event()
+    done_other = threading.Event()
+    errors = []
+
+    def other():
+        try:
+            entered.wait()
+            x2 = torch.full((256,), 5.0, device="cuda:0")
+            y2 = torch.empty_like(x2)
+            lk((256,), x2, y2)
+            torch.cuda.synchronize(0)
+            torch.testing.assert_close(y2, x2 + 1.0)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+        finally:
+            done_other.set()
+
+    t = threading.Thread(target=other)
+    t.start()
+    with lk.prepared((256,), x, y):
+        entered.set()
+        assert done_other.wait(timeout=5.0), "concurrent __call__ blocked on prepared()"
+        lk.batch(2)
+    t.join()
+    assert not errors, f"concurrent call failed: {errors[0]!r}"
+    assert lk._prepared is None
+    assert lk._in_prepared is False
+    assert lk._for_batch_tid == 0
+
+
+def test_cuda1_only_launch_does_not_create_cuda0_primary_context():
+    """Launching a LoadedKernel on cuda:1 in a fresh process that never touches
+    cuda:0 must not eagerly initialize cuda:0's primary context on exit."""
+    if torch.cuda.device_count() < 2:
+        pytest.skip("requires at least 2 CUDA devices")
+    script = """
+import torch
+from cubecl_torch.compiler.plan import PhysicalCandidate
+from cubecl_torch.inductor.kernels import CompiledKernel
+from cubecl_torch.testing.fixtures import captured
+
+plan = PhysicalCandidate("scalar_pointwise_baseline").to_dict()
+lk = CompiledKernel(captured("add-float32"), 1, plan).kernel
+x = torch.randn(64, device="cuda:1", dtype=torch.float32)
+y = torch.empty_like(x)
+lk((64,), x, y)
+torch.cuda.synchronize(1)
+assert not torch._C._cuda_hasPrimaryContext(0), "cuda:0 primary context created!"
+print("OK")
+"""
+    out = subprocess.run(
+        [sys.executable, "-c", script],
+        env={**os.environ, "PYTHONPATH": str(REPO)},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert out.stdout.strip().endswith("OK")

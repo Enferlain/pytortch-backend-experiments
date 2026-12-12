@@ -78,8 +78,10 @@ class CompiledKernel:
             }
         )
 
-    def __call__(self, scalars, *tensors):
-        return self.kernel(scalars, *tensors)
+    def __call__(self, scalars, *tensors, record_stream=None):
+        if record_stream is None:
+            return self.kernel(scalars, *tensors)
+        return self.kernel(scalars, *tensors, record_stream=record_stream)
 
 
 def device_index(device):

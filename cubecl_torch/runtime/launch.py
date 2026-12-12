@@ -1,10 +1,14 @@
 """Load artifacts and launch them on PyTorch storage and the current stream.
 
 Lifetime: CUDA modules stay loaded for the process (asynchronous launches can
-outlive Python wrappers). Every launch records all tensors and the metadata
-buffer on the launching stream, so the allocator does not reuse them early.
-Cross-stream inputs need caller waits for readiness; ``record_stream`` adds no
-execution dependency. CUDA graph capture is refused.
+outlive Python wrappers). By default, caller-owned tensors follow PyTorch
+operator lifetime semantics (no implicit ``record_stream``; callers record on
+cross-stream handoffs). Opt-in recording of caller tensors is enabled via
+``record_stream=True`` per call or ``CUBECL_RECORD_STREAM=1`` /
+``CUBECL_TORCH_BRIDGE_RECORD_STREAM=1`` at module load. Internally owned
+metadata buffers are always recorded on the launching stream so they remain
+valid across ``LoadedKernel`` destruction and metadata cache eviction while GPU
+work is queued. CUDA graph capture is refused.
 """
 
 import ctypes as C
@@ -12,12 +16,12 @@ import re
 import struct
 import threading
 import time
-from collections import OrderedDict
+from collections import deque
 from contextlib import contextmanager
 
 import torch
 
-from cubecl_torch.runtime import native, trace
+from cubecl_torch.runtime import native, trace, validation
 from cubecl_torch.runtime.artifact import check_provenance
 from cubecl_torch.runtime.rules import LIMIT, RuleDomainError, evaluate
 
@@ -25,6 +29,7 @@ STORAGE_DTYPES = {
     str(t).removeprefix("torch."): t
     for t in (torch.float32, torch.float16, torch.bfloat16, torch.bool, torch.int64)
 }
+DTYPE_ELEM_SIZES = {t: t.itemsize for t in STORAGE_DTYPES.values()}
 RESOURCE_NAMES = (
     "device_max_threads",
     "plane_width",
@@ -34,9 +39,67 @@ RESOURCE_NAMES = (
     "active_blocks_per_sm",
 )
 GRID_LIMIT = 2147483647 * 256
+MAX_LAYOUT_CACHE = 256
+MAX_METADATA_CACHE = 256
+_MAX_STREAM_CACHE = 64
+
+# Default caller-tensor recording policy (aligned with runtime/bridge.py).
+RECORD_STREAM = validation.RECORD_STREAM
+
 # Native-endian like the metadata words: the kernel reinterprets the i64 slot.
 _F64 = struct.Struct("=d")
 _I64 = struct.Struct("=q")
+
+# Thread-local scratch: zero shared mutable buffers across free-threaded calls.
+_TLS = threading.local()
+
+
+def _tls_error_buf():
+    buf = getattr(_TLS, "error_buf", None)
+    if buf is None:
+        buf = C.create_string_buffer(2048)
+        _TLS.error_buf = buf
+    return buf
+
+
+def _tls_bound_devices():
+    bound = getattr(_TLS, "bound_devices", None)
+    if bound is None:
+        bound = set()
+        _TLS.bound_devices = bound
+    return bound
+
+
+def _tls_current_stream(device_index):
+    """Returns ``(torch.cuda.Stream, raw_stream_int)`` for ``device_index``
+    using a bounded per-thread cache over PyTorch's current stream tuple."""
+    streamdata = torch._C._cuda_getCurrentStream(device_index)
+    cache = getattr(_TLS, "stream_cache", None)
+    if cache is None:
+        cache = {}
+        _TLS.stream_cache = cache
+    entry = cache.get(streamdata)
+    if entry is None:
+        if len(cache) >= _MAX_STREAM_CACHE:
+            cache.clear()
+        stream = torch.cuda.Stream(
+            stream_id=streamdata[0],
+            device_index=streamdata[1],
+            device_type=streamdata[2],
+        )
+        entry = (stream, stream.cuda_stream)
+        cache[streamdata] = entry
+    return entry
+
+
+class _MetadataEntry:
+    __slots__ = ("complete", "data_ptr", "ready", "tensor")
+
+    def __init__(self, tensor, ready):
+        self.tensor = tensor
+        self.data_ptr = tensor.data_ptr()
+        self.ready = ready
+        self.complete = False
 
 
 class LaunchContractError(ValueError):
@@ -53,8 +116,23 @@ class LaunchContractError(ValueError):
 
 def _capturing(device):
     """Whether ``device``'s current stream is capturing (not the current device's)."""
-    with torch.cuda.device(device):
-        return torch.cuda.is_current_stream_capturing()
+    dev_idx = (
+        device.index
+        if isinstance(device, torch.device) and device.index is not None
+        else (
+            device
+            if isinstance(device, int)
+            else torch.cuda._utils._get_device_index(device, optional=True)
+        )
+    )
+    prev = torch._C._cuda_getDevice()
+    if prev != dev_idx:
+        torch._C._cuda_setDevice(dev_idx)
+        try:
+            return torch._C._cuda_isCurrentStreamCapturing()
+        finally:
+            torch._C._cuda_maybeExchangeDevice(prev)
+    return torch._C._cuda_isCurrentStreamCapturing()
 
 
 def _check_signature(artifact):
@@ -72,6 +150,23 @@ def _check_signature(artifact):
         raise LaunchContractError("arguments", "PTX does not match the pointer ABI")
 
 
+def _geometry_scalar_slots(artifact):
+    """Scalar slot indices referenced by layouts, guards, extent, or grid."""
+    slots = set()
+    for param in artifact.tensors:
+        for expr in param.size:
+            validation.rule_scalar_slots(expr, slots)
+        for expr in param.stride:
+            validation.rule_scalar_slots(expr, slots)
+        validation.rule_scalar_slots(param.offset, slots)
+    for guard in artifact.guards:
+        for rule in guard.rules:
+            validation.rule_scalar_slots(rule, slots)
+    validation.rule_scalar_slots(artifact.extent, slots)
+    validation.rule_scalar_slots(artifact.launch.grid, slots)
+    return tuple(sorted(slots))
+
+
 class LoadedKernel:
     """An artifact loaded on one device.
 
@@ -85,9 +180,14 @@ class LoadedKernel:
         _check_signature(artifact)
         self.artifact = artifact
         self.launch_check = launch_check
-        self.device = (
-            torch.device("cuda", device) if isinstance(device, int) else device
-        )
+        if isinstance(device, int):
+            self.device = torch.device("cuda", device)
+        elif device.index is None:
+            torch.cuda.init()
+            self.device = torch.device("cuda", torch.cuda.current_device())
+        else:
+            self.device = device
+        self._device_index = self.device.index
         self.native = native.launcher()
         native.metadata_library()
         self.handle = C.c_void_p()
@@ -141,26 +241,56 @@ class LoadedKernel:
             values[5] * artifact.threads / values[3]
         )
         self._lock = threading.RLock()
-        self._layouts = OrderedDict()
+        self._count_lock = threading.Lock()
+        # Bounded FIFO caches with atomic immutable snapshot publication for
+        # lock-free steady-state reads under free-threaded CPython.
+        self._layouts = {}
+        self._layouts_order = deque()
+        self._layouts_snap = {}
         self._metadata = {}
-        self._metadata_complete = set()
-        self._tensors = tuple((p, STORAGE_DTYPES[p.dtype]) for p in artifact.tensors)
+        self._metadata_order = deque()
+        self._metadata_snap = {}
+        self._tensors = tuple(
+            (p, STORAGE_DTYPES[p.dtype], DTYPE_ELEM_SIZES[STORAGE_DTYPES[p.dtype]])
+            for p in artifact.tensors
+        )
+        self._num_tensors = len(self._tensors)
         self._outputs = tuple(
             i for i, p in enumerate(artifact.tensors) if p.access == "write"
         )
+        self._outputs_set = frozenset(self._outputs)
         self._positive = tuple(s.positive for s in artifact.scalars)
         self._float = tuple(s.dtype == "float64" for s in artifact.scalars)
-        self._pointer_type = C.c_uint64 * (len(artifact.tensors) + 1)
+        self._num_scalars = len(self._positive)
+        self._geom_slots = _geometry_scalar_slots(artifact)
+        self._info_rules = tuple(artifact.info_scalars)
+        self._info_direct_slots = (
+            tuple(r["slot"] for r in self._info_rules)
+            if self._info_rules
+            and all(r.get("op") == "scalar" for r in self._info_rules)
+            else None
+        )
+        self._pointer_type = C.c_uint64 * (self._num_tensors + 1)
         self._dimensions = (C.c_uint * 3)(*artifact.launch.block)
         self._shared = artifact.launch.shared_bytes
         self._call_pointers = None
         self._prepared = None
-        self._for_batch = False
+        self._in_prepared = False
+        self._for_batch_tid = 0
         self._launch_count = 0
+
+        # Precompute geometry-invariant layout when no geometry/guard/grid rule
+        # depends on runtime scalars (static kernels and operand-scalar-only kernels).
+        self._static_layout = None
+        if not self._geom_slots:
+            try:
+                self._static_layout = self._evaluate_layout((0,) * self._num_scalars)
+            except (LaunchContractError, RuleDomainError):
+                self._static_layout = None
 
     @property
     def launch_count(self):
-        with self._lock:
+        with self._count_lock:
             return self._launch_count
 
     def slots(self, scalars):
@@ -171,36 +301,68 @@ class LoadedKernel:
         )
 
     def geometry(self, scalars):
+        if self._static_layout is not None and not self._geom_slots:
+            return self._static_layout[4]
         return evaluate(self.artifact.launch.grid, self.slots(scalars))
 
-    def _layout(self, scalars):
-        """Scalar-only rule results, bounded LRU; never tensor or storage facts."""
-        if scalars in self._layouts:
-            self._layouts.move_to_end(scalars)
-            return self._layouts[scalars]
+    def _layout(self, packed_scalars):
+        """Geometry-scalar-only rule results, bounded FIFO with lock-free reads;
+        never caches tensor or storage facts, and excludes ordinary operand scalars."""
+        if self._static_layout is not None:
+            return self._static_layout
+        geom_key = tuple(packed_scalars[i] for i in self._geom_slots)
+        cached = self._layouts_snap.get(geom_key)
+        if cached is not None:
+            return cached
         try:
-            value = self._evaluate_layout(scalars)
+            value = self._evaluate_layout(packed_scalars)
         except RuleDomainError as error:
             # Overflow or zero divisor outside a guard: refused all the same.
             raise LaunchContractError("extent", str(error)) from error
-        self._layouts[scalars] = value
-        if len(self._layouts) > 64:
-            self._layouts.popitem(last=False)
+        with self._lock:
+            existing = self._layouts.get(geom_key)
+            if existing is not None:
+                return existing
+            if len(self._layouts) >= MAX_LAYOUT_CACHE:
+                oldest = self._layouts_order.popleft()
+                self._layouts.pop(oldest, None)
+            self._layouts[geom_key] = value
+            self._layouts_order.append(geom_key)
+            self._layouts_snap = dict(self._layouts)
         return value
 
     def _evaluate_layout(self, scalars):
         artifact = self.artifact
         layouts = []
-        for param, dtype in self._tensors:
+        span_elems_list = []
+        span_bytes_list = []
+        for param, dtype, elem_size in self._tensors:
             size = tuple(evaluate(v, scalars) for v in param.size)
             stride = tuple(evaluate(v, scalars) for v in param.stride)
             offset = evaluate(param.offset, scalars)
-            span = (
-                offset + 1 + sum((s - 1) * t for s, t in zip(size, stride, strict=True))
-                if all(size)
-                else 0
+            invalid_layout = (
+                offset < 0 or any(s < 0 for s in size) or any(s < 0 for s in stride)
             )
-            layouts.append((size, stride, offset, span, dtype))
+            if invalid_layout:
+                s_elems = 0
+                s_bytes = 0
+            else:
+                s_elems = validation.span_elems(size, stride, offset)
+                s_bytes = s_elems * elem_size
+            layouts.append(
+                (
+                    size,
+                    stride,
+                    offset,
+                    s_elems,
+                    s_bytes,
+                    dtype,
+                    elem_size,
+                    invalid_layout,
+                )
+            )
+            span_elems_list.append(s_elems)
+            span_bytes_list.append(s_bytes)
         expected = []
         for guard in artifact.guards:
             try:
@@ -221,152 +383,229 @@ class LoadedKernel:
         n = evaluate(artifact.extent, scalars)
         if not 0 <= n <= GRID_LIMIT:
             raise LaunchContractError("extent", "runtime numel exceeds physical grid")
-        try:
-            info = tuple(evaluate(r, scalars) for r in artifact.info_scalars)
-        except RuleDomainError as error:
-            raise LaunchContractError("extent", str(error)) from error
         return (
             tuple(layouts),
             n,
             tuple(expected),
-            info,
+            tuple(span_elems_list),
             evaluate(artifact.launch.grid, scalars),
+            tuple(span_bytes_list),
         )
 
-    def _validate(self, scalars, tensors):
-        if len(tensors) != len(self._tensors) or len(scalars) != len(self._positive):
-            raise LaunchContractError("arguments", "runtime argument count")
+    def _eval_info_scalars(self, packed_scalars):
+        if not self._info_rules:
+            return ()
+        if self._info_direct_slots is not None:
+            return tuple(packed_scalars[i] for i in self._info_direct_slots)
         try:
-            scalars = self.slots(scalars)
-        except (TypeError, ValueError, OverflowError) as error:
-            raise LaunchContractError("scalar", f"runtime scalar: {error}") from error
-        # Every float bit pattern (i64::MIN is -0.0) is a valid slot value.
-        if any(
-            not f and not -LIMIT <= s <= LIMIT
-            for s, f in zip(scalars, self._float, strict=True)
-        ):
-            raise LaunchContractError("scalar", "runtime scalar outside i64")
-        if any(p and s <= 0 for p, s in zip(self._positive, scalars, strict=True)):
-            raise LaunchContractError(
-                "scalar", "runtime scalar violates positive index domain"
-            )
-        layouts, n, expected, info, grid = self._layout(scalars)
-        for buffer, numel, message in expected:
-            if tensors[buffer].numel() != numel:
-                raise LaunchContractError("extent", message)
-        storage_pointers, pointers, lengths = [], [], []
-        for tensor, (size, stride, offset, span, dtype) in zip(
-            tensors, layouts, strict=True
-        ):
-            if tensor.device != self.device:
+            return tuple(evaluate(r, packed_scalars) for r in self._info_rules)
+        except RuleDomainError as error:
+            raise LaunchContractError("extent", str(error)) from error
+
+    def _validate_core(self, scalars, tensors):
+        if len(tensors) != self._num_tensors or len(scalars) != self._num_scalars:
+            raise LaunchContractError("arguments", "runtime argument count")
+        if self._num_scalars == 0:
+            packed = ()
+        else:
+            try:
+                packed = self.slots(scalars)
+            except (TypeError, ValueError, OverflowError) as error:
+                raise LaunchContractError(
+                    "scalar", f"runtime scalar: {error}"
+                ) from error
+            # Every float bit pattern (i64::MIN is -0.0) is a valid slot value.
+            for s, f, p in zip(packed, self._float, self._positive, strict=True):
+                if not f and not -LIMIT <= s <= LIMIT:
+                    raise LaunchContractError("scalar", "runtime scalar outside i64")
+                if p and s <= 0:
+                    raise LaunchContractError(
+                        "scalar", "runtime scalar violates positive index domain"
+                    )
+        layouts, n, expected, span_elems_tuple, grid, span_bytes_tuple = self._layout(
+            packed
+        )
+        info = self._eval_info_scalars(packed)
+        if expected:
+            for buffer, numel, message in expected:
+                if tensors[buffer].numel() != numel:
+                    raise LaunchContractError("extent", message)
+        target_device = self.device
+        storage_pointers = []
+        pointers = []
+        for tensor, (
+            size,
+            stride,
+            _offset,
+            _s_elems,
+            s_bytes,
+            dtype,
+            elem_size,
+            invalid_layout,
+        ) in zip(tensors, layouts, strict=True):
+            if tensor.device != target_device:
                 raise LaunchContractError(
                     "device",
-                    f"runtime tensor on {tensor.device}, kernel loaded on {self.device}",
+                    f"runtime tensor on {tensor.device}, kernel loaded on {target_device}",
                 )
             if tensor.dtype != dtype:
                 raise LaunchContractError(
                     "dtype",
                     f"runtime tensor dtype {tensor.dtype}, contract declares {dtype}",
                 )
-            if tuple(tensor.shape) != size or tuple(tensor.stride()) != stride:
+            if tensor.shape != size or tensor.stride() != stride:
                 raise LaunchContractError(
                     "layout",
                     f"runtime tensor layout {tuple(tensor.shape)}/{tuple(tensor.stride())}"
                     f" differs from the guard {size}/{stride}",
                 )
             storage = tensor.untyped_storage()
-            available = (
-                storage.nbytes() // tensor.element_size() - tensor.storage_offset()
-            )
-            if offset < 0 or any(s < 0 for s in stride) or not 0 <= span <= available:
+            available_bytes = storage.nbytes() - tensor.storage_offset() * elem_size
+            if invalid_layout or s_bytes > available_bytes:
                 raise LaunchContractError(
                     "layout", "direct layout exceeds original storage"
                 )
             storage_pointers.append(storage.data_ptr())
             pointers.append(tensor.data_ptr())
-            lengths.append(span)
-        # An output never shares storage with an input. Outputs may share one
-        # storage as disjoint views (Inductor's cat writes slices of one
-        # buffer), never the same view; an empty output writes nothing.
-        if n and any(
-            storage_pointers[i] == storage_pointers[j]
-            and (j not in self._outputs or pointers[i] == pointers[j])
-            for i in self._outputs
-            if tensors[i].numel()
-            for j in range(len(tensors))
-            if j != i
+        # Unified stronger aliasing contract: an output never shares storage
+        # with an input, and two non-empty outputs sharing storage must cover
+        # disjoint byte intervals. Empty outputs / empty grids write nothing.
+        if n and (
+            validation.check_output_aliasing(
+                storage_pointers,
+                pointers,
+                span_bytes_tuple,
+                self._outputs,
+                self._outputs_set,
+            )
+            is not None
         ):
             raise LaunchContractError("alias", "output must be disjoint")
-        return (tuple(lengths), info), n, tuple(pointers), grid
+        return (
+            packed,
+            (span_elems_tuple, info),
+            n,
+            tuple(pointers),
+            span_bytes_tuple,
+            grid,
+        )
 
-    def __call__(self, scalars, *tensors):
-        with self._lock:
-            if _capturing(self.device):
+    def _validate(self, scalars, tensors):
+        _packed, key, n, pointers, _span_bytes, grid = self._validate_core(
+            scalars, tensors
+        )
+        return key, n, pointers, grid
+
+    def _validate_bridge(self, scalars, tensors):
+        """Unified validation returning ``(packed_scalars, n, pointers, span_bytes)``
+        so bridged wrappers do not re-validate tensors a second time."""
+        packed, _key, n, pointers, span_bytes, _grid = self._validate_core(
+            scalars, tensors
+        )
+        return packed, n, pointers, span_bytes
+
+    def __call__(self, scalars, *tensors, record_stream=None):
+        dev_idx = self._device_index
+        prev = torch._C._cuda_getDevice()
+        bound = _tls_bound_devices()
+        if prev != dev_idx or dev_idx not in bound:
+            torch._C._cuda_setDevice(dev_idx)
+            bound.add(dev_idx)
+        try:
+            if torch._C._cuda_isCurrentStreamCapturing():
                 raise NotImplementedError("CubeCL CUDA graph capture unsupported")
             key, n, pointers, grid = self._validate(scalars, tensors)
             if self.launch_check is not None:
                 self.launch_check(scalars, tensors)
-            result = self._enqueue(tensors, key, pointers, grid)
+            result = self._enqueue(
+                tensors, key, pointers, grid, record_stream=record_stream
+            )
             if n:
-                self._launch_count += 1
+                with self._count_lock:
+                    self._launch_count += 1
             if trace.enabled():
+                _, raw_stream = _tls_current_stream(dev_idx)
                 trace.record(
                     {
                         "event": "launch",
                         "entrypoint": self.artifact.entry,
                         "grid": [grid, 1, 1],
                         "block": list(self.artifact.launch.block),
-                        "stream": torch.cuda.current_stream(self.device).cuda_stream,
+                        "stream": raw_stream,
                         "pointers": list(pointers),
                     }
                 )
             return result
+        finally:
+            if prev != dev_idx:
+                torch._C._cuda_maybeExchangeDevice(prev)
 
-    def _info(self, key):
-        """Immutable metadata per (spans, info scalars); one setup upload each."""
-        if key not in self._metadata:
-            if _capturing(self.device):
+    def _info_entry(self, key):
+        """Immutable metadata entry per (spans, info scalars); bounded FIFO cache
+        with lock-free reads on hit."""
+        entry = self._metadata_snap.get(key)
+        if entry is not None:
+            return entry
+        with self._lock:
+            entry = self._metadata.get(key)
+            if entry is not None:
+                return entry
+            if torch._C._cuda_isCurrentStreamCapturing():
                 raise RuntimeError("prepare metadata before capture")
             words = native.metadata_words(*key)
             if len(words) != self.artifact.metadata_words:
                 raise RuntimeError("InfoBuilder metadata ABI mismatch")
             tensor = torch.tensor(words, dtype=torch.uint64, device=self.device)
             ready = torch.cuda.Event()
-            ready.record(torch.cuda.current_stream(self.device))
-            self._metadata[key] = (tensor, ready)
-        return self._metadata[key]
+            stream, _ = _tls_current_stream(self._device_index)
+            ready.record(stream)
+            entry = _MetadataEntry(tensor, ready)
+            if len(self._metadata) >= MAX_METADATA_CACHE:
+                oldest = self._metadata_order.popleft()
+                self._metadata.pop(oldest, None)
+            self._metadata[key] = entry
+            self._metadata_order.append(key)
+            self._metadata_snap = dict(self._metadata)
+            return entry
 
-    def _enqueue(self, tensors, key, pointers, grid):
-        with torch.cuda.device(self.device):
-            info, ready = self._info(key)
-            stream = torch.cuda.current_stream(self.device)
-            # Completion is a property of immutable metadata, not a stream ID.
-            if key not in self._metadata_complete:
-                if ready.query():
-                    self._metadata_complete.add(key)
-                else:
-                    stream.wait_event(ready)
+    def _info(self, key):
+        entry = self._info_entry(key)
+        return entry.tensor, entry.ready
+
+    def _enqueue(self, tensors, key, pointers, grid, *, record_stream=None):
+        entry = self._info_entry(key)
+        stream, raw_stream = _tls_current_stream(self._device_index)
+        # Completion is a property of immutable metadata, not a stream ID.
+        if not entry.complete:
+            if entry.ready.query():
+                entry.complete = True
+            else:
+                stream.wait_event(entry.ready)
+        if RECORD_STREAM if record_stream is None else record_stream:
             for tensor in tensors:
                 tensor.record_stream(stream)
-            info.record_stream(stream)
-            args = self._pointer_type(*pointers, info.data_ptr())
-            if self._for_batch:
-                # Kept alive explicitly for prepared timing only.
-                self._prepared = (tensors, info, args, grid, stream)
-            error = C.create_string_buffer(2048)
-            if self.native.stage5_launch(
-                self.handle,
-                args,
-                len(args),
-                grid,
-                self._dimensions,
-                self._shared,
-                1,
-                stream.cuda_stream,
-                error,
-                len(error),
-            ):
-                raise RuntimeError(error.value.decode())
+        # Internally owned metadata is always recorded so it survives both
+        # LoadedKernel destruction and FIFO metadata cache eviction while GPU
+        # work referencing it is queued.
+        entry.tensor.record_stream(stream)
+        args = self._pointer_type(*pointers, entry.data_ptr)
+        if self._for_batch_tid and self._for_batch_tid == threading.get_ident():
+            # Kept alive explicitly for prepared timing on the owning thread only.
+            self._prepared = (tensors, entry.tensor, args, grid, stream)
+        error = _tls_error_buf()
+        if self.native.stage5_launch(
+            self.handle,
+            args,
+            len(args),
+            grid,
+            self._dimensions,
+            self._shared,
+            1,
+            raw_stream,
+            error,
+            len(error),
+        ):
+            raise RuntimeError(error.value.decode())
         return tensors[-1]
 
     @contextmanager
@@ -375,14 +614,18 @@ class LoadedKernel:
         if not self.artifact.repeatable:
             raise ValueError("prepared repeated launch only permits pure kernels")
         with self._lock, torch.cuda.device(self.device):
-            if self._for_batch:
+            if self._in_prepared:
                 raise ValueError("nested prepared timing scope")
-            self._for_batch = True
+            self._in_prepared = True
+            self._for_batch_tid = threading.get_ident()
             try:
-                self(scalars, *tensors)
+                try:
+                    self(scalars, *tensors)
+                finally:
+                    self._for_batch_tid = 0
                 yield self
             finally:
-                self._for_batch = False
+                self._in_prepared = False
                 self._prepared = None
 
     def batch(self, repeat=1):
@@ -395,7 +638,7 @@ class LoadedKernel:
         _tensors, _info, args, grid, stream = self._prepared
         if torch.cuda.current_stream(self.device).cuda_stream != stream.cuda_stream:
             raise ValueError("prepare again after changing current stream")
-        error = C.create_string_buffer(2048)
+        error = _tls_error_buf()
         if self.native.stage5_launch(
             self.handle,
             args,

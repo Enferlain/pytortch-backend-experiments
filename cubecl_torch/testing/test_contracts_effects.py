@@ -395,7 +395,45 @@ finally:
 guard.state("after_runtime_checks")
 print(json.dumps({"ok": True}))
 """
-    assert run(code, cache_dir) == {"ok": True}
+    # Default policy (matching PyTorch ops / Inductor Triton): caller records
+    # cross-stream inputs; opt-in CUBECL_RECORD_STREAM=1 records in runtime.
+    code_caller = code.replace(
+        "    del base, index, y, z",
+        "    base.record_stream(consumer)\n    index.record_stream(consumer)\n    del base, index, y, z",
+    )
+    assert run(code_caller, cache_dir) == {"ok": True}
+    optin_code = """
+gather = compiled(lambda x, i: torch.gather(x, 0, i))
+scatter = compiled(lambda x, i, d: torch.zeros(d, device=x.device).scatter_add(0, i, x))
+x = torch.arange(257, device="cuda", dtype=torch.float32)
+i = torch.arange(257, device="cuda") % 17
+gather(x, i); scatter(x, i, 17)
+for trial in range(3):
+    producer, consumer = torch.cuda.Stream(), torch.cuda.Stream()
+    base = torch.arange(1048583, device="cuda", dtype=torch.float32)
+    index = (torch.arange(65539, device="cuda") % base.numel()).clone()
+    producer.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(producer):
+        torch.cuda._sleep(10000000)
+        base.add_(trial + 1)
+        index.add_(1)
+    consumer.wait_event(producer.record_event())
+    with torch.cuda.stream(consumer):
+        y = gather(base, index)
+        z = scatter(y, index % 257, 257)
+        copied = z.clone()
+        done = consumer.record_event()
+        addresses = {base.data_ptr(), index.data_ptr(), y.data_ptr(), z.data_ptr()}
+    del base, index, y, z
+    pressure = [torch.full((1048583,), -1000.0, device="cuda") for _ in range(8)]
+    assert not any(t.data_ptr() in addresses for t in pressure) or done.query()
+    done.synchronize()
+    indices = (torch.arange(65539, device="cuda") % 1048583) + 1
+    expected = torch.zeros(257, device="cuda").scatter_add(0, indices % 257, (indices + trial + 1).float())
+    torch.testing.assert_close(copied, expected, rtol=2e-5, atol=2e-5)
+print(json.dumps({"ok": True}))
+"""
+    assert run(optin_code, cache_dir, env={"CUBECL_RECORD_STREAM": "1"}) == {"ok": True}
 
 
 @pytest.mark.skipif(
