@@ -632,15 +632,31 @@ impl<P: ComposeProgram> PreparedComposeLaunch<P> {
 
     /// Launches this prepared composed reduction at its prepared geometry with
     /// fresh runtime `program_arg` (buffers and/or runtime computation scalars).
-    pub fn launch(&self, client: &Client, program_arg: <P::Arg as LaunchArg>::RuntimeArg) {
-        self.dispatch_raw(
-            client,
-            self.prepared.launch().cube_count.clone(),
-            self.initial_rows,
-            self.initial_lines_per_row,
-            self.initial_reduced_extent,
-            program_arg,
-        );
+    ///
+    /// # Safety
+    ///
+    /// Warm prepared launches skip reconstructing and comparing `CompilationArg`s
+    /// for the generic `P::Arg` operand. The caller must guarantee that:
+    /// - `program_arg` matches the exact compilation ABI passed to
+    ///   [`ComposeCandidate::prepare_launch`] (identical `#[cube(comptime)]`
+    ///   specifications such as `ProgramSpec`, active buffer mappings,
+    ///   vectorization widths, scalar slot layouts, buffer/scalar sequence
+    ///   lengths, element types, `ComptimeOption` presence, and aliasing), and
+    /// - every buffer referenced by `program_arg` is valid, aligned for
+    ///   `self.prepared().blueprint().lane_count`, and large enough to cover
+    ///   `(self.initial_rows(), self.initial_reduced_extent())`.
+    pub unsafe fn launch(&self, client: &Client, program_arg: <P::Arg as LaunchArg>::RuntimeArg) {
+        // SAFETY: caller upholds the prepared ABI and buffer validity contract above.
+        unsafe {
+            self.dispatch_raw(
+                client,
+                self.prepared.launch().cube_count.clone(),
+                self.initial_rows,
+                self.initial_lines_per_row,
+                self.initial_reduced_extent,
+                program_arg,
+            );
+        }
     }
 
     /// Launches this prepared composed reduction with an updated runtime `rows`
@@ -649,7 +665,16 @@ impl<P: ComposeProgram> PreparedComposeLaunch<P> {
     /// Refuses with [`Decline::Unserved`] if `rows == 0`, if the grid exceeds 2D
     /// grid capacity, or if this launch was compiled with `static_sizes` and
     /// `rows != self.initial_rows()`.
-    pub fn launch_with_rows(
+    ///
+    /// # Safety
+    ///
+    /// Same ABI contract as [`Self::launch`]: `program_arg` must match the exact
+    /// compilation ABI passed to [`ComposeCandidate::prepare_launch`] (identical
+    /// comptime specs, sequence lengths, element types, vector widths, and
+    /// aliasing), and every referenced buffer must be valid, aligned for
+    /// `self.prepared().blueprint().lane_count`, and large enough for
+    /// `(rows, self.initial_reduced_extent())`.
+    pub unsafe fn launch_with_rows(
         &self,
         client: &Client,
         rows: usize,
@@ -671,14 +696,17 @@ impl<P: ComposeProgram> PreparedComposeLaunch<P> {
             let cubes = rows.div_ceil(self.prepared.blueprint().rows_per_cube());
             cube_count_for_limits(self.max_cube_count_x, self.max_cube_count_y, cubes)?
         };
-        self.dispatch_raw(
-            client,
-            cube_count,
-            rows,
-            self.initial_lines_per_row,
-            self.initial_reduced_extent,
-            program_arg,
-        );
+        // SAFETY: caller upholds the prepared ABI and buffer validity contract above.
+        unsafe {
+            self.dispatch_raw(
+                client,
+                cube_count,
+                rows,
+                self.initial_lines_per_row,
+                self.initial_reduced_extent,
+                program_arg,
+            );
+        }
         Ok(())
     }
 
@@ -689,7 +717,16 @@ impl<P: ComposeProgram> PreparedComposeLaunch<P> {
     /// is enabled and extents changed, if `reduced_extent` is not a multiple of
     /// `lane_count` when vectorized, or if a `HeldRow` kernel's compiled
     /// [`ComposeHeldShape`] cannot legally cover `lines_per_row`.
-    pub fn launch_dynamic(
+    ///
+    /// # Safety
+    ///
+    /// Same ABI contract as [`Self::launch`]: `program_arg` must match the exact
+    /// compilation ABI passed to [`ComposeCandidate::prepare_launch`] (identical
+    /// comptime specs, sequence lengths, element types, vector widths, and
+    /// aliasing), and every referenced buffer must be valid, aligned for
+    /// `self.prepared().blueprint().lane_count`, and large enough for
+    /// `(rows, reduced_extent)`.
+    pub unsafe fn launch_dynamic(
         &self,
         client: &Client,
         rows: usize,
@@ -741,18 +778,21 @@ impl<P: ComposeProgram> PreparedComposeLaunch<P> {
             let cubes = rows.div_ceil(bp.rows_per_cube());
             cube_count_for_limits(self.max_cube_count_x, self.max_cube_count_y, cubes)?
         };
-        self.dispatch_raw(
-            client,
-            cube_count,
-            rows,
-            lines_per_row,
-            reduced_extent,
-            program_arg,
-        );
+        // SAFETY: caller upholds the prepared ABI and buffer validity contract above.
+        unsafe {
+            self.dispatch_raw(
+                client,
+                cube_count,
+                rows,
+                lines_per_row,
+                reduced_extent,
+                program_arg,
+            );
+        }
         Ok(())
     }
 
-    fn dispatch_raw(
+    unsafe fn dispatch_raw(
         &self,
         client: &Client,
         cube_count: CubeCount,

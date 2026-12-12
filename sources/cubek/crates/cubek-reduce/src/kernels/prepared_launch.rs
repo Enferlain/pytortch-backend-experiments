@@ -98,14 +98,22 @@ impl PreparedTileTensor {
     }
 
     /// Rebinds `handle` into a fresh [`TileTensorLaunch`] sharing the pre-derived
-    /// `Arc<TileSpec>`, after verifying `handle` covers the prepared byte span.
+    /// `Arc<TileSpec>`, after verifying `handle` covers the prepared byte span and
+    /// slice offset alignment.
     fn rebind(&self, handle: Handle) -> Result<TileTensorLaunch, Decline> {
         if handle.size_in_used() < self.required_bytes {
             return Err(Decline::Unserved {
                 why: "buffer handle is smaller than the prepared reduce tensor byte span",
             });
         }
-        // SAFETY: verified above that `handle` covers `self.required_bytes` for
+        let align_bytes = (self.bound_width.max(1) * self.element.size()) as u64;
+        if align_bytes > 1 && !handle.offset_start.unwrap_or(0).is_multiple_of(align_bytes) {
+            return Err(Decline::Unserved {
+                why: "buffer handle offset is misaligned for the prepared vector width",
+            });
+        }
+        // SAFETY: verified above that `handle` covers `self.required_bytes` and
+        // its sub-slice offset satisfies the prepared vector alignment for
         // `(self.shape, self.strides, self.element)`.
         let binding = unsafe {
             TensorBinding::from_raw_parts(handle, self.strides.clone(), self.shape.clone())
@@ -120,7 +128,7 @@ impl PreparedTileTensor {
 
     /// Rebinds `handle` into an atomic [`AccumulateArgLaunch`] for
     /// `HypercubeAtomicReduceRoutine`, after verifying `handle` covers the prepared
-    /// byte span.
+    /// byte span and slice offset alignment.
     fn rebind_atomic(
         &self,
         handle: Handle,
@@ -130,7 +138,14 @@ impl PreparedTileTensor {
                 why: "buffer handle is smaller than the prepared reduce tensor byte span",
             });
         }
-        // SAFETY: verified above that `handle` covers `self.required_bytes` for
+        let align_bytes = (self.vector_size.max(1) * self.element.size()) as u64;
+        if align_bytes > 1 && !handle.offset_start.unwrap_or(0).is_multiple_of(align_bytes) {
+            return Err(Decline::Unserved {
+                why: "buffer handle offset is misaligned for the prepared vector width",
+            });
+        }
+        // SAFETY: verified above that `handle` covers `self.required_bytes` and
+        // its sub-slice offset satisfies the prepared vector alignment for
         // `(self.shape, self.strides, self.element)`.
         let binding = unsafe {
             TensorBinding::from_raw_parts(handle, self.strides.clone(), self.shape.clone())
@@ -213,7 +228,13 @@ impl core::fmt::Debug for PreparedNonAtomicCore {
 }
 
 impl PreparedNonAtomicCore {
-    fn launch_with_args<I: TileOperand, O: DestinationLaunch>(
+    /// # Safety
+    ///
+    /// `input` and `out` must uphold the prepared kernel's `CompilationArg` ABI
+    /// (identical buffer/scalar sequence lengths, element types, aliasing,
+    /// `ComptimeOption` presence, and `#[cube(comptime)]` specifications) and
+    /// reference valid, aligned buffers covering the prepared geometry.
+    unsafe fn launch_with_args<I: TileOperand, O: DestinationLaunch>(
         &self,
         client: &Client,
         input: <I::Arg as LaunchArg>::RuntimeArg,
@@ -221,23 +242,27 @@ impl PreparedNonAtomicCore {
         indices: IndicesArg,
         workspace: Option<&ReduceWorkspace>,
     ) -> Result<(), Decline> {
-        match self.carrier {
-            CarrierKind::Values => self.dispatch_carrier::<ValuesReduceCarrierFamily, I, O>(
-                client, input, out, indices, workspace,
-            ),
-            CarrierKind::Indexed => self.dispatch_carrier::<IndexedReduceCarrierFamily, I, O>(
-                client, input, out, indices, workspace,
-            ),
-            CarrierKind::TopK => self.dispatch_carrier::<TopKReduceCarrierFamily, I, O>(
-                client, input, out, indices, workspace,
-            ),
-            CarrierKind::TopValues => self.dispatch_carrier::<TopValuesReduceCarrierFamily, I, O>(
-                client, input, out, indices, workspace,
-            ),
+        // SAFETY: caller upholds the prepared ABI contract for `input` and `out`.
+        unsafe {
+            match self.carrier {
+                CarrierKind::Values => self.dispatch_carrier::<ValuesReduceCarrierFamily, I, O>(
+                    client, input, out, indices, workspace,
+                ),
+                CarrierKind::Indexed => self.dispatch_carrier::<IndexedReduceCarrierFamily, I, O>(
+                    client, input, out, indices, workspace,
+                ),
+                CarrierKind::TopK => self.dispatch_carrier::<TopKReduceCarrierFamily, I, O>(
+                    client, input, out, indices, workspace,
+                ),
+                CarrierKind::TopValues => self
+                    .dispatch_carrier::<TopValuesReduceCarrierFamily, I, O>(
+                        client, input, out, indices, workspace,
+                    ),
+            }
         }
     }
 
-    fn dispatch_carrier<F: ReduceCarrierFamily, I: TileOperand, O: DestinationLaunch>(
+    unsafe fn dispatch_carrier<F: ReduceCarrierFamily, I: TileOperand, O: DestinationLaunch>(
         &self,
         client: &Client,
         input: <I::Arg as LaunchArg>::RuntimeArg,
@@ -247,8 +272,8 @@ impl PreparedNonAtomicCore {
     ) -> Result<(), Decline> {
         let partitioning = self.launcher.partitioning_arg();
         // SAFETY: preparation validated blueprint, tile boundaries, and shared
-        // memory; runtime caller supplies valid buffer handles covering the
-        // prepared geometry.
+        // memory; caller upholds the prepared ABI and buffer validity contract
+        // for `input` and `out`, while workspace handles are checked below.
         unsafe {
             match self.routine {
                 NonAtomicRoutineKind::UnitDirect => {
@@ -465,9 +490,15 @@ impl PreparedReduceLaunch {
                     _ => None,
                 }
                 .into();
-                core.launch_with_args::<StoredTileOperand, StoredTileDestination>(
-                    client, in_arg, out_arg, idx_arg, workspace,
-                )
+                // SAFETY: `in_spec`, `out_spec`, and `idx_spec` rebind fresh
+                // `Handle`s using the exact frozen shapes, strides, elements,
+                // vector widths, and `TileSpec`s that `core.kernel` was prepared
+                // with, after verifying byte spans and sub-slice alignment.
+                unsafe {
+                    core.launch_with_args::<StoredTileOperand, StoredTileDestination>(
+                        client, in_arg, out_arg, idx_arg, workspace,
+                    )
+                }
             }
             PreparedReduceInner::Atomic(atomic) => {
                 if indices.is_some() {
@@ -578,20 +609,36 @@ impl<I: TileOperand, O: DestinationLaunch> PreparedReduceUnboundLaunch<I, O> {
     /// Launches this prepared fused reduction with fresh runtime `input` and
     /// `output` operand arguments (and optional `workspace` for last-arrival
     /// hypercube).
-    pub fn launch(
+    ///
+    /// # Safety
+    ///
+    /// Warm prepared launches skip reconstructing and comparing `CompilationArg`s
+    /// for generic `I::Arg` / `O::Arg` operands. The caller must guarantee that:
+    /// - `input` and `output` produce the exact same compilation ABI as the
+    ///   arguments passed to `prepare_launch_unbound_to` (identical `TileSpec` /
+    ///   `#[cube(comptime)]` specifications, buffer and scalar sequence lengths,
+    ///   element types, `ComptimeOption` presence, vectorization widths, and
+    ///   `TensorArg::Handle` vs `Alias` kinds), and
+    /// - every buffer referenced by `input` and `output` is valid, properly
+    ///   aligned for its compiled vector width, and large enough for the
+    ///   prepared geometry.
+    pub unsafe fn launch(
         &self,
         client: &Client,
         input: <I::Arg as LaunchArg>::RuntimeArg,
         output: O::Operand,
         workspace: Option<&ReduceWorkspace>,
     ) -> Result<(), Decline> {
-        self.core.launch_with_args::<I, O>(
-            client,
-            input,
-            output,
-            None::<TileTensorLaunch>.into(),
-            workspace,
-        )
+        // SAFETY: caller upholds the prepared ABI and buffer validity contract above.
+        unsafe {
+            self.core.launch_with_args::<I, O>(
+                client,
+                input,
+                output,
+                None::<TileTensorLaunch>.into(),
+                workspace,
+            )
+        }
     }
 }
 

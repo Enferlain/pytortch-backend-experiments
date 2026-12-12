@@ -271,6 +271,15 @@ fn check_prepared_reduce_prefix(prefix: &str, shape: &[usize], axis: usize, stat
             "undersized output buffer must be declined"
         );
     }
+    // Misaligned sub-slice offset (1 byte into a 4-byte f32 element) must be declined.
+    let padded_in = client.empty(in_len * 4 + 16).offset_start(1);
+    let ok_out2 = client.empty(out_len * 4);
+    assert!(
+        prepared
+            .launch(&client, padded_in, ok_out2, None, ws.as_ref())
+            .is_err(),
+        "misaligned input sub-slice offset must be declined"
+    );
 }
 
 #[test]
@@ -542,8 +551,9 @@ fn prepared_reduce_unbound_launch_scales_and_matches_unprepared() {
                 spec: (**out_spec).clone(),
             }
         };
-        prepared
-            .launch(&client, in_arg, out_arg, None)
+        // SAFETY: `in_arg` and `out_arg` reuse the exact prepared specs,
+        // shapes, strides, vector widths, and valid buffer spans.
+        unsafe { prepared.launch(&client, in_arg, out_arg, None) }
             .expect("prepared unbound launch succeeds");
         let got = read_f32(&client, out_buf);
         assert_eq!(
@@ -729,10 +739,13 @@ fn prepared_compose_static_and_varying_operand_scalars_match_unprepared() {
 
         let x_prep = client.create_from_slice(f32::as_bytes(&data));
         let out_prep = client.empty(rows * d * 4);
-        prepared.launch(
-            &client,
-            build_compose_arg(x_prep, out_prep.clone(), rows, d, lane_count, scale, bias),
-        );
+        // SAFETY: `build_compose_arg` matches the prepared ABI and buffer spans.
+        unsafe {
+            prepared.launch(
+                &client,
+                build_compose_arg(x_prep, out_prep.clone(), rows, d, lane_count, scale, bias),
+            );
+        }
         let got = read_f32(&client, out_prep);
         assert_eq!(
             got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
@@ -745,13 +758,15 @@ fn prepared_compose_static_and_varying_operand_scalars_match_unprepared() {
     let x_bad = client.empty(8 * d * 4);
     let out_bad = client.empty(8 * d * 4);
     assert!(
-        prepared
-            .launch_with_rows(
+        // SAFETY: `build_compose_arg` matches the prepared ABI; static_sizes declines before launch.
+        unsafe {
+            prepared.launch_with_rows(
                 &client,
                 8,
                 build_compose_arg(x_bad, out_bad, 8, d, lane_count, 1.0, 0.0),
             )
-            .is_err(),
+        }
+        .is_err(),
         "static_sizes prepared compose launch must decline changed rows"
     );
 }
@@ -815,8 +830,9 @@ fn prepared_compose_dynamic_rows_and_extents_compile_once_and_match_unprepared()
             let data = make_data(rows * init_d, step + 30);
             let x_prep = client.create_from_slice(f32::as_bytes(&data));
             let out_prep = client.empty(rows * init_d * 4);
-            prepared
-                .launch_with_rows(
+            // SAFETY: `build_compose_arg` matches the prepared ABI and covers `(rows, init_d)`.
+            unsafe {
+                prepared.launch_with_rows(
                     &client,
                     rows,
                     build_compose_arg(
@@ -829,7 +845,8 @@ fn prepared_compose_dynamic_rows_and_extents_compile_once_and_match_unprepared()
                         bias,
                     ),
                 )
-                .expect("launch_with_rows succeeds");
+            }
+            .expect("launch_with_rows succeeds");
             let got = read_f32(&client, out_prep);
 
             assert_eq!(
@@ -877,14 +894,16 @@ fn prepared_compose_dynamic_rows_and_extents_compile_once_and_match_unprepared()
                 let data = make_data(rows * d, rows + d);
                 let x_prep = client.create_from_slice(f32::as_bytes(&data));
                 let out_prep = client.empty(rows * d * 4);
-                prepared
-                    .launch_dynamic(
+                // SAFETY: `build_compose_arg` matches the prepared ABI and covers `(rows, d)`.
+                unsafe {
+                    prepared.launch_dynamic(
                         &client,
                         rows,
                         d,
                         build_compose_arg(x_prep, out_prep.clone(), rows, d, lane_count, 3.0, -2.0),
                     )
-                    .expect("streaming launch_dynamic succeeds");
+                }
+                .expect("streaming launch_dynamic succeeds");
                 let got = read_f32(&client, out_prep);
 
                 assert_eq!(
@@ -931,14 +950,16 @@ fn prepared_compose_dynamic_rows_and_extents_compile_once_and_match_unprepared()
                 let x_bad = client.empty(4 * bad_d * 4);
                 let out_bad = client.empty(4 * bad_d * 4);
                 assert!(
-                    prepared
-                        .launch_dynamic(
+                    // SAFETY: declined pre-launch due to misaligned `bad_d`.
+                    unsafe {
+                        prepared.launch_dynamic(
                             &client,
                             4,
                             bad_d,
                             build_compose_arg(x_bad, out_bad, 4, bad_d, lane_count, 1.0, 0.0),
                         )
-                        .is_err(),
+                    }
+                    .is_err(),
                     "misaligned dynamic reduced_extent must be declined"
                 );
             }
@@ -1108,14 +1129,16 @@ fn prepared_compose_held_exact_multiple_declines_changed_reduced_extent() {
     let x_small = client.empty(rows * smaller_d * 4);
     let out_small = client.empty(rows * smaller_d * 4);
     assert!(
-        prepared
-            .launch_dynamic(
+        // SAFETY: declined pre-launch due to exact_multiple mismatch.
+        unsafe {
+            prepared.launch_dynamic(
                 &client,
                 rows,
                 smaller_d,
                 build_compose_arg(x_small, out_small, rows, smaller_d, lane_count, 1.0, 0.0),
             )
-            .is_err(),
+        }
+        .is_err(),
         "exact-multiple HeldRow prepared launch must decline changed reduced_extent"
     );
 
@@ -1123,24 +1146,28 @@ fn prepared_compose_held_exact_multiple_declines_changed_reduced_extent() {
     let z_x = client.empty(4);
     let z_out = client.empty(4);
     assert!(
-        prepared
-            .launch_with_rows(
+        // SAFETY: declined pre-launch because rows == 0.
+        unsafe {
+            prepared.launch_with_rows(
                 &client,
                 0,
                 build_compose_arg(z_x.clone(), z_out.clone(), 1, d, lane_count, 1.0, 0.0),
             )
-            .is_err(),
+        }
+        .is_err(),
         "zero rows must be declined"
     );
     assert!(
-        prepared
-            .launch_dynamic(
+        // SAFETY: declined pre-launch because reduced_extent == 0.
+        unsafe {
+            prepared.launch_dynamic(
                 &client,
                 rows,
                 0,
                 build_compose_arg(z_x, z_out, rows, 1, lane_count, 1.0, 0.0),
             )
-            .is_err(),
+        }
+        .is_err(),
         "zero reduced_extent must be declined"
     );
 }
@@ -1191,8 +1218,9 @@ fn prepared_compose_non_exact_multiple_held_row_launch_dynamic_bounds() {
     let data = make_data(small_rows * small_d, 71);
     let x_prep = client.create_from_slice(f32::as_bytes(&data));
     let out_prep = client.empty(small_rows * small_d * 4);
-    prepared
-        .launch_dynamic(
+    // SAFETY: `build_compose_arg` matches the prepared ABI and covers `(small_rows, small_d)`.
+    unsafe {
+        prepared.launch_dynamic(
             &client,
             small_rows,
             small_d,
@@ -1206,7 +1234,8 @@ fn prepared_compose_non_exact_multiple_held_row_launch_dynamic_bounds() {
                 -1.0,
             ),
         )
-        .expect("non-exact-multiple HeldRow launch_dynamic within capacity succeeds");
+    }
+    .expect("non-exact-multiple HeldRow launch_dynamic within capacity succeeds");
     let got = read_f32(&client, out_prep);
 
     let ref_problem = ComposeRoutineProblem::dense(
@@ -1244,14 +1273,16 @@ fn prepared_compose_non_exact_multiple_held_row_launch_dynamic_bounds() {
     let x_over = client.empty(rows * over_d * 4);
     let out_over = client.empty(rows * over_d * 4);
     assert!(
-        prepared
-            .launch_dynamic(
+        // SAFETY: declined pre-launch because `over_d` exceeds HeldRow capacity.
+        unsafe {
+            prepared.launch_dynamic(
                 &client,
                 rows,
                 over_d,
                 build_compose_arg(x_over, out_over, rows, over_d, lane_count, 1.0, 0.0),
             )
-            .is_err(),
+        }
+        .is_err(),
         "HeldRow launch_dynamic past capacity must be declined"
     );
 }
