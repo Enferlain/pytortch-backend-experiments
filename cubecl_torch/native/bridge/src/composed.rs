@@ -42,10 +42,12 @@ use cubecl_stage0::replay;
 use cubek_reduce::ReduceOperation;
 use cubek_reduce::compose::{
     BarrierSpec, ComposeCandidate, ComposePrepared, ComposeProgram, ComposeRoutineProblem,
-    ComposeSpec, HeldLineFamily, HeldSlotSpec, ReduceItemSpec, RetentionSummary,
+    ComposeSpec, HeldLineFamily, HeldSlotSpec, PreparedComposeLaunch, ReduceItemSpec,
+    RetentionSummary,
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 type Error = Box<dyn std::error::Error>;
 
@@ -138,6 +140,21 @@ pub(crate) fn index_uses_linear(index: &Value) -> bool {
     index["args"]
         .as_array()
         .is_some_and(|args| args.iter().any(index_uses_linear))
+}
+
+/// Recursively collects all runtime scalar slot indices referenced by an index AST.
+fn collect_index_scalar_slots(index: &Value, num_scalars: usize, out: &mut HashSet<usize>) {
+    if index["op"].as_str() == Some("scalar")
+        && let Some(slot) = index["slot"].as_u64().map(|v| v as usize)
+        && slot < num_scalars
+    {
+        out.insert(slot);
+    }
+    if let Some(args) = index["args"].as_array() {
+        for a in args {
+            collect_index_scalar_slots(a, num_scalars, out);
+        }
+    }
 }
 
 fn op_args(op: &Value) -> Vec<&str> {
@@ -955,7 +972,7 @@ fn index_vec_alignment(
 fn compute_stage_vec_widths(
     ops: &[Value],
     total_buffers: usize,
-    buffers: &[(cubecl::server::Handle, ElemType, usize)],
+    elems: &[ElemType],
     buf_aligns: &[usize],
     reduction_slot: usize,
     runtime_scalars: &[i64],
@@ -965,8 +982,8 @@ fn compute_stage_vec_widths(
         return vec![1; total_buffers];
     }
     let mut widths = vec![1usize; total_buffers];
-    for b in 0..total_buffers {
-        let elem_bytes = buffers[b].1.size();
+    for (b, elem) in elems.iter().enumerate().take(total_buffers) {
+        let elem_bytes = elem.size();
         let align = buf_aligns.get(b).copied().unwrap_or(1).min(16);
         if elem_bytes > 0 && align >= elem_bytes {
             let max_elems = (align / elem_bytes).min(lane_count);
@@ -1756,10 +1773,14 @@ pub struct BarrierOpsJson {
     pub outer_ops: std::sync::Arc<str>,
 }
 
-/// Complete analyzed composed-reduction descriptor paired with its agreed
-/// full-domain layout, [`ComposeSpec`], and physical [`RetentionPlan`].
+/// Immutable layout-independent semantic and retention analysis of a schema-3
+/// composed-reduction descriptor (depends only on `(descriptor, has_outer_rows)`).
+///
+/// Separated from [`ComposedBody`]'s physical layout so unseen dynamic shapes
+/// reuse semantic analysis, retention planning, and pre-serialized stage ops
+/// JSON in O(1) without re-parsing the descriptor.
 #[derive(Clone, Debug)]
-pub struct ComposedBody {
+pub struct ComposedSemantic {
     #[allow(dead_code)]
     pub dag: SemanticStageDag,
     pub retention: RetentionPlan,
@@ -1767,8 +1788,8 @@ pub struct ComposedBody {
     pub retention_summary: RetentionSummary,
     pub barrier_items: Vec<Vec<BarrierOperandMeta>>,
     pub barrier_ops_json: Vec<BarrierOpsJson>,
-    pub final_held_ops_json: Option<std::sync::Arc<str>>,
-    pub final_streaming_ops_json: Option<std::sync::Arc<str>>,
+    pub final_held_ops_json: Option<Arc<str>>,
+    pub final_streaming_ops_json: Option<Arc<str>>,
     pub accumulator_elem: ElemType,
     pub storage_elem: ElemType,
     #[allow(dead_code)]
@@ -1776,97 +1797,97 @@ pub struct ComposedBody {
     #[allow(dead_code)]
     pub write_bytes_per_elem: usize,
     pub total_buffers: usize,
+    pub declared_elems: Vec<ElemType>,
     pub num_scalars: usize,
     pub scalar_positive: Vec<bool>,
+    /// Sorted runtime scalar slots referenced inside any `load`/`store` index expression.
+    pub index_scalar_slots: Vec<usize>,
     pub outer_expr: Value,
     pub reduction_extent_expr: Value,
+    pub const_outer: Option<i64>,
+    pub const_reduction_extent: Option<i64>,
+    pub has_outer_rows: bool,
     /// Unified deduplicated buffers referenced across all active stages in HeldRow mode.
     pub held_buffers: Vec<(usize, bool)>,
     /// Unified deduplicated buffers referenced across all active stages in Streaming mode.
     pub streaming_buffers: Vec<(usize, bool)>,
-    /// Physical input geometry passed to CubeK (`outer` axes + `reduction` axis).
-    pub input_shape: Vec<usize>,
-    pub input_strides: Vec<usize>,
-    pub reduce_axis: usize,
 }
 
-impl ComposedBody {
-    /// Analyzes a schema-3 `descriptor` and agreed full-domain `layout` JSON into
-    /// a [`ComposedBody`].
-    pub fn new(descriptor: &Value, layout: &Value) -> Result<Self, Error> {
+/// Validated layout dimensions extracted from a layout JSON object.
+pub struct LayoutParts {
+    pub outer: Vec<usize>,
+    pub outer_strides: Vec<usize>,
+    pub extent: usize,
+    pub step: usize,
+    pub has_outer_rows: bool,
+}
+
+/// Parses and validates a layout JSON into [`LayoutParts`].
+pub fn parse_layout_parts(layout: &Value) -> Result<LayoutParts, Error> {
+    let dims = |part: &str, key: &str| -> Result<Vec<usize>, Error> {
+        layout[part][key]
+            .as_array()
+            .ok_or("layout missing")?
+            .iter()
+            .map(|v| v.as_u64().map(|v| v as usize).ok_or("layout entry".into()))
+            .collect()
+    };
+    let outer = dims("outer", "dims")?;
+    let outer_strides = dims("outer", "strides")?;
+    if outer.len() != outer_strides.len() {
+        return Err("composed reduce: outer dims and strides length mismatch".into());
+    }
+    let (reduction_dims, reduction_strides) =
+        (dims("reduction", "dims")?, dims("reduction", "strides")?);
+    let ([extent], [step]) = (&reduction_dims[..], &reduction_strides[..]) else {
+        return Err("composed reduce: one reduction dimension".into());
+    };
+    if *step != 1 && *extent > 1 {
+        return Err(
+            format!("composed reduce: non-contiguous reduction layout (stride {step})").into(),
+        );
+    }
+    let outer_product: usize = outer.iter().product();
+    Ok(LayoutParts {
+        outer,
+        outer_strides,
+        extent: *extent,
+        step: *step,
+        has_outer_rows: outer_product > 1,
+    })
+}
+
+impl ComposedSemantic {
+    /// Analyzes a schema-3 `descriptor` into an immutable [`ComposedSemantic`]
+    /// for the given `has_outer_rows` regime (`outer_product > 1`).
+    pub fn new(descriptor: &Value, has_outer_rows: bool) -> Result<Self, Error> {
         let dag = SemanticStageDag::analyze(descriptor)?;
         dag.check_milestone2a()?;
         let ops = descriptor["ops"].as_array().ok_or("operations missing")?;
         let buffers = descriptor["buffers"].as_array().ok_or("buffers missing")?;
         let total_buffers = buffers.len();
+        let declared_elems: Vec<ElemType> = buffers
+            .iter()
+            .map(|b| replay::elem(b["dtype"].as_str().unwrap_or_default()))
+            .collect::<Result<Vec<_>, _>>()?;
         let scalar_defs = descriptor["scalars"].as_array().ok_or("scalars missing")?;
         let num_scalars = scalar_defs.len();
         let scalar_positive: Vec<bool> = scalar_defs
             .iter()
             .map(|s| s["positive"].as_bool().unwrap_or(false))
             .collect();
+        let mut index_slot_set: HashSet<usize> = HashSet::new();
+        for op in ops {
+            if matches!(op["op"].as_str(), Some("load" | "store")) {
+                collect_index_scalar_slots(&op["index"], num_scalars, &mut index_slot_set);
+            }
+        }
+        let mut index_scalar_slots: Vec<usize> = index_slot_set.into_iter().collect();
+        index_scalar_slots.sort_unstable();
         let outer_expr = descriptor["outer"].clone();
         let reduction_extent_expr = descriptor["reduction_extent"].clone();
-
-        // Validate agreed layout first so `has_outer_rows` (`row_count > 1`) is
-        // known for distinguishing outer-broadcast loads `w[r]` from 1D inputs.
-        let dims = |part: &str, key: &str| -> Result<Vec<usize>, Error> {
-            layout[part][key]
-                .as_array()
-                .ok_or("layout missing")?
-                .iter()
-                .map(|v| v.as_u64().map(|v| v as usize).ok_or("layout entry".into()))
-                .collect()
-        };
-        let outer = dims("outer", "dims")?;
-        let outer_strides = dims("outer", "strides")?;
-        if outer.len() != outer_strides.len() {
-            return Err("composed reduce: outer dims and strides length mismatch".into());
-        }
-        let (reduction_dims, reduction_strides) =
-            (dims("reduction", "dims")?, dims("reduction", "strides")?);
-        let ([extent], [step]) = (&reduction_dims[..], &reduction_strides[..]) else {
-            return Err("composed reduce: one reduction dimension".into());
-        };
-        if *step != 1 && *extent > 1 {
-            return Err(format!(
-                "composed reduce: non-contiguous reduction layout (stride {step})"
-            )
-            .into());
-        }
-        let outer_product: usize = outer.iter().product();
-        // Explicitly check logical-domain agreement when descriptor extents are constant.
-        if let Ok(desc_outer) = eval_index_expr(&outer_expr, &[])
-            && desc_outer as usize != outer_product
-        {
-            return Err(format!(
-                "composed reduce: layout outer extent {outer_product} disagrees with descriptor outer {desc_outer}"
-            )
-            .into());
-        }
-        if let Ok(desc_red) = eval_index_expr(&reduction_extent_expr, &[])
-            && desc_red as usize != *extent
-        {
-            return Err(format!(
-                "composed reduce: layout reduction extent {extent} disagrees with descriptor reduction_extent {desc_red}"
-            )
-            .into());
-        }
-        let input_shape: Vec<usize> = outer.iter().copied().chain([*extent]).collect();
-        let input_strides: Vec<usize> = outer_strides.iter().copied().chain([*step]).collect();
-        // Verify non-overlapping dimensions (excluding broadcast stride-0 axes if any, though
-        // agreed full-domain layouts have positive strides on non-unit dims).
-        let mut asc: Vec<usize> = (0..input_shape.len()).collect();
-        asc.sort_by_key(|&a| input_strides[a]);
-        let mut span = 1usize;
-        for &a in &asc {
-            if input_shape[a] > 1 && input_strides[a] < span {
-                return Err("composed reduce: the layout's dimensions overlap".into());
-            }
-            span = span.max(input_strides[a].saturating_mul(input_shape[a]));
-        }
-        let reduce_axis = outer.len();
-        let has_outer_rows = outer_product > 1;
+        let const_outer = eval_index_expr(&outer_expr, &[]).ok();
+        let const_reduction_extent = eval_index_expr(&reduction_extent_expr, &[]).ok();
 
         let retention = RetentionPlan::from_semantic(&dag, ops, has_outer_rows, num_scalars)?;
 
@@ -1969,7 +1990,7 @@ impl ComposedBody {
                 && index_uses_reduction(&op["index"])
                 && let Some(b) = op["buffer"].as_u64().map(|v| v as usize)
             {
-                let e = replay::elem(buffers[b]["dtype"].as_str().ok_or("buffer dtype")?)?;
+                let e = declared_elems[b];
                 if elem_bufs.insert(b) {
                     element_domain_elems.push(e);
                 }
@@ -1980,7 +2001,7 @@ impl ComposedBody {
                 && op["iteration_scope"].as_str() == Some("reduction")
                 && let Some(b) = op["buffer"].as_u64().map(|v| v as usize)
             {
-                let e = replay::elem(buffers[b]["dtype"].as_str().ok_or("buffer dtype")?)?;
+                let e = declared_elems[b];
                 if full_write_bufs.insert(b) {
                     element_domain_elems.push(e);
                 }
@@ -1993,10 +2014,7 @@ impl ComposedBody {
             .unwrap_or(first_operand_elem);
         let read_bytes_per_elem: usize = full_read_bufs
             .iter()
-            .map(|&b| {
-                replay::elem(buffers[b]["dtype"].as_str().unwrap_or("float32"))
-                    .map_or(4, |e| e.size())
-            })
+            .map(|&b| declared_elems.get(b).map_or(4, |e| e.size()))
             .sum::<usize>()
             .max(storage_elem.size());
         let write_bytes_per_elem: usize = if full_write_bufs.is_empty() {
@@ -2004,10 +2022,7 @@ impl ComposedBody {
         } else {
             full_write_bufs
                 .iter()
-                .map(|&b| {
-                    replay::elem(buffers[b]["dtype"].as_str().unwrap_or("float32"))
-                        .map_or(4, |e| e.size())
-                })
+                .map(|&b| declared_elems.get(b).map_or(4, |e| e.size()))
                 .sum::<usize>()
         };
 
@@ -2022,8 +2037,7 @@ impl ComposedBody {
                     && let Some(b) = op["buffer"].as_u64().map(|v| v as usize)
                     && full_read_bufs.contains(&b)
                     && seen.insert(b)
-                    && let Some(dtype) = buffers[b]["dtype"].as_str()
-                    && let Ok(e) = replay::elem(dtype)
+                    && let Some(e) = declared_elems.get(b)
                 {
                     total += e.size();
                 }
@@ -2058,15 +2072,15 @@ impl ComposedBody {
             .barriers
             .iter()
             .map(|stage| BarrierOpsJson {
-                held_ops: std::sync::Arc::from(
+                held_ops: Arc::from(
                     serde_json::to_string(&stage.held_ops)
                         .expect("barrier held ops JSON serialization"),
                 ),
-                streaming_ops: std::sync::Arc::from(
+                streaming_ops: Arc::from(
                     serde_json::to_string(&stage.streaming_ops)
                         .expect("barrier streaming ops JSON serialization"),
                 ),
-                outer_ops: std::sync::Arc::from(
+                outer_ops: Arc::from(
                     serde_json::to_string(&stage.outer_ops)
                         .expect("barrier outer ops JSON serialization"),
                 ),
@@ -2074,11 +2088,11 @@ impl ComposedBody {
             .collect();
         let (final_held_ops_json, final_streaming_ops_json) = if retention.has_final_element_stage {
             (
-                Some(std::sync::Arc::from(
+                Some(Arc::from(
                     serde_json::to_string(&retention.final_held_ops)
                         .expect("final held ops JSON serialization"),
                 )),
-                Some(std::sync::Arc::from(
+                Some(Arc::from(
                     serde_json::to_string(&retention.final_streaming_ops)
                         .expect("final streaming ops JSON serialization"),
                 )),
@@ -2101,16 +2115,105 @@ impl ComposedBody {
             read_bytes_per_elem,
             write_bytes_per_elem,
             total_buffers,
+            declared_elems,
             num_scalars,
             scalar_positive,
+            index_scalar_slots,
             outer_expr,
             reduction_extent_expr,
+            const_outer,
+            const_reduction_extent,
+            has_outer_rows,
             held_buffers,
             streaming_buffers,
+        })
+    }
+}
+
+/// Complete analyzed composed-reduction descriptor paired with its agreed
+/// full-domain layout, [`ComposeSpec`], and physical [`RetentionPlan`].
+#[derive(Clone, Debug)]
+pub struct ComposedBody {
+    pub semantic: Arc<ComposedSemantic>,
+    /// Physical input geometry passed to CubeK (`outer` axes + `reduction` axis).
+    pub input_shape: Vec<usize>,
+    pub input_strides: Vec<usize>,
+    pub reduce_axis: usize,
+}
+
+impl std::ops::Deref for ComposedBody {
+    type Target = ComposedSemantic;
+
+    fn deref(&self) -> &Self::Target {
+        &self.semantic
+    }
+}
+
+impl ComposedBody {
+    /// Pairs a pre-analyzed [`ComposedSemantic`] with validated layout parts in O(rank).
+    pub fn from_semantic_parts(
+        semantic: Arc<ComposedSemantic>,
+        outer: Vec<usize>,
+        outer_strides: Vec<usize>,
+        extent: usize,
+        step: usize,
+    ) -> Result<Self, Error> {
+        let outer_product: usize = outer.iter().product();
+        if (outer_product > 1) != semantic.has_outer_rows {
+            return Err(
+                "composed reduce: layout has_outer_rows disagrees with cached semantic analysis"
+                    .into(),
+            );
+        }
+        if let Some(desc_outer) = semantic.const_outer
+            && (desc_outer < 0 || desc_outer as usize != outer_product)
+        {
+            return Err(format!(
+                "composed reduce: layout outer extent {outer_product} disagrees with descriptor outer {desc_outer}"
+            )
+            .into());
+        }
+        if let Some(desc_red) = semantic.const_reduction_extent
+            && (desc_red < 0 || desc_red as usize != extent)
+        {
+            return Err(format!(
+                "composed reduce: layout reduction extent {extent} disagrees with descriptor reduction_extent {desc_red}"
+            )
+            .into());
+        }
+        let input_shape: Vec<usize> = outer.iter().copied().chain([extent]).collect();
+        let input_strides: Vec<usize> = outer_strides.iter().copied().chain([step]).collect();
+        let mut asc: Vec<usize> = (0..input_shape.len()).collect();
+        asc.sort_by_key(|&a| input_strides[a]);
+        let mut span = 1usize;
+        for &a in &asc {
+            if input_shape[a] > 1 && input_strides[a] < span {
+                return Err("composed reduce: the layout's dimensions overlap".into());
+            }
+            span = span.max(input_strides[a].saturating_mul(input_shape[a]));
+        }
+        let reduce_axis = outer.len();
+        Ok(Self {
+            semantic,
             input_shape,
             input_strides,
             reduce_axis,
         })
+    }
+
+    /// Analyzes a schema-3 `descriptor` and agreed full-domain `layout` JSON into
+    /// a [`ComposedBody`].
+    #[allow(dead_code)]
+    pub fn new(descriptor: &Value, layout: &Value) -> Result<Self, Error> {
+        let parts = parse_layout_parts(layout)?;
+        let semantic = Arc::new(ComposedSemantic::new(descriptor, parts.has_outer_rows)?);
+        Self::from_semantic_parts(
+            semantic,
+            parts.outer,
+            parts.outer_strides,
+            parts.extent,
+            parts.step,
+        )
     }
 
     /// Validates runtime scalar count/positivity and exact agreement between
@@ -2481,7 +2584,7 @@ pub struct RecordedProgramArg {
     pub buffers: Sequence<RecordedBuffer>,
     pub runtime_scalars: Sequence<i64>,
     #[cube(comptime)]
-    pub spec: ProgramSpec,
+    pub spec: Arc<ProgramSpec>,
 }
 
 pub struct RecordedComposeProgram;
@@ -2492,7 +2595,7 @@ impl ComposeProgram for RecordedComposeProgram {
     type Held = RecordedHeldFamily;
 
     fn empty_held<N: Size>(arg: &Self::Arg) -> RecordedHeldLine {
-        recorded_empty_held(comptime!(arg.spec.clone()))
+        recorded_empty_held(comptime!(Arc::clone(&arg.spec)))
     }
 
     fn eval_barrier_held<Acc: Numeric, N: Size>(
@@ -2512,7 +2615,7 @@ impl ComposeProgram for RecordedComposeProgram {
             held,
             outer_words,
             reduced_inputs,
-            comptime!(arg.spec.clone()),
+            comptime!(Arc::clone(&arg.spec)),
             barrier,
         );
     }
@@ -2532,7 +2635,7 @@ impl ComposeProgram for RecordedComposeProgram {
             line,
             outer_words,
             reduced_inputs,
-            comptime!(arg.spec.clone()),
+            comptime!(Arc::clone(&arg.spec)),
             barrier,
         );
     }
@@ -2550,7 +2653,7 @@ impl ComposeProgram for RecordedComposeProgram {
             row,
             reduced_results,
             outer_words,
-            comptime!(arg.spec.clone()),
+            comptime!(Arc::clone(&arg.spec)),
             barrier,
         );
     }
@@ -2569,7 +2672,7 @@ impl ComposeProgram for RecordedComposeProgram {
             line,
             held,
             outer_words,
-            comptime!(arg.spec.clone()),
+            comptime!(Arc::clone(&arg.spec)),
         );
     }
 
@@ -2585,19 +2688,19 @@ impl ComposeProgram for RecordedComposeProgram {
             row,
             line,
             outer_words,
-            comptime!(arg.spec.clone()),
+            comptime!(Arc::clone(&arg.spec)),
         );
     }
 }
 
-fn recorded_empty_held(_spec: ProgramSpec) -> RecordedHeldLine {
+fn recorded_empty_held(_spec: Arc<ProgramSpec>) -> RecordedHeldLine {
     unexpanded!()
 }
 
 mod recorded_empty_held {
     use super::*;
 
-    pub fn expand(scope: &Scope, spec: ProgramSpec) -> RecordedHeldLineExpand {
+    pub fn expand(scope: &Scope, spec: Arc<ProgramSpec>) -> RecordedHeldLineExpand {
         let lanes = spec.lane_count;
         let slots = spec
             .physical_held_slots
@@ -2621,7 +2724,7 @@ fn recorded_eval_barrier_held<Acc: Numeric, N: Size>(
     _held: &mut RecordedHeldLine,
     _outer_words: &Sequence<u32>,
     _reduced_inputs: &mut Sequence<Vector<Acc, N>>,
-    _spec: ProgramSpec,
+    _spec: Arc<ProgramSpec>,
     _barrier: usize,
 ) {
     unexpanded!()
@@ -2640,7 +2743,7 @@ mod recorded_eval_barrier_held {
         held: &mut RecordedHeldLineExpand,
         outer_words: &SequenceExpand<u32>,
         reduced_inputs: &mut SequenceExpand<Vector<Acc, N>>,
-        spec: ProgramSpec,
+        spec: Arc<ProgramSpec>,
         barrier: usize,
     ) {
         let b_spec = &spec.barriers[barrier];
@@ -2730,7 +2833,7 @@ fn recorded_eval_barrier_streaming<Acc: Numeric, N: Size>(
     _line: usize,
     _outer_words: &Sequence<u32>,
     _reduced_inputs: &mut Sequence<Vector<Acc, N>>,
-    _spec: ProgramSpec,
+    _spec: Arc<ProgramSpec>,
     _barrier: usize,
 ) {
     unexpanded!()
@@ -2748,7 +2851,7 @@ mod recorded_eval_barrier_streaming {
         line: NativeExpand<usize>,
         outer_words: &SequenceExpand<u32>,
         reduced_inputs: &mut SequenceExpand<Vector<Acc, N>>,
-        spec: ProgramSpec,
+        spec: Arc<ProgramSpec>,
         barrier: usize,
     ) {
         let b_spec = &spec.barriers[barrier];
@@ -2804,7 +2907,7 @@ fn recorded_eval_outer<Acc: Numeric>(
     _row: usize,
     _reduced_results: &Sequence<Acc>,
     _outer_words: &mut Sequence<u32>,
-    _spec: ProgramSpec,
+    _spec: Arc<ProgramSpec>,
     _barrier: usize,
 ) {
     unexpanded!()
@@ -2821,7 +2924,7 @@ mod recorded_eval_outer {
         row: NativeExpand<usize>,
         reduced_results: &SequenceExpand<Acc>,
         outer_words: &mut SequenceExpand<u32>,
-        spec: ProgramSpec,
+        spec: Arc<ProgramSpec>,
         barrier: usize,
     ) {
         let b_spec = &spec.barriers[barrier];
@@ -2875,7 +2978,7 @@ fn recorded_eval_final_held(
     _line: usize,
     _held: &RecordedHeldLine,
     _outer_words: &Sequence<u32>,
-    _spec: ProgramSpec,
+    _spec: Arc<ProgramSpec>,
 ) {
     unexpanded!()
 }
@@ -2892,7 +2995,7 @@ mod recorded_eval_final_held {
         line: NativeExpand<usize>,
         held: &RecordedHeldLineExpand,
         outer_words: &SequenceExpand<u32>,
-        spec: ProgramSpec,
+        spec: Arc<ProgramSpec>,
     ) {
         let Some(f_spec) = &spec.final_stage else {
             return;
@@ -2942,7 +3045,7 @@ fn recorded_eval_final_streaming(
     _row: usize,
     _line: usize,
     _outer_words: &Sequence<u32>,
-    _spec: ProgramSpec,
+    _spec: Arc<ProgramSpec>,
 ) {
     unexpanded!()
 }
@@ -2957,7 +3060,7 @@ mod recorded_eval_final_streaming {
         row: NativeExpand<usize>,
         line: NativeExpand<usize>,
         outer_words: &SequenceExpand<u32>,
-        spec: ProgramSpec,
+        spec: Arc<ProgramSpec>,
     ) {
         let Some(f_spec) = &spec.final_stage else {
             return;
@@ -3014,6 +3117,161 @@ pub fn launch(
     )
 }
 
+/// Builds the exact comptime [`ProgramSpec`] for `(semantic, is_held, lane_count)`
+/// given buffer pointer alignments and runtime index scalars.
+pub fn build_program_spec(
+    semantic: &ComposedSemantic,
+    is_held: bool,
+    lane_count: usize,
+    buf_aligns: &[usize],
+    runtime_scalars: &[i64],
+) -> ProgramSpec {
+    let total_buffers = semantic.total_buffers;
+    let reduction_slot = semantic.num_scalars;
+    let active_bufs = if is_held {
+        &semantic.held_buffers
+    } else {
+        &semantic.streaming_buffers
+    };
+    let buffer_slots: Vec<usize> = active_bufs.iter().map(|&(desc_idx, _)| desc_idx).collect();
+
+    let barriers: Vec<BarrierProgramSpec> = semantic
+        .retention
+        .barriers
+        .iter()
+        .enumerate()
+        .map(|(k, stage)| {
+            let elem_ops = if is_held {
+                &stage.held_ops
+            } else {
+                &stage.streaming_ops
+            };
+            let elem_buf_vec_widths = compute_stage_vec_widths(
+                elem_ops,
+                total_buffers,
+                &semantic.declared_elems,
+                buf_aligns,
+                reduction_slot,
+                runtime_scalars,
+                lane_count,
+            );
+            BarrierProgramSpec {
+                elem_ops_json: if is_held {
+                    Arc::clone(&semantic.barrier_ops_json[k].held_ops)
+                } else {
+                    Arc::clone(&semantic.barrier_ops_json[k].streaming_ops)
+                },
+                outer_ops_json: Arc::clone(&semantic.barrier_ops_json[k].outer_ops),
+                items: semantic.barrier_items[k].clone(),
+                held_reads: if is_held {
+                    stage.held_reads.clone()
+                } else {
+                    Vec::new()
+                },
+                held_writes: if is_held {
+                    stage.held_writes.clone()
+                } else {
+                    Vec::new()
+                },
+                outer_reads_before: stage.outer_reads_before.clone(),
+                outer_writes: stage.outer_writes.clone(),
+                elem_buf_vec_widths,
+            }
+        })
+        .collect();
+
+    let final_stage = if semantic.retention.has_final_element_stage {
+        let ops = if is_held {
+            &semantic.retention.final_held_ops
+        } else {
+            &semantic.retention.final_streaming_ops
+        };
+        let buf_vec_widths = compute_stage_vec_widths(
+            ops,
+            total_buffers,
+            &semantic.declared_elems,
+            buf_aligns,
+            reduction_slot,
+            runtime_scalars,
+            lane_count,
+        );
+        let ops_json = if is_held {
+            Arc::clone(
+                semantic
+                    .final_held_ops_json
+                    .as_ref()
+                    .expect("precomputed final held ops JSON"),
+            )
+        } else {
+            Arc::clone(
+                semantic
+                    .final_streaming_ops_json
+                    .as_ref()
+                    .expect("precomputed final streaming ops JSON"),
+            )
+        };
+        Some(FinalProgramSpec {
+            ops_json,
+            held_reads: if is_held {
+                semantic.retention.final_held_reads.clone()
+            } else {
+                Vec::new()
+            },
+            outer_reads: semantic.retention.outer_live_slots.clone(),
+            buf_vec_widths,
+        })
+    } else {
+        None
+    };
+
+    ProgramSpec {
+        physical_held_slots: if is_held {
+            semantic.retention.physical_held_slots.clone()
+        } else {
+            Vec::new()
+        },
+        barriers,
+        final_stage,
+        buffer_slots,
+        total_buffers,
+        lane_count,
+    }
+}
+
+/// Computes the minimum runtime pointer alignment (in bytes) required for each
+/// descriptor buffer by `spec`'s compiled vectorized loads and stores.
+fn required_buf_aligns(
+    semantic: &ComposedSemantic,
+    spec: &ProgramSpec,
+    active_bufs: &[(usize, bool)],
+) -> Vec<usize> {
+    let mut required = vec![1usize; semantic.total_buffers];
+    for &(desc_idx, _) in active_bufs {
+        if let Some(elem) = semantic.declared_elems.get(desc_idx) {
+            required[desc_idx] = elem.size().max(1);
+        }
+    }
+    for barrier in &spec.barriers {
+        for (b, &w) in barrier.elem_buf_vec_widths.iter().enumerate() {
+            if let Some(elem) = semantic.declared_elems.get(b)
+                && w > 1
+            {
+                required[b] = required[b].max(w.saturating_mul(elem.size()));
+            }
+        }
+    }
+    if let Some(final_stage) = &spec.final_stage {
+        for (b, &w) in final_stage.buf_vec_widths.iter().enumerate() {
+            if let Some(elem) = semantic.declared_elems.get(b)
+                && w > 1
+            {
+                required[b] = required[b].max(w.saturating_mul(elem.size()));
+            }
+        }
+    }
+    required
+}
+
 /// Like [`launch`], taking each buffer's actual runtime pointer alignment (in
 /// bytes, up to 16) so vectorized global loads/stores never emit misaligned
 /// transactions on sliced/offset external tensors.
@@ -3027,8 +3285,6 @@ pub fn launch_with_aligns(
 ) -> Result<(), String> {
     body.validate_runtime_extents(runtime_scalars)?;
     let problem = body.problem();
-    let total_buffers = body.total_buffers;
-    let reduction_slot = body.num_scalars;
 
     candidate
         .launch::<RecordedComposeProgram>(client, &problem, |prep: &ComposePrepared| {
@@ -3041,121 +3297,347 @@ pub fn launch_with_aligns(
             };
 
             let mut seq = SequenceArg::<RecordedBuffer>::new();
-            let mut buffer_slots = Vec::with_capacity(active_bufs.len());
             for &(desc_idx, writable) in active_bufs {
                 let (handle, elem, len) = &buffers[desc_idx];
                 // SAFETY: caller guarantees `handle` covers `*len` elements of `*elem`.
                 let arg = unsafe { BufferArg::from_raw_parts(handle.clone(), *len) };
                 seq.push((arg, *elem, writable));
-                buffer_slots.push(desc_idx);
             }
+            let spec = Arc::new(build_program_spec(
+                &body.semantic,
+                is_held,
+                lane_count,
+                buf_aligns,
+                runtime_scalars,
+            ));
+            let runtime_seq: SequenceArg<i64> = runtime_scalars.iter().copied().collect();
+            RecordedProgramArgLaunch::new(seq, runtime_seq, spec)
+        })
+        .map_err(|e| format!("{e}"))
+}
 
-            let barriers: Vec<BarrierProgramSpec> = body
-                .retention
-                .barriers
-                .iter()
-                .enumerate()
-                .map(|(k, stage)| {
-                    let elem_ops = if is_held {
-                        &stage.held_ops
-                    } else {
-                        &stage.streaming_ops
-                    };
-                    let elem_buf_vec_widths = compute_stage_vec_widths(
-                        elem_ops,
-                        total_buffers,
-                        buffers,
-                        buf_aligns,
-                        reduction_slot,
-                        runtime_scalars,
-                        lane_count,
-                    );
-                    BarrierProgramSpec {
-                        elem_ops_json: if is_held {
-                            std::sync::Arc::clone(&body.barrier_ops_json[k].held_ops)
-                        } else {
-                            std::sync::Arc::clone(&body.barrier_ops_json[k].streaming_ops)
-                        },
-                        outer_ops_json: std::sync::Arc::clone(&body.barrier_ops_json[k].outer_ops),
-                        items: body.barrier_items[k].clone(),
-                        held_reads: if is_held {
-                            stage.held_reads.clone()
-                        } else {
-                            Vec::new()
-                        },
-                        held_writes: if is_held {
-                            stage.held_writes.clone()
-                        } else {
-                            Vec::new()
-                        },
-                        outer_reads_before: stage.outer_reads_before.clone(),
-                        outer_writes: stage.outer_writes.clone(),
-                        elem_buf_vec_widths,
-                    }
-                })
-                .collect();
+/// Reusable prepared composed reduction freezing the complete CubeK
+/// [`PreparedComposeLaunch`] and [`ProgramSpec`] ABI (active buffers, dtypes,
+/// vectorization widths, scalar slot layout, and alignment requirements).
+pub struct PreparedComposedReduce {
+    launcher: PreparedComposeLaunch<RecordedComposeProgram>,
+    semantic: Arc<ComposedSemantic>,
+    program_spec: Arc<ProgramSpec>,
+    active_buffers: Vec<(usize, ElemType, bool)>,
+    required_buf_aligns: Vec<usize>,
+    /// `(slot, prepared_value)` for runtime scalars referenced in load/store index expressions.
+    index_scalar_values: Vec<(usize, i64)>,
+    static_sizes: bool,
+    expected_rows: usize,
+    expected_reduced_extent: usize,
+    is_held: bool,
+}
 
-            let final_stage = if body.retention.has_final_element_stage {
-                let ops = if is_held {
-                    &body.retention.final_held_ops
+impl PreparedComposedReduce {
+    pub fn launcher(&self) -> &PreparedComposeLaunch<RecordedComposeProgram> {
+        &self.launcher
+    }
+
+    pub fn declared_elems(&self) -> &[ElemType] {
+        &self.semantic.declared_elems
+    }
+
+    pub fn num_scalars(&self) -> usize {
+        self.semantic.num_scalars
+    }
+
+    /// Constructs a [`PreparedComposedReduce`] reusing an already-prepared
+    /// [`PreparedComposeLaunch`] whose `(ComposeBlueprint, ProgramSpec, fp,
+    /// has_outer_rows)` matched on a dynamic (`static_sizes == false`) shape.
+    pub fn from_reused_launcher(
+        launcher: PreparedComposeLaunch<RecordedComposeProgram>,
+        semantic: Arc<ComposedSemantic>,
+        program_spec: Arc<ProgramSpec>,
+        runtime_scalars: &[i64],
+        expected_rows: usize,
+        expected_reduced_extent: usize,
+        is_held: bool,
+    ) -> Self {
+        let active_raw = if is_held {
+            &semantic.held_buffers
+        } else {
+            &semantic.streaming_buffers
+        };
+        let active_buffers: Vec<(usize, ElemType, bool)> = active_raw
+            .iter()
+            .map(|&(desc_idx, writable)| (desc_idx, semantic.declared_elems[desc_idx], writable))
+            .collect();
+        let required_buf_aligns = required_buf_aligns(&semantic, &program_spec, active_raw);
+        let index_scalar_values: Vec<(usize, i64)> = semantic
+            .index_scalar_slots
+            .iter()
+            .filter_map(|&slot| runtime_scalars.get(slot).map(|&v| (slot, v)))
+            .collect();
+        Self {
+            launcher,
+            semantic,
+            program_spec,
+            active_buffers,
+            required_buf_aligns,
+            index_scalar_values,
+            static_sizes: false,
+            expected_rows,
+            expected_reduced_extent,
+            is_held,
+        }
+    }
+
+    /// Launches this prepared composed reduction against fresh runtime `buffers`,
+    /// runtime `buf_aligns`, and all canonical packed `runtime_scalars`.
+    ///
+    /// Enforces exact ABI parity (buffer count, dtypes, alignment ceilings,
+    /// scalar count/positivity, `static_sizes` immutability, reduced extent,
+    /// `has_outer_rows` regime, and live stage vector-width compatibility when
+    /// dynamic rows change) before calling the `unsafe` prepared launcher.
+    pub fn launch(
+        &self,
+        client: &Client,
+        buffers: &[(cubecl::server::Handle, ElemType, usize)],
+        buf_aligns: &[usize],
+        runtime_scalars: &[i64],
+    ) -> Result<(), String> {
+        if buffers.len() != self.semantic.declared_elems.len() {
+            return Err(format!(
+                "prepared composed reduce: got {} buffers for {} declared",
+                buffers.len(),
+                self.semantic.declared_elems.len()
+            ));
+        }
+        if runtime_scalars.len() != self.semantic.num_scalars {
+            return Err(format!(
+                "prepared composed reduce: got {} runtime scalars for {} declared",
+                runtime_scalars.len(),
+                self.semantic.num_scalars
+            ));
+        }
+        for (i, (&val, &pos)) in runtime_scalars
+            .iter()
+            .zip(&self.semantic.scalar_positive)
+            .enumerate()
+        {
+            if pos && val <= 0 {
+                return Err(format!(
+                    "prepared composed reduce: runtime scalar slot {i} = {val} violates positive index domain"
+                ));
+            }
+        }
+        for (i, ((_, elem, _), expected)) in buffers
+            .iter()
+            .zip(&self.semantic.declared_elems)
+            .enumerate()
+        {
+            if elem != expected {
+                return Err(format!(
+                    "prepared composed reduce: buffer {i} element {elem:?} != prepared {expected:?}"
+                ));
+            }
+        }
+        for (b, &req_align) in self.required_buf_aligns.iter().enumerate() {
+            let actual = buf_aligns.get(b).copied().unwrap_or(1);
+            if actual < req_align {
+                return Err(format!(
+                    "prepared composed reduce: buffer {b} alignment {actual} B < required {req_align} B"
+                ));
+            }
+        }
+
+        let rows_i64 = eval_index_expr(&self.semantic.outer_expr, runtime_scalars)?;
+        let red_i64 = eval_index_expr(&self.semantic.reduction_extent_expr, runtime_scalars)?;
+        if rows_i64 <= 0 || red_i64 <= 0 {
+            return Err(format!(
+                "prepared composed reduce: invalid extents ({rows_i64}, {red_i64})"
+            ));
+        }
+        let rows = rows_i64 as usize;
+        let reduced_extent = red_i64 as usize;
+        if (rows > 1) != self.semantic.has_outer_rows {
+            return Err(
+                "prepared composed reduce: runtime has_outer_rows regime differs from prepared entry"
+                    .into(),
+            );
+        }
+        if reduced_extent != self.expected_reduced_extent {
+            return Err(format!(
+                "prepared composed reduce: runtime reduced_extent {reduced_extent} != prepared {}",
+                self.expected_reduced_extent
+            ));
+        }
+        if self.static_sizes && rows != self.expected_rows {
+            return Err(format!(
+                "prepared composed reduce: static_sizes entry cannot change rows ({rows} != {})",
+                self.expected_rows
+            ));
+        }
+        // When dynamic rows or any index-expression scalar changes, confirm that
+        // live index-expression vector alignment still admits every compiled stage
+        // vector width (changing ordinary computation operand scalars skips this).
+        let index_scalars_changed = self
+            .index_scalar_values
+            .iter()
+            .any(|&(slot, expected)| runtime_scalars[slot] != expected);
+        if rows != self.expected_rows || index_scalars_changed {
+            let lane_count = self.program_spec.lane_count;
+            let total_buffers = self.semantic.total_buffers;
+            let reduction_slot = self.semantic.num_scalars;
+            for (k, stage) in self.semantic.retention.barriers.iter().enumerate() {
+                let elem_ops = if self.is_held {
+                    &stage.held_ops
                 } else {
-                    &body.retention.final_streaming_ops
+                    &stage.streaming_ops
                 };
-                let buf_vec_widths = compute_stage_vec_widths(
-                    ops,
+                let live_widths = compute_stage_vec_widths(
+                    elem_ops,
                     total_buffers,
-                    buffers,
+                    &self.semantic.declared_elems,
                     buf_aligns,
                     reduction_slot,
                     runtime_scalars,
                     lane_count,
                 );
-                let ops_json = if is_held {
-                    std::sync::Arc::clone(
-                        body.final_held_ops_json
-                            .as_ref()
-                            .expect("precomputed final held ops JSON"),
-                    )
+                let compiled_widths = &self.program_spec.barriers[k].elem_buf_vec_widths;
+                for (b, (&live, &compiled)) in live_widths.iter().zip(compiled_widths).enumerate() {
+                    if live < compiled {
+                        return Err(format!(
+                            "prepared composed reduce: barrier {k} buffer {b} live vector width {live} < compiled {compiled}"
+                        ));
+                    }
+                }
+            }
+            if let Some(final_spec) = &self.program_spec.final_stage {
+                let ops = if self.is_held {
+                    &self.semantic.retention.final_held_ops
                 } else {
-                    std::sync::Arc::clone(
-                        body.final_streaming_ops_json
-                            .as_ref()
-                            .expect("precomputed final streaming ops JSON"),
-                    )
+                    &self.semantic.retention.final_streaming_ops
                 };
-                Some(FinalProgramSpec {
-                    ops_json,
-                    held_reads: if is_held {
-                        body.retention.final_held_reads.clone()
-                    } else {
-                        Vec::new()
-                    },
-                    outer_reads: body.retention.outer_live_slots.clone(),
-                    buf_vec_widths,
-                })
-            } else {
-                None
-            };
-
-            let runtime_seq: SequenceArg<i64> = runtime_scalars.iter().copied().collect();
-            RecordedProgramArgLaunch::new(
-                seq,
-                runtime_seq,
-                ProgramSpec {
-                    physical_held_slots: if is_held {
-                        body.retention.physical_held_slots.clone()
-                    } else {
-                        Vec::new()
-                    },
-                    barriers,
-                    final_stage,
-                    buffer_slots,
+                let live_widths = compute_stage_vec_widths(
+                    ops,
                     total_buffers,
+                    &self.semantic.declared_elems,
+                    buf_aligns,
+                    reduction_slot,
+                    runtime_scalars,
                     lane_count,
-                },
-            )
+                );
+                for (b, (&live, &compiled)) in live_widths
+                    .iter()
+                    .zip(&final_spec.buf_vec_widths)
+                    .enumerate()
+                {
+                    if live < compiled {
+                        return Err(format!(
+                            "prepared composed reduce: final stage buffer {b} live vector width {live} < compiled {compiled}"
+                        ));
+                    }
+                }
+            }
+        }
+
+        let mut seq = SequenceArg::<RecordedBuffer>::new();
+        for &(desc_idx, elem, writable) in &self.active_buffers {
+            let (handle, _, len) = &buffers[desc_idx];
+            // SAFETY: caller guarantees `handle` covers `*len` elements of `elem`.
+            let arg = unsafe { BufferArg::from_raw_parts(handle.clone(), *len) };
+            seq.push((arg, elem, writable));
+        }
+        let runtime_seq: SequenceArg<i64> = runtime_scalars.iter().copied().collect();
+        let arg = RecordedProgramArgLaunch::new(seq, runtime_seq, Arc::clone(&self.program_spec));
+
+        // SAFETY: `arg` preserves the exact frozen `ProgramSpec`, active buffer
+        // order/dtypes/writability, scalar count, alignment requirements, and
+        // live vectorization widths validated above.
+        unsafe { self.launcher.launch_with_rows(client, rows, arg) }.map_err(|e| format!("{e}"))
+    }
+}
+
+/// Prepares a reusable [`PreparedComposedReduce`] for `body` over `candidate`,
+/// initial `buffers`, `buf_aligns`, and `runtime_scalars`.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_with_aligns(
+    client: &Client,
+    candidate: &ComposeCandidate,
+    body: &ComposedBody,
+    buffers: &[(cubecl::server::Handle, ElemType, usize)],
+    buf_aligns: &[usize],
+    runtime_scalars: &[i64],
+    static_sizes: bool,
+) -> Result<PreparedComposedReduce, String> {
+    body.validate_runtime_extents(runtime_scalars)?;
+    let problem = body.problem();
+    let expected_rows = problem.row_count();
+    let expected_reduced_extent = problem.reduced_extent();
+
+    let mut captured: Option<(Arc<ProgramSpec>, bool)> = None;
+    let mut run_prepare = || {
+        candidate.prepare_launch::<RecordedComposeProgram>(client, &problem, |prep| {
+            let is_held = prep.is_held();
+            let lane_count = prep.lane_count();
+            let active_bufs = if is_held {
+                &body.held_buffers
+            } else {
+                &body.streaming_buffers
+            };
+            let mut seq = SequenceArg::<RecordedBuffer>::new();
+            for &(desc_idx, writable) in active_bufs {
+                let (handle, elem, len) = &buffers[desc_idx];
+                // SAFETY: caller guarantees `handle` covers `*len` elements of `*elem`.
+                let arg = unsafe { BufferArg::from_raw_parts(handle.clone(), *len) };
+                seq.push((arg, *elem, writable));
+            }
+            let spec = Arc::new(build_program_spec(
+                &body.semantic,
+                is_held,
+                lane_count,
+                buf_aligns,
+                runtime_scalars,
+            ));
+            captured = Some((Arc::clone(&spec), is_held));
+            let runtime_seq: SequenceArg<i64> = runtime_scalars.iter().copied().collect();
+            RecordedProgramArgLaunch::new(seq, runtime_seq, spec)
         })
-        .map_err(|e| format!("{e}"))
+    };
+    let launcher = if static_sizes {
+        cubecl::with_static_sizes(run_prepare)
+    } else {
+        run_prepare()
+    }
+    .map_err(|e| format!("{e}"))?;
+
+    let (program_spec, is_held) =
+        captured.ok_or_else(|| "composed prepare did not capture ProgramSpec".to_string())?;
+    let active_raw = if is_held {
+        &body.held_buffers
+    } else {
+        &body.streaming_buffers
+    };
+    let active_buffers: Vec<(usize, ElemType, bool)> = active_raw
+        .iter()
+        .map(|&(desc_idx, writable)| (desc_idx, body.declared_elems[desc_idx], writable))
+        .collect();
+    let required_buf_aligns = required_buf_aligns(&body.semantic, &program_spec, active_raw);
+    let index_scalar_values: Vec<(usize, i64)> = body
+        .semantic
+        .index_scalar_slots
+        .iter()
+        .filter_map(|&slot| runtime_scalars.get(slot).map(|&v| (slot, v)))
+        .collect();
+
+    Ok(PreparedComposedReduce {
+        launcher,
+        semantic: Arc::clone(&body.semantic),
+        program_spec,
+        active_buffers,
+        required_buf_aligns,
+        index_scalar_values,
+        static_sizes,
+        expected_rows,
+        expected_reduced_extent,
+        is_held,
+    })
 }
 
 // ===========================================================================

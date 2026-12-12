@@ -36,6 +36,7 @@ use cubecl::unexpanded;
 use cubecl_stage0::replay;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Compilation argument for [`RecordedBuffer`]: its storage element type and,
 /// when aliased to an earlier kernel buffer binding (e.g. a buffer read in a
@@ -443,7 +444,7 @@ pub struct RecordedReadArg {
     #[cube(comptime)]
     pub rank: usize,
     #[cube(comptime)]
-    pub replay: ReplayReadSpec,
+    pub replay: Arc<ReplayReadSpec>,
 }
 
 /// A reusable [`TileOperand`] whose tile loads replay a recorded descriptor
@@ -478,7 +479,7 @@ impl RecordedReadOperand {
             .map(|&s| u32::try_from(s).expect("geometry stride fits u32"))
             .collect();
         let rank = geometry.rank();
-        let replay = ReplayReadSpec {
+        let replay = Arc::new(ReplayReadSpec {
             ops_json,
             result_id,
             buffer_slots,
@@ -486,8 +487,20 @@ impl RecordedReadOperand {
             mapping,
             vector_size,
             spec,
-        };
+        });
         RecordedReadArgLaunch::new(buffers, shape, strides, rank, replay)
+    }
+
+    /// Builds a warm prepared launch argument reusing a frozen `Arc<ReplayReadSpec>`.
+    pub fn arg_prepared(
+        buffers: SequenceArg<RecordedBuffer>,
+        shape: &[u32],
+        strides: &[u32],
+        replay: Arc<ReplayReadSpec>,
+    ) -> RecordedReadArgLaunch {
+        let shape_seq: SequenceArg<u32> = shape.iter().copied().collect();
+        let strides_seq: SequenceArg<u32> = strides.iter().copied().collect();
+        RecordedReadArgLaunch::new(buffers, shape_seq, strides_seq, shape.len(), replay)
     }
 }
 
@@ -501,7 +514,7 @@ impl TileOperand for RecordedReadOperand {
         for dimension in 0..comptime!(arg.rank) {
             geometry.push(*arg.shape.index(dimension), *arg.strides.index(dimension));
         }
-        let source = recorded_source::<E>(&arg.buffers, comptime!(arg.replay.clone()));
+        let source = recorded_source::<E>(&arg.buffers, comptime!(Arc::clone(&arg.replay)));
         GlobalOperand::source::<E>(
             source,
             geometry,
@@ -516,7 +529,7 @@ impl TileOperand for RecordedReadOperand {
 #[allow(clippy::extra_unused_type_parameters)]
 fn recorded_source<E: Numeric>(
     _buffers: &Sequence<RecordedBuffer>,
-    _replay: ReplayReadSpec,
+    _replay: Arc<ReplayReadSpec>,
 ) -> ErasedTensor<E, ReadOnly> {
     unexpanded!()
 }
@@ -527,7 +540,7 @@ mod recorded_source {
     pub fn expand<E: Numeric>(
         _scope: &Scope,
         buffers: &SequenceExpand<RecordedBuffer>,
-        replay: ReplayReadSpec,
+        replay: Arc<ReplayReadSpec>,
     ) -> ErasedTensorExpand<E, ReadOnly> {
         let ops: Vec<Value> =
             serde_json::from_str(&replay.ops_json).expect("valid recorded read ops JSON");
@@ -544,7 +557,7 @@ mod recorded_source {
 struct RecordedSourceBacking<E: Numeric> {
     ops: Vec<Value>,
     arrays: Vec<IrValue>,
-    replay: ReplayReadSpec,
+    replay: Arc<ReplayReadSpec>,
     _e: PhantomData<E>,
 }
 
@@ -606,19 +619,28 @@ pub struct RecordedWriteArg {
     #[cube(comptime)]
     pub rank: usize,
     #[cube(comptime)]
-    pub replay: ReplayWriteSpec,
+    pub replay: Arc<ReplayWriteSpec>,
 }
 
 /// Host operand passed to [`DestinationLaunch::arg`] for
 /// [`RecordedWriteDestination`].
-pub struct RecordedWriteOperand {
-    pub buffers: SequenceArg<RecordedBuffer>,
-    pub unbound: Unbound,
-    pub ops_json: String,
-    pub input_id: String,
-    pub buffer_slots: Vec<usize>,
-    pub total_buffers: usize,
-    pub mapping: CoordMapping,
+pub enum RecordedWriteOperand {
+    Unbound {
+        buffers: SequenceArg<RecordedBuffer>,
+        unbound: Box<Unbound>,
+        ops_json: String,
+        input_id: String,
+        buffer_slots: Vec<usize>,
+        total_buffers: usize,
+        mapping: CoordMapping,
+    },
+    Prepared {
+        buffers: SequenceArg<RecordedBuffer>,
+        shape: SequenceArg<u32>,
+        strides: SequenceArg<u32>,
+        rank: usize,
+        replay: Arc<ReplayWriteSpec>,
+    },
 }
 
 /// A reusable [`Destination`] / [`DestinationLaunch`] whose stores replay a
@@ -636,7 +658,7 @@ impl Destination for RecordedWriteDestination {
         for dimension in 0..comptime!(arg.rank) {
             geometry.push(*arg.shape.index(dimension), *arg.strides.index(dimension));
         }
-        let sink = recorded_sink::<E>(&arg.buffers, comptime!(arg.replay.clone()));
+        let sink = recorded_sink::<E>(&arg.buffers, comptime!(Arc::clone(&arg.replay)));
         GlobalOperand::sink::<E>(
             sink,
             geometry,
@@ -653,39 +675,58 @@ impl DestinationLaunch for RecordedWriteDestination {
     type Operand = RecordedWriteOperand;
 
     fn arg<E: Numeric>(operand: RecordedWriteOperand) -> RecordedWriteArgLaunch {
-        let Unbound {
-            spec,
-            vector_size,
-            geometry,
-        } = operand.unbound;
-        let shape: SequenceArg<u32> = geometry
-            .shape()
-            .iter()
-            .map(|&e| u32::try_from(e).expect("geometry extent fits u32"))
-            .collect();
-        let strides: SequenceArg<u32> = geometry
-            .strides()
-            .iter()
-            .map(|&s| u32::try_from(s).expect("geometry stride fits u32"))
-            .collect();
-        let rank = geometry.rank();
-        let replay = ReplayWriteSpec {
-            ops_json: operand.ops_json,
-            input_id: operand.input_id,
-            buffer_slots: operand.buffer_slots,
-            total_buffers: operand.total_buffers,
-            mapping: operand.mapping,
-            vector_size,
-            spec,
-        };
-        RecordedWriteArgLaunch::new(operand.buffers, shape, strides, rank, replay)
+        match operand {
+            RecordedWriteOperand::Unbound {
+                buffers,
+                unbound,
+                ops_json,
+                input_id,
+                buffer_slots,
+                total_buffers,
+                mapping,
+            } => {
+                let Unbound {
+                    spec,
+                    vector_size,
+                    geometry,
+                } = *unbound;
+                let shape: SequenceArg<u32> = geometry
+                    .shape()
+                    .iter()
+                    .map(|&e| u32::try_from(e).expect("geometry extent fits u32"))
+                    .collect();
+                let strides: SequenceArg<u32> = geometry
+                    .strides()
+                    .iter()
+                    .map(|&s| u32::try_from(s).expect("geometry stride fits u32"))
+                    .collect();
+                let rank = geometry.rank();
+                let replay = Arc::new(ReplayWriteSpec {
+                    ops_json,
+                    input_id,
+                    buffer_slots,
+                    total_buffers,
+                    mapping,
+                    vector_size,
+                    spec,
+                });
+                RecordedWriteArgLaunch::new(buffers, shape, strides, rank, replay)
+            }
+            RecordedWriteOperand::Prepared {
+                buffers,
+                shape,
+                strides,
+                rank,
+                replay,
+            } => RecordedWriteArgLaunch::new(buffers, shape, strides, rank, replay),
+        }
     }
 }
 
 #[allow(clippy::extra_unused_type_parameters)]
 fn recorded_sink<E: Numeric>(
     _buffers: &Sequence<RecordedBuffer>,
-    _replay: ReplayWriteSpec,
+    _replay: Arc<ReplayWriteSpec>,
 ) -> ErasedTensor<E, WriteOnly> {
     unexpanded!()
 }
@@ -696,7 +737,7 @@ mod recorded_sink {
     pub fn expand<E: Numeric>(
         _scope: &Scope,
         buffers: &SequenceExpand<RecordedBuffer>,
-        replay: ReplayWriteSpec,
+        replay: Arc<ReplayWriteSpec>,
     ) -> ErasedTensorExpand<E, WriteOnly> {
         let ops: Vec<Value> =
             serde_json::from_str(&replay.ops_json).expect("valid recorded write ops JSON");
@@ -713,7 +754,7 @@ mod recorded_sink {
 struct RecordedSinkBacking<E: Numeric> {
     ops: Vec<Value>,
     arrays: Vec<IrValue>,
-    replay: ReplayWriteSpec,
+    replay: Arc<ReplayWriteSpec>,
     _e: PhantomData<E>,
 }
 

@@ -28,6 +28,7 @@ Kernels compile in this process on first launch, through CubeCL's C++ dialect
 and the NVRTC library and headers of ``runtime/toolkit.py``.
 """
 
+import contextlib
 import ctypes as C
 import json
 import os
@@ -52,6 +53,13 @@ RECORD_STREAM = validation.RECORD_STREAM
 # CubeK vectorizes by shape and strides alone, so each stored operand address
 # must be aligned to its widest vector.
 ALIGNMENT = 16
+
+# Pre-enqueue stale-handle return code from ``bridge_launch_prepared``
+# (matches ``BRIDGE_ERR_STALE_HANDLE`` in ``native/bridge/src/lib.rs``).
+STALE_HANDLE_ERROR = 2
+
+# 4 GiB CubeCL narrow-binding ceiling (``NarrowBindings::MAX_BYTES``).
+_NARROW_MAX_BYTES = 1 << 32
 
 
 def library_path():
@@ -147,6 +155,66 @@ class _BoundedSnapshotCache:
             self._data.clear()
             self._order.clear()
             self._snap = {}
+
+
+class _PreparedHandleCache:
+    """Bounded FIFO prepared-handle cache with lock-free immutable snapshot
+    reads, explicit release on eviction/teardown, and race-safe invalidation."""
+
+    def __init__(self, device, maxsize=256):
+        self._device = device
+        self._maxsize = maxsize
+        self._lock = threading.Lock()
+        # Python 3.7+ dict preserves insertion order: O(1) FIFO over live keys
+        # without a separate deque that could accumulate tombstones/duplicates.
+        self._data = {}
+        self._snap = {}
+
+    def get(self, key):
+        return self._snap.get(key)
+
+    def put(self, key, handle_id, meta=None):
+        """Stores ``(handle_id, meta)`` under ``key`` and returns the active
+        ``(handle_id, meta)`` entry. Replaces any prior entry for ``key`` and
+        releases superseded or FIFO-evicted handles outside the lock."""
+        to_release = []
+        entry = (handle_id, meta)
+        with self._lock:
+            existing = self._data.pop(key, None)
+            if existing is not None and existing[0] != handle_id:
+                to_release.append(existing[0])
+            while len(self._data) >= self._maxsize:
+                oldest_key = next(iter(self._data))
+                evicted = self._data.pop(oldest_key)
+                to_release.append(evicted[0])
+            self._data[key] = entry
+            self._snap = dict(self._data)
+        for hid in to_release:
+            release_prepared(self._device, hid)
+        return entry
+
+    def invalidate(self, key, stale_handle_id):
+        """Removes ``key`` only if it still maps to ``stale_handle_id``."""
+        with self._lock:
+            existing = self._data.get(key)
+            if existing is not None and existing[0] == stale_handle_id:
+                self._data.pop(key, None)
+                self._snap = dict(self._data)
+
+    def clear(self):
+        with self._lock:
+            handles = [entry[0] for entry in self._data.values()]
+            self._data.clear()
+            self._snap = {}
+        for hid in handles:
+            release_prepared(self._device, hid)
+
+    def __len__(self):
+        return len(self._snap)
+
+    def __del__(self):
+        with contextlib.suppress(AttributeError, TypeError, OSError):
+            self.clear()
 
 
 _LIBRARY = None
@@ -264,6 +332,67 @@ def _load():
         C.c_char_p,
         *(C.c_int32,) * 3,
     ]
+    lib.bridge_composed_reduce_select.argtypes = [
+        C.c_uint32,
+        C.c_char_p,
+        C.c_char_p,
+        C.POINTER(C.c_int64),
+        C.c_uint32,
+        C.POINTER(C.c_void_p),
+    ]
+    lib.bridge_prepare_reduce.argtypes = [
+        C.c_uint32,
+        C.c_uint64,
+        *(C.c_uint64,) * 4,
+        *(C.POINTER(C.c_uint64),) * 4,
+        C.c_uint32,
+        C.c_uint32,
+        *(C.c_char_p,) * 4,
+        *(C.c_uint64,) * 6,
+        *(C.c_int32,) * 3,
+        C.POINTER(C.c_uint64),
+    ]
+    lib.bridge_prepare_fused_reduce.argtypes = [
+        C.c_uint32,
+        C.c_uint64,
+        C.c_char_p,
+        C.c_char_p,
+        C.POINTER(C.c_uint64),
+        C.POINTER(C.c_uint64),
+        C.c_uint32,
+        C.c_char_p,
+        *(C.c_uint64,) * 6,
+        *(C.c_int32,) * 2,
+        C.POINTER(C.c_uint64),
+    ]
+    lib.bridge_prepare_composed_reduce.argtypes = [
+        C.c_uint32,
+        C.c_uint64,
+        C.c_char_p,
+        C.c_char_p,
+        C.POINTER(C.c_uint64),
+        C.POINTER(C.c_uint64),
+        C.c_uint32,
+        C.POINTER(C.c_int64),
+        C.c_uint32,
+        C.c_char_p,
+        *(C.c_int32,) * 3,
+        C.POINTER(C.c_uint64),
+    ]
+    lib.bridge_launch_prepared.argtypes = [
+        C.c_uint32,
+        C.c_uint64,
+        C.c_uint64,
+        C.POINTER(C.c_uint64),
+        C.POINTER(C.c_uint64),
+        C.c_uint32,
+        C.POINTER(C.c_int64),
+        C.c_uint32,
+        *(C.c_uint64,) * 6,
+    ]
+    lib.bridge_release_prepared.argtypes = [C.c_uint32, C.c_uint64]
+    lib.bridge_prepared_count.argtypes = [C.c_uint32]
+    lib.bridge_prepared_count.restype = C.c_int64
     _check(lib, lib.bridge_set_allocator(*_CALLBACKS))
     return lib
 
@@ -425,12 +554,15 @@ def _pack_scalars(semantic, scalars):
         raise BridgeError(str(exc)) from exc
 
 
-def _read_owned_json(lib, ptr):
+def _read_owned_str(lib, ptr):
     try:
-        raw = C.cast(ptr, C.c_char_p).value
-        return json.loads(raw.decode())
+        return C.cast(ptr, C.c_char_p).value.decode()
     finally:
         lib.bridge_free_string(ptr)
+
+
+def _read_owned_json(lib, ptr):
+    return json.loads(_read_owned_str(lib, ptr))
 
 
 def test_add_one(input, output, *, record_stream=None):
@@ -456,6 +588,7 @@ def test_add_one(input, output, *, record_stream=None):
 _REDUCE_CANDIDATES_CACHE = _BoundedSnapshotCache(512)
 _FUSED_CANDIDATES_CACHE = _BoundedSnapshotCache(512)
 _COMPOSED_CANDIDATES_CACHE = _BoundedSnapshotCache(512)
+_COMPOSED_SELECT_CACHE = _BoundedSnapshotCache(512)
 
 
 def _index_workspace_meta(info):
@@ -640,6 +773,36 @@ def _composed_reduce_candidates_cached(
         return _read_owned_json(lib, out_ptr)
 
     return _COMPOSED_CANDIDATES_CACHE.get_or_compute(key, _compute)
+
+
+def _composed_reduce_select_cached(
+    device,
+    semantic_json,
+    layout_json,
+    packed_scalars,
+    *,
+    sem_bytes=None,
+    lay_bytes=None,
+):
+    """Fast CubeK-owned candidate selection query returning only the selected
+    applicable candidate name (without serializing all ~30 candidates)."""
+    key = (device, semantic_json, layout_json, packed_scalars)
+
+    def _compute():
+        lib = _LIBRARY or library()
+        out_ptr = C.c_void_p()
+        code = lib.bridge_composed_reduce_select(
+            device,
+            semantic_json.encode() if sem_bytes is None else sem_bytes,
+            layout_json.encode() if lay_bytes is None else lay_bytes,
+            _i64_array(packed_scalars),
+            len(packed_scalars),
+            C.byref(out_ptr),
+        )
+        _check(lib, code)
+        return _read_owned_str(lib, out_ptr)
+
+    return _COMPOSED_SELECT_CACHE.get_or_compute(key, _compute)
 
 
 def composed_reduce_candidates(device, semantic, layout, *, scalars=()):
@@ -1261,3 +1424,366 @@ def composed_reduce_launch(
         exact_division=exact_division,
         record_stream=record_stream,
     )
+
+
+def release_prepared(device, handle_id):
+    """Releases a prepared handle from ``device``'s bounded handle table.
+
+    Idempotent and safe during interpreter teardown.
+    """
+    lib = _LIBRARY
+    if lib is None or not handle_id:
+        return
+    lib.bridge_release_prepared(_device_index(device), int(handle_id))
+
+
+def prepared_count(device):
+    """Returns the live handle count in ``device``'s bounded prepared table."""
+    lib = _LIBRARY or library()
+    return int(lib.bridge_prepared_count(_device_index(device)))
+
+
+def _prepare_reduce_raw(
+    device,
+    input,
+    output,
+    shape,
+    strides,
+    out_shape,
+    out_strides,
+    axis,
+    candidate,
+    *,
+    acc_dtype="float32",
+    workspace=None,
+    static_sizes=False,
+    contraction=True,
+    exact_division=False,
+    input_bytes=None,
+    output_bytes=None,
+    in_ptr=None,
+    out_ptr=None,
+    cand_bytes=None,
+):
+    lib = _LIBRARY or library()
+    _observe(lib, device)
+    stream = _stream(device)
+    in_dtype, in_dtype_b = _dtype_name_and_bytes(input.dtype)
+    acc_name, acc_name_b = _dtype_name_and_bytes(acc_dtype)
+    out_dtype, out_dtype_b = _dtype_name_and_bytes(output.dtype)
+    _, req_map, ws_bytes = _reduce_candidates_entry(
+        device,
+        shape,
+        strides,
+        out_shape,
+        out_strides,
+        axis,
+        in_dtype,
+        acc_name,
+        out_dtype,
+        False,
+    )
+    req_ws = bool(req_map.get(candidate))
+    ws_p_ptr, ws_p_bytes, ws_i_ptr, ws_i_bytes, ws_a_ptr, ws_a_bytes, _ws_tensors = (
+        _workspace_args_indexed(device, req_map, ws_bytes, candidate, workspace)
+    )
+    in_bytes = _span_bytes(input) if input_bytes is None else input_bytes
+    out_bytes = _span_bytes(output) if output_bytes is None else output_bytes
+    out_handle = C.c_uint64(0)
+    code = lib.bridge_prepare_reduce(
+        device,
+        stream.cuda_stream,
+        input.data_ptr() if in_ptr is None else in_ptr,
+        in_bytes,
+        output.data_ptr() if out_ptr is None else out_ptr,
+        out_bytes,
+        _u64_array(shape),
+        _u64_array(strides),
+        _u64_array(out_shape),
+        _u64_array(out_strides),
+        len(shape),
+        axis,
+        in_dtype_b,
+        acc_name_b,
+        out_dtype_b,
+        candidate.encode() if cand_bytes is None else cand_bytes,
+        ws_p_ptr,
+        ws_p_bytes,
+        ws_i_ptr,
+        ws_i_bytes,
+        ws_a_ptr,
+        ws_a_bytes,
+        1 if static_sizes else 0,
+        *_numerics(contraction, exact_division),
+        C.byref(out_handle),
+    )
+    _check(lib, code)
+    return int(out_handle.value), (req_ws, ws_bytes if req_ws else None)
+
+
+def _prepare_fused_reduce_raw(
+    device,
+    semantic_json,
+    layout_json,
+    sem_bytes,
+    lay_bytes,
+    cand_bytes,
+    ptrs,
+    spans,
+    candidate,
+    *,
+    workspace=None,
+    contraction=True,
+    exact_division=False,
+):
+    lib = _LIBRARY or library()
+    _observe(lib, device)
+    stream = _stream(device)
+    _, req_map, ws_bytes = _fused_reduce_candidates_entry(
+        device, semantic_json, layout_json
+    )
+    req_ws = bool(req_map.get(candidate))
+    ws_p_ptr, ws_p_bytes, ws_i_ptr, ws_i_bytes, ws_a_ptr, ws_a_bytes, _ws_tensors = (
+        _workspace_args_indexed(device, req_map, ws_bytes, candidate, workspace)
+    )
+    out_handle = C.c_uint64(0)
+    code = lib.bridge_prepare_fused_reduce(
+        device,
+        stream.cuda_stream,
+        sem_bytes,
+        lay_bytes,
+        _u64_array(ptrs),
+        _u64_array(spans),
+        len(ptrs),
+        cand_bytes,
+        ws_p_ptr,
+        ws_p_bytes,
+        ws_i_ptr,
+        ws_i_bytes,
+        ws_a_ptr,
+        ws_a_bytes,
+        *_numerics(contraction, exact_division),
+        C.byref(out_handle),
+    )
+    _check(lib, code)
+    return int(out_handle.value), (req_ws, ws_bytes if req_ws else None)
+
+
+def _prepare_composed_reduce_raw(
+    device,
+    sem_bytes,
+    lay_bytes,
+    cand_bytes,
+    ptrs,
+    spans,
+    packed_scalars,
+    *,
+    static_sizes=False,
+    contraction=True,
+    exact_division=False,
+):
+    lib = _LIBRARY or library()
+    _observe(lib, device)
+    stream = _stream(device)
+    out_handle = C.c_uint64(0)
+    code = lib.bridge_prepare_composed_reduce(
+        device,
+        stream.cuda_stream,
+        sem_bytes,
+        lay_bytes,
+        _u64_array(ptrs),
+        _u64_array(spans),
+        len(ptrs),
+        _i64_array(packed_scalars),
+        len(packed_scalars),
+        cand_bytes,
+        1 if static_sizes else 0,
+        *_numerics(contraction, exact_division),
+        C.byref(out_handle),
+    )
+    _check(lib, code)
+    return int(out_handle.value)
+
+
+def _launch_prepared_raw(
+    device,
+    handle_id,
+    tensors,
+    ptrs,
+    spans,
+    *,
+    packed_scalars=(),
+    req_ws=False,
+    ws_bytes=None,
+    workspace=None,
+    record_stream=None,
+):
+    """Launches a prepared handle on ``device``.
+
+    Returns ``True`` on successful launch, or ``False`` strictly on
+    ``STALE_HANDLE_ERROR`` (pre-enqueue only: zero GPU work submitted, zero
+    stream recording, zero launch-counter increment). Raises ``BridgeError``
+    on any other error (never retried).
+    """
+    lib = _LIBRARY or library()
+    stream = _stream(device)
+    if workspace is not None:
+        partials, partial_indices, arrivals = workspace
+        _validate_workspace_tensor(partials, device, "partials")
+        if partial_indices is not None:
+            _validate_workspace_tensor(partial_indices, device, "partial_indices")
+        _validate_workspace_tensor(arrivals, device, "arrivals")
+        ws_p_ptr = partials.data_ptr()
+        ws_p_bytes = partials.numel() * partials.element_size()
+        ws_i_ptr = partial_indices.data_ptr() if partial_indices is not None else 0
+        ws_i_bytes = (
+            partial_indices.numel() * partial_indices.element_size()
+            if partial_indices is not None
+            else 0
+        )
+        ws_a_ptr = arrivals.data_ptr()
+        ws_a_bytes = arrivals.numel() * arrivals.element_size()
+        ws_tensors = (partials, partial_indices, arrivals)
+    elif req_ws:
+        ws_tensors = allocate_workspace(device, ws_bytes)
+        partials, partial_indices, arrivals = ws_tensors
+        ws_p_ptr = partials.data_ptr()
+        ws_p_bytes = partials.numel() * partials.element_size()
+        ws_i_ptr = partial_indices.data_ptr() if partial_indices is not None else 0
+        ws_i_bytes = (
+            partial_indices.numel() * partial_indices.element_size()
+            if partial_indices is not None
+            else 0
+        )
+        ws_a_ptr = arrivals.data_ptr()
+        ws_a_bytes = arrivals.numel() * arrivals.element_size()
+    else:
+        ws_p_ptr = ws_p_bytes = ws_i_ptr = ws_i_bytes = ws_a_ptr = ws_a_bytes = 0
+        ws_tensors = ()
+    code = lib.bridge_launch_prepared(
+        device,
+        stream.cuda_stream,
+        handle_id,
+        _u64_array(ptrs),
+        _u64_array(spans),
+        len(ptrs),
+        _i64_array(packed_scalars),
+        len(packed_scalars),
+        ws_p_ptr,
+        ws_p_bytes,
+        ws_i_ptr,
+        ws_i_bytes,
+        ws_a_ptr,
+        ws_a_bytes,
+    )
+    if code == STALE_HANDLE_ERROR:
+        return False
+    _launch(
+        code,
+        lib,
+        stream,
+        (*tensors, *ws_tensors) if ws_tensors else tensors,
+        record_stream,
+    )
+    return True
+
+
+def prepare_reduce(
+    input,
+    output,
+    axis,
+    candidate,
+    *,
+    acc_dtype="float32",
+    workspace=None,
+    static_sizes=False,
+    contraction=True,
+    exact_division=False,
+):
+    """Prepares a stored-buffer CubeK sum reduction and returns
+    ``(device, handle_id, req_ws, ws_bytes)``."""
+    if input.dtype not in SUPPORTED_FLOATS or output.dtype not in SUPPORTED_FLOATS:
+        raise BridgeError("prepare_reduce takes float32, float16 or bfloat16")
+    if input.data_ptr() % ALIGNMENT or output.data_ptr() % ALIGNMENT:
+        raise BridgeError(f"prepare_reduce takes {ALIGNMENT}-byte aligned tensors")
+    device = _device(input, output)
+    shape = tuple(input.shape)
+    strides = tuple(input.stride())
+    rank = len(shape)
+    axis = axis + rank if axis < 0 else axis
+    if not 0 <= axis < rank:
+        raise BridgeError(f"axis {axis} out of range for rank {rank}")
+    expected_out = list(shape)
+    expected_out[axis] = 1
+    if output.dim() == rank:
+        if list(output.shape) != expected_out:
+            raise BridgeError(
+                f"output shape {tuple(output.shape)} != expected {tuple(expected_out)}"
+            )
+        out_shape = tuple(output.shape)
+        out_strides = tuple(output.stride())
+    elif output.dim() == rank - 1 and output.is_contiguous():
+        squeezed = [s for i, s in enumerate(shape) if i != axis]
+        if list(output.shape) != squeezed:
+            raise BridgeError(
+                f"output shape {tuple(output.shape)} != expected {tuple(squeezed)}"
+            )
+        out_shape = tuple(expected_out)
+        ost = list(output.stride())
+        ost.insert(axis, 1)
+        out_strides = tuple(ost)
+    else:
+        raise BridgeError(
+            "prepare_reduce expects output of input's rank with unit reduced axis "
+            "or contiguous squeezed output"
+        )
+    hid, (req_ws, ws_bytes) = _prepare_reduce_raw(
+        device,
+        input,
+        output,
+        shape,
+        strides,
+        out_shape,
+        out_strides,
+        axis,
+        candidate,
+        acc_dtype=acc_dtype,
+        workspace=workspace,
+        static_sizes=static_sizes,
+        contraction=contraction,
+        exact_division=exact_division,
+    )
+    return device, hid, req_ws, ws_bytes
+
+
+def prepare_composed_reduce(
+    semantic,
+    layout,
+    tensors,
+    candidate,
+    *,
+    scalars=(),
+    static_sizes=False,
+    contraction=True,
+    exact_division=False,
+):
+    """Prepares a composed schema-3 reduction after full runtime validation
+    and returns ``(device, handle_id)``."""
+    packed = _pack_scalars(semantic, scalars)
+    device, ptrs, spans = _validate_composed_runtime(semantic, layout, tensors, packed)
+    sem_bytes = json.dumps(semantic, sort_keys=True, separators=(",", ":")).encode()
+    lay_bytes = json.dumps(layout, sort_keys=True, separators=(",", ":")).encode()
+    cand_bytes = candidate.encode()
+    hid = _prepare_composed_reduce_raw(
+        device,
+        sem_bytes,
+        lay_bytes,
+        cand_bytes,
+        ptrs,
+        spans,
+        packed,
+        static_sizes=static_sizes,
+        contraction=contraction,
+        exact_division=exact_division,
+    )
+    return device, hid

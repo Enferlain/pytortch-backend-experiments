@@ -67,8 +67,12 @@ RAW_FFI_WORKLOADS = (
     "bridge_test_add_one",
     "bridge_reduce_launch_static",
     "bridge_reduce_launch_dynamic",
+    "bridge_reduce_launch_static_prepared",
+    "bridge_reduce_launch_dynamic_prepared",
     "bridge_composed_reduce_launch_static",
     "bridge_composed_reduce_launch_dynamic",
+    "bridge_composed_reduce_launch_static_prepared",
+    "bridge_composed_reduce_launch_dynamic_prepared",
 )
 
 
@@ -322,7 +326,15 @@ def _measure_raw_ffi(torch, device, *, rounds, launches, cuda_profiler=False):
         torch.float32,
         has_epilogue=False,
     )
-    cand_red = info_red["cubek_selected"].encode()
+    cand_red_name = info_red["cubek_selected"]
+    cand_red_entry = next(
+        c for c in info_red["candidates"] if c["name"] == cand_red_name
+    )
+    if cand_red_entry.get("requires_workspace"):
+        raise RuntimeError(
+            f"raw_ffi benchmark expected workspace-free candidate, got {cand_red_name!r}"
+        )
+    cand_red = cand_red_name.encode()
     in_b = x.numel() * 4
     out1d_ptr = out1d.data_ptr()
     out1d_b = out1d.numel() * 4
@@ -403,26 +415,137 @@ def _measure_raw_ffi(torch, device, *, rounds, launches, cuda_profiler=False):
         if rc:
             raise RuntimeError(lib.bridge_last_error().decode())
 
-    cases = [
-        ("aten_add_out", lambda: torch.add(x, y, out=out2d)),
-        ("stage5_launch_add", raw_stage5),
-        ("bridge_test_add_one", raw_add_one),
-        ("bridge_reduce_launch_static", lambda: raw_reduce(1)),
-        ("bridge_reduce_launch_dynamic", lambda: raw_reduce(0)),
-        ("bridge_composed_reduce_launch_static", lambda: raw_composed(1)),
-        ("bridge_composed_reduce_launch_dynamic", lambda: raw_composed(0)),
-    ]
-    out = {}
-    for name, fn in cases:
-        out[name] = _time_rounds(
-            torch,
-            device,
-            fn,
-            rounds=rounds,
-            launches=launches,
-            nvtx_name=f"raw_ffi:{name}" if cuda_profiler else None,
+    # 6. Prepared FFI handles (reduce static/dynamic + composed static/dynamic)
+    red_ptrs = (C.c_uint64 * 2)(x.data_ptr(), out1d.data_ptr())
+    red_spans = (C.c_uint64 * 2)(x.numel() * 4, out1d.numel() * 4)
+    prep_handles = []
+
+    def _prep_reduce_handle(static_flag):
+        hid = C.c_uint64(0)
+        rc = lib.bridge_prepare_reduce(
+            dev_idx,
+            stream,
+            x_ptr,
+            in_b,
+            out1d_ptr,
+            out1d_b,
+            in_s,
+            in_st,
+            out_s,
+            out_st,
+            2,
+            1,
+            dt,
+            dt,
+            dt,
+            cand_red,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            static_flag,
+            1,
+            0,
+            C.byref(hid),
         )
-    return out
+        if rc:
+            raise RuntimeError(lib.bridge_last_error().decode())
+        prep_handles.append(int(hid.value))
+        return int(hid.value)
+
+    def _prep_composed_handle(static_flag):
+        hid = C.c_uint64(0)
+        rc = lib.bridge_prepare_composed_reduce(
+            dev_idx,
+            stream,
+            sem_bytes,
+            lay_bytes,
+            ln_ptrs,
+            ln_spans,
+            n_buf,
+            null_scalars,
+            0,
+            cand_bytes,
+            static_flag,
+            1,
+            0,
+            C.byref(hid),
+        )
+        if rc:
+            raise RuntimeError(lib.bridge_last_error().decode())
+        prep_handles.append(int(hid.value))
+        return int(hid.value)
+
+    def _make_raw_prepared(hid, ptrs_arr, spans_arr, n_count):
+        def _call():
+            rc = lib.bridge_launch_prepared(
+                dev_idx,
+                stream,
+                hid,
+                ptrs_arr,
+                spans_arr,
+                n_count,
+                null_scalars,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            )
+            if rc:
+                raise RuntimeError(lib.bridge_last_error().decode())
+
+        return _call
+
+    try:
+        hid_red_s = _prep_reduce_handle(1)
+        hid_red_d = _prep_reduce_handle(0)
+        hid_comp_s = _prep_composed_handle(1)
+        hid_comp_d = _prep_composed_handle(0)
+
+        cases = [
+            ("aten_add_out", lambda: torch.add(x, y, out=out2d)),
+            ("stage5_launch_add", raw_stage5),
+            ("bridge_test_add_one", raw_add_one),
+            ("bridge_reduce_launch_static", lambda: raw_reduce(1)),
+            ("bridge_reduce_launch_dynamic", lambda: raw_reduce(0)),
+            (
+                "bridge_reduce_launch_static_prepared",
+                _make_raw_prepared(hid_red_s, red_ptrs, red_spans, 2),
+            ),
+            (
+                "bridge_reduce_launch_dynamic_prepared",
+                _make_raw_prepared(hid_red_d, red_ptrs, red_spans, 2),
+            ),
+            ("bridge_composed_reduce_launch_static", lambda: raw_composed(1)),
+            ("bridge_composed_reduce_launch_dynamic", lambda: raw_composed(0)),
+            (
+                "bridge_composed_reduce_launch_static_prepared",
+                _make_raw_prepared(hid_comp_s, ln_ptrs, ln_spans, n_buf),
+            ),
+            (
+                "bridge_composed_reduce_launch_dynamic_prepared",
+                _make_raw_prepared(hid_comp_d, ln_ptrs, ln_spans, n_buf),
+            ),
+        ]
+        out = {}
+        for name, fn in cases:
+            out[name] = _time_rounds(
+                torch,
+                device,
+                fn,
+                rounds=rounds,
+                launches=launches,
+                nvtx_name=f"raw_ffi:{name}" if cuda_profiler else None,
+            )
+        return out
+    finally:
+        for hid in prep_handles:
+            bridge.release_prepared(dev_idx, hid)
 
 
 def _ordered_ln_tensors(semantic, x, w, b, out_y, out_m, out_r):
@@ -994,8 +1117,9 @@ def _profile_unseen_dynamic(torch, device, *, unseen_count):
         "ck_composed_operand": [],
         "ck_validate_domain": [],
         "ck_json_dumps_layout": [],
-        "ck_bridge_candidates_ffi": [],
+        "ck_bridge_select_ffi": [],
         "ck_qualification": [],
+        "ck_prepare_ffi": [],
         "ck_launch_ffi": [],
         "ck_total": [],
         "ak_plus_ck_total": [],
@@ -1047,13 +1171,17 @@ def _profile_unseen_dynamic(torch, device, *, unseen_count):
         phases["ck_json_dumps_layout"].append((t1 - t0) / 1000.0)
 
         t0 = time.perf_counter_ns()
-        info = bridge._composed_reduce_candidates_cached(
-            dev_idx, ck._sem_json, lay_json, packed
+        selected_cname = bridge._composed_reduce_select_cached(
+            dev_idx,
+            ck._sem_json,
+            lay_json,
+            packed,
+            sem_bytes=ck._sem_bytes,
+            lay_bytes=lay_bytes,
         )
         t1 = time.perf_counter_ns()
-        phases["ck_bridge_candidates_ffi"].append((t1 - t0) / 1000.0)
+        phases["ck_bridge_select_ffi"].append((t1 - t0) / 1000.0)
 
-        selected_cname = info["cubek_selected"]
         t0 = time.perf_counter_ns()
         qual = legality.cubek_qualification_reason(
             PhysicalCandidate(COMPOSED_REDUCE, candidate=selected_cname),
@@ -1067,18 +1195,32 @@ def _profile_unseen_dynamic(torch, device, *, unseen_count):
 
         cand_bytes = selected_cname.encode()
         t0 = time.perf_counter_ns()
-        bridge._composed_reduce_launch_validated(
+        hid = bridge._prepare_composed_reduce_raw(
             dev_idx,
             ck._sem_bytes,
             lay_bytes,
             cand_bytes,
-            ts,
             ptrs,
             span_bytes,
             packed,
             **ck._options,
         )
         t1 = time.perf_counter_ns()
+        phases["ck_prepare_ffi"].append((t1 - t0) / 1000.0)
+
+        t0 = time.perf_counter_ns()
+        ok = bridge._launch_prepared_raw(
+            dev_idx,
+            hid,
+            ts,
+            ptrs,
+            span_bytes,
+            packed_scalars=packed,
+        )
+        if not ok:
+            raise RuntimeError("unseen profile prepared handle stale")
+        t1 = time.perf_counter_ns()
+        bridge.release_prepared(dev_idx, hid)
         phases["ck_launch_ffi"].append((t1 - t0) / 1000.0)
         phases["ck_total"].append((t1 - t_ck0) / 1000.0)
         phases["ak_plus_ck_total"].append((t1 - t_ak0) / 1000.0)
@@ -1143,6 +1285,115 @@ def _profile_unseen_dynamic(torch, device, *, unseen_count):
         s = _summary(vals)
         s["mean_us"] = round(statistics.mean(vals), 3)
         out[name] = s
+    return out
+
+
+def _measure_triton_raw(torch, device, *, rounds, launches):
+    """Measures matched direct Triton kernel launch latency (bypassing Dynamo
+    and Inductor's Python call wrapper) on the exact same 64x4096 FP32 shapes."""
+    import triton
+    import triton.language as tl
+
+    stream = torch.cuda.current_stream(device).cuda_stream
+    x = torch.randn((64, 4096), device=device, dtype=torch.float32)
+    y = torch.randn((64, 4096), device=device, dtype=torch.float32)
+    out2d = torch.empty_like(x)
+    out1d = torch.empty((64,), device=device, dtype=torch.float32)
+    w = torch.randn((4096,), device=device, dtype=torch.float32)
+    b = torch.randn((4096,), device=device, dtype=torch.float32)
+    out_m = torch.empty((64,), device=device, dtype=torch.float32)
+    out_r = torch.empty((64,), device=device, dtype=torch.float32)
+
+    @triton.jit
+    def _triton_add(x_ptr, y_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):
+        pid = tl.program_id(0)
+        offs = pid * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n_elements
+        tl.store(
+            out_ptr + offs,
+            tl.load(x_ptr + offs, mask=mask) + tl.load(y_ptr + offs, mask=mask),
+            mask=mask,
+        )
+
+    @triton.jit
+    def _triton_row_sum(x_ptr, out_ptr, BLOCK: tl.constexpr):
+        pid = tl.program_id(0)
+        offs = tl.arange(0, BLOCK)
+        vals = tl.load(x_ptr + pid * BLOCK + offs)
+        tl.store(out_ptr + pid, tl.sum(vals, axis=0))
+
+    @triton.jit
+    def _triton_ln(x_ptr, w_ptr, b_ptr, y_ptr, m_ptr, r_ptr, BLOCK: tl.constexpr):
+        pid = tl.program_id(0)
+        offs = tl.arange(0, BLOCK)
+        xv = tl.load(x_ptr + pid * BLOCK + offs)
+        mean = tl.sum(xv, axis=0) / BLOCK
+        diff = xv - mean
+        var = tl.sum(diff * diff, axis=0) / BLOCK
+        rstd = tl.rsqrt(var + 1e-5)
+        wv = tl.load(w_ptr + offs)
+        bv = tl.load(b_ptr + offs)
+        tl.store(m_ptr + pid, mean)
+        tl.store(r_ptr + pid, rstd)
+        tl.store(y_ptr + pid * BLOCK + offs, diff * rstd * wv + bv)
+
+    n = x.numel()
+    add_grid = (triton.cdiv(n, 1024),)
+    row_grid = (64,)
+
+    # Compile and warm up to capture compiled Triton launcher handles directly.
+    add_compiled = _triton_add[add_grid](x, y, out2d, n, BLOCK=1024)
+    sum_compiled = _triton_row_sum[row_grid](x, out1d, BLOCK=4096)
+    ln_compiled = _triton_ln[row_grid](x, w, b, out2d, out_m, out_r, BLOCK=4096)
+    torch.cuda.synchronize(device)
+
+    cases = [
+        ("aten_add_out", lambda: torch.add(x, y, out=out2d)),
+        ("triton_jit_add", lambda: _triton_add[add_grid](x, y, out2d, n, BLOCK=1024)),
+        ("triton_jit_row_sum", lambda: _triton_row_sum[row_grid](x, out1d, BLOCK=4096)),
+        (
+            "triton_jit_ln",
+            lambda: _triton_ln[row_grid](x, w, b, out2d, out_m, out_r, BLOCK=4096),
+        ),
+    ]
+
+    # Also time Triton 3.x's lowest-level compiled C launcher (`CompiledKernel.run`),
+    # bypassing Python `@triton.jit` argument specialization and cache lookup.
+    def _triton_c_launcher(ck, gx, *kargs):
+        ck._init_handles()
+        run_fn = ck.run
+        fn_handle = ck.function
+        packed_meta = ck.packed_metadata
+        return lambda: run_fn(
+            gx, 1, 1, stream, fn_handle, packed_meta, None, None, None, *kargs
+        )
+
+    if hasattr(add_compiled, "run") and hasattr(add_compiled, "packed_metadata"):
+        cases.append(
+            (
+                "triton_compiled_add",
+                _triton_c_launcher(add_compiled, add_grid[0], x, y, out2d, n),
+            )
+        )
+    if hasattr(sum_compiled, "run") and hasattr(sum_compiled, "packed_metadata"):
+        cases.append(
+            (
+                "triton_compiled_row_sum",
+                _triton_c_launcher(sum_compiled, 64, x, out1d),
+            )
+        )
+    if hasattr(ln_compiled, "run") and hasattr(ln_compiled, "packed_metadata"):
+        cases.append(
+            (
+                "triton_compiled_ln",
+                _triton_c_launcher(ln_compiled, 64, x, w, b, out2d, out_m, out_r),
+            )
+        )
+    out = {}
+    for name, fn in cases:
+        fn()
+        torch.cuda.synchronize(device)
+        out[name] = _time_rounds(torch, device, fn, rounds=rounds, launches=launches)
     return out
 
 
@@ -1369,6 +1620,12 @@ def main(argv=None):
                     unseen_count=args.unseen_count,
                 )
         else:
+            result["layers"]["raw_ffi"] = _measure_triton_raw(
+                torch,
+                device,
+                rounds=args.rounds,
+                launches=args.launches,
+            )
             e2e_res, cprof = _measure_e2e(
                 torch,
                 device,

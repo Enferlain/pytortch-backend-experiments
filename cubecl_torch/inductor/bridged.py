@@ -25,6 +25,16 @@ from cubecl_torch.runtime import bridge, validation
 from cubecl_torch.runtime.launch import LaunchContractError
 
 MAX_BRIDGED_CACHE = 256
+_NARROW_MAX_BYTES = 1 << 32
+
+
+def _ptr_align_tuple(ptrs):
+    """Complete 5-class pointer alignment tuple ({1, 2, 4, 8, 16} per tensor)."""
+    return tuple(16 if not p else (lsb if (lsb := p & -p) < 16 else 16) for p in ptrs)
+
+
+def _narrow_mask(span_bytes):
+    return tuple(b <= _NARROW_MAX_BYTES for b in span_bytes)
 
 
 class BridgedKernel:
@@ -76,6 +86,9 @@ class BridgedKernel:
         self.artifact = SimpleNamespace(entry=None, repeatable=True)
         self._entries = {}
         self._prepared = None
+        self._prepared_handles = bridge._PreparedHandleCache(
+            self._device_index, MAX_BRIDGED_CACHE
+        )
         self._lock = threading.RLock()
         self._launch_counter = validation.ShardedCounter()
 
@@ -154,19 +167,72 @@ class BridgedKernel:
                 raise bridge.BridgeError(
                     f"no qualified non-atomic CubeK candidate for ({rows}, {cols})"
                 )
-            bridge.sum_rows_unchecked(
-                tensors[self._input],
-                tensors[self._output],
+            inp = tensors[self._input]
+            out = tensors[self._output]
+            in_ptr = ptrs[self._input]
+            out_ptr = ptrs[self._output]
+            in_bytes = rows * cols * inp.element_size()
+            out_bytes = rows * out.element_size()
+            prep_key = (
                 rows,
                 cols,
+                inp.dtype,
+                out.dtype,
                 cname,
-                _device=self._device_index,
-                _in_ptr=ptrs[self._input],
-                _out_ptr=ptrs[self._output],
-                _cand_bytes=cand_bytes,
-                record_stream=record_stream,
+                in_bytes <= _NARROW_MAX_BYTES,
+                out_bytes <= _NARROW_MAX_BYTES,
+            )
+            launch_tensors = (inp, out)
+            launch_ptrs = (in_ptr, out_ptr)
+            launch_spans = (in_bytes, out_bytes)
+            cached = self._prepared_handles.get(prep_key)
+            if cached is not None:
+                hid, (req_ws, ws_bytes) = cached
+                if bridge._launch_prepared_raw(
+                    self._device_index,
+                    hid,
+                    launch_tensors,
+                    launch_ptrs,
+                    launch_spans,
+                    req_ws=req_ws,
+                    ws_bytes=ws_bytes,
+                    record_stream=record_stream,
+                ):
+                    return rows
+                # Pre-enqueue STALE_HANDLE_ERROR only: invalidate and retry once.
+                self._prepared_handles.invalidate(prep_key, hid)
+            hid, ws_meta = bridge._prepare_reduce_raw(
+                self._device_index,
+                inp,
+                out,
+                (rows, cols),
+                (cols, 1),
+                (rows, 1),
+                (1, 1),
+                1,
+                cname,
+                input_bytes=in_bytes,
+                output_bytes=out_bytes,
+                in_ptr=in_ptr,
+                out_ptr=out_ptr,
+                cand_bytes=cand_bytes,
                 **self._options,
             )
+            hid, (req_ws, ws_bytes) = self._prepared_handles.put(prep_key, hid, ws_meta)
+            if not bridge._launch_prepared_raw(
+                self._device_index,
+                hid,
+                launch_tensors,
+                launch_ptrs,
+                launch_spans,
+                req_ws=req_ws,
+                ws_bytes=ws_bytes,
+                record_stream=record_stream,
+            ):
+                self._prepared_handles.invalidate(prep_key, hid)
+                raise bridge.BridgeError(
+                    "prepared reduce handle evicted immediately before launch"
+                )
         return rows
 
     def _launch(self, scalars, tensors):
@@ -365,6 +431,9 @@ class FusedKernel(BridgedKernel):
         self.artifact = SimpleNamespace(entry=None, repeatable=True)
         self._entries = {}
         self._prepared = None
+        self._prepared_handles = bridge._PreparedHandleCache(
+            self._device_index, MAX_BRIDGED_CACHE
+        )
         self._lock = threading.RLock()
         self._launch_counter = validation.ShardedCounter()
 
@@ -377,20 +446,49 @@ class FusedKernel(BridgedKernel):
             else evaluate(self._outer, packed)
         )
         if rows:
-            bridge._fused_reduce_validated(
+            prep_key = _narrow_mask(span_bytes)
+            cached = self._prepared_handles.get(prep_key)
+            if cached is not None:
+                hid, (req_ws, ws_bytes) = cached
+                if bridge._launch_prepared_raw(
+                    self._device_index,
+                    hid,
+                    tensors,
+                    ptrs,
+                    span_bytes,
+                    req_ws=req_ws,
+                    ws_bytes=ws_bytes,
+                    record_stream=record_stream,
+                ):
+                    return rows
+                self._prepared_handles.invalidate(prep_key, hid)
+            hid, ws_meta = bridge._prepare_fused_reduce_raw(
                 self._device_index,
                 self._sem_json,
                 self._lay_json,
                 self._sem_bytes,
                 self._lay_bytes,
                 self._cand_bytes,
-                tensors,
                 ptrs,
                 span_bytes,
                 self._candidate,
-                record_stream=record_stream,
                 **self._numerics,
             )
+            hid, (req_ws, ws_bytes) = self._prepared_handles.put(prep_key, hid, ws_meta)
+            if not bridge._launch_prepared_raw(
+                self._device_index,
+                hid,
+                tensors,
+                ptrs,
+                span_bytes,
+                req_ws=req_ws,
+                ws_bytes=ws_bytes,
+                record_stream=record_stream,
+            ):
+                self._prepared_handles.invalidate(prep_key, hid)
+                raise bridge.BridgeError(
+                    "prepared fused reduce handle evicted immediately before launch"
+                )
         return rows
 
     def _check_validated(self, packed, tensors, ptrs):
@@ -493,16 +591,21 @@ class ComposedKernel(BridgedKernel):
         self._dynamic_layouts_order = deque()
         self._dynamic_layouts_snap = {}
         self._prepared = None
+        self._prepared_handles = bridge._PreparedHandleCache(
+            self._device_index, MAX_BRIDGED_CACHE
+        )
         self._lock = threading.RLock()
         self._launch_counter = validation.ShardedCounter()
 
-    def _resolve_candidate_fast(self, device, resolved_layout, lay_json, packed):
+    def _resolve_candidate_fast(
+        self, device, resolved_layout, lay_json, packed, *, lay_bytes=None
+    ):
         """Resolves a concrete qualified CubeK candidate for ``CUBEK_RULE`` launches.
 
         Static plans with a concrete opaque candidate name return it directly.
-        Dynamic ``CUBEK_RULE`` launches query ``bridge._composed_reduce_candidates_cached``
-        for the actual runtime geometry (bounded FIFO cap 256 with immutable
-        snapshot reads) and verify applicability, non-atomic policy, and
+        Dynamic ``CUBEK_RULE`` launches query CubeK's own ``select_by_rule`` +
+        ``try_prepare_problem`` via ``bridge._composed_reduce_select_cached``
+        (bounded FIFO cap 256 with immutable snapshot reads) and verify
         ``cubek_qualification_reason`` so dynamic rule resolution can never
         execute an unqualified realization.
         """
@@ -517,25 +620,14 @@ class ComposedKernel(BridgedKernel):
         )
         cached = self._resolved_snap.get(key)
         if cached is None:
-            info = bridge._composed_reduce_candidates_cached(
-                device, self._sem_json, lay_json, packed
+            cname = bridge._composed_reduce_select_cached(
+                device,
+                self._sem_json,
+                lay_json,
+                packed,
+                sem_bytes=self._sem_bytes,
+                lay_bytes=lay_bytes,
             )
-            cname = info.get("cubek_selected")
-            entry = (
-                next((c for c in info["candidates"] if c["name"] == cname), None)
-                if cname is not None
-                else None
-            )
-            entry_ok = (
-                entry is not None
-                and bool(entry.get("applicable"))
-                and not bool(entry.get("is_atomic"))
-            )
-            if not entry_ok:
-                raise bridge.BridgeError(
-                    f"no applicable non-atomic composed CubeK candidate for {resolved_layout} "
-                    f"(selected={cname!r})"
-                )
             qual_why = legality.cubek_qualification_reason(
                 PhysicalCandidate(COMPOSED_REDUCE, candidate=cname),
                 self._semantic,
@@ -585,9 +677,26 @@ class ComposedKernel(BridgedKernel):
     def _launch_validated(
         self, packed, tensors, ptrs, span_bytes, *, record_stream=None
     ):
+        align_key = _ptr_align_tuple(ptrs)
+        narrow_key = _narrow_mask(span_bytes)
         if self._static_layout is not None:
             rows = self._static_rows
             if rows:
+                prep_key = (align_key, narrow_key)
+                cached = self._prepared_handles.get(prep_key)
+                if cached is not None:
+                    hid, _ = cached
+                    if bridge._launch_prepared_raw(
+                        self._device_index,
+                        hid,
+                        tensors,
+                        ptrs,
+                        span_bytes,
+                        packed_scalars=packed,
+                        record_stream=record_stream,
+                    ):
+                        return rows
+                    self._prepared_handles.invalidate(prep_key, hid)
                 if self._candidate != CUBEK_RULE:
                     cand_bytes = self._cand_bytes
                 else:
@@ -596,22 +705,51 @@ class ComposedKernel(BridgedKernel):
                         self._static_layout,
                         self._static_lay_json,
                         packed,
+                        lay_bytes=self._static_lay_bytes,
                     )
-                bridge._composed_reduce_launch_validated(
+                hid = bridge._prepare_composed_reduce_raw(
                     self._device_index,
                     self._sem_bytes,
                     self._static_lay_bytes,
                     cand_bytes,
-                    tensors,
                     ptrs,
                     span_bytes,
                     packed,
-                    record_stream=record_stream,
                     **self._options,
                 )
+                hid, _ = self._prepared_handles.put(prep_key, hid, rows)
+                if not bridge._launch_prepared_raw(
+                    self._device_index,
+                    hid,
+                    tensors,
+                    ptrs,
+                    span_bytes,
+                    packed_scalars=packed,
+                    record_stream=record_stream,
+                ):
+                    self._prepared_handles.invalidate(prep_key, hid)
+                    raise bridge.BridgeError(
+                        "prepared composed handle evicted immediately before launch"
+                    )
             return rows
 
         geom_key = tuple(packed[i] for i in self._geom_slots)
+        prep_key = (geom_key, align_key, narrow_key)
+        cached_prep = self._prepared_handles.get(prep_key)
+        if cached_prep is not None:
+            hid, rows = cached_prep
+            if bridge._launch_prepared_raw(
+                self._device_index,
+                hid,
+                tensors,
+                ptrs,
+                span_bytes,
+                packed_scalars=packed,
+                record_stream=record_stream,
+            ):
+                return rows
+            self._prepared_handles.invalidate(prep_key, hid)
+
         cached = self._dynamic_layouts_snap.get(geom_key)
         if cached is not None:
             lay_bytes, rows, cand_bytes = cached
@@ -634,7 +772,11 @@ class ComposedKernel(BridgedKernel):
             )
             lay_bytes = lay_json.encode()
             _, cand_bytes = self._resolve_candidate_fast(
-                self._device_index, resolved_layout, lay_json, packed
+                self._device_index,
+                resolved_layout,
+                lay_json,
+                packed,
+                lay_bytes=lay_bytes,
             )
             cached = (lay_bytes, rows, cand_bytes)
             with self._lock:
@@ -648,18 +790,30 @@ class ComposedKernel(BridgedKernel):
                     self._dynamic_layouts[geom_key] = cached
                     self._dynamic_layouts_order.append(geom_key)
                     self._dynamic_layouts_snap = dict(self._dynamic_layouts)
-        bridge._composed_reduce_launch_validated(
+        hid = bridge._prepare_composed_reduce_raw(
             self._device_index,
             self._sem_bytes,
             lay_bytes,
             cand_bytes,
-            tensors,
             ptrs,
             span_bytes,
             packed,
-            record_stream=record_stream,
             **self._options,
         )
+        hid, _ = self._prepared_handles.put(prep_key, hid, rows)
+        if not bridge._launch_prepared_raw(
+            self._device_index,
+            hid,
+            tensors,
+            ptrs,
+            span_bytes,
+            packed_scalars=packed,
+            record_stream=record_stream,
+        ):
+            self._prepared_handles.invalidate(prep_key, hid)
+            raise bridge.BridgeError(
+                "prepared composed handle evicted immediately before launch"
+            )
         return rows
 
 

@@ -8,16 +8,19 @@
 
 use crate::fusion::{
     CoordMapping, RecordedBuffer, RecordedReadOperand, RecordedWriteDestination,
-    RecordedWriteOperand,
+    RecordedWriteOperand, ReplayReadSpec, ReplayWriteSpec,
 };
 use cubecl::ir::ElemType;
 use cubecl::prelude::*;
 use cubecl::tile::Geometry;
 use cubecl_stage0::replay;
 use cubek_reduce::ReduceOperation;
-use cubek_reduce::kernels::{ReduceCandidate, ReduceElements, ReduceTensors, ReduceWorkspace};
+use cubek_reduce::kernels::{
+    PreparedReduceUnboundLaunch, ReduceCandidate, ReduceElements, ReduceTensors, ReduceWorkspace,
+};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 type Error = Box<dyn std::error::Error>;
 
@@ -397,9 +400,9 @@ pub fn launch(
                     read_mapping,
                 )
             },
-            move |unbound| RecordedWriteOperand {
+            move |unbound| RecordedWriteOperand::Unbound {
                 buffers: epilogue_args,
-                unbound,
+                unbound: Box::new(unbound),
                 ops_json: epilogue_ops,
                 input_id: reduction_id,
                 buffer_slots: epilogue_slots,
@@ -408,4 +411,256 @@ pub fn launch(
             },
         )
         .map_err(|e| format!("{e}"))
+}
+
+/// Reusable prepared fused reduction freezing the complete `RecordedReadOperand`
+/// and `RecordedWriteDestination` compilation ABI (active buffer slots, aliasing
+/// positions, dtypes, replay specs, and tile shapes/strides).
+pub struct PreparedFusedReduce {
+    launcher: PreparedReduceUnboundLaunch<RecordedReadOperand, RecordedWriteDestination>,
+    declared_elems: Vec<ElemType>,
+    min_buffer_lens: Vec<usize>,
+    prologue_buffers: Vec<usize>,
+    /// `(descriptor_buf_idx, writable, prologue_alias_pos)` in epilogue order.
+    epilogue_buffers: Vec<(usize, bool, Option<usize>)>,
+    read_spec: Arc<ReplayReadSpec>,
+    write_spec: Arc<ReplayWriteSpec>,
+    read_shape_u32: Vec<u32>,
+    read_strides_u32: Vec<u32>,
+    write_shape_u32: Vec<u32>,
+    write_strides_u32: Vec<u32>,
+}
+
+impl PreparedFusedReduce {
+    pub fn requires_workspace(&self) -> bool {
+        self.launcher.requires_workspace()
+    }
+
+    pub fn declared_elems(&self) -> &[ElemType] {
+        &self.declared_elems
+    }
+
+    /// Launches this prepared fused reduction against fresh runtime `buffers`
+    /// (descriptor-ordered `(handle, elem, len)` tuples) and optional `workspace`.
+    pub fn launch(
+        &self,
+        client: &Client,
+        buffers: &[(cubecl::server::Handle, ElemType, usize)],
+        workspace: Option<&ReduceWorkspace>,
+    ) -> Result<(), String> {
+        if buffers.len() != self.declared_elems.len() {
+            return Err(format!(
+                "prepared fused reduce: got {} buffers for {} declared",
+                buffers.len(),
+                self.declared_elems.len()
+            ));
+        }
+        for (i, (((_, elem, len), expected), &min_len)) in buffers
+            .iter()
+            .zip(&self.declared_elems)
+            .zip(&self.min_buffer_lens)
+            .enumerate()
+        {
+            if elem != expected {
+                return Err(format!(
+                    "prepared fused reduce: buffer {i} element {elem:?} != prepared {expected:?}"
+                ));
+            }
+            if *len < min_len {
+                return Err(format!(
+                    "prepared fused reduce: buffer {i} length {len} < prepared minimum {min_len}"
+                ));
+            }
+        }
+        let mut prologue_args = SequenceArg::<RecordedBuffer>::new();
+        for &desc_idx in &self.prologue_buffers {
+            let (handle, elem, len) = &buffers[desc_idx];
+            // SAFETY: caller guarantees `handle` covers `*len` elements of `*elem`.
+            let arg = unsafe { BufferArg::from_raw_parts(handle.clone(), *len) };
+            prologue_args.push((arg, *elem, false));
+        }
+        let mut epilogue_args = SequenceArg::<RecordedBuffer>::new();
+        for &(desc_idx, writable, alias_pos) in &self.epilogue_buffers {
+            let (handle, elem, len) = &buffers[desc_idx];
+            let arg = match alias_pos {
+                Some(input_pos) => BufferArg::alias(input_pos, *len),
+                // SAFETY: caller guarantees `handle` covers `*len` elements of `*elem`.
+                None => unsafe { BufferArg::from_raw_parts(handle.clone(), *len) },
+            };
+            epilogue_args.push((arg, *elem, writable));
+        }
+        let input_arg = RecordedReadOperand::arg_prepared(
+            prologue_args,
+            &self.read_shape_u32,
+            &self.read_strides_u32,
+            Arc::clone(&self.read_spec),
+        );
+        let output_arg = RecordedWriteOperand::Prepared {
+            buffers: epilogue_args,
+            shape: self.write_shape_u32.iter().copied().collect(),
+            strides: self.write_strides_u32.iter().copied().collect(),
+            rank: self.write_shape_u32.len(),
+            replay: Arc::clone(&self.write_spec),
+        };
+        // SAFETY: `input_arg` and `output_arg` reconstruct the exact frozen
+        // `ReplayReadSpec`, `ReplayWriteSpec`, buffer sequence lengths, element
+        // types, and alias positions that `self.launcher` was prepared with.
+        unsafe {
+            self.launcher
+                .launch(client, input_arg, output_arg, workspace)
+        }
+        .map_err(|e| format!("{e}"))
+    }
+}
+
+/// Prepares a reusable [`PreparedFusedReduce`] for `body` over initial
+/// `buffers` and optional `workspace`.
+pub fn prepare(
+    client: &Client,
+    candidate: &ReduceCandidate,
+    body: &FusedBody,
+    elements: ReduceElements,
+    declared_elems: Vec<ElemType>,
+    buffers: &[(cubecl::server::Handle, ElemType, usize)],
+    workspace: Option<ReduceWorkspace>,
+) -> Result<PreparedFusedReduce, String> {
+    let mut tensors = ReduceTensors::unbound_io(
+        client,
+        body.input_geometry(),
+        body.output_geometry(),
+        body.axis(),
+        ReduceOperation::Sum,
+        elements,
+    );
+    if let Some(ws) = workspace {
+        tensors = tensors.with_workspace(ws);
+    }
+
+    let mut prologue_args = SequenceArg::<RecordedBuffer>::new();
+    let mut prologue_pos: HashMap<usize, usize> = HashMap::new();
+    for (local_i, &desc_idx) in body.prologue_buffers.iter().enumerate() {
+        let (handle, elem, len) = &buffers[desc_idx];
+        // SAFETY: caller guarantees `handle` covers `*len` elements of `*elem`.
+        let arg = unsafe { BufferArg::from_raw_parts(handle.clone(), *len) };
+        prologue_args.push((arg, *elem, false));
+        prologue_pos.insert(desc_idx, local_i);
+    }
+
+    let mut epilogue_args = SequenceArg::<RecordedBuffer>::new();
+    let mut epilogue_slots = Vec::with_capacity(body.epilogue_buffers.len());
+    let mut epilogue_meta = Vec::with_capacity(body.epilogue_buffers.len());
+    for &(desc_idx, writable) in &body.epilogue_buffers {
+        let (handle, elem, len) = &buffers[desc_idx];
+        let alias_pos = prologue_pos.get(&desc_idx).copied();
+        let arg = match alias_pos {
+            Some(input_pos) => BufferArg::alias(input_pos, *len),
+            // SAFETY: caller guarantees `handle` covers `*len` elements of `*elem`.
+            None => unsafe { BufferArg::from_raw_parts(handle.clone(), *len) },
+        };
+        epilogue_args.push((arg, *elem, writable));
+        epilogue_slots.push(desc_idx);
+        epilogue_meta.push((desc_idx, writable, alias_pos));
+    }
+
+    let read_mapping = body.read_mapping();
+    let write_mapping = body.write_mapping();
+    let total_buffers = body.total_buffers;
+    let prologue_ops = body.prologue.clone();
+    let epilogue_ops = body.epilogue.clone();
+    let operand_id = body.operand.clone();
+    let reduction_id = body.reduction.clone();
+    let prologue_slots = body.prologue_buffers.clone();
+
+    let mut captured_read: Option<(Arc<ReplayReadSpec>, Vec<u32>, Vec<u32>)> = None;
+    let mut captured_write: Option<(Arc<ReplayWriteSpec>, Vec<u32>, Vec<u32>)> = None;
+
+    let launcher = candidate
+        .prepare_launch_unbound_to::<RecordedReadOperand, RecordedWriteDestination>(
+            &tensors,
+            |unbound| {
+                let shape_u32: Vec<u32> = unbound
+                    .geometry
+                    .shape()
+                    .iter()
+                    .map(|&e| u32::try_from(e).expect("geometry extent fits u32"))
+                    .collect();
+                let strides_u32: Vec<u32> = unbound
+                    .geometry
+                    .strides()
+                    .iter()
+                    .map(|&s| u32::try_from(s).expect("geometry stride fits u32"))
+                    .collect();
+                let replay = Arc::new(ReplayReadSpec {
+                    ops_json: prologue_ops,
+                    result_id: operand_id,
+                    buffer_slots: prologue_slots,
+                    total_buffers,
+                    mapping: read_mapping,
+                    vector_size: unbound.vector_size,
+                    spec: unbound.spec,
+                });
+                let arg = RecordedReadOperand::arg_prepared(
+                    prologue_args,
+                    &shape_u32,
+                    &strides_u32,
+                    Arc::clone(&replay),
+                );
+                captured_read = Some((replay, shape_u32, strides_u32));
+                arg
+            },
+            |unbound| {
+                let shape_u32: Vec<u32> = unbound
+                    .geometry
+                    .shape()
+                    .iter()
+                    .map(|&e| u32::try_from(e).expect("geometry extent fits u32"))
+                    .collect();
+                let strides_u32: Vec<u32> = unbound
+                    .geometry
+                    .strides()
+                    .iter()
+                    .map(|&s| u32::try_from(s).expect("geometry stride fits u32"))
+                    .collect();
+                let replay = Arc::new(ReplayWriteSpec {
+                    ops_json: epilogue_ops,
+                    input_id: reduction_id,
+                    buffer_slots: epilogue_slots,
+                    total_buffers,
+                    mapping: write_mapping,
+                    vector_size: unbound.vector_size,
+                    spec: unbound.spec,
+                });
+                let operand = RecordedWriteOperand::Prepared {
+                    buffers: epilogue_args,
+                    shape: shape_u32.iter().copied().collect(),
+                    strides: strides_u32.iter().copied().collect(),
+                    rank: shape_u32.len(),
+                    replay: Arc::clone(&replay),
+                };
+                captured_write = Some((replay, shape_u32, strides_u32));
+                operand
+            },
+        )
+        .map_err(|e| format!("{e}"))?;
+
+    let (read_spec, read_shape_u32, read_strides_u32) =
+        captured_read.ok_or_else(|| "fused prepare did not capture read spec".to_string())?;
+    let (write_spec, write_shape_u32, write_strides_u32) =
+        captured_write.ok_or_else(|| "fused prepare did not capture write spec".to_string())?;
+
+    let min_buffer_lens: Vec<usize> = buffers.iter().map(|&(_, _, len)| len).collect();
+
+    Ok(PreparedFusedReduce {
+        launcher,
+        declared_elems,
+        min_buffer_lens,
+        prologue_buffers: body.prologue_buffers.clone(),
+        epilogue_buffers: epilogue_meta,
+        read_spec,
+        write_spec,
+        read_shape_u32,
+        read_strides_u32,
+        write_shape_u32,
+        write_strides_u32,
+    })
 }
