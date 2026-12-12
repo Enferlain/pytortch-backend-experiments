@@ -86,14 +86,22 @@ def test_prepared_welford_and_sum_rows_compile_once_and_release_on_clear():
 
     # Repeated launches with fresh tensors reuse the single prepared handle without compiling.
     compiles = []
-    bridge.set_observer(dev_idx, lambda k, _s, _b: compiles.append(k))
-    for _ in range(5):
-        x2 = torch.randn((32, 1024), device=device, dtype=torch.float32)
-        got = compiled_ln(x2, w, b)
-        torch.testing.assert_close(got, ln_fn(x2, w, b), rtol=1e-4, atol=1e-5)
-    assert len(ck._prepared_handles) == 1
-    assert bridge.prepared_count(dev_idx) == count_after_first
-    assert compiles == [], f"warm prepared launches must not recompile: {compiles}"
+
+    def observer(k, _s, _b):
+        compiles.append(k)
+
+    bridge.set_observer(dev_idx, observer)
+    try:
+        for _ in range(5):
+            x2 = torch.randn((32, 1024), device=device, dtype=torch.float32)
+            got = compiled_ln(x2, w, b)
+            torch.testing.assert_close(got, ln_fn(x2, w, b), rtol=1e-4, atol=1e-5)
+        assert len(ck._prepared_handles) == 1
+        assert bridge.prepared_count(dev_idx) == count_after_first
+        assert compiles == [], f"warm prepared launches must not recompile: {compiles}"
+    finally:
+        if observer in bridge._ADDED_OBSERVERS.get(dev_idx, ()):
+            bridge._ADDED_OBSERVERS[dev_idx].remove(observer)
 
     # Explicit clear releases handle from Rust table cleanly.
     ck._prepared_handles.clear()
@@ -273,6 +281,29 @@ def test_prepared_composed_alignment_transitions_and_abi_refusal():
             (x4.numel() * 4, out_buf.numel() * 4),
         )
     ck._prepared_handles.clear()
+
+    # Also cover 2-byte alignment transitions on float16 (16 / 8 / 4 / 2 bytes).
+    x16_h = torch.randn((16, 256), device=device, dtype=torch.float16)
+    _compiled_h, aks_h, out_h0 = _compile_capture(softmax_fn, (x16_h,))
+    torch.testing.assert_close(out_h0, softmax_fn(x16_h), rtol=1e-2, atol=1e-2)
+    ck_h = next(
+        ak.last.kernel
+        for ak in aks_h
+        if isinstance(ak.last.kernel, bridged.ComposedKernel)
+    )
+    flat_h = torch.randn((16 * 256 + 8,), device=device, dtype=torch.float16)
+    xh8 = flat_h[4 : 4 + 16 * 256].view(16, 256)
+    xh4 = flat_h[2 : 2 + 16 * 256].view(16, 256)
+    xh2 = flat_h[1 : 1 + 16 * 256].view(16, 256)
+    assert xh8.data_ptr() % 16 == 8
+    assert xh4.data_ptr() % 8 == 4
+    assert xh2.data_ptr() % 4 == 2
+    for xh in (xh8, xh4, xh2):
+        out_h = torch.empty_like(x16_h)
+        ck_h((), xh, out_h)
+        torch.testing.assert_close(out_h, softmax_fn(xh), rtol=1e-2, atol=1e-2)
+    assert len(ck_h._prepared_handles) == 4
+    ck_h._prepared_handles.clear()
 
 
 def test_prepared_dynamic_welford_realization_transitions_and_cache_bound():
@@ -508,6 +539,13 @@ def test_prepared_handle_cache_invalidation_and_fifo_bound_unit(monkeypatch):
     assert 20 in released
     assert len(cache) == 4
 
+    # put_if_absent keeps the existing live handle and releases the losing duplicate.
+    assert cache.put_if_absent("k0", 40, "new") == (30, None)
+    assert cache.get("k0") == (30, None)
+    assert 40 in released
+    assert 30 not in released
+    assert len(cache) == 4
+
 
 def test_prepared_fused_column_and_bridged_stale_retry_and_no_retry_on_error(
     monkeypatch,
@@ -611,3 +649,91 @@ def test_prepared_fused_column_and_bridged_stale_retry_and_no_retry_on_error(
         compiled_sum(x2)
     assert prepare_calls == [], "non-stale BridgeError must never re-prepare/retry"
     bk._prepared_handles.clear()
+
+
+def test_prepared_concurrent_cold_miss_same_key_free_threaded():
+    """Stress-tests 8 concurrent threads hitting the EXACT same cold prep_key
+    simultaneously under PYTHON_GIL=0 across BridgedKernel, FusedKernel, and
+    ComposedKernel. Verifies put_if_absent prevents racing threads from releasing
+    a sibling thread's live handle before launch (0 spurious BridgeErrors, 1 live
+    handle per kernel, 0 leaked handles)."""
+    device = torch.device("cuda:0")
+    dev_idx = 0
+    n_threads = 8
+    rounds = 5
+
+    # 1. BridgedKernel
+    x_sum = torch.randn((32, 1024), device=device, dtype=torch.float32)
+
+    def sum_fn(inp):
+        return inp.sum(dim=-1)
+
+    compiled_sum, sum_aks, _ = _compile_capture(sum_fn, (x_sum,))
+    bk = next(
+        ak.last.kernel
+        for ak in sum_aks
+        if type(ak.last.kernel) is bridged.BridgedKernel
+    )
+
+    # 2. FusedKernel
+    x_col = torch.randn((128, 64), device=device, dtype=torch.float32)
+
+    def col_fn(inp):
+        return (inp * inp).sum(dim=0) + 1.0
+
+    compiled_col, col_aks, _ = _compile_capture(col_fn, (x_col,))
+    fk = next(
+        ak.last.kernel
+        for ak in col_aks
+        if isinstance(ak.last.kernel, bridged.FusedKernel)
+    )
+
+    # 3. ComposedKernel
+    x_ln = torch.randn((32, 1024), device=device, dtype=torch.float32)
+    w_ln = torch.randn((1024,), device=device, dtype=torch.float32)
+    b_ln = torch.randn((1024,), device=device, dtype=torch.float32)
+
+    def ln_fn(inp, weight, bias):
+        return torch.nn.functional.layer_norm(inp, (inp.shape[-1],), weight, bias, 1e-5)
+
+    compiled_ln, ln_aks, _ = _compile_capture(ln_fn, (x_ln, w_ln, b_ln))
+    ck = next(
+        ak.last.kernel
+        for ak in ln_aks
+        if isinstance(ak.last.kernel, bridged.ComposedKernel)
+    )
+
+    cases = [
+        (bk, lambda: compiled_sum(x_sum), sum_fn(x_sum), 1e-4, 1e-4),
+        (fk, lambda: compiled_col(x_col), col_fn(x_col), 1e-4, 1e-4),
+        (
+            ck,
+            lambda: compiled_ln(x_ln, w_ln, b_ln),
+            ln_fn(x_ln, w_ln, b_ln),
+            1e-4,
+            1e-5,
+        ),
+    ]
+    for kernel, invoke, ref, rtol, atol in cases:
+        kernel._prepared_handles.clear()
+        base_count = bridge.prepared_count(dev_idx)
+        for _ in range(rounds):
+            kernel._prepared_handles.clear()
+            barrier = threading.Barrier(n_threads)
+
+            def worker(b=barrier, fn=invoke):
+                stream = torch.cuda.Stream(device=device)
+                b.wait()
+                with torch.cuda.stream(stream):
+                    out = fn()
+                stream.synchronize()
+                return out
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=n_threads) as pool:
+                outs = list(pool.map(lambda _: worker(), range(n_threads)))
+            for out in outs:
+                torch.testing.assert_close(out, ref, rtol=rtol, atol=atol)
+            assert len(kernel._prepared_handles) == 1
+            assert bridge.prepared_count(dev_idx) == base_count + 1
+        kernel._prepared_handles.clear()
+        assert bridge.prepared_count(dev_idx) == base_count

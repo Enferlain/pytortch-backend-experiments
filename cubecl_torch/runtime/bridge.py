@@ -193,6 +193,33 @@ class _PreparedHandleCache:
             release_prepared(self._device, hid)
         return entry
 
+    def put_if_absent(self, key, handle_id, meta=None):
+        """Stores ``(handle_id, meta)`` only when ``key`` is not already live.
+
+        Under free-threaded concurrent cold misses (or concurrent stale-handle
+        retries), preserving the winning live handle and releasing the losing
+        duplicate ``handle_id`` outside the lock ensures the winning thread's
+        handle is never invalidated before it enters ``bridge_launch_prepared``.
+        """
+        to_release = []
+        with self._lock:
+            existing = self._data.get(key)
+            if existing is not None:
+                if existing[0] != handle_id:
+                    to_release.append(handle_id)
+                result = existing
+            else:
+                while len(self._data) >= self._maxsize:
+                    oldest_key = next(iter(self._data))
+                    evicted = self._data.pop(oldest_key)
+                    to_release.append(evicted[0])
+                result = (handle_id, meta)
+                self._data[key] = result
+                self._snap = dict(self._data)
+        for hid in to_release:
+            release_prepared(self._device, hid)
+        return result
+
     def invalidate(self, key, stale_handle_id):
         """Removes ``key`` only if it still maps to ``stale_handle_id``."""
         with self._lock:

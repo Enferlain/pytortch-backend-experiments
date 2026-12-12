@@ -218,7 +218,9 @@ class BridgedKernel:
                 cand_bytes=cand_bytes,
                 **self._options,
             )
-            hid, (req_ws, ws_bytes) = self._prepared_handles.put(prep_key, hid, ws_meta)
+            hid, (req_ws, ws_bytes) = self._prepared_handles.put_if_absent(
+                prep_key, hid, ws_meta
+            )
             if not bridge._launch_prepared_raw(
                 self._device_index,
                 hid,
@@ -474,7 +476,9 @@ class FusedKernel(BridgedKernel):
                 self._candidate,
                 **self._numerics,
             )
-            hid, (req_ws, ws_bytes) = self._prepared_handles.put(prep_key, hid, ws_meta)
+            hid, (req_ws, ws_bytes) = self._prepared_handles.put_if_absent(
+                prep_key, hid, ws_meta
+            )
             if not bridge._launch_prepared_raw(
                 self._device_index,
                 hid,
@@ -717,7 +721,7 @@ class ComposedKernel(BridgedKernel):
                     packed,
                     **self._options,
                 )
-                hid, _ = self._prepared_handles.put(prep_key, hid, rows)
+                hid, _ = self._prepared_handles.put_if_absent(prep_key, hid, rows)
                 if not bridge._launch_prepared_raw(
                     self._device_index,
                     hid,
@@ -800,7 +804,7 @@ class ComposedKernel(BridgedKernel):
             packed,
             **self._options,
         )
-        hid, _ = self._prepared_handles.put(prep_key, hid, rows)
+        hid, _ = self._prepared_handles.put_if_absent(prep_key, hid, rows)
         if not bridge._launch_prepared_raw(
             self._device_index,
             hid,

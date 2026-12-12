@@ -1968,7 +1968,7 @@ pub unsafe extern "C" fn bridge_prepare_composed_reduce(
         let prepared = if let Some(key) = &phys_key
             && let Some(reused_launcher) = bridged.composed_physical.get(key)
         {
-            composed::PreparedComposedReduce::from_reused_launcher(
+            let prep = composed::PreparedComposedReduce::from_reused_launcher(
                 reused_launcher,
                 Arc::clone(&parsed.body.semantic),
                 program_spec,
@@ -1976,7 +1976,20 @@ pub unsafe extern "C" fn bridge_prepare_composed_reduce(
                 problem.row_count(),
                 problem.reduced_extent(),
                 is_held,
-            )
+            )?;
+            for (i, ((_, size), (elem, &min_len))) in memory
+                .iter()
+                .zip(parsed.elems.iter().zip(prep.min_buffer_lens()))
+                .enumerate()
+            {
+                let len = *size as usize / elem.size();
+                if len < min_len {
+                    return Err(format!(
+                        "prepared composed reduce: buffer {i} too small ({len} < {min_len} elements)"
+                    ));
+                }
+            }
+            prep
         } else {
             let mut prepared_out: Option<composed::PreparedComposedReduce> = None;
             bridged.call(stream, fp_cfg, &memory, |client, handles| {
@@ -2656,6 +2669,27 @@ mod prepared_tests {
         assert!(
             err_m1.contains("has_outer_rows"),
             "unexpected error: {err_m1}"
+        );
+
+        let undersized_bufs = vec![
+            (bad_bufs[0].0.clone(), ElemType::Float(FloatKind::F32), 512),
+            bad_bufs[1].clone(),
+            bad_bufs[2].clone(),
+        ];
+        let err_small = prepared
+            .launch(&client, &undersized_bufs, &[16, 16, 16], &[16, eps_bits])
+            .expect_err("undersized buffer at prepared rows must be refused");
+        assert!(
+            err_small.contains("too small"),
+            "unexpected error: {err_small}"
+        );
+
+        let err_small_dyn = prepared
+            .launch(&client, &bad_bufs, &[16, 16, 16], &[37, eps_bits])
+            .expect_err("undersized buffer at larger dynamic rows must be refused");
+        assert!(
+            err_small_dyn.contains("too small"),
+            "unexpected error: {err_small_dyn}"
         );
 
         let prepared_static = composed::prepare_with_aligns(

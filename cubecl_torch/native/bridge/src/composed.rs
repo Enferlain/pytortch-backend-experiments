@@ -1798,9 +1798,13 @@ pub struct ComposedSemantic {
     pub write_bytes_per_elem: usize,
     pub total_buffers: usize,
     pub declared_elems: Vec<ElemType>,
+    /// Per-buffer `(size, stride, offset)` index expressions for runtime minimum
+    /// element-span enforcement on direct FFI prepared launches.
+    pub buffer_spans: Vec<BufferSpanExpr>,
     pub num_scalars: usize,
     pub scalar_positive: Vec<bool>,
-    /// Sorted runtime scalar slots referenced inside any `load`/`store` index expression.
+    /// Sorted runtime scalar slots referenced inside any `load`/`store` index
+    /// expression or buffer `size`/`stride`/`offset` expression.
     pub index_scalar_slots: Vec<usize>,
     pub outer_expr: Value,
     pub reduction_extent_expr: Value,
@@ -1811,6 +1815,69 @@ pub struct ComposedSemantic {
     pub held_buffers: Vec<(usize, bool)>,
     /// Unified deduplicated buffers referenced across all active stages in Streaming mode.
     pub streaming_buffers: Vec<(usize, bool)>,
+}
+
+/// Per-buffer `(size, stride, offset)` index expressions extracted from a
+/// schema-3 descriptor for Rust-side minimum element-span verification.
+#[derive(Clone, Debug)]
+pub struct BufferSpanExpr {
+    pub has_size: bool,
+    pub size: Vec<Value>,
+    pub stride: Vec<Value>,
+    pub offset: Option<Value>,
+}
+
+fn eval_buffer_min_len(span: &BufferSpanExpr, runtime_scalars: &[i64]) -> Result<usize, String> {
+    if !span.has_size || span.size.len() != span.stride.len() {
+        return Ok(0);
+    }
+    let offset = match &span.offset {
+        Some(expr) => eval_index_expr(expr, runtime_scalars)?,
+        None => 0,
+    };
+    if offset < 0 {
+        return Err(format!(
+            "prepared composed reduce: negative buffer offset {offset}"
+        ));
+    }
+    if span.size.is_empty() {
+        return (offset as usize)
+            .checked_add(1)
+            .ok_or_else(|| "prepared composed reduce: buffer span overflow".to_string());
+    }
+    let mut last: usize = 0;
+    for (size_expr, stride_expr) in span.size.iter().zip(&span.stride) {
+        let s = eval_index_expr(size_expr, runtime_scalars)?;
+        let st = eval_index_expr(stride_expr, runtime_scalars)?;
+        if s == 0 {
+            return Ok(0);
+        }
+        if s < 0 || st < 0 {
+            return Err(format!(
+                "prepared composed reduce: negative buffer size/stride ({s}, {st})"
+            ));
+        }
+        let contrib = ((s - 1) as usize)
+            .checked_mul(st as usize)
+            .ok_or_else(|| "prepared composed reduce: buffer span overflow".to_string())?;
+        last = last
+            .checked_add(contrib)
+            .ok_or_else(|| "prepared composed reduce: buffer span overflow".to_string())?;
+    }
+    (offset as usize)
+        .checked_add(1)
+        .and_then(|v| v.checked_add(last))
+        .ok_or_else(|| "prepared composed reduce: buffer span overflow".to_string())
+}
+
+fn eval_buffer_min_lens(
+    spans: &[BufferSpanExpr],
+    runtime_scalars: &[i64],
+) -> Result<Vec<usize>, String> {
+    spans
+        .iter()
+        .map(|s| eval_buffer_min_len(s, runtime_scalars))
+        .collect()
 }
 
 /// Validated layout dimensions extracted from a layout JSON object.
@@ -1877,6 +1944,36 @@ impl ComposedSemantic {
             .map(|s| s["positive"].as_bool().unwrap_or(false))
             .collect();
         let mut index_slot_set: HashSet<usize> = HashSet::new();
+        let buffer_spans: Vec<BufferSpanExpr> = buffers
+            .iter()
+            .map(|b| {
+                let has_size = b.get("size").and_then(Value::as_array).is_some()
+                    && b.get("stride").and_then(Value::as_array).is_some();
+                let size: Vec<Value> = b
+                    .get("size")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let stride: Vec<Value> = b
+                    .get("stride")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let offset = b.get("offset").cloned();
+                for expr in size.iter().chain(&stride) {
+                    collect_index_scalar_slots(expr, num_scalars, &mut index_slot_set);
+                }
+                if let Some(expr) = &offset {
+                    collect_index_scalar_slots(expr, num_scalars, &mut index_slot_set);
+                }
+                BufferSpanExpr {
+                    has_size,
+                    size,
+                    stride,
+                    offset,
+                }
+            })
+            .collect();
         for op in ops {
             if matches!(op["op"].as_str(), Some("load" | "store")) {
                 collect_index_scalar_slots(&op["index"], num_scalars, &mut index_slot_set);
@@ -2116,6 +2213,7 @@ impl ComposedSemantic {
             write_bytes_per_elem,
             total_buffers,
             declared_elems,
+            buffer_spans,
             num_scalars,
             scalar_positive,
             index_scalar_slots,
@@ -3284,6 +3382,14 @@ pub fn launch_with_aligns(
     runtime_scalars: &[i64],
 ) -> Result<(), String> {
     body.validate_runtime_extents(runtime_scalars)?;
+    let min_buffer_lens = eval_buffer_min_lens(&body.semantic.buffer_spans, runtime_scalars)?;
+    for (i, ((_, _, len), &min_len)) in buffers.iter().zip(&min_buffer_lens).enumerate() {
+        if *len < min_len {
+            return Err(format!(
+                "prepared composed reduce: buffer {i} too small ({len} < {min_len} elements)"
+            ));
+        }
+    }
     let problem = body.problem();
 
     candidate
@@ -3325,6 +3431,9 @@ pub struct PreparedComposedReduce {
     program_spec: Arc<ProgramSpec>,
     active_buffers: Vec<(usize, ElemType, bool)>,
     required_buf_aligns: Vec<usize>,
+    /// Minimum required element span per buffer at prepared `expected_rows` /
+    /// `index_scalar_values`; re-evaluated dynamically if either changes.
+    min_buffer_lens: Vec<usize>,
     /// `(slot, prepared_value)` for runtime scalars referenced in load/store index expressions.
     index_scalar_values: Vec<(usize, i64)>,
     static_sizes: bool,
@@ -3357,7 +3466,7 @@ impl PreparedComposedReduce {
         expected_rows: usize,
         expected_reduced_extent: usize,
         is_held: bool,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let active_raw = if is_held {
             &semantic.held_buffers
         } else {
@@ -3368,23 +3477,29 @@ impl PreparedComposedReduce {
             .map(|&(desc_idx, writable)| (desc_idx, semantic.declared_elems[desc_idx], writable))
             .collect();
         let required_buf_aligns = required_buf_aligns(&semantic, &program_spec, active_raw);
+        let min_buffer_lens = eval_buffer_min_lens(&semantic.buffer_spans, runtime_scalars)?;
         let index_scalar_values: Vec<(usize, i64)> = semantic
             .index_scalar_slots
             .iter()
             .filter_map(|&slot| runtime_scalars.get(slot).map(|&v| (slot, v)))
             .collect();
-        Self {
+        Ok(Self {
             launcher,
             semantic,
             program_spec,
             active_buffers,
             required_buf_aligns,
+            min_buffer_lens,
             index_scalar_values,
             static_sizes: false,
             expected_rows,
             expected_reduced_extent,
             is_held,
-        }
+        })
+    }
+
+    pub fn min_buffer_lens(&self) -> &[usize] {
+        &self.min_buffer_lens
     }
 
     /// Launches this prepared composed reduction against fresh runtime `buffers`,
@@ -3481,6 +3596,14 @@ impl PreparedComposedReduce {
             .iter()
             .any(|&(slot, expected)| runtime_scalars[slot] != expected);
         if rows != self.expected_rows || index_scalars_changed {
+            let live_min_lens = eval_buffer_min_lens(&self.semantic.buffer_spans, runtime_scalars)?;
+            for (i, ((_, _, len), &min_len)) in buffers.iter().zip(&live_min_lens).enumerate() {
+                if *len < min_len {
+                    return Err(format!(
+                        "prepared composed reduce: buffer {i} too small ({len} < {min_len} elements)"
+                    ));
+                }
+            }
             let lane_count = self.program_spec.lane_count;
             let total_buffers = self.semantic.total_buffers;
             let reduction_slot = self.semantic.num_scalars;
@@ -3535,6 +3658,16 @@ impl PreparedComposedReduce {
                     }
                 }
             }
+        } else {
+            for (i, ((_, _, len), &min_len)) in
+                buffers.iter().zip(&self.min_buffer_lens).enumerate()
+            {
+                if *len < min_len {
+                    return Err(format!(
+                        "prepared composed reduce: buffer {i} too small ({len} < {min_len} elements)"
+                    ));
+                }
+            }
         }
 
         let mut seq = SequenceArg::<RecordedBuffer>::new();
@@ -3567,6 +3700,14 @@ pub fn prepare_with_aligns(
     static_sizes: bool,
 ) -> Result<PreparedComposedReduce, String> {
     body.validate_runtime_extents(runtime_scalars)?;
+    let min_buffer_lens = eval_buffer_min_lens(&body.semantic.buffer_spans, runtime_scalars)?;
+    for (i, ((_, _, len), &min_len)) in buffers.iter().zip(&min_buffer_lens).enumerate() {
+        if *len < min_len {
+            return Err(format!(
+                "prepared composed reduce: buffer {i} too small ({len} < {min_len} elements)"
+            ));
+        }
+    }
     let problem = body.problem();
     let expected_rows = problem.row_count();
     let expected_reduced_extent = problem.reduced_extent();
@@ -3632,6 +3773,7 @@ pub fn prepare_with_aligns(
         program_spec,
         active_buffers,
         required_buf_aligns,
+        min_buffer_lens,
         index_scalar_values,
         static_sizes,
         expected_rows,
