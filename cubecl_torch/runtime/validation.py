@@ -42,58 +42,74 @@ def _is_bool_like(val):
     return dtype is not None and str(dtype) in ("torch.bool", "bool")
 
 
-class _CounterSlot:
-    """Per-thread slot for ``ShardedCounter``; folds its count into the
-    shared retired box when the owning thread (or counter) exits."""
-
-    __slots__ = ("__weakref__", "_lock", "_retired", "value")
-
-    def __init__(self, lock, retired):
-        self._lock = lock
-        self._retired = retired
-        self.value = 0
-
-    def __del__(self):
-        v = self.value
-        if v:
-            with self._lock:
-                self._retired[0] += v
+class _ThreadToken:
+    """Empty TLS lifetime sentinel (no ``__del__``, no weakref callbacks)."""
 
 
 class ShardedCounter:
     """Lock-free hot-path monotonic counter for free-threaded CPython.
 
-    ``inc()`` touches only a thread-local slot (zero lock acquisition on
-    steady-state calls). Exited threads fold their counts into ``_retired``
-    via ``_CounterSlot.__del__`` so ephemeral threads neither lose counts
-    nor leak entries.
+    ``inc()`` mutates only a thread-owned 1-element list (zero lock acquisition
+    on steady-state calls). Exited threads are detected via plain ``weakref.ref``
+    polling under ``_lock`` with zero ``__del__`` or weakref callbacks, so
+    deadlock during GC/retirement is impossible. Resets adjust ``_offset`` under
+    ``_lock`` without ever mutating another thread's slot.
     """
 
     def __init__(self, initial=0):
         self._lock = threading.Lock()
-        self._retired = [initial]
-        self._active = weakref.WeakSet()
+        self._retired = 0
+        self._offset = initial
+        self._entries = []
         self._tls = threading.local()
 
+    def _register_thread(self):
+        token = _ThreadToken()
+        box = [0]
+        ref = weakref.ref(token)
+        entry = (token, box)
+        self._tls.entry = entry
+        with self._lock:
+            if len(self._entries) >= 64:
+                self._snapshot_raw_locked()
+            self._entries.append((ref, box))
+        return entry
+
+    def _snapshot_raw_locked(self):
+        alive = []
+        retired = self._retired
+        total = retired
+        for ref, box in self._entries:
+            # Check liveness BEFORE reading box[0]: once ref() is None, the
+            # owning thread has already torn down its TLS and will never write
+            # box[0] again, guaranteeing lossless retirement.
+            if ref() is None:
+                val = box[0]
+                retired += val
+                total += val
+            else:
+                val = box[0]
+                alive.append((ref, box))
+                total += val
+        self._retired = retired
+        self._entries = alive
+        return total
+
     def inc(self):
-        slot = getattr(self._tls, "slot", None)
-        if slot is None:
-            slot = _CounterSlot(self._lock, self._retired)
-            with self._lock:
-                self._active.add(slot)
-            self._tls.slot = slot
-        slot.value += 1
+        entry = getattr(self._tls, "entry", None)
+        if entry is None:
+            entry = self._register_thread()
+        entry[1][0] += 1
 
     @property
     def value(self):
         with self._lock:
-            return self._retired[0] + sum(s.value for s in self._active)
+            return self._snapshot_raw_locked() + self._offset
 
     def set(self, val):
         with self._lock:
-            self._retired[0] = val
-            for s in self._active:
-                s.value = 0
+            raw = self._snapshot_raw_locked()
+            self._offset = val - raw
 
 
 def pack_scalars(scalars, is_float, is_positive, *, check_domain=True):

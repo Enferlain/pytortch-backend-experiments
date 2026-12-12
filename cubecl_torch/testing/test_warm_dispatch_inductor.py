@@ -1005,23 +1005,136 @@ def test_sharded_counter_folds_exited_threads_without_leak():
     import threading
 
     counter = validation.ShardedCounter()
-    threads = 16
-    per_thread = 50
+    # Spawn > 64 ephemeral threads to exercise auto-pruning in _register_thread
+    # as well as lossless retirement on value read.
+    threads = 80
+    per_thread = 25
 
     def work():
         for _ in range(per_thread):
             counter.inc()
 
-    pool = [threading.Thread(target=work) for _ in range(threads)]
-    for t in pool:
-        t.start()
-    for t in pool:
-        t.join()
-    del pool
-    gc.collect()
+    for batch in range(0, threads, 16):
+        pool = [threading.Thread(target=work) for _ in range(min(16, threads - batch))]
+        for t in pool:
+            t.start()
+        for t in pool:
+            t.join(timeout=10.0)
+            assert not t.is_alive()
+        del pool
+        gc.collect()
 
     assert counter.value == threads * per_thread
-    assert len(counter._active) == 0
+    assert len(counter._entries) == 0
+
+
+def test_sharded_counter_concurrent_reads_retirement_and_resets():
+    """Stress test: concurrent readers + GC, ephemeral worker retirement, and
+    concurrent resets never deadlock, never lose post-reset increments, and
+    preserve safe reset semantics under free-threaded CPython."""
+    import gc
+    import threading
+
+    counter = validation.ShardedCounter()
+    stop = threading.Event()
+    errors = []
+
+    def reader():
+        try:
+            while not stop.is_set():
+                _ = counter.value
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def gc_driver():
+        try:
+            while not stop.is_set():
+                gc.collect()
+                stop.wait(0.01)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def resetter():
+        try:
+            for _ in range(80):
+                counter.set(0)
+                _ = counter.value
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def ephemeral_spawner():
+        try:
+            for _ in range(30):
+                batch = []
+                for _ in range(4):
+                    t = threading.Thread(
+                        target=lambda: [counter.inc() for _ in range(40)]
+                    )
+                    batch.append(t)
+                    t.start()
+                for t in batch:
+                    t.join(timeout=10.0)
+                    if t.is_alive():
+                        raise TimeoutError("ephemeral worker hung")
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    readers = [threading.Thread(target=reader) for _ in range(2)]
+    gc_thread = threading.Thread(target=gc_driver)
+    res = threading.Thread(target=resetter)
+    spawner = threading.Thread(target=ephemeral_spawner)
+    all_threads = (*readers, gc_thread, res, spawner)
+    for t in all_threads:
+        t.start()
+    res.join(timeout=15.0)
+    spawner.join(timeout=15.0)
+    stop.set()
+    for t in (*readers, gc_thread):
+        t.join(timeout=15.0)
+    assert not any(t.is_alive() for t in all_threads), "counter deadlocked"
+    assert not errors, errors
+
+    # Safe reset semantics under concurrent live increments:
+    # Start persistent workers that do pre-reset increments, pause at a barrier
+    # while set(0) runs, then do post-reset increments — verifying the reset is
+    # never clobbered by live threads' pre-reset slot values.
+    counter2 = validation.ShardedCounter()
+    n_workers = 4
+    pre_n = 100
+    post_n = 75
+    b_pre = threading.Barrier(n_workers + 1)
+    b_post = threading.Barrier(n_workers + 1)
+    w_errors = []
+
+    def persistent_worker():
+        try:
+            for _ in range(pre_n):
+                counter2.inc()
+            b_pre.wait(timeout=10.0)
+            b_post.wait(timeout=10.0)
+            for _ in range(post_n):
+                counter2.inc()
+        except BaseException as exc:  # noqa: BLE001
+            w_errors.append(exc)
+            b_pre.abort()
+            b_post.abort()
+
+    workers = [threading.Thread(target=persistent_worker) for _ in range(n_workers)]
+    for t in workers:
+        t.start()
+    b_pre.wait(timeout=10.0)
+    assert counter2.value == n_workers * pre_n
+    counter2.set(0)
+    assert counter2.value == 0
+    b_post.wait(timeout=10.0)
+    for t in workers:
+        t.join(timeout=10.0)
+        assert not t.is_alive()
+    assert not w_errors, w_errors
+    assert counter2.value == n_workers * post_n
+    gc.collect()
+    assert counter2.value == n_workers * post_n
+    assert len(counter2._entries) == 0
 
 
 def test_bridged_kernel_bounded_fifo_eviction():
