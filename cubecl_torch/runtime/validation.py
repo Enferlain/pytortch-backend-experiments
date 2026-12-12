@@ -6,8 +6,13 @@ Dynamo imports).
 """
 
 import math
+import operator
 import os
+import struct
+import threading
+import weakref
 
+from cubecl_torch.runtime.rules import LIMIT as I64_LIMIT
 from cubecl_torch.runtime.rules import RuleDomainError, evaluate
 
 # Default caller-tensor stream recording policy: False (matches PyTorch ops and
@@ -16,6 +21,128 @@ RECORD_STREAM = (
     os.environ.get("CUBECL_RECORD_STREAM", "") == "1"
     or os.environ.get("CUBECL_TORCH_BRIDGE_RECORD_STREAM", "") == "1"
 )
+
+# Native-endian float64 <-> signed i64 bit-pattern packing (shared by native
+# metadata slots and bridged composed-reduce scalar slots).
+_F64 = struct.Struct("=d")
+_I64 = struct.Struct("=q")
+
+# Exact 5-class pointer alignment lookup table indexed by ``ptr & 15``:
+# identical to ``16 if not ptr else min(16, ptr & -ptr)`` for all ptr >= 0,
+# preserving {1, 2, 4, 8, 16}-byte alignment classes from legality.signature.
+ALIGN_CLASS = (16, 1, 2, 1, 4, 1, 2, 1, 8, 1, 2, 1, 4, 1, 2, 1)
+
+
+def _is_bool_like(val):
+    if isinstance(val, bool):
+        return True
+    if type(val).__name__ == "bool_":
+        return True
+    dtype = getattr(val, "dtype", None)
+    return dtype is not None and str(dtype) in ("torch.bool", "bool")
+
+
+class _CounterSlot:
+    """Per-thread slot for ``ShardedCounter``; folds its count into the
+    shared retired box when the owning thread (or counter) exits."""
+
+    __slots__ = ("__weakref__", "_lock", "_retired", "value")
+
+    def __init__(self, lock, retired):
+        self._lock = lock
+        self._retired = retired
+        self.value = 0
+
+    def __del__(self):
+        v = self.value
+        if v:
+            with self._lock:
+                self._retired[0] += v
+
+
+class ShardedCounter:
+    """Lock-free hot-path monotonic counter for free-threaded CPython.
+
+    ``inc()`` touches only a thread-local slot (zero lock acquisition on
+    steady-state calls). Exited threads fold their counts into ``_retired``
+    via ``_CounterSlot.__del__`` so ephemeral threads neither lose counts
+    nor leak entries.
+    """
+
+    def __init__(self, initial=0):
+        self._lock = threading.Lock()
+        self._retired = [initial]
+        self._active = weakref.WeakSet()
+        self._tls = threading.local()
+
+    def inc(self):
+        slot = getattr(self._tls, "slot", None)
+        if slot is None:
+            slot = _CounterSlot(self._lock, self._retired)
+            with self._lock:
+                self._active.add(slot)
+            self._tls.slot = slot
+        slot.value += 1
+
+    @property
+    def value(self):
+        with self._lock:
+            return self._retired[0] + sum(s.value for s in self._active)
+
+    def set(self, val):
+        with self._lock:
+            self._retired[0] = val
+            for s in self._active:
+                s.value = 0
+
+
+def pack_scalars(scalars, is_float, is_positive, *, check_domain=True):
+    """Strictly validates and packs runtime ``scalars`` into canonical signed
+    i64 slot values (float64 values travel as their IEEE-754 bit patterns).
+
+    For int64 slots, uses ``operator.index()`` and explicitly rejects ``bool``.
+    For float64 slots, rejects ``bool``/bool-tensors and string/bytes/memoryview
+    values. When ``check_domain`` is True, also enforces signed i64 bounds and
+    positive index domains.
+    """
+    n = len(is_float)
+    if len(scalars) != n:
+        raise ValueError(f"got {len(scalars)} runtime scalars for {n} declared")
+    if n == 0:
+        return ()
+    packed = []
+    for i, (val, flt, pos) in enumerate(
+        zip(scalars, is_float, is_positive, strict=True)
+    ):
+        if flt:
+            if isinstance(
+                val, (bool, str, bytes, bytearray, memoryview)
+            ) or _is_bool_like(val):
+                raise TypeError(
+                    f"runtime scalar slot {i} expects float64, got "
+                    f"{type(val).__name__}: {val!r}"
+                )
+            packed.append(_I64.unpack(_F64.pack(float(val)))[0])
+        else:
+            if _is_bool_like(val):
+                raise TypeError(
+                    f"runtime scalar slot {i} expects int64, got bool: {val!r}"
+                )
+            try:
+                iv = operator.index(val)
+            except TypeError as exc:
+                raise TypeError(
+                    f"runtime scalar slot {i} is not an integer: {val!r}"
+                ) from exc
+            if check_domain:
+                if not -I64_LIMIT <= iv <= I64_LIMIT:
+                    raise ValueError(f"runtime scalar slot {i} outside i64: {iv}")
+                if pos and iv <= 0:
+                    raise ValueError(
+                        f"runtime scalar slot {i} = {iv} violates positive index domain"
+                    )
+            packed.append(iv)
+    return tuple(packed)
 
 
 def rule_scalar_slots(tree, out=None):
@@ -30,6 +157,50 @@ def rule_scalar_slots(tree, out=None):
     for arg in tree.get("args", ()):
         rule_scalar_slots(arg, out)
     return out
+
+
+def collect_scalar_slots(node, out=None):
+    """Collects every scalar slot index referenced by ``{"op": "scalar", "slot": i}``
+    nodes anywhere inside nested rule ASTs, lists, or symbolic layout dicts."""
+    if out is None:
+        out = set()
+    if isinstance(node, dict):
+        if node.get("op") == "scalar" and "slot" in node:
+            out.add(node["slot"])
+        for value in node.values():
+            if isinstance(value, (dict, list, tuple)):
+                collect_scalar_slots(value, out)
+    elif isinstance(node, (list, tuple)):
+        for item in node:
+            if isinstance(item, (dict, list, tuple)):
+                collect_scalar_slots(item, out)
+    return out
+
+
+def geometry_scalar_slots(semantic, layouts=None, *, extra_slots=()):
+    """Sorted tuple of scalar slot indices affecting geometry, layouts, or
+    legality (excluding ordinary computation ``scalar_value`` ops)."""
+    slots = set(extra_slots)
+    for key in ("numel", "outer", "reduction_extent"):
+        if key in semantic:
+            collect_scalar_slots(semantic[key], slots)
+    for buf in semantic.get("buffers") or ():
+        for key in ("size", "stride", "offset"):
+            if key in buf:
+                collect_scalar_slots(buf[key], slots)
+
+    def _walk_ops(ops):
+        for op in ops:
+            if "index" in op:
+                collect_scalar_slots(op["index"], slots)
+            body = op.get("body")
+            if body:
+                _walk_ops(body)
+
+    _walk_ops(semantic.get("ops") or ())
+    if layouts:
+        collect_scalar_slots(layouts, slots)
+    return tuple(sorted(slots))
 
 
 def span_elems(size, stride, offset=0):

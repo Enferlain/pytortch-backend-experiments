@@ -13,7 +13,6 @@ work is queued. CUDA graph capture is refused.
 
 import ctypes as C
 import re
-import struct
 import threading
 import time
 from collections import deque
@@ -23,7 +22,7 @@ import torch
 
 from cubecl_torch.runtime import native, trace, validation
 from cubecl_torch.runtime.artifact import check_provenance
-from cubecl_torch.runtime.rules import LIMIT, RuleDomainError, evaluate
+from cubecl_torch.runtime.rules import RuleDomainError, evaluate
 
 STORAGE_DTYPES = {
     str(t).removeprefix("torch."): t
@@ -45,10 +44,6 @@ _MAX_STREAM_CACHE = 64
 
 # Default caller-tensor recording policy (aligned with runtime/bridge.py).
 RECORD_STREAM = validation.RECORD_STREAM
-
-# Native-endian like the metadata words: the kernel reinterprets the i64 slot.
-_F64 = struct.Struct("=d")
-_I64 = struct.Struct("=q")
 
 # Thread-local scratch: zero shared mutable buffers across free-threaded calls.
 _TLS = threading.local()
@@ -241,7 +236,7 @@ class LoadedKernel:
             values[5] * artifact.threads / values[3]
         )
         self._lock = threading.RLock()
-        self._count_lock = threading.Lock()
+        self._launch_counter = validation.ShardedCounter()
         # Bounded FIFO caches with atomic immutable snapshot publication for
         # lock-free steady-state reads under free-threaded CPython.
         self._layouts = {}
@@ -277,7 +272,6 @@ class LoadedKernel:
         self._prepared = None
         self._in_prepared = False
         self._for_batch_tid = 0
-        self._launch_count = 0
 
         # Precompute geometry-invariant layout when no geometry/guard/grid rule
         # depends on runtime scalars (static kernels and operand-scalar-only kernels).
@@ -290,14 +284,12 @@ class LoadedKernel:
 
     @property
     def launch_count(self):
-        with self._count_lock:
-            return self._launch_count
+        return self._launch_counter.value
 
     def slots(self, scalars):
         """Launch scalars as i64 metadata slot values (float64 values as their bits)."""
-        return tuple(
-            _I64.unpack(_F64.pack(float(s)))[0] if f else int(s)
-            for s, f in zip(scalars, self._float, strict=True)
+        return validation.pack_scalars(
+            scalars, self._float, self._positive, check_domain=False
         )
 
     def geometry(self, scalars):
@@ -409,19 +401,13 @@ class LoadedKernel:
             packed = ()
         else:
             try:
-                packed = self.slots(scalars)
+                packed = validation.pack_scalars(
+                    scalars, self._float, self._positive, check_domain=True
+                )
             except (TypeError, ValueError, OverflowError) as error:
                 raise LaunchContractError(
                     "scalar", f"runtime scalar: {error}"
                 ) from error
-            # Every float bit pattern (i64::MIN is -0.0) is a valid slot value.
-            for s, f, p in zip(packed, self._float, self._positive, strict=True):
-                if not f and not -LIMIT <= s <= LIMIT:
-                    raise LaunchContractError("scalar", "runtime scalar outside i64")
-                if p and s <= 0:
-                    raise LaunchContractError(
-                        "scalar", "runtime scalar violates positive index domain"
-                    )
         layouts, n, expected, span_elems_tuple, grid, span_bytes_tuple = self._layout(
             packed
         )
@@ -521,8 +507,7 @@ class LoadedKernel:
                 tensors, key, pointers, grid, record_stream=record_stream
             )
             if n:
-                with self._count_lock:
-                    self._launch_count += 1
+                self._launch_counter.inc()
             if trace.enabled():
                 _, raw_stream = _tls_current_stream(dev_idx)
                 trace.record(

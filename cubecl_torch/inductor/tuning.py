@@ -8,10 +8,12 @@ policy edit re-runs selection without invalidating compiled artifacts.
 import copy
 import hashlib
 import json
+import operator
 import os
 import statistics
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -49,7 +51,9 @@ from cubecl_torch.inductor.reduction_policy import (
 )
 from cubecl_torch.inductor.timing import KernelBenchmarker
 from cubecl_torch.runtime import cache as artifact_cache
+from cubecl_torch.runtime import validation
 from cubecl_torch.runtime.bridge import BridgeError
+from cubecl_torch.runtime.validation import ALIGN_CLASS, I64_LIMIT
 
 # Ordinary float sums are compared with a scale-aware runtime corruption guard
 # (bead 4z8.29): the largest difference from the baseline may reach the
@@ -82,6 +86,72 @@ POLICY_SOURCES = (
 INJECTED_TIMINGS = None
 CACHE = {}
 LOCK = threading.RLock()
+MAX_DISPATCH_CACHE = 256
+
+
+class _VersionedSelections(dict):
+    """Selection table dict that serializes every external mutation under the
+    owning ``AutotunedKernel``'s lock and invalidates cached fast-dispatch
+    snapshots atomically with the mutation."""
+
+    def __init__(self, lock, on_mutate, initial=()):
+        super().__init__(initial)
+        self._lock = lock
+        self._on_mutate = on_mutate
+
+    def _set_new_internal(self, key, value):
+        with self._lock:
+            if key in self:
+                super().__setitem__(key, value)
+                self._on_mutate()
+                return
+            super().__setitem__(key, value)
+
+    def __setitem__(self, key, value):
+        with self._lock:
+            super().__setitem__(key, value)
+            self._on_mutate()
+
+    def __delitem__(self, key):
+        with self._lock:
+            super().__delitem__(key)
+            self._on_mutate()
+
+    def clear(self):
+        with self._lock:
+            super().clear()
+            self._on_mutate()
+
+    def pop(self, *args):
+        with self._lock:
+            value = super().pop(*args)
+            self._on_mutate()
+            return value
+
+    def popitem(self):
+        with self._lock:
+            item = super().popitem()
+            self._on_mutate()
+            return item
+
+    def setdefault(self, key, default=None):
+        with self._lock:
+            existed = key in self
+            value = super().setdefault(key, default)
+            if not existed:
+                self._on_mutate()
+            return value
+
+    def update(self, *args, **kwargs):
+        with self._lock:
+            super().update(*args, **kwargs)
+            self._on_mutate()
+
+    def __ior__(self, other):
+        with self._lock:
+            result = super().__ior__(other)
+            self._on_mutate()
+            return result
 
 
 @dataclass(frozen=True)
@@ -351,10 +421,18 @@ class AutotunedKernel:
         self.identity["numerical_policy"] = NUMERICAL_POLICY
         self.identity["math"] = build.math(numerics)
         self.compiled = {}
-        self.selections = {}
+        self._lock = threading.RLock()
+        self._selection_version = 0
+        self._fast_dispatch = {}
+        self._fast_dispatch_order = deque()
+        self._fast_dispatch_snap = (0, {})
+        self._selections = _VersionedSelections(self._lock, self._on_selection_mutate)
         self.last = None
+        self._baseline_fast = None
         self._local_keys = {}
+        self._local_keys_order = deque()
         self._legality = {}
+        self._legality_order = deque()
         self._bypass_recorded = False
         self.baseline_plan = frozen(semantic)
         effects = semantic.get("effects", {})
@@ -363,7 +441,78 @@ class AutotunedKernel:
             or effects.get("mutation")
             or any(o["op"] == "indirect" for o in semantic["ops"])
         )
-        self.selection_hits = 0
+        self._selection_hits_counter = validation.ShardedCounter()
+        scalar_decls = semantic.get("scalars") or ()
+        self._num_scalars = len(scalar_decls)
+        self._num_tensors = len(semantic.get("buffers") or ())
+        self._scalar_is_positive = tuple(bool(s.get("positive")) for s in scalar_decls)
+        extra_slots = (
+            (0, 1)
+            if (self._column_template or self.reduction_context is not None)
+            and self._num_scalars >= 2
+            else ()
+        )
+        self._geom_slots = validation.geometry_scalar_slots(
+            semantic, self.layouts, extra_slots=extra_slots
+        )
+
+    @property
+    def selections(self):
+        return self._selections
+
+    @selections.setter
+    def selections(self, value):
+        with self._lock:
+            self._selections = _VersionedSelections(
+                self._lock, self._on_selection_mutate, value
+            )
+            self._on_selection_mutate()
+
+    @property
+    def selection_hits(self):
+        return self._selection_hits_counter.value
+
+    @selection_hits.setter
+    def selection_hits(self, value):
+        self._selection_hits_counter.set(value)
+
+    def _on_selection_mutate(self):
+        with self._lock:
+            self._selection_version += 1
+            self._fast_dispatch.clear()
+            self._fast_dispatch_order.clear()
+            self._fast_dispatch_snap = (self._selection_version, {})
+
+    def _extract_geom_key(self, scalars):
+        if not self._geom_slots:
+            return ()
+        pos = self._scalar_is_positive
+        key = []
+        for i in self._geom_slots:
+            val = scalars[i]
+            if isinstance(val, bool):
+                return None
+            try:
+                iv = operator.index(val)
+            except TypeError:
+                return None
+            if not -I64_LIMIT <= iv <= I64_LIMIT:
+                return None
+            if pos[i] and iv <= 0:
+                return None
+            key.append(iv)
+        return tuple(key)
+
+    def _publish_fast(self, version, fast_key, entry):
+        if self._selection_version != version:
+            return
+        if fast_key not in self._fast_dispatch:
+            if len(self._fast_dispatch) >= MAX_DISPATCH_CACHE:
+                oldest = self._fast_dispatch_order.popleft()
+                self._fast_dispatch.pop(oldest, None)
+            self._fast_dispatch_order.append(fast_key)
+        self._fast_dispatch[fast_key] = entry
+        self._fast_dispatch_snap = (version, dict(self._fast_dispatch))
 
     @property
     def kernel(self):
@@ -374,166 +523,301 @@ class AutotunedKernel:
         return self.last.directory
 
     def compile(self, plan):
-        if plan not in self.compiled and plan.strategy == COMPOSED_REDUCE:
-            self.compiled[plan] = bridged.ComposedCompiled(
-                self.semantic,
-                plan,
-                self.layouts,
-                self.compile(self.baseline_plan).kernel,
-                numerics=self.numerics,
-            )
-        if plan not in self.compiled and plan.strategy == FUSED_REDUCE:
-            self.compiled[plan] = bridged.FusedCompiled(
-                self.semantic,
-                plan,
-                self.layouts,
-                self.compile(self.baseline_plan).kernel,
-                numerics=self.numerics,
-            )
-        if plan not in self.compiled and plan.strategy == CUBEK_REDUCE:
-            # The frozen plan's launch contract guards the bridged kernel.
-            self.compiled[plan] = bridged.BridgedCompiled(
-                self.semantic,
-                plan,
-                self.compile(self.baseline_plan).kernel,
-                numerics=self.numerics,
-            )
-        if plan not in self.compiled:
-            self.compiled[plan] = kernels.CompiledKernel(
-                self.semantic,
-                kernels.device_index(self.device),
-                plan.to_dict(),
-                numerics=self.numerics,
-            )
-        return self.compiled[plan]
+        compiled = self.compiled.get(plan)
+        if compiled is not None:
+            return compiled
+        with self._lock, torch.cuda.device(self.device):
+            if plan in self.compiled:
+                return self.compiled[plan]
+            if plan.strategy == COMPOSED_REDUCE:
+                self.compiled[plan] = bridged.ComposedCompiled(
+                    self.semantic,
+                    plan,
+                    self.layouts,
+                    self.compile(self.baseline_plan).kernel,
+                    numerics=self.numerics,
+                )
+            elif plan.strategy == FUSED_REDUCE:
+                self.compiled[plan] = bridged.FusedCompiled(
+                    self.semantic,
+                    plan,
+                    self.layouts,
+                    self.compile(self.baseline_plan).kernel,
+                    numerics=self.numerics,
+                )
+            elif plan.strategy == CUBEK_REDUCE:
+                # The frozen plan's launch contract guards the bridged kernel.
+                self.compiled[plan] = bridged.BridgedCompiled(
+                    self.semantic,
+                    plan,
+                    self.compile(self.baseline_plan).kernel,
+                    numerics=self.numerics,
+                )
+            else:
+                self.compiled[plan] = kernels.CompiledKernel(
+                    self.semantic,
+                    kernels.device_index(self.device),
+                    plan.to_dict(),
+                    numerics=self.numerics,
+                )
+            return self.compiled[plan]
 
     def __call__(self, scalars, *tensors):
-        with LOCK, torch.cuda.device(self.device):
-            if self.policy.endswith("_diagnostic"):
-                # Explicit measured alternatives never enter automatic selection.
-                from cubecl_torch.compiler.indexing import evaluate
+        policy = self.policy
+        if policy == "first_use" and not self.effect_bypass:
+            snap_version, snap_table = self._fast_dispatch_snap
+            if (
+                snap_version == self._selection_version
+                and snap_table
+                and len(scalars) == self._num_scalars
+                and len(tensors) == self._num_tensors
+            ):
+                geom_key = self._extract_geom_key(scalars)
+                if geom_key is not None:
+                    align_cls = ALIGN_CLASS
+                    alignment = tuple(align_cls[t.data_ptr() & 15] for t in tensors)
+                    hit = snap_table.get((geom_key, alignment))
+                    if hit is not None:
+                        compiled_winner, key = hit
+                        result = compiled_winner(scalars, *tensors)
+                        self._selection_hits_counter.inc()
+                        if tracing():
+                            EVENTS.append({"event": "selection_hit", "key": key})
+                        if self.last is not compiled_winner:
+                            self.last = compiled_winner
+                        return result
+        elif (policy == "baseline" or self.effect_bypass) and not policy.endswith(
+            "_diagnostic"
+        ):
+            baseline_fast = self._baseline_fast
+            if baseline_fast is not None:
+                if self.last is not baseline_fast:
+                    self.last = baseline_fast
+                return baseline_fast(scalars, *tensors)
 
-                plan = self.baseline_plan
-                if (
-                    self.semantic["schema"] == 3
-                    and evaluate(self.semantic["reduction_extent"], scalars)
-                    > LONG_REDUCTION_THRESHOLD
-                ):
-                    plan = (
-                        PhysicalCandidate(
-                            "plane_shared_reference512",
-                            (512, 1, 1),
-                            plane_width=32,
-                            private_accumulators=4,
-                            private_merge="adjacent",
+        with self._lock:
+            policy = self.policy
+            if policy.endswith("_diagnostic"):
+                with torch.cuda.device(self.device):
+                    # Explicit measured alternatives never enter automatic selection.
+                    from cubecl_torch.compiler.indexing import evaluate
+
+                    plan = self.baseline_plan
+                    if (
+                        self.semantic["schema"] == 3
+                        and evaluate(self.semantic["reduction_extent"], scalars)
+                        > LONG_REDUCTION_THRESHOLD
+                    ):
+                        plan = (
+                            PhysicalCandidate(
+                                "plane_shared_reference512",
+                                (512, 1, 1),
+                                plane_width=32,
+                                private_accumulators=4,
+                                private_merge="adjacent",
+                            )
+                            if policy == "reference512_diagnostic"
+                            else PhysicalCandidate(
+                                "plane_shared_load_batch",
+                                plane_width=32,
+                                private_accumulators=4,
+                                private_merge="adjacent"
+                                if policy == "adjacent_merge_diagnostic"
+                                else "halving",
+                            )
+                            if policy
+                            in ("load_batch_diagnostic", "adjacent_merge_diagnostic")
+                            else PhysicalCandidate(
+                                "plane_shared", plane_width=32, private_accumulators=4
+                            )
+                            if policy == "combined_diagnostic"
+                            else PhysicalCandidate("shared_tree_compensated")
                         )
-                        if self.policy == "reference512_diagnostic"
-                        else PhysicalCandidate(
-                            "plane_shared_load_batch",
-                            plane_width=32,
-                            private_accumulators=4,
-                            private_merge="adjacent"
-                            if self.policy == "adjacent_merge_diagnostic"
-                            else "halving",
-                        )
-                        if self.policy
-                        in ("load_batch_diagnostic", "adjacent_merge_diagnostic")
-                        else PhysicalCandidate(
-                            "plane_shared", plane_width=32, private_accumulators=4
-                        )
-                        if self.policy == "combined_diagnostic"
-                        else PhysicalCandidate("shared_tree_compensated")
+                    from cubecl_torch.inductor.legality import structural_reason
+
+                    target = self.compile(self.baseline_plan).kernel.resources
+                    why = structural_reason(
+                        plan, self.semantic, scalars, tensors, target
                     )
-                from cubecl_torch.inductor.legality import structural_reason
+                    if why:
+                        raise ValueError("unsupported diagnostic physical plan: " + why)
+                    self.last = self.compile(plan)
+                    return self.last(scalars, *tensors)
 
-                target = self.compile(self.baseline_plan).kernel.resources
-                why = structural_reason(plan, self.semantic, scalars, tensors, target)
-                if why:
-                    raise ValueError("unsupported diagnostic physical plan: " + why)
-                self.last = self.compile(plan)
-                return self.last(scalars, *tensors)
             baseline = self.compile(self.baseline_plan)
-            bypass = (
-                self.policy == "baseline"
-                or baseline.kernel.geometry(scalars) == 0
-                or self.effect_bypass
-            )
-            if bypass:
+            # Delegate malformed argument counts or runtime scalars directly to
+            # baseline's unified contract validator so exact LaunchContractError
+            # is always raised rather than leaking raw TypeError/ValueError.
+            if len(scalars) != self._num_scalars or len(tensors) != self._num_tensors:
                 self.last = baseline
-                if not self._bypass_recorded:
-                    EVENTS.append(
-                        {
-                            "event": "tuning_bypass",
-                            "reason": "explicit baseline/effectful/checked-indirect",
-                            "winner": baseline.plan.to_dict(),
-                        }
-                    )
-                    self._bypass_recorded = True
-                return baseline(scalars, *tensors)
-            facts = signature(
-                self.semantic,
-                scalars,
-                tensors,
-                column_template=self._column_template,
-                layouts=self.layouts,
-            )
-            if self.reduction_context is not None:
-                from cubecl_torch.inductor.reference512_plan import admits
-
-                facts = (*facts, admits(self.reduction_context, scalars))
-            if facts not in self._legality:
-                self._legality[facts] = candidates(
-                    self.semantic,
-                    scalars,
-                    tensors,
-                    baseline.kernel.resources,
-                    reduction_context=self.reduction_context,
-                    layouts=self.layouts,
-                )
-            plans, rejected = self._legality[facts]
-            bucket = shape_bucket(self.semantic, scalars)
-            # Catalog is immutable for this kernel and finite proof class;
-            # rehashing every candidate on each warm call is redundant.
-            local_key = (tuple(bucket), facts)
-            key = self._local_keys.get(local_key)
-            if key is None or key not in self.selections:
-                key_data = {
-                    "identity": self.identity,
-                    "semantic": self.semantic,
-                    "bucket": bucket,
-                    "runtime_facts": json.loads(canonical(facts)),
-                    "catalog": [p.to_dict() for p in plans],
-                    "reduction_context": self.reduction_context,
-                }
-                if any(p.strategy in (FUSED_REDUCE, COMPOSED_REDUCE) for p in plans):
-                    # They decide what a fused/composed candidate runs over.
-                    key_data["layouts"] = self.layouts
-                key = hashlib.sha256(canonical(key_data).encode()).hexdigest()
-                self._local_keys[local_key] = key
+                compiled_winner = baseline
+                launch_scalars = scalars
             else:
-                key_data = None
-            if key not in self.selections:
-                if len(plans) == 1:
-                    winner = plans[0]
-                    EVENTS.append(
-                        {
-                            "event": "tuning_bypass",
-                            "key": key,
-                            "reason": "one legal physical candidate; numerical policy precedes timing",
-                            "winner": winner.to_dict(),
-                        }
+                try:
+                    packed = validation.pack_scalars(
+                        scalars,
+                        baseline.kernel._float,
+                        baseline.kernel._positive,
+                        check_domain=True,
                     )
+                except (TypeError, ValueError, OverflowError):
+                    self.last = baseline
+                    compiled_winner = baseline
+                    launch_scalars = scalars
                 else:
-                    winner = self.select(
-                        key, key_data, plans, rejected, scalars, tensors, baseline
+                    # Normalize all int64 slots to true Python ints (so __index__
+                    # objects are JSON-serializable in canonical(facts) and
+                    # selection metadata) while preserving float64 values.
+                    norm_scalars = tuple(
+                        float(v) if flt else packed[i]
+                        for i, (v, flt) in enumerate(
+                            zip(scalars, baseline.kernel._float, strict=True)
+                        )
                     )
-                self.selections[key] = winner
-            else:
-                self.selection_hits += 1
-                if tracing():
-                    EVENTS.append({"event": "selection_hit", "key": key})
-            self.last = self.compile(self.selections[key])
-            return self.last(scalars, *tensors)
+                    launch_scalars = norm_scalars
+                    bypass = (
+                        policy == "baseline"
+                        or baseline.kernel.geometry(norm_scalars) == 0
+                        or self.effect_bypass
+                    )
+                    if bypass:
+                        self.last = baseline
+                        if not self._bypass_recorded:
+                            EVENTS.append(
+                                {
+                                    "event": "tuning_bypass",
+                                    "reason": "explicit baseline/effectful/checked-indirect",
+                                    "winner": baseline.plan.to_dict(),
+                                }
+                            )
+                            self._bypass_recorded = True
+                        if policy == "baseline" or self.effect_bypass:
+                            self._baseline_fast = baseline
+                        compiled_winner = baseline
+                    else:
+                        geom_key = self._extract_geom_key(norm_scalars)
+                        align_cls = ALIGN_CLASS
+                        alignment = tuple(align_cls[t.data_ptr() & 15] for t in tensors)
+                        fast_key = (
+                            (geom_key, alignment) if geom_key is not None else None
+                        )
+                        version = self._selection_version
+                        hit = (
+                            self._fast_dispatch.get(fast_key)
+                            if fast_key is not None
+                            else None
+                        )
+                        if hit is not None:
+                            compiled_winner, key = hit
+                            self._selection_hits_counter.inc()
+                            if tracing():
+                                EVENTS.append({"event": "selection_hit", "key": key})
+                            if self.last is not compiled_winner:
+                                self.last = compiled_winner
+                        else:
+                            facts = signature(
+                                self.semantic,
+                                norm_scalars,
+                                tensors,
+                                column_template=self._column_template,
+                                layouts=self.layouts,
+                            )
+                            if self.reduction_context is not None:
+                                from cubecl_torch.inductor.reference512_plan import (
+                                    admits,
+                                )
+
+                                facts = (
+                                    *facts,
+                                    admits(self.reduction_context, norm_scalars),
+                                )
+                            legality_entry = self._legality.get(facts)
+                            if legality_entry is None:
+                                with torch.cuda.device(self.device):
+                                    legality_entry = candidates(
+                                        self.semantic,
+                                        norm_scalars,
+                                        tensors,
+                                        baseline.kernel.resources,
+                                        reduction_context=self.reduction_context,
+                                        layouts=self.layouts,
+                                    )
+                                if len(self._legality) >= MAX_DISPATCH_CACHE:
+                                    oldest = self._legality_order.popleft()
+                                    self._legality.pop(oldest, None)
+                                self._legality[facts] = legality_entry
+                                self._legality_order.append(facts)
+                            plans, rejected = legality_entry
+                            bucket = shape_bucket(self.semantic, norm_scalars)
+                            # Catalog is immutable for this kernel and finite proof
+                            # class; rehashing every candidate on each warm call is
+                            # redundant.
+                            local_key = (tuple(bucket), facts)
+                            key = self._local_keys.get(local_key)
+                            if key is None or key not in self._selections:
+                                key_data = {
+                                    "identity": self.identity,
+                                    "semantic": self.semantic,
+                                    "bucket": bucket,
+                                    "runtime_facts": json.loads(canonical(facts)),
+                                    "catalog": [p.to_dict() for p in plans],
+                                    "reduction_context": self.reduction_context,
+                                }
+                                if any(
+                                    p.strategy in (FUSED_REDUCE, COMPOSED_REDUCE)
+                                    for p in plans
+                                ):
+                                    # They decide what a fused/composed candidate runs over.
+                                    key_data["layouts"] = self.layouts
+                                key = hashlib.sha256(
+                                    canonical(key_data).encode()
+                                ).hexdigest()
+                                if local_key not in self._local_keys:
+                                    if len(self._local_keys) >= MAX_DISPATCH_CACHE:
+                                        oldest = self._local_keys_order.popleft()
+                                        self._local_keys.pop(oldest, None)
+                                    self._local_keys_order.append(local_key)
+                                self._local_keys[local_key] = key
+                            else:
+                                key_data = None
+                            if key not in self._selections:
+                                if len(plans) == 1:
+                                    winner = plans[0]
+                                    EVENTS.append(
+                                        {
+                                            "event": "tuning_bypass",
+                                            "key": key,
+                                            "reason": "one legal physical candidate; numerical policy precedes timing",
+                                            "winner": winner.to_dict(),
+                                        }
+                                    )
+                                else:
+                                    with torch.cuda.device(self.device):
+                                        winner = self.select(
+                                            key,
+                                            key_data,
+                                            plans,
+                                            rejected,
+                                            norm_scalars,
+                                            tensors,
+                                            baseline,
+                                        )
+                                self._selections._set_new_internal(key, winner)
+                            else:
+                                winner = self._selections[key]
+                                self._selection_hits_counter.inc()
+                                if tracing():
+                                    EVENTS.append(
+                                        {"event": "selection_hit", "key": key}
+                                    )
+                            compiled_winner = self.compile(winner)
+                            if fast_key is not None:
+                                self._publish_fast(
+                                    version, fast_key, (compiled_winner, key)
+                                )
+                            if self.last is not compiled_winner:
+                                self.last = compiled_winner
+        return compiled_winner(launch_scalars, *tensors)
 
     def select(self, key, key_data, plans, rejected, scalars, tensors, baseline):
         directory = artifact_cache.cache_root() / "tuning" / key

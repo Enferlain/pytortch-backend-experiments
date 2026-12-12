@@ -83,6 +83,18 @@ def _git_head():
         return "unknown"
 
 
+def _git_dirty():
+    try:
+        out = subprocess.check_output(
+            ["git", "status", "--porcelain"],
+            cwd=REPO,
+            text=True,
+        )
+        return bool(out.strip())
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
 def _resolve_device_index(torch, spec):
     """Resolves a GPU by name substring (e.g. '3080') or explicit 'cuda:N'."""
     count = torch.cuda.device_count()
@@ -829,12 +841,17 @@ def _measure_threaded(torch, device, *, threads, rounds, launches):
     _, ak_add = _compile_and_capture(
         torch, compile_backend, lambda a, b_: a + b_, (x, y), device=device
     )
+    _, ak_sum = _compile_and_capture(
+        torch, compile_backend, lambda a: a.sum(dim=-1), (x,), device=device
+    )
     _, ak_ln = _compile_and_capture(
         torch, compile_backend, ln_fn, (x, w, b), device=device
     )
     # Pre-warm single-threaded so selection settles before concurrent dispatch.
     out_add = torch.empty_like(x)
     ak_add((), x, y, out_add)
+    out_sum = torch.empty((m_base,), device=device, dtype=torch.float32)
+    ak_sum((), x, out_sum)
     out_y = torch.empty_like(x)
     out_m = torch.empty((m_base, 1), device=device, dtype=torch.float32)
     out_r = torch.empty((m_base, 1), device=device, dtype=torch.float32)
@@ -844,6 +861,8 @@ def _measure_threaded(torch, device, *, threads, rounds, launches):
     def run_pool(make_thunk):
         barrier = threading.Barrier(threads)
         per_thread = [None] * threads
+        round_starts = [[0] * threads for _ in range(rounds)]
+        round_ends = [[0] * threads for _ in range(rounds)]
         errors = []
 
         def worker(tid):
@@ -856,12 +875,14 @@ def _measure_threaded(torch, device, *, threads, rounds, launches):
                         thunk()
                     stream.synchronize()
                     vals = []
-                    for _ in range(rounds):
+                    for r in range(rounds):
                         barrier.wait()
                         t0 = time.perf_counter_ns()
                         for _ in range(launches):
                             thunk()
                         t1 = time.perf_counter_ns()
+                        round_starts[r][tid] = t0
+                        round_ends[r][tid] = t1
                         stream.synchronize()
                         vals.append((t1 - t0) / launches / 1000.0)
                     per_thread[tid] = vals
@@ -877,9 +898,30 @@ def _measure_threaded(torch, device, *, threads, rounds, launches):
         if errors:
             raise errors[0]
         flat = [v for vals in per_thread for v in vals]
+        total_launches = threads * launches
+        agg_us = []
+        agg_lps = []
+        for r in range(rounds):
+            span_ns = max(round_ends[r]) - min(round_starts[r])
+            agg_us.append(span_ns / total_launches / 1000.0)
+            agg_lps.append(total_launches / (span_ns / 1e9))
+        lps_med = statistics.median(agg_lps)
+        if len(agg_lps) >= 4:
+            q = statistics.quantiles(agg_lps, n=4)
+            lps_iqr = [round(q[0], 1), round(q[2], 1)]
+        else:
+            lps_iqr = [round(min(agg_lps), 1), round(max(agg_lps), 1)]
         return {
             "threads": threads,
             "per_launch_wall": _summary(flat),
+            "aggregate_us_per_launch": _summary(agg_us),
+            "aggregate_launches_per_s": {
+                "median": round(lps_med, 1),
+                "min": round(min(agg_lps), 1),
+                "max": round(max(agg_lps), 1),
+                "iqr": lps_iqr,
+                "rounds": len(agg_lps),
+            },
         }
 
     def make_add(tid):
@@ -887,6 +929,11 @@ def _measure_threaded(torch, device, *, threads, rounds, launches):
         ly = torch.randn((m_base, 4096), device=device, dtype=torch.float32)
         lo = torch.empty_like(lx)
         return lambda: ak_add((), lx, ly, lo)
+
+    def make_sum(tid):
+        lx = torch.randn((m_base, 4096), device=device, dtype=torch.float32)
+        lo = torch.empty((m_base,), device=device, dtype=torch.float32)
+        return lambda: ak_sum((), lx, lo)
 
     def make_ln(tid):
         lx = torch.randn((m_base, 4096), device=device, dtype=torch.float32)
@@ -898,6 +945,7 @@ def _measure_threaded(torch, device, *, threads, rounds, launches):
 
     return {
         "add_f32_static": run_pool(make_add),
+        "row_sum_f32_static": run_pool(make_sum),
         "ln_welford_f32_static": run_pool(make_ln),
     }
 
@@ -1051,6 +1099,7 @@ def main(argv=None):
         "schema": "warm-dispatch-benchmark-v1",
         "timestamp_utc": datetime.now(UTC).isoformat(),
         "git_head": _git_head(),
+        "git_dirty": _git_dirty(),
         "mode": args.mode,
         "device": device_name,
         "device_index": dev_idx,

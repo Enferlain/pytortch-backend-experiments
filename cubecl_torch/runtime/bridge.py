@@ -30,12 +30,10 @@ and the NVRTC library and headers of ``runtime/toolkit.py``.
 
 import ctypes as C
 import json
-import operator
 import os
 import re
-import struct
 import threading
-from functools import lru_cache
+from collections import deque
 from pathlib import Path
 
 import torch
@@ -97,8 +95,58 @@ _LOCK = threading.Lock()
 _KERNELS = {}
 _ADDED_OBSERVERS = {}
 _OBSERVED_DEVICES = set()
+_OBSERVED_DEVICES_SNAP = frozenset()
 _OBSERVER_LOCK = threading.Lock()
 _ENTRY = re.compile(rb"\.entry\s+([A-Za-z_][A-Za-z0-9_$]*)")
+
+_MAX_STREAM_CACHE = 64
+_TLS = threading.local()
+_U64_TYPES = tuple(C.c_uint64 * i for i in range(33))
+_I64_TYPES = tuple(C.c_int64 * i for i in range(33))
+_NULL_I64_PTR = C.POINTER(C.c_int64)()
+_DTYPE_INFO = {
+    torch.float32: ("float32", b"float32"),
+    torch.float16: ("float16", b"float16"),
+    torch.bfloat16: ("bfloat16", b"bfloat16"),
+    "float32": ("float32", b"float32"),
+    "float16": ("float16", b"float16"),
+    "bfloat16": ("bfloat16", b"bfloat16"),
+}
+
+
+class _BoundedSnapshotCache:
+    """Bounded FIFO cache with lock-free immutable snapshot reads for
+    free-threaded steady-state hits (replaces mutex-heavy ``lru_cache``)."""
+
+    def __init__(self, maxsize=512):
+        self._maxsize = maxsize
+        self._lock = threading.Lock()
+        self._data = {}
+        self._order = deque()
+        self._snap = {}
+
+    def get_or_compute(self, key, compute):
+        cached = self._snap.get(key)
+        if cached is not None:
+            return cached
+        value = compute()
+        with self._lock:
+            existing = self._data.get(key)
+            if existing is not None:
+                return existing
+            if len(self._data) >= self._maxsize:
+                oldest = self._order.popleft()
+                self._data.pop(oldest, None)
+            self._data[key] = value
+            self._order.append(key)
+            self._snap = dict(self._data)
+        return value
+
+    def cache_clear(self):
+        with self._lock:
+            self._data.clear()
+            self._order.clear()
+            self._snap = {}
 
 
 _LIBRARY = None
@@ -225,43 +273,43 @@ def _check(lib, code):
         raise BridgeError(lib.bridge_last_error().decode(errors="replace"))
 
 
-# PyTorch's streams, by id and device: they live for the process anyway
-# (external streams are refused).
-_STREAMS = {}
-
-
 def _stream(device):
-    """The current stream of ``device``: its handle and ``torch.cuda.Stream``."""
-    stream_id, index, device_type = torch._C._cuda_getCurrentStream(device)
-    stream = _STREAMS.get((stream_id, index))
+    """The current stream of ``device``: its handle and ``torch.cuda.Stream``,
+    cached per thread so concurrent launches never contend on a global dict."""
+    streamdata = torch._C._cuda_getCurrentStream(device)
+    cache = getattr(_TLS, "stream_cache", None)
+    if cache is None:
+        cache = {}
+        _TLS.stream_cache = cache
+    stream = cache.get(streamdata)
     if stream is None:
+        stream_id, index, device_type = streamdata
         if stream_id and not stream_id & 1:
             # c10 gives external streams their cudaStream_t as id (low bit clear).
             raise BridgeError(
                 "the bridge runs only on PyTorch's own streams, not external ones"
             )
+        if len(cache) >= _MAX_STREAM_CACHE:
+            cache.clear()
         stream = torch.cuda.Stream(
             stream_id=stream_id, device_index=index, device_type=device_type
         )
-        _STREAMS[(stream_id, index)] = stream
+        cache[streamdata] = stream
     return stream
 
 
-_LAUNCH_COUNT = 0
-_LAUNCH_COUNT_LOCK = threading.Lock()
+_LAUNCH_COUNTER = validation.ShardedCounter()
 
 
 def launch_count():
     """Process-wide count of successful bridged CubeK kernel launches."""
-    with _LAUNCH_COUNT_LOCK:
-        return _LAUNCH_COUNT
+    return _LAUNCH_COUNTER.value
 
 
 def _launch(code, lib, stream, tensors, record_stream):
     """Raises the bridge's error for a failed call and, if ``record_stream``
     (``None``: ``RECORD_STREAM``), records the tensors on the stream the call
     ran on."""
-    global _LAUNCH_COUNT
     # Recorded whether or not the call failed: a launch that failed its check
     # may still have been enqueued.
     if RECORD_STREAM if record_stream is None else record_stream:
@@ -270,8 +318,7 @@ def _launch(code, lib, stream, tensors, record_stream):
                 tensor.record_stream(stream)
     if code:
         raise BridgeError(lib.bridge_last_error().decode(errors="replace"))
-    with _LAUNCH_COUNT_LOCK:
-        _LAUNCH_COUNT += 1
+    _LAUNCH_COUNTER.inc()
 
 
 def _device(*tensors):
@@ -285,7 +332,8 @@ def _device(*tensors):
 def _observe(lib, device):
     """Installs ``device``'s observer before its first launch, so every kernel
     compiled for it is in ``_KERNELS``."""
-    if device in _OBSERVED_DEVICES:
+    global _OBSERVED_DEVICES_SNAP
+    if device in _OBSERVED_DEVICES_SNAP:
         return
     with _OBSERVER_LOCK:
         if device in _OBSERVED_DEVICES:
@@ -307,6 +355,7 @@ def _observe(lib, device):
         _CALLBACK_REFS.append(callback)
         _check(lib, lib.bridge_set_observer(device, callback))
         _OBSERVED_DEVICES.add(device)
+        _OBSERVED_DEVICES_SNAP = frozenset(_OBSERVED_DEVICES)
 
 
 # The library holds the observer callbacks for the life of the process.
@@ -331,60 +380,49 @@ def _numerics(contraction, exact_division):
     return (1 if contraction else 0, 1 if exact_division else 0)
 
 
+def _dtype_name_and_bytes(dtype):
+    cached = _DTYPE_INFO.get(dtype)
+    if cached is not None:
+        return cached
+    name = dtype if isinstance(dtype, str) else str(dtype).removeprefix("torch.")
+    return name, name.encode()
+
+
 def _dtype_name(dtype):
+    cached = _DTYPE_INFO.get(dtype)
+    if cached is not None:
+        return cached[0]
     if isinstance(dtype, str):
         return dtype
     return str(dtype).removeprefix("torch.")
 
 
 def _u64_array(values):
-    arr = (C.c_uint64 * len(values))(*values)
-    return arr
+    n = len(values)
+    ty = _U64_TYPES[n] if n < len(_U64_TYPES) else (C.c_uint64 * n)
+    return ty(*values)
 
 
 def _i64_array(values):
-    if not values:
-        return C.POINTER(C.c_int64)()
-    return (C.c_int64 * len(values))(*values)
-
-
-_F64_PACK = struct.Struct("=d")
-_I64_PACK = struct.Struct("=q")
-_I64_LIMIT = (1 << 63) - 1
+    n = len(values)
+    if not n:
+        return _NULL_I64_PTR
+    ty = _I64_TYPES[n] if n < len(_I64_TYPES) else (C.c_int64 * n)
+    return ty(*values)
 
 
 def _pack_scalars(semantic, scalars):
     """Validates and packs descriptor runtime ``scalars`` into signed i64 slots
     (float64 scalar values travel as their bit pattern, matching ``launch.py``)."""
     decls = semantic.get("scalars") or ()
-    if len(scalars) != len(decls):
-        raise BridgeError(
-            f"got {len(scalars)} runtime scalars for {len(decls)} declared"
+    is_float = tuple(d.get("dtype") == "float64" for d in decls)
+    is_positive = tuple(bool(d.get("positive")) for d in decls)
+    try:
+        return validation.pack_scalars(
+            scalars, is_float, is_positive, check_domain=True
         )
-    packed = []
-    for i, (val, decl) in enumerate(zip(scalars, decls, strict=True)):
-        if decl.get("dtype") == "float64":
-            bits = _I64_PACK.unpack(_F64_PACK.pack(float(val)))[0]
-            packed.append(bits)
-        else:
-            if isinstance(val, bool):
-                raise BridgeError(
-                    f"runtime scalar slot {i} expects int64, got bool: {val!r}"
-                )
-            try:
-                iv = operator.index(val)
-            except TypeError as exc:
-                raise BridgeError(
-                    f"runtime scalar slot {i} is not an integer: {val!r}"
-                ) from exc
-            if not -_I64_LIMIT <= iv <= _I64_LIMIT:
-                raise BridgeError(f"runtime scalar slot {i} outside signed i64: {iv}")
-            if decl.get("positive") and iv <= 0:
-                raise BridgeError(
-                    f"runtime scalar slot {i} = {iv} violates positive index domain"
-                )
-            packed.append(iv)
-    return tuple(packed)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise BridgeError(str(exc)) from exc
 
 
 def _read_owned_json(lib, ptr):
@@ -415,7 +453,68 @@ def test_add_one(input, output, *, record_stream=None):
     _launch(code, lib, stream, (input, output), record_stream)
 
 
-@lru_cache(maxsize=512)
+_REDUCE_CANDIDATES_CACHE = _BoundedSnapshotCache(512)
+_FUSED_CANDIDATES_CACHE = _BoundedSnapshotCache(512)
+_COMPOSED_CANDIDATES_CACHE = _BoundedSnapshotCache(512)
+
+
+def _index_workspace_meta(info):
+    ws_bytes = info.get("workspace_bytes")
+    req = {
+        c["name"]: bool(c.get("requires_workspace")) for c in info.get("candidates", ())
+    }
+    return info, req, ws_bytes
+
+
+def _reduce_candidates_entry(
+    device,
+    shape,
+    strides,
+    out_shape,
+    out_strides,
+    axis,
+    input_dtype,
+    acc_dtype,
+    output_dtype,
+    has_epilogue,
+):
+    key = (
+        device,
+        shape,
+        strides,
+        out_shape,
+        out_strides,
+        axis,
+        input_dtype,
+        acc_dtype,
+        output_dtype,
+        has_epilogue,
+    )
+
+    def _compute():
+        lib = _LIBRARY or library()
+        rank = len(shape)
+        out_ptr = C.c_void_p()
+        code = lib.bridge_reduce_candidates(
+            device,
+            _u64_array(shape),
+            _u64_array(strides),
+            _u64_array(out_shape),
+            _u64_array(out_strides),
+            rank,
+            axis,
+            input_dtype.encode(),
+            acc_dtype.encode(),
+            output_dtype.encode(),
+            1 if has_epilogue else 0,
+            C.byref(out_ptr),
+        )
+        _check(lib, code)
+        return _index_workspace_meta(_read_owned_json(lib, out_ptr))
+
+    return _REDUCE_CANDIDATES_CACHE.get_or_compute(key, _compute)
+
+
 def _reduce_candidates_cached(
     device,
     shape,
@@ -428,25 +527,18 @@ def _reduce_candidates_cached(
     output_dtype,
     has_epilogue,
 ):
-    lib = _LIBRARY or library()
-    rank = len(shape)
-    out_ptr = C.c_void_p()
-    code = lib.bridge_reduce_candidates(
+    return _reduce_candidates_entry(
         device,
-        _u64_array(shape),
-        _u64_array(strides),
-        _u64_array(out_shape),
-        _u64_array(out_strides),
-        rank,
+        shape,
+        strides,
+        out_shape,
+        out_strides,
         axis,
-        input_dtype.encode(),
-        acc_dtype.encode(),
-        output_dtype.encode(),
-        1 if has_epilogue else 0,
-        C.byref(out_ptr),
-    )
-    _check(lib, code)
-    return _read_owned_json(lib, out_ptr)
+        input_dtype,
+        acc_dtype,
+        output_dtype,
+        has_epilogue,
+    )[0]
 
 
 def _device_index(device):
@@ -496,18 +588,26 @@ def reduce_candidates(
     )
 
 
-@lru_cache(maxsize=512)
+def _fused_reduce_candidates_entry(device, semantic_json, layout_json):
+    key = (device, semantic_json, layout_json)
+
+    def _compute():
+        lib = _LIBRARY or library()
+        out_ptr = C.c_void_p()
+        code = lib.bridge_fused_reduce_candidates(
+            device,
+            semantic_json.encode(),
+            layout_json.encode(),
+            C.byref(out_ptr),
+        )
+        _check(lib, code)
+        return _index_workspace_meta(_read_owned_json(lib, out_ptr))
+
+    return _FUSED_CANDIDATES_CACHE.get_or_compute(key, _compute)
+
+
 def _fused_reduce_candidates_cached(device, semantic_json, layout_json):
-    lib = _LIBRARY or library()
-    out_ptr = C.c_void_p()
-    code = lib.bridge_fused_reduce_candidates(
-        device,
-        semantic_json.encode(),
-        layout_json.encode(),
-        C.byref(out_ptr),
-    )
-    _check(lib, code)
-    return _read_owned_json(lib, out_ptr)
+    return _fused_reduce_candidates_entry(device, semantic_json, layout_json)[0]
 
 
 def fused_reduce_candidates(device, semantic, layout):
@@ -520,22 +620,26 @@ def fused_reduce_candidates(device, semantic, layout):
     )
 
 
-@lru_cache(maxsize=512)
 def _composed_reduce_candidates_cached(
     device, semantic_json, layout_json, packed_scalars
 ):
-    lib = _LIBRARY or library()
-    out_ptr = C.c_void_p()
-    code = lib.bridge_composed_reduce_candidates(
-        device,
-        semantic_json.encode(),
-        layout_json.encode(),
-        _i64_array(packed_scalars),
-        len(packed_scalars),
-        C.byref(out_ptr),
-    )
-    _check(lib, code)
-    return _read_owned_json(lib, out_ptr)
+    key = (device, semantic_json, layout_json, packed_scalars)
+
+    def _compute():
+        lib = _LIBRARY or library()
+        out_ptr = C.c_void_p()
+        code = lib.bridge_composed_reduce_candidates(
+            device,
+            semantic_json.encode(),
+            layout_json.encode(),
+            _i64_array(packed_scalars),
+            len(packed_scalars),
+            C.byref(out_ptr),
+        )
+        _check(lib, code)
+        return _read_owned_json(lib, out_ptr)
+
+    return _COMPOSED_CANDIDATES_CACHE.get_or_compute(key, _compute)
 
 
 def composed_reduce_candidates(device, semantic, layout, *, scalars=()):
@@ -582,7 +686,7 @@ def _validate_workspace_tensor(tensor, device, name):
         raise BridgeError(f"workspace {name} must be contiguous")
 
 
-def _workspace_args(device, info, candidate_name, workspace):
+def _workspace_args_indexed(device, req_map, ws_bytes, candidate_name, workspace):
     if workspace is not None:
         partials, partial_indices, arrivals = workspace
         _validate_workspace_tensor(partials, device, "partials")
@@ -600,12 +704,8 @@ def _workspace_args(device, info, candidate_name, workspace):
             arrivals.numel() * arrivals.element_size(),
             (partials, partial_indices, arrivals),
         )
-    entry = next(
-        (c for c in info["candidates"] if c["name"] == candidate_name),
-        None,
-    )
-    if entry is not None and entry["requires_workspace"]:
-        ws = allocate_workspace(device, info["workspace_bytes"])
+    if req_map.get(candidate_name):
+        ws = allocate_workspace(device, ws_bytes)
         partials, partial_indices, arrivals = ws
         return (
             partials.data_ptr(),
@@ -619,6 +719,11 @@ def _workspace_args(device, info, candidate_name, workspace):
             ws,
         )
     return (0, 0, 0, 0, 0, 0, ())
+
+
+def _workspace_args(device, info, candidate_name, workspace):
+    _, req_map, ws_bytes = _index_workspace_meta(info)
+    return _workspace_args_indexed(device, req_map, ws_bytes, candidate_name, workspace)
 
 
 _span_bytes = validation.tensor_span_bytes
@@ -718,15 +823,20 @@ def _reduce_launch_raw(
     record_stream=None,
     input_bytes=None,
     output_bytes=None,
+    device=None,
+    in_ptr=None,
+    out_ptr=None,
+    cand_bytes=None,
 ):
     lib = _LIBRARY or library()
-    device = _device(input, output)
+    if device is None:
+        device = _device(input, output)
     _observe(lib, device)
     stream = _stream(device)
-    in_dtype = _dtype_name(input.dtype)
-    acc_name = _dtype_name(acc_dtype)
-    out_dtype = _dtype_name(output.dtype)
-    info = _reduce_candidates_cached(
+    in_dtype, in_dtype_b = _dtype_name_and_bytes(input.dtype)
+    acc_name, acc_name_b = _dtype_name_and_bytes(acc_dtype)
+    out_dtype, out_dtype_b = _dtype_name_and_bytes(output.dtype)
+    _, req_map, ws_bytes = _reduce_candidates_entry(
         device,
         shape,
         strides,
@@ -739,16 +849,16 @@ def _reduce_launch_raw(
         False,
     )
     ws_p_ptr, ws_p_bytes, ws_i_ptr, ws_i_bytes, ws_a_ptr, ws_a_bytes, ws_tensors = (
-        _workspace_args(device, info, candidate, workspace)
+        _workspace_args_indexed(device, req_map, ws_bytes, candidate, workspace)
     )
     in_bytes = _span_bytes(input) if input_bytes is None else input_bytes
     out_bytes = _span_bytes(output) if output_bytes is None else output_bytes
     code = lib.bridge_reduce_launch(
         device,
         stream.cuda_stream,
-        input.data_ptr(),
+        input.data_ptr() if in_ptr is None else in_ptr,
         in_bytes,
-        output.data_ptr(),
+        output.data_ptr() if out_ptr is None else out_ptr,
         out_bytes,
         _u64_array(shape),
         _u64_array(strides),
@@ -756,10 +866,10 @@ def _reduce_launch_raw(
         _u64_array(out_strides),
         len(shape),
         axis,
-        in_dtype.encode(),
-        acc_name.encode(),
-        out_dtype.encode(),
-        candidate.encode(),
+        in_dtype_b,
+        acc_name_b,
+        out_dtype_b,
+        candidate.encode() if cand_bytes is None else cand_bytes,
         ws_p_ptr,
         ws_p_bytes,
         ws_i_ptr,
@@ -769,7 +879,13 @@ def _reduce_launch_raw(
         1 if static_sizes else 0,
         *_numerics(contraction, exact_division),
     )
-    _launch(code, lib, stream, (input, output, *ws_tensors), record_stream)
+    _launch(
+        code,
+        lib,
+        stream,
+        (input, output, *ws_tensors) if ws_tensors else (input, output),
+        record_stream,
+    )
 
 
 def sum_rows(
@@ -825,6 +941,10 @@ def sum_rows_unchecked(
     contraction=True,
     exact_division=False,
     record_stream=None,
+    _device=None,
+    _in_ptr=None,
+    _out_ptr=None,
+    _cand_bytes=None,
 ):
     """``sum_rows`` over ``rows x cols`` values from ``input.data_ptr()``, for
     callers whose own rules proved the layout, dtypes and alignment."""
@@ -845,6 +965,64 @@ def sum_rows_unchecked(
         record_stream=record_stream,
         input_bytes=rows * cols * input.element_size(),
         output_bytes=rows * output.element_size(),
+        device=_device,
+        in_ptr=_in_ptr,
+        out_ptr=_out_ptr,
+        cand_bytes=_cand_bytes,
+    )
+
+
+def _fused_reduce_validated(
+    device,
+    semantic_json,
+    layout_json,
+    sem_bytes,
+    lay_bytes,
+    cand_bytes,
+    tensors,
+    ptrs,
+    spans,
+    candidate,
+    *,
+    workspace=None,
+    contraction=True,
+    exact_division=False,
+    record_stream=None,
+):
+    """Internal launch path for ``FusedKernel`` after unified contract validation."""
+    lib = _LIBRARY or library()
+    _observe(lib, device)
+    stream = _stream(device)
+    _, req_map, ws_bytes = _fused_reduce_candidates_entry(
+        device, semantic_json, layout_json
+    )
+    ws_p_ptr, ws_p_bytes, ws_i_ptr, ws_i_bytes, ws_a_ptr, ws_a_bytes, ws_tensors = (
+        _workspace_args_indexed(device, req_map, ws_bytes, candidate, workspace)
+    )
+    count = len(tensors)
+    code = lib.bridge_fused_reduce(
+        device,
+        stream.cuda_stream,
+        sem_bytes,
+        lay_bytes,
+        _u64_array(ptrs),
+        _u64_array(spans),
+        count,
+        cand_bytes,
+        ws_p_ptr,
+        ws_p_bytes,
+        ws_i_ptr,
+        ws_i_bytes,
+        ws_a_ptr,
+        ws_a_bytes,
+        *_numerics(contraction, exact_division),
+    )
+    _launch(
+        code,
+        lib,
+        stream,
+        (*tensors, *ws_tensors) if ws_tensors else tensors,
+        record_stream,
     )
 
 
@@ -883,35 +1061,25 @@ def fused_reduce(
         ):
             given = [_dtype_name(t.dtype) for t in tensors]
             raise BridgeError(f"buffers {given} for the descriptor's {declared}")
-    lib = _LIBRARY or library()
     device = _device(*tensors)
-    _observe(lib, device)
-    stream = _stream(device)
-    info = _fused_reduce_candidates_cached(device, semantic_json, layout_json)
-    ws_p_ptr, ws_p_bytes, ws_i_ptr, ws_i_bytes, ws_a_ptr, ws_a_bytes, ws_tensors = (
-        _workspace_args(device, info, candidate, workspace)
-    )
-    count = len(tensors)
-    pointers = (C.c_uint64 * count)(*(t.data_ptr() for t in tensors))
-    sizes = (C.c_uint64 * count)(*(_span_bytes(t) for t in tensors))
-    code = lib.bridge_fused_reduce(
+    ptrs = tuple(t.data_ptr() for t in tensors)
+    spans = tuple(_span_bytes(t) for t in tensors)
+    _fused_reduce_validated(
         device,
-        stream.cuda_stream,
+        semantic_json,
+        layout_json,
         sem_bytes,
         lay_bytes,
-        pointers,
-        sizes,
-        count,
         cand_bytes,
-        ws_p_ptr,
-        ws_p_bytes,
-        ws_i_ptr,
-        ws_i_bytes,
-        ws_a_ptr,
-        ws_a_bytes,
-        *_numerics(contraction, exact_division),
+        tensors,
+        ptrs,
+        spans,
+        candidate,
+        workspace=workspace,
+        contraction=contraction,
+        exact_division=exact_division,
+        record_stream=record_stream,
     )
-    _launch(code, lib, stream, (*tensors, *ws_tensors), record_stream)
 
 
 def _validate_composed_runtime(semantic, layout, tensors, packed_scalars):
@@ -1012,6 +1180,47 @@ def _validate_composed_runtime(semantic, layout, tensors, packed_scalars):
     return device, ptrs, spans
 
 
+def _composed_reduce_launch_validated(
+    device,
+    sem_bytes,
+    lay_bytes,
+    cand_bytes,
+    tensors,
+    ptrs,
+    spans,
+    packed_scalars,
+    *,
+    static_sizes=False,
+    contraction=True,
+    exact_division=False,
+    record_stream=None,
+):
+    """Internal launch path for ``ComposedKernel`` after enforcing the full
+    unified launch contract (strict scalar packing, effects, device, dtype,
+    layout/bounds, byte-interval output aliasing, and logical-vs-physical
+    domain agreement). Public ``composed_reduce_launch`` always runs full
+    validation directly."""
+    lib = _LIBRARY or library()
+    _observe(lib, device)
+    stream = _stream(device)
+    count = len(tensors)
+    code = lib.bridge_composed_reduce_launch(
+        device,
+        stream.cuda_stream,
+        sem_bytes,
+        lay_bytes,
+        _u64_array(ptrs),
+        _u64_array(spans),
+        count,
+        _i64_array(packed_scalars),
+        len(packed_scalars),
+        cand_bytes,
+        1 if static_sizes else 0,
+        *_numerics(contraction, exact_division),
+    )
+    _launch(code, lib, stream, tensors, record_stream)
+
+
 def composed_reduce_launch(
     semantic,
     layout,
@@ -1038,24 +1247,17 @@ def composed_reduce_launch(
         cand_bytes = candidate.encode()
     else:
         sem_bytes, lay_bytes, cand_bytes = _prepared
-    lib = _LIBRARY or library()
-    _observe(lib, device)
-    stream = _stream(device)
-    count = len(tensors)
-    pointers = (C.c_uint64 * count)(*ptrs)
-    sizes = (C.c_uint64 * count)(*spans)
-    code = lib.bridge_composed_reduce_launch(
+    _composed_reduce_launch_validated(
         device,
-        stream.cuda_stream,
         sem_bytes,
         lay_bytes,
-        pointers,
-        sizes,
-        count,
-        _i64_array(packed),
-        len(packed),
         cand_bytes,
-        1 if static_sizes else 0,
-        *_numerics(contraction, exact_division),
+        tensors,
+        ptrs,
+        spans,
+        packed,
+        static_sizes=static_sizes,
+        contraction=contraction,
+        exact_division=exact_division,
+        record_stream=record_stream,
     )
-    _launch(code, lib, stream, tensors, record_stream)

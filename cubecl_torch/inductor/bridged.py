@@ -10,17 +10,21 @@ that plan's would be. Legality (``legality.cubek_reason`` /
 CubeK routine strictly by its opaque ``plan.candidate`` name.
 """
 
+import json
 import threading
+from collections import deque
 from contextlib import contextmanager
 from types import SimpleNamespace
 
 import torch
 
 from cubecl_torch.compiler.indexing import evaluate
-from cubecl_torch.compiler.plan import CUBEK_RULE
-from cubecl_torch.inductor.legality import bridged_rows
-from cubecl_torch.runtime import bridge
+from cubecl_torch.compiler.plan import COMPOSED_REDUCE, CUBEK_RULE, PhysicalCandidate
+from cubecl_torch.inductor import legality
+from cubecl_torch.runtime import bridge, validation
 from cubecl_torch.runtime.launch import LaunchContractError
+
+MAX_BRIDGED_CACHE = 256
 
 
 class BridgedKernel:
@@ -35,6 +39,7 @@ class BridgedKernel:
     def __init__(self, semantic, plan, contract, numerics):
         self.contract = contract
         self.device = contract.device
+        self._device_index = contract._device_index
         self.resources = contract.resources
         self.attributes = {}
         self.launch_check = contract.launch_check
@@ -42,9 +47,21 @@ class BridgedKernel:
         self._input = next(op["buffer"] for op in ops if op["op"] == "load")
         self._output = next(op["buffer"] for op in ops if op["op"] == "store")
         self._semantic = semantic
+        self._geom_slots = validation.geometry_scalar_slots(semantic)
         self._rows = {}
+        self._rows_order = deque()
+        self._rows_snap = {}
+        self._resolved = {}
+        self._resolved_order = deque()
+        self._resolved_snap = {}
         self._outer = semantic["outer"]
         self._extent = semantic["reduction_extent"]
+        self._static_rows = (
+            self._outer["value"] if self._outer.get("op") == "constant" else None
+        )
+        self._static_cols = (
+            self._extent["value"] if self._extent.get("op") == "constant" else None
+        )
         self._options = {
             # Inductor writes static sizes as literals: so does CubeCL, given
             # the layout.
@@ -55,16 +72,16 @@ class BridgedKernel:
             "exact_division": numerics.exact_division,
         }
         self._candidate = plan.candidate
+        self._cand_bytes = self._candidate.encode()
         self.artifact = SimpleNamespace(entry=None, repeatable=True)
         self._entries = {}
         self._prepared = None
         self._lock = threading.RLock()
-        self._launch_count = 0
+        self._launch_counter = validation.ShardedCounter()
 
     @property
     def launch_count(self):
-        with self._lock:
-            return self._launch_count
+        return self._launch_counter.value
 
     def geometry(self, scalars):
         return self.contract.geometry(scalars)
@@ -74,39 +91,65 @@ class BridgedKernel:
 
         Static bridged plans carry their concrete candidate name directly.
         Dynamic bridged plans (``CUBEK_RULE``) query CubeK's own ``select.rs``
-        rule for the actual runtime ``(rows, cols)`` via the LRU-cached
+        rule for the actual runtime ``(rows, cols)`` via the snapshot-cached
         ``bridge.reduce_candidates`` so different dynamic shapes never share a
         stale geometry-specific routine.
         """
         if self._candidate != CUBEK_RULE:
-            return self._candidate
+            return self._candidate, self._cand_bytes
         inp = tensors[self._input]
         out = tensors[self._output]
-        info = bridge.reduce_candidates(
-            inp.get_device(),
-            (rows, cols),
-            (cols, 1),
-            (rows, 1),
-            (1, 1),
-            1,
-            inp.dtype,
-            "float32",
-            out.dtype,
-            has_epilogue=False,
-        )
-        cname = info.get("cubek_selected")
-        if cname is None:
-            return None
-        entry = next((c for c in info["candidates"] if c["name"] == cname), None)
-        if entry is None or not entry["applicable"] or entry["is_atomic"]:
-            return None
-        return cname
+        key = (self._device_index, rows, cols, inp.dtype, out.dtype)
+        cached = self._resolved_snap.get(key)
+        if cached is None:
+            info = bridge.reduce_candidates(
+                self._device_index,
+                (rows, cols),
+                (cols, 1),
+                (rows, 1),
+                (1, 1),
+                1,
+                inp.dtype,
+                "float32",
+                out.dtype,
+                has_epilogue=False,
+            )
+            cname = info.get("cubek_selected")
+            if cname is not None:
+                entry = next(
+                    (c for c in info["candidates"] if c["name"] == cname), None
+                )
+                if entry is None or not entry["applicable"] or entry["is_atomic"]:
+                    cname = None
+            cached = (cname, cname.encode() if cname is not None else b"")
+            with self._lock:
+                existing = self._resolved.get(key)
+                if existing is not None:
+                    cached = existing
+                else:
+                    if len(self._resolved) >= MAX_BRIDGED_CACHE:
+                        oldest = self._resolved_order.popleft()
+                        self._resolved.pop(oldest, None)
+                    self._resolved[key] = cached
+                    self._resolved_order.append(key)
+                    self._resolved_snap = dict(self._resolved)
+        return cached
 
-    def _launch(self, scalars, tensors):
-        rows = evaluate(self._outer, scalars)
+    def _launch_validated(
+        self, packed, tensors, ptrs, span_bytes, *, record_stream=None
+    ):
+        rows = (
+            self._static_rows
+            if self._static_rows is not None
+            else evaluate(self._outer, packed)
+        )
         if rows:
-            cols = evaluate(self._extent, scalars)
-            cname = self._resolve_candidate(tensors, rows, cols)
+            cols = (
+                self._static_cols
+                if self._static_cols is not None
+                else evaluate(self._extent, packed)
+            )
+            cname, cand_bytes = self._resolve_candidate(tensors, rows, cols)
             if cname is None:
                 raise bridge.BridgeError(
                     f"no qualified non-atomic CubeK candidate for ({rows}, {cols})"
@@ -117,38 +160,67 @@ class BridgedKernel:
                 rows,
                 cols,
                 cname,
+                _device=self._device_index,
+                _in_ptr=ptrs[self._input],
+                _out_ptr=ptrs[self._output],
+                _cand_bytes=cand_bytes,
+                record_stream=record_stream,
                 **self._options,
             )
         return rows
 
-    def _check(self, scalars, tensors):
+    def _launch(self, scalars, tensors):
+        packed = self.contract.slots(scalars)
+        ptrs = tuple(t.data_ptr() for t in tensors)
+        span_bytes = tuple(validation.tensor_span_bytes(t) for t in tensors)
+        return self._launch_validated(packed, tensors, ptrs, span_bytes)
+
+    def _check_validated(self, packed, tensors, ptrs):
         """The runtime facts legality proved for the tuner's class."""
-        if any(
-            tensors[i].data_ptr() % bridge.ALIGNMENT
-            for i in (self._input, self._output)
+        if (
+            ptrs[self._input] % bridge.ALIGNMENT
+            or ptrs[self._output] % bridge.ALIGNMENT
         ):
             raise LaunchContractError(
                 "layout", "bridged rows and output must be 16-byte aligned"
             )
-        key = tuple(scalars)
-        if key not in self._rows:
-            if len(self._rows) >= 64:
-                self._rows.clear()
-            self._rows[key] = bridged_rows(self._semantic, scalars)
-        if not self._rows[key]:
+        geom_key = (
+            tuple(packed[i] for i in self._geom_slots) if self._geom_slots else ()
+        )
+        ok = self._rows_snap.get(geom_key)
+        if ok is None:
+            ok = legality.bridged_rows(self._semantic, packed)
+            with self._lock:
+                existing = self._rows.get(geom_key)
+                if existing is not None:
+                    ok = existing
+                else:
+                    if len(self._rows) >= MAX_BRIDGED_CACHE:
+                        oldest = self._rows_order.popleft()
+                        self._rows.pop(oldest, None)
+                    self._rows[geom_key] = ok
+                    self._rows_order.append(geom_key)
+                    self._rows_snap = dict(self._rows)
+        if not ok:
             raise LaunchContractError(
                 "layout", "bridged rows must be contiguous and non-empty"
             )
 
-    def __call__(self, scalars, *tensors):
-        with self._lock:
-            self.contract._validate(scalars, tensors)
-            self._check(scalars, tensors)
-            if self.launch_check is not None:
-                self.launch_check(scalars, tensors)
-            if self._launch(scalars, tensors):
-                self._launch_count += 1
-            return tensors[-1]
+    def _check(self, scalars, tensors):
+        packed = self.contract.slots(scalars)
+        ptrs = tuple(t.data_ptr() for t in tensors)
+        self._check_validated(packed, tensors, ptrs)
+
+    def __call__(self, scalars, *tensors, record_stream=None):
+        packed, _n, ptrs, span_bytes = self.contract._validate_bridge(scalars, tensors)
+        self._check_validated(packed, tensors, ptrs)
+        if self.launch_check is not None:
+            self.launch_check(scalars, tensors)
+        if self._launch_validated(
+            packed, tensors, ptrs, span_bytes, record_stream=record_stream
+        ):
+            self._launch_counter.inc()
+        return tensors[-1]
 
     def _entry(self, scalars, tensors):
         """The CUDA kernel CubeK launches for this shape, from one profiled
@@ -156,10 +228,7 @@ class BridgedKernel:
         arrival-counter memsets are excluded)."""
         key = tuple(scalars)
         if key not in self._entries:
-            dev = torch.device(self.device)
-            device_index = (
-                torch.cuda.current_device() if dev.index is None else dev.index
-            )
+            device_index = self._device_index
             torch.cuda.synchronize(self.device)
             with torch.profiler.profile(
                 activities=[torch.profiler.ProfilerActivity.CUDA]
@@ -191,9 +260,16 @@ class BridgedKernel:
         with self._lock, torch.cuda.device(self.device):
             if self._prepared is not None:
                 raise ValueError("nested prepared timing scope")
-            self(scalars, *tensors)
+            packed, _n, ptrs, span_bytes = self.contract._validate_bridge(
+                scalars, tensors
+            )
+            self._check_validated(packed, tensors, ptrs)
+            if self.launch_check is not None:
+                self.launch_check(scalars, tensors)
+            if self._launch_validated(packed, tensors, ptrs, span_bytes):
+                self._launch_counter.inc()
             self.artifact.entry = self._entry(scalars, tensors)
-            self._prepared = (scalars, tensors)
+            self._prepared = (packed, tensors, ptrs, span_bytes)
             try:
                 yield self
             finally:
@@ -203,8 +279,7 @@ class BridgedKernel:
         """The CUDA source and PTX of each kernel this kernel's prepared shapes
         launched, as NVRTC took and returned them (``bridge.compiled_kernel``),
         in entry order: the files a compiled plan's directory would hold."""
-        dev = torch.device(self.device)
-        device = torch.cuda.current_device() if dev.index is None else dev.index
+        device = self._device_index
         kernels = []
         for entry in sorted(set(self._entries.values())):
             kernel = bridge.compiled_kernel(device, entry)
@@ -221,9 +296,9 @@ class BridgedKernel:
             raise ValueError("invalid prepared batch repeat")
         if self._prepared is None:
             raise ValueError("prepare with a validated launch first")
-        scalars, tensors = self._prepared
+        packed, tensors, ptrs, span_bytes = self._prepared
         for _ in range(repeat):
-            self._launch(scalars, tensors)
+            self._launch_validated(packed, tensors, ptrs, span_bytes)
 
 
 class BridgedCompiled:
@@ -239,8 +314,8 @@ class BridgedCompiled:
         self.entrypoint = None
         self.load_compile_ms = 0.0
 
-    def __call__(self, scalars, *tensors):
-        return self.kernel(scalars, *tensors)
+    def __call__(self, scalars, *tensors, record_stream=None):
+        return self.kernel(scalars, *tensors, record_stream=record_stream)
 
 
 class FusedKernel(BridgedKernel):
@@ -254,27 +329,34 @@ class FusedKernel(BridgedKernel):
 
         self.contract = contract
         self.device = contract.device
+        self._device_index = contract._device_index
         self.resources = contract.resources
         self.attributes = {}
         self.launch_check = contract.launch_check
         self._semantic = semantic
         self._outer = semantic["outer"]
+        self._static_rows = (
+            self._outer["value"] if self._outer.get("op") == "constant" else None
+        )
         self._layout, reason = fused_operand(semantic, layouts)
         if reason is not None:
             raise ValueError(reason)
         self._candidate = plan.candidate
-        import json
-
         declared = tuple(b["dtype"] for b in semantic["buffers"])
         sem_json = json.dumps(semantic, sort_keys=True, separators=(",", ":"))
         lay_json = json.dumps(self._layout, sort_keys=True, separators=(",", ":"))
+        self._sem_json = sem_json
+        self._lay_json = lay_json
+        self._sem_bytes = sem_json.encode()
+        self._lay_bytes = lay_json.encode()
+        self._cand_bytes = self._candidate.encode()
         self._prepared_bridge = (
             declared,
             sem_json,
             lay_json,
-            sem_json.encode(),
-            lay_json.encode(),
-            self._candidate.encode(),
+            self._sem_bytes,
+            self._lay_bytes,
+            self._cand_bytes,
         )
         self._numerics = {
             "contraction": numerics.fp_contract,
@@ -284,24 +366,36 @@ class FusedKernel(BridgedKernel):
         self._entries = {}
         self._prepared = None
         self._lock = threading.RLock()
-        self._launch_count = 0
+        self._launch_counter = validation.ShardedCounter()
 
-    def _launch(self, scalars, tensors):
-        rows = evaluate(self._outer, scalars)
+    def _launch_validated(
+        self, packed, tensors, ptrs, span_bytes, *, record_stream=None
+    ):
+        rows = (
+            self._static_rows
+            if self._static_rows is not None
+            else evaluate(self._outer, packed)
+        )
         if rows:
-            bridge.fused_reduce(
-                self._semantic,
-                self._layout,
+            bridge._fused_reduce_validated(
+                self._device_index,
+                self._sem_json,
+                self._lay_json,
+                self._sem_bytes,
+                self._lay_bytes,
+                self._cand_bytes,
                 tensors,
+                ptrs,
+                span_bytes,
                 self._candidate,
-                _prepared=self._prepared_bridge,
+                record_stream=record_stream,
                 **self._numerics,
             )
         return rows
 
-    def _check(self, scalars, tensors):
+    def _check_validated(self, packed, tensors, ptrs):
         """The replay reads every buffer through its recorded indices: the
-        contract's validation is the whole launch fact."""
+        contract's unified validation is the whole launch fact."""
 
 
 class FusedCompiled(BridgedCompiled):
@@ -318,25 +412,27 @@ class FusedCompiled(BridgedCompiled):
 
 
 class ComposedKernel(BridgedKernel):
-    """``LoadedKernel``'s interface over ``bridge.composed_reduce_launch``:
+    """``LoadedKernel``'s interface over ``bridge._composed_reduce_launch_validated``:
     a generalized multi-barrier schema-3 reduction (``K >= 1`` barriers,
     ``M_k >= 1`` parallel scalar reductions per barrier, optional outer-only or
     dual-scope outputs) executed through CubeK's ``ComposeCandidate`` seam by
     opaque ``plan.candidate`` name (or ``CUBEK_RULE`` for dynamic-shape
     descriptors).
 
-    Every call validates against ``self.contract._validate(scalars, tensors)``
-    (preserving storage bounds, device, dtype, layout, scalar domain, and
-    output aliasing contracts) before launching.
+    Every call validates once against ``self.contract._validate_bridge(scalars, tensors)``
+    plus effect and logical-vs-physical domain checks (preserving strict scalar
+    packing, storage bounds, device, dtype, layout, byte-interval output
+    aliasing, and domain contracts) before launching.
     """
 
     def __init__(self, semantic, plan, layouts, contract, numerics):
-        import json
-
-        from cubecl_torch.inductor.legality import composed_operand
+        effects = semantic.get("effects") or {}
+        if effects.get("rng") or effects.get("mutation"):
+            raise ValueError("composed_reduce_launch refuses rng or mutation effects")
 
         self.contract = contract
         self.device = contract.device
+        self._device_index = contract._device_index
         self.resources = contract.resources
         self.attributes = {}
         self.launch_check = contract.launch_check
@@ -344,22 +440,43 @@ class ComposedKernel(BridgedKernel):
         self._outer = semantic["outer"]
         self._raw_layouts = layouts or {}
         self._candidate = plan.candidate
+        self._num_scalars = len(semantic.get("scalars") or ())
+        self._geom_slots = validation.geometry_scalar_slots(semantic, self._raw_layouts)
+        # Keep CubeCL static_sizes flag identical to prior codegen contract.
         self._static = all(
             semantic[k]["op"] == "constant" for k in ("outer", "reduction_extent")
         ) and not semantic.get("scalars")
-        self._sem_bytes = json.dumps(
-            semantic, sort_keys=True, separators=(",", ":")
-        ).encode()
+        self._sem_json = json.dumps(semantic, sort_keys=True, separators=(",", ":"))
+        self._sem_bytes = self._sem_json.encode()
         self._cand_bytes = self._candidate.encode()
-        if self._static:
-            self._layout, reason = composed_operand(semantic, self._raw_layouts, ())
+        if not self._geom_slots:
+            zero_scalars = (0,) * self._num_scalars
+            self._static_layout, reason = legality.composed_operand(
+                semantic, self._raw_layouts, zero_scalars
+            )
             if reason is not None:
                 raise ValueError(reason)
-            lay_bytes = json.dumps(
-                self._layout, sort_keys=True, separators=(",", ":")
-            ).encode()
-            self._prepared_bridge = (self._sem_bytes, lay_bytes, self._cand_bytes)
+            domain_err = validation.validate_composed_domain(
+                semantic, self._static_layout, zero_scalars
+            )
+            if domain_err is not None:
+                raise ValueError(domain_err)
+            self._static_rows = evaluate(self._outer, zero_scalars)
+            self._static_lay_json = json.dumps(
+                self._static_layout, sort_keys=True, separators=(",", ":")
+            )
+            self._static_lay_bytes = self._static_lay_json.encode()
+            self._layout = self._static_layout
+            self._prepared_bridge = (
+                self._sem_bytes,
+                self._static_lay_bytes,
+                self._cand_bytes,
+            )
         else:
+            self._static_layout = None
+            self._static_rows = None
+            self._static_lay_json = None
+            self._static_lay_bytes = None
             self._layout = None
             self._prepared_bridge = None
         self._options = {
@@ -370,32 +487,27 @@ class ComposedKernel(BridgedKernel):
         self.artifact = SimpleNamespace(entry=None, repeatable=True)
         self._entries = {}
         self._resolved = {}
+        self._resolved_order = deque()
+        self._resolved_snap = {}
+        self._dynamic_layouts = {}
+        self._dynamic_layouts_order = deque()
+        self._dynamic_layouts_snap = {}
         self._prepared = None
         self._lock = threading.RLock()
-        self._launch_count = 0
+        self._launch_counter = validation.ShardedCounter()
 
-    def _resolve_candidate(self, scalars, tensors, resolved_layout):
+    def _resolve_candidate_fast(self, device, resolved_layout, lay_json, packed):
         """Resolves a concrete qualified CubeK candidate for ``CUBEK_RULE`` launches.
 
         Static plans with a concrete opaque candidate name return it directly.
-        Dynamic ``CUBEK_RULE`` launches query ``bridge.composed_reduce_candidates``
-        for the actual runtime geometry (cached per device + resolved layout) and
-        verify applicability, non-atomic policy, and ``cubek_qualification_reason``
-        so dynamic rule resolution can never execute an unqualified realization.
+        Dynamic ``CUBEK_RULE`` launches query ``bridge._composed_reduce_candidates_cached``
+        for the actual runtime geometry (bounded FIFO cap 256 with immutable
+        snapshot reads) and verify applicability, non-atomic policy, and
+        ``cubek_qualification_reason`` so dynamic rule resolution can never
+        execute an unqualified realization.
         """
         if self._candidate != CUBEK_RULE:
             return self._candidate, self._cand_bytes
-        from cubecl_torch.compiler.plan import COMPOSED_REDUCE, PhysicalCandidate
-        from cubecl_torch.inductor.legality import cubek_qualification_reason
-
-        device = next(
-            (t.get_device() for t in tensors if hasattr(t, "is_cuda") and t.is_cuda),
-            None,
-        )
-        if device is None:
-            raise bridge.BridgeError(
-                "composed reduce requires at least one CUDA tensor"
-            )
         key = (
             device,
             tuple(resolved_layout["outer"]["dims"]),
@@ -403,10 +515,10 @@ class ComposedKernel(BridgedKernel):
             tuple(resolved_layout["reduction"]["dims"]),
             tuple(resolved_layout["reduction"]["strides"]),
         )
-        cached = self._resolved.get(key)
+        cached = self._resolved_snap.get(key)
         if cached is None:
-            info = bridge.composed_reduce_candidates(
-                device, self._semantic, resolved_layout, scalars=scalars
+            info = bridge._composed_reduce_candidates_cached(
+                device, self._sem_json, lay_json, packed
             )
             cname = info.get("cubek_selected")
             entry = (
@@ -419,79 +531,136 @@ class ComposedKernel(BridgedKernel):
                 and bool(entry.get("applicable"))
                 and not bool(entry.get("is_atomic"))
             )
-            if len(self._resolved) >= 256:
-                self._resolved.clear()
-            cached = (cname, cname.encode() if cname is not None else b"", entry_ok)
-            self._resolved[key] = cached
-        cname, cand_bytes, entry_ok = cached
-        if not entry_ok:
-            raise bridge.BridgeError(
-                f"no applicable non-atomic composed CubeK candidate for {resolved_layout} "
-                f"(selected={cname!r})"
+            if not entry_ok:
+                raise bridge.BridgeError(
+                    f"no applicable non-atomic composed CubeK candidate for {resolved_layout} "
+                    f"(selected={cname!r})"
+                )
+            qual_why = legality.cubek_qualification_reason(
+                PhysicalCandidate(COMPOSED_REDUCE, candidate=cname),
+                self._semantic,
+                packed,
             )
-        qual_why = cubek_qualification_reason(
-            PhysicalCandidate(COMPOSED_REDUCE, candidate=cname),
-            self._semantic,
-            scalars,
-        )
-        if qual_why is not None:
-            raise bridge.BridgeError(
-                f"composed CubeK rule resolved unqualified candidate {cname!r}: {qual_why}"
-            )
+            if qual_why is not None:
+                raise bridge.BridgeError(
+                    f"composed CubeK rule resolved unqualified candidate {cname!r}: {qual_why}"
+                )
+            cached = (cname, cname.encode(), True, None)
+            with self._lock:
+                existing = self._resolved.get(key)
+                if existing is not None:
+                    cached = existing
+                else:
+                    if len(self._resolved) >= MAX_BRIDGED_CACHE:
+                        oldest = self._resolved_order.popleft()
+                        self._resolved.pop(oldest, None)
+                    self._resolved[key] = cached
+                    self._resolved_order.append(key)
+                    self._resolved_snap = dict(self._resolved)
+        cname, cand_bytes, _entry_ok, _qual_why = cached
         return cname, cand_bytes
 
-    def _launch(self, scalars, tensors):
-        rows = evaluate(self._outer, scalars)
-        if rows:
-            if self._static:
-                cname, cand_bytes = self._resolve_candidate(
-                    scalars, tensors, self._layout
-                )
-                prepared = (
-                    self._prepared_bridge
-                    if cand_bytes == self._cand_bytes
-                    else (self._sem_bytes, self._prepared_bridge[1], cand_bytes)
-                )
-                bridge.composed_reduce_launch(
-                    self._semantic,
-                    self._layout,
+    def _resolve_candidate(self, scalars, tensors, resolved_layout):
+        device = next(
+            (t.get_device() for t in tensors if hasattr(t, "is_cuda") and t.is_cuda),
+            None,
+        )
+        if device is None:
+            raise bridge.BridgeError(
+                "composed reduce requires at least one CUDA tensor"
+            )
+        packed = self.contract.slots(scalars)
+        lay_json = json.dumps(resolved_layout, sort_keys=True, separators=(",", ":"))
+        return self._resolve_candidate_fast(device, resolved_layout, lay_json, packed)
+
+    def _check_validated(self, packed, tensors, ptrs):
+        """Enforces effects parity (even if descriptor metadata is mutated) on
+        top of ``self.contract._validate_bridge``."""
+        effects = self._semantic.get("effects")
+        if effects and (effects.get("rng") or effects.get("mutation")):
+            raise LaunchContractError(
+                "effects", "composed_reduce_launch refuses rng or mutation effects"
+            )
+
+    def _launch_validated(
+        self, packed, tensors, ptrs, span_bytes, *, record_stream=None
+    ):
+        if self._static_layout is not None:
+            rows = self._static_rows
+            if rows:
+                if self._candidate != CUBEK_RULE:
+                    cand_bytes = self._cand_bytes
+                else:
+                    _, cand_bytes = self._resolve_candidate_fast(
+                        self._device_index,
+                        self._static_layout,
+                        self._static_lay_json,
+                        packed,
+                    )
+                bridge._composed_reduce_launch_validated(
+                    self._device_index,
+                    self._sem_bytes,
+                    self._static_lay_bytes,
+                    cand_bytes,
                     tensors,
-                    cname,
-                    scalars=scalars,
-                    _prepared=prepared,
+                    ptrs,
+                    span_bytes,
+                    packed,
+                    record_stream=record_stream,
                     **self._options,
                 )
-            else:
-                import json
+            return rows
 
-                from cubecl_torch.inductor.legality import composed_operand
-
-                resolved_layout, reason = composed_operand(
-                    self._semantic, self._raw_layouts, scalars
-                )
-                if reason is not None:
-                    raise LaunchContractError("layout", reason)
-                cname, cand_bytes = self._resolve_candidate(
-                    scalars, tensors, resolved_layout
-                )
-                lay_bytes = json.dumps(
-                    resolved_layout, sort_keys=True, separators=(",", ":")
-                ).encode()
-                bridge.composed_reduce_launch(
-                    self._semantic,
-                    resolved_layout,
-                    tensors,
-                    cname,
-                    scalars=scalars,
-                    _prepared=(self._sem_bytes, lay_bytes, cand_bytes),
-                    **self._options,
-                )
+        geom_key = tuple(packed[i] for i in self._geom_slots)
+        cached = self._dynamic_layouts_snap.get(geom_key)
+        if cached is not None:
+            lay_bytes, rows, cand_bytes = cached
+        else:
+            rows = evaluate(self._outer, packed)
+            if not rows:
+                return 0
+            resolved_layout, reason = legality.composed_operand(
+                self._semantic, self._raw_layouts, packed
+            )
+            if reason is not None:
+                raise LaunchContractError("layout", reason)
+            domain_err = validation.validate_composed_domain(
+                self._semantic, resolved_layout, packed
+            )
+            if domain_err is not None:
+                raise LaunchContractError("layout", domain_err)
+            lay_json = json.dumps(
+                resolved_layout, sort_keys=True, separators=(",", ":")
+            )
+            lay_bytes = lay_json.encode()
+            _, cand_bytes = self._resolve_candidate_fast(
+                self._device_index, resolved_layout, lay_json, packed
+            )
+            cached = (lay_bytes, rows, cand_bytes)
+            with self._lock:
+                existing = self._dynamic_layouts.get(geom_key)
+                if existing is not None:
+                    lay_bytes, rows, cand_bytes = existing
+                else:
+                    if len(self._dynamic_layouts) >= MAX_BRIDGED_CACHE:
+                        oldest = self._dynamic_layouts_order.popleft()
+                        self._dynamic_layouts.pop(oldest, None)
+                    self._dynamic_layouts[geom_key] = cached
+                    self._dynamic_layouts_order.append(geom_key)
+                    self._dynamic_layouts_snap = dict(self._dynamic_layouts)
+        bridge._composed_reduce_launch_validated(
+            self._device_index,
+            self._sem_bytes,
+            lay_bytes,
+            cand_bytes,
+            tensors,
+            ptrs,
+            span_bytes,
+            packed,
+            record_stream=record_stream,
+            **self._options,
+        )
         return rows
-
-    def _check(self, scalars, tensors):
-        """The replay reads and writes every buffer through its recorded
-        indices: ``self.contract._validate`` plus ``bridge._validate_composed_runtime``
-        cover the full launch contract."""
 
 
 class ComposedCompiled(BridgedCompiled):
