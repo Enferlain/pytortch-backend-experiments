@@ -33,9 +33,9 @@
 
 ## 6. Final Qualification, Dual-GPU / Scoreboard Gate & Quality Checks
 
-- [ ] 6.1 Run dual-GPU confirmation (RTX 3080 and RTX 3090) of `cubecl_torch/testing/dispatch_benchmark.py` against Inductor+Triton and `cubecl_torch/testing/host_overhead.py` against Stage 5, and save the final before/after report under `cubecl_torch/testing/results/warm-dispatch-results.json` (and markdown summary if appropriate), confirming zero temporary `.nsys-rep`/`.sqlite`/`perf.data` artifacts remain.
-- [ ] 6.2 Run matched training scoreboards (`scoreboard/`) comparing before/after warm dispatch impact, verify `manifest_check` passes with 0 unintended codegen/PTX diffs across all 336 corpus cases, verify full `pytest -q -n 4` passes with 0 failures (including GIL-disabled checks), and verify `ruff format --check`, `ruff check`, `cargo fmt --check`, `rustfmt --edition 2024 --check`, and `cargo clippy -- -D warnings` are completely clean.
-- [ ] 6.3 Run a fresh independent code review subagent pass on the full diff, address any findings, update `sources/NOTES.md` and bead `pytortch-backend-experiments-17v` with the verified results, and clean up `/tmp/pytest-of-$USER` and scratch caches.
+- [x] 6.1 Run dual-GPU confirmation (RTX 3080 and RTX 3090) of `cubecl_torch/testing/dispatch_benchmark.py` against Inductor+Triton and `cubecl_torch/testing/host_overhead.py` against Stage 5, and save the final before/after report under `cubecl_torch/testing/results/warm-dispatch-results.json` (and markdown summary if appropriate), confirming zero temporary `.nsys-rep`/`.sqlite`/`perf.data` artifacts remain.
+- [x] 6.2 Run matched training scoreboards (`scoreboard/`) comparing before/after warm dispatch impact, verify `manifest_check` passes with 0 unintended codegen/PTX diffs across all 336 corpus cases, verify full `pytest -q -n 4` passes with 0 failures (including GIL-disabled checks), and verify `ruff format --check`, `ruff check`, `cargo fmt --check`, `rustfmt --edition 2024 --check`, and `cargo clippy -- -D warnings` are completely clean.
+- [x] 6.3 Run a fresh independent code review subagent pass on the full diff, address any findings, update `sources/NOTES.md` and bead `pytortch-backend-experiments-17v` with the verified results, and clean up `/tmp/pytest-of-$USER` and scratch caches.
 
 ## Workflow follow-up
 

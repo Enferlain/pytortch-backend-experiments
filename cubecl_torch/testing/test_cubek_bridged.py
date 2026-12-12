@@ -262,12 +262,12 @@ def offer_both(semantic, scalars, tensors, target, **kw):
     ]
     return extras, rejected
 tuning.candidates = offer_both
-unchecked = bridge.sum_rows_unchecked
+orig_prepare = bridge._prepare_reduce_raw
 def refusing(*args, **kw):
-    if args[4] == first_name:
+    if args[8] == first_name:
         raise bridge.BridgeError("injected refusal")
-    return unchecked(*args, **kw)
-bridge.sum_rows_unchecked = refusing
+    return orig_prepare(*args, **kw)
+bridge._prepare_reduce_raw = refusing
 tuning.INJECTED_TIMINGS = lambda identity, r: [10.0] * 5
 c = tuning.compile_kernel(captured("row_sum-float32"), 0)
 x = torch.randn(64, 4096, device="cuda")
@@ -310,11 +310,20 @@ from cubecl_torch.runtime import bridge
 from cubecl_torch.testing.fixtures import captured
 
 launched = []
-orig_sum = bridge.sum_rows_unchecked
-def spy(*args, **kw):
-    launched.append((args[2], args[3], args[4]))
-    return orig_sum(*args, **kw)
-bridge.sum_rows_unchecked = spy
+hid_meta = {}
+orig_prepare = bridge._prepare_reduce_raw
+orig_launch = bridge._launch_prepared_raw
+def spy_prepare(*args, **kw):
+    hid, ws_meta = orig_prepare(*args, **kw)
+    hid_meta[hid] = (args[3][0], args[3][1], args[8])
+    return hid, ws_meta
+def spy_launch(*args, **kw):
+    ok = orig_launch(*args, **kw)
+    if ok and args[1] in hid_meta:
+        launched.append(hid_meta[args[1]])
+    return ok
+bridge._prepare_reduce_raw = spy_prepare
+bridge._launch_prepared_raw = spy_launch
 
 # One single dynamic AutotunedKernel reused across shapes that exercise all
 # four CubeK routine families (UnitDirect, PlaneShuffle, CubeStaged planes=4/8/16,

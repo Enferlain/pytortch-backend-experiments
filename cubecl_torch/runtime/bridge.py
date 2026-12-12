@@ -1648,9 +1648,13 @@ def _launch_prepared_raw(
     """Launches a prepared handle on ``device``.
 
     Returns ``True`` on successful launch, or ``False`` strictly on
-    ``STALE_HANDLE_ERROR`` (pre-enqueue only: zero GPU work submitted, zero
-    stream recording, zero launch-counter increment). Raises ``BridgeError``
-    on any other error (never retried).
+    ``STALE_HANDLE_ERROR`` (guaranteed zero reduction kernel submission, zero
+    stream recording, and zero launch-counter increment, so retrying is always
+    safe against duplicate computation; note that when ``req_ws=True`` and no
+    caller ``workspace`` is passed, Python may have already allocated and
+    zero-initialized a throwaway internal workspace tensor before entering
+    Rust, where handle lookup runs strictly before any stream/allocator work).
+    Raises ``BridgeError`` on any other error (never retried).
     """
     lib = _LIBRARY or library()
     stream = _stream(device)

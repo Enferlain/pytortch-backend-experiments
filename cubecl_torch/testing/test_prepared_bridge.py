@@ -16,17 +16,47 @@
 """
 
 import concurrent.futures
+import functools
 import gc
+import subprocess
+import sys
 import threading
 
 import pytest
 import torch
 
 from cubecl_torch import inductor
-from cubecl_torch.inductor import bridged, compile_backend
+from cubecl_torch.inductor import bridged, compile_backend, overlay
 from cubecl_torch.runtime import bridge
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+
+
+def _needs_inductor_overlay(fn):
+    """Runs ``fn`` in-process when the Inductor overlay can be installed, or in
+    a fresh subprocess if another test in the same pytest worker already
+    imported unpatched ``torch._inductor``."""
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        if overlay._INSTALLED is None and any(
+            n == "torch._inductor" or n.startswith("torch._inductor.")
+            for n in sys.modules
+        ):
+            proc = subprocess.run(
+                [sys.executable, "-m", "pytest", "-q", f"{__file__}::{fn.__name__}"],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            assert proc.returncode == 0, (
+                f"isolated subprocess failed for {fn.__name__}:\n"
+                f"{proc.stdout}\n{proc.stderr}"
+            )
+            return None
+        return fn(*args, **kwargs)
+
+    return wrapper
 
 
 def _compile_capture(fn, example_args, *, dynamic=False, dynamic_dims=()):
@@ -62,6 +92,7 @@ def _compile_capture(fn, example_args, *, dynamic=False, dynamic_dims=()):
         codecache.PyCodeCache.load_by_key_path = orig_descriptor
 
 
+@_needs_inductor_overlay
 def test_prepared_welford_and_sum_rows_compile_once_and_release_on_clear():
     device = torch.device("cuda:0")
     dev_idx = 0
@@ -135,6 +166,7 @@ def test_prepared_welford_and_sum_rows_compile_once_and_release_on_clear():
     bk._prepared_handles.clear()
 
 
+@_needs_inductor_overlay
 def test_prepared_fused_reduce_matches_unprepared_and_retries_stale_handle():
     device = torch.device("cuda:0")
     dev_idx = 0
@@ -226,6 +258,7 @@ def test_prepared_table_bounded_eviction_and_stale_handle_pre_enqueue():
             bridge.release_prepared(dev_idx, hid)
 
 
+@_needs_inductor_overlay
 def test_prepared_composed_alignment_transitions_and_abi_refusal():
     device = torch.device("cuda:0")
     dev_idx = 0
@@ -306,6 +339,7 @@ def test_prepared_composed_alignment_transitions_and_abi_refusal():
     ck_h._prepared_handles.clear()
 
 
+@_needs_inductor_overlay
 def test_prepared_dynamic_welford_realization_transitions_and_cache_bound():
     device = torch.device("cuda:0")
     w = torch.randn((1024,), device=device, dtype=torch.float32)
@@ -342,6 +376,7 @@ def test_prepared_dynamic_welford_realization_transitions_and_cache_bound():
     ck._prepared_handles.clear()
 
 
+@_needs_inductor_overlay
 def test_prepared_cuda_graph_capture_survives_handle_eviction_and_release():
     device = torch.device("cuda:0")
     dev_idx = 0
@@ -448,6 +483,7 @@ def test_prepared_cross_stream_workspace_lifetime_under_memory_pressure():
         bridge.release_prepared(dev_idx, hid)
 
 
+@_needs_inductor_overlay
 def test_prepared_concurrent_eviction_and_unseen_dynamic_stress():
     device = torch.device("cuda:0")
     dev_idx = 0
@@ -547,6 +583,7 @@ def test_prepared_handle_cache_invalidation_and_fifo_bound_unit(monkeypatch):
     assert len(cache) == 4
 
 
+@_needs_inductor_overlay
 def test_prepared_fused_column_and_bridged_stale_retry_and_no_retry_on_error(
     monkeypatch,
 ):
@@ -651,6 +688,7 @@ def test_prepared_fused_column_and_bridged_stale_retry_and_no_retry_on_error(
     bk._prepared_handles.clear()
 
 
+@_needs_inductor_overlay
 def test_prepared_concurrent_cold_miss_same_key_free_threaded():
     """Stress-tests 8 concurrent threads hitting the EXACT same cold prep_key
     simultaneously under PYTHON_GIL=0 across BridgedKernel, FusedKernel, and
