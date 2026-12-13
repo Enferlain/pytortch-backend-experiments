@@ -69,6 +69,8 @@ macro_rules! function {
 }
 
 function!(LogOp, "log", packable, no_msl_bfloat);
+function!(Log2Op, "log2", no_half);
+function!(Log10Op, "log10", no_half);
 // function!(FastLog, "__logf", no_half);
 function!(SinOp, "sin", packable, no_msl_bfloat);
 function!(CosOp, "cos", packable, no_msl_bfloat);
@@ -124,6 +126,17 @@ function!(RoundOp, "rint", packable, no_msl_bfloat);
 
 function!(ErfOp, "erf", no_half);
 function!(Log1pOp, "log1p", no_half);
+
+// CUDA and HIP implement `OpToCPP` for these libm-precision operations; Metal omits `OpToCPP`
+// so compilation fails explicitly with `UnsupportedOperation` rather than emitting degraded math.
+unrolling!(Exp2PreciseOp);
+no_half!(Exp2PreciseOp);
+unrolling!(ErfcOp);
+no_half!(ErfcOp);
+unrolling!(ErfinvOp);
+no_half!(ErfinvOp);
+unrolling!(LgammaOp);
+no_half!(LgammaOp);
 
 shared_op_with_out!(SAbsOp, |op, ctx| {
     format!("abs({})", op.input(ctx).name(ctx))
@@ -495,5 +508,197 @@ mod tests {
             should_lower,
             "MSL has no log1p, so Metal needs the polyfill"
         );
+    }
+
+    #[test]
+    fn log2_and_log10_emit_natively_across_cpp_targets() {
+        for target in [Target::Cuda, Target::Hip, Target::Metal] {
+            let mut ctx = Context::new();
+            ctx.set_target(target);
+            let attr =
+                ConstantValue::Float(2.0).as_attribute(&ctx, ElemType::Float(FloatKind::F32));
+            let attr = boxed_attr_cast(attr).unwrap();
+            let input = ConstantOp::new(&mut ctx, attr).get_result(&ctx);
+            let log2 = Log2Op::new(&mut ctx, input);
+            let log10 = Log10Op::new(&mut ctx, input);
+            assert!(OpToCPP::<Shared>::to_cpp(&log2, &ctx).contains("log2("));
+            assert!(OpToCPP::<Shared>::to_cpp(&log10, &ctx).contains("log10("));
+        }
+    }
+
+    #[test]
+    fn precise_exp2_erfc_erfinv_lgamma_emit_on_cuda_and_hip_and_refuse_metal() {
+        use crate::shared::operation::OpExtCPP;
+
+        let mut ctx = Context::new();
+        let attr = ConstantValue::Float(0.5).as_attribute(&ctx, ElemType::Float(FloatKind::F32));
+        let attr = boxed_attr_cast(attr).unwrap();
+        let input = ConstantOp::new(&mut ctx, attr).get_result(&ctx);
+
+        let ops = [
+            (Exp2PreciseOp::new(&mut ctx, input).get_operation(), "exp2("),
+            (ErfcOp::new(&mut ctx, input).get_operation(), "erfc("),
+            (ErfinvOp::new(&mut ctx, input).get_operation(), "erfinv("),
+            (LgammaOp::new(&mut ctx, input).get_operation(), "lgamma("),
+        ];
+
+        for (op, expected_call) in ops {
+            ctx.set_target(Target::Cuda);
+            let cuda_cpp = op.to_cpp(&ctx).expect("CUDA should support op");
+            assert!(
+                cuda_cpp.contains(expected_call),
+                "CUDA expected {expected_call}, got {cuda_cpp}"
+            );
+            assert!(
+                !cuda_cpp.contains("ex2.approx"),
+                "Exp2PreciseOp must not emit approximate PTX: {cuda_cpp}"
+            );
+
+            ctx.set_target(Target::Hip);
+            let hip_cpp = op.to_cpp(&ctx).expect("HIP should support op");
+            assert!(
+                hip_cpp.contains(expected_call),
+                "HIP expected {expected_call}, got {hip_cpp}"
+            );
+
+            ctx.set_target(Target::Metal);
+            let metal_err = op
+                .to_cpp(&ctx)
+                .expect_err("Metal must explicitly decline unsupported transcendental op");
+            assert!(
+                metal_err.to_string().contains("unsupported operation"),
+                "unexpected Metal error: {metal_err}"
+            );
+        }
+    }
+
+    #[test]
+    fn cpp_compiler_pipeline_emits_supported_ops_with_half_promotion_and_refuses_metal() {
+        use crate::shared::{CompilationOptions, CppCompiler};
+        use crate::target::{Cuda, Hip, Metal};
+        use cubecl_core::ir::{
+            AddressType,
+            dialect::memory::{IndexOp, LoadOp, StoreOp},
+            metadata::Info,
+            settings::{Dim3, ExecutionMode, KernelSettings},
+        };
+        use cubecl_runtime::{
+            compiler::{CompilationError, Compiler},
+            kernel::KernelDefinition,
+        };
+
+        type UnaryBuilder = fn(&Scope, Value) -> Value;
+        fn build_def(elem: ElemType, make_op: UnaryBuilder) -> KernelDefinition {
+            let settings =
+                KernelSettings::new(Dim3::new_1d(1), ExecutionMode::Unchecked, AddressType::U32);
+            let scope = Scope::root(settings.clone());
+            let ty = elem.to_type(scope.ctx());
+            let inp = scope.global(0, None, ty);
+            let out = scope.global(1, None, ty);
+            let zero = scope.const_usize(0);
+            let inp_ptr =
+                scope.register_with_result(&IndexOp::new(scope.ctx_mut(), inp, zero, None));
+            let val = scope.register_with_result(&LoadOp::new(scope.ctx_mut(), inp_ptr));
+            let res = make_op(&scope, val);
+            let out_ptr =
+                scope.register_with_result(&IndexOp::new(scope.ctx_mut(), out, zero, None));
+            scope.register(&StoreOp::new(scope.ctx_mut(), out_ptr, res));
+            KernelDefinition {
+                body: scope,
+                settings,
+                info: Info::default(),
+            }
+        }
+
+        let options = CompilationOptions::default();
+
+        // `Log2Op` and `Log10Op` compile on CUDA, HIP, and Metal across f32 and f16 (promoted via no_half).
+        let shared_ops: [(&str, UnaryBuilder); 2] = [
+            ("log2(", |s, v| {
+                s.register_with_result(&Log2Op::new(s.ctx_mut(), v))
+            }),
+            ("log10(", |s, v| {
+                s.register_with_result(&Log10Op::new(s.ctx_mut(), v))
+            }),
+        ];
+        for (call, make_op) in shared_ops {
+            for elem in [
+                ElemType::Float(FloatKind::F32),
+                ElemType::Float(FloatKind::F16),
+            ] {
+                let cuda_src = CppCompiler::<Cuda>::default()
+                    .compile(build_def(elem, make_op), &options)
+                    .expect("CUDA compile should succeed")
+                    .source;
+                assert!(cuda_src.contains(call), "CUDA missing {call}:\n{cuda_src}");
+
+                let hip_src = CppCompiler::<Hip>::default()
+                    .compile(build_def(elem, make_op), &options)
+                    .expect("HIP compile should succeed")
+                    .source;
+                assert!(hip_src.contains(call), "HIP missing {call}:\n{hip_src}");
+
+                let msl_src = CppCompiler::<Metal>::default()
+                    .compile(build_def(elem, make_op), &options)
+                    .expect("Metal compile should succeed")
+                    .source;
+                assert!(msl_src.contains(call), "Metal missing {call}:\n{msl_src}");
+            }
+        }
+
+        // `Exp2PreciseOp`, `ErfcOp`, `ErfinvOp`, `LgammaOp` compile on CUDA/HIP (f32 + f16) and
+        // fail cleanly with `CompilationError::Validation` on Metal.
+        let cuda_hip_ops: [(&str, UnaryBuilder); 4] = [
+            ("exp2(", |s, v| {
+                s.register_with_result(&Exp2PreciseOp::new(s.ctx_mut(), v))
+            }),
+            ("erfc(", |s, v| {
+                s.register_with_result(&ErfcOp::new(s.ctx_mut(), v))
+            }),
+            ("erfinv(", |s, v| {
+                s.register_with_result(&ErfinvOp::new(s.ctx_mut(), v))
+            }),
+            ("lgamma(", |s, v| {
+                s.register_with_result(&LgammaOp::new(s.ctx_mut(), v))
+            }),
+        ];
+        for (call, make_op) in cuda_hip_ops {
+            for elem in [
+                ElemType::Float(FloatKind::F32),
+                ElemType::Float(FloatKind::F16),
+            ] {
+                let cuda_src = CppCompiler::<Cuda>::default()
+                    .compile(build_def(elem, make_op), &options)
+                    .expect("CUDA compile should succeed")
+                    .source;
+                assert!(cuda_src.contains(call), "CUDA missing {call}:\n{cuda_src}");
+                assert!(
+                    !cuda_src.contains("ex2.approx"),
+                    "CUDA must not emit approximate exp2:\n{cuda_src}"
+                );
+
+                let hip_src = CppCompiler::<Hip>::default()
+                    .compile(build_def(elem, make_op), &options)
+                    .expect("HIP compile should succeed")
+                    .source;
+                assert!(hip_src.contains(call), "HIP missing {call}:\n{hip_src}");
+            }
+
+            match CppCompiler::<Metal>::default().compile(
+                build_def(ElemType::Float(FloatKind::F32), make_op),
+                &options,
+            ) {
+                Err(CompilationError::Validation { reason, .. }) => {
+                    assert!(
+                        reason.contains("unsupported operation"),
+                        "unexpected Metal error for {call}: {reason}"
+                    );
+                }
+                Err(other) => {
+                    panic!("expected CompilationError::Validation for {call}, got {other:?}")
+                }
+                Ok(_) => panic!("Metal must decline unsupported transcendental op {call}"),
+            }
+        }
     }
 }

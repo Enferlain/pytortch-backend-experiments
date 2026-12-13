@@ -82,6 +82,22 @@ pub enum CompileError {
 
 pub type Result<T> = core::result::Result<T, CompileError>;
 
+/// Errors gathered while emitting WGSL source, stored on the [`Context`](pliron::context::Context)
+/// as an aux type. Emission runs inside `compile_shader` so ops without a lowering fail
+/// compilation cleanly instead of panicking in `Display`.
+#[derive(Default)]
+pub struct EmissionErrors(core::cell::RefCell<Vec<CompileError>>);
+
+impl EmissionErrors {
+    pub fn record(&self, error: CompileError) {
+        self.0.borrow_mut().push(error);
+    }
+
+    pub fn take(&self) -> Vec<CompileError> {
+        core::mem::take(&mut self.0.borrow_mut())
+    }
+}
+
 pub trait OpExtWgsl {
     fn to_wgsl(&self, ctx: &Context) -> Result<String>;
 }

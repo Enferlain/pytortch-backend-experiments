@@ -2,7 +2,7 @@ use core::fmt::{self, Display, Write};
 
 use cubecl_core::prelude::Visibility;
 use cubecl_ir::{
-    AddressSpace, CanMaterialize, GlobalState, Pure,
+    AddressSpace, CanMaterialize, Pure,
     attributes::{
         ATTR_BUFFER_BINDING, ATTR_BUFFER_IO, BufferBindingAttr, BufferIOAttr, EntrypointInterface,
         FuncInterface,
@@ -35,7 +35,7 @@ use crate::compiler::wgsl::builtin::BuiltIn;
 use crate::compiler::wgsl::{
     KernelInfo,
     builtin::{ATTR_BUILTIN, BuiltInAttr},
-    to_wgsl::{OpExtWgsl, OpToWgsl, TypeExtWgsl, wgsl_op, wgsl_op_with_out},
+    to_wgsl::{EmissionErrors, OpExtWgsl, OpToWgsl, TypeExtWgsl, wgsl_op, wgsl_op_with_out},
     value::WgslValue,
 };
 
@@ -352,13 +352,12 @@ pub struct ComputeShader {
     /// kernel's, not the shader's.
     pub io: Vec<BufferIOAttr>,
     pub shared_memory_size: usize,
-    pub ctx: Context,
+    pub source: String,
 }
 
 impl Display for ComputeShader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let module = self.ctx.aux_ty::<GlobalState>().module;
-        write!(f, "{}", module.to_wgsl(&self.ctx))
+        f.write_str(&self.source)
     }
 }
 
@@ -401,7 +400,16 @@ pub fn block_to_wgsl(ctx: &Context, block: Ptr<BasicBlock>) -> String {
     let mut out = String::new();
     let ops = block.deref(ctx).iter(ctx);
     for op in ops {
-        out.push_str(&op.to_wgsl(ctx).unwrap());
+        match op.to_wgsl(ctx) {
+            Ok(wgsl) => out.push_str(&wgsl),
+            Err(err) => {
+                if let Some(errors) = ctx.try_aux_ty::<EmissionErrors>() {
+                    errors.record(err);
+                } else {
+                    panic!("{err}");
+                }
+            }
+        }
     }
     out
 }

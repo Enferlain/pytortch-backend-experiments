@@ -44,7 +44,10 @@ macro_rules! lower_unary_intrinsic_arith {
 lower_unary_intrinsic_arith!(FAbsOp => "llvm.fabs");
 lower_unary_intrinsic_arith!(ExpOp => "llvm.exp");
 lower_unary_intrinsic_arith!(Exp2Op => "llvm.exp2");
+lower_unary_intrinsic_arith!(Exp2PreciseOp => "llvm.exp2");
 lower_unary_intrinsic_arith!(LogOp => "llvm.log");
+lower_unary_intrinsic_arith!(Log2Op => "llvm.log2");
+lower_unary_intrinsic_arith!(Log10Op => "llvm.log10");
 lower_unary_intrinsic_arith!(SinOp => "llvm.sin");
 lower_unary_intrinsic_arith!(CosOp => "llvm.cos");
 lower_unary_intrinsic_arith!(TanOp => "llvm.tan");
@@ -534,3 +537,46 @@ impl ToLLVMDialect for FmaOp {
 
 lower_binary_intrinsic_arith!(FMinNanOp => "llvm.minimum");
 lower_binary_intrinsic_arith!(FMaxNanOp => "llvm.maximum");
+
+#[cfg(test)]
+mod transcendental_tests {
+    use super::*;
+    use crate::shared::polyfill::LowerOp;
+    use cubecl_core::ir::{ConstantValue, ElemType, FloatKind};
+    use pliron::{attribute::boxed_attr_cast, builtin::ops::ConstantOp, op::op_cast};
+
+    #[test]
+    fn llvm_supports_exp2_precise_log2_log10_and_declines_erfc_erfinv_lgamma() {
+        let mut ctx = Context::new();
+        let attr = ConstantValue::Float(2.0).as_attribute(&ctx, ElemType::Float(FloatKind::F32));
+        let attr = boxed_attr_cast(attr).unwrap();
+        let input = ConstantOp::new(&mut ctx, attr).get_result(&ctx);
+
+        for op in [
+            Exp2PreciseOp::new(&mut ctx, input).get_operation(),
+            Log2Op::new(&mut ctx, input).get_operation(),
+            Log10Op::new(&mut ctx, input).get_operation(),
+        ] {
+            let op_dyn = Operation::get_op_dyn(op, &ctx);
+            assert!(
+                op_cast::<dyn ToLLVMDialect>(&*op_dyn).is_some(),
+                "{} should lower to LLVM intrinsic",
+                op_dyn.get_opid()
+            );
+        }
+
+        for op in [
+            ErfcOp::new(&mut ctx, input).get_operation(),
+            ErfinvOp::new(&mut ctx, input).get_operation(),
+            LgammaOp::new(&mut ctx, input).get_operation(),
+        ] {
+            let op_dyn = Operation::get_op_dyn(op, &ctx);
+            assert!(
+                op_cast::<dyn ToLLVMDialect>(&*op_dyn).is_none()
+                    && op_cast::<dyn LowerOp>(&*op_dyn).is_none(),
+                "{} must be explicitly declined on LLVM",
+                op_dyn.get_opid()
+            );
+        }
+    }
+}

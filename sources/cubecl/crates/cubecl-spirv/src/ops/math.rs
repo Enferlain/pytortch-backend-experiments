@@ -97,6 +97,7 @@ unop_to_spirv_dialect!(math::FAbsOp => gl::FAbsOp);
 unop_to_spirv_dialect!(math::ExpOp => gl::ExpOp);
 unop_to_spirv_dialect!(math::Exp2Op => gl::Exp2Op);
 unop_to_spirv_dialect!(math::LogOp => gl::LogOp);
+unop_to_spirv_dialect!(math::Log2Op => gl::Log2Op);
 unop_to_spirv_dialect!(math::IsNanOp => ops::IsNanOp);
 unop_to_spirv_dialect!(math::IsInfOp => ops::IsInfOp);
 
@@ -247,4 +248,42 @@ impl LowerOp for math::FmaOp {
 #[cube]
 fn int_fma<T: Int, N: Size>(a: Vector<T, N>, b: Vector<T, N>, c: Vector<T, N>) -> Vector<T, N> {
     a * b + c
+}
+
+#[cfg(test)]
+mod transcendental_tests {
+    use super::*;
+    use cubecl_core::ir::{ConstantValue, ElemType, FloatKind};
+    use pliron::{attribute::boxed_attr_cast, builtin::ops::ConstantOp, op::op_cast};
+
+    #[test]
+    fn spirv_supports_log2_and_declines_unqualified_transcendentals() {
+        let mut ctx = Context::new();
+        let attr = ConstantValue::Float(2.0).as_attribute(&ctx, ElemType::Float(FloatKind::F32));
+        let attr = boxed_attr_cast(attr).unwrap();
+        let input = ConstantOp::new(&mut ctx, attr).get_result(&ctx);
+
+        let log2 = math::Log2Op::new(&mut ctx, input).get_operation();
+        let log2_dyn = Operation::get_op_dyn(log2, &ctx);
+        assert!(
+            op_cast::<dyn ToSpirvDialectOp>(&*log2_dyn).is_some(),
+            "SPIR-V should lower Log2Op to gl::Log2Op"
+        );
+
+        for op in [
+            math::Exp2PreciseOp::new(&mut ctx, input).get_operation(),
+            math::Log10Op::new(&mut ctx, input).get_operation(),
+            math::ErfcOp::new(&mut ctx, input).get_operation(),
+            math::ErfinvOp::new(&mut ctx, input).get_operation(),
+            math::LgammaOp::new(&mut ctx, input).get_operation(),
+        ] {
+            let op_dyn = Operation::get_op_dyn(op, &ctx);
+            assert!(
+                op_cast::<dyn ToSpirvDialectOp>(&*op_dyn).is_none()
+                    && op_cast::<dyn LowerOp>(&*op_dyn).is_none(),
+                "{} must be explicitly declined on SPIR-V",
+                op_dyn.get_opid()
+            );
+        }
+    }
 }

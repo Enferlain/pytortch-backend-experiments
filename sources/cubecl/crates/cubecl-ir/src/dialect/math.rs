@@ -74,9 +74,26 @@ const_eval!(Exp2Op, {
     FloatAttr(f16, bf16, f32, f64): |inp| inp.exp2(),
 });
 
+// Precise `2^x` preserving subnormal results and IEEE-class libm accuracy. Targets that cannot
+// satisfy this contract must decline lowering rather than aliasing to approximate `Exp2Op`.
+pure_unop!("math.exp2_precise", Exp2PreciseOp);
+const_eval!(Exp2PreciseOp, {
+    FloatAttr(f16, bf16, f32, f64): |inp| inp.exp2(),
+});
+
 pure_unop!("math.log", LogOp);
 const_eval!(LogOp, {
     FloatAttr(f16, bf16, f32, f64): |inp| inp.ln(),
+});
+
+pure_unop!("math.log2", Log2Op);
+const_eval!(Log2Op, {
+    FloatAttr(f16, bf16, f32, f64): |inp| inp.log2(),
+});
+
+pure_unop!("math.log10", Log10Op);
+const_eval!(Log10Op, {
+    FloatAttr(f16, bf16, f32, f64): |inp| inp.log10(),
 });
 
 pure_unop!("math.log1p", Log1pOp);
@@ -208,6 +225,12 @@ pure_unop!("math.erf", ErfOp);
 // const_eval!(ErfOp, {
 //     FloatAttr(f16, bf16, f32, f64): |inp| inp.erf(),
 // });
+
+// Complementary error function, inverse error function, and log-gamma. No `const_eval!` until
+// verified host implementations exist in Rust std; constants evaluate at runtime via target libm.
+pure_unop!("math.erfc", ErfcOp);
+pure_unop!("math.erfinv", ErfinvOp);
+pure_unop!("math.lgamma", LgammaOp);
 
 pure_unop!("math.recip", RecipOp);
 const_eval!(RecipOp, {
@@ -908,5 +931,229 @@ mod dp4a_tests {
 
         assert_eq!(dp4a_const(a, b, 10), dot + 10);
         assert_eq!(dp4a_const(a, b, i32::MIN), i32::MIN.wrapping_add(dot));
+    }
+}
+
+#[cfg(test)]
+mod transcendental_const_eval_tests {
+    use super::*;
+    use crate::types::scalar::Float32Type;
+    use alloc::boxed::Box;
+    use pliron::{builtin::ops::ConstantOp, op::op_cast, opts::constants::ConstFoldInterface};
+
+    fn f32_const(ctx: &mut Context, value: f32) -> (Value, Option<AttrObj>) {
+        let ty = Float32Type::get(ctx).to_handle();
+        let attr = FloatAttr::from_f64(ctx, ty, f64::from(value));
+        let val = ConstantOp::new(ctx, Box::new(attr.clone())).get_result(ctx);
+        (val, Some(Box::new(attr) as AttrObj))
+    }
+
+    fn folded_f32(ctx: &Context, folded: &[Option<AttrObj>]) -> f32 {
+        folded[0]
+            .as_ref()
+            .expect("expected folded constant")
+            .downcast_ref::<FloatAttr>()
+            .expect("expected FloatAttr")
+            .as_value::<f32>(ctx)
+            .expect("expected f32 value")
+    }
+
+    fn assert_f32_bits(actual: f32, expected: f32, label: &str) {
+        if expected.is_nan() {
+            assert!(actual.is_nan(), "{label}: expected NaN, got {actual:?}");
+        } else {
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "{label}: expected {expected:?} ({:#010x}), got {actual:?} ({:#010x})",
+                expected.to_bits(),
+                actual.to_bits()
+            );
+        }
+    }
+
+    #[test]
+    fn exp2_precise_log2_log10_const_fold_specials_and_subnormals() {
+        let mut ctx = Context::default();
+        let tiny_sub = f32::from_bits(1);
+
+        for (x, want) in [
+            (-0.0_f32, 1.0_f32),
+            (0.0_f32, 1.0_f32),
+            (-130.0_f32, f32::from_bits(1 << 19)), // exact subnormal 2^-130
+            (-149.0_f32, tiny_sub),                // smallest f32 subnormal 2^-149
+            (-150.0_f32, 0.0_f32),                 // underflow to +0.0
+            (f32::NEG_INFINITY, 0.0_f32),
+            (f32::INFINITY, f32::INFINITY),
+            (f32::NAN, f32::NAN),
+        ] {
+            let (v, a) = f32_const(&mut ctx, x);
+            let out = Exp2PreciseOp::new(&mut ctx, v).check_fold(&ctx, &[a]);
+            assert_f32_bits(folded_f32(&ctx, &out), want, "exp2_precise");
+        }
+
+        for (x, want) in [
+            (1.0_f32, 0.0_f32),
+            (0.0_f32, f32::NEG_INFINITY),
+            (-0.0_f32, f32::NEG_INFINITY),
+            (-1.0_f32, f32::NAN),
+            (tiny_sub, -149.0_f32),
+            (f32::INFINITY, f32::INFINITY),
+            (f32::NEG_INFINITY, f32::NAN),
+            (f32::NAN, f32::NAN),
+        ] {
+            let (v, a) = f32_const(&mut ctx, x);
+            let out = Log2Op::new(&mut ctx, v).check_fold(&ctx, &[a]);
+            assert_f32_bits(folded_f32(&ctx, &out), want, "log2");
+        }
+
+        for (x, want) in [
+            (1.0_f32, 0.0_f32),
+            (10.0_f32, 1.0_f32),
+            (1000.0_f32, 3.0_f32),
+            (tiny_sub, tiny_sub.log10()),
+            (0.0_f32, f32::NEG_INFINITY),
+            (-0.0_f32, f32::NEG_INFINITY),
+            (-1.0_f32, f32::NAN),
+            (f32::INFINITY, f32::INFINITY),
+            (f32::NEG_INFINITY, f32::NAN),
+            (f32::NAN, f32::NAN),
+        ] {
+            let (v, a) = f32_const(&mut ctx, x);
+            let out = Log10Op::new(&mut ctx, v).check_fold(&ctx, &[a]);
+            assert_f32_bits(folded_f32(&ctx, &out), want, "log10");
+        }
+
+        // Verify f16, bf16, and f64 arms fold accurately too.
+        use crate::types::scalar::{BFloat16Type, Float16Type, Float64Type};
+        let f16_ty = Float16Type::get(&ctx).to_handle();
+        let bf16_ty = BFloat16Type::get(&ctx).to_handle();
+        let f64_ty = Float64Type::get(&ctx).to_handle();
+        for (ty, x, want_exp2, want_log2, want_log10) in [
+            (f16_ty, 8.0_f64, 256.0_f64, 3.0_f64, 8.0_f32.log10() as f64),
+            (bf16_ty, 8.0_f64, 256.0_f64, 3.0_f64, 8.0_f32.log10() as f64),
+            (f64_ty, 8.0_f64, 256.0_f64, 3.0_f64, 8.0_f64.log10()),
+        ] {
+            let attr = FloatAttr::from_f64(&ctx, ty, x);
+            let val = ConstantOp::new(&mut ctx, Box::new(attr.clone())).get_result(&ctx);
+            let attr_opt = Some(Box::new(attr) as AttrObj);
+            let s = core::slice::from_ref(&attr_opt);
+            let e = Exp2PreciseOp::new(&mut ctx, val).check_fold(&ctx, s);
+            let l2 = Log2Op::new(&mut ctx, val).check_fold(&ctx, s);
+            let l10 = Log10Op::new(&mut ctx, val).check_fold(&ctx, s);
+            let read = |f: &[Option<AttrObj>]| {
+                let a = f[0].as_ref().unwrap().downcast_ref::<FloatAttr>().unwrap();
+                a.float_type(&ctx).value_to_f64(a.val)
+            };
+            assert!((read(&e) - want_exp2).abs() < 1e-3);
+            assert!((read(&l2) - want_log2).abs() < 1e-3);
+            assert!((read(&l10) - want_log10).abs() < 1e-2);
+        }
+    }
+
+    #[test]
+    fn existing_transcendental_const_fold_signed_zeros_subnormals_and_boundaries() {
+        let mut ctx = Context::default();
+        let tiny_sub = f32::from_bits(1);
+
+        // Signed-zero and subnormal preservation for odd-near-zero transcendentals.
+        for x in [-0.0_f32, 0.0_f32, -tiny_sub, tiny_sub] {
+            let (v, a) = f32_const(&mut ctx, x);
+            let s = core::slice::from_ref(&a);
+            for (name, out) in [
+                ("expm1", Expm1Op::new(&mut ctx, v).check_fold(&ctx, s)),
+                ("log1p", Log1pOp::new(&mut ctx, v).check_fold(&ctx, s)),
+                ("tan", TanOp::new(&mut ctx, v).check_fold(&ctx, s)),
+                ("tanh", TanhOp::new(&mut ctx, v).check_fold(&ctx, s)),
+                ("sinh", SinhOp::new(&mut ctx, v).check_fold(&ctx, s)),
+                ("asin", ArcSinOp::new(&mut ctx, v).check_fold(&ctx, s)),
+                ("atan", ArcTanOp::new(&mut ctx, v).check_fold(&ctx, s)),
+                ("asinh", ArcSinhOp::new(&mut ctx, v).check_fold(&ctx, s)),
+                ("atanh", ArcTanhOp::new(&mut ctx, v).check_fold(&ctx, s)),
+            ] {
+                assert_f32_bits(folded_f32(&ctx, &out), x, name);
+            }
+        }
+
+        // Domain boundaries.
+        let (neg_one, neg_one_a) = f32_const(&mut ctx, -1.0);
+        let (pos_one, pos_one_a) = f32_const(&mut ctx, 1.0);
+        let (two, two_a) = f32_const(&mut ctx, 2.0);
+        let (half, half_a) = f32_const(&mut ctx, 0.5);
+        let out =
+            Log1pOp::new(&mut ctx, neg_one).check_fold(&ctx, core::slice::from_ref(&neg_one_a));
+        assert_f32_bits(folded_f32(&ctx, &out), f32::NEG_INFINITY, "log1p(-1)");
+        let out =
+            ArcTanhOp::new(&mut ctx, pos_one).check_fold(&ctx, core::slice::from_ref(&pos_one_a));
+        assert_f32_bits(folded_f32(&ctx, &out), f32::INFINITY, "atanh(1)");
+        let out =
+            ArcTanhOp::new(&mut ctx, neg_one).check_fold(&ctx, core::slice::from_ref(&neg_one_a));
+        assert_f32_bits(folded_f32(&ctx, &out), f32::NEG_INFINITY, "atanh(-1)");
+        let out = ArcSinOp::new(&mut ctx, two).check_fold(&ctx, core::slice::from_ref(&two_a));
+        assert_f32_bits(folded_f32(&ctx, &out), f32::NAN, "asin(2)");
+        let out = ArcCosOp::new(&mut ctx, two).check_fold(&ctx, core::slice::from_ref(&two_a));
+        assert_f32_bits(folded_f32(&ctx, &out), f32::NAN, "acos(2)");
+        let out = ArcCoshOp::new(&mut ctx, half).check_fold(&ctx, core::slice::from_ref(&half_a));
+        assert_f32_bits(folded_f32(&ctx, &out), f32::NAN, "acosh(0.5)");
+
+        // Powf, Atan2, Hypot special identities.
+        for (a, b, want) in [
+            (1.0_f32, f32::NAN, 1.0_f32),
+            (f32::NAN, 0.0_f32, 1.0_f32),
+            (f32::NAN, -0.0_f32, 1.0_f32),
+            (-1.0_f32, f32::INFINITY, 1.0_f32),
+            (-1.0_f32, f32::NEG_INFINITY, 1.0_f32),
+            (-2.0_f32, 0.5_f32, f32::NAN),
+            (-0.0_f32, -3.0_f32, f32::NEG_INFINITY),
+            (-0.0_f32, -2.0_f32, f32::INFINITY),
+        ] {
+            let (va, aa) = f32_const(&mut ctx, a);
+            let (vb, ab) = f32_const(&mut ctx, b);
+            let out = PowfOp::new(&mut ctx, va, vb).check_fold(&ctx, &[aa, ab]);
+            assert_f32_bits(folded_f32(&ctx, &out), want, "powf");
+        }
+
+        for (y, x, want) in [
+            (0.0_f32, 0.0_f32, 0.0_f32),
+            (-0.0_f32, 0.0_f32, -0.0_f32),
+            (0.0_f32, -0.0_f32, core::f32::consts::PI),
+            (-0.0_f32, -0.0_f32, -core::f32::consts::PI),
+        ] {
+            let (vy, ay) = f32_const(&mut ctx, y);
+            let (vx, ax) = f32_const(&mut ctx, x);
+            let out = ArcTan2Op::new(&mut ctx, vy, vx).check_fold(&ctx, &[ay, ax]);
+            assert_f32_bits(folded_f32(&ctx, &out), want, "atan2");
+        }
+
+        for (a, b, want) in [
+            (f32::INFINITY, f32::NAN, f32::INFINITY),
+            (f32::NEG_INFINITY, f32::NAN, f32::INFINITY),
+            (f32::NAN, f32::NEG_INFINITY, f32::INFINITY),
+            (-0.0_f32, -0.0_f32, 0.0_f32),
+        ] {
+            let (va, aa) = f32_const(&mut ctx, a);
+            let (vb, ab) = f32_const(&mut ctx, b);
+            let out = HypotOp::new(&mut ctx, va, vb).check_fold(&ctx, &[aa, ab]);
+            assert_f32_bits(folded_f32(&ctx, &out), want, "hypot");
+        }
+    }
+
+    #[test]
+    fn erf_erfc_erfinv_lgamma_do_not_const_fold() {
+        let mut ctx = Context::default();
+        let (v, _) = f32_const(&mut ctx, 0.5);
+        for op in [
+            ErfOp::new(&mut ctx, v).get_operation(),
+            ErfcOp::new(&mut ctx, v).get_operation(),
+            ErfinvOp::new(&mut ctx, v).get_operation(),
+            LgammaOp::new(&mut ctx, v).get_operation(),
+        ] {
+            let op_obj = Operation::get_op_dyn(op, &ctx);
+            assert!(
+                op_cast::<dyn ConstFoldInterface>(&*op_obj).is_none(),
+                "{} should not implement ConstFoldInterface",
+                op_obj.get_opid()
+            );
+        }
     }
 }

@@ -4,7 +4,9 @@ use crate::compiler::wgsl::{
     builtin::{LowerBuiltinsPass, WorkgroupLayout},
     lower::LowerOpsWgslPass,
     metadata::declare_info,
-    rewrite_args, shared_memory_size, types,
+    rewrite_args, shared_memory_size,
+    to_wgsl::{EmissionErrors, OpExtWgsl},
+    types,
 };
 use cubecl_server::kernel::BufferIOAttr;
 
@@ -197,11 +199,36 @@ impl WgslCompiler {
 
         verify_operation(module.get_operation(), &ctx)?;
 
+        // Emit here rather than lazily from `Display`, so an op that survives lowering with no
+        // `OpToWgsl` impl fails compilation cleanly instead of panicking during formatting.
+        ctx.set_aux_ty(EmissionErrors::default());
+        let source = module.get_operation().to_wgsl(&ctx);
+        let mut errors = ctx.aux_ty::<EmissionErrors>().take();
+        let source = match source {
+            Ok(source) => source,
+            Err(error) => {
+                errors.push(error);
+                String::new()
+            }
+        };
+        if !errors.is_empty() {
+            let mut reason = "Can't emit wgsl shader\nCaused by:\n".to_string();
+            for error in errors {
+                reason += "  ";
+                reason += &error.to_string();
+                reason += "\n";
+            }
+            return Err(CompilationError::Validation {
+                reason,
+                backtrace: BackTrace::capture(),
+            });
+        }
+
         Ok(ComputeShader {
             buffers,
             io,
             shared_memory_size,
-            ctx,
+            source,
         })
     }
 }
@@ -285,5 +312,82 @@ mod tests {
             workgroup_size(Dim3::new_1d(64), axes_and_plane::expand),
             "@compute @workgroup_size(64, 1, 1)"
         );
+    }
+
+    #[test]
+    fn wgsl_compiler_emits_log2_and_returns_validation_error_for_unsupported_transcendentals() {
+        use cubecl_ir::dialect::math::{
+            ErfcOp, ErfinvOp, Exp2PreciseOp, LgammaOp, Log2Op, Log10Op,
+        };
+        use cubecl_ir::dialect::memory::{IndexOp, LoadOp, StoreOp};
+        use cubecl_ir::prelude::*;
+        use cubecl_ir::{ElemType, FloatKind};
+        use cubecl_server::compiler::CompilationError;
+
+        type UnaryBuilder = fn(&Scope, Value) -> Value;
+        fn compile_unary(
+            make_op: UnaryBuilder,
+        ) -> core::result::Result<super::ComputeShader, CompilationError> {
+            let settings =
+                KernelSettings::new(Dim3::new_1d(1), ExecutionMode::Unchecked, AddressType::U32);
+            let scope = Scope::root(settings.clone());
+            let f32_ty = ElemType::Float(FloatKind::F32).to_type(scope.ctx());
+            let inp = scope.global(0, None, f32_ty);
+            let out = scope.global(1, None, f32_ty);
+            let zero = scope.const_usize(0);
+            let inp_ptr =
+                scope.register_with_result(&IndexOp::new(scope.ctx_mut(), inp, zero, None));
+            let val = scope.register_with_result(&LoadOp::new(scope.ctx_mut(), inp_ptr));
+            let res = make_op(&scope, val);
+            let out_ptr =
+                scope.register_with_result(&IndexOp::new(scope.ctx_mut(), out, zero, None));
+            scope.register(&StoreOp::new(scope.ctx_mut(), out_ptr, res));
+            let definition = KernelDefinition {
+                body: scope,
+                settings,
+                info: Info::default(),
+            };
+            WgslCompiler.compile(definition, &Default::default())
+        }
+
+        let shader = compile_unary(|s, v| s.register_with_result(&Log2Op::new(s.ctx_mut(), v)))
+            .expect("Log2Op should compile on WGSL");
+        assert!(
+            shader.to_string().contains("log2("),
+            "expected native log2 in WGSL:\n{shader}"
+        );
+
+        let declined: [(&str, UnaryBuilder); 5] = [
+            ("exp2_precise", |s, v| {
+                s.register_with_result(&Exp2PreciseOp::new(s.ctx_mut(), v))
+            }),
+            ("log10", |s, v| {
+                s.register_with_result(&Log10Op::new(s.ctx_mut(), v))
+            }),
+            ("erfc", |s, v| {
+                s.register_with_result(&ErfcOp::new(s.ctx_mut(), v))
+            }),
+            ("erfinv", |s, v| {
+                s.register_with_result(&ErfinvOp::new(s.ctx_mut(), v))
+            }),
+            ("lgamma", |s, v| {
+                s.register_with_result(&LgammaOp::new(s.ctx_mut(), v))
+            }),
+        ];
+
+        for (name, make_op) in declined {
+            match compile_unary(make_op) {
+                Err(CompilationError::Validation { reason, .. }) => {
+                    assert!(
+                        reason.contains("unsupported operation"),
+                        "{name}: unexpected validation reason: {reason}"
+                    );
+                }
+                Err(other) => {
+                    panic!("{name}: expected CompilationError::Validation, got {other:?}")
+                }
+                Ok(_) => panic!("WGSL must fail compilation cleanly for {name}"),
+            }
+        }
     }
 }

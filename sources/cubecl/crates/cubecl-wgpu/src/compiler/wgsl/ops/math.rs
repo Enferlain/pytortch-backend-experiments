@@ -38,6 +38,9 @@ wgsl_op_with_out!(Exp2Op; |op, ctx| {
 wgsl_op_with_out!(LogOp; |op, ctx| {
     format!("log({})", op.input(ctx).name(ctx))
 });
+wgsl_op_with_out!(Log2Op; |op, ctx| {
+    format!("log2({})", op.input(ctx).name(ctx))
+});
 
 wgsl_op_with_out!(SinOp; |op, ctx| {
     format!("sin({})", op.input(ctx).name(ctx))
@@ -300,5 +303,47 @@ impl LowerOp for UMulHiOp {
             expand_himul_sim(scope, lhs, self.rhs(ctx))
         };
         vec![val]
+    }
+}
+
+#[cfg(test)]
+mod transcendental_tests {
+    use super::*;
+    use crate::compiler::wgsl::to_wgsl::OpExtWgsl;
+    use cubecl_ir::{ConstantValue, ElemType, FloatKind};
+    use pliron::{attribute::boxed_attr_cast, builtin::ops::ConstantOp, op::op_cast};
+
+    #[test]
+    fn wgsl_supports_log2_and_declines_unqualified_transcendentals() {
+        let mut ctx = Context::new();
+        let attr = ConstantValue::Float(2.0).as_attribute(&ctx, ElemType::Float(FloatKind::F32));
+        let attr = boxed_attr_cast(attr).unwrap();
+        let input = ConstantOp::new(&mut ctx, attr).get_result(&ctx);
+
+        let log2 = Log2Op::new(&mut ctx, input).get_operation();
+        let wgsl = log2.to_wgsl(&ctx).expect("WGSL should emit native log2");
+        assert!(wgsl.contains("log2("), "unexpected WGSL: {wgsl}");
+
+        for op in [
+            Exp2PreciseOp::new(&mut ctx, input).get_operation(),
+            Log10Op::new(&mut ctx, input).get_operation(),
+            ErfcOp::new(&mut ctx, input).get_operation(),
+            ErfinvOp::new(&mut ctx, input).get_operation(),
+            LgammaOp::new(&mut ctx, input).get_operation(),
+        ] {
+            let op_dyn = Operation::get_op_dyn(op, &ctx);
+            assert!(
+                op_cast::<dyn LowerOp>(&*op_dyn).is_none(),
+                "{} must not have an unqualified WGSL polyfill",
+                op_dyn.get_opid()
+            );
+            let err = op
+                .to_wgsl(&ctx)
+                .expect_err("WGSL must decline unsupported transcendental");
+            assert!(
+                err.to_string().contains("unsupported operation"),
+                "unexpected WGSL error: {err}"
+            );
+        }
     }
 }

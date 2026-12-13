@@ -1,5 +1,8 @@
 use cubecl_core::ir::{
-    dialect::{math::TanhOp, memory::LoadOp},
+    dialect::{
+        math::{ErfcOp, ErfinvOp, Exp2PreciseOp, LgammaOp, TanhOp},
+        memory::LoadOp,
+    },
     interfaces::TypedExt as _,
     prelude::*,
 };
@@ -65,6 +68,19 @@ lower_target_unop!(TanhOp, tanh_via_f32, Cuda, |op, ctx| {
             .aux_ty::<CompilationOptions>()
             .supports_features
             .fast_tanh
+});
+
+cuda_op_with_out!(Exp2PreciseOp, |op, ctx| {
+    format!("exp2({})", op.input(ctx).name(ctx))
+});
+cuda_op_with_out!(ErfcOp, |op, ctx| {
+    format!("erfc({})", op.input(ctx).name(ctx))
+});
+cuda_op_with_out!(ErfinvOp, |op, ctx| {
+    format!("erfinv({})", op.input(ctx).name(ctx))
+});
+cuda_op_with_out!(LgammaOp, |op, ctx| {
+    format!("lgamma({})", op.input(ctx).name(ctx))
 });
 
 #[cfg(test)]

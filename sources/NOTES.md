@@ -491,3 +491,14 @@ single-barrier 3-trait hook trio to a barrier-indexed, coupled-ready `ComposePro
   - **Subtree sync (2026-12-13, post-archive of `2026-12-13-warm-runtime-dispatch`):**
     - `sources/cubecl` (upstream `51e73bf4b9d12ac0c468a9d4b666e861c331c4b9`) → `Enferlain/cubecl` `main` @ `8baa632b1ee3c00792ba33b5b5aa9aa26a34331f`
     - `sources/cubek` (upstream `dcda23c633053eb21f074c1935eab3eaa6a0d549`) → `Enferlain/cubek` `main` @ `395ea11edfdd2d5a49fa8392ab94ddf362afe8a6`
+
+## Transcendental float math IR operations (`transcendental-float-math`, Group 1, bead `4x9.3`)
+
+- **`sources/cubecl` (`cubecl-ir`, `cubecl-cpp`, `cubecl-llvm`, `cubecl-wgpu`, `cubecl-spirv`):**
+  - Added six backend-independent unary float IR ops to `crates/cubecl-ir/src/dialect/math.rs`: `Exp2PreciseOp` (`math.exp2_precise`, subnormal-preserving IEEE-class `2^x`, leaving existing approximate `Exp2Op` / `ex2.approx.ftz.f32` untouched for `cubecl-tile` softmax), `Log2Op` (`math.log2`), `Log10Op` (`math.log10`), `ErfcOp` (`math.erfc`), `ErfinvOp` (`math.erfinv`), and `LgammaOp` (`math.lgamma`).
+  - Audited `const_eval!` across signed zeros, subnormals, infinities, NaNs, and domain boundaries: added `const_eval!` for `Exp2PreciseOp`, `Log2Op`, and `Log10Op`; left `ErfcOp`, `ErfinvOp`, and `LgammaOp` unfolded (matching `ErfOp`) so compile-time constants evaluate via target libm.
+  - Per-target lowering vs explicit refusal matrix:
+    - **CUDA & HIP (`cubecl-cpp`):** native `exp2`, `log2`, `log10`, `erfc`, `erfinv`, `lgamma` with `no_half` (`cuda_op_with_out!` + `hip_op_with_out!` for the four non-MSL ops; `function!(..., no_half)` for `Log2Op`/`Log10Op`).
+    - **Metal (`cubecl-cpp`):** native `log2` and `log10`; `Exp2PreciseOp`, `ErfcOp`, `ErfinvOp`, and `LgammaOp` cleanly return `Err(CompileError::UnsupportedOp)` rather than emitting degraded approximations.
+    - **LLVM (`cubecl-llvm`):** `Exp2PreciseOp => llvm.exp2`, `Log2Op => llvm.log2`, `Log10Op => llvm.log10` (matching existing NVPTX `libdevice.rs` and AMDGPU `ocml.rs` tables); `ErfcOp`, `ErfinvOp`, and `LgammaOp` explicitly declined.
+    - **WGSL (`cubecl-wgpu`) & SPIR-V (`cubecl-spirv`):** native `Log2Op` (`log2` / `gl::Log2Op`); `Exp2PreciseOp`, `Log10Op`, `ErfcOp`, `ErfinvOp`, and `LgammaOp` explicitly declined rather than silently aliasing to FTZ `exp2`, inaccurate `log2 * log10(2)`, or catastrophic-cancellation `1 - erf`. Also moved WGSL emission into `WgslCompiler::compile_shader` with `EmissionErrors` (mirroring `cubecl-cpp`) so unsupported ops return `Err(CompilationError::Validation)` instead of panicking in `ComputeShader::Display`.
