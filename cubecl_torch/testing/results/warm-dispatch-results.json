@@ -2162,9 +2162,13 @@
         "generated_calls": 0,
         "cuda_graph_launches": 0,
         "output_rel_l2_max": null,
+        "grad_norm_rel_max": null,
+        "grad_norm_rel_median": null,
+        "nonfinite_grads": null,
         "first_step_s": 0.37,
         "peak_memory_gib": 0.36,
-        "regions_by_status": null
+        "dynamo_unique_graphs": 0,
+        "graph_breaks": 0
       },
       "triton": {
         "status": "ok",
@@ -2176,9 +2180,13 @@
         "generated_calls": 114,
         "cuda_graph_launches": 14,
         "output_rel_l2_max": 0.004391008988022804,
+        "grad_norm_rel_max": null,
+        "grad_norm_rel_median": null,
+        "nonfinite_grads": null,
         "first_step_s": 10.97,
         "peak_memory_gib": 0.36,
-        "regions_by_status": null
+        "dynamo_unique_graphs": 4,
+        "graph_breaks": 0
       },
       "cubecl": {
         "status": "ok",
@@ -2190,12 +2198,23 @@
         "generated_calls": 107,
         "cuda_graph_launches": 0,
         "output_rel_l2_max": 3.1048557502799667e-06,
+        "grad_norm_rel_max": null,
+        "grad_norm_rel_median": null,
+        "nonfinite_grads": null,
         "first_step_s": 96.53,
         "peak_memory_gib": 0.78,
+        "coverage_total_entries": 5,
         "regions_by_status": {
           "cubecl": 3,
           "rejected": 2
-        }
+        },
+        "rejection_reasons": {
+          "unsupported user-visible mutation/alias pattern; functional atomic destinations only": 2
+        },
+        "matches_multi_output_inventory_by_status": true,
+        "matches_multi_output_inventory_rejection_reasons": true,
+        "dynamo_unique_graphs": 5,
+        "graph_breaks": 0
       }
     },
     "anima": {
@@ -2209,9 +2228,13 @@
         "generated_calls": 0,
         "cuda_graph_launches": 0,
         "output_rel_l2_max": null,
+        "grad_norm_rel_max": null,
+        "grad_norm_rel_median": null,
+        "nonfinite_grads": null,
         "first_step_s": 1.96,
         "peak_memory_gib": 17.23,
-        "regions_by_status": null
+        "dynamo_unique_graphs": 0,
+        "graph_breaks": 0
       },
       "triton": {
         "status": "ok",
@@ -2223,9 +2246,13 @@
         "generated_calls": 1568,
         "cuda_graph_launches": 0,
         "output_rel_l2_max": 0.010890079662203789,
+        "grad_norm_rel_max": 0.0023440581280738115,
+        "grad_norm_rel_median": 7.085888501023874e-05,
+        "nonfinite_grads": 0,
         "first_step_s": 22.84,
         "peak_memory_gib": 17.23,
-        "regions_by_status": null
+        "dynamo_unique_graphs": 1,
+        "graph_breaks": 0
       },
       "cubecl": {
         "status": "ok",
@@ -2237,12 +2264,29 @@
         "generated_calls": 0,
         "cuda_graph_launches": 0,
         "output_rel_l2_max": 0.0,
+        "grad_norm_rel_max": 0.0020142889115959406,
+        "grad_norm_rel_median": 1.2889433492091484e-05,
+        "nonfinite_grads": 0,
         "first_step_s": 14.43,
         "peak_memory_gib": 17.24,
+        "coverage_total_entries": 2,
         "regions_by_status": {
           "restarted": 1,
           "rejected": 1
-        }
+        },
+        "rejection_reasons": {
+          "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, ((s89**2)//s89)) (Max)": 1,
+          "CubeCL unsupported before fusion: layout/index expression unsupported: unsupported direct index expression: Max(1, ((s89**2)//s89)) (Max)": 1,
+          "CubeCL unsupported before fusion: semantic operation erf unsupported": 1,
+          "CubeCL unsupported before fusion: index modulus must be provably positive: ModularIndexing(p0*(((s89*(((s89**2)//s89)) + 17)//18)) + p2, 1, ((s89**2)//s89))": 1,
+          "CubeCL unsupported before fusion: index modulus must be provably positive: ModularIndexing(p0*(((s89*(((s89**2)//s89)) + 17)//18)) + p2, 1, s89*(((s89**2)//s89)))": 1,
+          "CubeCL unsupported before fusion: index modulus must be provably positive: ModularIndexing(p0, 1, s89*(((s89**2)//s89)))": 1,
+          "CubeCL unsupported before fusion: semantic operation sigmoid unsupported": 1
+        },
+        "matches_multi_output_inventory_by_status": true,
+        "matches_multi_output_inventory_rejection_reasons": true,
+        "dynamo_unique_graphs": 1,
+        "graph_breaks": 0
       }
     },
     "sdxl": {
@@ -2256,9 +2300,13 @@
         "generated_calls": 0,
         "cuda_graph_launches": 0,
         "output_rel_l2_max": null,
+        "grad_norm_rel_max": null,
+        "grad_norm_rel_median": null,
+        "nonfinite_grads": null,
         "first_step_s": 2.03,
         "peak_memory_gib": 15.22,
-        "regions_by_status": null
+        "dynamo_unique_graphs": 0,
+        "graph_breaks": 0
       },
       "triton": {
         "status": "ok",
@@ -2270,9 +2318,13 @@
         "generated_calls": 2105,
         "cuda_graph_launches": 0,
         "output_rel_l2_max": 0.010329718701541424,
+        "grad_norm_rel_max": 0.012621082365512848,
+        "grad_norm_rel_median": 0.003937159664928913,
+        "nonfinite_grads": 0,
         "first_step_s": 161.26,
         "peak_memory_gib": 15.22,
-        "regions_by_status": null
+        "dynamo_unique_graphs": 18,
+        "graph_breaks": 0
       },
       "cubecl": {
         "status": "ok",
@@ -2284,12 +2336,40 @@
         "generated_calls": 0,
         "cuda_graph_launches": 0,
         "output_rel_l2_max": 0.0,
+        "grad_norm_rel_max": 0.001230551628395915,
+        "grad_norm_rel_median": 0.00012890947982668877,
+        "nonfinite_grads": 0,
         "first_step_s": 132.64,
         "peak_memory_gib": 15.27,
+        "coverage_total_entries": 21,
         "regions_by_status": {
           "restarted": 3,
           "rejected": 18
-        }
+        },
+        "rejection_reasons": {
+          "CubeCL unsupported before fusion: one logical reduction dimension required": 16,
+          "CubeCL unsupported before fusion: dtype for constant unsupported: torch.float64": 16,
+          "CubeCL unsupported before fusion: dtype for to_dtype unsupported: torch.float64": 14,
+          "CubeCL unsupported before fusion: semantic operation sigmoid unsupported": 12,
+          "CubeCL unsupported before fusion: semantic operation pow unsupported": 2,
+          "CubeCL unsupported before fusion: semantic operation erf unsupported": 2,
+          "CubeCL unsupported before fusion: dtype for index_expr unsupported: torch.float64": 2,
+          "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, ((s53**2)//s53)) (Max)": 1,
+          "CubeCL unsupported before fusion: layout/index expression unsupported: unsupported direct index expression: Max(1, ((s53**2)//s53)) (Max)": 1,
+          "CubeCL unsupported before fusion: index divisor must be provably positive: ((p1*(((10*s53*(((s53**2)//s53)) + 7)//8)) + p2*((((((10*s53*(((s53**2)//s53)) + 7)//8)) + 159)//160)) + p3)//(s53*(((s53**2)//s53))))": 1,
+          "CubeCL unsupported before fusion: index divisor must be provably positive: (p1//(((s53**2)//s53)))": 1,
+          "CubeCL unsupported before fusion: index divisor must be provably positive: (p2//(((s53**2)//s53)))": 1,
+          "CubeCL unsupported before fusion: layout/index expression unsupported: unsupported direct index expression: Max(1, s33*(((s33**2)//s33))) (Max)": 1,
+          "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, ((s33**2)//s33)) (Max)": 1,
+          "CubeCL unsupported before fusion: layout/index expression unsupported: unsupported direct index expression: Max(1, ((s33**2)//s33)) (Max)": 1,
+          "CubeCL unsupported before fusion: index modulus must be provably positive: ModularIndexing(p1, 1, s33*(((s33**2)//s33)))": 1,
+          "CubeCL unsupported before fusion: index divisor must be provably positive: (p1//(((s33**2)//s33)))": 1,
+          "CubeCL unsupported before fusion: index modulus must be provably positive: ModularIndexing(p2, 1, s33*(((s33**2)//s33)))": 1
+        },
+        "matches_multi_output_inventory_by_status": true,
+        "matches_multi_output_inventory_rejection_reasons": true,
+        "dynamo_unique_graphs": 18,
+        "graph_breaks": 0
       }
     }
   },
@@ -2300,5 +2380,9 @@
     "ruff_check": "PASS",
     "rustfmt_and_clippy_d_warnings": "PASS (cubecl-torch-bridge, cubecl-stage0, cubek-reduce, cubecl-ir, cubecl-runtime, cubecl-core, cubecl-cuda)",
     "hydrogen_full_diff_review": "PASS (0 blocking issues, 4 minor non-blocking notes)"
+  },
+  "scoreboard_coverage_note": "In scoreboard/report.py, 'Compiled regions' counts Dynamo frames submitted to the backend (anima=1, sdxl=18, optimizer=5), whereas 'CubeCL regions' (coverage.by_status) records CubeCL acceptance vs rejection. Neither anima nor sdxl has ever had a CubeCL-accepted region in this repository; both have been restarted=1/rejected=1 (anima) and restarted=3/rejected=18 (sdxl) across all historical inventory runs including multi-output-inventory and welford-compose-carrier. All three workloads match multi-output-inventory's by_status and rejection_reasons bit-for-bit.",
+  "follow_up_beads": {
+    "python_kernel_call_boundary": "pytortch-backend-experiments-eza"
   }
 }

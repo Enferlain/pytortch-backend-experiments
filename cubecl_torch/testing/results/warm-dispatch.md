@@ -41,7 +41,7 @@
 Controlled measurements on the same `stage0/.venv/bin/python` interpreter (RTX 3080) show:
 
 - **Free-threading (`PYTHON_GIL=0` vs `PYTHON_GIL=1`):** accounts for only ~0–13% of E2E (`add` 167.5 vs 155.4 µs = 1.08×, `row_sum` 179.1 vs 185.5 µs = 0.97×, `ln_welford_static` 189.1 vs 174.7 µs = 1.08×, `ln_welford_dynamic_repeated` 193.8 vs 191.7 µs = 1.01×).
-- **Matched `cProfile` (`ln_welford`, 500 calls):** PyTorch Dynamo + AOTAutograd + `output_code` + Inductor `call()` *outside* the kernel launch is identical in both backends (`0.074 s` / 500 calls). The remaining ~70–85 µs E2E gap vs Inductor+Triton is the kernel-call boundary itself: Triton invokes a compiled C `launcher` directly (~15–20 µs, zero Python runtime validation because Inductor already emitted `assert_size_stride_grouped`/`copy_if_misaligned`), whereas CubeCL's `AutotunedKernel` + unified `_validate_core` contract checks + ctypes + prepared Rust FFI executes ~100 extra Python calls per launch (~55–70 µs).
+- **Matched `cProfile` (`ln_welford`, 500 calls):** PyTorch Dynamo + AOTAutograd + `output_code` + Inductor `call()` *outside* the kernel launch is identical in both backends (`0.074 s` / 500 calls). The remaining ~70–85 µs E2E gap vs Inductor+Triton is the kernel-call boundary itself: Triton invokes a compiled C `launcher` directly (~15–20 µs, zero Python runtime validation because Inductor already emitted `assert_size_stride_grouped`/`copy_if_misaligned`), whereas CubeCL's `AutotunedKernel` + unified `_validate_core` contract checks + ctypes + prepared Rust FFI executes ~100 extra Python calls per launch (~55–70 µs). Tracked separately as follow-up bead **`pytortch-backend-experiments-eza`** (out of scope for this change).
 
 ## 4. `CompiledKernel` Host Overhead (`host_overhead.kernels()`, `cuda:0`)
 
@@ -59,13 +59,26 @@ Stage 5 equivalence was retired after CubeCL moved past `6bba5fdf`; all 7 `host_
 
 ## 5. Matched Training Scoreboards (RTX 3090, `--on-reject record`)
 
-| Workload | Path | GIL end | Step GPU ms (median) | Kernel sum ms | Generated ms (calls) | Output rel L2 | Notes |
-| --- | --- | --- | ---: | ---: | --- | ---: | --- |
-| `optimizer` | `eager` | off | 68.19 | 61.36 | 0.00 (0) | — | — |
-| `optimizer` | `triton` | **on** | 66.51 | 57.14 | 3.74 (114) | 4.39e-3 | 14 `cudaGraphLaunch` calls |
-| `optimizer` | `cubecl` | **off** | **65.54** (**0.99× Triton**) | 71.30 | 3.92 (107) | **3.10e-6** | 3/5 regions CubeCL, no CUDA graphs, 0 host starvation |
-| `anima` | `eager` / `triton` / `cubecl` | off / on / off | 590.4 / 433.3 / 578.3 | 502.2 / 377.8 / 503.2 | 0 / 54.6 / 0 | — / 1.09e-2 / 0 | Inventory coverage unchanged |
-| `sdxl` | `eager` / `triton` / `cubecl` | off / on / off | 437.6 / 346.6 / 521.3 | 316.4 / 275.9 / 302.5 | 0 / 36.7 / 0 | — / 1.03e-2 / 0 | Inventory coverage unchanged |
+> **Column distinction (`Compiled regions` vs `CubeCL regions`):** In `scoreboard/report.py`, *Compiled regions* (`dynamo.unique_graphs`) is the number of TorchDynamo regions submitted to the backend (`anima = 1`, `sdxl = 18`, `optimizer = 5`), whereas *CubeCL regions* (`coverage.by_status`) records how many regions CubeCL accepted vs rejected. Under `--on-reject record`, rejected regions execute eagerly (yielding `Output rel L2 = 0`). Neither `anima` nor `sdxl` has ever had a CubeCL-accepted region on any run in this repository — both were `restarted 1, rejected 1` (`anima`) and `restarted 3, rejected 18` (`sdxl`) across all prior inventory runs (including `multi-output-inventory` and `welford-compose-carrier`, whose prose summary cited the `Compiled regions` column without echoing `by_status`). Every workload's `by_status` and `rejection_reasons` in `warm-dispatch-post` match `multi-output-inventory` **bit-for-bit**.
+
+| Workload | Path | GIL end | Dynamo regions | CubeCL regions (`by_status`) | Step GPU ms (median) | Kernel sum ms | Generated ms (calls) | Output rel L2 | Grad-norm rel max (nonfinite) |
+| --- | --- | --- | ---: | --- | ---: | ---: | --- | --- | --- |
+| `optimizer` | `eager` | off | 0 | — | 68.19 | 61.36 | 0.00 (0) | — | — |
+| `optimizer` | `triton` | **on** | 4 | — (14 CUDA graphs) | 66.51 | 57.14 | 3.74 (114) | 4.39e-3 | — |
+| `optimizer` | `cubecl` | **off** | 5 | `cubecl 3, rejected 2` | **65.54** (**0.99× Triton**) | 71.30 | 3.92 (107) | **3.10e-6** | — |
+| `anima` | `eager` | off | 0 | — | 590.44 | 502.21 | 0.00 (0) | — | — |
+| `anima` | `triton` | **on** | 1 | — | 433.26 | 377.77 | 54.60 (1568) | 1.09e-2 | 2.34e-3 (0) |
+| `anima` | `cubecl` | **off** | 1 | `restarted 1, rejected 1` | 578.31 | 503.18 | 0.00 (0) | 0.0 | 2.01e-3 (0) |
+| `sdxl` | `eager` | off | 0 | — | 437.58 | 316.41 | 0.00 (0) | — | — |
+| `sdxl` | `triton` | **on** | 18 | — | 346.60 | 275.87 | 36.73 (2105) | 1.03e-2 | 1.26e-2 (0) |
+| `sdxl` | `cubecl` | **off** | 18 | `restarted 3, rejected 18` | 521.27 | 302.54 | 0.00 (0) | 0.0 | 1.23e-3 (0) |
+
+### Region-Level CubeCL Rejection Inventory (bit-for-bit identical to `multi-output-inventory`)
+
+- **`optimizer` (`cubecl 3, rejected 2`):** `unsupported user-visible mutation/alias pattern; functional atomic destinations only` (2 regions; bead `4z8.9`).
+- **`anima` (`restarted 1, rejected 1`):** `Max(...)` in index/layout expressions (1 region; bead `4z8.18`), provably positive dynamic `ModularIndexing` modulus (1 region; bead `4z8.22`), and `erf` / `sigmoid` (1 region; bead `4x9.3`).
+- **`sdxl` (`restarted 3, rejected 18`):** `torch.float64` constant / `to_dtype` / `index_expr` (16 / 14 / 2 regions; bead `4x9.11`), multi-dimensional reductions (`one logical reduction dimension required`, 16 regions; bead `4z8.7`), `sigmoid` / `erf` / `pow` (12 / 2 / 2 regions; bead `4x9.3`), `Max(...)` in index/layout expressions (2 regions; bead `4z8.18`), and provably positive dynamic divisor/modulus (2 regions; bead `4z8.22`).
+- Complete per-reason dictionaries are stored under `scoreboard_rtx_3090.<workload>.cubecl.rejection_reasons` in [`warm-dispatch-results.json`](warm-dispatch-results.json).
 
 ## 6. Qualification & Quality Gates
 
