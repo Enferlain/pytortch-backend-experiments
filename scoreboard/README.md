@@ -110,7 +110,7 @@ stage0/.venv/bin/python scoreboard/report.py scoreboard/results/<run>   # re-ren
 Raw results go to `scoreboard/results/<run>/` (not tracked in git). Each run writes one JSON and
 one log per (workload, path), plus a `summary.md` with these views:
 
-- **Coverage**: compiled regions, graph breaks, CubeCL regions by status, and the most frequent
+- **Coverage**: Dynamo regions (unique graphs submitted by TorchDynamo), graph breaks, CubeCL regions by status (accepted vs rejected/restarted), and the most frequent
   rejection or failure.
 - **Rejection reasons**: per workload, each distinct reason, the number of regions that have it
   and how often it was found in them (nodes, for reasons found before fusion).

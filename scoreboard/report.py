@@ -39,7 +39,7 @@ def class_us(r, predicate):
 
 def coverage_table(results):
     lines = [
-        "| Workload | Path | Status | GIL at end | Compiled regions | Graph breaks | CubeCL regions | Most frequent rejection / failure |",
+        "| Workload | Path | Status | GIL at end | Dynamo regions | Graph breaks | CubeCL regions | Most frequent rejection / failure |",
         "|---|---|---|---|---|---|---|---|",
     ]
     for (w, p), r in sorted(

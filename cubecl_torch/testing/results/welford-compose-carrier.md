@@ -237,11 +237,11 @@ All remaining gaps map to existing beads with zero backend admission workarounds
   (`D = 1280 -> 4096 -> 16384 -> 1280`), and a `+4`-byte misaligned contiguous odd-extent
   (`D = 1283`) slice.
 - **Matched RTX 3090 training scoreboard (`--workloads anima,sdxl,optimizer --paths cubecl --on-reject record`):**
-  - `anima`: `status=ok`, `GIL=off`, 1 compiled region, 0 graph breaks, `Output rel err = 0`,
+  - `anima`: `status=ok`, `GIL=off`, 1 Dynamo region (`restarted 1, rejected 1`; rejected regions ran eagerly under `--on-reject record`, 0 CubeCL generated kernels), 0 graph breaks, `Output rel err = 0`,
     `Grad-norm rel err (max) = 0.00148`, `630.5 ms` median step.
-  - `sdxl`: `status=ok`, `GIL=off`, 18 compiled regions, 0 graph breaks, `Output rel err = 0`,
+  - `sdxl`: `status=ok`, `GIL=off`, 18 Dynamo regions (`restarted 3, rejected 18`; rejected regions ran eagerly under `--on-reject record`, 0 CubeCL generated kernels), 0 graph breaks, `Output rel err = 0`,
     `Grad-norm rel err (max) = 0.000912`, `442.2 ms` median step.
-  - `optimizer`: `status=ok`, `GIL=off`, 5 compiled regions (`cubecl 3, rejected 2` on `effects`),
+  - `optimizer`: `status=ok`, `GIL=off`, 5 Dynamo regions (`cubecl 3, rejected 2` on `effects`),
     0 graph breaks, `Output rel err = 3.1e-06`, 107 CubeCL kernel calls (`3.8 ms` generated GPU
     time vs `4.1 ms` in Milestone 2A), `72.8 ms` median step.
 - **`welford_band` regression confirmation (RTX 3080):** **162/162 cases inside Triton's band
