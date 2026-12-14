@@ -48,6 +48,7 @@ Per-target lowering matrix:
 
 - **Refusal mechanism:** In `cubecl-cpp`, register `Exp2PreciseOp`, `ErfcOp`, `ErfinvOp`, and `LgammaOp` with target-specific `cuda_op_with_out!` and `hip_op_with_out!` (plus `unrolling!` and `no_half!`) instead of `shared_op_with_out!`, so `Target::Metal` cleanly returns `Err(CompilationError::UnsupportedOperation(...))` instead of panicking or emitting invalid MSL. Register `Log2Op` and `Log10Op` with `function!(..., no_half)` because CUDA, HIP, and Metal all provide native `log2`/`log10`. In `cubecl-wgpu`, `cubecl-spirv`, and `cubecl-llvm`, omit `ToWgsl`/`ToSpirvDialectOp`/`ToLLVMDialect`/`LowerOp` for unsupported ops so compilation fails explicitly with an unsupported-operation error.
 - **Why decline rather than polyfill weak approximations:** WGSL/SPIR-V `exp2` permits FTZ and `3 + 2|x|` ULP error; naive `log2(x) * log10(2)` loses accuracy on exact powers of 10; naive `1 - erf(x)` suffers catastrophic cancellation for `erfc(x)` at `x > 2`; and `erfinv`/`lgamma` require carefully qualified piecewise rational approximations with full pole/domain testing. Explicit refusal preserves semantic integrity until a target gets a verified native or qualified polyfill.
+- **Implemented lowerings vs hardware-qualified implementations:** Only CUDA 13.0 (`cubecl-cpp` `Target::Cuda`) is numerically hardware-qualified in this change. HIP (`cubecl-cpp`), Metal (`log2`/`log10`), LLVM (`llvm.exp2`/`llvm.log2`/`llvm.log10` — note LLVM currently maps both `Exp2Op` and `Exp2PreciseOp` to `llvm.exp2`, so subnormal preservation through LLVM target codegen remains unverified), WGSL (`log2`, where the WGSL specification permits subnormal flushing), and SPIR-V (`gl::Log2Op`) are implemented backend lowerings that remain **hardware-unqualified** until explicitly tested on those targets.
 - **Note on `TanhOp`:** `cubecl-cpp`'s `cuda/unary.rs` `fast_tanh` lowering (`htanh`/`h2tanh`) applies only when `op.get_result(ctx).is_half(ctx)`. Because `cubecl_torch` computes transcendentals in `float32`, `TanhOp` always emits CUDA `tanh(float)` (`__nv_tanhf`).
 
 ### 3. Sigmoid decomposition verified against pinned Triton and eager CUDA
@@ -88,7 +89,7 @@ Per-target lowering matrix:
 
 ### 7. MOSS Image milestone gate and fresh 10-workload inventory
 
-- Run `moss_image` under strict `cubecl` mode (no `--on-reject record`) on RTX 3090 (GIL off), verifying `rejected == 0`, `restarted == 0`, non-zero CubeCL kernel calls in forward+backward, finite gradients matching eager/Triton, and recording steady-state step timing.
+- Run `moss_image` under strict `cubecl` mode (no `--on-reject record`) on RTX 3090 (GIL off), verifying complete CubeCL acceptance (`rejected == 0`; legitimate Dynamo analysis restarts are permitted), non-zero CubeCL kernel calls in forward+backward, finite gradients matching eager/Triton, and recording steady-state step timing.
 - Re-run all 10 scoreboard workloads with `--paths cubecl --on-reject record` and commit the structured inventory JSON and markdown report under `cubecl_torch/testing/results/transcendental-float-math.{json,md}` to drive the next coverage priority decision.
 - Do not fold Wan 2.2's `tuning.py:compare()` failure into this change; track it on bead `zf1`.
 

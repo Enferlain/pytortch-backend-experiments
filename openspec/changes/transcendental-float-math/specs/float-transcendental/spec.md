@@ -104,7 +104,7 @@ Completing the transcendental family SHALL unlock end-to-end CubeCL compilation 
 #### Scenario: MOSS Image compiles and trains with 100% CubeCL acceptance
 
 - **WHEN** `scoreboard/run_all.py --workloads moss_image --paths cubecl` runs on free-threaded CPython with the GIL disabled (without `--on-reject record`)
-- **THEN** all Dynamo regions in `moss_image` are accepted by CubeCL (`rejected == 0`, `restarted == 0`), generated CubeCL kernels execute non-zero calls during forward and backward, the GIL remains disabled from start to end, and output/gradient errors against eager/Triton stay within the scoreboard correctness contract with zero non-finite gradients
+- **THEN** all final Dynamo regions in `moss_image` are accepted by CubeCL (`rejected == 0`; legitimate Dynamo analysis restarts are permitted and are not compilation rejections), generated CubeCL kernels execute non-zero calls during forward and backward, the GIL remains disabled from start to end, and output/gradient errors against eager/Triton stay within the scoreboard correctness contract with zero non-finite gradients
 
 #### Scenario: Fresh ten-workload coverage inventory is preserved
 

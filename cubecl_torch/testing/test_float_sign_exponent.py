@@ -94,8 +94,8 @@ def test_copysign(compiled, dtype):
 def test_named_values(tmp_path):
     """The spec's explicit cases: nextafter where Triton is wrong, frexp with
     one output used or the exponent widened, nextafter of a value computed in
-    the kernel, and ldexp with a float exponent (Inductor's fallback needs
-    pow, the transcendental family)."""
+    the kernel, and ldexp with a float exponent (Inductor's fallback compiles
+    through the transcendental family's pow/exp2 support)."""
     code = """
 def compile(fn, *args):
     torch._dynamo.reset()
@@ -124,12 +124,10 @@ for dt in (torch.float16, torch.bfloat16):
     exponent = lambda v: torch.frexp(v * 3)[1].to(torch.int64)
     out[f"frexp computed {dt}"] = torch.equal(compile(product, v), product(v)) and torch.equal(
         compile(exponent, v), exponent(v))
-try:
-    n = torch.randint(-5, 5, (8,), device="cuda").float()
-    compile(torch.ldexp, x[:8], n)
-    out["ldexp float exponent"] = "accepted"
-except Exception as error:
-    out["ldexp float exponent"] = [l for l in str(error).splitlines() if "CubeCL" in l][0]
+n = torch.tensor([-4.5, -2.0, -0.5, 0.0, 0.5, 1.0, 2.5, 4.0], device="cuda", dtype=torch.float32)
+got_ldexp_f = compile(torch.ldexp, x[:8], n)
+want_ldexp_f = torch.ldexp(x[:8], n)
+out["ldexp float exponent"] = bool(torch.allclose(got_ldexp_f, want_ldexp_f, rtol=1e-6, atol=1e-6))
 print(json.dumps(out))
 """
     result = run_python(code, tmp_path)
@@ -141,9 +139,9 @@ print(json.dumps(out))
         "frexp mantissa",
         "frexp exponent",
         "nextafter computed",
+        "ldexp float exponent",
     ):
         assert result[name] is True, (name, result)
-    assert "operation pow unsupported" in result["ldexp float exponent"], result
 
 
 def test_sign_and_exponent_ops_on_every_kernel_path(tmp_path):

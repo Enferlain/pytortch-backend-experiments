@@ -1016,8 +1016,10 @@ fn stage_compute_cost(stage_ops: &[Value]) -> usize {
         .iter()
         .map(|op| match op["op"].as_str().unwrap_or("") {
             "load" | "store" | "constant" | "scalar_value" | "index" | "cast" => 0,
-            "exp" | "log" | "rsqrt" | "sqrt" | "tanh" | "sigmoid" | "sin" | "cos" | "erf"
-            | "pow" => 4,
+            "exp" | "exp2" | "expm1" | "log" | "log2" | "log10" | "log1p" | "rsqrt" | "sqrt"
+            | "sin" | "cos" | "tan" | "tanh" | "sinh" | "cosh" | "asin" | "acos" | "atan"
+            | "atan2" | "asinh" | "acosh" | "atanh" | "sigmoid" | "erf" | "erfc" | "erfinv"
+            | "lgamma" | "pow" | "hypot" => 4,
             _ => 1,
         })
         .sum()

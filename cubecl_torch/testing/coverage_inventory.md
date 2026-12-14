@@ -20,7 +20,7 @@ Statuses:
 | `int` | Integer, bool and bitwise value arithmetic. Values carry their width and signedness (bool, int8/16/32/64, uint8); storage beyond bool/int64 is the dtypes family. | `policy` | 4x9.1 | 19 | 0 | 0 |
 | `basic` | Basic float arithmetic. The common pointwise float ops. | `policy` | 4x9.2 | 17 | 0 | 0 |
 | `extrema` | Extrema, rounding and remainder. Contracts in openspec/specs float-extrema, float-remainder, float-rounding and float-sign-exponent; eager where Triton is wrong. | `policy` | x3c, njp, ddu | 21 | 0 | 0 |
-| `transcendental` | Transcendental float math. Each op needs a stated accuracy contract against Triton/libdevice. | `policy` | 4x9.3 | 1 | 0 | 23 |
+| `transcendental` | Transcendental float math. Each op needs a stated accuracy contract against Triton/libdevice. | `policy` | 4x9.3 | 24 | 0 | 0 |
 | `special` | Special functions. Bessel, gamma-family, error-function variants, orthogonal polynomials. | `policy`, `transcendental` | 4x9.4 | 0 | 0 | 39 |
 | `rng` | Random number generation. rand and load_seed exist; randn and randint64 do not. | `int` | 4x9.5 | 2 | 0 | 3 |
 | `reduce` | Reduction framework. Reduction types as combiners, multi-value accumulators, combine functions for split plans. | `policy` | 4x9.6, 4z8.21, 4x9.18 | 4 | 0 | 0 |
@@ -88,7 +88,7 @@ Statuses:
 | `fma` | `basic` | implemented | float32/float16/bfloat16 values computed in float32, rounded once (CUDA fma) whatever the contraction setting; constant folding rounds once too; not integers |
 | `div_rn` | `basic` | implemented | float32/float16/bfloat16 values computed in float32: IEEE division (__fdiv_rn) under every division policy; not integers |
 | `mul_rn` | `basic` | implemented | float32/float16/bfloat16 values computed in float32: a product rounded on its own (__fmul_rn), never contracted into an add, subnormals kept as eager (Triton flushes them); not integers |
-| `pow` | `transcendental` | missing |  |
+| `pow` | `transcendental` | implemented | float32/float16/bfloat16 values computed in float32 (CUDA powf); no float64 or integer ops.pow; IEEE special values and subnormal bases match eager CUDA (where Triton's FTZ corrupts subnormals) |
 | `eq` | `core` | implemented | float32/16/bf16 (compared in float32), integer (signed or unsigned by dtype) or bool (False < True) operands; bool result |
 | `ne` | `core` | implemented | float32/16/bf16 (compared in float32), integer (signed or unsigned by dtype) or bool (False < True) operands; bool result |
 | `lt` | `core` | implemented | float32/16/bf16 (compared in float32), integer (signed or unsigned by dtype) or bool (False < True) operands; bool result |
@@ -116,7 +116,7 @@ Statuses:
 | `mod` | `extrema` | implemented | float32/16/bf16: exact fmod; integers: C remainder, zero divisor unspecified |
 | `nextafter` | `extrema` | implemented | as eager: steps in the operands' own format (float16/bf16 in 16 bits), subnormals kept, where Triton steps in float32 and flushes |
 | `frexp` | `extrema` | implemented | float32/16/bf16 as eager (musl frexpf), subnormals and -0.0 included where Triton is wrong; an int32 exponent output waits for int32 storage (4x9.11) |
-| `ldexp` | `extrema` | implemented | float x, integer n wrapped to int32: musl scalbnf, one rounding, subnormals as eager where Triton is wrong; a float n needs pow (4x9.3) |
+| `ldexp` | `extrema` | implemented | float x, integer n wrapped to int32: musl scalbnf, one rounding, subnormals as eager where Triton is wrong; a float n lowers through pow/exp2 (4x9.3) |
 | `bitwise_and` | `int` | implemented | bool and int8/16/32/64/uint8 operands; xor on bool is != |
 | `bitwise_or` | `int` | implemented | bool and int8/16/32/64/uint8 operands; xor on bool is != |
 | `bitwise_xor` | `int` | implemented | bool and int8/16/32/64/uint8 operands; xor on bool is != |
@@ -131,29 +131,29 @@ Statuses:
 | `truncdiv` | `int` | implemented | int8/16/32/64/uint8 C division; a zero divisor gives an unspecified value, never a trap |
 | `floordiv` | `int` | implemented | int8/16/32/64/uint8 floor division as c10::div_floor_integer; a zero divisor gives an unspecified value, never a trap |
 | `int_truediv` | `int` | implemented | integer operands divided as float32 under the float division policy; no aten lowering of the pinned Inductor emits it |
-| `exp2` | `transcendental` | missing |  |
-| `expm1` | `transcendental` | missing |  |
+| `exp2` | `transcendental` | implemented | float32/float16/bfloat16 values computed in float32 via precise Exp2PreciseOp (CUDA exp2f, subnormal-preserving; distinct from approximate Exp2Op); no float64; matches eager CUDA and Inductor+Triton |
+| `expm1` | `transcendental` | implemented | float32/float16/bfloat16 values computed in float32 (CUDA expm1f); no float64; matches eager CUDA bit for bit including subnormals (where Triton's FTZ flushes to zero) |
 | `log` | `transcendental` | implemented | float32/float16/bfloat16 values computed in float32 (CUDA logf); no float64; IEEE special values and finite accuracy match Inductor+Triton and eager bit for bit |
-| `log2` | `transcendental` | missing |  |
-| `log10` | `transcendental` | missing |  |
-| `log1p` | `transcendental` | missing |  |
-| `tan` | `transcendental` | missing |  |
-| `tanh` | `transcendental` | missing |  |
-| `sigmoid` | `transcendental` | missing |  |
-| `sinh` | `transcendental` | missing |  |
-| `cosh` | `transcendental` | missing |  |
-| `asin` | `transcendental` | missing |  |
-| `acos` | `transcendental` | missing |  |
-| `atan` | `transcendental` | missing |  |
-| `atan2` | `transcendental` | missing |  |
-| `asinh` | `transcendental` | missing |  |
-| `acosh` | `transcendental` | missing |  |
-| `atanh` | `transcendental` | missing |  |
-| `erf` | `transcendental` | missing |  |
-| `erfc` | `transcendental` | missing |  |
-| `erfinv` | `transcendental` | missing |  |
-| `lgamma` | `transcendental` | missing |  |
-| `hypot` | `transcendental` | missing |  |
+| `log2` | `transcendental` | implemented | float32/float16/bfloat16 values computed in float32 (CUDA log2f); no float64; IEEE special values and finite accuracy match eager CUDA and Inductor+Triton |
+| `log10` | `transcendental` | implemented | float32/float16/bfloat16 values computed in float32 (CUDA log10f); no float64; IEEE special values and finite accuracy match eager CUDA and Inductor+Triton |
+| `log1p` | `transcendental` | implemented | float32/float16/bfloat16 values computed in float32 (CUDA log1pf); no float64; matches eager CUDA bit for bit including subnormals (where Triton's FTZ flushes to zero) |
+| `tan` | `transcendental` | implemented | float32/float16/bfloat16 values computed in float32 (CUDA tanf); no float64; matches eager CUDA bit for bit including subnormals (where Triton's FTZ flushes to zero) |
+| `tanh` | `transcendental` | implemented | float32/float16/bfloat16 values computed in float32 (CUDA tanhf); no float64; matches eager CUDA bit for bit including subnormals (where Triton's FTZ flushes to zero) |
+| `sigmoid` | `transcendental` | implemented | float32/float16/bfloat16 values computed in float32 as div_rn(1, 1 + exp(-x)) (CUDA expf + IEEE div.rn); no float64; matches eager CUDA bit for bit and strictly beats Triton's tl.sigmoid (ex2.approx + div.full) |
+| `sinh` | `transcendental` | implemented | float32/float16/bfloat16 values computed in float32 (CUDA sinhf); no float64; matches eager CUDA bit for bit including subnormals (where Triton's FTZ flushes to zero) |
+| `cosh` | `transcendental` | implemented | float32/float16/bfloat16 values computed in float32 (CUDA coshf); no float64; matches eager CUDA and Inductor+Triton |
+| `asin` | `transcendental` | implemented | float32/float16/bfloat16 values computed in float32 (CUDA asinf); no float64; matches eager CUDA bit for bit including subnormals (where Triton's FTZ flushes to zero) |
+| `acos` | `transcendental` | implemented | float32/float16/bfloat16 values computed in float32 (CUDA acosf); no float64; matches eager CUDA bit for bit and matches or beats Inductor+Triton against float64 |
+| `atan` | `transcendental` | implemented | float32/float16/bfloat16 values computed in float32 (CUDA atanf); no float64; matches eager CUDA and Inductor's _cuda_atanf bit for bit |
+| `atan2` | `transcendental` | implemented | float32/float16/bfloat16 values computed in float32 (CUDA atan2f); no float64; quadrant branch cuts and finite values match eager CUDA bit for bit and match or beat Inductor+Triton |
+| `asinh` | `transcendental` | implemented | float32/float16/bfloat16 values computed in float32 (CUDA asinhf); no float64; matches eager CUDA bit for bit including subnormals (where Triton's FTZ flushes to zero) |
+| `acosh` | `transcendental` | implemented | float32/float16/bfloat16 values computed in float32 (CUDA acoshf); no float64; matches eager CUDA bit for bit and matches or beats Inductor+Triton against float64 |
+| `atanh` | `transcendental` | implemented | float32/float16/bfloat16 values computed in float32 (CUDA atanhf); no float64; matches eager CUDA bit for bit including subnormals (where Triton's FTZ flushes to zero) |
+| `erf` | `transcendental` | implemented | float32/float16/bfloat16 values computed in float32 (CUDA erff); no float64; matches eager CUDA bit for bit including subnormals (where Triton's FTZ flushes to zero) |
+| `erfc` | `transcendental` | implemented | float32/float16/bfloat16 values computed in float32 (CUDA erfcf); no float64; preserves large-x tails without 1 - erf(x) cancellation and matches eager CUDA and Inductor+Triton |
+| `erfinv` | `transcendental` | implemented | float32/float16/bfloat16 values computed in float32 (CUDA erfinvf); no float64; matches eager CUDA and Inductor+Triton |
+| `lgamma` | `transcendental` | implemented | float32/float16/bfloat16 values computed in float32 (CUDA lgammaf); no float64; matches eager CUDA bit for bit including finite subnormals (where Triton's FTZ returns +inf) |
+| `hypot` | `transcendental` | implemented | float32/float16/bfloat16 values computed in float32 (CUDA hypotf); no float64; overflow/underflow-safe scaling and hypot(±inf, NaN) = +inf match eager CUDA bit for bit |
 | `airy_ai` | `special` | missing |  |
 | `bessel_j0` | `special` | missing |  |
 | `bessel_j1` | `special` | missing |  |

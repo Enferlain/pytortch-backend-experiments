@@ -381,6 +381,19 @@ class CubeCLOps(DefaultHandler):
         return V.kernel.operation("mul", x, x)
 
     @staticmethod
+    def sigmoid(x):
+        # 1 / (1 + exp(-x)) in float32 compute with libm exp and IEEE division
+        # (div_rn), matching PyTorch eager CUDA bit for bit and strictly
+        # beating pinned Triton's tl.sigmoid (ex2.approx + div.full).
+        if x.semantic_dtype not in FLOATS:
+            raise UnsupportedCubeCL(f"sigmoid over {x.semantic_dtype}: {ARITHMETIC[2]}")
+        one = CubeCLOps.constant(1.0, x.semantic_dtype)
+        denom = V.kernel.operation(
+            "add", one, V.kernel.operation("exp", V.kernel.operation("neg", x))
+        )
+        return V.kernel.operation("div_rn", one, denom)
+
+    @staticmethod
     def relu(x):
         # Inductor's maximum(x, 0), as Triton, with the zero in x's dtype rather
         # than int32 (no promotion of int8/int16): NaN propagates, -0.0 gives +0.0.

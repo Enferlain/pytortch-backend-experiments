@@ -171,10 +171,32 @@ const INTEGER: &[&str] = &["bool", "int8", "int16", "int32", "int64", "uint8"];
 const VALUE_OPS: &[(&str, usize, &[&str], Option<&str>)] = &[
     ("sin", 1, FLOAT, None),
     ("cos", 1, FLOAT, None),
+    ("tan", 1, FLOAT, None),
+    ("tanh", 1, FLOAT, None),
+    ("sinh", 1, FLOAT, None),
+    ("cosh", 1, FLOAT, None),
+    ("asin", 1, FLOAT, None),
+    ("acos", 1, FLOAT, None),
+    ("atan", 1, FLOAT, None),
+    ("atan2", 2, FLOAT, None),
+    ("asinh", 1, FLOAT, None),
+    ("acosh", 1, FLOAT, None),
+    ("atanh", 1, FLOAT, None),
     ("neg", 1, NUMBER, None),
     ("abs", 1, NUMBER, None),
     ("exp", 1, FLOAT, None),
+    ("exp2", 1, FLOAT, None),
+    ("expm1", 1, FLOAT, None),
     ("log", 1, FLOAT, None),
+    ("log2", 1, FLOAT, None),
+    ("log10", 1, FLOAT, None),
+    ("log1p", 1, FLOAT, None),
+    ("erf", 1, FLOAT, None),
+    ("erfc", 1, FLOAT, None),
+    ("erfinv", 1, FLOAT, None),
+    ("lgamma", 1, FLOAT, None),
+    ("pow", 2, FLOAT, None),
+    ("hypot", 2, FLOAT, None),
     ("sqrt", 1, FLOAT, None),
     ("rsqrt", 1, FLOAT, None),
     ("reciprocal", 1, FLOAT, None),
@@ -679,8 +701,31 @@ pub(crate) fn emit_with(
             }
             "sin" => unary!(SinOp),
             "cos" => unary!(CosOp),
+            "tan" => unary!(TanOp),
+            "tanh" => unary!(TanhOp),
+            "sinh" => unary!(SinhOp),
+            "cosh" => unary!(CoshOp),
+            "asin" => unary!(ArcSinOp),
+            "acos" => unary!(ArcCosOp),
+            "atan" => unary!(ArcTanOp),
+            "atan2" => binary!(ArcTan2Op),
+            "asinh" => unary!(ArcSinhOp),
+            "acosh" => unary!(ArcCoshOp),
+            "atanh" => unary!(ArcTanhOp),
             "exp" => unary!(ExpOp),
+            // Precise subnormal-preserving 2^x (distinct from approximate `Exp2Op`).
+            "exp2" => unary!(Exp2PreciseOp),
+            "expm1" => unary!(Expm1Op),
             "log" => unary!(LogOp),
+            "log2" => unary!(Log2Op),
+            "log10" => unary!(Log10Op),
+            "log1p" => unary!(Log1pOp),
+            "erf" => unary!(ErfOp),
+            "erfc" => unary!(ErfcOp),
+            "erfinv" => unary!(ErfinvOp),
+            "lgamma" => unary!(LgammaOp),
+            "pow" => binary!(PowfOp),
+            "hypot" => binary!(HypotOp),
             "sqrt" => unary!(SqrtOp),
             "rsqrt" => unary!(RsqrtOp),
             "reciprocal" => {
@@ -1070,5 +1115,72 @@ mod tests {
             {"id": "r", "op": "log", "args": ["a", "a"], "dtype": "float32", "semantic_dtype": "float32"},
         ]);
         assert_eq!(check(two).unwrap_err().to_string(), "operation arity");
+    }
+
+    #[test]
+    fn transcendental_ops_take_floats_only_and_check_arity() {
+        let unaries = [
+            "exp2", "expm1", "log2", "log10", "log1p", "tan", "tanh", "sinh", "cosh", "asin",
+            "acos", "atan", "asinh", "acosh", "atanh", "erf", "erfc", "erfinv", "lgamma",
+        ];
+        let binaries = ["pow", "atan2", "hypot"];
+
+        for op in unaries {
+            check(json!([
+                constant_op("a", "float32", json!(0.5)),
+                {"id": "r", "op": op, "args": ["a"], "dtype": "float32", "semantic_dtype": "float32"},
+            ]))
+            .unwrap();
+            for (ty, value) in [
+                ("int32", json!(2)),
+                ("int64", json!(2)),
+                ("bool", json!(true)),
+            ] {
+                let error = check(json!([
+                    constant_op("a", ty, value),
+                    {"id": "r", "op": op, "args": ["a"], "dtype": ty, "semantic_dtype": ty},
+                ]))
+                .unwrap_err()
+                .to_string();
+                assert!(error.contains(op) && error.contains(ty), "{error}");
+            }
+            let bad_arity = check(json!([
+                constant_op("a", "float32", json!(0.5)),
+                {"id": "r", "op": op, "args": ["a", "a"], "dtype": "float32", "semantic_dtype": "float32"},
+            ]))
+            .unwrap_err()
+            .to_string();
+            assert_eq!(bad_arity, "operation arity");
+        }
+
+        for op in binaries {
+            check(json!([
+                constant_op("a", "float32", json!(1.5)),
+                constant_op("b", "float32", json!(2.0)),
+                {"id": "r", "op": op, "args": ["a", "b"], "dtype": "float32", "semantic_dtype": "float32"},
+            ]))
+            .unwrap();
+            for (ty, value) in [
+                ("int32", json!(2)),
+                ("int64", json!(2)),
+                ("bool", json!(true)),
+            ] {
+                let error = check(json!([
+                    constant_op("a", ty, value.clone()),
+                    constant_op("b", ty, value),
+                    {"id": "r", "op": op, "args": ["a", "b"], "dtype": ty, "semantic_dtype": ty},
+                ]))
+                .unwrap_err()
+                .to_string();
+                assert!(error.contains(op) && error.contains(ty), "{error}");
+            }
+            let bad_arity = check(json!([
+                constant_op("a", "float32", json!(1.5)),
+                {"id": "r", "op": op, "args": ["a"], "dtype": "float32", "semantic_dtype": "float32"},
+            ]))
+            .unwrap_err()
+            .to_string();
+            assert_eq!(bad_arity, "operation arity");
+        }
     }
 }

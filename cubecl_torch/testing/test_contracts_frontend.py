@@ -57,8 +57,9 @@ cases = [
     # int64 arithmetic is admitted (integer-value-arithmetic); int32 storage is not (4x9.11).
     ("integer_tensor", lambda x: x + 1, [torch.ones(257, device="cuda", dtype=torch.int32)]),
     ("rank26", lambda x: torch.sin(x) + 1, [x(*[1] * 25, 2)]),
-    ("unknown_tan", lambda x: torch.tan(x), [x(257)]),
-    ("masked_unknown_tan", lambda x: torch.cat([torch.tan(x), x[:1]]) + 1, [x(257)]),
+    # tan is admitted (transcendental-float-math); digamma remains in special (4x9.4).
+    ("unknown_digamma", lambda x: torch.special.digamma(x), [x(257)]),
+    ("masked_unknown_digamma", lambda x: torch.cat([torch.special.digamma(x), x[:1]]) + 1, [x(257)]),
     ("float64_cast", lambda x: x.to(torch.float64), [x(257)]),
 ]
 result = {}

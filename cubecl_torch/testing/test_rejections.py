@@ -32,11 +32,11 @@ def outcome(fn, *args, rejections):
         first.sum().backward()
     return out, errors
 
-# erf is rejected in the forward graph; layer_norm compiles both ways.
+# digamma is rejected in the forward graph; layer_norm compiles both ways.
 LN_WEIGHT = torch.randn(32, device="cuda", requires_grad=True)
 LN_BIAS = torch.randn(32, device="cuda", requires_grad=True)
 def forward_and_backward(x):
-    return torch.erf(x) + torch.nn.functional.layer_norm(x, (32,), LN_WEIGHT, LN_BIAS)
+    return torch.special.digamma(x) + torch.nn.functional.layer_norm(x, (32,), LN_WEIGHT, LN_BIAS)
 """
 
 
@@ -60,7 +60,7 @@ print(json.dumps([[type(e).__name__, str(e), hasattr(e, "reasons")] for e in err
     )
     [(kind, message, has_reasons)] = result
     assert kind == "InductorError" and not has_reasons
-    assert "semantic operation erf unsupported" in message
+    assert "semantic operation digamma unsupported" in message
     assert "direct inputs" not in message
 
 
@@ -83,7 +83,7 @@ print(json.dumps({"errors": [[type(e).__name__, getattr(e, "reasons", None)] for
     assert kind == "UnsupportedCubeCL"
     prefix = "CubeCL unsupported before fusion: "
     assert {
-        prefix + "semantic operation erf unsupported",
+        prefix + "semantic operation digamma unsupported",
         prefix + "dtype for to_dtype unsupported: torch.float64",
         prefix + "one logical reduction dimension required",
         # Only in the backward graph (the float64 output's gradient), scanned
@@ -115,7 +115,7 @@ print(json.dumps({"errors": [str(e) for e in errors],
 def test_record_mode_stops_without_cuda_inputs(cache_dir):
     result = run(
         """
-_, errors = outcome(lambda x: torch.erf(x) + 1, torch.randn(8), rejections="all")
+_, errors = outcome(lambda x: torch.special.digamma(x) + 1, torch.randn(8), rejections="all")
 print(json.dumps([getattr(e, "reasons", str(e)) for e in errors]))
 """,
         cache_dir,
