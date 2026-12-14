@@ -4393,12 +4393,16 @@ mod tests {
         f32::from_bits((bits as u32) << 16)
     }
 
+    fn test_cuda_client() -> Client {
+        assert_eq!(crate::bridge_init(0), 0);
+        crate::device(0).expect("bridged device 0").client.clone()
+    }
+
     #[test]
     fn gpu_launches_rmsnorm_fwd_dx_row_center_and_l2_held_and_streaming() {
-        use cubecl::cuda::CudaDevice;
         use cubek_std::Hardware;
 
-        let client = cubecl::Device::Cuda(CudaDevice::new(0)).client();
+        let client = test_cuda_client();
         let hw = Hardware::from_client(&client);
         let candidates = ComposeCandidate::list(&hw);
 
@@ -4670,10 +4674,9 @@ mod tests {
 
     #[test]
     fn gpu_launches_gated_zero_live_1d_and_mixed_dtype_outputs() {
-        use cubecl::cuda::CudaDevice;
         use cubek_std::Hardware;
 
-        let client = cubecl::Device::Cuda(CudaDevice::new(0)).client();
+        let client = test_cuda_client();
         let hw = Hardware::from_client(&client);
         let candidates = ComposeCandidate::list(&hw);
 
@@ -4823,10 +4826,9 @@ mod tests {
 
     #[test]
     fn gpu_regression_index_op_reduction_domain_and_1d_held_retention() {
-        use cubecl::cuda::CudaDevice;
         use cubek_std::Hardware;
 
-        let client = cubecl::Device::Cuda(CudaDevice::new(0)).client();
+        let client = test_cuda_client();
         let hw = Hardware::from_client(&client);
         let candidates = ComposeCandidate::list(&hw);
 
@@ -4995,10 +4997,9 @@ mod tests {
 
     #[test]
     fn gpu_launches_dynamic_descriptor_across_held_and_streaming() {
-        use cubecl::cuda::CudaDevice;
         use cubek_std::Hardware;
 
-        let client = cubecl::Device::Cuda(CudaDevice::new(0)).client();
+        let client = test_cuda_client();
         let hw = Hardware::from_client(&client);
         let candidates = ComposeCandidate::list(&hw);
 
@@ -5191,10 +5192,19 @@ mod tests {
                         err.contains("non-contiguous reduction layout"),
                         "unexpected refusal for {name}: {err}"
                     ),
-                    "group_norm_masked_stage0" => assert!(
-                        err.contains("masked"),
-                        "unexpected refusal for {name}: {err}"
-                    ),
+                    "group_norm_masked_stage0" => {
+                        assert!(
+                            err.contains("layout missing") || err.contains("masked"),
+                            "unexpected refusal for {name}: {err}"
+                        );
+                        let sem_err = ComposedSemantic::new(desc, true)
+                            .expect_err("masked descriptor must also fail semantic analysis")
+                            .to_string();
+                        assert!(
+                            sem_err.contains("masked"),
+                            "unexpected semantic refusal for {name}: {sem_err}"
+                        );
+                    }
                     other => panic!("unexpected negative fixture {other}: {err}"),
                 }
             }
@@ -5235,11 +5245,10 @@ mod tests {
 
     #[test]
     fn gpu_launches_captured_multi_reduction_vertical_slice() {
-        use cubecl::cuda::CudaDevice;
         use cubek_std::Hardware;
 
         let fixtures = load_captured_fixtures();
-        let client = cubecl::Device::Cuda(CudaDevice::new(0)).client();
+        let client = test_cuda_client();
         let hw = Hardware::from_client(&client);
         let candidates = ComposeCandidate::list(&hw);
 
@@ -5774,11 +5783,10 @@ mod tests {
 
     #[test]
     fn gpu_launches_welford_vertical_slice() {
-        use cubecl::cuda::CudaDevice;
         use cubek_std::Hardware;
 
         let fixtures = load_captured_fixtures();
-        let client = cubecl::Device::Cuda(CudaDevice::new(0)).client();
+        let client = test_cuda_client();
         let hw = Hardware::from_client(&client);
         let candidates = ComposeCandidate::list(&hw);
 
@@ -6126,11 +6134,10 @@ mod tests {
 
     #[test]
     fn gpu_launches_welford_all_topologies_and_split_stages() {
-        use cubecl::cuda::CudaDevice;
         use cubek_std::Hardware;
 
         let fixtures = load_captured_fixtures();
-        let client = cubecl::Device::Cuda(CudaDevice::new(0)).client();
+        let client = test_cuda_client();
         let hw = Hardware::from_client(&client);
         let candidates = ComposeCandidate::list(&hw);
 

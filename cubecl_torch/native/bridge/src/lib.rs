@@ -2309,10 +2309,8 @@ mod prepared_tests {
     use std::sync::Barrier;
 
     fn test_client() -> Client {
-        match device(0) {
-            Ok(bridged) => bridged.client.clone(),
-            Err(_) => cubecl::Device::Cuda(CudaDevice::new(0)).client(),
-        }
+        assert_eq!(bridge_init(0), 0);
+        device(0).expect("bridged device 0").client.clone()
     }
 
     fn dummy_reduce_entry(client: &Client) -> PreparedEntry {
