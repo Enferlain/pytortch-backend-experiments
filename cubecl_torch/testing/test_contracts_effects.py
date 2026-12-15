@@ -280,9 +280,11 @@ with config.patch(numerics="strict"):
 print(json.dumps(rejected))
 """
     result = run(code, cache_dir)
-    # Welford (var) is admitted since OpenSpec welford-reductions; it stays
-    # here as the acceptance counterpart of the reductions still rejected.
+    # Welford (var) is admitted since OpenSpec welford-reductions, and int32
+    # indexing since narrow-integer-storage; they stay here as acceptance
+    # counterparts of the capabilities still rejected.
     assert result.pop("welford") == "accepted", result
+    assert result.pop("index_int32") == "accepted", result
     assert set(result.values()) == {"rejected"}, result
 
 

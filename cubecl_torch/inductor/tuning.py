@@ -320,6 +320,10 @@ def _max_finite_diff(actual, expected, *, double=True):
 def compare(actual, expected, semantic, plan=None):
     assert actual.dtype == expected.dtype and actual.shape == expected.shape
     dtype = actual.dtype
+    if not dtype.is_floating_point:
+        for a, e in _iter_chunks(actual, expected):
+            assert torch.equal(a, e)
+        return
     if exact_reduction(semantic) or welford_weight_output(semantic):
         # Max/min and Welford weights (element counts) are order-independent:
         # a candidate that differs from the baseline beyond NaN payload is a

@@ -15,7 +15,17 @@ from cubecl_torch.runtime import dtypes, native
 
 DTYPES = tuple(
     dtypes.BY_NAME[name].name
-    for name in ("float32", "float16", "bfloat16", "bool", "int64")
+    for name in (
+        "float32",
+        "float16",
+        "bfloat16",
+        "bool",
+        "int8",
+        "int16",
+        "int32",
+        "int64",
+        "uint8",
+    )
 )
 
 

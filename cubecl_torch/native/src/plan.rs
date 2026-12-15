@@ -285,9 +285,20 @@ pub fn build(d: &Value) -> Result<cubecl_runtime::kernel::KernelDefinition, Erro
                 if !scalar_broadcast && op["index"]["op"] != "linear" {
                     return Err("vector addressing requires proven direct linear access".into());
                 }
-                // 16-byte transactions at most; int64 vectors have two lanes.
+                // 16-byte transactions at most over catalog widths (2, 4, 8):
+                // int64 up to 2 lanes, int32/float32 up to 4, 16-bit and 8-bit up to 8.
                 let ty = op["dtype"].as_str().unwrap();
-                if !matches!(ty, "float32" | "float16" | "bfloat16" | "int64") {
+                if !matches!(
+                    ty,
+                    "float32"
+                        | "float16"
+                        | "bfloat16"
+                        | "int8"
+                        | "int16"
+                        | "int32"
+                        | "int64"
+                        | "uint8"
+                ) {
                     return Err("vector storage width".into());
                 }
                 let bytes = crate::ir::elem_bytes(ty)?;

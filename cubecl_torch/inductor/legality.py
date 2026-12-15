@@ -56,7 +56,13 @@ BRIDGE_FLOATS = tuple(
     dtypes.BY_NAME[name].name for name in ("float32", "float16", "bfloat16")
 )
 REDUCTION_VECTOR_DTYPES = BRIDGE_FLOATS
-POINTWISE_VECTOR_DTYPES = (*BRIDGE_FLOATS, dtypes.BY_NAME["int64"].name)
+POINTWISE_VECTOR_DTYPES = (
+    *BRIDGE_FLOATS,
+    *(
+        dtypes.BY_NAME[name].name
+        for name in ("int8", "int16", "int32", "int64", "uint8")
+    ),
+)
 ATOMIC_HOLD_OUT_REASON = (
     "atomic floating-point reductions held out until determinism, "
     "initialization and epilogue contracts are established"

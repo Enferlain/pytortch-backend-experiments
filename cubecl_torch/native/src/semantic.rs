@@ -883,7 +883,7 @@ pub(crate) fn validate_description(
     check_index(&d["numel"], scalar_defs, false)?;
     for b in buffers {
         if !(matches!(dtype(b)?, "float32" | "float16" | "bfloat16" | "bool")
-            || schema == 4 && dtype(b)? == "int64")
+            || schema == 4 && matches!(dtype(b)?, "int8" | "int16" | "int32" | "int64" | "uint8"))
         {
             return Err("storage dtype".into());
         }

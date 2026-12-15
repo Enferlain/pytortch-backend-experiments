@@ -19,7 +19,17 @@ from cubecl_torch.runtime import dtypes
 SCHEMAS = (3, 4)
 DTYPES = tuple(
     dtypes.BY_NAME[name].name
-    for name in ("float32", "float16", "bfloat16", "bool", "int64")
+    for name in (
+        "float32",
+        "float16",
+        "bfloat16",
+        "bool",
+        "int8",
+        "int16",
+        "int32",
+        "int64",
+        "uint8",
+    )
 )
 # Integer and bool value dtypes: (signed, width in bits; bool is 1). Mirrors
 # native/src/ir.rs DTYPE_FACTS. Values may have these dtypes without their storage.

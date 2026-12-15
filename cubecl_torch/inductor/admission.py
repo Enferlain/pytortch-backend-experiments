@@ -63,7 +63,15 @@ INTEGERS = {
 }
 VALUES = (*FLOATS, *INTEGERS)
 # Tensor storage the generated kernels read and write.
-STORAGE = (*FLOATS, torch.bool, torch.int64)
+STORAGE = (
+    *FLOATS,
+    torch.bool,
+    torch.int8,
+    torch.int16,
+    torch.int32,
+    torch.int64,
+    torch.uint8,
+)
 # Complex tensors are handled by Inductor's ATen fallbacks, never generated
 # CubeCL kernels (4z8.24). Admitted at backend selection so regions whose
 # complex inputs only feed extern ops compile; pre-fusion still refuses any

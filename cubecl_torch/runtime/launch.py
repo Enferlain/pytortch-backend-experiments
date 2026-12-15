@@ -24,7 +24,17 @@ from cubecl_torch.runtime import dtypes, native, trace, validation
 from cubecl_torch.runtime.artifact import check_provenance
 from cubecl_torch.runtime.rules import RuleDomainError, evaluate
 
-_STORAGE_DTYPE_NAMES = ("float32", "float16", "bfloat16", "bool", "int64")
+_STORAGE_DTYPE_NAMES = (
+    "float32",
+    "float16",
+    "bfloat16",
+    "bool",
+    "int8",
+    "int16",
+    "int32",
+    "int64",
+    "uint8",
+)
 STORAGE_DTYPES = {
     name: dtypes.BY_NAME[name].torch_dtype for name in _STORAGE_DTYPE_NAMES
 }

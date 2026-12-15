@@ -54,8 +54,8 @@ def test_unsupported_inputs_rejected_without_compiling(cache_dir):
 x = lambda *shape, dtype=torch.float32: torch.randn(*shape, device="cuda", dtype=dtype)
 cases = [
     ("float64", lambda x: x + 1, [x(257, dtype=torch.float64)]),
-    # int64 arithmetic is admitted (integer-value-arithmetic); int32 storage is not (4x9.11).
-    ("integer_tensor", lambda x: x + 1, [torch.ones(257, device="cuda", dtype=torch.int32)]),
+    # Narrow signed ints and uint8 are admitted (4x9.11.1); wider unsigned widths are not.
+    ("integer_tensor", lambda x: x + 1, [torch.ones(257, device="cuda", dtype=torch.uint16)]),
     ("rank26", lambda x: torch.sin(x) + 1, [x(*[1] * 25, 2)]),
     # tan is admitted (transcendental-float-math); digamma remains in special (4x9.4).
     ("unknown_digamma", lambda x: torch.special.digamma(x), [x(257)]),

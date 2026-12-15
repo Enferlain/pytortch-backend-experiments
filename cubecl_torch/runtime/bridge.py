@@ -112,12 +112,7 @@ _TLS = threading.local()
 _U64_TYPES = tuple(C.c_uint64 * i for i in range(33))
 _I64_TYPES = tuple(C.c_int64 * i for i in range(33))
 _NULL_I64_PTR = C.POINTER(C.c_int64)()
-_BRIDGE_DTYPE_NAMES = ("float32", "float16", "bfloat16")
-_DTYPE_INFO = {
-    key: dtypes.DTYPE_INFO[key]
-    for name in _BRIDGE_DTYPE_NAMES
-    for key in (dtypes.BY_NAME[name].torch_dtype, name)
-}
+_DTYPE_INFO = dtypes.DTYPE_INFO
 
 
 class _BoundedSnapshotCache:
