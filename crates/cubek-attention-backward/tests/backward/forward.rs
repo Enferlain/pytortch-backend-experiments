@@ -6,15 +6,14 @@ use cubecl::client::Client;
 use cubecl::prelude::*;
 use cubecl::zspace::Shape;
 use cubecl::zspace::metadata::Metadata;
-use cubek_attention::kernels::{
-    AttentionLaunch, AttentionScoring, AttentionTensors, DirectAttention, ScoreScale,
-    UnitAttentionRoutine,
+use cubek_attention::{
+    Attention, AttentionKernel, AttentionScoring, AttentionStrategy, AttentionTensors, ScoreScale,
 };
 use cubek_attention_backward::AttentionBackwardTensors;
 use cubek_attention_backward::kernels::{AttentionBackwardLaunch, UnitAttentionBackward};
-use cubek_matmul::kernels::tensor::PlainTensor;
 use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
 use cubek_std::Hardware;
+use cubek_std::tensor::PlainTensor;
 use cubek_test_utils::TestInput;
 
 /// A prompt chunk of two groups of two query heads: no step of queries or keys divides it evenly.
@@ -41,32 +40,39 @@ fn the_backward_pass_reads_the_forward_it_follows() {
     let case = PROMPT;
     let element = half::f16::elem_type_native();
     let reference = Reference::new(&client, case, element);
-    let [query, key, value] = reference.inputs.clone().map(PlainTensor::of_handle);
+    let [query, key, value] = reference.inputs.clone().map(PlainTensor::from_handle);
     let lengths = TestInput::builder(client.clone(), Shape::new([1]))
         .dtype(u32::elem_type_native())
         .custom(vec![case.seq_kv as f32])
         .generate_without_host_data();
+    let (batch, queries, heads, value_dim) = (case.batch, case.seq_q, case.heads, case.val_dim);
+    let (_, out) =
+        PlainTensor::empty_contiguous(&client, [batch, queries, heads, value_dim].into(), element);
+    let (logsumexp, logsumexp_rows) = PlainTensor::empty_contiguous(
+        &client,
+        [batch, heads, queries].into(),
+        f32::elem_type_native(),
+    );
     let tensors = AttentionTensors::new(
         &client,
         query.clone(),
         key.clone(),
         value.clone(),
-        PlainTensor::of_handle(lengths),
+        PlainTensor::from_handle(lengths),
         AttentionScoring {
             visibility: case.visibility,
             scale: ScoreScale::Custom(case.scale() as f32),
         },
+        out.clone(),
     )
     .expect("the case's tensors are verified")
-    .with_logsumexp()
+    .with_logsumexp(logsumexp_rows)
     .expect("a float cache's attention writes its logsumexp");
-    let logsumexp = tensors.logsumexp().expect("asked for");
-    let out = DirectAttention(UnitAttentionRoutine)
-        .launch_lead_on(&hw, tensors)
+    Attention::new(AttentionStrategy::Specific(AttentionKernel::Unit))
+        .execute(&tensors)
         .expect("the unit routine runs everywhere");
-    let [batch, queries, heads, value_dim] = out.shape().dims::<4>();
-    let strides = out.strides().clone();
-    let out = PlainTensor::of_handle(out).viewed(Metadata::new(
+    let strides = out.binding().strides.clone();
+    let out = out.viewed(Metadata::new(
         [batch, heads, queries, value_dim],
         [strides[0], strides[2], strides[1], strides[3]],
     ));
@@ -76,8 +82,8 @@ fn the_backward_pass_reads_the_forward_it_follows() {
         key,
         value,
         out,
-        PlainTensor::of_handle(reference.out_gradient.clone()),
-        PlainTensor::of_handle(logsumexp),
+        PlainTensor::from_handle(reference.out_gradient.clone()),
+        PlainTensor::from_handle(logsumexp),
         case.scale() as f32,
         case.visibility,
     )

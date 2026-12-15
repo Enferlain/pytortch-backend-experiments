@@ -1,8 +1,7 @@
 //! Depthwise convolution, as a direct client of the tile DSL.
 //!
-//! Every accelerated convolution routine in this crate refuses `groups != 1`, so a depthwise
-//! layer autotunes against a single surviving candidate and never reaches an accelerated path at
-//! all. This is the missing one, and it is deliberately *not* built on the blueprint/routine
+//! No matrix instruction computes a depthwise layer, which contracts no channels. This routine
+//! does, and it is deliberately *not* built on the blueprint/routine
 //! machinery the rest of `kernels::forward` uses: a depthwise convolution is not a contraction
 //! over channels, so a stage hierarchy sized for one has nothing to size here.
 //!
@@ -39,7 +38,7 @@ use crate::{components::ConvSetupError, launch::ConvolutionArgs};
 /// window this wide leaves most instances clear of the padded border, and they should not pay a
 /// guard for the few that straddle it. Unit fan-out does not: the lines run along the channel,
 /// not along `K`.
-const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::new(64).split_edge();
+const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(64).split_edge();
 
 // Output positions, the channel dimension every operand shares, and the window taps.
 const B: Dimension = Dimension(0);

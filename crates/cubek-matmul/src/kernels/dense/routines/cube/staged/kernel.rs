@@ -1,7 +1,7 @@
 use cubecl::tile::launch::{Destination, ServedDestination, ServedDestinationExpand};
 use cubecl::tile::{Partitioning, StageStorage, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
-use cubek_microkernel::matmul::cube::{CubeStagedWalk, cube_staged_microkernel};
+use cubek_microkernel::matmul::cube::CubeStagedMatmulResolved;
 
 /// Every cube running its box, walked as `walk` says. Each operand's values are a buffer the cube's
 /// units fill the stages from, or a tensor map the TMA engine fills them from; `O` is how the
@@ -16,6 +16,15 @@ use cubek_microkernel::matmul::cube::{CubeStagedWalk, cube_staged_microkernel};
 /// The walk is within the rhs: where it reads a table, a batch whose entry names no slab, or
 /// an empty run of `K`, holds nothing, so its cube takes no step and writes zeros; under a run, the
 /// cube steps that run's stages alone. A plain rhs is walked whole.
+///
+/// # Operand Leaves
+///
+/// - `lhs`: float, scaled 8-bit, or packed block-scaled tile tensor (buffer or TMA descriptor)
+///   bound through `partitioning`.
+/// - `rhs`: float or packed block-scaled tile tensor (buffer, slab stack, or TMA descriptor) bound
+///   through `partitioning`.
+/// - `out`: destination operand `O::Arg<E>` (buffer, TMA store descriptor, sink, or region handoff)
+///   served at vector width `VO`; must not alias `lhs` or `rhs`.
 #[allow(
     clippy::extra_unused_type_parameters,
     reason = "each element is defined from its operand at launch, which the kernel is compiled for"
@@ -33,7 +42,7 @@ pub fn cube_staged_matmul_kernel<
     rhs: &TileTensor<'_>,
     out: &mut O::Arg<E>,
     partitioning: Partitioning,
-    #[comptime] walk: CubeStagedWalk,
+    #[comptime] walk: CubeStagedMatmulResolved,
     #[comptime] storage: StageStorage,
     #[define(EA, EL, ER, E)] _elements: [ElemType; 4],
 ) {
@@ -43,13 +52,12 @@ pub fn cube_staged_matmul_kernel<
 
     for cube in &partitioning {
         let b = b.at(&cube);
-        cube_staged_microkernel::<EA, O::Served<E>>(
+        walk.runtime().matmul::<EA, O::Served<E>>(
             cube.walk_within(&b),
             &a.at(&cube),
             &b,
             &dest,
             &cube,
-            walk,
             storage.clone(),
         );
     }

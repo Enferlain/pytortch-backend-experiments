@@ -6,29 +6,37 @@ use cubecl::tile::Dimension;
 use cubek_microkernel::matmul::MatmulOperand;
 
 /// The output's dimensions by the part each plays. The outer dimensions and the one across take a
-/// tile each of a launch's cubes or planes, after the rows and the columns.
+/// tile each of a launch's cubes or planes, after the rows and the columns. A forward that flattens
+/// its batch into the rows and has no groups has no dimension across.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConvFreeDimensions {
     pub outer: Vec<Dimension>,
-    pub across: Dimension,
+    pub across: Option<Dimension>,
     pub m: Dimension,
     pub n: Dimension,
 }
 
 impl ConvFreeDimensions {
     /// The dimensions in the order the instruction reads them.
-    pub fn in_order(&self) -> Vec<Dimension> {
-        [&self.outer[..], &[self.across, self.m, self.n]].concat()
+    pub fn in_order(&self) -> impl Iterator<Item = Dimension> + '_ {
+        (self.outer.iter().copied())
+            .chain(self.across)
+            .chain([self.m, self.n])
     }
 
-    /// The last three of `dimensions` as the one across, the rows and the columns, the rest outer.
+    /// The last two of `dimensions` as the rows and the columns, the one before them across and
+    /// the rest outer.
     pub fn split(dimensions: &[Dimension]) -> Self {
-        let [outer @ .., across, m, n] = dimensions else {
-            panic!("a convolution's output has an across, a rows and a columns dimension");
+        let [before @ .., m, n] = dimensions else {
+            panic!("a convolution's output has a rows and a columns dimension");
+        };
+        let (outer, across) = match before {
+            [outer @ .., across] => (outer.to_vec(), Some(*across)),
+            [] => (Vec::new(), None),
         };
         Self {
-            outer: outer.to_vec(),
-            across: *across,
+            outer,
+            across,
             m: *m,
             n: *n,
         }
@@ -36,28 +44,35 @@ impl ConvFreeDimensions {
 }
 
 /// The contracted dimensions a box walks whole. `beside` fills a step of the contraction where `k`
-/// alone is shorter than the instruction's `k`.
+/// alone is shorter than the instruction's `k`. A weight backward that flattens its batch and
+/// output positions into `k` has none beside it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConvContractedDimensions {
     pub outer: Vec<Dimension>,
-    pub beside: Dimension,
+    pub beside: Option<Dimension>,
     pub k: Dimension,
 }
 
 impl ConvContractedDimensions {
     /// The dimensions in the order a box walks them.
-    pub fn in_order(&self) -> Vec<Dimension> {
-        [&self.outer[..], &[self.beside, self.k]].concat()
+    pub fn in_order(&self) -> impl Iterator<Item = Dimension> + '_ {
+        (self.outer.iter().copied())
+            .chain(self.beside)
+            .chain([self.k])
     }
 
-    /// The last two of `dimensions` as the one beside `k` and `k`, the rest outer.
+    /// The last of `dimensions` as `k`, the one before it beside `k` and the rest outer.
     pub fn split(dimensions: &[Dimension]) -> Self {
-        let [outer @ .., beside, k] = dimensions else {
-            panic!("a convolution contracts a beside and a k dimension");
+        let [before @ .., k] = dimensions else {
+            panic!("a convolution contracts a k dimension");
+        };
+        let (outer, beside) = match before {
+            [outer @ .., beside] => (outer.to_vec(), Some(*beside)),
+            [] => (Vec::new(), None),
         };
         Self {
-            outer: outer.to_vec(),
-            beside: *beside,
+            outer,
+            beside,
             k: *k,
         }
     }
@@ -112,7 +127,7 @@ impl SpatialDimensions {
         ViewRun {
             operand,
             first,
-            len: self.spatial_dims.0,
+            dim_count: self.spatial_dims.0,
         }
     }
 }

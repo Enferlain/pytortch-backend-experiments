@@ -5,22 +5,27 @@
 use std::sync::{Arc, OnceLock};
 
 use cubecl::client::Client;
+use cubecl::ir::{ElemType, FloatKind};
 use cubecl::prelude::Scalar;
 use cubecl::quant::scheme::QuantStore;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
 use cubecl::zspace::Shape;
-use cubek_matmul::kernels::MatmulRoutine;
+use cubek_matmul::Matmul;
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
-use cubek_microkernel::matmul::{MatmulMicrokernel, MatmulOperand};
+use cubek_matmul::kernels::{MatmulRoutine, MatmulTensors};
+use cubek_matmul::tiled::storage::{StoredValues, stored_tile, tile_words};
+use cubek_microkernel::matmul::cube::MatmulCubeWrite;
+use cubek_microkernel::matmul::{MatmulMicrokernel, MatmulOperand, MatmulRowsKind};
 use cubek_std::Hardware;
+use cubek_std::layout::{ColumnRoles, tile_order};
 use cubek_std::matmul_dimensions::{K, N};
-use cubek_test_utils::{HostData, HostDataVec};
+use cubek_test_utils::{HostData, HostDataVec, HostMatmul};
 use half::bf16;
 
 use crate::tiled::packed::fp8::{Fp8Layout, Fp8Rows};
 use crate::tiled::packed::{HostSlabs, PackedFormat, PackedSlabs, PackedSlabsSpec};
-use crate::tiled::{RoutineProduct, upload};
+use crate::tiled::{RoutineProduct, upload, used_workspace};
 
 /// Loose enough for a `bf16` output.
 const BF16_TOLERANCE: f32 = 1e-2;
@@ -38,6 +43,13 @@ pub(crate) enum Stored {
     PackedViewedTransposed { format: PackedFormat, seed: usize },
     /// An lhs of `e4m3` values under one scale a row ([`Fp8Rows`]), laid as `layout` says.
     Fp8Rows { layout: Fp8Layout },
+    /// A rhs `[k, n]` packed along `k` in `format`, laid in the tile order the device's writer
+    /// lays, its columns read as `roles` says.
+    PackedInTiles {
+        format: PackedFormat,
+        seed: usize,
+        roles: ColumnRoles,
+    },
 }
 
 /// `m × n`, `k` deep, of two operands stored as stated, written in `bf16`.
@@ -134,6 +146,22 @@ impl PackedProduct {
             .collect()
     }
 
+    /// The tensors a routine reading rows as `rows_kind` says binds this product from on
+    /// `client`'s device, the output left to the routine.
+    ///
+    /// # Errors
+    ///
+    /// What [`MatmulTensors::new`] declines.
+    pub fn tensors(
+        &self,
+        client: &Client,
+        rows_kind: MatmulRowsKind,
+    ) -> Result<MatmulTensors, Decline> {
+        let lhs = self.stored(client, MatmulOperand::Lhs, self.lhs);
+        let rhs = self.stored(client, MatmulOperand::Rhs, self.rhs);
+        MatmulTensors::new(client, lhs, rhs, rows_kind)
+    }
+
     /// The packed slabs of `operand` in `format`, `rows` rows of `k`, seeded by `seed`.
     fn spec(&self, operand: MatmulOperand, format: PackedFormat, seed: usize) -> PackedSlabsSpec {
         PackedSlabsSpec {
@@ -167,21 +195,50 @@ impl PackedProduct {
                 Self::viewed_transposed(client, matrix, self.k)
             }
             Stored::Fp8Rows { layout } => Fp8Rows::of(dims).stored(client, layout),
+            Stored::PackedInTiles {
+                format,
+                seed,
+                roles,
+            } => {
+                let hw = Hardware::from_client(client);
+                let tile = stored_tile(
+                    &hw,
+                    operand,
+                    StoredValues::Packed(tile_order::nvfp4_scheme()),
+                    ElemType::Float(FloatKind::F16),
+                )
+                .expect("the device stores an NVFP4 weight in tiles");
+                let tile = (tile.extent(K), tile.extent(N));
+                PackedSlabs::new(client, self.spec(operand, format, seed)).in_tile_order_as(
+                    client,
+                    tile_words(&hw),
+                    tile,
+                    roles,
+                )
+            }
         }
     }
 
     /// `matrix`, `[n, k]` packed along `k`, as a framework's transpose restates it: bound as
     /// `[k, n]` under swapped strides, its blocks and words along its first dimension.
     fn viewed_transposed(client: &Client, matrix: StoredTensor, k: usize) -> StoredTensor {
-        let mut scheme = matrix.scheme();
+        let mut scheme = matrix.scheme().expect("packed matrix has scheme");
         scheme.swap_block_dims(2, 0, 1);
         scheme.store = QuantStore::PackedU32(1);
-        let mut values = matrix.values().transposed().binding;
+        let mut values = matrix.values().transposed().into_binding();
         values.shape[0] = k;
         let mut scales = matrix.scales().cloned();
         let block_scales = scales.next().expect("block scales").transposed();
-        StoredTensor::of_quantized(client, values, scheme, block_scales, scales.next(), [K, N])
-            .expect("a transposed view of a packed matrix reads as stored")
+        StoredTensor::of_quantized(
+            client,
+            &Hardware::from_client(client),
+            values,
+            scheme,
+            block_scales,
+            scales.next(),
+            [K, N],
+        )
+        .expect("a transposed view of a packed matrix reads as stored")
     }
 
     /// The operand's values on the host.
@@ -203,7 +260,9 @@ impl PackedProduct {
                 k_stride: self.n,
             },
             (
-                Stored::Packed { format, seed } | Stored::PackedViewedTransposed { format, seed },
+                Stored::Packed { format, seed }
+                | Stored::PackedViewedTransposed { format, seed }
+                | Stored::PackedInTiles { format, seed, .. },
                 _,
             ) => HostOperand::Packed(self.spec(operand, format, seed).dequantized()),
         }
@@ -235,14 +294,24 @@ impl RoutineProduct for PackedProduct {
             Shape::from(vec![self.m, self.n]),
             bf16::elem_type_native(),
         );
-        routine.launch_into(
-            hw,
+        let _ = routine;
+        let tensors = MatmulTensors::writing_into(
             client,
             self.stored(client, MatmulOperand::Lhs, self.lhs),
             self.stored(client, MatmulOperand::Rhs, self.rhs),
             bound,
-            settings,
+            R::ROWS_KIND,
         )?;
+        let tensors = if R::WRITE == MatmulCubeWrite::LastArrival {
+            match Matmul::workspace_bytes_for_problem(hw, &tensors.problem()) {
+                Some(bytes) => tensors.with_workspace(used_workspace(client, bytes)),
+                None => tensors,
+            }
+        } else {
+            tensors
+        };
+        let (blueprint, grid) = R::prepare(hw, &tensors.problem(), settings)?;
+        R::dispatch_into_buffer(&tensors, blueprint, grid)?;
         Ok(out)
     }
 
@@ -252,13 +321,18 @@ impl RoutineProduct for PackedProduct {
                 let (m, n, k) = (self.m, self.n, self.k);
                 let lhs = self.host(MatmulOperand::Lhs, self.lhs);
                 let rhs = self.host(MatmulOperand::Rhs, self.rhs);
-                let out = (0..m * n)
-                    .map(|at| {
-                        let (row, column) = (at / n, at % n);
-                        (0..k).map(|kk| lhs.at(row, kk) * rhs.at(column, kk)).sum()
-                    })
+                let (lhs_ref, rhs_ref) = (&lhs, &rhs);
+                let lhs_values: Vec<f32> = (0..m)
+                    .flat_map(|row| (0..k).map(move |kk| lhs_ref.at(row, kk)))
                     .collect();
-                HostData::row_major(HostDataVec::F32(out), Shape::from(vec![m, n]))
+                let rhs_values: Vec<f32> = (0..k)
+                    .flat_map(|kk| (0..n).map(move |col| rhs_ref.at(col, kk)))
+                    .collect();
+                let lhs_host =
+                    HostData::row_major(HostDataVec::F32(lhs_values), Shape::new([m, k]));
+                let rhs_host =
+                    HostData::row_major(HostDataVec::F32(rhs_values), Shape::new([k, n]));
+                HostMatmul::evaluate(&lhs_host, &rhs_host, ElemType::Float(FloatKind::F32), None)
             })
             .clone()
     }

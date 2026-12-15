@@ -1,8 +1,8 @@
 use super::kernel::unit_registers_matmul_kernel;
 use crate::kernels::{
-    CUBE_STRIPS, MATMUL_GROUPED_ROWS_UNREAD, MatmulBinding, MatmulBlueprint, MatmulOutput,
-    MatmulPartitioning, MatmulRoutine, MatmulRoutineProblem, MatmulTensors, MatmulView,
-    cube_order_name,
+    CUBE_STRIPS, CubeOrderLabel, MATMUL_GROUPED_ROWS_UNREAD, MatmulBinding, MatmulBlueprint,
+    MatmulOutput, MatmulPartitioning, MatmulRoutine, MatmulRoutineProblem, MatmulTensors,
+    MatmulView,
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{Decline, DestinationLaunch, VectorRequirement, Vectorization};
@@ -11,7 +11,9 @@ use cubecl::tile::{BaseRegion, Launcher, Space, TileTensorLaunch, VectorRegion};
 use cubek_microkernel::matmul::MatmulMicrokernel;
 use cubek_microkernel::matmul::MatmulRowsKind;
 use cubek_microkernel::matmul::cube::MatmulPlaneLayout;
-use cubek_microkernel::matmul::unit::{UnitRegistersMicrokernel, UnitRegistersMicrokernelSettings};
+use cubek_microkernel::matmul::unit::{
+    UnitRegistersMatmulMicrokernel, UnitRegistersMatmulMicrokernelSettings,
+};
 use cubek_microkernel::matmul::{
     MatmulDimensions, MatmulOperand, MatmulOperands, MatmulStagingCount,
 };
@@ -33,9 +35,6 @@ use cubek_std::selector::divisor_at_most;
 pub struct UnitRegistersMatmulRoutine;
 
 impl UnitRegistersMatmulRoutine {
-    /// Steps a unit holds at once: it loads a step once the last is computed.
-    pub const STAGES_IN_FLIGHT: usize = 1;
-
     /// Blocks along `n` a plane's units take in turns under `partitioning`, as its units level
     /// states them.
     fn blocks_per_plane(partitioning: &MatmulPartitioning) -> usize {
@@ -60,9 +59,9 @@ impl UnitRegistersMatmulRoutine {
         hw: &Hardware,
         problem: &MatmulRoutineProblem,
         space: &Space,
-        microkernel: &UnitRegistersMicrokernel,
+        microkernel: &UnitRegistersMatmulMicrokernel,
     ) -> VectorRegion {
-        let orders = microkernel.orders();
+        let orders = microkernel.statement().orders;
         let mut vectorization = Vectorization::new();
         problem.require_reads(orders, &mut vectorization);
         vectorization.require(microkernel.lined());
@@ -86,7 +85,7 @@ impl UnitRegistersMatmulRoutine {
     pub fn blueprint(
         hw: &Hardware,
         problem: &MatmulRoutineProblem,
-        microkernel: UnitRegistersMicrokernel,
+        microkernel: UnitRegistersMatmulMicrokernel,
         partitioning: MatmulPartitioning,
     ) -> UnitRegistersMatmulRoutineBlueprint {
         let mut vectorization = Vectorization::new();
@@ -97,7 +96,7 @@ impl UnitRegistersMatmulRoutine {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct UnitRegistersMatmulRoutineSettings {
-    pub microkernel: UnitRegistersMicrokernelSettings,
+    pub microkernel: UnitRegistersMatmulMicrokernelSettings,
     /// How the planes one cube groups are laid out over the output.
     pub planes: MatmulPlaneLayout,
     /// Blocks along `n` one plane's units take in turns, however many units the plane has.
@@ -108,7 +107,7 @@ pub struct UnitRegistersMatmulRoutineSettings {
 
 impl UnitRegistersMatmulRoutineSettings {
     pub const DEFAULT: Self = Self {
-        microkernel: UnitRegistersMicrokernelSettings::DEFAULT,
+        microkernel: UnitRegistersMatmulMicrokernelSettings::DEFAULT,
         planes: MatmulPlaneLayout::new(4, 1),
         blocks_per_plane: NonZeroUsize::new(32).unwrap(),
         cube_order: CubeOrder::RowMajor,
@@ -120,7 +119,7 @@ impl UnitRegistersMatmulRoutineSettings {
             NonZeroUsize::new(region.along(dimension)).expect("a region should reach a value")
         };
         Self {
-            microkernel: UnitRegistersMicrokernelSettings {
+            microkernel: UnitRegistersMatmulMicrokernelSettings {
                 rows: along(M),
                 columns: along(N),
                 depth: along(K),
@@ -151,7 +150,7 @@ impl UnitRegistersMatmulRoutineSettings {
     /// - Cubes: strips of 4 along `m`, so the lhs rows of a strip stay in cache across `n`.
     pub fn cpu_col_rhs(hw: &Hardware) -> Self {
         Self {
-            microkernel: UnitRegistersMicrokernelSettings {
+            microkernel: UnitRegistersMatmulMicrokernelSettings {
                 rows: NonZeroUsize::new(3).unwrap(),
                 columns: NonZeroUsize::new(2).unwrap(),
                 depth: NonZeroUsize::new(8).unwrap(),
@@ -171,16 +170,16 @@ impl core::fmt::Display for UnitRegistersMatmulRoutineSettings {
             self.microkernel,
             self.planes,
             self.blocks_per_plane,
-            cube_order_name(self.cube_order)
+            CubeOrderLabel(self.cube_order)
         )
     }
 }
 
-pub type UnitRegistersMatmulRoutineBlueprint = MatmulBlueprint<UnitRegistersMicrokernel>;
+pub type UnitRegistersMatmulRoutineBlueprint = MatmulBlueprint<UnitRegistersMatmulMicrokernel>;
 
 impl Routine for UnitRegistersMatmulRoutine {
     type Problem = MatmulRoutineProblem;
-    type Microkernel = UnitRegistersMicrokernel;
+    type Microkernel = UnitRegistersMatmulMicrokernel;
     type Settings = UnitRegistersMatmulRoutineSettings;
     type Blueprint = UnitRegistersMatmulRoutineBlueprint;
     type Partitioning = MatmulPartitioning;
@@ -191,7 +190,7 @@ impl Routine for UnitRegistersMatmulRoutine {
     /// strips.
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {
         let lead = UnitRegistersMatmulRoutineSettings::DEFAULT;
-        let blocks = UnitRegistersMicrokernel::settings(hw)
+        let blocks = UnitRegistersMatmulMicrokernel::settings(hw)
             .into_iter()
             .map(|microkernel| Self::Settings {
                 microkernel,
@@ -218,7 +217,7 @@ impl Routine for UnitRegistersMatmulRoutine {
     /// Nothing of its own: it walks the launch's planes and their units, and its microkernel makes
     /// every access.
     fn vectorize(
-        microkernel: &UnitRegistersMicrokernel,
+        microkernel: &UnitRegistersMatmulMicrokernel,
         _: &MatmulPartitioning,
         vectorization: &mut Vectorization<MatmulOperand>,
     ) {
@@ -245,7 +244,10 @@ impl Routine for UnitRegistersMatmulRoutine {
         let plane_row = block.extent(N) * Self::blocks_per_plane(partitioning);
         let staging = MatmulStagingCount {
             depth: block.extent(K),
-            stages_in_flight: Self::STAGES_IN_FLIGHT as u32,
+            slot_count: 1,
+            pipelining: cubecl::tile::stage::Pipelining::SINGLE,
+            engine: cubecl::tile::launch::CopyEngine::Units,
+            fill: cubecl::tile::launch::MoveFill::AsStored,
             runs: MatmulOperands {
                 lhs: cube.extent(K),
                 rhs: plane_row,
@@ -258,7 +260,7 @@ impl Routine for UnitRegistersMatmulRoutine {
             },
             drain_atomics: 0,
         };
-        staging.count(&item, &cube, estimate);
+        estimate.staging = Some(staging.staging(&item, &cube));
         blueprint
             .microkernel
             .estimate(&item, &(), grid.planes(), estimate);
@@ -274,22 +276,26 @@ impl Routine for UnitRegistersMatmulRoutine {
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
         problem.check_plain()?;
+        problem.check_single_role()?;
         if problem.grouped_rows().is_some() {
             return Err(MATMUL_GROUPED_ROWS_UNREAD);
         }
         let view = MatmulView::new(problem, UnitRegistersMatmulRoutine::ROWS_KIND)?;
         let item = view.work_item();
-        let microkernel = UnitRegistersMicrokernel::best(hw, &item, &settings.microkernel)?;
+        let microkernel = UnitRegistersMatmulMicrokernel::best(hw, &item, &settings.microkernel)?;
         let settings = settings.counting(&BaseRegion::new(
             &Self::vector_region(hw, problem, &view.space(), &microkernel),
             microkernel.region(),
         ));
-        let microkernel = UnitRegistersMicrokernel::best(hw, &item, &settings.microkernel)?;
+        let microkernel = UnitRegistersMatmulMicrokernel::best(hw, &item, &settings.microkernel)?;
         let planes = settings.planes;
         let plane_width = Self::plane_width(hw, planes.count());
         let blocks_per_plane = settings.fitted_blocks_per_plane(problem.n, plane_width);
         let partitioning = view.plane_partitioning(
-            microkernel.tiling().units_distributed(N, blocks_per_plane),
+            microkernel
+                .statement()
+                .tiling
+                .units_distributed(N, blocks_per_plane),
             &[M, N],
             PlaneOrder::new(&planes.counts(), settings.cube_order),
         );
@@ -303,14 +309,13 @@ impl Routine for UnitRegistersMatmulRoutine {
     }
 }
 
-impl MatmulRoutine<UnitRegistersMicrokernel> for UnitRegistersMatmulRoutine {
+impl MatmulRoutine<UnitRegistersMatmulMicrokernel> for UnitRegistersMatmulRoutine {
     /// A unit owns a block of the rows.
     const ROWS_KIND: MatmulRowsKind = MatmulRowsKind::Tiled;
 
     type Extras = ();
 
     fn bind_extras<Out: MatmulOutput>(
-        &self,
         _: &MatmulTensors<Out>,
         _: &Launcher,
         _: &UnitRegistersMatmulRoutineBlueprint,
@@ -319,7 +324,6 @@ impl MatmulRoutine<UnitRegistersMicrokernel> for UnitRegistersMatmulRoutine {
     }
 
     fn dispatch<O: DestinationLaunch, Out: MatmulOutput>(
-        &self,
         tensors: &MatmulTensors<Out>,
         binding: MatmulBinding<O::Operand, TileTensorLaunch, TileTensorLaunch>,
         _: (),
@@ -359,16 +363,17 @@ mod tests {
     /// the output is written a value at a time.
     #[test]
     fn a_col_rhs_contracts_with_the_lhs_into_one_value_cells() {
-        use crate::kernels::{MatmulBatching, MatmulShape, OperandKey};
-        let col_weight = MatmulRoutineProblem::from(&MatmulShape {
-            m: 256,
-            n: 512,
-            k: 64,
-            batch: 1,
-            elem: ElemType::Float(FloatKind::F16),
-            lhs: OperandKey::float(Some(K), MatmulBatching::Batched),
-            rhs: OperandKey::float(Some(K), MatmulBatching::Shared),
-        });
+        use crate::kernels::{MatmulBatching, MatmulKey, OperandKey};
+        let col_weight = MatmulKey::dense(
+            ElemType::Float(FloatKind::F16),
+            256,
+            512,
+            64,
+            1,
+            OperandKey::float(Some(K), MatmulBatching::Batched),
+            OperandKey::float(Some(K), MatmulBatching::Shared),
+        )
+        .to_float_problem();
         for hw in fixtures() {
             let (blueprint, _) = UnitRegistersMatmulRoutine::prepare(
                 &hw,
@@ -414,22 +419,23 @@ mod tests {
     /// described, those whose plane width no memory-bound routine can merge across included.
     #[test]
     fn the_default_prepares_every_decode_projection_on_every_device() {
-        use crate::kernels::{MatmulBatching, MatmulShape, OperandKey};
+        use crate::kernels::{MatmulBatching, MatmulKey, OperandKey};
         let f16 = ElemType::Float(FloatKind::F16);
         let settings = UnitRegistersMatmulRoutineSettings::DEFAULT;
         for hw in fixtures() {
             for m in 1..=8 {
                 for (n, k) in [(4096, 2048), (2048, 2048), (6144, 2048), (2048, 6144)] {
                     for rhs in [K, N] {
-                        let problem = MatmulRoutineProblem::from(&MatmulShape {
+                        let problem = MatmulKey::dense(
+                            f16,
                             m,
                             n,
                             k,
-                            batch: 1,
-                            elem: f16,
-                            lhs: OperandKey::float(Some(K), MatmulBatching::Batched),
-                            rhs: OperandKey::float(Some(rhs), MatmulBatching::Shared),
-                        });
+                            1,
+                            OperandKey::float(Some(K), MatmulBatching::Batched),
+                            OperandKey::float(Some(rhs), MatmulBatching::Shared),
+                        )
+                        .to_float_problem();
                         let prepared =
                             UnitRegistersMatmulRoutine::prepare(&hw, &problem, &settings);
                         assert!(
@@ -489,17 +495,18 @@ mod tests {
     /// so `prepare` fits them to 24, and the col rhs stays vectorized along `K`.
     #[test]
     fn the_cpu_settings_fit_their_planes_to_an_n_their_count_overhangs() {
-        use crate::kernels::{MatmulBatching, MatmulShape, OperandKey};
+        use crate::kernels::{MatmulBatching, MatmulKey, OperandKey};
         let hw = devices::cpu_12();
-        let col_weight = MatmulRoutineProblem::from(&MatmulShape {
-            m: 2304,
-            n: 1632,
-            k: 272,
-            batch: 1,
-            elem: ElemType::Float(FloatKind::F32),
-            lhs: OperandKey::float(Some(K), MatmulBatching::Batched),
-            rhs: OperandKey::float(Some(K), MatmulBatching::Shared),
-        });
+        let col_weight = MatmulKey::dense(
+            ElemType::Float(FloatKind::F32),
+            2304,
+            1632,
+            272,
+            1,
+            OperandKey::float(Some(K), MatmulBatching::Batched),
+            OperandKey::float(Some(K), MatmulBatching::Shared),
+        )
+        .to_float_problem();
         let settings = UnitRegistersMatmulRoutineSettings::cpu_col_rhs(&hw);
         let (blueprint, _) = UnitRegistersMatmulRoutine::prepare(&hw, &col_weight, &settings)
             .expect("the cpu settings prepare on a cpu");
@@ -514,7 +521,7 @@ mod tests {
     fn two_columns() -> UnitRegistersMatmulRoutineSettings {
         let defaults = UnitRegistersMatmulRoutineSettings::DEFAULT;
         UnitRegistersMatmulRoutineSettings {
-            microkernel: UnitRegistersMicrokernelSettings {
+            microkernel: UnitRegistersMatmulMicrokernelSettings {
                 columns: NonZeroUsize::new(2).unwrap(),
                 ..defaults.microkernel
             },

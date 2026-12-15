@@ -1,4 +1,4 @@
-use crate::kernels::{MATMUL_BOX_OTHER_THAN_ROW_GROUP, MATMUL_GROUPED_ROWS_SWIZZLED};
+use crate::kernels::{CubeBlock, MATMUL_BOX_OTHER_THAN_ROW_GROUP, MATMUL_GROUPED_ROWS_SWIZZLED};
 use cubecl::tile::launch::Decline;
 use cubecl::tile::{
     Dimension, Levels, Partitioning, Space, TileSpec,
@@ -6,7 +6,7 @@ use cubecl::tile::{
 };
 use cubek_microkernel::matmul::cube::MatmulCubeSpace;
 use cubek_microkernel::matmul::{MatmulDimensionsKind, MatmulRowsKind, MatmulStage};
-use cubek_std::matmul_dimensions::{M, MB, MI, N, NB, NI};
+use cubek_std::matmul_dimensions::{K, KB, KI, M, MB, MI, N, NB, NI};
 use cubek_std::routine::Breakable;
 
 /// What should hold of a tiled launch's output.
@@ -48,7 +48,7 @@ impl MatmulPartitioning {
         batch_dimensions: Vec<Dimension>,
         rows_kind: MatmulRowsKind,
     ) -> Self {
-        let dimensions_kind = MatmulDimensionsKind::of(partitioning.space());
+        let dimensions_kind = MatmulDimensionsKind::from_space(partitioning.space());
         Self {
             partitioning,
             cube,
@@ -90,7 +90,6 @@ impl MatmulPartitioning {
         let cube = Space::new(
             &plane
                 .extents()
-                .into_iter()
                 .map(|(dimension, extent)| (dimension, extent * order.block_along(dimension)))
                 .collect::<Vec<_>>(),
         );
@@ -183,11 +182,39 @@ impl MatmulPartitioning {
         columns as u64
     }
 
-    /// Boxes of the output the cubes cover along `m` and along `n`, one batch of it.
+    /// The contraction run along `K` one cube's box covers, over both dimensions `K` is split
+    /// into in a block-split space.
+    pub fn k_run(&self) -> u64 {
+        let k = match self.dimensions_kind {
+            MatmulDimensionsKind::Plain => self.cube.extent(K),
+            MatmulDimensionsKind::BlockSplit => self.cube.extent(KB) * self.cube.extent(KI),
+        };
+        k as u64
+    }
+
+    /// Output block and `K` run covered by one cube across both plain and block-split spaces.
+    pub fn cube_block(&self) -> CubeBlock {
+        CubeBlock {
+            m_count: self.rows() as usize,
+            n_count: self.columns() as usize,
+            k_count: self.k_run() as usize,
+        }
+    }
+
+    /// Boxes of the output the cubes cover along `m` and along `n`, one batch of it, over both
+    /// dimensions each is split into in a block-split space.
     pub fn cubes(&self) -> (usize, usize) {
         let (space, cube) = (self.partitioning.space(), self.cube.clone());
-        let boxes = |dimension| space.extent(dimension).div_ceil(cube.extent(dimension));
-        (boxes(M), boxes(N))
+        let boxes = |dimensions: &[Dimension]| -> usize {
+            dimensions
+                .iter()
+                .map(|&dimension| space.extent(dimension).div_ceil(cube.extent(dimension)))
+                .product()
+        };
+        match self.dimensions_kind {
+            MatmulDimensionsKind::Plain => (boxes(&[M]), boxes(&[N])),
+            MatmulDimensionsKind::BlockSplit => (boxes(&[MB, MI]), boxes(&[NB, NI])),
+        }
     }
 
     /// The order the cubes take their boxes in: where the planes span the launch, the order its
@@ -293,6 +320,10 @@ impl MatmulPartitioning {
     /// cannot make, so the plane routine bounces its fragments where the tiles overhang. A launch
     /// holding every row whole stores no fragment and frees its columns, so the claim is not its.
     ///
+    /// # Assumptions
+    ///
+    /// - The microkernel masks no output laid as `out` for its layout.
+    ///
     /// # Errors
     ///
     /// [`Decline::Broken`]: a tiled launch whose output is masked where its tiles do not overhang
@@ -350,7 +381,6 @@ impl MatmulPartitioning {
                 Space::new(
                     &space
                         .extents()
-                        .into_iter()
                         .map(|(dimension, extent)| {
                             (
                                 dimension,

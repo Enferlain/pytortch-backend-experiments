@@ -10,8 +10,8 @@ use cubecl::future;
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::zspace::Shape;
-use cubek_matmul::kernels::tensor::PlainTensor;
 use cubek_std::Hardware;
+use cubek_std::tensor::PlainTensor;
 use cubek_test_utils::{RunSamples, TestInput};
 
 /// `spec`'s backward pass in `f16`, run by `strategy` on `cubecl::TestRuntime`: the raw samples.
@@ -63,7 +63,7 @@ impl AttentionBackwardBench {
 
     fn tensors(&self, input: AttentionBackwardInputs) -> Result<AttentionBackwardTensors, String> {
         let spec = self.spec;
-        let plain = PlainTensor::of_handle;
+        let plain = PlainTensor::from_handle;
         AttentionBackwardTensors::new(
             &self.client,
             plain(input.query),
@@ -139,8 +139,8 @@ impl Benchmark for AttentionBackwardBench {
         .to_lowercase()
     }
 
-    fn sync(&self) {
-        future::block_on(self.client.sync()).unwrap()
+    fn sync(&self) -> Result<(), String> {
+        future::block_on(self.client.sync()).map_err(|err| format!("{err}"))
     }
 
     fn profile(&self, args: Self::Input) -> Result<ProfileDuration, String> {

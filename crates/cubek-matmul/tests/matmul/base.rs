@@ -12,13 +12,14 @@ use cubecl::tile::launch::Decline;
 use cubecl::zspace::{Shape, shape};
 use cubek_matmul::{
     definition::{MatmulElems, MatmulGlobalElems, MatmulProblem},
-    eval::cpu_reference::{matmul_cpu_reference, matmul_epsilon},
     launch::launch_ref,
     strategy::Strategy,
 };
 use cubek_std::config::MatmulConfig;
 use cubek_std::{InputBinding, MatrixLayout};
-use cubek_test_utils::{HostData, HostDataType, ScopeChecker, StridedLayout, TestInput, Written};
+use cubek_test_utils::{
+    HostData, HostDataType, HostMatmul, ScopeChecker, StridedLayout, TestInput, Written,
+};
 
 pub(crate) const F16: ElemType = ElemType::Float(FloatKind::F16);
 pub(crate) const F32: ElemType = ElemType::Float(FloatKind::F32);
@@ -92,6 +93,7 @@ pub(crate) struct Product {
     rhs_batches: Shape,
     lhs_layout: MatrixLayout,
     rhs_layout: MatrixLayout,
+    out_layout: StridedLayout,
     elems: MatmulGlobalElems,
     broadcast: Option<Broadcast>,
     values: Values,
@@ -116,6 +118,7 @@ impl Product {
             rhs_batches: shape![1],
             lhs_layout: MatrixLayout::RowMajor,
             rhs_layout: MatrixLayout::RowMajor,
+            out_layout: StridedLayout::RowMajor,
             elems: MatmulElems::from_single_dtype(element).as_global_elems(),
             broadcast: None,
             values: Values::Seeded,
@@ -163,6 +166,15 @@ impl Product {
     pub(crate) fn rhs_along_k(self) -> Self {
         Self {
             rhs_layout: MatrixLayout::ColMajor,
+            ..self
+        }
+    }
+
+    /// The same product, its output laid along `m`, as a caller that reads its transpose hands it.
+    #[cfg(feature = "tiled")]
+    pub(crate) fn out_along_m(self) -> Self {
+        Self {
+            out_layout: StridedLayout::ColMajor,
             ..self
         }
     }
@@ -220,7 +232,7 @@ impl Product {
             MatrixLayout::RowMajor,
             None,
             None,
-            self.elems.clone(),
+            self.elems,
             AddressType::U32,
         );
         // Strides `[batch, row, column]`.
@@ -286,7 +298,7 @@ impl Product {
         let problem = self.problem();
         let out = TestInput::builder(client.clone(), problem.out_shape.clone())
             .dtype(self.elems.out)
-            .layout(StridedLayout::RowMajor);
+            .layout(self.out_layout.clone());
         match self.elems.out {
             ElemType::Int(_) => out.custom(vec![77_777.; problem.out_shape.num_elements()]),
             _ => out.uniform(4242, 10., 100.),
@@ -312,7 +324,7 @@ impl Product {
         let client = cubecl::test_device().client();
         let (_, lhs) = self.operand(&client, Side::Lhs);
         let (_, rhs) = self.operand(&client, Side::Rhs);
-        matmul_cpu_reference(&lhs, &rhs, &self.problem(), None)
+        HostMatmul::evaluate(&lhs, &rhs, self.elems.out, None)
     }
 
     /// Exact for integers. For floats, the epsilon of every element the product is read and summed
@@ -335,7 +347,18 @@ impl Product {
             read.lhs_register = tf32;
             read.rhs_register = tf32;
         }
-        matmul_epsilon(&read, 500.)
+        let total_eps = read
+            .lhs_global
+            .epsilon()
+            .max(read.rhs_global.epsilon())
+            .max(read.acc_global.epsilon())
+            .max(read.lhs_stage.epsilon())
+            .max(read.rhs_stage.epsilon())
+            .max(read.acc_stage.epsilon())
+            .max(read.lhs_register.epsilon())
+            .max(read.rhs_register.epsilon())
+            .max(read.acc_register.epsilon());
+        total_eps as f32 * 500.
     }
 
     pub(crate) fn written(out: TensorHandle) -> Vec<Written> {

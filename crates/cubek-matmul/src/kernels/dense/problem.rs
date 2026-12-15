@@ -1,4 +1,5 @@
-use crate::kernels::tensor::PlainTensor;
+use crate::kernels::dense::workspace::{MatmulReading, MatmulWorkspaceCapacity};
+use crate::kernels::tensor::{PlainTensor, PlainTensorMatmulExt};
 use core::num::NonZeroUsize;
 use std::borrow::Cow;
 
@@ -13,10 +14,10 @@ use cubek_microkernel::matmul::{
     MatmulBlocks, MatmulBuffers, MatmulDestination, MatmulDim, MatmulDimensions, MatmulLayout,
     MatmulOperand, MatmulOperands, MatmulStoredTile,
 };
-use cubek_std::layout::BindingOrder;
-use cubek_std::layout::stored::{BlockScales, Packing, StoredInput};
+use cubek_std::layout::stored::{BlockScales, OuterScale, OuterScaleSpread, Packing, StoredInput};
 use cubek_std::layout::tile_order::TileOrder;
-use cubek_std::matmul_dimensions::{EXPERT, K, batch_dimension};
+use cubek_std::layout::{BindingOrder, ColumnRoles};
+use cubek_std::matmul_dimensions::{EXPERT, K, M, N, batch_dimension};
 use cubek_std::routine::EstimatedProblem;
 
 /// `out[b] = lhs[b] · rhs[b]` for every batch `b`, as the host describes it, each input as it is
@@ -61,6 +62,13 @@ pub struct MatmulRoutineProblem {
     /// The table an input reads one entry of per batch, where the product has one: which slab of
     /// a stacked rhs a batch contracts against, or the run of `K` it sums.
     pub index: Option<MatmulIndex>,
+    /// The matrices the weight's columns hold: one, or two read in pairs, whose roles the space
+    /// states along [`S`](cubek_std::matmul_dimensions::S), `n` then being one role's columns.
+    pub roles: ColumnRoles,
+    /// Caller-explicit lossy input rounding mode applied during contraction.
+    pub reading: MatmulReading,
+    /// Capacity of the caller-owned scratch workspace, when provided.
+    pub workspace: Option<MatmulWorkspaceCapacity>,
 }
 
 /// What each batch's entry of a product's table says, the table's dims being the batches: one
@@ -82,10 +90,109 @@ pub enum MatmulIndex {
 pub enum SlabRows {
     /// Each batch has rows of its own, `[batches.., rows, k]` and `[batches.., rows, n]`.
     PerBatch,
-    /// The lhs and the output are flat, `[rows, k]` and `[rows, n]`, and a second table ends each
-    /// batch's group of rows, the end before it being where it starts. Rows past a group's end
-    /// read zero and are never written, and no group is longer than the table's `max_rows`.
-    Grouped,
+    /// The output is flat, `[rows, n]`, and a table ends each batch's group of rows, the end
+    /// before it being where it starts. Rows past a group's end are never written, and no group is
+    /// longer than the table's `max_rows`. `lhs` says how the lhs finds each group's rows.
+    Grouped { lhs: GroupedLhs },
+}
+
+/// How the lhs of [`SlabRows::Grouped`] rows finds each group's rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GroupedLhs {
+    /// The lhs is flat, `[rows, k]`, in the order of the groups: each group's rows are the run
+    /// its end table gives. Rows past a group's end read zero.
+    Runs,
+    /// The lhs is a buffer of source rows `[sources, k]` in any order, and a table
+    /// `[batches, max_rows]` names the source row each row of each group reads, as
+    /// [`RowGroups`](crate::kernels::RowGroups) states.
+    Gathered,
+}
+
+/// How a table places one operand that reads it: how an entry places it, and what it reads of
+/// the table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TablePlacement {
+    /// A flat operand whose group rows, along `rows`, run end to end, each group ending where the
+    /// table's ends say.
+    RowRuns { rows: Dimension },
+    /// One slab per entry of the table, each entry picking a slab along the stack's dimension.
+    SlabPerEntry,
+    /// Entries that are run ends along `K`.
+    RunsOfK,
+    /// A pool of one-row pages over the groups, which are the product's one batch dimension, their
+    /// rows along `rows`: each entry the page its row reads.
+    RowPages { rows: Dimension },
+}
+
+/// Which tensor of a product's table an operand reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TableBuffer {
+    /// The entries, one per batch, keyed by the batches.
+    Entries,
+    /// The ends of the row groups, one per batch, keyed by the batches.
+    Ends,
+    /// The source row of each row of each group, keyed by the group and the row.
+    SourceRows,
+}
+
+impl TablePlacement {
+    /// The dimension a pool of pages labels its pages by, the product's one batch dimension.
+    pub fn page_group() -> Dimension {
+        batch_dimension(0)
+    }
+
+    /// How an entry places the operand.
+    pub fn indexing(&self) -> Indexing {
+        match *self {
+            Self::RowRuns { rows } => Indexing::Run(rows),
+            Self::SlabPerEntry => Indexing::Coordinate(EXPERT),
+            Self::RunsOfK => Indexing::Run(K),
+            Self::RowPages { .. } => Indexing::Coordinate(Self::page_group()),
+        }
+    }
+
+    /// What the operand reads of the table.
+    pub fn buffer(&self) -> TableBuffer {
+        match self {
+            Self::RowRuns { .. } => TableBuffer::Ends,
+            Self::SlabPerEntry | Self::RunsOfK => TableBuffer::Entries,
+            Self::RowPages { .. } => TableBuffer::SourceRows,
+        }
+    }
+
+    /// The dimensions the axes of the buffer it reads are keyed by, `batches` being the table's
+    /// own.
+    pub fn keys(&self, batches: Vec<Dimension>) -> Vec<Dimension> {
+        match *self {
+            Self::RowPages { rows } => vec![Self::page_group(), rows],
+            _ => batches,
+        }
+    }
+}
+
+impl SlabRows {
+    /// How the table places the lhs, whose rows lie along `rows`: not at all for rows each batch
+    /// holds itself.
+    fn lhs_placement(self, rows: Dimension) -> Option<TablePlacement> {
+        match self {
+            Self::PerBatch => None,
+            Self::Grouped {
+                lhs: GroupedLhs::Runs,
+            } => Some(TablePlacement::RowRuns { rows }),
+            Self::Grouped {
+                lhs: GroupedLhs::Gathered,
+            } => Some(TablePlacement::RowPages { rows }),
+        }
+    }
+
+    /// How the table places the output, whose rows lie along `rows`: not at all for rows each
+    /// batch holds itself.
+    fn out_placement(self, rows: Dimension) -> Option<TablePlacement> {
+        match self {
+            Self::PerBatch => None,
+            Self::Grouped { .. } => Some(TablePlacement::RowRuns { rows }),
+        }
+    }
 }
 
 impl MatmulIndex {
@@ -98,29 +205,31 @@ impl MatmulIndex {
         }
     }
 
-    /// How an entry places each operand that reads the table, none for one that does not. `rows`
-    /// is the dimension the product's rows lie along.
-    pub fn placements(self, rows: Dimension) -> MatmulOperands<Option<Indexing>> {
+    /// How the lhs finds each group's rows, none where the rows are not grouped.
+    pub fn grouped_lhs(self) -> Option<GroupedLhs> {
         match self {
             Self::Slab {
-                rows: SlabRows::PerBatch,
+                rows: SlabRows::Grouped { lhs },
                 ..
-            } => MatmulOperands {
-                lhs: None,
-                rhs: Some(Indexing::Coordinate(EXPERT)),
-                out: None,
-            },
+            } => Some(lhs),
+            _ => None,
+        }
+    }
+
+    /// How the table places each operand that reads it, none for one that does not. `rows` is the
+    /// dimension the product's rows lie along.
+    pub fn placements(self, rows: Dimension) -> MatmulOperands<Option<TablePlacement>> {
+        match self {
             Self::Slab {
-                rows: SlabRows::Grouped,
-                ..
+                rows: slab_rows, ..
             } => MatmulOperands {
-                lhs: Some(Indexing::Run(rows)),
-                rhs: Some(Indexing::Coordinate(EXPERT)),
-                out: Some(Indexing::Run(rows)),
+                lhs: slab_rows.lhs_placement(rows),
+                rhs: Some(TablePlacement::SlabPerEntry),
+                out: slab_rows.out_placement(rows),
             },
             Self::RunOfK => MatmulOperands {
-                lhs: Some(Indexing::Run(K)),
-                rhs: Some(Indexing::Run(K)),
+                lhs: Some(TablePlacement::RunsOfK),
+                rhs: Some(TablePlacement::RunsOfK),
                 out: None,
             },
         }
@@ -128,6 +237,42 @@ impl MatmulIndex {
 }
 
 impl MatmulRoutineProblem {
+    /// Where the outer scales of `input` are multiplied in under a microkernel that prefers
+    /// `preferred`.
+    ///
+    /// # Guarantees
+    ///
+    /// [`OuterScale::Kept`] where they are [`OuterScaleSpread::PerSlabRow`]; otherwise `preferred`
+    /// read in the decoded element ([`OuterScale::read_in`]).
+    pub fn outer_scale(&self, input: MatmulOperand, preferred: OuterScale) -> OuterScale {
+        match self.inputs.get(input).outer_spread {
+            OuterScaleSpread::PerSlabRow => OuterScale::Kept,
+            _ => preferred.read_in(self.decoded_element()),
+        }
+    }
+
+    /// Whether an input's outer scales are [`OuterScaleSpread::PerSlabRow`].
+    pub fn has_slab_row_scales(&self) -> bool {
+        MatmulOperand::INPUTS
+            .into_iter()
+            .any(|input| self.inputs.get(input).outer_spread == OuterScaleSpread::PerSlabRow)
+    }
+
+    /// Checks the element its packed inputs are decoded in holds every outer scale
+    /// [`outer_scale`](Self::outer_scale) keeps in the values: what a routine reading a packed
+    /// stack declines first.
+    ///
+    /// # Errors
+    ///
+    /// [`MATMUL_SLAB_ROW_SCALES_IN_8_BITS`].
+    pub fn check_outer_scales(&self) -> Result<(), Decline> {
+        let kept = OuterScale::Kept.read_in(self.decoded_element()) == OuterScale::Kept;
+        match self.has_slab_row_scales() && !kept {
+            true => Err(MATMUL_SLAB_ROW_SCALES_IN_8_BITS),
+            false => Ok(()),
+        }
+    }
+
     /// Checks every operand is float: what a routine whose kernel reads no packed operand
     /// declines first.
     ///
@@ -142,8 +287,9 @@ impl MatmulRoutineProblem {
     }
 
     /// This problem with its packed inputs read as `planned` states: the problem a microkernel
-    /// that re-read them plans and is bound on ([`MatmulMicrokernel::planned_space`](cubek_microkernel::matmul::MatmulMicrokernel::planned_space)). Itself where
-    /// `planned` is `None` or reads every input as it is.
+    /// that re-read them plans and is bound on
+    /// ([`MatmulStatement::planned_space`](cubek_microkernel::matmul::MatmulStatement::planned_space)).
+    /// Itself where `planned` is `None` or reads every input as it is.
     pub fn read_as(&self, planned: Option<MatmulBlocks>) -> Cow<'_, Self> {
         let Some(planned) = planned else {
             return Cow::Borrowed(self);
@@ -166,6 +312,18 @@ impl MatmulRoutineProblem {
         }
     }
 
+    /// Checks that the weight holds a single column role (not paired roles along `S`).
+    ///
+    /// # Errors
+    ///
+    /// [`MATMUL_ROLES_UNSUPPORTED`] for multi-role weights.
+    pub fn check_single_role(&self) -> Result<(), Decline> {
+        match self.roles {
+            ColumnRoles::Single => Ok(()),
+            ColumnRoles::Pairs => Err(MATMUL_ROLES_UNSUPPORTED),
+        }
+    }
+
     /// Checks no input reads a table: what a routine whose kernel walks no indexed input
     /// declines first.
     ///
@@ -179,113 +337,132 @@ impl MatmulRoutineProblem {
         }
     }
 
-    /// Checks every packed input's block scales lie where a launch binding them as `block_scales`,
-    /// its stages filled by the TMA engine where `by_tma`, reads them: what a routine whose
-    /// microkernel may take them as words declines. Words copied by the units are bound from rows,
-    /// through a gather that cannot address scales kept in tiles of their own; the TMA engine lands
-    /// those tiles whole ([`TileOrder::scale_words_in_tiles`]).
+    /// Resolves how each packed input's block scales are bound in non-TMA launches for a
+    /// microkernel preferring `preferred` and filling stages by TMA where `by_tma`.
+    ///
+    /// When `preferred` is [`BlockScales::Fields`] (decoded-in-registers staging), every operand
+    /// binds as [`BlockScales::Fields`]. When `preferred` is [`BlockScales::Words`] (block-scaled
+    /// MMA staging): under TMA, non-TMA fallback bindings use [`BlockScales::Fields`] while TMA
+    /// descriptors land tiled scales directly; off TMA, single-row tiled scales (`RowByRow`) bind
+    /// as [`BlockScales::Fields`], row-major scales bind as [`BlockScales::Words`], and multi-row
+    /// tiled scales (`BlockByBlock`) decline with [`MATMUL_SCALE_WORDS_IN_TILES`].
     ///
     /// # Errors
     ///
-    /// [`MATMUL_SCALE_WORDS_IN_TILES`], for scales taken as words over an input keeping them in
-    /// tiles of their own, its stages filled by anything but the TMA engine.
-    pub fn check_block_scales(
+    /// [`MATMUL_SCALE_WORDS_IN_TILES`] when `preferred == BlockScales::Words`, `!by_tma`, and a
+    /// packed input keeps multi-row scales in tiles.
+    pub fn block_scales_for(
         &self,
-        block_scales: BlockScales,
+        preferred: BlockScales,
         by_tma: bool,
-    ) -> Result<(), Decline> {
-        let scales_in_tiles = [self.inputs.lhs, self.inputs.rhs]
-            .into_iter()
-            .filter_map(|input| input.operand.tile_order())
-            .any(TileOrder::scales_in_tiles);
-        match block_scales == BlockScales::Words && scales_in_tiles && !by_tma {
-            true => Err(MATMUL_SCALE_WORDS_IN_TILES),
-            false => Ok(()),
-        }
+    ) -> Result<MatmulOperands<BlockScales>, Decline> {
+        Ok(MatmulOperands {
+            lhs: self.operand_block_scales(MatmulOperand::Lhs, M, preferred, by_tma)?,
+            rhs: self.operand_block_scales(MatmulOperand::Rhs, N, preferred, by_tma)?,
+            out: BlockScales::Fields,
+        })
     }
 
-    /// The product of `lhs` and `rhs` written into `out`, which share a rank of at least two
-    /// and broadcast their batch dims.
+    /// The product of `lhs` and `rhs` written into `out`.
+    ///
+    /// # Assumptions
+    ///
+    /// - `lhs`, `rhs`, and `out` share a logical rank of at least two, with `out`'s leading
+    ///   extents holding the broadcast batch dimensions of `lhs` and `rhs`.
+    ///
+    /// # Guarantees
+    ///
+    /// - Sets `destination` to [`MatmulDestination::Buffer`], `start_bytes` to each operand's
+    ///   buffer offset, and `inputs` to plain inputs at each operand's element type.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `lhs`, `rhs`, or `out` has logical rank `< 2` or fewer dimensions than `lhs`
+    /// (violating the rank assumption).
     pub fn new(lhs: &PlainTensor, rhs: &PlainTensor, out: &PlainTensor) -> Self {
         Self::with_output(
             lhs,
             rhs,
             OutputLayout {
-                shape: &out.binding.shape,
-                strides: &out.binding.strides,
-                element: out.elem,
+                shape: &out.binding().shape,
+                strides: &out.binding().strides,
+                element: out.elem(),
                 start_bytes: out.start_bytes(),
                 destination: MatmulDestination::Buffer,
             },
         )
     }
 
-    /// The product of `lhs` and `rhs` handed to a sink whose lines are counted over `layout`, each
-    /// of the output's extents with its stride, in the operands' element.
+    /// This problem over a weight whose columns hold `roles`: `n` one role's columns.
+    ///
+    /// # Assumptions
+    ///
+    /// The roles divide `n` ([`ColumnRoles::role_width`]); a caller stating roles checks it first.
+    ///
+    /// # Panics
+    ///
+    /// Where its Assumption is broken.
+    pub fn in_roles(self, roles: ColumnRoles) -> Self {
+        let n = roles
+            .role_width(self.n)
+            .expect("the weight's roles should divide its columns");
+        Self { n, roles, ..self }
+    }
+
+    /// The product of `lhs` and `rhs` handed to a sink counted over `layout` in `lhs`'s element.
+    ///
+    /// # Assumptions
+    ///
+    /// - `lhs`, `rhs`, and `layout` share a logical rank of at least two, with `layout`'s leading
+    ///   extents holding the broadcast batch dimensions of `lhs` and `rhs`.
+    ///
+    /// # Guarantees
+    ///
+    /// - Sets `destination` to [`MatmulDestination::Sink`], `elements.out` and `inputs.out` to
+    ///   `lhs`'s element, and `start_bytes.out` to `0`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `lhs`, `rhs`, or `layout` has rank `< 2` or fewer dimensions than `lhs`
+    /// (violating the rank assumption).
     pub fn sink(lhs: &PlainTensor, rhs: &PlainTensor, layout: &Geometry) -> Self {
+        Self::sink_written_in(lhs, rhs, layout, lhs.elem())
+    }
+
+    /// The product of `lhs` and `rhs` handed to a sink counted over `layout` and written in
+    /// `element`.
+    ///
+    /// # Assumptions
+    ///
+    /// - `lhs`, `rhs`, and `layout` share a logical rank of at least two, with `layout`'s leading
+    ///   extents holding the broadcast batch dimensions of `lhs` and `rhs`.
+    ///
+    /// # Guarantees
+    ///
+    /// - Sets `destination` to [`MatmulDestination::Sink`], `elements.out` and `inputs.out` to
+    ///   `element`, and `start_bytes.out` to `0`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `lhs`, `rhs`, or `layout` has rank `< 2` or fewer dimensions than `lhs`
+    /// (violating the rank assumption).
+    pub fn sink_written_in(
+        lhs: &PlainTensor,
+        rhs: &PlainTensor,
+        layout: &Geometry,
+        element: ElemType,
+    ) -> Self {
         Self::with_output(
             lhs,
             rhs,
             OutputLayout {
                 shape: layout.shape(),
                 strides: layout.strides(),
-                element: lhs.elem,
+                element,
                 start_bytes: 0,
                 destination: MatmulDestination::Sink,
             },
         )
-    }
-
-    fn with_output(lhs: &PlainTensor, rhs: &PlainTensor, out: OutputLayout<'_>) -> Self {
-        let (lhs_shape, rhs_shape) = (lhs.shape(), rhs.shape());
-        let rank = lhs_shape.num_dims();
-        let held = |shape: &[usize]| shape[..rank - 2].iter().product();
-        let start = |tensor: &PlainTensor| tensor.start_bytes();
-        let layouts = MatmulOperands {
-            lhs: MatmulLayout::new(&lhs.meta(), MatmulOperand::Lhs),
-            rhs: MatmulLayout::new(&rhs.meta(), MatmulOperand::Rhs),
-            out: MatmulLayout::new(&Metadata::new(out.shape, out.strides), MatmulOperand::Out),
-        };
-        Self {
-            batches: out.shape[..rank - 2].to_vec(),
-            stated_rows: lhs_shape[rank - 2],
-            n: rhs_shape[rank - 1],
-            k: lhs_shape[rank - 1],
-            elements: MatmulOperands {
-                lhs: lhs.elem,
-                rhs: rhs.elem,
-                out: out.element,
-            },
-            batches_held: MatmulOperands {
-                lhs: held(lhs_shape.as_slice()),
-                rhs: held(rhs_shape.as_slice()),
-                out: held(out.shape),
-            },
-            elem_alignments: MatmulOperands {
-                lhs: lhs.elem_alignment(),
-                rhs: rhs.elem_alignment(),
-                out: ElemAlignment::new(out.shape, out.strides),
-            },
-            start_bytes: MatmulOperands {
-                lhs: start(lhs),
-                rhs: start(rhs),
-                out: out.start_bytes,
-            },
-            layouts,
-            buffer_alignments: MatmulOperands {
-                lhs: lhs.buffer_alignment(layouts.lhs),
-                rhs: rhs.buffer_alignment(layouts.rhs),
-                out: layouts.out.buffer_alignment(out.shape, out.strides),
-            },
-            stored_tiles: MatmulOperands::all(None),
-            destination: out.destination,
-            inputs: MatmulOperands {
-                lhs: StoredInput::plain(lhs.elem),
-                rhs: StoredInput::plain(rhs.elem),
-                out: StoredInput::plain(out.element),
-            },
-            index: None,
-        }
     }
 
     /// One unbatched product of dense operands of `element` throughout, every one in rows: the
@@ -313,6 +490,9 @@ impl MatmulRoutineProblem {
             destination: MatmulDestination::Buffer,
             inputs: MatmulOperands::all(StoredInput::plain(element)),
             index: None,
+            roles: ColumnRoles::Single,
+            reading: MatmulReading::AsStored,
+            workspace: None,
         }
     }
 
@@ -337,35 +517,47 @@ impl MatmulRoutineProblem {
         self
     }
 
-    /// `rows` rows of `element` against one slab of `stack`, its slabs `[slabs, k, n]` at
-    /// `slab_strides`, the rhs laid as `rhs_layout`: what one slab of a grouped or routed product
-    /// states. The rows and the output are dense rows a launch allocates; the slab is aligned as a
-    /// slab of the stack is, so a line never reads across two slabs, and read where the stack's
-    /// view starts.
-    pub fn slab(
-        rows: usize,
-        element: ElemType,
-        stack: &PlainTensor,
-        (slab_shape, slab_strides): ([usize; 3], [usize; 3]),
-        rhs_layout: MatmulLayout,
-    ) -> Self {
-        let [_, k, n] = slab_shape;
+    /// `rows` rows of `element` against one slab of `slabs`, a stack viewed `[slabs, k, n]` one
+    /// slab a batch: what one slab of a grouped or routed product states. The rows and the output
+    /// are dense rows a launch allocates; the slab is read where the view starts, aligned as a slab
+    /// of the stack is so a line never reads across two, and in tiles to the tile it is stored in.
+    ///
+    /// # Assumptions
+    ///
+    /// - `slabs` has logical rank `3` (`[slabs, k, n]`).
+    ///
+    /// # Guarantees
+    ///
+    /// - Preserves `slabs`'s element type, layout, alignments, and `start_bytes` on `rhs` while
+    ///   modelling `lhs` and `out` as dense row-major buffers in `element`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `slabs` does not have logical rank `3` (violating the rank assumption).
+    pub fn slab(rows: usize, element: ElemType, slabs: &PlainTensor) -> Self {
+        let rhs_layout = MatmulLayout::new(&slabs.meta(), MatmulOperand::Rhs);
+        let [_, k, n] = <[usize; 3]>::try_from(slabs.shape().to_vec())
+            .expect("a stack viewed as its slabs is [slabs, k, n]");
         let dense = Self::dense(rows, n, k, element).laid(MatmulOperand::Rhs, rhs_layout);
         Self {
             elements: MatmulOperands {
-                rhs: stack.elem,
+                rhs: slabs.elem(),
                 ..dense.elements
             },
+            inputs: MatmulOperands {
+                rhs: StoredInput::plain(slabs.elem()),
+                ..dense.inputs
+            },
             elem_alignments: MatmulOperands {
-                rhs: ElemAlignment::new(&slab_shape, &slab_strides),
+                rhs: slabs.elem_alignment(),
                 ..dense.elem_alignments
             },
             start_bytes: MatmulOperands {
-                rhs: stack.start_bytes(),
+                rhs: slabs.start_bytes(),
                 ..dense.start_bytes
             },
             buffer_alignments: MatmulOperands {
-                rhs: rhs_layout.buffer_alignment(&slab_shape, &slab_strides),
+                rhs: slabs.buffer_alignment(rhs_layout),
                 ..dense.buffer_alignments
             },
             ..dense
@@ -384,7 +576,8 @@ impl MatmulRoutineProblem {
     /// a packed one read at [`PACKED`](Self::PACKED): one unbatched product, its rows every row
     /// of the lhs, its leading dims merged, since each of them reads the same rhs. Its
     /// operands are whole and dense, as a key describes them; the packed routines read none of
-    /// a packed operand's buffer facts.
+    /// a packed operand's buffer facts. Each packed operand is one matrix, its outer scales
+    /// spread as its packing states ([`StoredInput::packed`]): no stack.
     pub fn packed(
         m: usize,
         n: usize,
@@ -425,6 +618,9 @@ impl MatmulRoutineProblem {
                 None => StoredInput::plain(element),
             }),
             index: None,
+            roles: ColumnRoles::Single,
+            reading: MatmulReading::AsStored,
+            workspace: None,
         }
     }
 
@@ -442,9 +638,21 @@ impl MatmulRoutineProblem {
         }
     }
 
+    /// `self` with caller-owned scratch `workspace` capacity attached.
+    pub fn with_workspace(mut self, workspace: MatmulWorkspaceCapacity) -> Self {
+        self.workspace = Some(workspace);
+        self
+    }
+
+    /// `self` with caller-explicit lossy input rounding `reading`.
+    pub fn with_reading(mut self, reading: MatmulReading) -> Self {
+        self.reading = reading;
+        self
+    }
+
     /// `operand`'s alignment bound in `order`: over its buffer's order, or as the product names
     /// it. Which order a launch binds it in is its microkernel's choice
-    /// ([`MatmulMicrokernel::orders`](cubek_microkernel::matmul::MatmulMicrokernel::orders)).
+    /// ([`MatmulStatement::orders`](cubek_microkernel::matmul::MatmulStatement::orders)).
     pub fn alignment(&self, operand: MatmulOperand, order: BindingOrder) -> ElemAlignment {
         match order {
             BindingOrder::InBufferOrder => self.buffer_alignments.get(operand),
@@ -478,7 +686,7 @@ impl MatmulRoutineProblem {
                 .placements()
                 .get_ref(operand)
                 .as_ref()
-                .is_some_and(|indexing| indexing.dimension() == innermost);
+                .is_some_and(|placement| placement.indexing().dimension() == innermost);
             if indexed_along_a_line {
                 vectorization.require(VectorRequirement::Elementwise { operand });
             }
@@ -529,7 +737,7 @@ impl MatmulRoutineProblem {
     }
 
     /// This problem of flat rows restated as `batches` of `max_rows` rows, each a group of rows of
-    /// the lhs and of the output ([`SlabRows::Grouped`]).
+    /// the output and, for [`GroupedLhs::Runs`], of the lhs ([`SlabRows::Grouped`]).
     pub fn batched_by_groups(self, max_rows: NonZeroUsize, batches: Vec<usize>) -> Self {
         let held = batches.iter().product();
         Self {
@@ -556,18 +764,13 @@ impl MatmulRoutineProblem {
     /// The dimension the rows lie along where a table ends groups of them
     /// ([`SlabRows::Grouped`]), which no level cuts.
     pub fn grouped_rows(&self) -> Option<Dimension> {
-        matches!(
-            self.index,
-            Some(MatmulIndex::Slab {
-                rows: SlabRows::Grouped,
-                ..
-            })
-        )
-        .then(|| self.dimensions().m)
+        self.index
+            .and_then(MatmulIndex::grouped_lhs)
+            .map(|_| self.dimensions().m)
     }
 
     /// How the table places each operand, none for one that reads no table.
-    pub fn placements(&self) -> MatmulOperands<Option<Indexing>> {
+    pub fn placements(&self) -> MatmulOperands<Option<TablePlacement>> {
         match self.index {
             Some(index) => index.placements(self.dimensions().m),
             None => MatmulOperands {
@@ -589,33 +792,253 @@ impl MatmulRoutineProblem {
     }
 }
 
+#[cfg(test)]
+impl MatmulRoutineProblem {
+    /// This problem against a float lhs of `element`.
+    pub(crate) fn with_lhs_in(self, element: ElemType) -> Self {
+        Self {
+            elements: MatmulOperands {
+                lhs: element,
+                ..self.elements
+            },
+            inputs: MatmulOperands {
+                lhs: StoredInput::plain(element),
+                ..self.inputs
+            },
+            ..self
+        }
+    }
+
+    /// One `f16` token routed to 3 of 4 slabs of an NVFP4 stack `2048 × 2048` under one outer
+    /// scale a row, spread as `spread` says.
+    pub(crate) fn routed_over_row_scaled_stack(spread: OuterScaleSpread) -> Self {
+        use cubecl::quant::scheme::{BlockScale, BlockSize, ScaleDtype};
+        use cubek_std::layout::stored::Operand;
+        use cubek_std::layout::tile_order::nvfp4_row_scheme;
+        let base = nvfp4_row_scheme();
+        let scheme = base.with_levels([
+            base.levels[0].expect("block scales"),
+            BlockScale::per_block(BlockSize::ROW, ScaleDtype::F32),
+        ]);
+        let packing = Packing {
+            operand: Operand::of_scheme(&scheme, K, [N, K]).expect("words along k"),
+            scheme,
+        };
+        let (rows, columns, depth) = (1, 2048, 2048);
+        let problem = Self::packed(
+            rows,
+            columns,
+            depth,
+            ElemType::Float(FloatKind::F16),
+            MatmulOperands {
+                rhs: Some(packing),
+                ..MatmulOperands::all(None)
+            },
+        );
+        let rhs = StoredInput {
+            outer_spread: spread,
+            ..problem.inputs.rhs
+        };
+        Self {
+            batches: vec![1, 3],
+            batches_held: MatmulOperands {
+                lhs: 1,
+                rhs: 1,
+                out: 3,
+            },
+            inputs: MatmulOperands {
+                rhs,
+                ..problem.inputs
+            },
+            index: Some(MatmulIndex::Slab {
+                slabs: 4,
+                rows: SlabRows::PerBatch,
+            }),
+            ..problem
+        }
+    }
+}
+
+impl MatmulRoutineProblem {
+    /// The product of `lhs` and `rhs` whose cubes drain whole Regions of `element` into shared
+    /// memory for a destination writing its own output of `shape`, with no intermediate float
+    /// buffer.
+    ///
+    /// # Assumptions
+    ///
+    /// - `lhs` and `rhs` share a logical rank of at least two, with broadcast-compatible leading
+    ///   batch dimensions.
+    ///
+    /// # Guarantees
+    ///
+    /// - Returns a problem over the broadcast batch dimensions and `shape`, with contiguous output
+    ///   strides and `start_bytes.out == 0`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `lhs` or `rhs` has logical rank `< 2` or differing ranks (violating the rank
+    /// assumption).
+    pub(crate) fn region_unbound(
+        lhs: &PlainTensor,
+        rhs: &PlainTensor,
+        shape: [usize; 2],
+        element: ElemType,
+    ) -> Self {
+        let rank = lhs.shape().num_dims();
+        assert!(
+            rank >= 2 && rhs.shape().num_dims() == rank,
+            "region_unbound requires matching operand ranks >= 2"
+        );
+        let mut out_shape = Vec::with_capacity(rank);
+        for (&l, &r) in lhs.shape().as_slice()[..rank - 2]
+            .iter()
+            .zip(&rhs.shape().as_slice()[..rank - 2])
+        {
+            out_shape.push(l.max(r));
+        }
+        out_shape.extend_from_slice(&shape);
+        let mut strides = vec![1usize; rank];
+        for axis in (0..rank.saturating_sub(1)).rev() {
+            strides[axis] = strides[axis + 1] * out_shape[axis + 1];
+        }
+        Self::with_output(
+            lhs,
+            rhs,
+            OutputLayout {
+                shape: &out_shape,
+                strides: &strides,
+                element,
+                start_bytes: 0,
+                destination: MatmulDestination::Buffer,
+            },
+        )
+    }
+
+    /// The element its packed inputs are decoded in: the float input's, the output's where both
+    /// are packed.
+    fn decoded_element(&self) -> ElemType {
+        [MatmulOperand::Lhs, MatmulOperand::Rhs]
+            .into_iter()
+            .find(|&input| self.inputs.get(input).packing().is_none())
+            .map_or(self.elements.out, |input| self.elements.get(input))
+    }
+
+    fn with_output(lhs: &PlainTensor, rhs: &PlainTensor, out: OutputLayout<'_>) -> Self {
+        let (lhs_shape, rhs_shape) = (lhs.shape(), rhs.shape());
+        let rank = lhs_shape.num_dims();
+        let held = |shape: &[usize]| shape[..rank - 2].iter().product();
+        let start = |tensor: &PlainTensor| tensor.start_bytes();
+        let layouts = MatmulOperands {
+            lhs: MatmulLayout::new(&lhs.meta(), MatmulOperand::Lhs),
+            rhs: MatmulLayout::new(&rhs.meta(), MatmulOperand::Rhs),
+            out: MatmulLayout::new(&Metadata::new(out.shape, out.strides), MatmulOperand::Out),
+        };
+        Self {
+            batches: out.shape[..rank - 2].to_vec(),
+            stated_rows: lhs_shape[rank - 2],
+            n: rhs_shape[rank - 1],
+            k: lhs_shape[rank - 1],
+            elements: MatmulOperands {
+                lhs: lhs.elem(),
+                rhs: rhs.elem(),
+                out: out.element,
+            },
+            batches_held: MatmulOperands {
+                lhs: held(lhs_shape.as_slice()),
+                rhs: held(rhs_shape.as_slice()),
+                out: held(out.shape),
+            },
+            elem_alignments: MatmulOperands {
+                lhs: lhs.elem_alignment(),
+                rhs: rhs.elem_alignment(),
+                out: ElemAlignment::new(out.shape, out.strides),
+            },
+            start_bytes: MatmulOperands {
+                lhs: start(lhs),
+                rhs: start(rhs),
+                out: out.start_bytes,
+            },
+            layouts,
+            buffer_alignments: MatmulOperands {
+                lhs: lhs.buffer_alignment(layouts.lhs),
+                rhs: rhs.buffer_alignment(layouts.rhs),
+                out: layouts.out.buffer_alignment(out.shape, out.strides),
+            },
+            stored_tiles: MatmulOperands::all(None),
+            destination: out.destination,
+            inputs: MatmulOperands {
+                lhs: StoredInput::plain(lhs.elem()),
+                rhs: StoredInput::plain(rhs.elem()),
+                out: StoredInput::plain(out.element),
+            },
+            index: None,
+            roles: ColumnRoles::Single,
+            reading: MatmulReading::AsStored,
+            workspace: None,
+        }
+    }
+
+    fn operand_block_scales(
+        &self,
+        which: MatmulOperand,
+        across: Dimension,
+        preferred: BlockScales,
+        by_tma: bool,
+    ) -> Result<BlockScales, Decline> {
+        let operand = self.inputs.get(which).operand;
+        let tiled = operand.tile_order().is_some_and(TileOrder::scales_in_tiles);
+        match (preferred, by_tma, tiled, operand.scale_read(across) > 1) {
+            (BlockScales::Fields, _, _, _) => Ok(BlockScales::Fields),
+            (BlockScales::Words, true, _, _) => Ok(BlockScales::Fields),
+            (BlockScales::Words, false, true, true) => Err(MATMUL_SCALE_WORDS_IN_TILES),
+            (BlockScales::Words, false, true, false) => Ok(BlockScales::Fields),
+            (BlockScales::Words, false, false, _) => Ok(BlockScales::Words),
+        }
+    }
+}
+
 /// What a problem reads of its output: the layout over the product's dimensions, the element, where
 /// its view starts, and where it goes.
 struct OutputLayout<'a> {
-    shape: &'a [usize],
-    strides: &'a [usize],
-    element: ElemType,
-    start_bytes: u64,
-    destination: MatmulDestination,
+    pub shape: &'a [usize],
+    pub strides: &'a [usize],
+    pub element: ElemType,
+    pub start_bytes: u64,
+    pub destination: MatmulDestination,
 }
 
 impl EstimatedProblem for MatmulRoutineProblem {
     /// Two operations per multiply-add of every batch, and every operand's elements in the batches
-    /// it holds, a broadcast one counted once; a packed one as its words and block scales.
+    /// it holds, a broadcast one counted once; a packed one as its words and block scales. Over a
+    /// weight whose columns hold several roles ([`roles`](Self::roles)), `n` is one role's columns,
+    /// so it counts one role's product and one role's output: a caller reading every role counts
+    /// the others.
     fn demand(&self) -> Work {
-        let batches = self.batches.iter().product::<usize>();
+        let batches = self
+            .batches
+            .iter()
+            .copied()
+            .fold(1usize, usize::saturating_mul);
         let values = MatmulOperands {
-            lhs: self.stated_rows * self.k,
-            rhs: self.k * self.n,
-            out: self.stated_rows * self.n,
+            lhs: self.stated_rows.saturating_mul(self.k),
+            rhs: self.k.saturating_mul(self.n),
+            out: self.stated_rows.saturating_mul(self.n),
         };
         let bytes = values.map(|operand, values| {
             let held = self.inputs.get(operand).bytes(values);
-            self.batches_held.get(operand) * held
+            self.batches_held.get(operand).saturating_mul(held)
         });
+        let compute_ops = 2usize
+            .saturating_mul(batches)
+            .saturating_mul(self.stated_rows)
+            .saturating_mul(self.n)
+            .saturating_mul(self.k);
         Work {
-            compute_ops: 2 * batches * self.stated_rows * self.n * self.k,
-            bytes: bytes.lhs + bytes.rhs + bytes.out,
+            compute_ops,
+            bytes: bytes
+                .lhs
+                .saturating_add(bytes.rhs)
+                .saturating_add(bytes.out),
         }
     }
 }
@@ -624,6 +1047,13 @@ impl EstimatedProblem for MatmulRoutineProblem {
 /// routines read.
 pub const MATMUL_PACKED_UNREAD: Decline = Decline::Unserved {
     why: "this routine reads float operands; a packed one runs on the packed routines",
+};
+
+/// What a launch declines for a packed stack under [`OuterScaleSpread::PerSlabRow`] scales whose
+/// values are decoded in an 8-bit element, which holds no product with them.
+pub const MATMUL_SLAB_ROW_SCALES_IN_8_BITS: Decline = Decline::Unserved {
+    why: "a packed stack's outer scales of each slab's rows are multiplied into its values as \
+          they are read, which an 8-bit element holds no product with",
 };
 
 /// What a routine whose planes cut the rows declines: grouped rows, which no level cuts.
@@ -649,6 +1079,18 @@ pub const MATMUL_GROUPED_ROWS_OVER_TILED_LHS: Decline = Decline::Unserved {
     why: "grouped rows are read in rows, which an lhs stored in tiles is not",
 };
 
+/// What a launch declines whatever the device: gathered rows over an lhs whose rows are not
+/// contiguous, which a row read through a table is.
+pub const MATMUL_GATHERED_LHS_ROWS_NOT_CONTIGUOUS: Decline = Decline::Unserved {
+    why: "gathered rows are read a whole row at a time, which needs an lhs whose rows are contiguous",
+};
+
+/// What a launch declines whatever the device: gathered rows whose table is not one source row per
+/// row of each group.
+pub const MATMUL_SOURCE_ROWS_NOT_ONE_PER_GROUP_ROW: Decline = Decline::Unserved {
+    why: "the table of source rows holds one `u32` per row of each group, `[groups, max_rows]`",
+};
+
 /// What a launch declines whatever the device: grouped rows written anywhere but a buffer.
 pub const MATMUL_GROUPED_ROWS_BUFFER_ONLY: Decline = Decline::Unserved {
     why: "grouped rows are written into a buffer, which masks their end; a sink or an accumulating destination cannot",
@@ -667,6 +1109,33 @@ pub const MATMUL_INDEX_UNREAD_BY_TMA: Decline = Decline::Unserved {
     why: "a tensor map reads no table; an indexed input is staged by the cube's units",
 };
 
+/// What a routine reading a single matrix along `N` declines for a weight holding paired column
+/// roles (`ColumnRoles::Pairs`).
+pub const MATMUL_ROLES_UNSUPPORTED: Decline = Decline::Unserved {
+    why: "this routine reads a single column role; paired column roles run on the region-handoff routine",
+};
+
+/// What a last-arrival routine declines when no caller-owned scratch workspace is supplied.
+pub const MATMUL_WORKSPACE_REQUIRED: Decline = Decline::Unserved {
+    why: "the last-arrival routine requires a caller-owned MatmulWorkspace sized via MatmulWorkspace::bytes_for",
+};
+
+/// What a last-arrival routine declines when the supplied scratch workspace is too small for the
+/// launch's arrival slots or counters.
+pub const MATMUL_WORKSPACE_TOO_SMALL: Decline = Decline::Unserved {
+    why: "the supplied MatmulWorkspace is smaller than the launch requires",
+};
+
+/// What a last-arrival routine declines on devices lacking global `Atomic<u32>` add/load-store.
+pub const MATMUL_ATOMIC_U32_UNSUPPORTED: Decline = Decline::Unserved {
+    why: "the last-arrival routine requires global Atomic<u32> add and load-store support",
+};
+
+/// What a fixed-grid routine declines on empty (`0`-extent) products.
+pub const MATMUL_ZERO_EXTENT_UNSUPPORTED: Decline = Decline::Unserved {
+    why: "a fixed-grid last-arrival launch declines zero-extent products",
+};
+
 /// What a launch taking its block scales as words copied by the units declines: scales kept in
 /// tiles of their own ([`TileOrder::scales_in_tiles`]). The units bind the words from the rows a
 /// matrix in rows keeps them in; only the TMA engine lands the tiles whole.
@@ -683,6 +1152,14 @@ pub const MATMUL_ONE_ELEMENT_ROWS_UNMOVED_BY_TMA: Decline = Decline::Unserved {
           element wide; the cube's units move them",
 };
 
+/// What a launch whose stages the TMA engine would fill declines where the tile, handed the tensor
+/// map the launch would bind over a plain input, would move that input by another engine: the
+/// launch binds tensor maps only where the tile reads them as it lands them.
+pub const MATMUL_TILE_LANDS_NO_TMA_BOX: Decline = Decline::Unserved {
+    why: "the tile moves this input by another engine than the TMA engine through the tensor map \
+          the launch would bind over it",
+};
+
 /// What a launch over a packed input declines where its levels reach past the end of `K`: the
 /// input is bound a whole read wide along `K`, and no mask checks a vector line of its words.
 pub const MATMUL_PACKED_WALK_PAST_K: Decline = Decline::Unserved {
@@ -690,39 +1167,104 @@ pub const MATMUL_PACKED_WALK_PAST_K: Decline = Decline::Unserved {
           launch's levels reach past the end of k",
 };
 
-/// What the hypercube routines decline: a packed lhs. They read a packed rhs beside a float lhs;
-/// two packed inputs contract on the block-scaled instruction, whose operands only the cube
-/// staged routine binds, so a hypercube launch over them would fail to expand.
-pub const MATMUL_HYPERCUBE_PACKED_LHS: Decline = Decline::Unserved {
-    why: "the hypercube routines read a packed rhs beside a float lhs, and this lhs is packed",
-};
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::{MatmulBatching, MatmulShape, OperandKey};
+    use crate::kernels::{MatmulBatching, MatmulKey, OperandKey};
     use cubecl::ir::FloatKind;
     use cubecl::zspace::metadata::Metadata;
+    use cubek_std::layout::stored::Operand;
     use cubek_std::matmul_dimensions::{K, N};
+
+    /// Four rows of `lhs` against an NVFP4 rhs whose outer scales vary as `outer` says.
+    fn against_packed(lhs: ElemType, outer: OuterScaleSpread) -> MatmulRoutineProblem {
+        let scheme = cubek_std::layout::tile_order::nvfp4_row_scheme();
+        let packing = Packing {
+            operand: Operand::of_scheme(&scheme, K, [N, K]).expect("words along k"),
+            scheme,
+        };
+        let f32 = ElemType::Float(FloatKind::F32);
+        let (rows, columns, depth) = (4, 16, 64);
+        let problem = MatmulRoutineProblem::packed(
+            rows,
+            columns,
+            depth,
+            f32,
+            MatmulOperands {
+                lhs: None,
+                rhs: Some(packing),
+                out: None,
+            },
+        );
+        let rhs = StoredInput {
+            outer_spread: outer,
+            ..problem.inputs.rhs
+        };
+        MatmulRoutineProblem {
+            inputs: MatmulOperands {
+                rhs,
+                ..problem.inputs
+            },
+            ..problem
+        }
+        .with_lhs_in(lhs)
+    }
+
+    #[test]
+    fn scales_per_slab_row_go_into_the_values_whatever_the_microkernel_prefers() {
+        let problem = against_packed(
+            ElemType::Float(FloatKind::F32),
+            OuterScaleSpread::PerSlabRow,
+        );
+        let picked = problem.outer_scale(MatmulOperand::Rhs, OuterScale::Factored);
+        assert_eq!(picked, OuterScale::Kept);
+    }
+
+    #[test]
+    fn scales_per_slab_row_decoded_in_8_bits_decline() {
+        let problem = against_packed(
+            ElemType::Float(FloatKind::E4M3),
+            OuterScaleSpread::PerSlabRow,
+        );
+        assert_eq!(
+            problem.check_outer_scales(),
+            Err(MATMUL_SLAB_ROW_SCALES_IN_8_BITS)
+        );
+    }
+
+    #[test]
+    fn scales_per_row_decoded_in_8_bits_are_admitted() {
+        let problem = against_packed(ElemType::Float(FloatKind::E4M3), OuterScaleSpread::PerRow);
+        assert_eq!(problem.check_outer_scales(), Ok(()));
+    }
+
+    #[test]
+    fn scales_per_row_follow_the_microkernel() {
+        let problem = against_packed(ElemType::Float(FloatKind::F32), OuterScaleSpread::PerRow);
+        let picked = problem.outer_scale(MatmulOperand::Rhs, OuterScale::Factored);
+        assert_eq!(picked, OuterScale::Factored);
+    }
 
     /// The problem a key describes states the layout and alignments of the tensors that key was
     /// made from.
     #[test]
     fn a_key_states_the_layout_of_its_tensors() {
         let (m, k, n) = (128, 64, 48);
-        let shape = |rhs| MatmulShape {
-            m,
-            n,
-            k,
-            batch: 1,
-            elem: ElemType::Float(FloatKind::F16),
-            lhs: OperandKey::float(Some(K), MatmulBatching::Batched),
-            rhs: OperandKey::float(rhs, MatmulBatching::Shared),
+        let key = |rhs| {
+            MatmulKey::dense(
+                ElemType::Float(FloatKind::F16),
+                m,
+                n,
+                k,
+                1,
+                OperandKey::float(Some(K), MatmulBatching::Batched),
+                OperandKey::float(rhs, MatmulBatching::Shared),
+            )
         };
         let cases: [(Option<Dimension>, [usize; 2]); 3] =
             [(Some(K), [1, k]), (Some(N), [n, 1]), (None, [2, 2 * k])];
         for (dimension, strides) in cases {
-            let problem = MatmulRoutineProblem::from(&shape(dimension));
+            let problem = key(dimension).to_float_problem();
             assert_eq!(
                 problem.layouts.rhs,
                 MatmulLayout::new(&Metadata::new([k, n], strides), MatmulOperand::Rhs),
@@ -740,17 +1282,19 @@ mod tests {
     /// Only the rhs's count moves.
     #[test]
     fn a_shared_rhs_is_held_once() {
-        let shape = |batching| MatmulShape {
-            m: 16,
-            n: 48,
-            k: 64,
-            batch: 4,
-            elem: ElemType::Float(FloatKind::F16),
-            lhs: OperandKey::float(Some(K), MatmulBatching::Batched),
-            rhs: OperandKey::float(Some(N), batching),
+        let key = |batching| {
+            MatmulKey::dense(
+                ElemType::Float(FloatKind::F16),
+                16,
+                48,
+                64,
+                4,
+                OperandKey::float(Some(K), MatmulBatching::Batched),
+                OperandKey::float(Some(N), batching),
+            )
         };
-        let shared = MatmulRoutineProblem::from(&shape(MatmulBatching::Shared));
-        let batched = MatmulRoutineProblem::from(&shape(MatmulBatching::Batched));
+        let shared = key(MatmulBatching::Shared).to_float_problem();
+        let batched = key(MatmulBatching::Batched).to_float_problem();
         assert_eq!(shared.batches_held.rhs, 1);
         assert_eq!(batched.batches_held.rhs, 4);
         assert_eq!(
@@ -811,5 +1355,25 @@ mod tests {
             MatmulLayout::lines([K, N], [4096, 4096], [4096, 1]),
             Some((N, 4096))
         );
+    }
+
+    #[test]
+    fn sink_written_in_sets_output_element_and_sink_destination() {
+        use cubecl::std::tensor::TensorHandle;
+        use cubek_test_utils::client;
+
+        let client = client();
+        let f32 = ElemType::Float(FloatKind::F32);
+        let bf16 = ElemType::Float(FloatKind::BF16);
+        let lhs = PlainTensor::from_handle(TensorHandle::zeros(&client, vec![4, 8], f32));
+        let rhs = PlainTensor::from_handle(TensorHandle::zeros(&client, vec![8, 16], f32));
+        let layout = Geometry::row_major(&[4, 16]);
+
+        let problem = MatmulRoutineProblem::sink_written_in(&lhs, &rhs, &layout, bf16);
+
+        assert_eq!(problem.elements.out, bf16);
+        assert_eq!(problem.inputs.out, StoredInput::plain(bf16));
+        assert_eq!(problem.destination, MatmulDestination::Sink);
+        assert_eq!(problem.start_bytes.out, 0);
     }
 }

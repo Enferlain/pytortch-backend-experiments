@@ -1,44 +1,52 @@
-use super::CubeStagedConvCandidates;
+use super::CubeStagedConvBlueprint;
+use super::CubeStagedConvSettingsLister;
 use super::kernel::cube_staged_conv_kernel;
 use crate::kernels::tiled::{
-    ConvBinding, ConvDecline, ConvFlatten, ConvPartitioning, ConvProblem, ConvRoutine, ConvStaging,
-    ConvTiles, CubeStagedConvSettings, TileConvBlueprint,
+    ConvBinding, ConvDecline, ConvFlatten, ConvLaunch, ConvPartitioning, ConvPlacement,
+    ConvProblem, ConvRoutine, ConvStaging, ConvTiles, CubeStagedConvSettings,
 };
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubek_microkernel::matmul::cube::{
-    CubeStagedBox, CubeStagedDepth, CubeStagedMicrokernel, CubeStagedWalk,
+    CubeStagedBox, CubeStagedDepth, CubeStagedFill, CubeStagedMatmulMicrokernel,
+    CubeStagedNeighbours,
 };
-use cubek_microkernel::matmul::{MatmulOperand, MatmulOperands};
+use cubek_microkernel::matmul::{
+    MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulOutputWrite,
+};
 use cubek_std::Hardware;
-use cubek_std::microkernel::{KernelEstimate, Microkernel};
+use cubek_std::microkernel::{CubeStaging, KernelEstimate, Microkernel, StageLayout};
 use cubek_std::routine::{CubeResources, Grid, Routine};
 
 /// A cube owning a box of the output rows and channels, staging the box's window of the input and
-/// of the rhs once for its planes, which each own a tile of it.
+/// of the rhs once for its planes, which each own a tile of it: the rhs once per position across
+/// where it lies along the dimension across
+/// ([`ConvRoles::rhs_across`](crate::kernels::tiled::ConvRoles::rhs_across)).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CubeStagedConvRoutine;
 
 impl Routine for CubeStagedConvRoutine {
     type Problem = ConvProblem;
-    type Microkernel = CubeStagedMicrokernel;
+    type Microkernel = CubeStagedMatmulMicrokernel;
     type Settings = CubeStagedConvSettings;
-    type Blueprint = TileConvBlueprint<CubeStagedMicrokernel>;
+    type Blueprint = CubeStagedConvBlueprint;
     type Partitioning = ConvPartitioning;
 
-    /// The device's own: [`CubeStagedConvCandidates`].
+    /// The device's own: [`CubeStagedConvSettingsLister`].
     fn settings(hw: &Hardware) -> Vec<CubeStagedConvSettings> {
-        CubeStagedConvCandidates::on(hw)
-            .map(|candidates| candidates.list())
+        CubeStagedConvSettingsLister::on(hw)
+            .map(|lister| lister.list())
             .unwrap_or_default()
     }
 
     /// Nothing of its microkernel's: the stage fill's own reads are the partitioning's.
     fn vectorize(
-        _microkernel: &CubeStagedMicrokernel,
+        _microkernel: &CubeStagedMatmulMicrokernel,
         partitioning: &ConvPartitioning,
         vectorization: &mut Vectorization<MatmulOperand>,
     ) {
-        partitioning.vectorize(vectorization);
+        for requirement in partitioning.fill_requirements() {
+            vectorization.require(requirement);
+        }
     }
 
     /// The cube's staging, which its partitioning places, staged through shared memory as its
@@ -49,18 +57,22 @@ impl Routine for CubeStagedConvRoutine {
         grid: &Grid,
         estimate: &mut KernelEstimate,
     ) {
-        estimate.staging = Some(
-            blueprint
-                .partitioning
-                .staging(&problem.elements, blueprint.microkernel.ring),
-        );
         let item = problem.work_item();
+        let microkernel = &blueprint.microkernel;
+        let partitioning = &blueprint.placement.partitioning;
+        let stage = partitioning.block().stage(&problem.roles());
+        estimate.staging = Some(CubeStaging {
+            slot_count: microkernel.estimated_ring(&item, &stage).slot_count as u32,
+            engine: microkernel.stage_engine(&item, &stage),
+            fill: microkernel.contraction_fill(&item, &stage),
+            ..partitioning.staging(&problem.elements, microkernel.pipelining())
+        });
         blueprint
             .microkernel
-            .count_shared(&item, blueprint.partitioning.boxes(), estimate);
+            .count_shared(&item, partitioning.boxes(), estimate);
         blueprint
             .microkernel
-            .plane
+            .plane()
             .estimate(&item, &(), grid.planes(), estimate);
     }
 
@@ -74,65 +86,92 @@ impl Routine for CubeStagedConvRoutine {
         if problem.flatten != settings.flatten {
             return Err(ConvDecline::FlattenElsewhere.into());
         }
+        if problem.flatten == ConvFlatten::Flattened && !problem.flattenable() {
+            return Err(ConvDecline::Unflattenable.into());
+        }
+        if problem.roles().grouping.is_depthwise() {
+            return Err(ConvDecline::Depthwise.into());
+        }
+        if settings.across.get() > 1 && problem.roles().free.across.is_none() {
+            return Err(ConvDecline::NothingAcross.into());
+        }
+        if matches!(
+            settings.microkernel.stage_layout,
+            StageLayout::Strided | StageLayout::PaddedRows
+        ) {
+            return Err(ConvDecline::StageNotInTiles.into());
+        }
         let plane = settings.plane(hw, problem)?;
         let tiles = ConvTiles::new(problem, &plane, settings);
         let partitioning = ConvPartitioning::cube_staged(hw, problem, &tiles);
         let roles = problem.roles();
-        let mut microkernel = CubeStagedMicrokernel::new(
-            &settings.microkernel,
+        // The stages in flight are the partitioning's to settle, within what the settings ask.
+        let pipelined = settings
+            .microkernel
+            .pipelined(partitioning.pipelining(settings.microkernel.pipelining));
+        let microkernel = CubeStagedMatmulMicrokernel::new(
+            &pipelined,
             plane,
             CubeStagedDepth::Steps,
             MatmulOperands::AS_BOUND,
-        );
-        // A cmma fragment's store is only correct through scratch here, so its output bounces.
-        let bounces = microkernel.bounces_masked_output();
-        let staging = match bounces {
-            true => ConvStaging::Bounced,
-            false => ConvStaging::Staged,
+        )
+        .with_fill(CubeStagedFill::on(hw));
+        let item = problem.work_item();
+        // A fragment that bounces its cells writes them under the mask, whatever the layout.
+        let output_write = match microkernel.bounces_masked_output() {
+            true => MatmulOutputWrite::Masked,
+            false => microkernel.output_write(item.layouts.out),
+        };
+        let staging = match output_write {
+            MatmulOutputWrite::Masked => ConvStaging::Masked,
+            MatmulOutputWrite::Direct => ConvStaging::Staged,
         };
         let placed = CubeStagedBox {
-            stage: partitioning.block().stage(roles.dimensions()),
-            contracting_planes: settings.planes() * plane.instruction.planes(),
-            masks_output: bounces,
+            stage: partitioning.block().stage(&roles),
+            contracting_planes: settings.planes() * plane.instruction().planes(),
+            output_write,
             storage: Some(partitioning.storage()),
+            neighbours: CubeStagedNeighbours::NONE,
         };
-        microkernel.ring = partitioning.ring(settings.microkernel.ring);
-        let item = problem.work_item();
         let resolved = microkernel.resolve_in(hw, &item, item.packings(), &placed)?;
         let mut vectorization = Vectorization::new();
         Self::vectorize(&resolved.microkernel, &partitioning, &mut vectorization);
         let cube = CubeResources {
             plane_width: resolved.plane_width,
-            shared_memory: resolved.shared_memory,
+            shared_memory: resolved.shared_memory_bytes,
         };
-        TileConvBlueprint::new(
+        let (placement, grid) = ConvPlacement::new(
             hw,
             problem,
-            resolved.microkernel,
+            &roles,
             partitioning,
             vectorization,
             staging,
             cube,
-        )
+        )?;
+        let blueprint = CubeStagedConvBlueprint {
+            microkernel: resolved.microkernel,
+            placement,
+            walk: resolved.walk,
+        };
+        Ok((blueprint, grid))
     }
 }
 
-impl ConvRoutine<CubeStagedMicrokernel> for CubeStagedConvRoutine {
+impl ConvRoutine for CubeStagedConvRoutine {
     fn flatten(settings: &CubeStagedConvSettings) -> ConvFlatten {
         settings.flatten
     }
 
+    fn placement(blueprint: &CubeStagedConvBlueprint) -> &ConvPlacement {
+        &blueprint.placement
+    }
+
     /// Every cube staging for its planes, which read the stage.
-    fn dispatch(
-        &self,
-        problem: &ConvProblem,
-        binding: ConvBinding,
-        blueprint: TileConvBlueprint<CubeStagedMicrokernel>,
-    ) {
-        let walk = CubeStagedWalk {
-            contracted: problem.roles().dimensions().k,
-            ..blueprint.microkernel.walk()
-        };
+    fn dispatch(launch: ConvLaunch<CubeStagedConvBlueprint>) {
+        let (binding, blueprint) = launch.into_parts();
+        let walk = blueprint.walk;
+        let placement = &blueprint.placement;
         let ConvBinding {
             launcher,
             input,
@@ -153,9 +192,9 @@ impl ConvRoutine<CubeStagedMicrokernel> for CubeStagedConvRoutine {
                 bias.into(),
                 launcher.partitioning_arg(),
                 walk,
-                blueprint.partitioning.storage(),
-                problem.roles().bias_dimensions(),
-                problem.kernel_elements(),
+                placement.partitioning.storage(),
+                placement.bias.clone(),
+                placement.elements,
             );
         }
     }

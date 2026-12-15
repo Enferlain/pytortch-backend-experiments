@@ -7,7 +7,7 @@ use cubecl::tile::space::{ComputeScope, UnitCube};
 use cubecl::tile::{Partitioning, Semiring, TileTensor};
 use cubecl::{self as cubecl, cube};
 use cubek_microkernel::matmul::unit::{
-    UnitRegistersMicrokernel, UnitRegistersMicrokernelSettings, unit_registers_microkernel,
+    UnitRegistersMatmulMicrokernel, UnitRegistersMatmulMicrokernelSettings,
 };
 use cubek_std::Hardware;
 use cubek_std::matmul_dimensions::{M, N};
@@ -22,7 +22,7 @@ use crate::launch::Lines;
 /// its operands `widths` values a line.
 #[derive(Debug, Clone)]
 pub struct UnitRegistersLaunch {
-    pub microkernel: UnitRegistersMicrokernel,
+    pub microkernel: UnitRegistersMatmulMicrokernel,
     pub elements: MatmulElements,
     widths: MatmulOperands<usize>,
     one_cube: OneCube,
@@ -35,20 +35,22 @@ impl UnitRegistersLaunch {
     pub fn new(
         hw: &Hardware,
         elements: MatmulElements,
-        settings: &UnitRegistersMicrokernelSettings,
+        settings: &UnitRegistersMatmulMicrokernelSettings,
         lines: Lines,
         steps: usize,
     ) -> Result<Self, Decline> {
-        let microkernel = UnitRegistersMicrokernel::best(hw, &elements.work_item(), settings)?;
+        let microkernel =
+            UnitRegistersMatmulMicrokernel::best(hw, &elements.work_item(), settings)?;
         let mut vectorization = Vectorization::new();
         microkernel.vectorize(&(), &mut vectorization);
         let levels = microkernel
-            .tiling()
+            .statement()
+            .tiling
             .launch_units(
                 &[M, N],
                 UnitCube {
-                    plane_width: 1,
-                    planes: 1,
+                    plane_unit_count: 1,
+                    plane_count: 1,
                 },
             )
             .build();
@@ -78,9 +80,9 @@ impl MatmulLaunch for UnitRegistersLaunch {
         out: TensorArg,
     ) -> Result<(), Decline> {
         let launcher = self.one_cube.launcher(client, 1)?;
-        let [lhs, rhs, out] = self
-            .elements
-            .bound([lhs, rhs, out], self.rhs_layout(), self.widths);
+        let [lhs, rhs, out] =
+            self.elements
+                .bound(&launcher, [lhs, rhs, out], self.rhs_layout(), self.widths);
         // SAFETY: every operand is bound through the launcher at the problem's own extents, and
         // the kernel indexes no buffer but through its tiles; it holds no shared memory.
         unsafe {
@@ -111,7 +113,7 @@ fn unit_registers_kernel<EA: Numeric, E: Numeric>(
     rhs: &TileTensor<'_>,
     out: &mut TileTensor<'_>,
     partitioning: Partitioning,
-    #[comptime] microkernel: UnitRegistersMicrokernel,
+    #[comptime] microkernel: UnitRegistersMatmulMicrokernel,
     #[define(EA, E)] _elements: [ElemType; 2],
 ) {
     let a = lhs.tile(&partitioning);
@@ -127,7 +129,7 @@ fn unit_registers_kernel<EA: Numeric, E: Numeric>(
         );
         sum.zero();
         for step in unit.walk_within(&b) {
-            unit_registers_microkernel(&step, &sum, &a, &b);
+            microkernel.runtime().matmul(&step, &sum, &a, &b);
         }
         sum.drained_into(&c);
     }

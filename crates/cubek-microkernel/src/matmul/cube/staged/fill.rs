@@ -1,62 +1,34 @@
-use crate::matmul::cube::{CubeStagedMicrokernel, MatmulCubeSpace};
-use crate::matmul::plane::{PlaneFragmentKStatement, PlaneFragmentMicrokernel};
+use crate::matmul::cube::{CubeStagedMatmulMicrokernel, MatmulCubeSpace};
+use crate::matmul::plane::{PlaneFragmentKStatement, PlaneFragmentMatmulMicrokernel};
 use crate::matmul::{
-    MatmulBlocks, MatmulBuffers, MatmulLayout, MatmulOperand, MatmulStage, MatmulWorkItem,
+    MatmulBlocks, MatmulBuffers, MatmulLayout, MatmulMicrokernel, MatmulOperand, MatmulStage,
+    MatmulWorkItem,
 };
 use core::num::NonZeroUsize;
-use cubecl::tile::launch::{Decline, Delivery, VectorRequirement, Vectorization};
+use cubecl::ir::{ElemType, UIntKind};
+use cubecl::tile::launch::{
+    CopyEngine, Decline, MemoryKind, MoveDestination, MoveFill, MoveSource, VectorRequirement,
+};
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Dimension, Scratch, Space, StageStorage};
-use cubek_std::TMA_ALIGNMENT_BYTES;
 use cubek_std::launch::tma::swizzle_span_bytes;
-use cubek_std::matmul_dimensions::{K, KB, KI, M, N};
-use cubek_std::microkernel::StageRing;
+use cubek_std::layout::ColumnRoles;
+use cubek_std::matmul_dimensions::{K, KB, KI, M, N, S};
+use cubek_std::{Hardware, TMA_ALIGNMENT_BYTES};
 
-/// Who fills the cube microkernel's stages: the cube's units, the copy engine their lines are
-/// handed to, or the TMA engine, and how many of the cube's planes do nothing but fill them. The
-/// routine's structure, never a setting: each routine fills one way and refuses a problem it
-/// cannot fill so.
+/// How the cube microkernel's stages are filled: the engine the tile's Lowering moves an operand
+/// copied as stored with, and how many of the cube's planes do nothing but fill them. Never a
+/// setting: the engine follows from the device and the operands
+/// ([`Hardware::stage_engine`]), the TMA engine where the routine binds the operands as tensor
+/// maps, and filling planes are a routine's structure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeStagedFill {
-    pub delivery: CubeStagedDelivery,
+    /// The engine that moves an operand whose fill copies it as stored. An operand the fill
+    /// converts or decodes is moved by the units, whatever this says ([`engine_of`](Self::engine_of)).
+    pub engine: CopyEngine,
     /// Planes of the cube set aside to fill its stages, beside the ones that contract, the two
     /// meeting only on each slot's barriers.
     pub filling_planes: usize,
-}
-
-/// Who moves a cube microkernel's stage out of global memory.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CubeStagedDelivery {
-    /// The cube's units copy each stage, every unit its share of its lines.
-    Copy,
-    /// The cube's units hand each line of their share to the copy engine (`cp.async`) instead of
-    /// loading and storing it: the lines land on the slot's barrier after the fill returns, never
-    /// passing through a register.
-    AsyncCopy,
-    /// One descriptor a stage an operand, the copy running on the TMA engine while the units
-    /// contract: the kernel's operands are tensor maps, read one element wide.
-    Tma,
-}
-
-impl CubeStagedDelivery {
-    /// The delivery the launch states on the operands it binds, which is how the tile DSL's stage
-    /// fill learns whether the units load a line or hand it to the engine. A descriptor's stages
-    /// are filled from tensor maps and never from the bound operands, which state the loads.
-    pub fn bound(self) -> Delivery {
-        match self {
-            Self::Copy | Self::Tma => Delivery::SyncPerUnit,
-            Self::AsyncCopy => Delivery::AsyncPerUnit,
-        }
-    }
-
-    /// The delivery that fills the stages, which a stage is arranged for as its instruction
-    /// reads it: the units' own loads, the copy engine, or the TMA engine.
-    pub fn fills(self) -> Delivery {
-        match self {
-            Self::Copy => Delivery::SyncPerUnit,
-            Self::AsyncCopy => Delivery::AsyncPerUnit,
-            Self::Tma => Delivery::Tma,
-        }
-    }
 }
 
 /// Why the TMA engine cannot fill a cube microkernel's stages.
@@ -98,6 +70,11 @@ pub enum CubeStagedTmaDecline {
     /// of them: the engine lands values as they lie beside the words of scales a stage keeps,
     /// and keeps no scale alone (the tile DSL's tensor map rides words of scales only).
     ScalesReadAlone(MatmulOperand),
+    /// The weight's columns are laid in several roles and a stage reads them as no box lands
+    /// them: a stage of every role that is not whole strips of the tile the weight is stored in,
+    /// or reads other roles than those it is laid in; or a stage of one role's columns straddling
+    /// two roles, its columns not dividing a role's.
+    RolesApart,
 }
 
 /// Why a cube microkernel cannot set planes aside to only fill its stages.
@@ -109,7 +86,10 @@ pub enum CubeStagedFillingDecline {
     /// One stage in flight: its fill is the last event before its read, with nothing to run
     /// ahead of.
     OneStage,
-    /// The fragments bounce through a scratch, whose cube barriers the filling planes never reach.
+    /// The fragments can bounce through a scratch, whose cube barriers the filling planes never
+    /// reach: refused wherever the instruction bounces its cells, whether or not this problem's
+    /// output makes them bounce, so a tuned choice does not hinge on the exact `m` or the output's
+    /// layout.
     Bounces,
     /// The planes split `K` and merge in shared memory behind a cube barrier, which the filling
     /// planes never reach.
@@ -119,18 +99,21 @@ pub enum CubeStagedFillingDecline {
 impl CubeStagedTmaDecline {
     /// Why the TMA engine cannot deliver the stages `microkernel` walks through the space
     /// `cube_space` of `item`'s product, over buffers as `buffers` states them, its stages held as
-    /// its instruction reads a landed one (`PlaneFragmentMicrokernel::landed_stage_storage`);
-    /// `None` where it can. Whether the device has the engine, and whether it fills the ring, are
-    /// the delivery's own questions ([`Delivery::runs_on`], [`Delivery::holds`]).
+    /// its instruction reads a landed one (`PlaneFragmentMatmulMicrokernel::landed_stage_storage`);
+    /// `None` where it can. The weight's columns, `columns` of them, every role's, are laid in
+    /// `laid`. Whether the device has the engine is the engine's own question
+    /// ([`CopyEngine::runs_on`]).
     pub fn new(
         item: &MatmulWorkItem,
         buffers: &MatmulBuffers,
         cube_space: &MatmulCubeSpace,
-        microkernel: &CubeStagedMicrokernel,
+        microkernel: &CubeStagedMatmulMicrokernel,
+        (laid, columns): (ColumnRoles, usize),
     ) -> Option<Self> {
         let stage = &microkernel.stage(cube_space);
-        let storage = &microkernel.plane.landed_stage_storage(stage);
-        let microkernel = &microkernel.plane;
+        let plane = microkernel.plane();
+        let storage = &plane.landed_stage_storage(stage);
+        let orders = plane.statement().orders;
         // Bits rather than bytes: an `e2m1` value is half of one.
         let bits = |operand: MatmulOperand| item.elements.get(operand).size_bits().max(1);
         // A stage of whole stored tiles along its rows, bound rows first, `K` along them, at most
@@ -138,7 +121,7 @@ impl CubeStagedTmaDecline {
         // tiles lands row by row, a box's inner row a stage row padded to the swizzle's span. A
         // stage shallower than a tile lands part of each tile's run, which never straddles two.
         let lands_tiles = |operand: MatmulOperand| {
-            let space = stage.operand_space(operand, microkernel.orders);
+            let space = stage.operand_space(operand, orders);
             buffers.stored_tiles.get(operand).is_some_and(|tile| {
                 space.dimension_at(1) == K
                     && space.extent_at(0).is_multiple_of(tile.rows)
@@ -155,9 +138,9 @@ impl CubeStagedTmaDecline {
         };
         let staged = MatmulOperand::INPUTS;
         // Each operand's stage lands one cell the descriptor moves a line, as
-        // `CubeStagedFill::vectorize` binds it.
+        // `CubeStagedFill::vector_requirements` binds it.
         let landed = |operand: MatmulOperand| {
-            let space = stage.operand_space(operand, microkernel.orders);
+            let space = stage.operand_space(operand, orders);
             let element = item.elements.get(operand);
             // A value under a byte moves in the word it is packed in, which is what a packed
             // operand's descriptor is built over.
@@ -169,36 +152,57 @@ impl CubeStagedTmaDecline {
                 .tma_swizzle(&space, cell, element.size_bits())
                 .is_ok()
         };
+        // A box lands every role the weight is laid in, of whole strips of its stored tile, role
+        // after role; or one role's columns, from inside the role they lie in.
+        let stage_columns = stage.extent(stage.dimensions().n);
+        let roles_apart = match cube_space.roles() {
+            1 => laid.role_width(columns).is_none_or(|role| {
+                laid != ColumnRoles::Single && !role.is_multiple_of(stage_columns)
+            }),
+            held => {
+                laid.count() != held
+                    || !buffers
+                        .stored_tiles
+                        .rhs
+                        .is_some_and(|tile| stage_columns.is_multiple_of(tile.rows))
+            }
+        };
         if cube_space.batched {
-            Some(Self::Batched)
-        } else if let Some(blocks) = &item.blocks {
-            Self::of_blocks(item, blocks, buffers, stage, storage, microkernel)
-        } else if item.layouts.rhs == MatmulLayout::Strided {
-            Some(Self::StridedWeight)
-        } else if let Some(operand) = staged
+            return Some(Self::Batched);
+        }
+        if roles_apart {
+            return Some(Self::RolesApart);
+        }
+        if let Some(blocks) = &item.blocks {
+            return Self::of_blocks(item, blocks, buffers, stage, storage, plane);
+        }
+        if item.layouts.rhs == MatmulLayout::Strided {
+            return Some(Self::StridedWeight);
+        }
+        if let Some(operand) = staged
             .into_iter()
             .find(|&operand| Self::stored_in_tiles(item, buffers, operand) && !lands_tiles(operand))
         {
-            Some(Self::StoredInTiles(operand))
-        } else if let Some(operand) = staged.into_iter().find(|&operand| !rows_aligned(operand)) {
-            Some(Self::Misaligned(operand))
-        } else if let Some(operand) = staged.into_iter().find(|&operand| {
+            return Some(Self::StoredInTiles(operand));
+        }
+        if let Some(operand) = staged.into_iter().find(|&operand| !rows_aligned(operand)) {
+            return Some(Self::Misaligned(operand));
+        }
+        if let Some(operand) = staged.into_iter().find(|&operand| {
             !buffers
                 .start_bytes
                 .get(operand)
                 .is_multiple_of(TMA_ALIGNMENT_BYTES as u64)
         }) {
-            Some(Self::UnalignedStart(operand))
-        } else if let Some(operand) = staged.into_iter().find(|&operand| !landed(operand)) {
-            Some(Self::Unlanded(operand))
-        } else if Delivery::Tma
+            return Some(Self::UnalignedStart(operand));
+        }
+        if let Some(operand) = staged.into_iter().find(|&operand| !landed(operand)) {
+            return Some(Self::Unlanded(operand));
+        }
+        CopyEngine::Tma
             .moves(&stage.space().subspace(&[M, N, K]))
             .is_err()
-        {
-            Some(Self::BoxPastDescriptor)
-        } else {
-            None
-        }
+            .then_some(Self::BoxPastDescriptor)
     }
 }
 
@@ -218,17 +222,25 @@ impl CubeStagedTmaDecline {
         buffers: &MatmulBuffers,
         stage: &MatmulStage,
         storage: &StageStorage,
-        microkernel: &PlaneFragmentMicrokernel,
+        microkernel: &PlaneFragmentMatmulMicrokernel,
     ) -> Option<Self> {
         let dimensions = stage.dimensions();
+        let orders = microkernel.statement().orders;
         let rows_of = |operand: MatmulOperand| -> Dimension {
             match operand {
                 MatmulOperand::Lhs => dimensions.m,
                 _ => dimensions.n,
             }
         };
+        // The rhs's roles, where the stage holds several, land before its rows: one box of whole
+        // strips holds every role of them.
         let landed = |operand: MatmulOperand| {
-            stage.landed_space(operand, microkernel.orders, &[rows_of(operand), KB, KI])
+            let roles = (stage.roles_of(operand) > 1).then_some(S);
+            let dimensions: Vec<_> = roles
+                .into_iter()
+                .chain([rows_of(operand), KB, KI])
+                .collect();
+            stage.landed_space(operand, orders, &dimensions)
         };
         let (lhs, rhs) = (landed(MatmulOperand::Lhs), landed(MatmulOperand::Rhs));
         let bits = |operand: MatmulOperand| item.elements.get(operand).size_bits();
@@ -283,53 +295,57 @@ impl CubeStagedTmaDecline {
                 .admits(TMA_ALIGNMENT_BYTES * 8 / bits(MatmulOperand::Lhs)),
         };
         let inputs = [(MatmulOperand::Lhs, &lhs), (MatmulOperand::Rhs, &rhs)];
-        if microkernel.k_stated != PlaneFragmentKStatement::Blocks {
-            Some(Self::Decoded)
-        } else if blocks.packings.rhs.is_none() || !lands_tiles(MatmulOperand::Rhs, &rhs) {
-            Some(Self::StoredInTiles(MatmulOperand::Rhs))
-        } else if lhs_in_tiles
-            && (blocks.packings.lhs.is_none() || !lands_tiles(MatmulOperand::Lhs, &lhs))
+        if microkernel.k_stated() != PlaneFragmentKStatement::Blocks {
+            return Some(Self::Decoded);
+        }
+        if blocks.packings.rhs.is_none() || !lands_tiles(MatmulOperand::Rhs, &rhs) {
+            return Some(Self::StoredInTiles(MatmulOperand::Rhs));
+        }
+        if lhs_in_tiles && (blocks.packings.lhs.is_none() || !lands_tiles(MatmulOperand::Lhs, &lhs))
         {
-            Some(Self::StoredInTiles(MatmulOperand::Lhs))
-        } else if !lhs_in_tiles && !lhs_rows_aligned {
-            Some(Self::Misaligned(MatmulOperand::Lhs))
-        } else if let Some(operand) = MatmulOperand::INPUTS.into_iter().find(|&operand| {
+            return Some(Self::StoredInTiles(MatmulOperand::Lhs));
+        }
+        if !lhs_in_tiles && !lhs_rows_aligned {
+            return Some(Self::Misaligned(MatmulOperand::Lhs));
+        }
+        if let Some(operand) = MatmulOperand::INPUTS.into_iter().find(|&operand| {
             !buffers
                 .start_bytes
                 .get(operand)
                 .is_multiple_of(TMA_ALIGNMENT_BYTES as u64)
         }) {
-            Some(Self::UnalignedStart(operand))
-        } else if let Some((operand, _)) = inputs
+            return Some(Self::UnalignedStart(operand));
+        }
+        if let Some((operand, _)) = inputs
             .into_iter()
             .find(|(operand, space)| swizzle(*operand, space).is_err())
         {
-            Some(Self::Unlanded(operand))
-        } else if let Some((operand, _)) = inputs
+            return Some(Self::Unlanded(operand));
+        }
+        if let Some((operand, _)) = inputs
             .into_iter()
             .find(|(operand, space)| pads_tile_rows(*operand, space))
         {
-            Some(Self::TileRowsUnderSwizzle(operand))
-        } else if let Some(operand) = MatmulOperand::INPUTS
+            return Some(Self::TileRowsUnderSwizzle(operand));
+        }
+        if let Some(operand) = MatmulOperand::INPUTS
             .into_iter()
             .find(|&operand| scales_deeper_than_a_tile(operand))
         {
-            Some(Self::ScalesDeeperThanATile(operand))
-        } else if let Some(operand) = MatmulOperand::INPUTS.into_iter().find(|&operand| {
+            return Some(Self::ScalesDeeperThanATile(operand));
+        }
+        if let Some(operand) = MatmulOperand::INPUTS.into_iter().find(|&operand| {
             blocks
                 .packings
                 .get(operand)
                 .is_some_and(|packing| packing.reads_scales_alone())
         }) {
-            Some(Self::ScalesReadAlone(operand))
-        } else if [&lhs, &rhs]
-            .into_iter()
-            .any(|space| Delivery::Tma.moves(space).is_err())
-        {
-            Some(Self::BoxPastDescriptor)
-        } else {
-            None
+            return Some(Self::ScalesReadAlone(operand));
         }
+        [&lhs, &rhs]
+            .into_iter()
+            .any(|space| CopyEngine::Tma.moves(space).is_err())
+            .then_some(Self::BoxPastDescriptor)
     }
 
     /// Whether `item`'s `operand` is stored in tiles rather than rows, over buffers as `buffers`
@@ -352,45 +368,89 @@ impl CubeStagedTmaDecline {
 }
 
 impl CubeStagedFillingDecline {
-    /// Why a stage `delivery` fills through `ring`, its fragments draining
-    /// through `scratch` and its planes split `planes_along_k` ways along `K`, keeps every plane
+    /// Why a stage `engine` fills, `pipelining` of them in flight, its fragments able to bounce
+    /// through `window` and its planes split `planes_along_k` ways along `K`, keeps every plane
     /// contracting; `None` where planes may be set aside to fill it. The barriers the two sets
-    /// meet on are the TMA engine's, which a TMA delivery already asked of the device.
-    pub fn new(
-        delivery: CubeStagedDelivery,
-        ring: &StageRing,
-        scratch: Scratch,
+    /// meet on are the TMA engine's, which a TMA fill already asked of the device.
+    pub(crate) fn new(
+        engine: CopyEngine,
+        pipelining: Pipelining,
+        window: Scratch,
         planes_along_k: NonZeroUsize,
     ) -> Option<Self> {
-        if delivery != CubeStagedDelivery::Tma {
-            Some(Self::CopiedByUnits)
-        } else if ring.stages_in_flight.get() < 2 {
-            Some(Self::OneStage)
-        } else if scratch != Scratch::None {
-            Some(Self::Bounces)
-        } else if planes_along_k.get() > 1 {
-            Some(Self::SplitAlongK)
-        } else {
-            None
+        if engine != CopyEngine::Tma {
+            return Some(Self::CopiedByUnits);
         }
+        if pipelining.stage_count() < 2 {
+            return Some(Self::OneStage);
+        }
+        if window != Scratch::None {
+            return Some(Self::Bounces);
+        }
+        (planes_along_k.get() > 1).then_some(Self::SplitAlongK)
     }
 }
 
 impl CubeStagedFill {
-    /// Every unit copies its share of each stage, and every plane contracts.
+    /// Every operand moved by the engine the tile chooses for it on a device with no copy
+    /// engine, the units, and every plane contracting: what a microkernel holds until its routine
+    /// places it on a device ([`on`](Self::on)).
     pub const BY_UNITS: Self = Self {
-        delivery: CubeStagedDelivery::Copy,
+        engine: CopyEngine::Units,
         filling_planes: 0,
     };
 
-    /// What its delivery asks of the operands' widths: a descriptor moves whole elements, so a
-    /// TMA-filled stage reads both operands one element wide.
-    pub fn vectorize(&self, vectorization: &mut Vectorization<MatmulOperand>) {
-        if self.delivery == CubeStagedDelivery::Tma {
-            for operand in MatmulOperand::INPUTS {
-                vectorization.require(VectorRequirement::Elementwise { operand });
-            }
+    /// The fill of a stage the TMA engine lands, every plane contracting.
+    pub const BY_TMA: Self = Self {
+        engine: CopyEngine::Tma,
+        filling_planes: 0,
+    };
+
+    /// The fill the tile's Lowering makes on `hw` of a stage bound as buffers, every plane
+    /// contracting: the copy engine where the device has it and moves the widest line the device
+    /// reads whole, an operand copied as stored moved memory to memory; the units otherwise
+    /// ([`Hardware::stage_engine`]). Asked before the operands' widths are settled: a narrower
+    /// binding the copy engine cannot move whole the tile moves by the units.
+    pub fn on(hw: &Hardware) -> Self {
+        let line_bits = hw.properties.io_width() as usize;
+        let source = MoveSource {
+            memory: MemoryKind::Global,
+            fill: MoveFill::AsStored,
+            line_bits,
+            edge: None,
+            lies_in_order: true,
+            tensor_map: None,
+        };
+        // Copied as stored, the element is the words the lines carry.
+        let destination = MoveDestination {
+            memory: MemoryKind::Shared,
+            space: Space::new(&[]),
+            line_bits,
+            element: ElemType::UInt(UIntKind::U32),
+        };
+        Self {
+            engine: hw.stage_engine(&source, &destination),
+            filling_planes: 0,
         }
+    }
+
+    /// The engine that moves an operand whose fill does `fill` to it: this fill's engine for a
+    /// copy, the units for a conversion or a decode, which only a unit's registers can make.
+    pub fn engine_of(&self, fill: MoveFill) -> CopyEngine {
+        match fill {
+            MoveFill::AsStored => self.engine,
+            MoveFill::Converted | MoveFill::Decoded { .. } => CopyEngine::Units,
+        }
+    }
+
+    /// What its engine asks of the operands' widths: a descriptor moves whole elements, so a
+    /// TMA-filled stage reads both operands one element wide.
+    pub fn vector_requirements(&self) -> impl Iterator<Item = VectorRequirement<MatmulOperand>> {
+        let landed = (self.engine == CopyEngine::Tma).then_some(MatmulOperand::INPUTS);
+        landed
+            .into_iter()
+            .flatten()
+            .map(|operand| VectorRequirement::Elementwise { operand })
     }
 }
 
@@ -403,32 +463,91 @@ impl From<CubeStagedTmaDecline> for Decline {
             CubeStagedTmaDecline::StridedWeight => {
                 "the rhs is contiguous along neither dimension, and a descriptor's innermost stride is one element"
             }
-            CubeStagedTmaDecline::StoredInTiles(_) => {
-                "an operand is stored in tiles a descriptor cannot land a stage of row by row"
-            }
-            CubeStagedTmaDecline::Misaligned(_) => {
-                "an operand's rows are not whole 16-byte lines contiguous along their own dimension"
-            }
-            CubeStagedTmaDecline::UnalignedStart(_) => {
-                "an operand's view starts at an address a descriptor cannot encode"
-            }
-            CubeStagedTmaDecline::Unlanded(_) => {
-                "one box cannot land an operand's stage as its instruction reads it"
-            }
+            CubeStagedTmaDecline::StoredInTiles(operand) => match operand {
+                MatmulOperand::Lhs => {
+                    "the lhs is stored in tiles a descriptor cannot land a stage of row by row"
+                }
+                MatmulOperand::Rhs => {
+                    "the rhs is stored in tiles a descriptor cannot land a stage of row by row"
+                }
+                MatmulOperand::Out => {
+                    "the output is stored in tiles a descriptor cannot land a stage of row by row"
+                }
+            },
+            CubeStagedTmaDecline::Misaligned(operand) => match operand {
+                MatmulOperand::Lhs => {
+                    "the lhs's rows are not whole 16-byte lines contiguous along their own dimension"
+                }
+                MatmulOperand::Rhs => {
+                    "the rhs's rows are not whole 16-byte lines contiguous along their own dimension"
+                }
+                MatmulOperand::Out => {
+                    "the output's rows are not whole 16-byte lines contiguous along their own dimension"
+                }
+            },
+            CubeStagedTmaDecline::UnalignedStart(operand) => match operand {
+                MatmulOperand::Lhs => {
+                    "the lhs's view starts at an address a descriptor cannot encode"
+                }
+                MatmulOperand::Rhs => {
+                    "the rhs's view starts at an address a descriptor cannot encode"
+                }
+                MatmulOperand::Out => {
+                    "the output's view starts at an address a descriptor cannot encode"
+                }
+            },
+            CubeStagedTmaDecline::Unlanded(operand) => match operand {
+                MatmulOperand::Lhs => {
+                    "one box cannot land the lhs's stage as its instruction reads it"
+                }
+                MatmulOperand::Rhs => {
+                    "one box cannot land the rhs's stage as its instruction reads it"
+                }
+                MatmulOperand::Out => {
+                    "one box cannot land the output's stage as its instruction reads it"
+                }
+            },
             CubeStagedTmaDecline::BoxPastDescriptor => {
                 "a stage's edge is past what one descriptor's box holds"
             }
             CubeStagedTmaDecline::Decoded => {
                 "the stage holds a packed operand decoded, and the TMA engine lands words as stored"
             }
-            CubeStagedTmaDecline::TileRowsUnderSwizzle(_) => {
-                "a stage is deeper than one of an input's tiles whose rows are shorter than the stage's swizzle, which the engine pads"
-            }
-            CubeStagedTmaDecline::ScalesReadAlone(_) => {
-                "an input's block scales are read one at a time, and the engine lands values beside words of scales only"
-            }
-            CubeStagedTmaDecline::ScalesDeeperThanATile(_) => {
-                "a stage is deeper than one of an input's tiles, and its block scales lie in tiles a box lands one tile deep"
+            CubeStagedTmaDecline::TileRowsUnderSwizzle(operand) => match operand {
+                MatmulOperand::Lhs => {
+                    "a stage is deeper than one of the lhs's tiles whose rows are shorter than the stage's swizzle, which the engine pads"
+                }
+                MatmulOperand::Rhs => {
+                    "a stage is deeper than one of the rhs's tiles whose rows are shorter than the stage's swizzle, which the engine pads"
+                }
+                MatmulOperand::Out => {
+                    "a stage is deeper than one of the output's tiles whose rows are shorter than the stage's swizzle, which the engine pads"
+                }
+            },
+            CubeStagedTmaDecline::ScalesReadAlone(operand) => match operand {
+                MatmulOperand::Lhs => {
+                    "the lhs's block scales are read one at a time, and the engine lands values beside words of scales only"
+                }
+                MatmulOperand::Rhs => {
+                    "the rhs's block scales are read one at a time, and the engine lands values beside words of scales only"
+                }
+                MatmulOperand::Out => {
+                    "the output's block scales are read one at a time, and the engine lands values beside words of scales only"
+                }
+            },
+            CubeStagedTmaDecline::ScalesDeeperThanATile(operand) => match operand {
+                MatmulOperand::Lhs => {
+                    "a stage is deeper than one of the lhs's tiles, and its block scales lie in tiles a box lands one tile deep"
+                }
+                MatmulOperand::Rhs => {
+                    "a stage is deeper than one of the rhs's tiles, and its block scales lie in tiles a box lands one tile deep"
+                }
+                MatmulOperand::Out => {
+                    "a stage is deeper than one of the output's tiles, and its block scales lie in tiles a box lands one tile deep"
+                }
+            },
+            CubeStagedTmaDecline::RolesApart => {
+                "a stage reads the weight's roles apart from how they are laid: every role but not whole strips of its tile, or one role's columns straddling two"
             }
         };
         Decline::Unserved { why }
@@ -452,5 +571,42 @@ impl From<CubeStagedFillingDecline> for Decline {
             }
         };
         Decline::Unserved { why }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Planes are set aside to fill only a TMA fill of two stages or more, its fragments landing
+    /// whole and its planes contracting all of `K` each; every other fill names why not.
+    #[test]
+    fn planes_are_set_aside_only_beside_a_tma_fill_of_several_stages() {
+        let declined = |engine, pipelining, window, planes_along_k| {
+            CubeStagedFillingDecline::new(
+                engine,
+                pipelining,
+                window,
+                NonZeroUsize::new(planes_along_k).unwrap(),
+            )
+        };
+        let (tma, double) = (CopyEngine::Tma, Pipelining::DOUBLE);
+        assert_eq!(declined(tma, double, Scratch::None, 1), None);
+        assert_eq!(
+            declined(CopyEngine::AsyncCopy, double, Scratch::None, 1),
+            Some(CubeStagedFillingDecline::CopiedByUnits)
+        );
+        assert_eq!(
+            declined(tma, Pipelining::SINGLE, Scratch::None, 1),
+            Some(CubeStagedFillingDecline::OneStage)
+        );
+        assert_eq!(
+            declined(tma, double, Scratch::OneTile, 1),
+            Some(CubeStagedFillingDecline::Bounces)
+        );
+        assert_eq!(
+            declined(tma, double, Scratch::None, 2),
+            Some(CubeStagedFillingDecline::SplitAlongK)
+        );
     }
 }

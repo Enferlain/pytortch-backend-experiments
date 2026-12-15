@@ -15,15 +15,15 @@ use cubek_std::microkernel::Microkernel;
 use cubek_test_utils::{HostData, HostDataType, HostDataVec, ScopeChecker, TestInput, Written};
 use half::f16;
 
-pub(crate) const F16: ElemType = ElemType::Float(FloatKind::F16);
-pub(crate) const F32: ElemType = ElemType::Float(FloatKind::F32);
+pub const F16: ElemType = ElemType::Float(FloatKind::F16);
+pub const F32: ElemType = ElemType::Float(FloatKind::F32);
 
 /// The `ε` every case adds to the mean of squares.
-pub(crate) const EPSILON: f32 = 1e-6;
+pub const EPSILON: f32 = 1e-6;
 
 /// Which declines a routine may answer a case with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Declines {
+pub enum Declines {
     /// None: the family's floor, which a decline would leave with nothing to fall back on.
     Never,
     /// Its microkernel's own, where the device runs none at the case.
@@ -32,21 +32,21 @@ pub(crate) enum Declines {
 
 /// `rows` rows of `dim`, scaled by one weight row, or by a weight row for each row.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Rows {
-    rows: usize,
-    dim: usize,
-    weight: WeightRows,
+pub struct Rows {
+    pub rows: usize,
+    pub dim: usize,
+    pub weight: WeightRows,
 }
 
 /// How many rows the weight holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WeightRows {
+pub enum WeightRows {
     One,
     EachRow,
 }
 
 impl Rows {
-    const fn new(rows: usize, dim: usize) -> Self {
+    pub const fn new(rows: usize, dim: usize) -> Self {
         Self {
             rows,
             dim,
@@ -62,7 +62,7 @@ impl Rows {
     }
 
     /// Every case a routine is held to.
-    pub(crate) fn awkward() -> [Self; 9] {
+    pub fn awkward() -> [Self; 9] {
         [
             // Decode steps: the model's row, and a head norm's rows.
             Self::new(1, 2560),
@@ -83,13 +83,13 @@ impl Rows {
         ]
     }
 
-    fn input(&self) -> Vec<f32> {
+    pub fn input(&self) -> Vec<f32> {
         (0..self.rows * self.dim)
             .map(|i| Self::wobble(i, 1))
             .collect()
     }
 
-    fn weight(&self) -> Vec<f32> {
+    pub fn weight(&self) -> Vec<f32> {
         let rows = match self.weight {
             WeightRows::One => 1,
             WeightRows::EachRow => self.rows,
@@ -100,7 +100,7 @@ impl Rows {
     }
 
     /// The norm of the input's rows scaled by the weight, both as `element` holds them, in `f64`.
-    fn reference(&self, element: ElemType) -> HostData {
+    pub fn reference(&self, element: ElemType) -> HostData {
         let (input, weight) = (self.input(), self.weight());
         let rounded = |value: f32| match element {
             F16 => f16::from_f32(value).to_f32() as f64,
@@ -133,7 +133,7 @@ impl Rows {
 
 /// A routine at one of its settings, on one case, in one element.
 #[derive(Clone)]
-pub(crate) struct RmsNormCase<R: RmsNormRoutine<M>, M: Microkernel> {
+pub struct RmsNormCase<R: RmsNormRoutine<M>, M: Microkernel> {
     candidate: RmsNormRoutineCandidate<R>,
     element: ElemType,
     rows: Rows,
@@ -153,14 +153,14 @@ impl<R: RmsNormRoutine<M>, M: Microkernel> core::fmt::Debug for RmsNormCase<R, M
 }
 
 /// An RMS-norm routine against the reference, refusing only as `declines` allows.
-pub(crate) struct RmsNorm<R, M> {
+pub struct RmsNorm<R, M> {
     routine: R,
     declines: Declines,
     microkernel: core::marker::PhantomData<M>,
 }
 
 impl<R: RmsNormRoutine<M> + Copy, M: Microkernel> RmsNorm<R, M> {
-    pub(crate) fn new(routine: R, declines: Declines) -> Self {
+    pub fn new(routine: R, declines: Declines) -> Self {
         Self {
             routine,
             declines,
@@ -169,7 +169,7 @@ impl<R: RmsNormRoutine<M> + Copy, M: Microkernel> RmsNorm<R, M> {
     }
 
     /// Every setting the routine lists on the test device, in `f32` and `f16`, on every case.
-    pub(crate) fn every_case(&self) -> Vec<RmsNormCase<R, M>> {
+    pub fn every_case(&self) -> Vec<RmsNormCase<R, M>> {
         let hw = Hardware::from_client(&cubecl::test_device().client());
         RmsNormRoutineCandidate::list(self.routine, &hw)
             .into_iter()
@@ -188,12 +188,17 @@ impl<R: RmsNormRoutine<M> + Copy, M: Microkernel> RmsNorm<R, M> {
     }
 
     /// `values` uploaded as `element`, row-major in `shape`.
-    fn tensor(client: &Client, values: Vec<f32>, shape: Shape, element: ElemType) -> PlainTensor {
+    pub fn tensor(
+        client: &Client,
+        values: Vec<f32>,
+        shape: Shape,
+        element: ElemType,
+    ) -> PlainTensor {
         let handle = TestInput::builder(client.clone(), shape)
             .dtype(element)
             .custom(values)
             .generate_without_host_data();
-        PlainTensor::of_handle(handle)
+        PlainTensor::from_handle(handle)
     }
 }
 

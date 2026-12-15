@@ -16,7 +16,7 @@ use cubek_convolution::{ConvolutionArgs, ConvolutionInputs, Strategy, launch_ref
 use cubek_matmul::definition::{MatmulAvailabilityError, MatmulSetupError};
 use cubek_std::routine::ROUTINE_LISTS_NO_SETTING;
 use cubek_std::{Hardware, InputBinding};
-use cubek_test_utils::{HostData, HostDataType, ScopeChecker};
+use cubek_test_utils::{HostData, HostDataType, ScopeChecker, TestOutcome, ValidationResult};
 
 use crate::convolution::{
     ByStrategy, Conv, ConvCase, ConvRoutine, ConvTensors, Convolves, Declines, F16, F32, Pass,
@@ -141,7 +141,9 @@ impl Accepts {
     /// The refusals only a listed setting meets: a holder other than a plane, and a stage past
     /// the device's shared memory.
     fn listed_alone(error: &ConvSetupError) -> bool {
-        format!("{error:?}").contains(why(ConvDecline::WgmmaUnserved))
+        let message = format!("{error:?}");
+        message.contains(why(ConvDecline::WgmmaUnserved))
+            || message.contains(why(ConvDecline::Unflattenable))
             || matches!(
                 error,
                 ConvSetupError::Matmul(MatmulSetupError::Unavailable(
@@ -218,7 +220,7 @@ macro_rules! cube {
 }
 
 /// A module with a test for each row, `name: conv`, over the 2x2 grid of 16 row tiles with the
-/// output positions flattened into the rows.
+/// batch and the output positions flattened into one dimension.
 macro_rules! cube_flattened {
     ($table:ident, $pass:ident; $($name:ident: $conv:expr;)*) => {
         cases! {
@@ -246,6 +248,8 @@ mod cube {
         padded_channels: conv(2, (60, 32), [6, 7], [3, 3], SAME).stored(Storage::Padded);
         gapped: conv(2, (64, 32), [6, 7], [3, 3], SAME).stored(Storage::Gapped);
         offset: conv(2, (64, 32), [6, 7], [3, 3], SAME).stored(Storage::Offset);
+        channels_first_whole_boxes: conv(2, (64, 64), [4, 64], [3, 3], SAME).stored(Storage::ChannelsFirst);
+        gapped_whole_boxes: conv(2, (64, 64), [4, 64], [3, 3], SAME).stored(Storage::Gapped);
         conv_1d_overhanging: conv(2, (64, 32), [37], [3], SAME_1D);
         conv_1d_three_batches: conv(3, (64, 32), [37], [3], SAME_1D);
         conv_3d_stride_2: conv(2, (32, 32), [5, 6, 7], [3, 3, 3], STRIDE_2_3D);
@@ -269,12 +273,19 @@ mod cube {
         channels_first: conv(2, (64, 32), [6, 7], [3, 3], SAME).stored(Storage::ChannelsFirst);
         gapped: conv(2, (64, 32), [6, 7], [3, 3], SAME).stored(Storage::Gapped);
         offset: conv(2, (64, 32), [6, 7], [3, 3], SAME).stored(Storage::Offset);
+        channels_first_whole_boxes: conv(2, (64, 64), [4, 64], [3, 3], SAME).stored(Storage::ChannelsFirst);
+        gapped_whole_boxes: conv(2, (64, 64), [4, 64], [3, 3], SAME).stored(Storage::Gapped);
         conv_3d_asymmetric: conv(2, (32, 32), [7, 9, 7], [3, 3, 3], ASYMMETRIC_3D);
     }
 
     cases! {
-        planes_across_forward_flattened, Forward;
-        two: pinned(settings::F1X2_P1X2_T16.across(2).flattened()), Instruction, conv(3, (64, 64), [7, 7], [3, 3], SAME);
+        planes_across_grouped_forward_flattened, Forward;
+        two: pinned(settings::F1X2_P1X2_T16.across(2).flattened()), Instruction, conv(2, (64, 64), [7, 7], [3, 3], SAME).groups(2);
+    }
+
+    cases! {
+        planes_across_grouped_data_grad_flattened, BackwardData;
+        two: pinned(settings::F1X2_P1X2_T16.across(2).flattened()), Instruction, conv(2, (64, 64), [7, 7], [3, 3], SAME).groups(2);
     }
 
     cube! {
@@ -332,6 +343,25 @@ mod cube {
         conv_1d_short_output_beside_batch: conv(3, (32, 32), [7], [3], VALID_1D);
         conv_3d_stride_2: conv(2, (32, 32), [5, 6, 7], [3, 3, 3], STRIDE_2_3D);
         conv_3d_asymmetric: conv(2, (32, 32), [7, 9, 7], [3, 3, 3], ASYMMETRIC_3D);
+    }
+
+    // The batch and the output positions flattened into one contracted dimension, its last step
+    // cut short where they do not fill it.
+    cube_flattened! {
+        weight_grad_flattened, BackwardWeight;
+        whole_channels: conv(2, (64, 64), [4, 12], [3, 3], SAME);
+        stride_2: conv(2, (64, 32), [6, 20], [3, 3], STRIDE_2);
+        dilation_unequal: conv(2, (64, 32), [12, 12], [3, 3], DILATION_UNEQUAL);
+        no_padding: conv(2, (32, 32), [5, 12], [3, 3], VALID);
+        overhang_channels_and_filters: conv(2, (40, 48), [9, 11], [5, 3], window([1, 1], [2, 1], [1, 1]));
+        batch_3_odd_map: conv(3, (32, 16), [5, 7], [3, 3], SAME);
+        narrow_map: conv(2, (32, 16), [6, 3], [3, 3], SAME);
+        channels_first: conv(2, (64, 32), [5, 12], [3, 3], SAME).stored(Storage::ChannelsFirst);
+        padded_out_grad: conv(2, (64, 30), [5, 12], [3, 3], SAME).out_grad_stored(Storage::Padded);
+        gapped_out_grad: conv(2, (64, 32), [5, 12], [3, 3], SAME).out_grad_stored(Storage::Gapped);
+        offset: conv(2, (64, 32), [5, 12], [3, 3], SAME).stored(Storage::Offset);
+        groups_2: conv(2, (64, 64), [4, 12], [3, 3], SAME).groups(2);
+        conv_3d_stride_2: conv(2, (32, 32), [5, 6, 7], [3, 3, 3], STRIDE_2_3D);
     }
 
     cube! {
@@ -435,6 +465,10 @@ mod cube {
         let list = CubeStagedConvCandidate::list(&Hardware::from_client(&client));
         // A device without planes, as a CPU runtime, lists no staged setting at all.
         if list.is_empty() {
+            TestOutcome::Validated(ValidationResult::Skipped(
+                "the device lists no cube staged setting".to_string(),
+            ))
+            .enforce();
             return;
         }
         let conv = conv(2, (64, 32), [9, 9], [3, 3], SAME);
@@ -511,6 +545,17 @@ mod plane_window {
         forward_groups, Forward;
         groups_32_of_4: conv32(2, (128, 128), [9, 9], [3, 3], SAME).groups(32);
         groups_narrower_than_vector: conv32(2, (12, 12), [9, 9], [3, 3], SAME).groups(4);
+    }
+
+    window! {
+        forward_depthwise, Forward;
+        same_3x3: conv32(2, (64, 64), [9, 9], [3, 3], SAME).groups(64);
+        stride_2: conv32(2, (64, 64), [12, 15], [3, 3], STRIDE_2).groups(64);
+        dilation_2: conv32(2, (64, 64), [12, 12], [3, 3], DILATION_2).groups(64);
+        channels_narrower_than_vector: conv32(2, (3, 3), [9, 9], [3, 3], SAME).groups(3);
+        channels_first: conv32(2, (64, 64), [6, 7], [3, 3], SAME).groups(64).stored(Storage::ChannelsFirst);
+        conv_1d_odd_channels: conv32(2, (301, 301), [57], [3], SAME_1D).groups(301);
+        conv_3d_asymmetric: conv32(2, (16, 16), [7, 9, 7], [3, 3, 3], ASYMMETRIC_3D).groups(16);
     }
 
     window! {

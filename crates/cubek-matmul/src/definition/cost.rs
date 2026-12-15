@@ -1,6 +1,7 @@
 use cubecl::{
     client::Client,
-    std::throughput::measure_peak_throughput,
+    features::Features,
+    std::throughput::{device_peak_key, measure_peak_throughput},
     throughput::{CmmaDims, ThroughputKey},
     tune::Work,
 };
@@ -15,31 +16,56 @@ const UNCONSTRAINED: CmmaDims = CmmaDims {
     k: usize::MAX,
 };
 
-/// The throughput key a matmul over these register types probes.
-pub fn compute_key(client: &Client, elems: &MatmulElems) -> ThroughputKey {
-    let cmma_tile = CmmaDims::largest_supported(
-        &client.properties().features,
+fn compute_key(client: &Client, elems: &MatmulElems) -> ThroughputKey {
+    device_peak_key(
+        client,
+        compute_key_for_features(&client.properties().features, elems),
+    )
+}
+
+fn compute_key_for_features(features: &Features, elems: &MatmulElems) -> ThroughputKey {
+    let Some(dims) = CmmaDims::largest_supported(
+        features,
         elems.lhs_register,
         elems.rhs_register,
         elems.acc_register,
         UNCONSTRAINED,
+    ) else {
+        return ThroughputKey::compute(None, elems.lhs_register, elems.acc_register);
+    };
+    if elems.lhs_register == elems.rhs_register {
+        return ThroughputKey::compute(Some(dims), elems.lhs_register, elems.acc_register);
+    }
+    let peak_dtype = wider_operand(elems.lhs_register, elems.rhs_register);
+    let symmetric_dims = CmmaDims::largest_supported(
+        features,
+        peak_dtype,
+        peak_dtype,
+        elems.acc_register,
+        UNCONSTRAINED,
     );
-
-    ThroughputKey::compute(cmma_tile, elems.lhs_register, elems.acc_register)
+    ThroughputKey::compute(symmetric_dims, peak_dtype, elems.acc_register)
 }
 
-/// The device's measured arithmetic peak, in ops/s, for a bench row over these register
-/// types to be judged against. `None` when the probe reports nothing usable.
-pub fn compute_peak_ops_per_s(client: &Client, elems: &MatmulElems) -> Option<f64> {
-    let peak = measure_peak_throughput(client, compute_key(client, elems))
-        .ok()?
-        .ops_per_s();
-
-    (peak > 0.0).then_some(peak)
+/// The slower/wider of two matrix register operands (commutatively tie-broken), so mixed-precision
+/// matmuls never claim a narrower operand's symmetric peak.
+fn wider_operand(lhs: cubecl::ir::ElemType, rhs: cubecl::ir::ElemType) -> cubecl::ir::ElemType {
+    let elem_bits = |elem: cubecl::ir::ElemType| match elem {
+        cubecl::ir::ElemType::Float(
+            cubecl::ir::FloatKind::E2M1 | cubecl::ir::FloatKind::E2M1x2,
+        ) => 4,
+        cubecl::ir::ElemType::Float(cubecl::ir::FloatKind::E2M3 | cubecl::ir::FloatKind::E3M2) => 6,
+        other => other.size_bits(),
+    };
+    match elem_bits(lhs).cmp(&elem_bits(rhs)) {
+        core::cmp::Ordering::Greater => lhs,
+        core::cmp::Ordering::Less => rhs,
+        core::cmp::Ordering::Equal => lhs.min(rhs),
+    }
 }
 
 /// Minimal representation of matmul cost dependencies, including dimensions and element types.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatmulCost {
     /// Number of independent matmuls in the batch.
     pub batches: usize,
@@ -51,6 +77,18 @@ pub struct MatmulCost {
     pub k: usize,
     /// Global element types of the operands.
     pub elems: MatmulGlobalElems,
+    /// How many bytes the inputs are stored in.
+    pub inputs: MatmulInputBytes,
+}
+
+/// How many bytes a matmul's inputs are stored in, which [`MatmulCost::traffic`] reads them as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatmulInputBytes {
+    /// Every element at its global type's size.
+    Dense,
+    /// The bytes each input's buffers hold, a packed input's codes and scales together. The
+    /// element types still name what the product computes in.
+    Stored { lhs_bytes: usize, rhs_bytes: usize },
 }
 
 impl MatmulCost {
@@ -65,8 +103,16 @@ impl MatmulCost {
     pub fn traffic(&self) -> (usize, usize) {
         let elements = |rows: usize, cols: usize| self.batches * rows * cols;
 
-        let read = elements(self.m, self.k) * self.elems.lhs.size()
-            + elements(self.k, self.n) * self.elems.rhs.size();
+        let read = match self.inputs {
+            MatmulInputBytes::Dense => {
+                elements(self.m, self.k) * self.elems.lhs.size()
+                    + elements(self.k, self.n) * self.elems.rhs.size()
+            }
+            MatmulInputBytes::Stored {
+                lhs_bytes,
+                rhs_bytes,
+            } => lhs_bytes + rhs_bytes,
+        };
         let written = elements(self.m, self.n) * self.elems.out.size();
 
         (read, written)
@@ -86,6 +132,16 @@ impl MatmulCost {
     pub fn compute_key(&self, client: &Client) -> ThroughputKey {
         compute_key(client, &MatmulElems::from_globals(&self.elems))
     }
+
+    /// Returns the device's measured arithmetic peak in ops/s for this matmul's element types.
+    ///
+    /// Returns `None` if measurement fails or produces a non-finite or non-positive peak.
+    pub fn compute_peak_ops_per_s(&self, client: &Client) -> Option<f64> {
+        let key = self.compute_key(client);
+        let peak = measure_peak_throughput(client, key).ok()?.ops_per_s();
+
+        (peak.is_finite() && peak > 0.0).then_some(peak)
+    }
 }
 
 impl From<&MatmulProblem> for MatmulCost {
@@ -95,7 +151,8 @@ impl From<&MatmulProblem> for MatmulCost {
             m: problem.m,
             n: problem.n,
             k: problem.k,
-            elems: problem.global_dtypes.clone(),
+            elems: problem.global_dtypes,
+            inputs: MatmulInputBytes::Dense,
         }
     }
 }
@@ -122,6 +179,7 @@ mod tests {
             n: 3,
             k: 4,
             elems: f32_elems(),
+            inputs: MatmulInputBytes::Dense,
         }
     }
 
@@ -163,5 +221,198 @@ mod tests {
         };
 
         assert_eq!(batched.work().bytes, 8 * cost().work().bytes);
+    }
+
+    #[test]
+    fn stored_inputs_count_their_bytes_and_the_output_its_elements() {
+        let stored = MatmulCost {
+            inputs: MatmulInputBytes::Stored {
+                lhs_bytes: 5,
+                rhs_bytes: 7,
+            },
+            ..cost()
+        };
+
+        assert_eq!(stored.traffic(), (12, 6 * 4));
+    }
+
+    fn e4m3_elems() -> MatmulElems {
+        MatmulElems::from_globals(&MatmulGlobalElems {
+            lhs: ElemType::Float(FloatKind::E4M3),
+            rhs: ElemType::Float(FloatKind::E4M3),
+            out: ElemType::Float(FloatKind::BF16),
+        })
+    }
+
+    #[test]
+    fn compute_key_falls_back_to_direct_without_matrix_support() {
+        use cubecl::throughput::ThroughputMode;
+
+        assert_eq!(
+            compute_key_for_features(&Features::default(), &e4m3_elems()),
+            ThroughputKey {
+                mode: ThroughputMode::ComputeDirect {
+                    dtype: ElemType::Float(FloatKind::F32),
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn compute_key_selects_mma_for_e4m3() {
+        use cubecl::features::MmaConfig;
+        use cubecl::throughput::{ComputeCmmaConfig, ThroughputMode};
+
+        let e4m3 = ElemType::Float(FloatKind::E4M3);
+        let f32_elem = ElemType::Float(FloatKind::F32);
+        let mut features = Features::default();
+        features.matmul.mma.insert(MmaConfig {
+            a_type: e4m3,
+            b_type: e4m3,
+            cd_type: f32_elem,
+            m: 16,
+            n: 8,
+            k: 32,
+        });
+
+        assert_eq!(
+            compute_key_for_features(&features, &e4m3_elems()),
+            ThroughputKey {
+                mode: ThroughputMode::ComputeCmma {
+                    dtype: e4m3,
+                    config: ComputeCmmaConfig {
+                        accumulator_type: f32_elem,
+                        cmma_dims: CmmaDims { m: 16, n: 8, k: 32 },
+                    },
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn compute_key_maps_asymmetric_mma_commutatively_to_wider_operand() {
+        use cubecl::features::MmaConfig;
+        use cubecl::throughput::{ComputeCmmaConfig, ThroughputMode};
+
+        let e2m1 = ElemType::Float(FloatKind::E2M1);
+        let e4m3 = ElemType::Float(FloatKind::E4M3);
+        let bf16 = ElemType::Float(FloatKind::BF16);
+        let f32_elem = ElemType::Float(FloatKind::F32);
+
+        let mut features = Features::default();
+        for (a_type, b_type) in [(e2m1, e4m3), (e4m3, e2m1), (e4m3, e4m3)] {
+            features.matmul.mma.insert(MmaConfig {
+                a_type,
+                b_type,
+                cd_type: f32_elem,
+                m: 16,
+                n: 8,
+                k: 32,
+            });
+        }
+        features.matmul.mma.insert(MmaConfig {
+            a_type: e2m1,
+            b_type: e2m1,
+            cd_type: f32_elem,
+            m: 16,
+            n: 8,
+            k: 64,
+        });
+
+        let lhs_narrow = MatmulElems::from_globals(&MatmulGlobalElems {
+            lhs: e2m1,
+            rhs: e4m3,
+            out: bf16,
+        });
+        let lhs_wide = MatmulElems::from_globals(&MatmulGlobalElems {
+            lhs: e4m3,
+            rhs: e2m1,
+            out: bf16,
+        });
+        let expected = ThroughputKey {
+            mode: ThroughputMode::ComputeCmma {
+                dtype: e4m3,
+                config: ComputeCmmaConfig {
+                    accumulator_type: f32_elem,
+                    cmma_dims: CmmaDims { m: 16, n: 8, k: 32 },
+                },
+            },
+        };
+
+        assert_eq!(compute_key_for_features(&features, &lhs_narrow), expected);
+        assert_eq!(compute_key_for_features(&features, &lhs_wide), expected);
+    }
+
+    #[test]
+    fn compute_key_falls_back_to_direct_for_asymmetric_only_mma() {
+        use cubecl::features::MmaConfig;
+        use cubecl::throughput::ThroughputMode;
+
+        let f16 = ElemType::Float(FloatKind::F16);
+        let bf16 = ElemType::Float(FloatKind::BF16);
+        let f32_elem = ElemType::Float(FloatKind::F32);
+        let mut features = Features::default();
+        features.matmul.mma.insert(MmaConfig {
+            a_type: f16,
+            b_type: bf16,
+            cd_type: f32_elem,
+            m: 16,
+            n: 16,
+            k: 16,
+        });
+        let elems = MatmulElems::from_globals(&MatmulGlobalElems {
+            lhs: f16,
+            rhs: bf16,
+            out: bf16,
+        });
+
+        assert_eq!(
+            compute_key_for_features(&features, &elems),
+            ThroughputKey {
+                mode: ThroughputMode::ComputeDirect { dtype: f32_elem },
+            }
+        );
+    }
+
+    #[test]
+    fn compute_key_selects_scaled_mma_for_e2m1_and_e2m1x2() {
+        use cubecl::features::ScaledMmaConfig;
+        use cubecl::throughput::{ComputeCmmaConfig, ThroughputMode};
+
+        let e2m1 = ElemType::Float(FloatKind::E2M1);
+        let e2m1x2 = ElemType::Float(FloatKind::E2M1x2);
+        let bf16 = ElemType::Float(FloatKind::BF16);
+        let f32_elem = ElemType::Float(FloatKind::F32);
+        let mut features = Features::default();
+        features.matmul.scaled_mma.insert(ScaledMmaConfig {
+            a_type: e2m1x2,
+            b_type: e2m1x2,
+            cd_type: f32_elem,
+            scales_type: ElemType::Float(FloatKind::E4M3),
+            m: 16,
+            n: 8,
+            k: 64,
+            scales_factor: 4,
+        });
+
+        for input in [e2m1, e2m1x2] {
+            let elems = MatmulElems::from_globals(&MatmulGlobalElems {
+                lhs: input,
+                rhs: input,
+                out: bf16,
+            });
+            assert_eq!(
+                compute_key_for_features(&features, &elems),
+                ThroughputKey {
+                    mode: ThroughputMode::ComputeCmma {
+                        dtype: input,
+                        config: ComputeCmmaConfig {
+                            accumulator_type: f32_elem,
+                            cmma_dims: CmmaDims { m: 16, n: 8, k: 64 },
+                        },
+                    },
+                }
+            );
+        }
     }
 }

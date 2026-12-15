@@ -10,13 +10,15 @@ use cubecl::tile::{Dimension, Launcher, TileTensorLaunch};
 use cubek_microkernel::matmul::MatmulMicrokernel;
 use cubek_microkernel::matmul::MatmulOperand;
 use cubek_microkernel::matmul::MatmulRowsKind;
-use cubek_microkernel::matmul::plane::{PlaneShuffleMicrokernel, PlaneShuffleMicrokernelSettings};
+use cubek_microkernel::matmul::plane::{
+    PlaneShuffleMatmulMicrokernel, PlaneShuffleMatmulMicrokernelSettings,
+};
 use cubek_std::Hardware;
 use cubek_std::layout::BindingOrder;
 use cubek_std::layout::stored::Packing;
 use cubek_std::matmul_dimensions::{K, M, N, blocked};
 use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, Microkernel};
-use cubek_std::routine::{CubeResources, Grid, ROUTINE_LISTS_NO_SETTING, Routine};
+use cubek_std::routine::{CubeResources, Grid, ROUTINE_LISTS_NO_SETTING, Routine, first_served};
 use cubek_std::selector::divisor_at_most;
 
 /// `out = lhs · rhs` with every plane of the launch owning every row of a run of the output's
@@ -30,7 +32,7 @@ pub struct PlaneShuffleMatmulRoutine;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PlaneShuffleMatmulRoutineSettings {
-    pub microkernel: PlaneShuffleMicrokernelSettings,
+    pub microkernel: PlaneShuffleMatmulMicrokernelSettings,
     /// Planes one cube holds, side by side along `n`.
     pub planes: NonZeroUsize,
     /// Against a packed rhs, the most planes the launch holds a compute unit of the device: its
@@ -45,7 +47,7 @@ impl PlaneShuffleMatmulRoutineSettings {
     /// planes measured best at decode on NVIDIA and the long steps and many planes measured best
     /// on ROCm.
     pub const DEFAULT: Self = Self {
-        microkernel: PlaneShuffleMicrokernelSettings::DEFAULT,
+        microkernel: PlaneShuffleMatmulMicrokernelSettings::DEFAULT,
         planes: NonZeroUsize::new(4).unwrap(),
         planes_per_worker: None,
     };
@@ -53,7 +55,7 @@ impl PlaneShuffleMatmulRoutineSettings {
     /// One step a unit, four planes a cube: the lead against a packed rhs, whose decode the
     /// rhs dequantized first (its caller's dequantize routine) places its planes at.
     pub const PACKED: Self = Self {
-        microkernel: PlaneShuffleMicrokernelSettings::stepping(1, None),
+        microkernel: PlaneShuffleMatmulMicrokernelSettings::stepping(1, None),
         planes: NonZeroUsize::new(4).unwrap(),
         planes_per_worker: None,
     };
@@ -68,7 +70,7 @@ impl PlaneShuffleMatmulRoutineSettings {
     /// Two columns a unit on four planes, reading the rhs a scale block at a time: on an RTX 2060
     /// the fastest routed NVFP4 decode at a `k` of 160, ten experts of one token.
     pub const BY_BLOCK_TWO_COLUMNS: Self = Self {
-        microkernel: PlaneShuffleMicrokernelSettings::stepping(2, None).by_block(),
+        microkernel: PlaneShuffleMatmulMicrokernelSettings::stepping(2, None).by_block(),
         planes: NonZeroUsize::new(4).unwrap(),
         planes_per_worker: None,
     };
@@ -97,7 +99,7 @@ impl core::fmt::Display for PlaneShuffleMatmulRoutineSettings {
     }
 }
 
-pub type PlaneShuffleMatmulRoutineBlueprint = MatmulBlueprint<PlaneShuffleMicrokernel>;
+pub type PlaneShuffleMatmulRoutineBlueprint = MatmulBlueprint<PlaneShuffleMatmulMicrokernel>;
 
 impl PlaneShuffleMatmulRoutine {
     /// What a float rhs declines a capped launch with.
@@ -120,48 +122,90 @@ impl PlaneShuffleMatmulRoutine {
               not say how many compute units it has",
     };
 
-    /// Steps of `K` a unit holds at once: its plane shuffles stage nothing in shared memory, and
-    /// load a step once the last is summed.
-    const STAGES_IN_FLIGHT: u32 = 1;
-
-    /// The settings worth racing against a packed rhs: the lead
+    /// The settings worth racing against a packed rhs: on wide-plane devices, the lead
     /// ([`PACKED`](PlaneShuffleMatmulRoutineSettings::PACKED)), then the settings measured best, or
     /// within five percent of it, on the Qwen3-4B projections at one, four and eight rows on an
     /// RTX PRO 6000, the rhs in rows and in tile order: each a count of steps and of rows a unit
-    /// ([`PlaneShuffleMicrokernelSettings::stepping`]) on a count of planes a cube. What the
-    /// packed few-rows table races, and what a caller naming the routine and no setting runs
-    /// against a packed rhs, in this order.
-    pub fn packed_settings() -> Vec<PlaneShuffleMatmulRoutineSettings> {
-        use PlaneShuffleMicrokernelSettings as Block;
-        let on = |microkernel, planes| PlaneShuffleMatmulRoutineSettings {
+    /// ([`PlaneShuffleMatmulMicrokernelSettings::stepping`]) on a count of planes a cube. On
+    /// single-unit-plane hardware, replaces that list with full-cube-planes variants
+    /// ([`Hardware::full_cube_planes`]), including
+    /// [`by_block`](PlaneShuffleMatmulMicrokernelSettings::by_block) steps that shrink the per-step
+    /// working set, so every unit in a cube participates. What the packed few-rows table races,
+    /// and what a caller naming the routine and no setting runs against a packed rhs, in this
+    /// order.
+    ///
+    /// # Guarantees
+    ///
+    /// - Returns a non-empty list with no duplicate settings.
+    /// - On devices whose [`Hardware::plane_size`] is `Ok(1)`, every setting uses
+    ///   [`Hardware::full_cube_planes`] planes, led by one step a unit, and includes
+    ///   [`by_block`](PlaneShuffleMatmulMicrokernelSettings::by_block) variants.
+    /// - On all other devices, leads with [`PACKED`](PlaneShuffleMatmulRoutineSettings::PACKED).
+    pub fn packed_settings(hw: &Hardware) -> Vec<PlaneShuffleMatmulRoutineSettings> {
+        if hw.plane_size() == Ok(1) {
+            Self::single_unit_plane_packed_settings(hw)
+        } else {
+            Self::wide_plane_packed_settings()
+        }
+    }
+
+    /// The settings worth racing against an indexed packed rhs, as in routed and m-grouped
+    /// products, including [`by_block`](PlaneShuffleMatmulMicrokernelSettings::by_block) variants that
+    /// close a `K` that is no whole number of words of scales (such as a tensor-parallel slice of
+    /// an expert). On single-unit-plane hardware, [`packed_settings`](Self::packed_settings)
+    /// already includes `by_block` variants at [`Hardware::full_cube_planes`], so this returns the
+    /// same list; on other devices, appends
+    /// [`PACKED_BY_BLOCK`](PlaneShuffleMatmulRoutineSettings::PACKED_BY_BLOCK) and
+    /// [`BY_BLOCK_TWO_COLUMNS`](PlaneShuffleMatmulRoutineSettings::BY_BLOCK_TWO_COLUMNS).
+    ///
+    /// # Guarantees
+    ///
+    /// - Returns a non-empty list with no duplicate settings.
+    /// - On devices whose [`Hardware::plane_size`] is `Ok(1)`, equals
+    ///   [`packed_settings`](Self::packed_settings).
+    /// - On all other devices, starts with [`packed_settings`](Self::packed_settings) followed by
+    ///   [`PACKED_BY_BLOCK`](PlaneShuffleMatmulRoutineSettings::PACKED_BY_BLOCK) and
+    ///   [`BY_BLOCK_TWO_COLUMNS`](PlaneShuffleMatmulRoutineSettings::BY_BLOCK_TWO_COLUMNS).
+    pub fn indexed_packed_settings(hw: &Hardware) -> Vec<PlaneShuffleMatmulRoutineSettings> {
+        if hw.plane_size() == Ok(1) {
+            Self::packed_settings(hw)
+        } else {
+            [
+                Self::packed_settings(hw),
+                vec![
+                    PlaneShuffleMatmulRoutineSettings::PACKED_BY_BLOCK,
+                    PlaneShuffleMatmulRoutineSettings::BY_BLOCK_TWO_COLUMNS,
+                ],
+            ]
+            .concat()
+        }
+    }
+
+    /// `microkernel` placed by `partitioning`, its widths settled.
+    ///
+    /// # Errors
+    ///
+    /// Why the microkernel cannot read the widths the problem admits.
+    pub fn blueprint(
+        hw: &Hardware,
+        problem: &MatmulRoutineProblem,
+        microkernel: PlaneShuffleMatmulMicrokernel,
+        partitioning: MatmulPartitioning,
+    ) -> Result<PlaneShuffleMatmulRoutineBlueprint, Decline> {
+        let mut vectorization = Vectorization::new();
+        PlaneShuffleMatmulRoutine::vectorize(&microkernel, &partitioning, &mut vectorization);
+        Ok(MatmulBlueprint::new(
+            hw,
+            problem,
             microkernel,
-            planes: NonZeroUsize::new(planes).unwrap(),
-            planes_per_worker: None,
-        };
-        vec![
-            PlaneShuffleMatmulRoutineSettings::PACKED,
-            PlaneShuffleMatmulRoutineSettings::PACKED_PERSISTENT,
-            on(Block::stepping(1, None), 1),
-            on(Block::stepping(2, None), 4),
-            on(Block::stepping(2, Some(2)), 1),
-            on(Block::stepping(4, Some(2)), 8),
-            on(Block::ONE_READ_ONE_TRANSACTION, 4),
-            on(Block::stepping(1, None).one_tile(), 4),
-        ]
+            partitioning,
+            vectorization,
+            (),
+        ))
     }
+}
 
-    /// The [packed settings](Self::packed_settings), then those reading the rhs a scale block at a
-    /// time ([`by_block`](PlaneShuffleMicrokernelSettings::by_block)), which close a `K` that is
-    /// no whole number of words of scales, a tensor-parallel slice of an expert. What the routed
-    /// and m-grouped products race, so the dense packed tables never pay the by-block tuning.
-    pub fn indexed_packed_settings() -> Vec<PlaneShuffleMatmulRoutineSettings> {
-        let by_block = [
-            PlaneShuffleMatmulRoutineSettings::PACKED_BY_BLOCK,
-            PlaneShuffleMatmulRoutineSettings::BY_BLOCK_TWO_COLUMNS,
-        ];
-        [Self::packed_settings(), by_block.to_vec()].concat()
-    }
-
+impl PlaneShuffleMatmulRoutine {
     /// Whether `settings` sizes a plane against `problem`'s packed rhs on a device committing to
     /// a plane width: every packed setting does, but one stored tile
     /// ([`Run::StoredTile`](cubecl::tile::layout::Run::StoredTile)) only where the rhs is stored
@@ -196,27 +240,45 @@ impl PlaneShuffleMatmulRoutine {
                     .all(|packing| packing.by_block().is_some()))
     }
 
-    /// `microkernel` placed by `partitioning`, its widths settled.
-    ///
-    /// # Errors
-    ///
-    /// Why the microkernel cannot read the widths the problem admits.
-    pub fn blueprint(
-        hw: &Hardware,
-        problem: &MatmulRoutineProblem,
-        microkernel: PlaneShuffleMicrokernel,
-        partitioning: MatmulPartitioning,
-    ) -> Result<PlaneShuffleMatmulRoutineBlueprint, Decline> {
-        let mut vectorization = Vectorization::new();
-        PlaneShuffleMatmulRoutine::vectorize(&microkernel, &partitioning, &mut vectorization);
-        Ok(MatmulBlueprint::new(
-            hw,
-            problem,
+    /// Packed settings for single-unit-plane hardware: full-cube planes across one, two and four
+    /// steps a unit, both full-word and `by_block`.
+    fn single_unit_plane_packed_settings(hw: &Hardware) -> Vec<PlaneShuffleMatmulRoutineSettings> {
+        use PlaneShuffleMatmulMicrokernelSettings as Block;
+        let planes =
+            NonZeroUsize::new(hw.full_cube_planes()).expect("full_cube_planes is at least 1");
+        let on = |microkernel| PlaneShuffleMatmulRoutineSettings {
             microkernel,
-            partitioning,
-            vectorization,
-            (),
-        ))
+            planes,
+            planes_per_worker: None,
+        };
+        vec![
+            on(Block::stepping(1, None)),
+            on(Block::stepping(2, None)),
+            on(Block::stepping(4, None)),
+            on(Block::stepping(1, None).by_block()),
+            on(Block::stepping(2, None).by_block()),
+            on(Block::stepping(4, None).by_block()),
+        ]
+    }
+
+    /// Packed settings for wide-plane hardware.
+    fn wide_plane_packed_settings() -> Vec<PlaneShuffleMatmulRoutineSettings> {
+        use PlaneShuffleMatmulMicrokernelSettings as Block;
+        let on = |microkernel, planes| PlaneShuffleMatmulRoutineSettings {
+            microkernel,
+            planes: NonZeroUsize::new(planes).expect("plane count is non-zero"),
+            planes_per_worker: None,
+        };
+        vec![
+            PlaneShuffleMatmulRoutineSettings::PACKED,
+            PlaneShuffleMatmulRoutineSettings::PACKED_PERSISTENT,
+            on(Block::stepping(1, None), 1),
+            on(Block::stepping(2, None), 4),
+            on(Block::stepping(2, Some(2)), 1),
+            on(Block::stepping(4, Some(2)), 8),
+            on(Block::ONE_READ_ONE_TRANSACTION, 4),
+            on(Block::stepping(1, None).one_tile(), 4),
+        ]
     }
 
     /// [`Routine::estimate`] against a float rhs.
@@ -234,7 +296,7 @@ impl PlaneShuffleMatmulRoutine {
         let [rows, columns, k] = [M, N, K].map(|dimension| cube.extent(dimension) as u64);
         // Each run of columns a plane's units own reads every row of the lhs.
         let groups = columns / leaf.extent(N) as u64;
-        let k_per_stage = leaf.extent(K) * microkernel.units_along_k;
+        let k_per_stage = leaf.extent(K) * microkernel.units_along_k();
         let stream = |operand: MatmulOperand, elements: u64, run: u64| {
             let size = item.elements.get(operand).size() as u64;
             GlobalStream {
@@ -243,7 +305,7 @@ impl PlaneShuffleMatmulRoutine {
             }
         };
         // A col rhs's run is a column down all of `K`; a row rhs's, one plane's columns.
-        let rhs_run = match microkernel.orders.rhs {
+        let rhs_run = match microkernel.statement().orders.rhs {
             BindingOrder::InBufferOrder => k,
             BindingOrder::Stated => columns / grid.planes().count as u64,
         };
@@ -257,7 +319,10 @@ impl PlaneShuffleMatmulRoutine {
             ],
             writes: vec![stream(MatmulOperand::Out, rows * columns, columns)],
             stages: k.div_ceil(k_per_stage as u64),
-            stages_in_flight: Self::STAGES_IN_FLIGHT,
+            slot_count: 1,
+            pipelining: cubecl::tile::stage::Pipelining::SINGLE,
+            engine: cubecl::tile::launch::CopyEngine::Units,
+            fill: cubecl::tile::launch::MoveFill::AsStored,
             drain_atomics: 0,
         });
         microkernel.estimate(&item, &(), grid.planes(), estimate);
@@ -279,7 +344,8 @@ impl PlaneShuffleMatmulRoutine {
         // the units sharing it.
         let leaf = blueprint.partitioning.leaf();
         let (blocks, inside) = blocked(K);
-        let step_k = (leaf.extent(blocks) * leaf.extent(inside) * microkernel.units_along_k) as u64;
+        let step_k =
+            (leaf.extent(blocks) * leaf.extent(inside) * microkernel.units_along_k()) as u64;
         // The columns of a cube's box, over both dimensions `N` is split into: the planes its order
         // groups. A capped launch's cube walks several boxes, a launch apart.
         let box_columns = blueprint.partitioning.columns();
@@ -288,6 +354,7 @@ impl PlaneShuffleMatmulRoutine {
         let columns = box_columns * walks;
         let groups = columns / microkernel.columns() as u64;
         let size = |operand: MatmulOperand| item.elements.get(operand).size() as u64;
+        let lhs_row_bytes = problem.inputs.lhs.bytes(k as usize) as u64;
         let rhs = packing.bytes(k as usize * columns as usize) as u64;
         estimate.staging = Some(CubeStaging {
             shared_reads: 0,
@@ -295,8 +362,8 @@ impl PlaneShuffleMatmulRoutine {
             operations: 2.0 * (rows * columns * k) as f64,
             reads: vec![
                 GlobalStream {
-                    bytes: groups * rows * k * size(MatmulOperand::Lhs),
-                    run_bytes: (k * size(MatmulOperand::Lhs)) as usize,
+                    bytes: groups * rows * lhs_row_bytes,
+                    run_bytes: lhs_row_bytes as usize,
                 },
                 GlobalStream {
                     bytes: rhs,
@@ -308,7 +375,10 @@ impl PlaneShuffleMatmulRoutine {
                 run_bytes: (box_columns * size(MatmulOperand::Out)) as usize,
             }],
             stages: k.div_ceil(step_k) * walks,
-            stages_in_flight: 1,
+            slot_count: 1,
+            pipelining: cubecl::tile::stage::Pipelining::SINGLE,
+            engine: cubecl::tile::launch::CopyEngine::Units,
+            fill: cubecl::tile::launch::MoveFill::AsStored,
             drain_atomics: 0,
         });
         microkernel.estimate(&item, &(), grid.planes(), estimate);
@@ -321,12 +391,12 @@ impl PlaneShuffleMatmulRoutine {
     /// tiles as one unmasked run, which no plane may start past its end.
     fn float_planes(
         problem: &MatmulRoutineProblem,
-        microkernel: &PlaneShuffleMicrokernel,
+        microkernel: &PlaneShuffleMatmulMicrokernel,
         settings: &PlaneShuffleMatmulRoutineSettings,
     ) -> usize {
         let runs = problem
             .n
-            .div_ceil(microkernel.columns() * microkernel.groups_along_n);
+            .div_ceil(microkernel.columns() * microkernel.groups_along_n());
         divisor_at_most(runs, settings.planes.get())
     }
 
@@ -342,9 +412,9 @@ impl PlaneShuffleMatmulRoutine {
         }
         let view = MatmulView::new(problem, PlaneShuffleMatmulRoutine::ROWS_KIND)?;
         let microkernel =
-            PlaneShuffleMicrokernel::best(hw, &view.work_item(), &settings.microkernel)?;
+            PlaneShuffleMatmulMicrokernel::best(hw, &view.work_item(), &settings.microkernel)?;
         let partitioning = view.plane_partitioning(
-            microkernel.tiling(),
+            microkernel.statement().tiling,
             &[M, N],
             PlaneOrder::new(
                 &[(N, Self::float_planes(problem, &microkernel, settings))],
@@ -367,18 +437,19 @@ impl PlaneShuffleMatmulRoutine {
         packing: &Packing,
         settings: &PlaneShuffleMatmulRoutineSettings,
     ) -> Result<(PlaneShuffleMatmulRoutineBlueprint, Grid), Decline> {
+        problem.check_outer_scales()?;
         // The problem its microkernel plans on, every packed input read as it reads it: planned
         // before any step is checked, which is the planned reads'.
         let item = MatmulView::new(problem, PlaneShuffleMatmulRoutine::ROWS_KIND)?.work_item();
-        let planning = PlaneShuffleMicrokernel::best(hw, &item, &settings.microkernel)?;
-        let read = problem.read_as(planning.planned_space());
+        let planning = PlaneShuffleMatmulMicrokernel::best(hw, &item, &settings.microkernel)?;
+        let read = problem.read_as(planning.statement().planned_space);
         let problem: &MatmulRoutineProblem = &read;
         let packing = &problem.inputs.rhs.packing().unwrap_or(*packing);
         let PlaneShufflePackedPlacement {
             microkernel,
             columns,
             planes,
-        } = PlaneShufflePackedPlacement::new(hw, problem, settings)?;
+        } = PlaneShufflePackedPlacement::new(hw, problem, &settings.microkernel, settings.planes)?;
         let view = MatmulView::new(problem, PlaneShuffleMatmulRoutine::ROWS_KIND)?;
         if settings.planes_per_worker.is_some() && !view.distributed_batch_dimensions().is_empty() {
             return Err(Self::PERSISTENT_BATCHED);
@@ -391,12 +462,13 @@ impl PlaneShuffleMatmulRoutine {
             (Some(_), None) => return Err(Self::PERSISTENT_UNSIZED),
             (None, _) => order,
         };
-        let partitioning = view.plane_partitioning(microkernel.tiling(), &[columns], order);
+        let partitioning =
+            view.plane_partitioning(microkernel.statement().tiling, &[columns], order);
         let cube = CubeResources {
             plane_width: microkernel.plane_width() as u32,
             shared_memory: 0,
         };
-        let blueprint = MatmulBlueprint::packed(packing, microkernel, partitioning);
+        let blueprint = MatmulBlueprint::packed(hw, problem, packing, microkernel, partitioning);
         let grid = Grid::new(hw, blueprint.partitioning.as_tile(), cube)?;
         Ok((blueprint, grid))
     }
@@ -407,7 +479,7 @@ impl PlaneShuffleMatmulRoutine {
 /// columns divide, so no cube overhangs. The plane shuffle deals the planes the launch's columns;
 /// the decode into a float rhs places the same planes in cubes, each cube copying its box.
 pub struct PlaneShufflePackedPlacement {
-    pub microkernel: PlaneShuffleMicrokernel,
+    pub microkernel: PlaneShuffleMatmulMicrokernel,
     pub columns: Dimension,
     pub planes: usize,
 }
@@ -422,7 +494,8 @@ impl PlaneShufflePackedPlacement {
     pub fn new(
         hw: &Hardware,
         problem: &MatmulRoutineProblem,
-        settings: &PlaneShuffleMatmulRoutineSettings,
+        microkernel_settings: &PlaneShuffleMatmulMicrokernelSettings,
+        planes_target: NonZeroUsize,
     ) -> Result<Self, Decline> {
         if problem.inputs.rhs.packing().is_none() {
             return Err(MATMUL_STREAMED_INPUT_FLOAT);
@@ -430,13 +503,12 @@ impl PlaneShufflePackedPlacement {
         let view = MatmulView::new(problem, PlaneShuffleMatmulRoutine::ROWS_KIND)?;
         view.check_reads(hw)?;
         let microkernel =
-            PlaneShuffleMicrokernel::best(hw, &view.work_item(), &settings.microkernel)?;
+            PlaneShuffleMatmulMicrokernel::best(hw, &view.work_item(), microkernel_settings)?;
         let (columns, _) = microkernel.column_cut();
-        let runs = problem.n / (microkernel.columns() * microkernel.groups_along_n);
+        let runs = problem.n / (microkernel.columns() * microkernel.groups_along_n());
         let planes = divisor_at_most(
             runs,
-            settings
-                .planes
+            planes_target
                 .get()
                 .min(hw.strip_budget(microkernel.plane_width())),
         );
@@ -450,12 +522,12 @@ impl PlaneShufflePackedPlacement {
 
 impl Routine for PlaneShuffleMatmulRoutine {
     type Problem = MatmulRoutineProblem;
-    type Microkernel = PlaneShuffleMicrokernel;
+    type Microkernel = PlaneShuffleMatmulMicrokernel;
     type Settings = PlaneShuffleMatmulRoutineSettings;
     type Blueprint = PlaneShuffleMatmulRoutineBlueprint;
     type Partitioning = MatmulPartitioning;
 
-    /// Its microkernel's blocks ([`PlaneShuffleMicrokernel::settings`]) at four planes a cube, and
+    /// Its microkernel's blocks ([`PlaneShuffleMatmulMicrokernel::settings`]) at four planes a cube, and
     /// its own knob, planes a cube, at the default block: one and eight, since they trade cubes
     /// for the device's compute units against a cube's size, and last a cube as full as the device
     /// holds ([`Hardware::full_cube_planes`]). The default sits on the deepest step
@@ -470,7 +542,7 @@ impl Routine for PlaneShuffleMatmulRoutine {
     /// ([`launch_first_served_on`](MatmulRoutine::launch_first_served_on)), so a reorder changes
     /// what they run, not only the order a table measures in.
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {
-        use PlaneShuffleMicrokernelSettings as Block;
+        use PlaneShuffleMatmulMicrokernelSettings as Block;
         let on = |microkernel, planes| Self::Settings {
             microkernel,
             planes: NonZeroUsize::new(planes).unwrap(),
@@ -507,22 +579,20 @@ impl Routine for PlaneShuffleMatmulRoutine {
         problem: &MatmulRoutineProblem,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
         let settings = match problem.inputs.rhs.packing() {
-            Some(_) => Self::packed_settings(),
+            Some(_) => Self::packed_settings(hw),
             None => Self::settings(hw),
         };
-        let mut declined = ROUTINE_LISTS_NO_SETTING;
-        for settings in settings {
-            match Self::prepare(hw, problem, &settings) {
-                Ok(prepared) => return Ok(prepared),
-                Err(why) => declined = why,
-            }
-        }
-        Err(declined)
+        first_served(
+            settings
+                .iter()
+                .map(|settings| Self::prepare(hw, problem, settings)),
+            ROUTINE_LISTS_NO_SETTING,
+        )
     }
 
     /// Nothing of its own: it walks the launch's planes, and its microkernel makes every access.
     fn vectorize(
-        microkernel: &PlaneShuffleMicrokernel,
+        microkernel: &PlaneShuffleMatmulMicrokernel,
         _: &MatmulPartitioning,
         vectorization: &mut Vectorization<MatmulOperand>,
     ) {
@@ -552,6 +622,7 @@ impl Routine for PlaneShuffleMatmulRoutine {
         problem: &MatmulRoutineProblem,
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
+        problem.check_single_role()?;
         match &problem.inputs.rhs.packing() {
             Some(packing) => Self::prepare_packed(hw, problem, packing, settings),
             None => Self::prepare_float(hw, problem, settings),
@@ -559,14 +630,13 @@ impl Routine for PlaneShuffleMatmulRoutine {
     }
 }
 
-impl MatmulRoutine<PlaneShuffleMicrokernel> for PlaneShuffleMatmulRoutine {
+impl MatmulRoutine<PlaneShuffleMatmulMicrokernel> for PlaneShuffleMatmulRoutine {
     /// It holds every row, compiled in, against each step of the rhs.
     const ROWS_KIND: MatmulRowsKind = MatmulRowsKind::Whole;
 
     type Extras = ();
 
     fn bind_extras<Out: MatmulOutput>(
-        &self,
         _: &MatmulTensors<Out>,
         _: &Launcher,
         _: &PlaneShuffleMatmulRoutineBlueprint,
@@ -575,7 +645,6 @@ impl MatmulRoutine<PlaneShuffleMicrokernel> for PlaneShuffleMatmulRoutine {
     }
 
     fn dispatch<O: DestinationLaunch, Out: MatmulOutput>(
-        &self,
         tensors: &MatmulTensors<Out>,
         binding: MatmulBinding<O::Operand, TileTensorLaunch, TileTensorLaunch>,
         _: (),
@@ -596,7 +665,7 @@ impl MatmulRoutine<PlaneShuffleMicrokernel> for PlaneShuffleMatmulRoutine {
                 binding.rhs,
                 O::arg(binding.out),
                 binding.launcher.partitioning_arg(),
-                blueprint.microkernel.software_matmul(),
+                blueprint.microkernel,
                 [sum, out],
             );
         }
@@ -606,13 +675,14 @@ impl MatmulRoutine<PlaneShuffleMicrokernel> for PlaneShuffleMatmulRoutine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernels::MATMUL_SLAB_ROW_SCALES_IN_8_BITS;
     use cubecl::ir::{ElemType, FloatKind};
     use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
     use cubecl::tile::layout::Run;
     use cubek_microkernel::matmul::plane::PlaneShuffleKSplit;
     use cubek_microkernel::matmul::{MatmulLayout, MatmulOperands};
     use cubek_std::devices;
-    use cubek_std::layout::stored::Operand;
+    use cubek_std::layout::stored::{Operand, OuterScaleSpread};
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
 
@@ -630,6 +700,37 @@ mod tests {
     /// A decode projection, `m` rows against a `2048 × 2048` rhs laid as `rhs_layout`.
     fn projection(m: usize, rhs_layout: MatmulLayout) -> MatmulRoutineProblem {
         MatmulRoutineProblem::dense(m, 2048, 2048, F16).laid(MatmulOperand::Rhs, rhs_layout)
+    }
+
+    /// A stack scaled by slab row prepares whether a unit decodes one row a step or two.
+    #[test]
+    fn a_stack_scaled_by_slab_row_prepares_at_every_step() {
+        let hw = devices::strix_halo();
+        let problem =
+            MatmulRoutineProblem::routed_over_row_scaled_stack(OuterScaleSpread::PerSlabRow);
+        let two_columns = PlaneShuffleMatmulRoutineSettings {
+            microkernel: PlaneShuffleMatmulMicrokernelSettings::stepping(2, None),
+            ..PlaneShuffleMatmulRoutineSettings::PACKED
+        };
+        let columns = |settings| {
+            PlaneShuffleMatmulRoutine::prepare(&hw, &problem, settings)
+                .map(|(blueprint, _)| blueprint.microkernel.columns())
+        };
+        assert_eq!(columns(&two_columns), Ok(2));
+        assert_eq!(columns(&PlaneShuffleMatmulRoutineSettings::PACKED), Ok(1));
+    }
+
+    #[test]
+    fn a_stack_scaled_by_slab_row_decoded_in_8_bits_declines() {
+        let problem =
+            MatmulRoutineProblem::routed_over_row_scaled_stack(OuterScaleSpread::PerSlabRow)
+                .with_lhs_in(ElemType::Float(FloatKind::E4M3));
+        let prepared = PlaneShuffleMatmulRoutine::prepare(
+            &devices::strix_halo(),
+            &problem,
+            &PlaneShuffleMatmulRoutineSettings::PACKED,
+        );
+        assert_eq!(prepared.err(), Some(MATMUL_SLAB_ROW_SCALES_IN_8_BITS));
     }
 
     /// The default leads the list and no setting is listed twice.
@@ -663,7 +764,11 @@ mod tests {
                         }
                     }
                     (Err(Decline::Unserved { why: details }), false) => {
-                        assert_eq!(details, PlaneShuffleMicrokernel::DECLINE, "{settings}")
+                        assert_eq!(
+                            details,
+                            PlaneShuffleMatmulMicrokernel::decline(&settings.microkernel),
+                            "{settings}"
+                        )
                     }
                     (prepared, _) => panic!("{settings} on {hw:?}: {prepared:?}"),
                 }
@@ -728,11 +833,11 @@ mod tests {
             )
             .expect("the default prepares on a committed wave32");
             (
-                blueprint.microkernel.rows,
+                blueprint.microkernel.rows(),
                 blueprint.partitioning.cube_space().extent(M),
             )
         };
-        for m in 1..=PlaneShuffleMicrokernel::MAX_ROWS {
+        for m in 1..=PlaneShuffleMatmulMicrokernel::MAX_ROWS {
             let held = m.next_power_of_two();
             assert_eq!(rows(m), (held, held));
         }
@@ -754,7 +859,7 @@ mod tests {
                     continue;
                 };
                 let microkernel = &blueprint.microkernel;
-                let run = (microkernel.columns() * microkernel.groups_along_n) as u64;
+                let run = (microkernel.columns() * microkernel.groups_along_n()) as u64;
                 let runs = 48u64.div_ceil(run);
                 let planes = blueprint.partitioning.columns() / run;
                 assert!(
@@ -770,10 +875,10 @@ mod tests {
     #[test]
     fn the_rows_a_work_item_holds_bound_the_product() {
         let settings = PlaneShuffleMatmulRoutineSettings::DEFAULT;
-        for m in [0, PlaneShuffleMicrokernel::MAX_ROWS + 1] {
+        for m in [0, PlaneShuffleMatmulMicrokernel::MAX_ROWS + 1] {
             assert!(matches!(
                 PlaneShuffleMatmulRoutine::prepare(&devices::strix_halo(), &projection(m, MatmulLayout::Col), &settings),
-                Err(error) if error == PlaneShuffleMicrokernel::ROWS_OUT_OF_RANGE
+                Err(error) if error == PlaneShuffleMatmulMicrokernel::ROWS_OUT_OF_RANGE
             ));
         }
     }
@@ -789,8 +894,8 @@ mod tests {
         };
         let (wave32, wave32_grid) = prepare(devices::strix_halo());
         let (wave64, wave64_grid) = prepare(devices::cdna_wave64());
-        assert_eq!(wave32.microkernel.units_along_k, 32);
-        assert_eq!(wave64.microkernel.units_along_k, 64);
+        assert_eq!(wave32.microkernel.units_along_k(), 32);
+        assert_eq!(wave64.microkernel.units_along_k(), 64);
         assert_eq!(wave32_grid.planes().width, 32);
         assert_eq!(wave64_grid.planes().width, 64);
     }
@@ -858,14 +963,103 @@ mod tests {
         packed(m, 4096, 4096, K, QuantValue::Q4S)
     }
 
-    /// The packed lead leads the packed settings and no setting is listed twice.
+    /// A single-unit-plane device whose cubes hold at most `max_units` units.
+    fn single_unit_plane_with_max_units(max_units: u32) -> Hardware {
+        let mut hw = devices::cpu_12();
+        devices::topology(&mut hw).max_units_per_cube = max_units;
+        hw
+    }
+
+    /// Wide-plane devices lead with `PACKED` and list no packed setting twice.
     #[test]
-    fn the_packed_lead_leads_and_no_packed_setting_repeats() {
-        let settings = PlaneShuffleMatmulRoutine::packed_settings();
-        assert_eq!(settings[0], PlaneShuffleMatmulRoutineSettings::PACKED);
-        let names: std::collections::HashSet<_> =
-            settings.iter().map(ToString::to_string).collect();
-        assert_eq!(names.len(), settings.len());
+    fn wide_plane_packed_settings_lead_with_packed_and_do_not_repeat() {
+        for hw in [
+            devices::strix_halo(),
+            devices::cdna_wave64(),
+            devices::m2_pro(),
+            devices::h100(),
+            devices::wgpu_no_subgroups(),
+            devices::rdna_range(),
+        ] {
+            let settings = PlaneShuffleMatmulRoutine::packed_settings(&hw);
+            assert_eq!(
+                settings[0],
+                PlaneShuffleMatmulRoutineSettings::PACKED,
+                "{hw:?}"
+            );
+            let unique: std::collections::HashSet<_> = settings.iter().copied().collect();
+            assert_eq!(unique.len(), settings.len(), "{hw:?}");
+        }
+    }
+
+    /// Single-unit-plane devices lead with full-cube planes, include `by_block` variants, and list
+    /// no packed setting twice.
+    #[test]
+    fn single_unit_plane_packed_settings_use_full_cube_planes_and_do_not_repeat() {
+        for hw in [
+            devices::cpu_12(),
+            single_unit_plane_with_max_units(2),
+            single_unit_plane_with_max_units(4),
+        ] {
+            let settings = PlaneShuffleMatmulRoutine::packed_settings(&hw);
+            assert_eq!(settings[0].planes.get(), hw.full_cube_planes(), "{hw:?}");
+            assert_eq!(
+                settings[0].microkernel,
+                PlaneShuffleMatmulMicrokernelSettings::stepping(1, None),
+                "{hw:?}"
+            );
+            assert!(
+                settings
+                    .iter()
+                    .all(|s| s.planes.get() == hw.full_cube_planes()),
+                "{hw:?}"
+            );
+            assert!(settings.iter().any(|s| s.microkernel.by_block), "{hw:?}");
+            let unique: std::collections::HashSet<_> = settings.iter().copied().collect();
+            assert_eq!(unique.len(), settings.len(), "{hw:?}");
+        }
+    }
+
+    /// On single-unit-plane devices, indexed packed settings match packed settings with no
+    /// duplicates and no fixed-plane-count leftovers.
+    #[test]
+    fn indexed_packed_settings_match_packed_settings_on_single_unit_planes() {
+        for hw in [
+            devices::cpu_12(),
+            single_unit_plane_with_max_units(2),
+            single_unit_plane_with_max_units(4),
+        ] {
+            assert_eq!(
+                PlaneShuffleMatmulRoutine::indexed_packed_settings(&hw),
+                PlaneShuffleMatmulRoutine::packed_settings(&hw),
+                "{hw:?}"
+            );
+        }
+    }
+
+    /// On wide-plane devices, indexed packed settings append the `by_block` variants with no
+    /// duplicates.
+    #[test]
+    fn indexed_packed_settings_append_by_block_on_wide_planes() {
+        for hw in [
+            devices::strix_halo(),
+            devices::cdna_wave64(),
+            devices::m2_pro(),
+            devices::h100(),
+        ] {
+            let indexed = PlaneShuffleMatmulRoutine::indexed_packed_settings(&hw);
+            let expected = [
+                PlaneShuffleMatmulRoutine::packed_settings(&hw),
+                vec![
+                    PlaneShuffleMatmulRoutineSettings::PACKED_BY_BLOCK,
+                    PlaneShuffleMatmulRoutineSettings::BY_BLOCK_TWO_COLUMNS,
+                ],
+            ]
+            .concat();
+            assert_eq!(indexed, expected, "{hw:?}");
+            let unique: std::collections::HashSet<_> = indexed.iter().copied().collect();
+            assert_eq!(unique.len(), indexed.len(), "{hw:?}");
+        }
     }
 
     /// Every setting prepares wherever the device commits to a plane width, one tile only where
@@ -877,7 +1071,7 @@ mod tests {
             .into_iter()
             .chain([devices::wgpu_no_subgroups(), devices::rdna_range()])
         {
-            for settings in PlaneShuffleMatmulRoutine::indexed_packed_settings() {
+            for settings in PlaneShuffleMatmulRoutine::indexed_packed_settings(&hw) {
                 match (
                     PlaneShuffleMatmulRoutine::prepare(&hw, &problem, &settings),
                     hw.plane_size().is_ok()
@@ -885,7 +1079,11 @@ mod tests {
                 ) {
                     (Ok(_), true) => {}
                     (Err(Decline::Unserved { why: details }), false) => {
-                        assert_eq!(details, PlaneShuffleMicrokernel::DECLINE, "{settings}")
+                        assert_eq!(
+                            details,
+                            PlaneShuffleMatmulMicrokernel::decline(&settings.microkernel),
+                            "{settings}"
+                        )
                     }
                     (prepared, _) => panic!("{settings} on {hw:?}: {prepared:?}"),
                 }
@@ -908,7 +1106,7 @@ mod tests {
         ];
         for hw in committed() {
             for problem in &problems {
-                for settings in PlaneShuffleMatmulRoutine::packed_settings()
+                for settings in PlaneShuffleMatmulRoutine::packed_settings(&hw)
                     .into_iter()
                     .filter(|settings| PlaneShuffleMatmulRoutine::sizes_packed(settings, problem))
                 {
@@ -976,22 +1174,40 @@ mod tests {
         );
     }
 
+    /// Every packed product whose rows round to one count held runs one kernel: the microkernel
+    /// its launch compiles holds the rows it holds, not the product's.
+    #[test]
+    fn packed_products_holding_the_same_rows_compile_one_microkernel() {
+        let hw = devices::strix_halo();
+        let settings = PlaneShuffleMatmulRoutineSettings::PACKED;
+        let microkernel = |m| {
+            let (blueprint, _) =
+                PlaneShuffleMatmulRoutine::prepare(&hw, &packed_projection(m), &settings)
+                    .expect("PACKED prepares on a committed wave32");
+            blueprint.microkernel
+        };
+        let held = microkernel(8);
+        for m in 5..8 {
+            assert_eq!(microkernel(m), held, "{m} rows");
+        }
+    }
+
     /// A product of no rows, or of more than a work item holds, is declined before anything is
     /// sized to it; a two-level rhs prepares as a one-level one does.
     #[test]
     fn the_rows_a_work_item_holds_bound_a_packed_product() {
         let hw = devices::strix_halo();
         let settings = PlaneShuffleMatmulRoutineSettings::PACKED;
-        for m in [0, PlaneShuffleMicrokernel::MAX_ROWS + 1] {
+        for m in [0, PlaneShuffleMatmulMicrokernel::MAX_ROWS + 1] {
             assert_eq!(
                 PlaneShuffleMatmulRoutine::prepare(&hw, &packed_projection(m), &settings).err(),
-                Some(PlaneShuffleMicrokernel::ROWS_OUT_OF_RANGE)
+                Some(PlaneShuffleMatmulMicrokernel::ROWS_OUT_OF_RANGE)
             );
         }
         assert!(
             PlaneShuffleMatmulRoutine::prepare(
                 &hw,
-                &packed_projection(PlaneShuffleMicrokernel::MAX_ROWS),
+                &packed_projection(PlaneShuffleMatmulMicrokernel::MAX_ROWS),
                 &settings
             )
             .is_ok()

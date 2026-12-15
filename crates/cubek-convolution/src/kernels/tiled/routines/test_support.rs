@@ -6,8 +6,10 @@ use crate::eval::benchmarks::{Conv2dElement, Conv2dProblem};
 use crate::kernels::tiled::ConvBias;
 use crate::launch::ConvolutionArgs;
 use cubecl::features::MmaConfig;
-use cubecl::ir::{ElemType, FloatKind};
+use cubecl::ir::amd::{AmdMatrixCore, AmdWmma};
+use cubecl::ir::{ElemType, FloatKind, FragmentPositions, MmaLanes};
 use cubek_std::{Hardware, devices};
+use std::sync::Arc;
 
 const F16: ElemType = ElemType::Float(FloatKind::F16);
 const F32: ElemType = ElemType::Float(FloatKind::F32);
@@ -42,6 +44,16 @@ pub fn cmma_only() -> Hardware {
 pub fn mma_only() -> Hardware {
     let hw = devices::offering_cmma(devices::h100(), []);
     devices::offering_mma(hw, [shape(F16, (16, 8, 8))])
+}
+
+/// [`cmma_only`] on a target that states which unit holds which cell of a fragment, as RDNA4 does.
+pub fn cell_stating_cmma() -> Hardware {
+    let mut hw = cmma_only();
+    let mut target = (*hw.target).clone();
+    target.mma.lanes = MmaLanes::Amd(AmdMatrixCore::Wmma(AmdWmma::Rdna4));
+    target.mma.fragment_positions = FragmentPositions::AsElementPositions;
+    hw.target = Arc::new(target);
+    hw
 }
 
 /// A device offering the cmma instruction of eight rows alone.
@@ -94,4 +106,16 @@ pub fn problems() -> [(&'static str, Conv2dProblem); 3] {
             },
         ),
     ]
+}
+
+/// A CPU runtime of `thread_count` hardware threads over `core_count` physical cores.
+pub fn cpu(thread_count: u32, core_count: u32) -> Hardware {
+    let mut hw = devices::cpu_12();
+    let topology = devices::topology(&mut hw);
+    topology.vector_register_count = Some(16);
+    topology.num_cpu_cores = Some(thread_count);
+    topology.num_cpu_physical_cores = Some(core_count);
+    topology.max_units_per_cube = thread_count;
+    topology.max_cube_dim = (thread_count, thread_count, thread_count);
+    hw
 }
