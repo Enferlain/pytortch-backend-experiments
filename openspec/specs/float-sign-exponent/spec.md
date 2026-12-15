@@ -83,7 +83,7 @@ is wrong.
 #### Scenario: Non-integer exponent
 
 - **WHEN** `torch.ldexp(x, n)` is compiled with a float `n`
-- **THEN** Inductor's fallback `x * pow(2, n)` applies, and compilation is rejected naming `pow` until the transcendental family supports it
+- **THEN** Inductor's fallback `x * pow(2, n)` (or `x * exp2(n)`) compiles through CubeCL's transcendental support and matches eager CUDA and Inductor+Triton within the transcendental accuracy contract
 
 ### Requirement: Mantissa and exponent
 
