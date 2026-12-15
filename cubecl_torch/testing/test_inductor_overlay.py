@@ -94,6 +94,6 @@ print(json.dumps({"unchanged": before == digests(), "count": len(before),
     assert len(result["overlay"]) == 1 and result["overlay"][0].startswith(
         str(tmp_path)
     )
-    stage1 = (REPO / "stage1/artifacts/pytorch.patch").read_text()
+    stage1 = (REPO / "cubecl_torch/testing/data/stage1_pytorch.patch").read_text()
     assert EXPLICIT_CAST_HUNK in result["patch"]
     assert result["patch"].replace(EXPLICIT_CAST_HUNK, "") == stage1

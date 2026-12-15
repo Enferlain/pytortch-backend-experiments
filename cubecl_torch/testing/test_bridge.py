@@ -506,19 +506,23 @@ def test_sum_rows_refuses_misaligned_tensors():
 
 
 def test_bridge_allocations_are_pytorchs():
-    """Memory the bridge needs for a new shape comes from PyTorch's caching
-    allocator on the launch's stream."""
+    """Memory the bridge needs on a newly bound stream (per-stream InfoMemory
+    page allocation) comes from PyTorch's caching allocator on that stream."""
     device = torch.cuda.current_device()
 
     def allocations():
         return torch.cuda.memory_stats(device)["allocation.all.allocated"]
 
     cname = _any_row_candidate(301, 4093)
-    a = torch.randn(301, 4093, device="cuda")
-    out = torch.empty(301, device="cuda")
-    before = allocations()
-    bridge.sum_rows(a, out, cname)
-    assert allocations() > before
+    stream = torch.cuda.Stream(device=device)
+    with torch.cuda.stream(stream):
+        a = torch.randn(301, 4093, device="cuda")
+        out = torch.empty(301, device="cuda")
+        before = allocations()
+        bridge.sum_rows(a, out, cname)
+        after = allocations()
+    stream.synchronize()
+    assert after > before
     assert_row_sums(out, a)
 
 
