@@ -1,10 +1,17 @@
 //! A compute plane's walk over stages whose reads outlast the consume that issues them
 //! ([`Stages::consume_async`]), a plane group MMA's.
 
+use crate::stage::pipeline::slot::slot_before;
 use cubecl::prelude::*;
 
 use super::payload::pair::OperandPair;
-use crate::*;
+use crate::operand::copy_engine::CopyEngine;
+use crate::space::region::Region;
+use crate::space::walk::base::Walk;
+use crate::stage::pipeline::base::Stages;
+use crate::stage::pipeline::payload::pair::StagedOperands;
+use crate::stage::pipeline::slot::Slot;
+use crate::tile::base::Tile;
 
 /// What a compute plane does with each stage of a walk whose reads run on after it returns: it
 /// issues them, and hands back their completion, which frees the stage once it resolves.
@@ -30,7 +37,7 @@ pub fn consume_async<S: AsyncStage>(this: &mut Stages<OperandPair>, walk: &Walk,
          these stage {staged:?}"
     ));
     comptime!(assert!(
-        this.fillers() > 0 && lhs == Delivery::Tma && rhs == Delivery::Tma,
+        this.fillers() > 0 && lhs == CopyEngine::Tma && rhs == CopyEngine::Tma,
         "Stages::consume_async: reads that outlast their consume see a stage only the TMA \
          engine filled, beside planes of their own that wait for its release; these stages \
          are filled by {} plane(s) of their own, their sources delivered {lhs:?} and {rhs:?}",
@@ -120,7 +127,7 @@ fn release_previous(
     #[comptime] slot: usize,
 ) {
     let depth = comptime!(this.depth());
-    let previous = (slot + depth - 1) % depth;
+    let previous = comptime!(slot_before(slot, depth));
     issued.index(previous).wait();
     // The first stage has no slot before it to free.
     if index > 0 {

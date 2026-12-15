@@ -8,7 +8,7 @@ use super::storage::{WgpuResource, WgpuStorage};
 use crate::WgpuCompiler;
 use crate::compute::artifact::WgpuArtifactCompiler;
 use crate::compute::pipelines::{MetadataLayout, WgpuPipelines};
-use crate::schedule::{BindingsResource, ScheduleTask, ScheduledWgpuBackend};
+use crate::schedule::{BindingsResource, ScheduleTask, WgpuTaskEnqueuer};
 use alloc::sync::Arc;
 use cubecl_common::pool::LeasePool;
 use cubecl_common::{
@@ -21,7 +21,7 @@ use cubecl_core::{
     MemoryConfiguration, WgpuCompilationOptions,
     prelude::*,
     server::{
-        CopyDescriptor, IoError, KernelArguments, ProfileError, ProfilingToken,
+        CopyDescriptor, Handle, IoError, KernelArguments, ProfileError, ProfilingToken,
         ServerCommunication, ServerError, ServerUtilities,
     },
     zspace::{Strides, strides},
@@ -30,11 +30,12 @@ use cubecl_environment::backtrace::BackTrace;
 use cubecl_environment::future::DynFut;
 use cubecl_environment::stream::StreamId;
 use cubecl_ir::MemoryDeviceProperties;
+use cubecl_server::command::PeerLaunch;
 use cubecl_server::compiler::{ArtifactId, KernelLoader};
 #[cfg(feature = "spirv")]
 use cubecl_server::compiler::{ArtifactRoot, compilation_store};
 use cubecl_server::memory_management::{
-    ManagedMemoryHandle, SharedMemoryBindings, StreamMemoryReport,
+    Cleanup, ManagedMemoryHandle, SharedMemoryBindings, StreamMemoryReport,
     relocation::{DeviceRelocator, RelocationReason},
 };
 use cubecl_server::{
@@ -45,9 +46,9 @@ use cubecl_server::{
     logging::ServerLogger,
     memory_management::MemoryAllocationMode,
     server::Server,
-    storage::ManagedResource,
-    stream::scheduler::{SchedulerMultiStream, SchedulerMultiStreamOptions, SchedulerStrategy},
-    stream::{ExecuteScope, FailureStore, StreamCapture, WriteScoped, failed_writing},
+    storage::{HostImport, ManagedResource, StorageAllocator},
+    stream::{ExecuteScope, ScopedWriter, StreamCapture},
+    stream::{SchedulerMultiStream, SchedulerMultiStreamOptions, SchedulerStrategy},
 };
 use wgpu::ComputePipeline;
 
@@ -87,7 +88,7 @@ pub struct WgpuServer<C: WgpuCompiler> {
     written_pool: Vec<BufferBinding>,
     /// The pipelines built so far, and how to build another.
     pipelines: KernelLoader<WgpuPipelines<C>>,
-    scheduler: SchedulerMultiStream<ScheduledWgpuBackend>,
+    scheduler: SchedulerMultiStream<WgpuTaskEnqueuer>,
     pub(crate) utilities: Arc<ServerUtilities>,
     /// Reusable buffers for the cross-stream input bindings of each launch.
     shared_bindings_pool: LeasePool<SharedMemoryBindings>,
@@ -98,10 +99,20 @@ pub struct WgpuServer<C: WgpuCompiler> {
     _compiler: PhantomData<C>,
 }
 
-impl<C: WgpuCompiler> ServerCommunication for WgpuServer<C> {}
+impl<C: WgpuCompiler> ServerCommunication for WgpuServer<C> {
+    fn peer_wrote(&mut self, written: Vec<BufferBinding>, error: Option<ServerError>) {
+        let Some(stream) = written.first().map(|binding| binding.stream) else {
+            return;
+        };
+        match error {
+            Some(error) => self.fail_writing(stream, written, error),
+            None => drop(ExecuteScope::over(self, stream, written).execute(|_| Ok(()))),
+        }
+    }
+}
 
-impl<C: WgpuCompiler> WriteScoped for WgpuServer<C> {
-    type Streams = SchedulerMultiStream<ScheduledWgpuBackend>;
+impl<C: WgpuCompiler> ScopedWriter for WgpuServer<C> {
+    type Streams = SchedulerMultiStream<WgpuTaskEnqueuer>;
 
     fn write_streams(&mut self) -> &mut Self::Streams {
         &mut self.scheduler
@@ -110,11 +121,11 @@ impl<C: WgpuCompiler> WriteScoped for WgpuServer<C> {
     fn on_failure(&mut self, stream: StreamId, error: &ServerError) {
         // Measured per stream on this backend, so the scope's stream is the
         // one whose measurement a failure invalidates.
-        self.scheduler.stream(&stream).profile_failure(error);
+        self.scheduler.get_or_insert(&stream).profile_failure(error);
     }
 
-    fn capturing(&mut self, stream: StreamId) -> Option<&mut StreamCapture> {
-        Some(&mut self.scheduler.stream(&stream).capturing)
+    fn capturing_mut(&mut self, stream: StreamId) -> Option<&mut StreamCapture> {
+        Some(&mut self.scheduler.get_or_insert(&stream).capturing)
     }
 }
 
@@ -135,7 +146,7 @@ impl<C: WgpuCompiler> WgpuServer<C> {
     ) -> Self {
         #[cfg(feature = "spirv")]
         let adapter_info = device.adapter_info();
-        let backend_scheduler = ScheduledWgpuBackend::new(
+        let backend_scheduler = WgpuTaskEnqueuer::new(
             device.clone(),
             queue.clone(),
             memory_properties,
@@ -177,7 +188,7 @@ impl<C: WgpuCompiler> WgpuServer<C> {
                 backend_scheduler,
                 SchedulerMultiStreamOptions {
                     max_stream_count,
-                    max_tasks: tasks_max,
+                    max_task_count: tasks_max,
                     strategy: SchedulerStrategy::Interleave,
                 },
             ),
@@ -203,10 +214,10 @@ impl<C: WgpuCompiler> WgpuServer<C> {
                 KernelResource::Buffer(b) => {
                     // A recording guards the pages it was given once it seals.
                     self.scheduler
-                        .stream(&stream_id)
+                        .get_or_insert(&stream_id)
                         .capturing
                         .touch(b.stream, b.memory.descriptor().location());
-                    let stream = self.scheduler.stream(&b.stream);
+                    let stream = self.scheduler.get_or_insert(&b.stream);
                     let resource = stream.resource(b)?;
                     resources.push(resource);
                 }
@@ -227,7 +238,7 @@ impl<C: WgpuCompiler> WgpuServer<C> {
 
 impl<C: WgpuCompiler> Server for WgpuServer<C> {
     fn logger(&self) -> Arc<ServerLogger> {
-        self.scheduler.logger.clone()
+        self.scheduler.logger().clone()
     }
 
     fn utilities(&self) -> Arc<ServerUtilities> {
@@ -246,6 +257,37 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
         .into())
     }
 
+    fn import_host_memory(
+        &mut self,
+        host: HostImport,
+        stream_id: StreamId,
+    ) -> Result<Handle, ServerError> {
+        if self
+            .scheduler
+            .get_or_insert(&stream_id)
+            .capturing
+            .device()
+            .any_recording()
+        {
+            return Err(IoError::HostMemoryRefused {
+                reason: "a stream is recording a graph: import before recording".into(),
+                backtrace: BackTrace::capture(),
+            }
+            .into());
+        }
+        let handle = Handle::new(self.utilities.service, stream_id, host.size_bytes());
+        let (stream, failures) = self.scheduler.get_or_insert_and_failures(&stream_id);
+        // A reservation is what releases freed imports otherwise, and a loop of imports makes none.
+        stream.memory.cleanup(Cleanup::Periodic, failures);
+        stream.release_finished()?;
+        let storage = stream.memory.storage().import_host_memory(&host)?;
+        let reserved = stream.memory.adopt_import(storage);
+        stream
+            .memory
+            .bind(reserved, handle.memory.clone(), 0, failures);
+        Ok(handle)
+    }
+
     fn initialize_memory(
         &mut self,
         memory: ManagedMemoryHandle,
@@ -254,7 +296,7 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
     ) -> Result<(), ServerError> {
         let mut relocating = self.scheduler.relocating(stream_id);
         relocating.relocate_when_wanted();
-        let (stream, failures) = self.scheduler.stream_and_failures(&stream_id);
+        let (stream, failures) = self.scheduler.get_or_insert_and_failures(&stream_id);
         let update = stream.capturing.page_update();
         let reserved = match stream.memory.reserve(size, update, failures) {
             Ok(reserved) => reserved,
@@ -287,14 +329,14 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
         // has not executed, so there is nothing meaningful to read anyway.
         if let Err(err) = self
             .scheduler
-            .stream(&stream_id)
+            .get_or_insert(&stream_id)
             .reject_while_recording("read")
         {
             return Box::pin(async move { Err(err) });
         }
 
         // Buffers another stream wrote are only as good as the work that wrote
-        // them; see `StreamPool::ensure_written`. The reader's own errors are
+        // them; see `SchedulerMultiStream::ensure_written`. The reader's own errors are
         // surfaced by `read_resources`' flush further down.
         if let Err(err) = self
             .scheduler
@@ -319,7 +361,7 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
                     streams.push(stream);
                 }
             }
-            let stream = self.scheduler.stream(&desc.handle.stream);
+            let stream = self.scheduler.get_or_insert(&desc.handle.stream);
             let resource = match stream.resource(desc.handle) {
                 Ok(val) => val,
                 Err(err) => return Box::pin(async move { Err(err.into()) }),
@@ -327,9 +369,9 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
             resources.push((resource, desc.shape, desc.elem_size));
         }
 
-        self.scheduler.execute_streams(streams);
+        self.scheduler.execute_streams(&streams);
 
-        let stream = self.scheduler.stream(&stream_id);
+        let stream = self.scheduler.get_or_insert(&stream_id);
         stream.read_resources(resources, stream_id)
     }
 
@@ -346,7 +388,7 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
         {
             let recording = self
                 .scheduler
-                .stream(&stream_id)
+                .get_or_insert(&stream_id)
                 .reject_while_recording("write");
             if let Err(err) = recording {
                 // Nothing is copied, so every destination this call was given is
@@ -361,7 +403,7 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
                 // missing that operation and must not seal. A neighbour's
                 // refusal is not the capture's failure — the taint on its
                 // destinations is the whole report.
-                let stream = self.scheduler.stream(&stream_id);
+                let stream = self.scheduler.get_or_insert(&stream_id);
                 if stream.capturing.owner() == Some(stream_id) {
                     stream.capturing.fail(err);
                 }
@@ -380,6 +422,9 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
             let mut written = self.write_set();
             written.push(desc.handle.clone());
             ExecuteScope::over(self, stream_id, written).execute(|server| {
+                desc.handle
+                    .ensure_device_writable()
+                    .map_err(ServerError::Io)?;
                 if contiguous_strides(&desc.shape) != desc.strides {
                     return Err(ServerError::Io(IoError::UnsupportedStrides {
                         backtrace: BackTrace::capture(),
@@ -395,7 +440,7 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
                     .streams_pool
                     .extend(server.scheduler.streams_to_align(&desc.handle));
                 let handle = desc.handle.clone();
-                let stream = server.scheduler.stream(&handle.stream);
+                let stream = server.scheduler.get_or_insert(&handle.stream);
                 let resource = stream.resource(desc.handle).map_err(ServerError::Io)?;
                 let task = ScheduleTask::Write {
                     data,
@@ -451,7 +496,7 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
             kernel: kernel.id(),
             variant: layout,
         };
-        let loaded = self.pipelines.load(&*kernel, &id, &self.scheduler.logger);
+        let loaded = self.pipelines.load(&*kernel, &id, self.scheduler.logger());
         let WgpuCompiledKernel {
             pipeline,
             compiler_info,
@@ -460,11 +505,13 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
             Ok(entry) => entry,
             Err(err) => {
                 let error = ServerError::Launch(err);
-                self.scheduler.stream(&stream_id).profile_failure(&error);
+                self.scheduler
+                    .get_or_insert(&stream_id)
+                    .profile_failure(&error);
                 if !launch_mode.discards_launch() {
                     let mut written = self.write_set();
                     written.extend(args.buffers_written(None).cloned());
-                    failed_writing(self, stream_id, written, error);
+                    self.fail_writing(stream_id, written, error);
                 }
                 return;
             }
@@ -493,6 +540,15 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
         // bytes nothing wrote.
         let mut written = self.write_set();
         written.extend(args.buffers_written(io.as_deref()).cloned());
+        let Some(written) = PeerLaunch::default().refuse_forbidden_writes(
+            self,
+            stream_id,
+            &args,
+            io.as_deref(),
+            written,
+        ) else {
+            return;
+        };
         // A dynamic count travels outside `resources`, so `buffers_read`
         // never names it — yet the indirect dispatch reads it as its grid
         // dimensions, which is exactly the garbage-as-cube-count read the
@@ -562,13 +618,13 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
     }
 
     fn compile_queued(&mut self) {
-        self.pipelines.compile_queued(&self.scheduler.logger);
+        self.pipelines.compile_queued(self.scheduler.logger());
     }
 
     fn flush(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
-        self.scheduler.execute_streams(vec![stream_id]);
+        self.scheduler.execute_streams(&[stream_id]);
 
-        let stream = self.scheduler.stream(&stream_id);
+        let stream = self.scheduler.get_or_insert(&stream_id);
 
         stream.flush(stream_id)
     }
@@ -581,7 +637,7 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
     ) -> DynFut<Result<(), ServerError>> {
         if let Err(err) = self
             .scheduler
-            .stream(&stream_id)
+            .get_or_insert(&stream_id)
             .reject_while_recording("sync")
         {
             return Box::pin(async move { Err(err) });
@@ -591,8 +647,8 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
         if let Err(err) = self.scheduler.ensure_written(handles.iter()) {
             return Box::pin(async move { Err(err) });
         }
-        self.scheduler.execute_streams(vec![stream_id]);
-        let stream = self.scheduler.stream(&stream_id);
+        self.scheduler.execute_streams(&[stream_id]);
+        let stream = self.scheduler.get_or_insert(&stream_id);
 
         stream.sync(stream_id)
     }
@@ -601,10 +657,10 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
         // Recorded launches do not execute, so a profile of the window would
         // measure nothing.
         self.scheduler
-            .stream(&stream_id)
+            .get_or_insert(&stream_id)
             .reject_while_recording("start_profile")?;
-        self.scheduler.execute_streams(vec![stream_id]);
-        let stream = self.scheduler.stream(&stream_id);
+        self.scheduler.execute_streams(&[stream_id]);
+        let stream = self.scheduler.get_or_insert(&stream_id);
         stream.start_profile(stream_id)
     }
 
@@ -613,8 +669,8 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
         stream_id: StreamId,
         token: ProfilingToken,
     ) -> Result<ProfileDuration, ProfileError> {
-        self.scheduler.execute_streams(vec![stream_id]);
-        let stream = self.scheduler.stream(&stream_id);
+        self.scheduler.execute_streams(&[stream_id]);
+        let stream = self.scheduler.get_or_insert(&stream_id);
 
         stream.end_profile(token, stream_id)
     }
@@ -623,17 +679,27 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
         // No `execute_streams`: the default reaches this through `end_profile`,
         // which has to flush what it is about to measure. An abandon measures
         // nothing, so it leaves the stream's queued work where it found it.
-        self.scheduler.stream(&stream_id).abandon_profile(token);
+        self.scheduler
+            .get_or_insert(&stream_id)
+            .abandon_profile(token);
     }
 
     fn memory_report(&mut self, stream_id: StreamId) -> Option<StreamMemoryReport> {
-        self.scheduler.execute_streams(vec![stream_id]);
-        let stream = self.scheduler.stream(&stream_id);
+        self.scheduler.execute_streams(&[stream_id]);
+        let stream = self.scheduler.get_or_insert(&stream_id);
         Some(StreamMemoryReport {
             stream: stream_id,
             pools: stream.memory.memory_report(),
-            auxiliary: stream.auxiliary.report(),
+            auxiliary: vec![stream.auxiliary.report(), stream.info_memory.report()],
         })
+    }
+
+    fn memory_available(&mut self, stream_id: StreamId) -> Option<u64> {
+        self.scheduler
+            .get_or_insert(&stream_id)
+            .memory
+            .storage()
+            .memory_available()
     }
 
     fn stream_ids(&self) -> Vec<StreamId> {
@@ -641,30 +707,32 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
     }
 
     fn memory_cleanup(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
-        self.scheduler.execute_streams(vec![stream_id]);
+        self.scheduler.execute_streams(&[stream_id]);
         self.scheduler
             .relocating(stream_id)
             .refuse_while_recording()?;
-        let stream = self.scheduler.stream(&stream_id);
-        // The info cache's buffers are live slices in the uniforms pool; an
-        // explicit cleanup exists to leave the pools empty, so every entry not
-        // pinned by a live graph goes too (entries are recreated on their next
-        // miss).
-        stream.info_cache.clear_unpinned();
-        self.scheduler.relocating(stream_id).reclaim()
+        let stream = self.scheduler.get_or_insert(&stream_id);
+        // An explicit cleanup gives back every info page no live graph pins a
+        // slot of. Submitted first, so no queued launch reads a slot given back.
+        stream.submit();
+        stream.info_memory.clear_unpinned();
+        self.scheduler.relocating(stream_id).reclaim()?;
+        self.scheduler
+            .get_or_insert(&stream_id)
+            .complete_import_releases()
     }
 
     fn allocation_mode(&mut self, mode: MemoryAllocationMode, stream_id: StreamId) {
-        self.scheduler.execute_streams(vec![stream_id]);
-        let stream = self.scheduler.stream(&stream_id);
+        self.scheduler.execute_streams(&[stream_id]);
+        let stream = self.scheduler.get_or_insert(&stream_id);
         stream.memory.mode(mode);
     }
 
     fn graph_prepare(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
         // Drain queued tasks first so pre-capture work is not attributed to
         // the capture window.
-        self.scheduler.execute_streams(vec![stream_id]);
-        let stream = self.scheduler.stream(&stream_id);
+        self.scheduler.execute_streams(&[stream_id]);
+        let stream = self.scheduler.get_or_insert(&stream_id);
 
         // The non-`NoCapture` state isolates this stream in the scheduler
         // (see `requires_isolation`) until the capture ends.
@@ -685,7 +753,7 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
         // no fence has to reclaim the run's frees first, and no second run
         // has anything to learn.
         self.scheduler
-            .stream(&stream_id)
+            .get_or_insert(&stream_id)
             .capturing
             .end_run(stream_id)
             .map(|_| true)
@@ -693,28 +761,32 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
 
     fn graph_start_run(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
         self.scheduler
-            .stream(&stream_id)
+            .get_or_insert(&stream_id)
             .capturing
             .start_run(stream_id)
     }
 
     fn begin_capture(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
+        self.scheduler
+            .get_or_insert(&stream_id)
+            .capturing
+            .ensure_planned_by(stream_id)?;
         // Materialize the planning run's work queued in the scheduler before the
         // recording window opens.
-        self.scheduler.execute_streams(vec![stream_id]);
-        let stream = self.scheduler.stream(&stream_id);
+        self.scheduler.execute_streams(&[stream_id]);
+        let stream = self.scheduler.get_or_insert(&stream_id);
 
-        stream.capturing.begin()?;
+        stream.capturing.begin(stream_id)?;
 
         // Submit the planning run's work and surface its failure now, so a planning run
         // failure is reported here — where the diagnostic points at the cause
         // — instead of dooming `end_capture` later.
-        let stream = self.scheduler.stream(&stream_id);
+        let stream = self.scheduler.get_or_insert(&stream_id);
         if let Err(err) = stream.flush(stream_id) {
             // The capture never opened: return to `NoCapture`, so a failed
             // `start_capture` leaves the stream fully usable and
             // re-capturable.
-            stream.info_cache.capture_discard();
+            stream.info_memory.capture_discard();
             stream.capturing.abort();
             return Err(err);
         }
@@ -723,8 +795,8 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
 
     fn end_capture(&mut self, stream_id: StreamId) -> Result<GraphId, ServerError> {
         // Materialize the recorded launches still queued in the scheduler.
-        self.scheduler.execute_streams(vec![stream_id]);
-        let stream = self.scheduler.stream(&stream_id);
+        self.scheduler.execute_streams(&[stream_id]);
+        let stream = self.scheduler.get_or_insert(&stream_id);
 
         // The capture is over even on the failure path below, so an error here
         // doesn't leave the stream stuck in capture/persistent state — and it
@@ -742,7 +814,7 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
                 // `Prepare` unwinds it, as `begin_capture` does when the
                 // planning flush fails, instead of leaving it held forever.
                 if stream.capturing.is_active() {
-                    stream.info_cache.capture_discard();
+                    stream.info_memory.capture_discard();
                     stream.capturing.abort();
                 }
                 return Err(err);
@@ -753,7 +825,7 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
         // for it on a failed replay; one that does not is answered for here,
         // since those launches never ran and now never will.
         let written = stream.capturing.take_recorded();
-        let touched = stream.capturing.take_touched();
+        let touched: Vec<_> = stream.capturing.drain_touched().collect();
 
         // A failure raised during the window — a rejected write, a failed or
         // skipped launch — means the recording is missing an operation:
@@ -771,7 +843,7 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
             false => doomed,
         };
         if let Some(err) = discarded {
-            stream.info_cache.capture_discard();
+            stream.info_memory.capture_discard();
             // The recording is thrown away, so the launches in it never run:
             // every buffer they were given is left as it was. The caller gets
             // the error below; the taint is what makes a read of one of those
@@ -783,14 +855,14 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
         let id = GraphId::new();
         // Seal the info-cache entries this capture pinned under the graph's
         // id, so `graph_destroy` can release them later.
-        stream.info_cache.capture_commit(id);
+        stream.info_memory.capture_commit(id);
         // Guard every page the recording touched, on whichever stream owns
         // it, so nothing on them moves or is reused for the graph's lifetime.
         let guards = touched
             .iter()
             .filter_map(|page| {
                 self.scheduler
-                    .stream(&page.stream)
+                    .get_or_insert(&page.stream)
                     .memory
                     .guard(page.location)
             })
@@ -800,7 +872,6 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
             WgpuGraph {
                 tasks: recording.tasks,
                 _guards: guards,
-                _uniforms: recording.uniform_pins,
                 _shared: recording.shared,
                 written,
             },
@@ -810,7 +881,7 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
 
     fn replay(&mut self, graph: GraphId, stream_id: StreamId) -> Result<(), ServerError> {
         // Order the replay after previously queued work on this stream.
-        self.scheduler.execute_streams(vec![stream_id]);
+        self.scheduler.execute_streams(&[stream_id]);
 
         // A use-after-free in the caller's own code, with the caller standing
         // right there, so it is returned. Nothing to taint either — the
@@ -836,13 +907,13 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
             .execute(|server| {
                 server
                     .scheduler
-                    .stream(&stream_id)
+                    .get_or_insert(&stream_id)
                     .reject_while_recording("replay")?;
                 let wgpu_graph = server
                     .graphs
                     .get(&graph)
                     .expect("checked above; nothing in the scope removes graphs");
-                let stream = server.scheduler.stream(&stream_id);
+                let stream = server.scheduler.get_or_insert(&stream_id);
                 stream.replay_graph(wgpu_graph);
                 Ok(())
             })
@@ -855,19 +926,19 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
         let Some(wgpu_graph) = self.graphs.remove(&graph) else {
             return;
         };
-        let stream = self.scheduler.stream(&stream_id);
+        let stream = self.scheduler.get_or_insert(&stream_id);
         // Submit any replay still sitting in the encoder before the pins drop:
         // a `queue.write_buffer` onto a reclaimed slice runs at the *next*
         // submit, ahead of everything already in the encoder, so it would reach
         // the GPU before the still-unsubmitted replay that reads it. The `Write`
         // path flushes on its own account, so this covers the writes that do
-        // not — the uniform uploads in `create_uniform`/`info_uniform`. Once the
+        // not — the uniform uploads in `info_uniform`. Once the
         // replay is submitted, queue ordering makes releasing the slices safe
         // with no host sync, unlike CUDA.
         stream.submit();
         // Release the info-cache entries this graph pinned; entries no other
         // live graph still pins are dropped, freeing their buffers.
-        stream.info_cache.graph_release(graph);
+        stream.info_memory.graph_release(graph);
         drop(wgpu_graph);
     }
 }
@@ -895,8 +966,8 @@ impl<C: WgpuCompiler> ServerStorage for WgpuServer<C> {
         self.scheduler.ensure_written([&binding].into_iter())?;
         let mut streams = vec![stream_id];
         streams.extend(self.scheduler.streams_to_align(&binding));
-        self.scheduler.execute_streams(streams);
-        let stream = self.scheduler.stream(&binding.stream);
+        self.scheduler.execute_streams(&streams);
+        let stream = self.scheduler.get_or_insert(&binding.stream);
         Ok(stream.memory.managed_resource(
             binding.memory,
             binding.offset_start,

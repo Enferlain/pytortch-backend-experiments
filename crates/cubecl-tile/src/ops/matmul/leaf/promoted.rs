@@ -1,12 +1,17 @@
 //! The promoted accumulator form of the register nest: the `mr × nr` block is the accumulator,
 //! kept in `T` across calls and drained once.
 
+use crate::tile::kind::plane::registers::{RA, assert_whole_cells, register_line_width};
 use cubecl::prelude::*;
 
-use super::registers;
+use super::registers::{self, block_cell};
 use super::scale::Side;
 use crate::ops::matmul::base::contracted_matrix;
-use crate::*;
+use crate::ops::matmul::leaf::registers::RegisterBlock;
+use crate::space::base::Space;
+use crate::space::matrix::MatrixDimensions;
+use crate::tile::base::Tile;
+use crate::tile::kind::plane::registers::RegisterData;
 
 /// [`RegisterData::mma`]: `this += lhs · rhs` over the block.
 #[cube]
@@ -20,7 +25,7 @@ pub fn mma<T: Numeric, EL: Numeric, ER: Numeric>(
     register_line_width(this.vector_size());
     // A load stored across several columns reads as their runs along the contraction.
     let rhs_load = rhs.vector_tile();
-    let vw = comptime!(rhs_load.run_length());
+    let vw = comptime!(rhs_load.as_stated().run_length());
     let lw = lhs.vector_size();
     let contracted_per_step = comptime!(this.contracted_per_step());
     // A packed rhs is served at its packing factor, so this checks the block was opened by it:
@@ -57,7 +62,7 @@ pub fn mma<T: Numeric, EL: Numeric, ER: Numeric>(
         &lhs.placement().space,
         &rhs.placement().space
     ]));
-    let kc = operands.contracted_extent(out);
+    let kc = operands.shape().contracted_extent(out.shape());
     let (mr, nr) = comptime!((this.mr(), this.nr()));
 
     // Read the column edge off the operands so a split column group stays one edge.
@@ -76,7 +81,7 @@ pub fn mma<T: Numeric, EL: Numeric, ER: Numeric>(
     let config = comptime!(this.config());
     // The scalars the block holds: a line a cell, one value where a cell sums a run, a run's
     // partials where it keeps them.
-    let unroll = comptime!(mr * nr * this.vector_size() <= config.budget);
+    let unroll = comptime!(mr * nr * this.vector_size() <= config.budget_register_count);
     let component_fanout = config.component_fanout;
 
     // Every value this block reads is read under its factor, so an `e2m1` operand is read
@@ -107,14 +112,16 @@ pub fn mma<T: Numeric, EL: Numeric, ER: Numeric>(
         &rhs_scales,
         data,
         lw,
-        contracted_per_step,
         lined_along_k,
         comptime!(rhs_load.values() / vw),
-        mr,
-        nr,
         kc,
-        unroll,
         component_fanout,
+        comptime!(RegisterBlock {
+            mr,
+            nr,
+            contracted_per_step,
+            unroll,
+        }),
         semiring,
     );
 }
@@ -160,10 +167,11 @@ pub fn mma_block<T: Numeric, EL: Numeric, ER: Numeric>(
         this.vector_size()
     ));
     let (mr, nr, lw) = (this.mr(), this.nr(), lhs.vector_size());
+    let this_width = this.vector_size();
     let kc = comptime!(lhs.nr() * lw);
     // A block over budget walks its columns at runtime: unrolled, every cell's read and step
     // is spelled out once per step of the contraction.
-    let unroll = comptime!(mr * nr * this.vector_size() <= this.config().budget);
+    let unroll = comptime!(mr * nr * this.vector_size() <= this.config().budget_register_count);
     let data = this.lines_mut::<T>();
     let rhs_dimensions = comptime!(
         MatrixDimensions::new(&rhs.placement().space, kc, nr * vw)
@@ -180,10 +188,12 @@ pub fn mma_block<T: Numeric, EL: Numeric, ER: Numeric>(
         #[unroll]
         for i in 0..mr {
             let line = lhs.lines::<EL>()[i * lhs.nr() + k / lw];
-            let a = Vector::<T, RA>::cast_from(line.extract(comptime!(k % lw)));
+            let scalar = line.extract(comptime!(k % lw));
+            register_line_width(this_width);
+            let a = Vector::<T, RA>::cast_from(scalar);
             #[unroll(unroll)]
             for n in 0..nr {
-                let at = i * nr + n;
+                let at = block_cell(i, n, nr);
                 data[at] = semiring.step::<Vector<T, RA>>(a, b[n], data[at]);
             }
         }

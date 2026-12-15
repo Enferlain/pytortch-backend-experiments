@@ -1,7 +1,11 @@
 //! The block and depth a contraction is cut to, shared by every nest schedule.
 
+use crate::layout::projection::walk_units::WalkUnits;
 use crate::ops::matmul::base::contracted_matrix;
-use crate::*;
+use crate::space::base::Space;
+use crate::space::dimension::Dimension;
+use crate::space::matrix::{MatrixDimensions, NoMatrix};
+use crate::tile::kind::memory::view::projected::line_extents;
 
 #[derive(Clone, Debug)]
 pub struct ContractShape {
@@ -133,7 +137,7 @@ impl ContractShape {
         self.batch_extents().iter().product()
     }
 
-    /// The block's size in scalars, as [`SoftwareMatmul::budget`] counts it.
+    /// The block's size in scalars, as [`SoftwareMatmul::budget_register_count`] counts it.
     pub fn scalars(&self) -> usize {
         self.mr * self.nr * self.contracted_per_step * self.aw * self.spread
     }

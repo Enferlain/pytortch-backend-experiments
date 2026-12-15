@@ -1,16 +1,25 @@
 //! A shared-memory destination planes add into atomically, and a tile that reads the sum back.
 
+use crate::tile::kind::memory::base::Overhang;
 use core::marker::PhantomData;
 
 use cubecl::ir::{ExpandValue, VectorSize};
 use cubecl::prelude::*;
-use cubecl::unexpanded;
 use cubecl_std::tensor::{
     ErasedTensor, ErasedTensorExpand, ErasedTensorOperationsExpand, ReadsLines, WriteOnly,
     WritesLines,
 };
 
-use crate::*;
+use crate::layout::projection::runtime_map::RuntimeMap;
+use crate::layout::row_arrangement::base::LineBytes;
+use crate::operand::packing::Packing;
+use crate::operand::storage::Write;
+use crate::space::partition::level::Level;
+use crate::stage::base::StageStorage;
+use crate::tile::base::Tile;
+use crate::tile::kind::memory::base::{Backing, Memory};
+use crate::tile::kind::memory::stage::StageForm;
+use crate::tile::kind::raw::RawCall;
 
 /// A cube's shared-memory accumulator over one box, summing in the element it was opened with,
 /// read back at the element of the tile it was opened over.
@@ -71,9 +80,7 @@ pub fn smem_accumulation<A: Numeric>(this: &Tile) -> SmemAccumulation {
         &space,
         1usize,
         comptime!(Level::copied_by_cube(units)),
-        Backing::new_WriteCall(RawCall::of::<A>(
-            ErasedTensor::<A, WriteOnly>::of_smem_accumulate(&values),
-        )),
+        Backing::new_WriteCall(RawCall::of::<A>(smem_accumulate_sink::<A>(&values))),
         comptime!(Packing::Plain),
         form.clone(),
         RuntimeMap::integral(form.physical_rank()),
@@ -85,9 +92,9 @@ pub fn smem_accumulation<A: Numeric>(this: &Tile) -> SmemAccumulation {
         &space,
         1usize,
         comptime!(Level::copied_by_cube(units)),
-        Backing::new_ReadCall(RawCall::of::<Served>(
-            ErasedTensor::<Served, ReadOnly>::of_smem_load::<A>(&values),
-        )),
+        Backing::new_ReadCall(RawCall::of::<Served>(smem_load_source::<A, Served>(
+            &values,
+        ))),
         comptime!(Packing::Plain),
         form.clone(),
         RuntimeMap::integral(form.physical_rank()),
@@ -101,45 +108,26 @@ pub fn smem_accumulation<A: Numeric>(this: &Tile) -> SmemAccumulation {
     }
 }
 
-/// The erased tensors over a shared buffer of atomics.
-pub trait SmemAccumulateSink<E: Numeric> {
-    /// The sink that adds into `values`, one scalar per line.
-    fn of_smem_accumulate(_values: &Shared<[Atomic<E>]>) -> ErasedTensor<E, WriteOnly> {
-        unexpanded!()
-    }
-
-    fn __expand_of_smem_accumulate(
-        _scope: &Scope,
-        values: &<Shared<[Atomic<E>]> as CubeType>::ExpandType,
-    ) -> ErasedTensorExpand<E, WriteOnly> {
-        ErasedTensorExpand::new(SmemAccumulate::<E> {
-            values: ExpandTypeClone::clone_unchecked(values),
-            _e: PhantomData,
-        })
-    }
+/// The sink that adds into `values`, a shared buffer of atomics, one scalar per line.
+#[cube]
+fn smem_accumulate_sink<E: Numeric>(values: &Shared<[Atomic<E>]>) -> ErasedTensor<E, WriteOnly> {
+    intrinsic!(|_| ErasedTensorExpand::new(SmemAccumulate::<E> {
+        values: ExpandTypeClone::clone_unchecked(values),
+        _e: PhantomData,
+    }))
 }
 
-impl<E: Numeric> SmemAccumulateSink<E> for ErasedTensor<E, WriteOnly> {}
-
-/// The source that loads out of a buffer of atomics summing in `A`, served as `T`.
-pub trait SmemLoadSource<T: Numeric> {
-    /// The source that loads `values`, cast to `T`, one scalar per line.
-    fn of_smem_load<A: Numeric>(_values: &Shared<[Atomic<A>]>) -> ErasedTensor<T, ReadOnly> {
-        unexpanded!()
-    }
-
-    fn __expand_of_smem_load<A: Numeric>(
-        _scope: &Scope,
-        values: &<Shared<[Atomic<A>]> as CubeType>::ExpandType,
-    ) -> ErasedTensorExpand<T, ReadOnly> {
-        ErasedTensorExpand::new(SmemLoad::<A, T> {
-            values: ExpandTypeClone::clone_unchecked(values),
-            _t: PhantomData,
-        })
-    }
+/// The source that loads `values`, a shared buffer of atomics summing in `A`, cast to `T`, one
+/// scalar per line.
+#[cube]
+fn smem_load_source<A: Numeric, T: Numeric>(
+    values: &Shared<[Atomic<A>]>,
+) -> ErasedTensor<T, ReadOnly> {
+    intrinsic!(|_| ErasedTensorExpand::new(SmemLoad::<A, T> {
+        values: ExpandTypeClone::clone_unchecked(values),
+        _t: PhantomData,
+    }))
 }
-
-impl<T: Numeric> SmemLoadSource<T> for ErasedTensor<T, ReadOnly> {}
 
 /// A backing that adds into a shared buffer of `Atomic<E>`. Writes and never reads.
 struct SmemAccumulate<E: Numeric> {

@@ -1,11 +1,28 @@
 //! The straight transport: the destination filled whole lines at a time, in its own physical order,
 //! or in the source's where an engine moves them.
 
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::tile::kind::memory::base::Guard;
+use crate::tile::kind::memory::stage::stage_compaction;
 use cubecl::prelude::*;
 use cubecl_std::tensor::layout::CoordsDyn;
 
 use super::padded::widened_shape;
-use crate::*;
+use crate::layout::compaction::base::Compaction;
+use crate::layout::compaction::step::CompactionStep;
+use crate::layout::projection::axis_map::Composition;
+use crate::layout::projection::base::Projection;
+use crate::layout::projection::buffer_layout::BufferLayout;
+use crate::layout::projection::runtime_map::RuntimeMap;
+use crate::space::base::Space;
+use crate::space::coords::Coords;
+use crate::space::extent::Extent;
+use crate::space::partition::level::Level;
+use crate::stage::engine::base::move_lines;
+use crate::stage::engine::sync_per_unit::sync_lines;
+use crate::stage::transport::padded::Padding;
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::memory::view::masked::Masked;
 
 #[cube]
 pub fn fill_straight<I2: Numeric, WP2: Size>(
@@ -52,7 +69,7 @@ pub fn fill_straight<I2: Numeric, WP2: Size>(
     let fill = comptime!(this.access().copy.clone());
     let total_c = total.constant();
     // A gathered destination's line count must equal the compacted window's.
-    let cells = comptime!(compaction.as_ref().map(|c| c.cells(w)));
+    let cells = comptime!(compaction.as_ref().map(|c| c.cells_in_lines_of(w)));
     comptime!(assert!(
         cells.is_none_or(|n| total_c.is_some_and(|t| t as usize == n)),
         "Memory::fill_straight: a gathered source fills a destination of {total_c:?} lines, \
@@ -264,7 +281,10 @@ fn plain_source<'a, I2: Numeric, W: Size>(
 /// The innermost extent of `space` in cells, checked against both widths; `None` when `Dynamic`.
 /// The extent must be a whole number of `sw`-wide source lines.
 pub fn fill_extent(space: &Space, sw: usize, w: usize, check: bool) -> Option<usize> {
-    match space.extent_raw(space.dimension_at(space.rank() - 1)) {
+    match space
+        .shape()
+        .extent_raw(space.dimension_at(space.rank() - 1))
+    {
         Extent::Static(e) => static_fill_extent(e, sw),
         Extent::Dynamic => dynamic_fill_extent(sw, w, check),
     }

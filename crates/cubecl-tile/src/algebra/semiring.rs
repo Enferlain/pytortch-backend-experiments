@@ -2,8 +2,9 @@
 
 use cubecl::prelude::*;
 
+use super::carrier::Carrier;
+use super::monoid::Monoid;
 use crate::comptime_only;
-use crate::{Carrier, Monoid};
 
 /// A product monoid and the accumulation monoid its products sum into.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -35,8 +36,9 @@ impl Semiring {
     }
 }
 
-/// `semiring.step(a, b, acc)`, the pair [`Monoid::combine`] documents.
+// Written by hand: a comptime-only type has no `{Name}Expand` for `#[cube]` to target.
 impl Semiring {
+    /// `acc + (lhs * rhs)` under this semiring, the pair [`Monoid::combine`] documents.
     pub fn step<T: Carrier + CubePrimitive>(self, lhs: T, rhs: T, acc: T) -> T {
         Semiring::step_of::<T>(lhs, rhs, acc, self)
     }

@@ -3,7 +3,8 @@
 use cubecl::ir::Scope;
 use cubecl::prelude::*;
 
-use crate::{Coords, Dimension, Space};
+use crate::space::coords::Coords;
+use crate::{Dimension, Space};
 
 /// Coordinate dependence of a recipe, queried while a kernel is expanded.
 pub trait Reads {
@@ -19,7 +20,9 @@ pub trait FactorReads {
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
 pub struct RecipeCoords {
+    /// Where the evaluated tile starts, one coordinate per dimension, read by position.
     origin: Coords<u32>,
+    /// The read's offset from `origin`, one coordinate per dimension, read by position.
     offset: Coords<u32>,
     #[cube(comptime)]
     space: Space,

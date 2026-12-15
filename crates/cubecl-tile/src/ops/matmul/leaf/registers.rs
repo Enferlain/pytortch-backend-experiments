@@ -1,9 +1,36 @@
 //! The `mr × nr` register block: seed it from the accumulator, contract into it, commit it back.
 
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::tile::packing::view::values_at;
 use cubecl::prelude::*;
-use cubecl_std::tensor::layout::Coords2d;
 
-use crate::*;
+use crate::algebra::monoid::Monoid;
+use crate::algebra::semiring::Semiring;
+use crate::operand::packing::Packing;
+use crate::ops::line_position::LinePosition;
+use crate::tile::accumulator::accumulate_view::AccumulateView;
+use crate::tile::factor::FactorReader;
+use crate::tile::kind::memory::view::matrix::MatrixView;
+
+/// The `mr × nr` register block a unit contracts into.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct RegisterBlock {
+    /// The block's rows (`mr`), in rows.
+    pub mr: usize,
+    /// The block's columns (`nr`), in cells.
+    pub nr: usize,
+    /// The contracted values of a cell one step of the rhs brings, in values.
+    pub contracted_per_step: usize,
+    /// Whether the block's loops unroll.
+    pub unroll: bool,
+}
+
+/// The index of the cell at `row`, `col` of a block `col_count` cells wide, its rows laid one
+/// after the other.
+#[cube(harness)]
+pub fn block_cell(row: usize, col: usize, #[comptime] col_count: usize) -> usize {
+    row * col_count + col
+}
 
 /// `c += lhs · rhs` over the block, one line of the contraction at a time, each factor times its
 /// scales.
@@ -15,16 +42,19 @@ pub fn contract<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size
     rhs_scales: &FactorReader,
     c: &mut Array<Vector<E, V>>,
     #[comptime] lw: usize,
-    #[comptime] contracted_per_step: usize,
     #[comptime] along_k: bool,
     #[comptime] columns: usize,
-    #[comptime] mr: usize,
-    #[comptime] nr: usize,
     #[comptime] kc: usize,
-    #[comptime] unroll: bool,
     #[comptime] component_fanout: bool,
+    #[comptime] block: RegisterBlock,
     #[comptime] semiring: Semiring,
 ) {
+    let RegisterBlock {
+        nr,
+        contracted_per_step,
+        unroll,
+        ..
+    } = block;
     comptime!(assert!(
         columns == 1 || along_k,
         "mm: a rhs load holds the runs of {columns} columns along the contraction, and this rhs \
@@ -32,29 +62,17 @@ pub fn contract<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size
     ));
     let mut b = Array::<Vector<E, V>>::new(nr);
     let width = comptime!(if along_k { contracted_per_step } else { lw });
-    let lines = kc / width;
-    let tail = kc % width;
+    let LinePosition {
+        line: lines,
+        component: tail,
+    } = comptime!(LinePosition::of(kc, width));
     // Constant units let the backend merge an `mr`-row fan-out's repeated line reads into one.
     let fixed = along_k || (component_fanout && lw > 1) || lw == 1;
 
     #[unroll(unroll)]
     for line in 0..lines {
         line_update::<E, EL, L, ER, V, RL>(
-            lhs,
-            lhs_scales,
-            rhs,
-            rhs_scales,
-            c,
-            &mut b,
-            line,
-            lw,
-            fixed,
-            contracted_per_step,
-            along_k,
-            columns,
-            mr,
-            nr,
-            unroll,
+            lhs, lhs_scales, rhs, rhs_scales, c, &mut b, line, lw, fixed, along_k, columns, block,
             semiring,
         );
     }
@@ -73,12 +91,9 @@ pub fn contract<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size
             comptime!(lines) as u32,
             0usize,
             comptime!(Some(unit)),
-            contracted_per_step,
             along_k,
             columns,
-            mr,
-            nr,
-            unroll,
+            block,
             semiring,
         );
     }
@@ -97,12 +112,9 @@ fn line_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>
     line: usize,
     #[comptime] lw: usize,
     #[comptime] fixed: bool,
-    #[comptime] contracted_per_step: usize,
     #[comptime] along_k: bool,
     #[comptime] columns: usize,
-    #[comptime] mr: usize,
-    #[comptime] nr: usize,
-    #[comptime] unroll: bool,
+    #[comptime] block: RegisterBlock,
     #[comptime] semiring: Semiring,
 ) {
     if along_k {
@@ -117,17 +129,14 @@ fn line_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>
             line as u32,
             0usize,
             comptime!(Some(0usize)),
-            contracted_per_step,
             along_k,
             columns,
-            mr,
-            nr,
-            unroll,
+            block,
             semiring,
         );
     } else {
         units_update::<E, EL, L, ER, V, RL>(
-            lhs, lhs_scales, rhs, rhs_scales, c, b, line, lw, fixed, mr, nr, unroll, semiring,
+            lhs, lhs_scales, rhs, rhs_scales, c, b, line, lw, fixed, block, semiring,
         );
     }
 }
@@ -154,33 +163,18 @@ fn rank1_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size
     k_line: u32,
     unit: usize,
     #[comptime] fixed: Option<usize>,
-    #[comptime] contracted_per_step: usize,
     #[comptime] along_k: bool,
     #[comptime] columns: usize,
-    #[comptime] mr: usize,
-    #[comptime] nr: usize,
-    #[comptime] unroll: bool,
+    #[comptime] block: RegisterBlock,
     #[comptime] semiring: Semiring,
 ) {
     if along_k {
         rank1_update_along_k::<E, EL, L, ER, V, RL>(
-            lhs,
-            lhs_scales,
-            rhs,
-            rhs_scales,
-            c,
-            k_line,
-            contracted_per_step,
-            columns,
-            mr,
-            nr,
-            unroll,
-            semiring,
+            lhs, lhs_scales, rhs, rhs_scales, c, k_line, columns, block, semiring,
         );
     } else {
         rank1_update_across_k::<E, EL, L, ER, V, RL>(
-            lhs, lhs_scales, rhs, rhs_scales, c, b, k, k_line, unit, fixed, mr, nr, unroll,
-            semiring,
+            lhs, lhs_scales, rhs, rhs_scales, c, b, k, k_line, unit, fixed, block, semiring,
         );
     }
 }
@@ -198,18 +192,16 @@ fn units_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size
     line: usize,
     #[comptime] lw: usize,
     #[comptime] fixed: bool,
-    #[comptime] mr: usize,
-    #[comptime] nr: usize,
-    #[comptime] unroll: bool,
+    #[comptime] block: RegisterBlock,
     #[comptime] semiring: Semiring,
 ) {
     if fixed {
         fixed_units_update::<E, EL, L, ER, V, RL>(
-            lhs, lhs_scales, rhs, rhs_scales, c, b, line, lw, mr, nr, unroll, semiring,
+            lhs, lhs_scales, rhs, rhs_scales, c, b, line, lw, block, semiring,
         );
     } else {
         dynamic_units_update::<E, EL, L, ER, V, RL>(
-            lhs, lhs_scales, rhs, rhs_scales, c, b, line, lw, mr, nr, unroll, semiring,
+            lhs, lhs_scales, rhs, rhs_scales, c, b, line, lw, block, semiring,
         );
     }
 }
@@ -225,9 +217,7 @@ fn fixed_units_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL
     b: &mut Array<Vector<E, V>>,
     line: usize,
     #[comptime] lw: usize,
-    #[comptime] mr: usize,
-    #[comptime] nr: usize,
-    #[comptime] unroll: bool,
+    #[comptime] block: RegisterBlock,
     #[comptime] semiring: Semiring,
 ) {
     #[unroll]
@@ -243,9 +233,7 @@ fn fixed_units_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL
             line as u32,
             0usize,
             comptime!(Some(unit)),
-            mr,
-            nr,
-            unroll,
+            block,
             semiring,
         );
     }
@@ -262,9 +250,7 @@ fn dynamic_units_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, 
     b: &mut Array<Vector<E, V>>,
     line: usize,
     #[comptime] lw: usize,
-    #[comptime] mr: usize,
-    #[comptime] nr: usize,
-    #[comptime] unroll: bool,
+    #[comptime] block: RegisterBlock,
     #[comptime] semiring: Semiring,
 ) {
     for unit in 0..lw {
@@ -279,15 +265,15 @@ fn dynamic_units_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, 
             line as u32,
             unit,
             comptime!(None),
-            mr,
-            nr,
-            unroll,
+            block,
             semiring,
         );
     }
 }
 
-/// [`rank1_update`] of an rhs lined along the contraction.
+/// [`rank1_update`] of an rhs lined along the contraction. Issues rhs values, rhs scales, and
+/// native-width lhs loads before widening unscaled narrow lhs elements (such as `bf16`) to `E`
+/// on consumption, overlapping memory loads without inflating register pressure.
 #[cube]
 fn rank1_update_along_k<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>(
     lhs: &MatrixView<'_, Vector<EL, L>>,
@@ -296,13 +282,11 @@ fn rank1_update_along_k<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, 
     rhs_scales: &FactorReader,
     c: &mut Array<Vector<E, V>>,
     k_line: u32,
-    #[comptime] contracted_per_step: usize,
     #[comptime] columns: usize,
-    #[comptime] mr: usize,
-    #[comptime] nr: usize,
-    #[comptime] unroll: bool,
+    #[comptime] block: RegisterBlock,
     #[comptime] semiring: Semiring,
 ) {
+    let contracted_per_step = block.contracted_per_step;
     let cell = V::value();
     comptime!(assert!(
         cell == contracted_per_step || cell == 1,
@@ -310,32 +294,168 @@ fn rank1_update_along_k<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, 
     ));
     let summed = comptime!(cell == 1);
     let scale_sum = comptime!(summed && semiring == Semiring::SumProd);
+    let rhs_held = read_rhs_groups::<ER, RL>(rhs, k_line, block.nr / columns, block.unroll);
+    let rhs_scale_vals = preload_rhs_scales(rhs_scales, k_line, block.nr, block.unroll);
+    if comptime!(!lhs_scales.scaled) {
+        contract_along_k::<E, EL, L, ER, V, RL>(
+            &read_lhs_raw::<EL, L>(lhs, k_line, block.mr, block.unroll),
+            &rhs_held,
+            &rhs_scale_vals,
+            rhs_scales,
+            c,
+            columns,
+            block,
+            summed,
+            scale_sum,
+            semiring,
+        );
+    } else {
+        contract_along_k::<E, E, L, ER, V, RL>(
+            &read_lhs_scaled::<E, EL, L>(lhs, lhs_scales, k_line, block.mr, block.unroll),
+            &rhs_held,
+            &rhs_scale_vals,
+            rhs_scales,
+            c,
+            columns,
+            block,
+            summed,
+            scale_sum,
+            semiring,
+        );
+    }
+}
+
+/// Preload all `groups` rhs lines for `k_line`.
+#[cube]
+fn read_rhs_groups<ER: Numeric, RL: Size>(
+    rhs: &MatrixView<'_, Vector<ER, RL>>,
+    k_line: u32,
+    #[comptime] groups: usize,
+    #[comptime] unroll: bool,
+) -> Array<Vector<ER, RL>> {
+    let mut held = Array::<Vector<ER, RL>>::new(groups);
+    #[unroll(unroll)]
+    for g in 0..groups {
+        held[g] = rhs.read((g as u32, k_line));
+    }
+    held
+}
+
+/// Preload `nr` rhs scales for `k_line` when scaled, or return an unused placeholder array otherwise.
+#[cube]
+fn preload_rhs_scales(
+    rhs_scales: &FactorReader,
+    k_line: u32,
+    #[comptime] nr: usize,
+    #[comptime] unroll: bool,
+) -> Array<f32> {
+    if comptime!(rhs_scales.scaled) {
+        read_rhs_scales(rhs_scales, k_line, nr, unroll)
+    } else {
+        Array::<f32>::new(1usize)
+    }
+}
+
+/// Read `nr` rhs scales for `k_line`.
+#[cube]
+fn read_rhs_scales(
+    rhs_scales: &FactorReader,
+    k_line: u32,
+    #[comptime] nr: usize,
+    #[comptime] unroll: bool,
+) -> Array<f32> {
+    let mut vals = Array::<f32>::new(nr);
+    #[unroll(unroll)]
+    for n in 0..nr {
+        vals[n] = rhs_scales.scale_at_pos((n as u32, k_line));
+    }
+    vals
+}
+
+/// The preloaded rhs scale for column `n`, or `1.0` when `rhs_scales` is unscaled.
+#[cube]
+fn preloaded_rhs_scale(rhs_scale_vals: &Array<f32>, rhs_scales: &FactorReader, n: usize) -> f32 {
+    if comptime!(rhs_scales.scaled) {
+        rhs_scale_vals[n]
+    } else {
+        1.0f32.runtime()
+    }
+}
+
+/// Read `mr` native-width lhs lines for `k_line` without widening.
+#[cube]
+fn read_lhs_raw<EL: Numeric, L: Size>(
+    lhs: &MatrixView<'_, Vector<EL, L>>,
+    k_line: u32,
+    #[comptime] mr: usize,
+    #[comptime] unroll: bool,
+) -> Array<Vector<EL, L>> {
+    let mut a = Array::<Vector<EL, L>>::new(mr);
+    #[unroll(unroll)]
+    for i in 0..mr {
+        a[i] = lhs.read((i as u32, k_line));
+    }
+    a
+}
+
+/// Read, widen to `E`, and scale `mr` lhs lines for `k_line`.
+#[cube]
+fn read_lhs_scaled<E: Numeric, EL: Numeric, L: Size>(
+    lhs: &MatrixView<'_, Vector<EL, L>>,
+    lhs_scales: &FactorReader,
+    k_line: u32,
+    #[comptime] mr: usize,
+    #[comptime] unroll: bool,
+) -> Array<Vector<E, L>> {
     let mut a = Array::<Vector<E, L>>::new(mr);
     #[unroll(unroll)]
     for i in 0..mr {
         let pos = (i as u32, k_line);
         a[i] = lhs_scales.apply::<E, L>(Vector::<E, L>::cast_from(lhs.read(pos)), pos);
     }
+    a
+}
+
+/// Contract preloaded `a` (element `EA`) and `rhs_held` into `c` across the register block.
+#[cube]
+fn contract_along_k<E: Numeric, EA: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>(
+    a: &Array<Vector<EA, L>>,
+    rhs_held: &Array<Vector<ER, RL>>,
+    rhs_scale_vals: &Array<f32>,
+    rhs_scales: &FactorReader,
+    c: &mut Array<Vector<E, V>>,
+    #[comptime] columns: usize,
+    #[comptime] block: RegisterBlock,
+    #[comptime] summed: bool,
+    #[comptime] scale_sum: bool,
+    #[comptime] semiring: Semiring,
+) {
+    let RegisterBlock {
+        mr,
+        nr,
+        contracted_per_step,
+        unroll,
+    } = block;
+    let groups = nr / columns;
     #[unroll(unroll)]
-    for g in 0..(nr / columns) {
-        let held = rhs.read((g as u32, k_line));
+    for g in 0..groups {
+        let held = rhs_held[g];
         #[unroll]
         for j in 0..columns {
             let n = g * columns + j;
-            let pos = (n as u32, k_line);
-            // In `E`, so an integer operand doesn't round the scale or wrap.
+            let rhs_scale = preloaded_rhs_scale(rhs_scale_vals, rhs_scales, n);
             let values =
                 values_at::<E, ER, RL, L>(held, j * contracted_per_step, comptime!(Packing::Plain));
-            let values = scaled_where::<E, L>(values, rhs_scales, pos, !scale_sum);
+            let values = scaled_value_where::<E, L>(values, rhs_scales, rhs_scale, !scale_sum);
             #[unroll(unroll)]
             for i in 0..mr {
-                let at = i * nr + n;
-                c[at] = run_step::<E, L, V>(
+                let at = block_cell(i, n, nr);
+                c[at] = run_step_raw::<E, EA, L, V>(
                     c[at],
                     a[i],
                     values,
                     rhs_scales,
-                    pos,
+                    rhs_scale,
                     contracted_per_step,
                     summed,
                     scale_sum,
@@ -346,42 +466,44 @@ fn rank1_update_along_k<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, 
     }
 }
 
-/// `values` under `scales` at `pos` where `scaled`, as they are otherwise.
+/// `values` under preloaded `scale` where `scaled`, as they are otherwise.
 #[cube]
-fn scaled_where<E: Numeric, W: Size>(
+fn scaled_value_where<E: Numeric, W: Size>(
     values: Vector<E, W>,
     scales: &FactorReader,
-    pos: Coords2d,
+    scale: f32,
     #[comptime] scaled: bool,
 ) -> Vector<E, W> {
     if scaled {
-        scales.apply::<E, W>(values, pos)
+        scales.apply_scale::<E, W>(values, scale)
     } else {
         values
     }
 }
 
-/// `cell` after one step of the run `a · values`: their sum combined in, under the rhs's scale
-/// where `scale_sum`, where the cell is `summed`; their products lane by lane otherwise.
+/// `cell` after one step of the run `a · values`: their sum combined in, under the preloaded rhs
+/// `scale` where `scale_sum`, where the cell is `summed`; their products lane by lane otherwise.
+/// Keeps `a` in its native element `EA` until each element is consumed so narrow operands do not
+/// widen all `mr` rows at once.
 #[cube]
-fn run_step<E: Numeric, L: Size, V: Size>(
+fn run_step_raw<E: Numeric, EA: Numeric, L: Size, V: Size>(
     cell: Vector<E, V>,
-    a: Vector<E, L>,
+    a: Vector<EA, L>,
     values: Vector<E, L>,
     rhs_scales: &FactorReader,
-    pos: Coords2d,
+    scale: f32,
     #[comptime] contracted_per_step: usize,
     #[comptime] summed: bool,
     #[comptime] scale_sum: bool,
     #[comptime] semiring: Semiring,
 ) -> Vector<E, V> {
     if summed {
-        summed_run_step::<E, L, V>(
+        summed_run_step_raw::<E, EA, L, V>(
             cell,
             a,
             values,
             rhs_scales,
-            pos,
+            scale,
             contracted_per_step,
             scale_sum,
             semiring,
@@ -395,14 +517,14 @@ fn run_step<E: Numeric, L: Size, V: Size>(
     }
 }
 
-/// [`run_step`] into a cell that takes the run's sum.
+/// [`run_step_raw`] into a cell that takes the run's sum.
 #[cube]
-fn summed_run_step<E: Numeric, L: Size, V: Size>(
+fn summed_run_step_raw<E: Numeric, EA: Numeric, L: Size, V: Size>(
     cell: Vector<E, V>,
-    a: Vector<E, L>,
+    a: Vector<EA, L>,
     values: Vector<E, L>,
     rhs_scales: &FactorReader,
-    pos: Coords2d,
+    scale: f32,
     #[comptime] contracted_per_step: usize,
     #[comptime] scale_sum: bool,
     #[comptime] semiring: Semiring,
@@ -416,7 +538,7 @@ fn summed_run_step<E: Numeric, L: Size, V: Size>(
             sum,
         );
     }
-    let sum = scaled_where::<E, V>(sum, rhs_scales, pos, scale_sum);
+    let sum = scaled_value_where::<E, V>(sum, rhs_scales, scale, scale_sum);
     semiring.add().combine::<Vector<E, V>>(cell, sum)
 }
 
@@ -434,11 +556,10 @@ fn rank1_update_across_k<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size,
     k_line: u32,
     unit: usize,
     #[comptime] fixed: Option<usize>,
-    #[comptime] mr: usize,
-    #[comptime] nr: usize,
-    #[comptime] unroll: bool,
+    #[comptime] block: RegisterBlock,
     #[comptime] semiring: Semiring,
 ) {
+    let RegisterBlock { mr, nr, unroll, .. } = block;
     #[unroll(unroll)]
     for n in 0..nr {
         let pos = (k as u32, n as u32);
@@ -455,7 +576,8 @@ fn rank1_update_across_k<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size,
         #[unroll(unroll)]
         for n in 0..nr {
             // A single fma; `+= a * b` would lower to a mul and a dependent add.
-            c[i * nr + n] = semiring.step::<Vector<E, V>>(a, b[n], c[i * nr + n]);
+            c[block_cell(i, n, nr)] =
+                semiring.step::<Vector<E, V>>(a, b[n], c[block_cell(i, n, nr)]);
         }
     }
 }
@@ -479,19 +601,141 @@ pub fn spread_guard(spread: usize, cols: usize) -> bool {
     spread > 1 && !cols.is_multiple_of(spread)
 }
 
+/// A register block and how it lands in its accumulator: what [`seed`] and [`commit`] read.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct AccumulatedBlock {
+    /// The block, its loops unrolled as its unsplit contraction's are.
+    pub block: RegisterBlock,
+    /// The sink cells each block column gathers, in cells.
+    pub spread: usize,
+    /// The accumulator's vector width, in values.
+    pub accumulator_width: usize,
+    /// The sink's columns, in cells.
+    pub cols: usize,
+}
+
+impl AccumulatedBlock {
+    /// The block an in-bounds contraction of a split runs with: unrolled, since a split is in
+    /// register budget.
+    pub fn in_bounds_block(self) -> RegisterBlock {
+        RegisterBlock {
+            unroll: true,
+            ..self.block
+        }
+    }
+
+    /// The block the edge contraction runs with: [`block`](Self::block), or unrolled where a
+    /// `split` block is seeded once for both branches because the accumulator `reduces` across
+    /// the plane, so that the shared block is never indexed at runtime and stays in registers.
+    pub fn edge_block(self, split: bool, reduces: bool) -> RegisterBlock {
+        RegisterBlock {
+            unroll: self.block.unroll || (split && reduces),
+            ..self.block
+        }
+    }
+}
+
+/// `in_bounds` or `edge` contracted into the register block `at` seeds from `acc` and commits
+/// back, `in_bounds` where `split` and `inside`, `edge` otherwise.
+///
+/// # Assumptions
+///
+/// - `in_bounds` contracts with [`AccumulatedBlock::in_bounds_block`] and `edge` with
+///   [`AccumulatedBlock::edge_block`], `split` and whether `acc`'s unit share reduces.
+/// - A `split` block is within the register budget.
+///
+/// # Guarantees
+///
+/// - Where `acc`'s unit share reduces across the plane, the block is seeded and committed once,
+///   outside the runtime branch, so its plane reduction runs on converged lanes.
+/// - Otherwise each branch seeds and commits its own block, the in-bounds one unrolled, so the
+///   block stays in registers on the in-bounds path.
+#[cube]
+pub fn accumulate_split<E: Numeric, V: Size, A: Size>(
+    acc: &mut AccumulateView<'_, E, A>,
+    #[comptime] at: AccumulatedBlock,
+    #[comptime] split: bool,
+    inside: bool,
+    in_bounds: impl FnOnce(&mut Array<Vector<E, V>>),
+    edge: impl FnOnce(&mut Array<Vector<E, V>>),
+) {
+    let unit_share = acc.unit_share();
+    let reduces = comptime!(unit_share.reduces());
+    if split && !reduces {
+        accumulate_per_branch::<E, V, A>(acc, at, inside, in_bounds, edge);
+    } else {
+        let block = at.edge_block(split, reduces);
+        let mut c = seed::<E, V, A>(acc, block, at.spread, at.accumulator_width, at.cols);
+        if split {
+            run_split(&mut c, inside, in_bounds, edge);
+        } else {
+            edge(&mut c);
+        }
+        commit::<E, V, A>(acc, c, block, at.spread, at.accumulator_width, at.cols);
+    }
+}
+
+/// `in_bounds` where `inside`, `edge` otherwise, each on a block of its own seeded from `acc` and
+/// committed back.
+#[cube]
+fn accumulate_per_branch<E: Numeric, V: Size, A: Size>(
+    acc: &mut AccumulateView<'_, E, A>,
+    #[comptime] at: AccumulatedBlock,
+    inside: bool,
+    in_bounds: impl FnOnce(&mut Array<Vector<E, V>>),
+    edge: impl FnOnce(&mut Array<Vector<E, V>>),
+) {
+    if inside {
+        accumulate::<E, V, A>(acc, at, at.in_bounds_block(), in_bounds);
+    } else {
+        accumulate::<E, V, A>(acc, at, at.block, edge);
+    }
+}
+
+/// `contract` into a block of `block`'s shape seeded from `acc`, then committed back.
+#[cube]
+fn accumulate<E: Numeric, V: Size, A: Size>(
+    acc: &mut AccumulateView<'_, E, A>,
+    #[comptime] at: AccumulatedBlock,
+    #[comptime] block: RegisterBlock,
+    contract: impl FnOnce(&mut Array<Vector<E, V>>),
+) {
+    let mut c = seed::<E, V, A>(acc, block, at.spread, at.accumulator_width, at.cols);
+    contract(&mut c);
+    commit::<E, V, A>(acc, c, block, at.spread, at.accumulator_width, at.cols);
+}
+
+/// Run `in_bounds` on `c` where `inside`, else `edge`.
+#[cube]
+fn run_split<E: Numeric, V: Size>(
+    c: &mut Array<Vector<E, V>>,
+    inside: bool,
+    in_bounds: impl FnOnce(&mut Array<Vector<E, V>>),
+    edge: impl FnOnce(&mut Array<Vector<E, V>>),
+) {
+    if inside {
+        in_bounds(c);
+    } else {
+        edge(c);
+    }
+}
+
 /// Seed the `mr × nr` register block from the accumulator. Summed partials seed unit 0 and start
 /// the rest at the identity; at `spread > 1` each block column gathers `spread` sink cells.
 #[cube]
 pub fn seed<E: Numeric, V: Size, A: Size>(
     acc: &mut AccumulateView<'_, E, A>,
-    #[comptime] contracted_per_step: usize,
+    #[comptime] block: RegisterBlock,
     #[comptime] spread: usize,
     #[comptime] accumulator_width: usize,
-    #[comptime] mr: usize,
-    #[comptime] nr: usize,
     #[comptime] cols: usize,
-    #[comptime] unroll: bool,
 ) -> Array<Vector<E, V>> {
+    let RegisterBlock {
+        mr,
+        nr,
+        contracted_per_step,
+        unroll,
+    } = block;
     comptime!(assert_spread(
         contracted_per_step,
         spread,
@@ -510,7 +754,7 @@ pub fn seed<E: Numeric, V: Size, A: Size>(
             } else {
                 cell_seed::<E, V, A>(acc, i, n, contracted_per_step, monoid)
             };
-            c[i * nr + n] = units;
+            c[block_cell(i, n, nr)] = units;
         }
     }
     c
@@ -518,7 +762,7 @@ pub fn seed<E: Numeric, V: Size, A: Size>(
 
 /// Whether the sink column `col` is one to read or write: every column unless `guard`, then those
 /// inside the sink's `cols`.
-#[cube]
+#[cube(harness)]
 fn live_column(col: u32, #[comptime] guard: bool, #[comptime] cols: usize) -> bool {
     if guard {
         col < comptime!(cols as u32)
@@ -586,14 +830,17 @@ fn partials_seed<E: Numeric, V: Size, A: Size>(
 pub fn commit<E: Numeric, V: Size, A: Size>(
     acc: &mut AccumulateView<'_, E, A>,
     c: Array<Vector<E, V>>,
-    #[comptime] contracted_per_step: usize,
+    #[comptime] block: RegisterBlock,
     #[comptime] spread: usize,
     #[comptime] accumulator_width: usize,
-    #[comptime] mr: usize,
-    #[comptime] nr: usize,
     #[comptime] cols: usize,
-    #[comptime] unroll: bool,
 ) {
+    let RegisterBlock {
+        mr,
+        nr,
+        contracted_per_step,
+        unroll,
+    } = block;
     comptime!(assert_spread(
         contracted_per_step,
         spread,
@@ -613,7 +860,7 @@ pub fn commit<E: Numeric, V: Size, A: Size>(
     for i in 0..mr {
         #[unroll(unroll)]
         for n in 0..nr {
-            let cell = c[i * nr + n];
+            let cell = c[block_cell(i, n, nr)];
             if spread > 1 {
                 spread_commit::<E, V, A>(acc, cell, i, n, spread, guard, cols);
             } else {
@@ -662,4 +909,36 @@ fn cell_commit<E: Numeric, V: Size, A: Size>(
         Vector::<E, A>::cast_from(cell)
     };
     acc.commit((i as u32, n as u32), value);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
+
+    #[test]
+    fn the_first_cell_lies_at_zero() {
+        assert_eq!(block_cell::harness::<TestRuntime>(0, 0, 4), 0);
+    }
+
+    #[test]
+    fn a_cell_lies_after_the_rows_before_it() {
+        assert_eq!(block_cell::harness::<TestRuntime>(2, 3, 4), 11);
+    }
+
+    #[test]
+    fn an_unguarded_column_is_live_past_the_sink() {
+        assert!(live_column::harness::<TestRuntime>(9, false, 8));
+    }
+
+    #[test]
+    fn a_guarded_column_inside_the_sink_is_live() {
+        assert!(live_column::harness::<TestRuntime>(7, true, 8));
+    }
+
+    #[test]
+    fn a_guarded_column_at_the_sink_edge_is_not_live() {
+        assert!(!live_column::harness::<TestRuntime>(8, true, 8));
+    }
 }

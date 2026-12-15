@@ -1,10 +1,12 @@
 //! Assembling one destination line out of scalar source cells, for a padded stage.
 
+use crate::algebra::constant::{Integer, IntegerExpand};
 use cubecl::prelude::*;
 
 use cubecl_std::tensor::layout::CoordsDyn;
 
-use crate::*;
+use crate::space::coords::Coords;
+use crate::tile::kind::memory::view::masked::Masked;
 
 /// What a padded fill needs beyond the two boxes: source cells per line and the padding extent.
 #[derive(Clone, Copy, Debug)]
@@ -75,7 +77,7 @@ fn widen_line<T: Numeric, W: Size, SW: Size>(
 
 /// Whether source cell `cell` lies inside the innermost `extent`: every cell does where the
 /// extent is not `guarded`, a whole number of lines.
-#[cube]
+#[cube(harness)]
 fn cell_in_extent(cell: u32, #[comptime] guarded: bool, #[comptime] extent: Option<usize>) -> bool {
     if guarded {
         cell < comptime!(extent.unwrap() as u32)
@@ -116,4 +118,22 @@ pub fn widened_shape(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
+
+    #[test]
+    fn a_guarded_cell_lies_inside_only_below_the_extent() {
+        assert!(cell_in_extent::harness::<TestRuntime>(5, true, Some(6)));
+        assert!(!cell_in_extent::harness::<TestRuntime>(6, true, Some(6)));
+    }
+
+    #[test]
+    fn an_unguarded_cell_always_lies_inside() {
+        assert!(cell_in_extent::harness::<TestRuntime>(100, false, None));
+    }
 }

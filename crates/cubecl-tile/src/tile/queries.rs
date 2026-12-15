@@ -6,7 +6,29 @@ use cubecl_std::tensor::layout::CoordsDyn;
 
 use cubecl::zspace::SmallVec;
 
-use crate::*;
+use crate::layout::projection::axis_map::Composition;
+use crate::layout::projection::base::Projection;
+use crate::layout::projection::runtime_map::RuntimeMap;
+use crate::layout::projection::witness::Witness;
+use crate::layout::row_arrangement::stage_order::StageOrder;
+use crate::layout::storage::vector_tile::VectorTile;
+use crate::operand::boundary::Boundary;
+use crate::operand::copy_engine::CopyEngine;
+use crate::operand::packing::Packing;
+use crate::operand::storage::Write;
+use crate::ops::matmul::mma_io::KeyOrder;
+use crate::space::base::{MAX_RANK, Space};
+use crate::space::dimension::Dimension;
+use crate::space::partition::level::Level;
+use crate::stage::staged::StageElement;
+use crate::tile::accumulator::accumulate_view::InitFrom;
+use crate::tile::base::Tile;
+use crate::tile::kind::base::{TileKind, TileKindExpand};
+use crate::tile::kind::memory::base::{AddressSpace, Memory};
+use crate::tile::kind::plane::cmma::FragmentDrain;
+use crate::tile::kind::procedural::kind::Procedural;
+use crate::tile::kind::procedural::normalization::Normalization;
+use crate::tile::placement::Placement;
 
 #[cube]
 pub fn with_levels(this: &Tile, #[comptime] depth: usize, #[comptime] levels: Vec<Level>) -> Tile {
@@ -63,15 +85,15 @@ pub fn mem_mut<'a>(this: &'a mut Tile, #[comptime] site: &str) -> &'a mut Memory
 }
 
 #[cube]
-pub fn delivery(this: &Tile) -> comptime_type!(Delivery) {
+pub fn delivery(this: &Tile) -> comptime_type!(CopyEngine) {
     match &this.kind() {
         TileKind::Memory(d) => comptime!(d.access().delivery),
-        TileKind::TmaGmem(_) => comptime!(Delivery::Tma),
+        TileKind::TmaGmem(_) => comptime!(CopyEngine::Tma),
         TileKind::PlaneTile(_) | TileKind::PlanePartition(_) => {
             panic!("Tile::delivery: a resident fragment is not a stage source")
         }
         // A procedural tile's values, and a plane's own lines, are written by the units.
-        TileKind::Procedural(_) | TileKind::Lines(_) => comptime!(Delivery::SyncPerUnit),
+        TileKind::Procedural(_) | TileKind::Lines(_) => comptime!(CopyEngine::Units),
     }
 }
 
@@ -210,7 +232,8 @@ pub fn vector_size(this: &Tile) -> comptime_type!(usize) {
 fn window_vector_size(d: &Memory, #[comptime] space: &Space) -> comptime_type!(usize) {
     let load = d.vector_tile(space);
     comptime!(
-        load.along_one_dimension("a reader asking Tile::vector_size")
+        load.as_stated()
+            .along_one_dimension("a reader asking Tile::vector_size")
             .1
     )
 }
@@ -410,7 +433,7 @@ pub fn rhs_keys(this: &Tile) -> comptime_type!(KeyOrder) {
 fn rhs_reorders(this: &Tile) -> comptime_type!(bool) {
     let define!(Held) = this.element();
     match &this.kind() {
-        TileKind::PlanePartition(partition) => partition.at(0usize, 0usize).reorders_as_a::<Held>(),
+        TileKind::PlanePartition(partition) => partition.reorders_as_a::<Held>(),
         TileKind::PlaneTile(tile) => tile.reorders_as_a::<Held>(),
         TileKind::Memory(_)
         | TileKind::Procedural(_)
@@ -538,7 +561,7 @@ pub fn separable_factor<T: Numeric>(this: &Tile, pos: CoordsDyn, #[comptime] fac
 
 #[cube]
 pub fn witnesses(this: &Tile, #[comptime] dimension: Dimension) -> comptime_type!(bool) {
-    let bounded = super::navigation::bounded(this);
+    let bounded = crate::tile::navigation::bounded(this);
     let projection = this.projection();
     comptime!(
         bounded
@@ -574,14 +597,15 @@ pub fn nested_like(this: Tile, like: &Tile) -> Tile {
     )
 }
 
-pub fn expand_factor_dependencies(
-    this: &TileExpand,
-    scope: &Scope,
-    factors: Option<usize>,
-    row: Dimension,
-    col: Dimension,
-) -> Option<Vec<(bool, bool)>> {
-    factors.map(|factors| match &this.kind() {
+/// [`Tile::factor_dependencies`].
+#[cube]
+pub fn factor_dependencies(
+    this: &Tile,
+    #[comptime] factors: Option<usize>,
+    #[comptime] row: Dimension,
+    #[comptime] col: Dimension,
+) -> comptime_type!(Option<Vec<(bool, bool)>>) {
+    intrinsic!(|scope| factors.map(|factors| match &this.kind() {
         TileKindExpand::Procedural(data) => (0..factors)
             .map(|f| {
                 (
@@ -595,5 +619,5 @@ pub fn expand_factor_dependencies(
         | TileKindExpand::PlanePartition(_)
         | TileKindExpand::TmaGmem(_)
         | TileKindExpand::Lines(_) => (0..factors).map(|_| (true, true)).collect(),
-    })
+    }))
 }

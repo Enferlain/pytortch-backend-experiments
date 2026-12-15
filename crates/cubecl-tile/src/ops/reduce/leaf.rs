@@ -1,11 +1,24 @@
 //! The register nest behind [`Tile::reduce_dimension`](crate::Tile::reduce_dimension): reduce an
 //! input's contracted dimensions into one accumulator cell at a time, under a [`Monoid`].
 
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::tile::kind::memory::base::Guard;
 use cubecl::prelude::*;
 use cubecl_std::tensor::layout::CoordsDyn;
 
+use crate::algebra::monoid::Monoid;
+use crate::algebra::semiring::Semiring;
 use crate::ops::contraction::{AccCoords, coord_along, resolve_nd_coords};
-use crate::*;
+use crate::ops::line_position::LinePosition;
+use crate::space::base::Space;
+use crate::space::coords::Coords;
+use crate::space::dimension::Dimension;
+use crate::tile::base::Tile;
+use crate::tile::factor::Factor;
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::memory::view::masked::Masked;
+use crate::tile::kind::plane::registers::RegisterData;
+use crate::tile::packing::decoder::{DecodeSite, Decoder};
 
 #[cube]
 pub fn register_data<Acc: Numeric, In: Numeric>(
@@ -28,7 +41,7 @@ pub fn register_data<Acc: Numeric, In: Numeric>(
     if comptime!(monoid == Monoid::Sum) {
         register_data_placed::<Acc, In, V>(acc, input, acc_space, monoid);
     } else {
-        register_data_body::<Acc, In, V>(acc, input, acc_space, monoid, f32::new(1.0), false);
+        register_data_body::<Acc, In, V>(acc, input, acc_space, monoid, false);
     }
 }
 
@@ -41,15 +54,7 @@ fn register_data_placed<Acc: Numeric, In: Numeric, V: Size>(
     #[comptime] monoid: Monoid,
 ) {
     let placed = input.placed();
-    let lift = placed_lift(&placed);
-    register_data_body::<Acc, In, V>(acc, &placed, acc_space, monoid, lift, true);
-}
-
-/// The lift a value of the `placed` tile is read without, which its line's scale carries.
-#[cube]
-fn placed_lift(placed: &Tile) -> f32 {
-    let packing = placed.packing();
-    f32::new(comptime!(packing.lift()))
+    register_data_body::<Acc, In, V>(acc, &placed, acc_space, monoid, true);
 }
 
 #[cube]
@@ -58,7 +63,6 @@ fn register_data_body<Acc: Numeric, In: Numeric, V: Size>(
     input: &Tile,
     #[comptime] acc_space: &Space,
     #[comptime] monoid: Monoid,
-    lift: f32,
     #[comptime] placed: bool,
 ) {
     let in_space = comptime!(input.placement().space.clone());
@@ -72,6 +76,13 @@ fn register_data_body<Acc: Numeric, In: Numeric, V: Size>(
         "reduce: RegisterData shape mismatch with accumulator space"
     ));
     let in_view = input.nd_packed::<In, V>(comptime!(Guard::Checked));
+    let input_placed = input.is_placed();
+    let decoder = Decoder::new(
+        input.packing(),
+        comptime!(DecodeSite::Accumulator {
+            placed: input_placed,
+        }),
+    );
     let vector_size = comptime!(acc.vector_size());
     let data = acc.lines_mut::<Acc>();
 
@@ -79,18 +90,18 @@ fn register_data_body<Acc: Numeric, In: Numeric, V: Size>(
     for a in 0..total_acc {
         let acc_coords = Coords::constant(layout.acc_extents.clone()).unravel(comptime!(a as u32));
 
-        let line_idx = a / vector_size;
-        let component_idx = a % vector_size;
+        let LinePosition {
+            line: line_idx,
+            component: component_idx,
+        } = comptime!(LinePosition::of(a, vector_size));
         let seed = data[line_idx].extract(comptime!(component_idx));
 
         let curr_val: Acc = element::<Acc, In, V>(
             &in_view,
-            &in_space,
-            acc_space,
             &layout,
             &acc_coords,
             input.carried_scales(),
-            lift,
+            &decoder,
             placed,
             vw,
             seed,
@@ -115,7 +126,7 @@ pub fn memory<Acc: Numeric, In: Numeric>(
     if comptime!(monoid == Monoid::Sum) {
         memory_placed::<Acc, In, V>(acc, input, acc_space, monoid);
     } else {
-        memory_body::<Acc, In, V>(acc, input, acc_space, monoid, f32::new(1.0), false);
+        memory_body::<Acc, In, V>(acc, input, acc_space, monoid, false);
     }
 }
 
@@ -128,8 +139,7 @@ fn memory_placed<Acc: Numeric, In: Numeric, V: Size>(
     #[comptime] monoid: Monoid,
 ) {
     let placed = input.placed();
-    let lift = placed_lift(&placed);
-    memory_body::<Acc, In, V>(acc, &placed, acc_space, monoid, lift, true);
+    memory_body::<Acc, In, V>(acc, &placed, acc_space, monoid, true);
 }
 
 #[cube]
@@ -138,7 +148,6 @@ fn memory_body<Acc: Numeric, In: Numeric, V: Size>(
     input: &Tile,
     #[comptime] acc_space: &Space,
     #[comptime] monoid: Monoid,
-    lift: f32,
     #[comptime] placed: bool,
 ) {
     let in_space = comptime!(input.placement().space.clone());
@@ -156,6 +165,13 @@ fn memory_body<Acc: Numeric, In: Numeric, V: Size>(
     let total_lines = total_acc / ws;
     let mut acc_view = acc.flat_accumulate::<Acc, W>(monoid);
     let in_view = input.nd_packed::<In, V>(comptime!(Guard::Checked));
+    let input_placed = input.is_placed();
+    let decoder = Decoder::new(
+        input.packing(),
+        comptime!(DecodeSite::Accumulator {
+            placed: input_placed,
+        }),
+    );
 
     for line_idx in 0..total_lines {
         let seed_vec = acc_view.seed(line_idx);
@@ -169,12 +185,10 @@ fn memory_body<Acc: Numeric, In: Numeric, V: Size>(
             let seed = seed_vec.extract(comptime!(component_idx));
             let curr_val: Acc = element::<Acc, In, V>(
                 &in_view,
-                &in_space,
-                acc_space,
                 &layout,
                 &acc_coords,
                 input.carried_scales(),
-                lift,
+                &decoder,
                 placed,
                 vw,
                 seed,
@@ -192,27 +206,26 @@ fn memory_body<Acc: Numeric, In: Numeric, V: Size>(
 #[cube]
 fn element<Acc: Numeric, In: Numeric, V: Size>(
     in_view: &Masked<'_, Vector<In, V>, CoordsDyn>,
-    #[comptime] in_space: &Space,
-    #[comptime] acc_space: &Space,
     #[comptime] layout: &ReduceLayout,
     acc_coords: &Coords<u32>,
     factor: &Factor,
-    lift: f32,
+    decoder: &Decoder,
     #[comptime] placed: bool,
     #[comptime] vw: usize,
     seed: Acc,
     #[comptime] monoid: Monoid,
 ) -> Acc {
-    let contracted_per_step = in_space.contracted_per_step(&layout.reduce_dimensions, vw);
+    let contracted_per_step = layout
+        .in_space
+        .shape()
+        .contracted_per_step(&layout.reduce_dimensions, vw);
     if contracted_per_step > 1 {
         element_lines::<Acc, In, V>(
             in_view,
-            in_space,
-            acc_space,
             layout,
             acc_coords,
             factor,
-            lift,
+            decoder,
             placed,
             contracted_per_step,
             seed,
@@ -220,8 +233,7 @@ fn element<Acc: Numeric, In: Numeric, V: Size>(
         )
     } else {
         element_scalars::<Acc, In, V>(
-            in_view, in_space, acc_space, layout, acc_coords, factor, lift, placed, vw, seed,
-            monoid,
+            in_view, layout, acc_coords, factor, decoder, placed, vw, seed, monoid,
         )
     }
 }
@@ -257,12 +269,10 @@ const UNROLLED_LINES: usize = 16;
 #[cube]
 fn element_lines<Acc: Numeric, In: Numeric, V: Size>(
     in_view: &Masked<'_, Vector<In, V>, CoordsDyn>,
-    #[comptime] in_space: &Space,
-    #[comptime] acc_space: &Space,
     #[comptime] layout: &ReduceLayout,
     acc_coords: &Coords<u32>,
     factor: &Factor,
-    lift: f32,
+    decoder: &Decoder,
     #[comptime] placed: bool,
     #[comptime] contracted_per_step: usize,
     seed: Acc,
@@ -278,8 +288,8 @@ fn element_lines<Acc: Numeric, In: Numeric, V: Size>(
             .unravel((p * comptime!(contracted_per_step)).cast::<u32>());
 
         let in_coords = resolve_nd_coords(
-            in_space,
-            acc_space,
+            &layout.in_space,
+            &layout.acc_space,
             &layout.reduce_dimensions,
             acc_coords,
             &reduce_coords,
@@ -301,16 +311,13 @@ fn element_lines<Acc: Numeric, In: Numeric, V: Size>(
                 in_vec,
                 in_view,
                 in_coords,
-                Vector::<Acc, V>::cast_from(value_scale(
+                Vector::<Acc, V>::new(decoder.scale::<Acc>(value_scale(
                     factor,
-                    lift,
-                    in_space,
-                    acc_space,
                     layout,
                     acc_coords,
                     &reduce_coords,
                     scaled,
-                )),
+                ))),
                 monoid,
             )
         } else {
@@ -323,30 +330,20 @@ fn element_lines<Acc: Numeric, In: Numeric, V: Size>(
     )
 }
 
-/// The scale of the value `reduce_coords` brings to the cell at `acc_coords`: its scale times
-/// `lift` where `scaled`, `lift` alone otherwise.
+/// The scale of the value `reduce_coords` brings to the cell at `acc_coords`: its scale where
+/// `scaled`, one otherwise, which the decoder lifts where the value is read placed.
 #[cube]
 fn value_scale(
     factor: &Factor,
-    lift: f32,
-    #[comptime] in_space: &Space,
-    #[comptime] acc_space: &Space,
     #[comptime] layout: &ReduceLayout,
     acc_coords: &Coords<u32>,
     reduce_coords: &Coords<u32>,
     #[comptime] scaled: bool,
 ) -> f32 {
     if scaled {
-        scale_at(
-            factor,
-            in_space,
-            acc_space,
-            layout,
-            acc_coords,
-            reduce_coords,
-        ) * lift
+        scale_at(factor, layout, acc_coords, reduce_coords)
     } else {
-        lift
+        f32::new(1.0)
     }
 }
 
@@ -354,20 +351,18 @@ fn value_scale(
 #[cube]
 fn scale_at(
     factor: &Factor,
-    #[comptime] in_space: &Space,
-    #[comptime] acc_space: &Space,
     #[comptime] layout: &ReduceLayout,
     acc_coords: &Coords<u32>,
     reduce_coords: &Coords<u32>,
 ) -> f32 {
     let at = value_coords(
-        in_space,
-        acc_space,
+        &layout.in_space,
+        &layout.acc_space,
         &layout.reduce_dimensions,
         acc_coords,
         reduce_coords,
     );
-    factor.at_coords(&at, in_space.clone(), comptime!(Guard::Checked))
+    factor.at_coords(&at, layout.in_space.clone(), comptime!(Guard::Checked))
 }
 
 /// `acc_vec` combined with the line `in_vec` under `scale`.
@@ -426,12 +421,10 @@ fn read_or_identity<In: Numeric, V: Size>(
 #[cube]
 fn element_scalars<Acc: Numeric, In: Numeric, V: Size>(
     in_view: &Masked<'_, Vector<In, V>, CoordsDyn>,
-    #[comptime] in_space: &Space,
-    #[comptime] acc_space: &Space,
     #[comptime] layout: &ReduceLayout,
     acc_coords: &Coords<u32>,
     factor: &Factor,
-    lift: f32,
+    decoder: &Decoder,
     #[comptime] placed: bool,
     #[comptime] vw: usize,
     seed: Acc,
@@ -444,8 +437,8 @@ fn element_scalars<Acc: Numeric, In: Numeric, V: Size>(
             Coords::constant(layout.reduce_extents.clone()).unravel(p.cast::<u32>());
 
         let in_coords = resolve_nd_coords(
-            in_space,
-            acc_space,
+            &layout.in_space,
+            &layout.acc_space,
             &layout.reduce_dimensions,
             acc_coords,
             &reduce_coords,
@@ -454,23 +447,13 @@ fn element_scalars<Acc: Numeric, In: Numeric, V: Size>(
         );
 
         let in_vec = read_or_identity::<In, V>(in_view, in_coords.clone(), monoid);
-        let in_val = in_value::<In, V>(
-            in_vec,
-            in_space,
-            acc_space,
-            layout,
-            acc_coords,
-            &reduce_coords,
-            vw,
-        );
+        let in_val = in_value::<In, V>(in_vec, layout, acc_coords, &reduce_coords, vw);
         let in_cast = Acc::cast_from(in_val);
         let scaled = comptime!(factor.scaled());
         let in_cast = scaled_value::<Acc>(
             in_cast,
             factor,
-            lift,
-            in_space,
-            acc_space,
+            decoder,
             layout,
             acc_coords,
             &reduce_coords,
@@ -497,8 +480,6 @@ fn element_scalars<Acc: Numeric, In: Numeric, V: Size>(
 #[cube]
 fn in_value<In: Numeric, V: Size>(
     in_vec: Vector<In, V>,
-    #[comptime] in_space: &Space,
-    #[comptime] acc_space: &Space,
     #[comptime] layout: &ReduceLayout,
     acc_coords: &Coords<u32>,
     reduce_coords: &Coords<u32>,
@@ -508,9 +489,7 @@ fn in_value<In: Numeric, V: Size>(
         in_vec.extract(0usize)
     } else {
         in_vec.extract_dynamic(resolve_reduce_component(
-            in_space,
-            acc_space,
-            &layout.reduce_dimensions,
+            layout,
             acc_coords,
             reduce_coords,
             vw,
@@ -523,9 +502,7 @@ fn in_value<In: Numeric, V: Size>(
 fn scaled_value<Acc: Numeric>(
     value: Acc,
     factor: &Factor,
-    lift: f32,
-    #[comptime] in_space: &Space,
-    #[comptime] acc_space: &Space,
+    decoder: &Decoder,
     #[comptime] layout: &ReduceLayout,
     acc_coords: &Coords<u32>,
     reduce_coords: &Coords<u32>,
@@ -533,17 +510,12 @@ fn scaled_value<Acc: Numeric>(
     #[comptime] placed: bool,
 ) -> Acc {
     if scaled || placed {
-        value
-            * Acc::cast_from(value_scale(
-                factor,
-                lift,
-                in_space,
-                acc_space,
-                layout,
-                acc_coords,
-                reduce_coords,
-                scaled,
-            ))
+        decoder
+            .scaled::<Acc, Acc, Const<1>>(
+                Vector::new(value),
+                value_scale(factor, layout, acc_coords, reduce_coords, scaled),
+            )
+            .extract(0usize)
     } else {
         value
     }
@@ -587,31 +559,15 @@ pub fn dot_cells<E: Float, Lhs: Numeric, Rhs: Numeric, V: Size>(
     let total_acc = layout.total_acc;
     let lhs_view = lhs.nd_packed::<Lhs, V>(comptime!(Guard::Checked));
     let rhs_view = rhs.nd_packed::<Rhs, V>(comptime!(Guard::Checked));
-    let whole_lines = comptime!(layout.sums_whole_lines(&in_space, vw));
+    let whole_lines = comptime!(layout.sums_whole_lines(vw));
     let mut cells = Array::<E>::new(total_acc);
     #[unroll]
     for a in 0..total_acc {
         let acc_coords = Coords::constant(layout.acc_extents.clone()).unravel(comptime!(a as u32));
         let sum = if whole_lines {
-            dot_whole_lines::<E, Lhs, Rhs, V>(
-                &lhs_view,
-                &rhs_view,
-                &in_space,
-                acc_space,
-                &layout,
-                &acc_coords,
-                vw,
-            )
+            dot_whole_lines::<E, Lhs, Rhs, V>(&lhs_view, &rhs_view, &layout, &acc_coords, vw)
         } else {
-            dot_components::<E, Lhs, Rhs, V>(
-                &lhs_view,
-                &rhs_view,
-                &in_space,
-                acc_space,
-                &layout,
-                &acc_coords,
-                vw,
-            )
+            dot_components::<E, Lhs, Rhs, V>(&lhs_view, &rhs_view, &layout, &acc_coords, vw)
         };
         cells[a] = sum;
     }
@@ -624,8 +580,6 @@ pub fn dot_cells<E: Float, Lhs: Numeric, Rhs: Numeric, V: Size>(
 fn dot_whole_lines<E: Float, Lhs: Numeric, Rhs: Numeric, V: Size>(
     lhs_view: &Masked<'_, Vector<Lhs, V>, CoordsDyn>,
     rhs_view: &Masked<'_, Vector<Rhs, V>, CoordsDyn>,
-    #[comptime] in_space: &Space,
-    #[comptime] acc_space: &Space,
     #[comptime] layout: &ReduceLayout,
     acc_coords: &Coords<u32>,
     #[comptime] vw: usize,
@@ -636,8 +590,8 @@ fn dot_whole_lines<E: Float, Lhs: Numeric, Rhs: Numeric, V: Size>(
     for p in 0..layout.kc / vw {
         let reduce_coords = Coords::constant(line_extents.clone()).unravel(p.cast::<u32>());
         let coords = resolve_nd_coords(
-            in_space,
-            acc_space,
+            &layout.in_space,
+            &layout.acc_space,
             &layout.reduce_dimensions,
             acc_coords,
             &reduce_coords,
@@ -658,8 +612,6 @@ fn dot_whole_lines<E: Float, Lhs: Numeric, Rhs: Numeric, V: Size>(
 fn dot_components<E: Float, Lhs: Numeric, Rhs: Numeric, V: Size>(
     lhs_view: &Masked<'_, Vector<Lhs, V>, CoordsDyn>,
     rhs_view: &Masked<'_, Vector<Rhs, V>, CoordsDyn>,
-    #[comptime] in_space: &Space,
-    #[comptime] acc_space: &Space,
     #[comptime] layout: &ReduceLayout,
     acc_coords: &Coords<u32>,
     #[comptime] vw: usize,
@@ -669,22 +621,15 @@ fn dot_components<E: Float, Lhs: Numeric, Rhs: Numeric, V: Size>(
         let reduce_coords =
             Coords::constant(layout.reduce_extents.clone()).unravel(p.cast::<u32>());
         let coords = resolve_nd_coords(
-            in_space,
-            acc_space,
+            &layout.in_space,
+            &layout.acc_space,
             &layout.reduce_dimensions,
             acc_coords,
             &reduce_coords,
             vw,
             AccCoords::Cells,
         );
-        let component = resolve_reduce_component(
-            in_space,
-            acc_space,
-            &layout.reduce_dimensions,
-            acc_coords,
-            &reduce_coords,
-            vw,
-        );
+        let component = resolve_reduce_component(layout, acc_coords, &reduce_coords, vw);
         let left = E::cast_from(lhs_view.read(coords.clone()).extract_dynamic(component));
         let right = E::cast_from(rhs_view.read(coords).extract_dynamic(component));
         sum += left * right;
@@ -695,6 +640,8 @@ fn dot_components<E: Float, Lhs: Numeric, Rhs: Numeric, V: Size>(
 /// Comptime bookkeeping: the dimensions of `in_space` contracted against `acc_space`, and extents.
 #[derive(Clone)]
 struct ReduceLayout {
+    pub in_space: Space,
+    pub acc_space: Space,
     pub reduce_dimensions: Vec<Dimension>,
     pub reduce_extents: Vec<usize>,
     pub kc: usize,
@@ -715,6 +662,8 @@ impl ReduceLayout {
             .collect::<Vec<usize>>();
         let total_acc = acc_extents.iter().product::<usize>();
         Self {
+            in_space: in_space.clone(),
+            acc_space: acc_space.clone(),
             reduce_dimensions,
             reduce_extents,
             kc,
@@ -725,8 +674,8 @@ impl ReduceLayout {
 
     /// Whether the run spans `in_space`'s innermost dimension, in whole lines of `width`: the last
     /// dimension it contracts is the input's innermost, and its extent a multiple of the width.
-    fn sums_whole_lines(&self, in_space: &Space, width: usize) -> bool {
-        let innermost = in_space.dimension_at(in_space.rank() - 1);
+    fn sums_whole_lines(&self, width: usize) -> bool {
+        let innermost = self.in_space.dimension_at(self.in_space.rank() - 1);
         width > 1
             && self.reduce_dimensions.last() == Some(&innermost)
             && self
@@ -747,24 +696,20 @@ impl ReduceLayout {
 
 /// The line component for the input's innermost dimension, contracted or surviving.
 #[cube]
-// `#[cube]` converts each comptime argument with `From`, which gives no `&[Dimension]` from a
-// `&Vec`.
-#[allow(clippy::ptr_arg)]
 fn resolve_reduce_component(
-    #[comptime] in_space: &Space,
-    #[comptime] acc_space: &Space,
-    #[comptime] reduce_dimensions: &Vec<Dimension>,
+    #[comptime] layout: &ReduceLayout,
     acc_coords: &Coords<u32>,
     reduce_coords: &Coords<u32>,
     #[comptime] width: usize,
 ) -> usize {
-    let in_rank = in_space.rank();
-    let fastest_dimension = in_space.dimension_at(in_rank - 1);
-    let raw_coord = if acc_space.contains(fastest_dimension) {
-        acc_coords.at(acc_space.position(fastest_dimension))
+    let in_rank = layout.in_space.rank();
+    let fastest_dimension = layout.in_space.dimension_at(in_rank - 1);
+    let raw_coord = if layout.acc_space.contains(fastest_dimension) {
+        acc_coords.at(layout.acc_space.position(fastest_dimension))
     } else {
         reduce_coords.at(comptime!(
-            reduce_dimensions
+            layout
+                .reduce_dimensions
                 .iter()
                 .position(|&r| r == fastest_dimension)
                 .unwrap()

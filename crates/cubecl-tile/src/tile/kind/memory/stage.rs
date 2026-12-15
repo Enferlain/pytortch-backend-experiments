@@ -1,9 +1,35 @@
 //! Shared-memory stages: the [`StageForm`] a stage takes and the `smem*` constructors.
 
+use crate::tile::kind::memory::base::{Access, Overhang, WindowStorage};
+use crate::tile::kind::memory::span::plane_span;
 use cubecl::prelude::*;
 use cubecl::zspace::SmallVec;
 
-use crate::*;
+use crate::layout::compaction::base::Compaction;
+use crate::layout::projection::axis_map::Composition;
+use crate::layout::projection::base::Projection;
+use crate::layout::projection::buffer_layout::BufferLayout;
+use crate::layout::projection::runtime_map::RuntimeMap;
+use crate::layout::row_arrangement::base::{LineBytes, RowArrangement, RowChunks};
+use crate::layout::row_arrangement::stage_order::StageOrder;
+use crate::operand::boundary::Boundary;
+use crate::operand::copy_engine::CopyEngine;
+use crate::operand::packing::Packing;
+use crate::operand::storage::{Storage, Write};
+use crate::space::base::{MAX_RANK, Space};
+use crate::space::coords::Coords;
+use crate::space::dimension::Dimension;
+use crate::space::partition::compute_scope::ComputeScope;
+use crate::space::partition::level::Level;
+use crate::space::share::SplitShare;
+use crate::stage::base::StageStorage;
+use crate::tile::base::Tile;
+use crate::tile::factor::Factor;
+use crate::tile::kind::base::TileKind;
+use crate::tile::kind::memory::base::{AddressSpace, Backing, Memory, Store};
+use crate::tile::kind::memory::window::{SourceWindow, Window};
+use crate::tile::kind::raw::{Raw, Slice};
+use crate::tile::placement::Placement;
 
 /// Who a shared-memory stage belongs to: the whole cube, or each of its planes. It decides how
 /// many copies of the stage one cube holds, and which units fill each.
@@ -45,6 +71,15 @@ impl StageOwner {
         }
     }
 
+    /// The owner of a stage filled along a walk whose scope facts are `walk_scope`.
+    pub fn of_walk(walk_scope: crate::space::walk::base::WalkScope) -> Self {
+        Self::new(
+            walk_scope.scope,
+            walk_scope.plane_count,
+            walk_scope.filler_count,
+        )
+    }
+
     /// Refuse a plane its own copy of a stage `form` describes: only a plain shared-memory stage of
     /// served values is laid out one copy per plane.
     pub fn refuse_for_a_plane(self, form: &str) {
@@ -56,12 +91,12 @@ impl StageOwner {
         );
     }
 
-    /// The units that fill one copy of the stage, where the cube holds `cube_units` (`0` when
+    /// The units that fill one copy of the stage, where the cube holds `cube_units` (`None` when
     /// unknown): all of them, the filling planes', or one plane's share. A share that is not a
     /// whole count is unknown, which a fill walks rolled.
-    pub fn fill(self, cube_units: usize) -> Level {
+    pub fn fill(self, cube_units: Option<usize>) -> Level {
         match self {
-            StageOwner::Cube { fillers: 0 } => Level::copied_by_cube(cube_units),
+            StageOwner::Cube { fillers: 0 } => Level::copied_by(ComputeScope::Cube, cube_units),
             StageOwner::Cube { fillers: planes } => Level::copied_by_fillers(planes),
             StageOwner::Plane { planes } => {
                 Level::copied_by(ComputeScope::Plane, plane_share(cube_units, planes))
@@ -72,14 +107,41 @@ impl StageOwner {
 
 /// The units each of `planes` planes takes of a cube of `cube_units`, where that is a whole,
 /// known count.
-fn plane_share(cube_units: usize, planes: usize) -> Option<usize> {
-    if cube_units > 0 && cube_units.is_multiple_of(planes) {
-        Some(cube_units / planes)
-    } else {
-        None
+fn plane_share(cube_units: Option<usize>, planes: usize) -> Option<usize> {
+    cube_units
+        .filter(|units| units.is_multiple_of(planes))
+        .map(|units| units / planes)
+}
+
+/// A shared-memory stage to allocate.
+#[derive(Clone, Debug)]
+pub struct SmemStage {
+    /// The box the stage spans.
+    pub space: Space,
+    /// The cells each line of the stage holds.
+    pub vector_size: usize,
+    /// The storage the stage is laid out as.
+    pub storage: StageStorage,
+    /// The launch's units per cube, in units; `None` when unknown.
+    pub units: Option<usize>,
+    /// The least byte alignment of the stage's buffer, in bytes; `None` for the element's own.
+    pub alignment: Option<usize>,
+    /// Who holds the stage.
+    pub owner: StageOwner,
+}
+
+impl SmemStage {
+    /// The byte alignment a stage laid out for matrix loads starts on: the stated one, never below
+    /// [`RowChunks::STAGE_ALIGNMENT_BYTES`].
+    pub fn matrix_alignment_bytes(&self) -> usize {
+        self.alignment
+            .map_or(RowChunks::STAGE_ALIGNMENT_BYTES, |bytes| {
+                bytes.max(RowChunks::STAGE_ALIGNMENT_BYTES)
+            })
     }
 }
 
+/// `units` is the launch's cube size, `0` when unknown.
 #[cube]
 pub fn smem<T: Numeric>(
     #[comptime] space: &Space,
@@ -87,63 +149,46 @@ pub fn smem<T: Numeric>(
     #[comptime] storage: StageStorage,
     #[comptime] units: usize,
 ) -> Tile {
-    Memory::smem_owned::<T>(
-        space,
+    let stage = comptime!(SmemStage {
+        space: space.clone(),
         vector_size,
         storage,
-        units,
-        comptime!(0usize),
-        comptime!(StageOwner::CUBE),
-    )
+        units: (units > 0).then_some(units),
+        alignment: None,
+        owner: StageOwner::CUBE,
+    });
+    Memory::smem_owned::<T>(&stage)
 }
 
 #[cube]
-pub fn smem_owned<T: Numeric>(
-    #[comptime] space: &Space,
-    #[comptime] vector_size: usize,
-    #[comptime] storage: StageStorage,
-    #[comptime] units: usize,
-    #[comptime] alignment: usize,
-    #[comptime] owner: StageOwner,
-) -> Tile {
-    let alignment = comptime!(alignment.max(RowChunks::STAGE_ALIGNMENT_BYTES));
+pub fn smem_owned<T: Numeric>(#[comptime] stage: &SmemStage) -> Tile {
+    let stage = comptime!(SmemStage {
+        alignment: Some(stage.matrix_alignment_bytes()),
+        ..stage.clone()
+    });
     let elem_bytes = T::size().comptime();
     let form = comptime!(StageForm::dense(
-        space,
-        vector_size,
-        storage,
-        LineBytes(vector_size * elem_bytes)
+        &stage.space,
+        stage.vector_size,
+        stage.storage.clone(),
+        LineBytes(stage.vector_size * elem_bytes)
     ));
     let map = RuntimeMap::integral(form.projection.physical_rank());
-    smem_with_form::<T>(
-        space,
-        vector_size,
-        units,
-        form,
-        map,
-        ComptimeOption::new_None(),
-        alignment,
-        owner,
-    )
+    smem_with_form::<T>(&stage, form, map, ComptimeOption::new_None())
 }
 
 #[cube]
 pub fn smem_gathered<T: Numeric>(
-    #[comptime] space: &Space,
-    #[comptime] vector_size: usize,
-    #[comptime] storage: StageStorage,
-    #[comptime] units: usize,
+    #[comptime] stage: &SmemStage,
     #[comptime] projection: Projection,
     map: &RuntimeMap,
     #[comptime] signed: bool,
     #[comptime] boundaries: SmallVec<[Option<Boundary>; MAX_RANK]>,
-    #[comptime] alignment: usize,
-    #[comptime] owner: StageOwner,
 ) -> Tile {
     let form = comptime!(StageForm::gathered(
-        space,
-        vector_size,
-        storage,
+        &stage.space,
+        stage.vector_size,
+        stage.storage.clone(),
         &projection
     ));
     let stage_map = RuntimeMap {
@@ -160,34 +205,30 @@ pub fn smem_gathered<T: Numeric>(
     };
     let source =
         pending_source_window(form.steps.clone(), comptime!(signed), comptime!(boundaries));
-    smem_with_form::<T>(
-        space,
-        vector_size,
-        units,
-        form,
-        stage_map,
-        ComptimeOption::new_Some(source),
-        alignment,
-        comptime!(owner),
-    )
+    smem_with_form::<T>(stage, form, stage_map, ComptimeOption::new_Some(source))
 }
 
-/// The body every plain smem constructor shares; `alignment` `0` is the element's own.
+/// The body every plain smem constructor shares, `stage` laid out as `form`; an alignment of `0`
+/// is the element's own.
 ///
 /// A stage each plane owns is one allocation of a copy per plane, the calling plane's copy
 /// windowed out by its position on the launch's `y` ([`Partitioning::cube_dim`]), each copy
 /// starting on the whole buffer's alignment.
 #[cube]
 fn smem_with_form<T: Numeric>(
-    #[comptime] space: &Space,
-    #[comptime] vector_size: usize,
-    #[comptime] units: usize,
+    #[comptime] stage: &SmemStage,
     #[comptime] form: StageForm,
     map: RuntimeMap,
     source: ComptimeOption<SourceWindow>,
-    #[comptime] alignment: usize,
-    #[comptime] owner: StageOwner,
 ) -> Tile {
+    let SmemStage {
+        space,
+        vector_size,
+        units,
+        alignment,
+        owner,
+        ..
+    } = stage.clone();
     let size!(W) = vector_size;
     let cells = form.cells();
     let smem = match owner {
@@ -195,7 +236,7 @@ fn smem_with_form<T: Numeric>(
         StageOwner::Plane { planes } => plane_copy::<T, W>(cells, vector_size, alignment, planes),
     };
     smem_over::<T, _, _>(
-        space,
+        &space,
         vector_size,
         owner.fill(units),
         &smem,
@@ -208,18 +249,21 @@ fn smem_with_form<T: Numeric>(
 
 #[cube]
 pub fn smem_packed<T: Numeric>(
-    #[comptime] space: &Space,
-    #[comptime] vector_size: usize,
-    #[comptime] storage: StageStorage,
-    #[comptime] units: usize,
+    #[comptime] stage: &SmemStage,
     #[comptime] packing: Packing,
-    #[comptime] alignment: usize,
-    #[comptime] owner: StageOwner,
 ) -> Tile {
-    let alignment = comptime!(alignment.max(RowChunks::STAGE_ALIGNMENT_BYTES));
+    let alignment = stage.matrix_alignment_bytes();
+    let SmemStage {
+        space,
+        vector_size,
+        storage,
+        units,
+        owner,
+        ..
+    } = stage.clone();
     let word_bytes = u32::size().comptime();
     let form = comptime!(StageForm::dense(
-        space,
+        &space,
         vector_size,
         storage,
         LineBytes(packing.physical(vector_size) * word_bytes)
@@ -228,7 +272,7 @@ pub fn smem_packed<T: Numeric>(
     let smem = Shared::<[Vector<u32, WP>]>::new_aligned_slice(form.cells(), alignment);
     let map = RuntimeMap::integral(form.projection.physical_rank());
     smem_over::<T, _, _>(
-        space,
+        &space,
         vector_size,
         owner.fill(units),
         &smem,
@@ -314,7 +358,7 @@ pub fn smem_backed<T: Numeric>(
                 copy: fill,
                 storage: WindowStorage::Stored(Storage::Strided),
                 // Read as a source, a stage is copied out by the units that read it.
-                delivery: Delivery::SyncPerUnit,
+                delivery: CopyEngine::Units,
             }),
             comptime!(SplitShare::Whole),
             source,
@@ -336,9 +380,8 @@ pub fn landing<T: Numeric>(
             .map(|p| space.extent_at(p))
             .product::<usize>()
     );
-    let start = PLANE_POS.cast::<usize>() * cells;
-    let end = start + cells;
-    let window = Shared::<[T]>::new_slice(cells * planes).map(|all| &all[start..end]);
+    let span = plane_span(PLANE_POS, cells, cells);
+    let window = Shared::<[T]>::new_slice(cells * planes).map(|all| &all[span.start..span.end]);
     let elem_bytes = T::size().comptime();
     let form = comptime!(StageForm::dense(
         space,
@@ -385,16 +428,16 @@ fn pending_source_window(
     }
 }
 
-/// A stage of `cells` lines in shared memory, aligned to `alignment` bytes (`0` the element's own).
+/// A stage of `cells` lines in shared memory, aligned to `alignment` bytes (`None` the element's
+/// own).
 #[cube]
 fn shared_lines<T: Numeric, W: Size>(
     #[comptime] cells: usize,
-    #[comptime] alignment: usize,
+    #[comptime] alignment: Option<usize>,
 ) -> Shared<[Vector<T, W>]> {
-    if alignment > 0 {
-        Shared::<[Vector<T, W>]>::new_aligned_slice(cells, alignment)
-    } else {
-        Shared::<[Vector<T, W>]>::new_slice(cells)
+    match alignment {
+        Some(bytes) => Shared::<[Vector<T, W>]>::new_aligned_slice(cells, bytes),
+        None => Shared::<[Vector<T, W>]>::new_slice(cells),
     }
 }
 
@@ -405,14 +448,13 @@ fn shared_lines<T: Numeric, W: Size>(
 fn plane_copy<T: Numeric, W: Size>(
     #[comptime] cells: usize,
     #[comptime] vector_size: usize,
-    #[comptime] alignment: usize,
+    #[comptime] alignment: Option<usize>,
     #[comptime] planes: usize,
 ) -> Shared<[Vector<T, W>]> {
     let line_bytes = comptime!(vector_size * T::size().comptime());
     let copy = comptime!(aligned_cells(cells, line_bytes, alignment));
-    let start = UNIT_POS_Y as usize * copy;
-    let end = start + cells;
-    shared_lines::<T, W>(copy * planes, alignment).map(|all| &all[start..end])
+    let span = plane_span(UNIT_POS_Y, copy, cells);
+    shared_lines::<T, W>(copy * planes, alignment).map(|all| &all[span.start..span.end])
 }
 
 /// The whole-buffer window of a stage: zero origin, its extents along the dimensions its buffer is
@@ -462,13 +504,14 @@ pub fn stage_compaction(
 /// A stage's buffer: its physical extents and the two mappings that address them.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct StageForm {
-    /// Physical extents in lines.
+    /// Physical extents in lines, read by the axis's position.
     extents: Vec<usize>,
     /// The buffer's own per-position map.
     positional: Projection,
     /// How the staged tile's dimensions address those extents.
     projection: Projection,
-    /// Per physical axis, what a stage coordinate is multiplied by to land on the source.
+    /// Per physical axis, what a stage coordinate is multiplied by to land on the source, read
+    /// by the axis's position.
     steps: SmallVec<[usize; MAX_RANK]>,
     /// Where each line of a block row is kept.
     rows: RowArrangement,
@@ -682,7 +725,10 @@ impl StageForm {
     /// `pieces` axes.
     fn positional(rank: usize, pieces: usize) -> Projection {
         let dimensions: Vec<Dimension> = (0..rank).map(|p| Dimension(p as u8)).collect();
-        let pieces = StoragePartitioning::level_major(&dimensions, &vec![pieces; rank]);
+        let pieces = crate::layout::storage::partitioning::StatedStoragePartitioning::level_major(
+            &dimensions,
+            &vec![pieces; rank],
+        );
         Projection::tiled(&dimensions, &pieces)
     }
 
@@ -731,19 +777,23 @@ fn storage_layout(#[comptime] form: StageForm) -> (Coords<u32>, Coords<u32>) {
 }
 
 /// Lines one plane's copy of a stage of `cells` lines, each `line_bytes` long, spans in a buffer
-/// of one copy per plane: rounded up so the next copy starts on `alignment` bytes (`0` = the
+/// of one copy per plane: rounded up so the next copy starts on `alignment` bytes (`None` = the
 /// element's own, which every line already keeps).
-fn aligned_cells(cells: usize, line_bytes: usize, alignment: usize) -> usize {
-    if alignment > line_bytes && alignment.is_multiple_of(line_bytes) {
-        cells.next_multiple_of(alignment / line_bytes)
-    } else {
-        cells
+fn aligned_cells(cells: usize, line_bytes: usize, alignment: Option<usize>) -> usize {
+    match alignment {
+        Some(bytes) if bytes > line_bytes && bytes.is_multiple_of(line_bytes) => {
+            cells.next_multiple_of(bytes / line_bytes)
+        }
+        _ => cells,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::projection::axis_map::PhysicalAxisMap;
+    use crate::operand::decline::Decline;
+    use crate::space::partition::levels::Levels;
 
     const M: Dimension = Dimension(0);
     const N: Dimension = Dimension(1);
@@ -806,7 +856,7 @@ mod tests {
             &space,
             1,
             StageStorage::Tiled {
-                block: space.leaf(&levels).extents(),
+                block: space.leaf(&levels).extents().collect(),
                 chunks: RowChunks::InOrder,
                 order: StageOrder::AsSource,
             },
@@ -823,7 +873,7 @@ mod tests {
         let (space, _) = space();
         assert_eq!(StageStorage::STRIDED.bytes(&space, 4, 16), 512);
         let padded = StageStorage::Tiled {
-            block: space.extents(),
+            block: space.extents().collect(),
             chunks: RowChunks::Padded,
             order: StageOrder::AsSource,
         };
@@ -838,22 +888,22 @@ mod tests {
         let storages = [
             StageStorage::STRIDED,
             StageStorage::Tiled {
-                block: space.leaf(&levels).extents(),
+                block: space.leaf(&levels).extents().collect(),
                 chunks: RowChunks::InOrder,
                 order: StageOrder::AsSource,
             },
             StageStorage::Tiled {
-                block: space.leaf(&levels).extents(),
+                block: space.leaf(&levels).extents().collect(),
                 chunks: RowChunks::Swizzled,
                 order: StageOrder::AsSource,
             },
             StageStorage::Tiled {
-                block: space.leaf(&levels).extents(),
+                block: space.leaf(&levels).extents().collect(),
                 chunks: RowChunks::Padded,
                 order: StageOrder::AsSource,
             },
             StageStorage::Tiled {
-                block: space.extents(),
+                block: space.extents().collect(),
                 chunks: RowChunks::Padded,
                 order: StageOrder::AsSource,
             },
@@ -880,7 +930,7 @@ mod tests {
                 &space,
                 1,
                 StageStorage::Tiled {
-                    block: space.leaf(&levels).extents(),
+                    block: space.leaf(&levels).extents().collect(),
                     chunks: RowChunks::Swizzled,
                     order: StageOrder::AsSource,
                 },
@@ -986,7 +1036,7 @@ mod tests {
             &space,
             1,
             StageStorage::Tiled {
-                block: space.leaf(&levels).extents(),
+                block: space.leaf(&levels).extents().collect(),
                 chunks: RowChunks::Padded,
                 order: StageOrder::AsSource,
             },
@@ -1055,7 +1105,7 @@ mod tests {
     fn the_nesting_follows_the_layout() {
         let (space, levels) = space();
         let tiled = StageStorage::Tiled {
-            block: space.leaf(&levels).extents(),
+            block: space.leaf(&levels).extents().collect(),
             chunks: RowChunks::InOrder,
             order: StageOrder::AsSource,
         };
@@ -1070,13 +1120,19 @@ mod tests {
     fn a_plane_fills_with_its_share_of_the_units() {
         let plane = StageOwner::Plane { planes: 4 };
         assert_eq!(
-            plane.fill(128),
+            plane.fill(Some(128)),
             Level::copied_by(ComputeScope::Plane, Some(32))
         );
-        assert_eq!(plane.fill(0), Level::copied_by(ComputeScope::Plane, None));
-        assert_eq!(plane.fill(130), Level::copied_by(ComputeScope::Plane, None));
         assert_eq!(
-            StageOwner::CUBE.fill(128),
+            plane.fill(None),
+            Level::copied_by(ComputeScope::Plane, None)
+        );
+        assert_eq!(
+            plane.fill(Some(130)),
+            Level::copied_by(ComputeScope::Plane, None)
+        );
+        assert_eq!(
+            StageOwner::CUBE.fill(Some(128)),
             Level::copied_by(ComputeScope::Cube, Some(128))
         );
     }
@@ -1085,7 +1141,7 @@ mod tests {
     /// end of the cube, so the planes contracting never take a share of its fill.
     #[test]
     fn a_cube_setting_planes_aside_fills_with_their_units() {
-        let fill = StageOwner::Cube { fillers: 1 }.fill(160);
+        let fill = StageOwner::Cube { fillers: 1 }.fill(Some(160));
         assert_eq!(fill, Level::copied_by_fillers(1));
         assert_eq!(fill.copied_units().1, None);
     }
@@ -1094,10 +1150,10 @@ mod tests {
     /// rounded up to whole alignments, and a line already as long keeps its count.
     #[test]
     fn every_planes_copy_starts_aligned() {
-        assert_eq!(aligned_cells(5, 4, 16), 8);
-        assert_eq!(aligned_cells(8, 4, 16), 8);
-        assert_eq!(aligned_cells(5, 16, 16), 5);
-        assert_eq!(aligned_cells(5, 32, 16), 5);
-        assert_eq!(aligned_cells(5, 4, 0), 5);
+        assert_eq!(aligned_cells(5, 4, Some(16)), 8);
+        assert_eq!(aligned_cells(8, 4, Some(16)), 8);
+        assert_eq!(aligned_cells(5, 16, Some(16)), 5);
+        assert_eq!(aligned_cells(5, 32, Some(16)), 5);
+        assert_eq!(aligned_cells(5, 4, None), 5);
     }
 }

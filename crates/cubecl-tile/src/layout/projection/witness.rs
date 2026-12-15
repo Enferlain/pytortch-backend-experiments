@@ -14,7 +14,11 @@ impl Witness {
             return None;
         }
         match projection.carriers(dimension)[..] {
-            [pa] if projection.physical_axis(pa).is_identity(dimension) => {
+            [pa] if projection
+                .physical_axis(pa)
+                .as_stated()
+                .is_identity(dimension) =>
+            {
                 Some(Witness { axis: pa })
             }
             _ => None,
@@ -30,7 +34,8 @@ impl Witness {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{PhysicalAxisMap, Projection};
+    use crate::Projection;
+    use crate::layout::projection::axis_map::PhysicalAxisMap;
 
     const A: Dimension = Dimension(0);
     const B: Dimension = Dimension(1);
