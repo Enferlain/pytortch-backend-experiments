@@ -724,8 +724,10 @@ class CubeCLKernel(SIMDKernel):
         return rewrite(tree)
 
     def indirect_indexing(self, value, size, check=True):
-        if value.dtype != torch.int64:
+        if value.dtype not in INTEGERS or value.dtype == torch.bool:
             raise UnsupportedCubeCL("unsupported indirect dtype/unchecked bounds")
+        if value.dtype != torch.int64:
+            value = self.convert(value, torch.int64)
         value = self.emit(
             "indirect",
             value,

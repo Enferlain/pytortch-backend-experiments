@@ -155,7 +155,7 @@ w = torch.randn(300, device="cuda", generator=g)
 i = torch.randint(0, 64, (128,), device="cuda", generator=g)
 cases = {
     "copysign in sum": (lambda x, w: torch.copysign(x, w).sum(-1), (x, w), False),
-    # The exponent computed in the kernel: reductions read float storage only.
+    # Fused ldexp with computed int32 exponent inside amax reduction.
     "ldexp in amax": (lambda x: torch.ldexp(x, (x * 8).to(torch.int32)).amax(-1), (x,), True),
     "sign of gather": (lambda x, i: torch.sign(x[i]), (x, i), True),
     "nextafter of gather": (lambda x, i: torch.nextafter(x[i], x[i] * 2), (x, i), True),
@@ -178,3 +178,83 @@ print(json.dumps(out))
         assert same, (name, result)
         if name.endswith(("sum", "amax")):
             assert launches == 1, (name, result)
+
+
+def test_frexp_direct_int32_exponent_storage(tmp_path):
+    """torch.frexp(x) stores (mantissa, exponent_int32) directly in one multi-output kernel."""
+    code = """
+from cubecl_torch.runtime import trace
+from cubecl_torch.testing.fixtures import native_launches
+
+out = {}
+for name, dt, special in (
+    ("float32", torch.float32, [0.0, -0.0, 1e-42, -1e-42, 0.5, 1.0, -2.0, 3.5, float("inf"), float("-inf"), float("nan")]),
+    ("float16", torch.float16, [0.0, -0.0, 2.0**-24, -2.0**-24, 0.5, 1.0, -2.0, 3.5, float("inf"), float("-inf"), float("nan")]),
+    ("bfloat16", torch.bfloat16, [0.0, -0.0, 2.0**-133, -2.0**-133, 0.5, 1.0, -2.0, 3.5, float("inf"), float("-inf"), float("nan")]),
+):
+    g = torch.Generator(device="cuda").manual_seed(7)
+    x = torch.cat([torch.randn(256, device="cuda", dtype=dt, generator=g), torch.tensor(special, device="cuda", dtype=dt)])
+    want_m, want_e = torch.frexp(x)
+    assert want_e.dtype == torch.int32
+
+    # Both outputs used: single multi-output kernel storing int32 exponent directly.
+    torch._dynamo.reset()
+    with trace.scoped():
+        start = len(trace.EVENTS)
+        f = torch.compile(torch.frexp, backend=ci.compile_backend)
+        got_m, got_e = f(x)
+        torch.cuda.synchronize()
+        events = [e for e in list(trace.EVENTS)[start:] if e.get("event") == "kernel"]
+    before = native_launches()
+    got_m2, got_e2 = f(x)
+    torch.cuda.synchronize()
+    launches = native_launches() - before
+
+    bits_dt = torch.int32 if dt == torch.float32 else torch.int16
+    nan = torch.isnan(want_m)
+    m_exact = (
+        torch.equal(torch.isnan(got_m), nan)
+        and bool(((got_m.view(bits_dt) == want_m.view(bits_dt)) | nan).all().item())
+        and torch.equal(torch.isnan(got_m2), nan)
+        and bool(((got_m2.view(bits_dt) == want_m.view(bits_dt)) | nan).all().item())
+    )
+    e_exact = (
+        got_e.dtype == torch.int32
+        and torch.equal(got_e, want_e)
+        and torch.equal(got_e2, want_e)
+    )
+    write_dtypes = [
+        [b["dtype"] for b in e["descriptor"]["buffers"] if b["access"] == "write"]
+        for e in events
+    ]
+
+    # Single-output graphs: mantissa-only and direct int32 exponent-only.
+    torch._dynamo.reset()
+    only_m = torch.compile(lambda t: torch.frexp(t)[0], backend=ci.compile_backend)(x)
+    torch._dynamo.reset()
+    only_e = torch.compile(lambda t: torch.frexp(t)[1], backend=ci.compile_backend)(x)
+    torch.cuda.synchronize()
+    only_m_ok = torch.equal(torch.isnan(only_m), nan) and bool(((only_m.view(bits_dt) == want_m.view(bits_dt)) | nan).all().item())
+    only_e_ok = only_e.dtype == torch.int32 and torch.equal(only_e, want_e)
+
+    out[name] = {
+        "kernels": len(events),
+        "launches": launches,
+        "write_dtypes": write_dtypes,
+        "m_exact": m_exact,
+        "e_exact": e_exact,
+        "only_m_ok": only_m_ok,
+        "only_e_ok": only_e_ok,
+    }
+print(json.dumps(out))
+"""
+    result = run_python(code, tmp_path)
+    for name in ("float32", "float16", "bfloat16"):
+        row = result[name]
+        assert row["kernels"] == 1, (name, row)
+        assert row["launches"] == 1, (name, row)
+        assert sorted(row["write_dtypes"][0]) == sorted([name, "int32"]), (name, row)
+        assert row["m_exact"] is True, (name, row)
+        assert row["e_exact"] is True, (name, row)
+        assert row["only_m_ok"] is True, (name, row)
+        assert row["only_e_ok"] is True, (name, row)

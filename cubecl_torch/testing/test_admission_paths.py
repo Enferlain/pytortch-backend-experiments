@@ -67,9 +67,9 @@ print(json.dumps(report))
 
 
 def test_fusion_checks_each_node_against_its_own_path(cache_dir):
-    """Reduction kernels have no int64 storage: pointwise int64 nodes fuse (the
-    cat's two slices of one buffer become one two-output kernel), a reduction
-    group refuses them by name."""
+    """Direct non-indirect int64 buffers fuse into both pointwise kernels (the
+    cat's two slices become one two-output kernel) and float-accumulated
+    reduction kernels (4x9.11.1), while non-reduced integer outputs stay bit-exact."""
     result = run(
         """
 x = torch.arange(-500, 500, device="cuda", dtype=torch.int64)
@@ -85,16 +85,18 @@ cases = {
 report = {}
 for name, (fn, arg) in cases.items():
     out, ref, _, fusion = compiled(fn, arg)
-    torch.testing.assert_close(out, ref)
+    if isinstance(out, tuple):
+        assert torch.equal(out[0], ref[0])
+        torch.testing.assert_close(out[1], ref[1])
+    else:
+        assert torch.equal(out, ref)
     report[name] = fusion
 print(json.dumps(report))
 """,
         cache_dir,
     )
     assert result["pointwise"] == []
-    assert result["reduction"] == [
-        "tensor storage dtype torch.int64 unsupported in reduction kernels"
-    ]
+    assert result["reduction"] == []
 
 
 def test_direct_check_bounds_without_requested_bounds_is_admitted(cache_dir):

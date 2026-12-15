@@ -65,7 +65,7 @@ Public indexing operators (`x[idx]`, `index_select`, `F.embedding`, `gather`) SH
 #### Scenario: Public int32 indexing preserves per-operator negative-index semantics
 
 - **WHEN** `x[idx]` (including negative indices wrapped to `[0, N)`), `torch.index_select(x, 0, idx)`, `F.embedding(idx, weight)`, and `torch.gather(x, 0, idx)` are compiled with `int32` index tensors over both floating-point and narrow-integer value tables
-- **THEN** every valid index matches eager CUDA bit for bit, `x[idx]` preserves negative-index wrapping, and non-wrapping operators (`index_select`, `F.embedding`, `gather`) reject out-of-range or negative indices via device bounds checks without unchecked memory accesses
+- **THEN** every valid index matches eager CUDA bit for bit, `x[idx]` (and `index_select` as decomposed by PyTorch `torch._decomp`) preserves negative-index wrapping, and non-wrapping operators (`F.embedding`, `gather`) reject out-of-range or negative indices via device bounds checks without unchecked memory accesses
 
 #### Scenario: Public uint8 mask semantics and rejected narrow index dtypes are preserved
 

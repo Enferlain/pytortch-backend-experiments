@@ -146,7 +146,17 @@ pub(crate) fn validate_description(d: &Value) -> Result<(), Error> {
     for b in buffers {
         if !matches!(
             b["dtype"].as_str(),
-            Some("float32" | "float16" | "bfloat16" | "bool")
+            Some(
+                "float32"
+                    | "float16"
+                    | "bfloat16"
+                    | "bool"
+                    | "int8"
+                    | "int16"
+                    | "int32"
+                    | "int64"
+                    | "uint8"
+            )
         ) {
             return Err("storage contract".into());
         }

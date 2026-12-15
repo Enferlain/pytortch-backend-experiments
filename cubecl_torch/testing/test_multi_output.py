@@ -705,3 +705,53 @@ def test_only_written_casts_round_inside_fused_kernels(cache_dir):
     assert result["normalization"] == {"casts": 1, "stores": 1}, result
     # Triton's switch brings eager's roundings back.
     assert result["emulated"]["casts"] > 1, result
+
+
+def test_frexp_multi_output_writes_direct_int32_exponent(cache_dir):
+    """torch.frexp(x) fuses into one multi-output kernel with direct int32 storage."""
+    from cubecl_torch.testing.fixtures import run_python
+
+    result = run_python(
+        """
+from cubecl_torch.runtime import trace
+from cubecl_torch.testing.fixtures import native_launches
+
+out = {}
+for name, dt in (("float32", torch.float32), ("float16", torch.float16), ("bfloat16", torch.bfloat16)):
+    x = torch.randn(513, device="cuda", dtype=dt)
+    want_m, want_e = torch.frexp(x)
+    torch._dynamo.reset()
+    with trace.scoped():
+        start = len(trace.EVENTS)
+        f = torch.compile(torch.frexp, backend=ci.compile_backend)
+        got_m, got_e = f(x)
+        torch.cuda.synchronize()
+        events = [e for e in list(trace.EVENTS)[start:] if e.get("event") == "kernel"]
+    before = native_launches()
+    f(x)
+    torch.cuda.synchronize()
+    launches = native_launches() - before
+    out[name] = {
+        "kernels": len(events),
+        "launches": launches,
+        "writes": [b["dtype"] for b in events[0]["descriptor"]["buffers"] if b["access"] == "write"],
+        "has_int64_cast": any(
+            op.get("op") == "cast" and op.get("dtype") == "int64"
+            for op in events[0]["descriptor"]["ops"]
+        ),
+        "exact": bool(
+            got_e.dtype == torch.int32
+            and torch.equal(got_m, want_m)
+            and torch.equal(got_e, want_e)
+        ),
+    }
+print(json.dumps(out))
+""",
+        cache_dir,
+    )
+    for name in ("float32", "float16", "bfloat16"):
+        row = result[name]
+        assert row["kernels"] == 1 and row["launches"] == 1, (name, row)
+        assert sorted(row["writes"]) == sorted([name, "int32"]), (name, row)
+        assert row["has_int64_cast"] is False, (name, row)
+        assert row["exact"] is True, (name, row)

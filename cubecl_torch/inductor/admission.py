@@ -265,7 +265,8 @@ class Path:
     indirect: bool = False
     # atomic_add stores.
     atomic: bool = False
-    # Reduction kernels read or write no int64 buffers yet (4z8.25).
+    # Admitted tensor storage dtypes for this path (all STORAGE dtypes, including
+    # direct non-indirect integer buffers in float-accumulated reductions).
     storage: tuple = STORAGE
     # A node writes one buffer; the rest of the kernel's buffers may be inputs.
     max_inputs: int = MAX_BUFFERS - 1
@@ -274,7 +275,7 @@ class Path:
 PATHS = {
     "rng": Path(extra_ops=("rand", "load_seed")),
     "indirect": Path(indirect=True, atomic=True),
-    "reduction": Path(storage=(*FLOATS, torch.bool)),
+    "reduction": Path(storage=STORAGE),
     "pointwise": Path(),
 }
 
@@ -448,8 +449,8 @@ def indirect_reasons(node):
         yield "indirect reduction/lazy subblock scheduling unsupported"
         return
     for d in node.read_writes.writes:
-        if hasattr(d, "name") and V.graph.get_dtype(d.name) not in FLOATS:
-            yield "indirect writes require floating storage"
+        if hasattr(d, "name") and V.graph.get_dtype(d.name) not in STORAGE:
+            yield f"indirect write storage dtype {V.graph.get_dtype(d.name)} unsupported"
             break
     atomic = any(
         op.target == "store" and op.args[-1] == "atomic_add"
