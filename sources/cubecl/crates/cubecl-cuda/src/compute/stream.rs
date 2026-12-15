@@ -1,3 +1,4 @@
+use crate::compute::context::RetainedContext;
 use crate::compute::words::WordWriter;
 use crate::compute::{
     events::{Fence, driver_error},
@@ -6,19 +7,19 @@ use crate::compute::{
 use cubecl_core::{
     MemoryConfiguration,
     ir::MemoryDeviceProperties,
-    server::{BufferBinding, DeviceCaptures, Handle, ServerError, StreamAllocator},
+    server::{BufferBinding, DeviceCaptures, ServerError, StreamAllocator},
 };
 use cubecl_server::driver::DriverError;
 use cubecl_server::storage::PINNED_MEMORY_ALIGNMENT;
 use cubecl_server::{
     config::streaming::StreamPriority,
+    info_memory::{InfoMemory, SlotReuse},
     logging::ServerLogger,
     memory_management::{
         ErrorGraph, FailureId, MemoryAllocationMode, MemoryManagement, MemoryManagementOptions,
         drop_queue,
     },
-    metadata_cache::{MetadataCachePolicy, MetadataInfoCache},
-    stream::{EventStreamBackend, StreamCapture, StreamMemory},
+    stream::{EventStreamSyncer, StreamCapture, Tainter},
 };
 use std::{mem::MaybeUninit, sync::Arc};
 
@@ -37,16 +38,13 @@ pub struct Stream {
     /// transitions and gates the deferral of fenced drop-queue flushes while a
     /// capture is recording.
     pub capturing: StreamCapture,
-    /// Reusable per-launch info buffers (kernel shapes/strides/scalars), keyed
-    /// by the exact info words they were built from. Admission and
-    /// least-recently-used eviction are decided by the cache's
-    /// [`MetadataCachePolicy`]; the launch path sets its [`CacheMode`] from
-    /// the capture lifecycle, so during graph capture every buffer is cached
-    /// and none is evicted mid-capture. See [`StreamCapture::cache_mode`].
-    pub info_cache: MetadataInfoCache<Handle>,
+    /// The device memory launches read their info from (shapes, strides,
+    /// scalars), on a storage of its own, apart from the memory tensors are
+    /// carved from.
+    pub info_memory: InfoMemory<GpuStorage>,
 }
 
-impl StreamMemory for Stream {
+impl Tainter for Stream {
     fn failure(&self, binding: &BufferBinding) -> Option<FailureId> {
         self.memory_management_gpu
             .failure(&binding.memory, binding.range())
@@ -64,13 +62,15 @@ impl StreamMemory for Stream {
 }
 
 #[derive(new, Debug)]
-pub struct CudaStreamBackend {
+pub struct CudaEventStreamSyncer {
     mem_props: MemoryDeviceProperties,
     mem_config: MemoryConfiguration,
     logger: Arc<ServerLogger>,
     priority: StreamPriority,
     /// The device's captures, which every stream this creates takes its capture state from.
     captures: DeviceCaptures,
+    /// The context every stream's pinned allocations keep alive.
+    context: Arc<RetainedContext>,
 }
 
 /// Create a non-blocking CUDA stream, applying the requested priority hint.
@@ -134,15 +134,16 @@ pub(crate) fn create_cuda_stream(
     }
 }
 
-impl CudaStreamBackend {
+impl CudaEventStreamSyncer {
     /// A stream around `stream`: the runtime's own when [`create_stream`] made it,
     /// or one a caller owns, bound with `CudaServer::bind_stream_with`. Either
     /// way nothing here destroys it.
     ///
-    /// With `caller`, its device memory comes from that allocator and nothing
-    /// is pooled: every allocation is dedicated, returned once freed.
+    /// With `caller`, its device memory (including its per-stream info memory)
+    /// comes from that allocator and nothing is pooled: every allocation is
+    /// dedicated, returned once freed.
     ///
-    /// [`create_stream`]: EventStreamBackend::create_stream
+    /// [`create_stream`]: EventStreamSyncer::create_stream
     pub(crate) fn wrap_stream(
         &self,
         stream: cudarc::driver::sys::CUstream,
@@ -151,13 +152,15 @@ impl CudaStreamBackend {
     ) -> Stream {
         // SAFETY: neither runtime-created nor caller-owned streams are destroyed
         // before this storage is dropped.
-        let (storage, options) = match caller {
+        let (storage, info_storage, options) = match caller {
             Some(caller) => (
+                unsafe { GpuStorage::with_caller_allocator(stream, caller.clone()) },
                 unsafe { GpuStorage::with_caller_allocator(stream, caller) },
                 MemoryManagementOptions::new("Main GPU Memory (caller allocator)")
                     .mode(MemoryAllocationMode::Dedicated),
             ),
             None => (
+                unsafe { GpuStorage::on_stream(stream) },
                 unsafe { GpuStorage::on_stream(stream) },
                 MemoryManagementOptions::new("Main GPU Memory"),
             ),
@@ -170,18 +173,15 @@ impl CudaStreamBackend {
             self.logger.clone(),
             options,
         );
-        // We use the same page size and memory pools configuration for CPU pinned memory, since we
-        // expect the CPU to have at least the same amount of RAM as GPU memory.
         // The host was never measured, so this pool states no capacity.
-        let memory_management_cpu = MemoryManagement::from_configuration(
-            PinnedMemoryStorage::new(),
+        let memory_management_cpu = MemoryManagement::staging(
+            PinnedMemoryStorage::new(self.context.clone()),
             &MemoryDeviceProperties::new(
                 self.mem_props.max_page_size,
                 PINNED_MEMORY_ALIGNMENT as u64,
             ),
-            self.mem_config.clone(),
             self.logger.clone(),
-            MemoryManagementOptions::new("Pinned CPU Memory").mode(MemoryAllocationMode::Auto),
+            "Pinned CPU Memory",
         );
 
         Stream {
@@ -191,12 +191,12 @@ impl CudaStreamBackend {
             memory_management_cpu,
             drop_queue: Default::default(),
             capturing: StreamCapture::new(&self.captures),
-            info_cache: MetadataInfoCache::new(MetadataCachePolicy::default()),
+            info_memory: InfoMemory::new(info_storage, &self.mem_props, SlotReuse::StreamOrdered),
         }
     }
 }
 
-impl EventStreamBackend for CudaStreamBackend {
+impl EventStreamSyncer for CudaEventStreamSyncer {
     type Stream = Stream;
     type Event = Fence;
 
@@ -204,19 +204,19 @@ impl EventStreamBackend for CudaStreamBackend {
         Ok(self.wrap_stream(create_cuda_stream(self.priority)?, false, None))
     }
 
-    fn flush(stream: &mut Self::Stream, _failures: &mut ErrorGraph) -> Self::Event {
+    fn flush(stream: &mut Self::Stream) -> Self::Event {
         Fence::new(stream.sys)
     }
 
-    fn wait_event(stream: &mut Self::Stream, event: Self::Event) -> Result<(), ServerError> {
+    fn sync_device(stream: &mut Self::Stream, event: Self::Event) -> Result<(), ServerError> {
         event.sync_device(stream.sys)
     }
 
-    fn wait_event_sync(event: Self::Event) -> Result<(), ServerError> {
+    fn sync_host(event: Self::Event) -> Result<(), ServerError> {
         event.sync_host()
     }
 
-    fn capturing(stream: &mut Self::Stream) -> &mut StreamCapture {
+    fn capturing_mut(stream: &mut Self::Stream) -> &mut StreamCapture {
         &mut stream.capturing
     }
 

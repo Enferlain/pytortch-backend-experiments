@@ -1,9 +1,19 @@
 //! Cell-major gather for expensive procedural filters separable over the contracted dimensions.
 
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::tile::kind::procedural::normalization::guarded_recip;
 use cubecl::prelude::*;
 
-use super::super::super::registers;
-use crate::*;
+use super::super::super::registers::{self, block_cell};
+use crate::algebra::semiring::Semiring;
+use crate::layout::projection::in_kernel::{Anchor, ProjectionInKernel};
+use crate::ops::matmul::leaf::registers::RegisterBlock;
+use crate::ops::matmul::software_matmul::SoftwareMatmul;
+use crate::space::coords::Coords;
+use crate::tile::base::Tile;
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::memory::view::projected::Gathered;
+use crate::tile::kind::procedural::normalization::{Normalization, TapSupport};
 
 use super::base::{FactorReuse, GatherProblem};
 use super::coords::{cell_position, offset_last};
@@ -32,7 +42,7 @@ pub fn contract<E: Numeric, EL: Numeric, ER: Numeric, V: Size, A: Size>(
     let rhs_check = comptime!(rhs_reader.view.check());
     let factors = problem
         .factors
-        .expect("contract gather: the separable schedule needs a factorized lhs");
+        .expect("contract gather: the separable schedule should have a factorized lhs");
     let kc = problem.block.kc;
     let caches_block = comptime!(problem.factor_reuse.contains(&FactorReuse::Block));
     let caches_column = comptime!(problem.factor_reuse.contains(&FactorReuse::Column));
@@ -54,19 +64,19 @@ pub fn contract<E: Numeric, EL: Numeric, ER: Numeric, V: Size, A: Size>(
         );
         // Taps unroll on their own budget: each unrolled tap costs a body per cell.
         let acc_check = acc.check();
-        let unroll =
-            comptime!(problem.block.scalars() * kc <= config.budget && !rhs_check && !acc_check);
-        let unroll_taps = kc <= config.budget;
-        let mut c = registers::seed::<E, V, A>(
-            &mut acc,
-            1usize,
-            spread,
-            aw,
-            comptime!(mr),
-            comptime!(nr),
-            comptime!(cols),
-            unroll,
+        let unroll = comptime!(
+            problem.block.scalars() * kc <= config.budget_register_count
+                && !rhs_check
+                && !acc_check
         );
+        let unroll_taps = kc <= config.budget_register_count;
+        let block = comptime!(RegisterBlock {
+            mr,
+            nr,
+            contracted_per_step: 1,
+            unroll,
+        });
+        let mut c = registers::seed::<E, V, A>(&mut acc, block, spread, aw, comptime!(cols));
 
         let block_weights = block_weights::<EL>(
             lhs,
@@ -107,17 +117,7 @@ pub fn contract<E: Numeric, EL: Numeric, ER: Numeric, V: Size, A: Size>(
                 problem.clone(),
             );
         }
-        registers::commit::<E, V, A>(
-            &mut acc,
-            c,
-            1usize,
-            spread,
-            aw,
-            comptime!(mr),
-            comptime!(nr),
-            comptime!(cols),
-            unroll,
-        );
+        registers::commit::<E, V, A>(&mut acc, c, block, spread, aw, comptime!(cols));
     }
 }
 
@@ -403,10 +403,10 @@ fn contract_row_by_cell<E: Numeric, EL: Numeric, ER: Numeric, V: Size>(
             let base = rhs_reader.map.advance_to(&anchor, &pos, &walk);
             let value = Vector::<E, V>::cast_from(rhs_reader.view.read(base));
             // One semiring step, for the reason [`registers::rank1_update`] gives.
-            c[i * nr + n] = semiring.step::<Vector<E, V>>(
+            c[block_cell(i, n, nr)] = semiring.step::<Vector<E, V>>(
                 Vector::<E, V>::cast_from(weight),
                 value,
-                c[i * nr + n],
+                c[block_cell(i, n, nr)],
             );
         }
     }
@@ -464,7 +464,8 @@ fn contract_row_by_tap<E: Numeric, EL: Numeric, ER: Numeric, V: Size>(
                 n as u32,
             )));
             // One semiring step, for the reason [`registers::rank1_update`] gives.
-            c[i * nr + n] = semiring.step::<Vector<E, V>>(weight, value, c[i * nr + n]);
+            c[block_cell(i, n, nr)] =
+                semiring.step::<Vector<E, V>>(weight, value, c[block_cell(i, n, nr)]);
         }
     }
 }

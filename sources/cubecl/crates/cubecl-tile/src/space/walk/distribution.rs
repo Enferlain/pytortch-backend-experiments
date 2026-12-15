@@ -3,10 +3,14 @@
 
 use cubecl::prelude::*;
 
-use crate::{
-    ComputeScope, Coords, Count, CubeAxis, Dimension, Extent, Integer, IntegerExpand, Level, Space,
-    Spread,
-};
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::space::coords::Coords;
+use crate::space::extent::Extent;
+use crate::space::partition::compute_scope::ComputeScope;
+use crate::space::partition::count::Count;
+use crate::space::partition::cube_axis::CubeAxis;
+use crate::space::partition::spread::Spread;
+use crate::{Dimension, Level, Space};
 
 /// One dimension of a level: walked whole by every instance, or distributed over the level's scope.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -68,10 +72,6 @@ impl DimensionDistribution {
             return DimensionDistribution::Walked;
         }
         let cube_axis = level.cube_axis(dimension);
-        let same_dim = |q: usize| {
-            let other = space.dimension_at(q);
-            level.distributes(other) && level.cube_axis(other) == cube_axis
-        };
         DimensionDistribution::Distributed(Distribution {
             scope: level
                 .coverage()
@@ -89,7 +89,15 @@ impl DimensionDistribution {
                 Count::Stated(_) | Count::All => Workers::Grid,
             },
             divides: DimensionDistribution::divides(level, space, dimension),
-            inner: ((p + 1)..space.rank()).filter(|&q| same_dim(q)).collect(),
+            inner: level
+                .dimensions()
+                .skip_while(|&a| a != dimension)
+                .skip(1)
+                .filter(|&a| {
+                    space.contains(a) && level.distributes(a) && level.cube_axis(a) == cube_axis
+                })
+                .map(|a| space.position(a))
+                .collect(),
             unspanned: DimensionDistribution::unspanned_weight(level, space, dimension),
             swizzled: match swizzled {
                 Some((x, _)) if x == p => Some(0),
@@ -105,11 +113,10 @@ impl DimensionDistribution {
         let cube_axis = level.cube_axis(dimension);
         level
             .dimensions()
-            .iter()
-            .skip_while(|&&a| a != dimension)
+            .skip_while(|&a| a != dimension)
             .skip(1)
-            .filter(|&&a| !space.contains(a) && level.distributes(a) && level.cube_axis(a) == cube_axis)
-            .map(|&a| {
+            .filter(|&a| !space.contains(a) && level.distributes(a) && level.cube_axis(a) == cube_axis)
+            .map(|a| {
                 level.cut(a).count.stated().unwrap_or_else(|| {
                     panic!(
                         "DimensionDistribution: {a:?} is distributed inside {dimension:?} over the same scope but this \
@@ -203,7 +210,7 @@ impl DimensionDistribution {
     /// Whether every worker's run along a dimension is the full one.
     fn divides(level: &Level, space: &Space, dimension: Dimension) -> bool {
         match level.cut(dimension).count {
-            Count::AllAcross(workers) => match space.extent_raw(dimension) {
+            Count::AllAcross(workers) => match space.shape().extent_raw(dimension) {
                 Extent::Static(extent) => extent
                     .div_ceil(level.cut(dimension).tile)
                     .is_multiple_of(workers),
@@ -216,6 +223,19 @@ impl DimensionDistribution {
             Count::Stated(_) | Count::All => true,
         }
     }
+}
+
+/// `dividend` divided by `divisor`, rounded up: the runs of `divisor` tiles that cover `dividend`
+/// tiles, the last ragged, or the tiles each of `divisor` workers takes in runs of `dividend`.
+///
+/// # Assumptions
+///
+/// `divisor` is at least one.
+#[cube(harness)]
+pub fn quotient_rounded_up(dividend: usize, #[comptime] divisor: usize) -> usize {
+    dividend
+        .plus((divisor - 1).runtime())
+        .divided_by(divisor.runtime())
 }
 
 #[cube]
@@ -243,5 +263,76 @@ impl DimensionDistribution {
     fn contiguous_tiles(grid: usize, pos: usize, run: usize) -> usize {
         let start = pos.times(run);
         run.min_with(grid.max_with(start).minus(start))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
+
+    #[test]
+    fn a_whole_quotient_is_kept() {
+        assert_eq!(quotient_rounded_up::harness::<TestRuntime>(8, 4), 2);
+    }
+
+    #[test]
+    fn a_ragged_quotient_rounds_up() {
+        assert_eq!(quotient_rounded_up::harness::<TestRuntime>(9, 4), 3);
+    }
+
+    #[test]
+    fn nothing_divided_is_nothing() {
+        assert_eq!(quotient_rounded_up::harness::<TestRuntime>(0, 4), 0);
+    }
+
+    #[test]
+    fn a_divisor_of_one_keeps_the_dividend() {
+        assert_eq!(quotient_rounded_up::harness::<TestRuntime>(5, 1), 5);
+    }
+
+    #[test]
+    fn inner_follows_level_dimension_order_and_matches_unit_share() {
+        use crate::algebra::UnitShare;
+        use crate::space::partition::levels::Levels;
+        use crate::space::share::unit_share;
+
+        const M: Dimension = Dimension(0);
+        const N: Dimension = Dimension(1);
+        const K: Dimension = Dimension(2);
+
+        let space = Space::new(&[(M, 4), (N, 8), (K, 32)]);
+        let level = Levels::leaf(&[(K, 8), (N, 1)])
+            .units(&[(K, 4), (N, 8)])
+            .level();
+        let out = space.subspace(&[M, N]);
+
+        let DimensionDistribution::Distributed(k_dist) =
+            DimensionDistribution::new(&level, &space, 2, None)
+        else {
+            panic!("K should be distributed");
+        };
+        let DimensionDistribution::Distributed(n_dist) =
+            DimensionDistribution::new(&level, &space, 1, None)
+        else {
+            panic!("N should be distributed");
+        };
+        assert_eq!(k_dist.inner, vec![1]);
+        assert_eq!(k_dist.unspanned, 1);
+        assert!(n_dist.inner.is_empty());
+        assert_eq!(n_dist.unspanned, 1);
+
+        let DimensionDistribution::Distributed(out_n) =
+            DimensionDistribution::new(&level, &out, 1, None)
+        else {
+            panic!("N should be distributed in out");
+        };
+        assert!(out_n.inner.is_empty());
+        assert_eq!(out_n.unspanned, 1);
+        assert_eq!(
+            unit_share(&level, &out),
+            UnitShare::Group { unit_bits: 0b11000 }
+        );
     }
 }

@@ -3,10 +3,19 @@
 //! runs them: the
 //! cube's, or the plane's that owns the stage.
 
+use crate::tile::kind::memory::base::Access;
 use cubecl::prelude::*;
 
 use super::straight::fill_extent;
-use crate::*;
+use crate::layout::projection::axis_map::Composition;
+use crate::layout::projection::buffer_layout::BufferLayout;
+use crate::layout::row_arrangement::stage_order::StageOrder;
+use crate::operand::copy_engine::{CopyEngine, Route};
+use crate::operand::packing::Packing;
+use crate::operand::storage::Write;
+use crate::space::base::Space;
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::memory::window::{SourceWindow, Window};
 
 /// The line of `d` the stage line `i` of `layout` lies at, written with `value`: the one write
 /// every unit's fill makes of a stage line.
@@ -36,7 +45,7 @@ pub struct StoreForm {
     /// Whether the store has an address (a buffer, not an erased call).
     pub addressed: bool,
     /// Who moves the store's lines when it is the source of a fill ([`Access::delivery`]).
-    pub delivery: Delivery,
+    pub delivery: CopyEngine,
     /// The order a stage lays its axes down in; the source's for every other store.
     pub order: StageOrder,
 }
@@ -291,6 +300,11 @@ impl Scan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::operand::packing::Field;
+    use crate::operand::storage::Schedule;
+    use crate::space::dimension::Dimension;
+    use crate::space::partition::level::Level;
+    use crate::tile::kind::memory::base::{Access, Overhang, WindowStorage};
     use cubecl::quant::scheme::QuantValue;
 
     const K: Dimension = Dimension(0);
@@ -307,7 +321,7 @@ mod tests {
             write: Write::Replace,
             copy: Level::copied_by_cube(64),
             storage: WindowStorage::Contiguous,
-            delivery: Delivery::SyncPerUnit,
+            delivery: CopyEngine::Units,
         }
     }
 
@@ -319,7 +333,7 @@ mod tests {
             overlaps: false,
             masks: false,
             addressed: true,
-            delivery: Delivery::SyncPerUnit,
+            delivery: CopyEngine::Units,
             order: StageOrder::AsSource,
         }
     }
@@ -337,7 +351,7 @@ mod tests {
 
     fn asynchronous(form: StoreForm) -> StoreForm {
         StoreForm {
-            delivery: Delivery::AsyncPerUnit,
+            delivery: CopyEngine::AsyncCopy,
             ..form
         }
     }

@@ -1,20 +1,51 @@
 //! The plane-resident accumulator an output opens ([`Tile::accumulator`]).
 
+use crate::tile::kind::base::TileKindExpand;
+use crate::tile::kind::memory::span::plane_span;
+use crate::tile::kind::plane::base::PlaneTileExpand;
+use crate::tile::kind::plane::cmma::casts_in_place;
 use cubecl::cmma::{MatrixIdent, MatrixLayout};
 use cubecl::prelude::*;
 
+#[cfg(test)]
+use crate::algebra::monoid::Monoid;
+use crate::algebra::semiring::Semiring;
 use crate::dialect::DrainOp;
+use crate::ops::matmul::instruction::{FragmentSource, Instruction, MmaShape};
 use crate::ops::matmul::instruction::{OpenedBy, ShapedInstruction};
 use crate::ops::matmul::leaf::{Side, memory};
-use crate::*;
+use crate::ops::matmul::software_matmul::SoftwareMatmul;
+use crate::space::base::Space;
+use crate::space::dimension::Dimension;
+use crate::space::matrix::MatrixDimensions;
+use crate::space::partition::compute_scope::ComputeScope;
+use crate::space::partition::count::Count;
+use crate::space::partition::coverage::Coverage;
+use crate::space::partition::level::Level;
+use crate::space::partition::levels::Levels;
+use crate::space::region::Region;
+use crate::space::walk::base::Walk;
+use crate::tile::accumulator::drain::{DrainPass, DrainPlan};
+use crate::tile::base::Tile;
+use crate::tile::destination::{
+    OpenedDestination, OpenedDestinationExpand, ServedDestination, ServedDestinationExpand,
+};
+use crate::tile::factor::Factor;
+use crate::tile::kind::base::TileKind;
+use crate::tile::kind::plane::base::{
+    AccumulatorSpec, PlanePartition, PlaneTile, RegisterCellShape,
+};
+use crate::tile::kind::plane::matrix_grid::partition_shape;
+use crate::tile::kind::plane::mma::base::MmaFragmentSpec;
+use crate::tile::kind::plane::registers::Accumulation;
+use crate::tile::placement::Placement;
 
-/// The shape a plane-resident accumulator is opened at: `tiles` per plane, each `m × n`.
+/// The shape a plane-resident accumulator is opened at: `tiles` per plane, each the `m × n` of
+/// `shape`, contracting its `k`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct GridShape {
     pub tiles: (usize, usize),
-    pub m: usize,
-    pub n: usize,
-    pub k: usize,
+    pub shape: MmaShape,
 }
 
 impl GridShape {
@@ -28,9 +59,11 @@ impl GridShape {
         // Use the accumulator's own edges: a split column group is one edge.
         GridShape {
             tiles,
-            m: dimensions.rows(&leaf),
-            n: dimensions.cols(&leaf),
-            k: lhs_leaf.contracted_extent(&place.space),
+            shape: MmaShape::new(
+                dimensions.rows(&leaf),
+                dimensions.cols(&leaf),
+                lhs_leaf.shape().contracted_extent(place.space.shape()),
+            ),
         }
     }
 }
@@ -83,7 +116,7 @@ impl Scratch {
 
 impl Scratch {
     /// The slot tile `i` of a grid of `tiles` spills into.
-    fn slot_of(self, i: usize, _tiles: usize) -> usize {
+    pub(crate) fn slot_of(self, i: usize, _tiles: usize) -> usize {
         match self {
             Scratch::WholeGrid => i,
             Scratch::None | Scratch::OneTile => 0,
@@ -106,13 +139,19 @@ pub fn plane_windows(space: &Space, levels: &[Level]) -> usize {
     planes
 }
 
+/// The cell lane `lane` of line `line` lies at, in a shared buffer of lines `width` cells wide.
+#[cube(harness)]
+pub fn line_cell(line: usize, #[comptime] width: usize, #[comptime] lane: usize) -> usize {
+    line * width + lane
+}
+
 /// The planes `level` multiplies the cube's by, cutting `handed`: a plane order's planes, a unit
 /// cube's, or the instances it distributes times the planes each holds; one for any other level.
 fn level_planes(level: &Level, handed: &Space) -> usize {
     level
         .plane_order()
         .map(|order| order.planes_per_cube())
-        .or_else(|| level.unit_cube().map(|cube| cube.planes))
+        .or_else(|| level.unit_cube().map(|cube| cube.plane_count))
         .unwrap_or_else(|| distributing_planes(level, handed))
 }
 
@@ -132,7 +171,6 @@ fn distributing_planes(level: &Level, handed: &Space) -> usize {
 fn distributed_instances(level: &Level, handed: &Space) -> usize {
     level
         .dimensions()
-        .into_iter()
         .filter(|&dimension| level.distributes(dimension))
         .map(|dimension| {
             level.instances_along(handed, dimension).unwrap_or_else(|| {
@@ -181,6 +219,7 @@ pub fn rescaled_accumulator<EA: Numeric>(
     sum.with_scratch(comptime!(if bounced { scratch } else { Scratch::None }))
 }
 
+#[cfg(test)]
 #[cube]
 pub fn block_reducer<EA: Numeric>(
     this: &Tile,
@@ -190,14 +229,15 @@ pub fn block_reducer<EA: Numeric>(
 ) -> Tile {
     let vector_size = this.vector_size();
     let place = comptime!(this.placement().clone());
-    accumulator_in::<EA>(
-        &place,
-        input,
-        comptime!(Instruction::Registers { config }),
-        vector_size,
-        1usize,
-        comptime!(Accumulation::Reduction(monoid)),
-    )
+    let spec = comptime!(AccumulatorSpec {
+        form: Instruction::Registers { config },
+        register_cells: Some(RegisterCellShape {
+            vector_size,
+            contracted_per_step: 1,
+        }),
+        accumulation: Accumulation::Reduction(monoid),
+    });
+    accumulator_in::<EA>(&place, input, spec)
 }
 
 #[cube]
@@ -226,7 +266,7 @@ fn partition_with_scratch<Served: Numeric>(
     p: &PlanePartition,
     #[comptime] scratch: Scratch,
 ) -> Tile {
-    let (m, n) = p.at(0usize, 0usize).shape();
+    let (m, n) = p.cmma_shape();
     let cells = comptime!(m * n);
     let tiles = comptime!(p.tiles().0 * p.tiles().1);
     let slots = scratch.slots(tiles);
@@ -236,22 +276,10 @@ fn partition_with_scratch<Served: Numeric>(
         &this.placement().space,
         &this.placement().levels
     ));
-    let plane = PLANE_POS.cast::<usize>() * (cells * slots);
+    let plane = plane_span(PLANE_POS, cells * slots, cells);
     let shared = Shared::<[Served]>::new_slice(cells * slots * planes);
-    // Each fragment carries its own slot, so drain order doesn't matter.
-    let mut frags = Sequence::<PlaneTile>::new();
-    #[unroll]
-    for i in 0..tiles {
-        let start = plane + (cells * scratch.slot_of(i, tiles));
-        let slot = shared.clone().map(|s| &s[start..start + cells]);
-        frags.push(p.fragments().index(i).clone().with_scratch(slot));
-    }
     Tile::from_parts(
-        TileKind::new_PlanePartition(p.with_scratch(
-            frags,
-            Raw::<SharedSlice>::of::<Served>(shared.clone().map(|s| &s[plane..plane + cells])),
-            scratch,
-        )),
+        TileKind::new_PlanePartition(p.with_scratch::<Served>(shared, plane.start, cells, scratch)),
         this.carried_scales().clone(),
         comptime!(this.placement().clone()),
         comptime!(this.element()),
@@ -403,9 +431,11 @@ pub fn held_factor_accumulator<EA: Numeric, E: Numeric>(
 ) -> Tile {
     let element = elem_type_of::<E>();
     kept_accumulator::<EA>(
-        comptime!(walk.level().child(&walk.space()).subspace(&dimensions)),
-        comptime!(walk.depth()),
-        comptime!(walk.parent().path().root_levels()),
+        comptime!(Placement::new(
+            walk.level().child(&walk.space()).subspace(&dimensions),
+            walk.depth(),
+            walk.parent().path().root_levels(),
+        )),
         lhs,
         comptime!(FragmentSource::Values(element)),
         comptime!(OpenedBy::HeldFactorAccumulator),
@@ -421,26 +451,22 @@ pub fn placed_accumulator<EA: Numeric>(
 ) -> Tile {
     let source = lhs.fragment_source();
     kept_accumulator::<EA>(
-        space,
-        depth,
-        levels,
+        comptime!(Placement::new(space, depth, levels)),
         lhs,
         source,
         comptime!(OpenedBy::StageAccumulator),
     )
 }
 
-/// The sum [`Tile::placed_accumulator`] opens, of factors whose fragments load from `source`.
+/// The sum [`Tile::placed_accumulator`] opens at `place`, of factors whose fragments load from
+/// `source`.
 #[cube]
 fn kept_accumulator<EA: Numeric>(
-    #[comptime] space: Space,
-    #[comptime] depth: usize,
-    #[comptime] levels: Vec<Level>,
+    #[comptime] place: Placement,
     lhs: &Tile,
     #[comptime] source: FragmentSource,
     #[comptime] opened_by: OpenedBy,
 ) -> Tile {
-    let place = comptime!(Placement::new(space, depth, levels));
     let call = plane_call_on::<EA>(&place, &lhs.placement().space, source, source, opened_by);
     let place = comptime!(walk_contraction(
         &place,
@@ -449,21 +475,19 @@ fn kept_accumulator<EA: Numeric>(
     ));
     let place = comptime!(cut_into_cells(&place, &lhs.placement().space, call.cell()));
     let grid = comptime!(GridShape::new(&place, &lhs.placement().space));
-    let instruction = comptime!(call.instruction);
     let accumulation = comptime!(Accumulation::Contraction(Semiring::SumProd));
     let mut acc = PlanePartition::mirror::<EA>(
-        &place.space,
+        &place,
         comptime!(MatrixDimensions::accumulator(
             &place.space,
             &lhs.placement().space
         )),
-        instruction,
         grid,
-        1usize,
-        1usize,
-        accumulation,
-        place.depth,
-        place.levels.clone(),
+        comptime!(AccumulatorSpec {
+            form: call.instruction,
+            register_cells: None,
+            accumulation,
+        }),
     );
     acc.init_identity::<EA>(accumulation.monoid());
     acc
@@ -501,7 +525,7 @@ pub fn register_accumulator<EA: Numeric>(
     // The block's lines are the rhs's loads, or, where the rhs runs along the contraction, one
     // column's run of a load summed into a cell.
     let rhs_load = rhs.vector_tile();
-    let rw = comptime!(rhs_load.run_length());
+    let rw = comptime!(rhs_load.as_stated().run_length());
     let aw = out.vector_size();
     let contracted_per_step = comptime!(memory::contracted_per_step(
         &lhs.placement().space,
@@ -527,14 +551,15 @@ pub fn register_accumulator<EA: Numeric>(
         rw
     });
     let place = comptime!(out.placement().clone());
-    accumulator_in::<EA>(
-        &place,
-        lhs,
-        comptime!(Instruction::Registers { config }),
-        width,
-        contracted_per_step,
-        comptime!(Accumulation::Contraction(semiring)),
-    )
+    let spec = comptime!(AccumulatorSpec {
+        form: Instruction::Registers { config },
+        register_cells: Some(RegisterCellShape {
+            vector_size: width,
+            contracted_per_step,
+        }),
+        accumulation: Accumulation::Contraction(semiring),
+    });
+    accumulator_in::<EA>(&place, lhs, spec)
 }
 
 /// The width of a cell of a block contracting runs of `contracted_per_step` values: the run's
@@ -567,14 +592,14 @@ fn rows_along(place: &Placement, rows: &Space, cols: &Space) -> Placement {
 /// walk, which the kernel never states. The leaf contracts one dimension there.
 fn walk_contraction(place: &Placement, lhs: &Space, depth: usize) -> Placement {
     let lhs_leaf = lhs.leaf(place.below());
-    if lhs_leaf.contracted_extent(&place.space) == depth {
+    if lhs_leaf.shape().contracted_extent(place.space.shape()) == depth {
         return place.clone();
     }
     // A dimension the leaf holds one of, as a batch the operand carries and the output does not, is
     // contracted in one step: only the dimension the walk steps through is named.
     let contracted: Vec<Dimension> = lhs_leaf
-        .difference(&place.space)
-        .into_iter()
+        .shape()
+        .difference(place.space.shape())
         .filter(|&dimension| lhs_leaf.extent(dimension) > 1)
         .collect();
     let [dimension] = contracted.as_slice() else {
@@ -617,35 +642,28 @@ fn cut_into_cells(place: &Placement, lhs: &Space, cell: [usize; 2]) -> Placement
     Placement::new(place.space.clone(), place.depth, levels)
 }
 
-/// The plane-resident grid an accumulator gathers in, in `form`, at its identity.
+/// The plane-resident grid an accumulator gathers in, held as `spec` says, at its identity.
 #[cube]
 fn accumulator_in<EA: Numeric>(
     #[comptime] out: &Placement,
     lhs: &Tile,
-    #[comptime] form: Instruction,
-    #[comptime] vector_size: usize,
-    #[comptime] contracted_per_step: usize,
-    #[comptime] accumulation: Accumulation,
+    #[comptime] spec: AccumulatorSpec,
 ) -> Tile {
+    let accumulation = spec.accumulation;
     comptime!(assert!(
-        matches!(form, Instruction::Registers { .. })
+        matches!(spec.form, Instruction::Registers { .. })
             || accumulation == Accumulation::Contraction(Semiring::SumProd),
         "Tile::accumulator: a hardware instruction accumulates under the sum of products alone, \
          not {accumulation:?}; contract in a register block to sum under another"
     ));
     let mut acc = PlanePartition::mirror::<EA>(
-        &out.space,
+        out,
         comptime!(MatrixDimensions::accumulator(
             &out.space,
             &lhs.placement().space
         )),
-        comptime!(form),
         comptime!(GridShape::new(out, &lhs.placement().space)),
-        vector_size,
-        contracted_per_step,
-        accumulation,
-        out.depth,
-        out.levels.clone(),
+        spec,
     );
     acc.init_identity::<EA>(accumulation.monoid());
     acc
@@ -666,28 +684,34 @@ pub fn held_for<E: Numeric>(this: &Tile, sum: &Tile) -> Tile {
     ));
     let edges = comptime!(MatrixDimensions::edges(&leaf));
     let (rows, k) = comptime!((edges.rows(&leaf), edges.cols(&leaf)));
-    comptime!(assert!(
-        matches!(instruction, Instruction::Mma { .. })
-            && rows == m
-            && leaf.contracted_extent(&sum.placement().space) == k,
-        "Tile::held_for: a factor held in registers is the rows of a manual-mma sum by its \
-         contraction, fragments of {m} by the instruction's depth; this one's leaf is {leaf:?}"
-    ));
-    let (m_tiles, n_tiles) = tiles;
-    let mut frags = Sequence::<PlaneTile>::new();
-    #[unroll]
-    for _i in 0..(m_tiles * n_tiles) {
-        frags.push(PlaneTile::operand::<E>(
-            instruction,
-            comptime!(MatrixIdent::A),
-            m,
-            n,
-            k,
-            comptime!(MatrixLayout::RowMajor),
-        ));
-    }
+    let (io, operands) = comptime!(match instruction {
+        Instruction::Mma { io, operands }
+            if rows == m
+                && leaf
+                    .shape()
+                    .contracted_extent(sum.placement().space.shape())
+                    == k =>
+        {
+            (io, operands)
+        }
+        _ => panic!(
+            "Tile::held_for: a factor held in registers is the rows of a manual-mma sum by its \
+             contraction, fragments of {m} by the instruction's depth; this one's leaf is {leaf:?}"
+        ),
+    });
+    let spec = comptime!(MmaFragmentSpec {
+        shape: MmaShape::new(m, n, k),
+        layout: MatrixLayout::RowMajor,
+        io,
+        operands,
+    });
     Tile::from_parts(
-        TileKind::new_PlanePartition(PlanePartition::new(frags, tiles, comptime!((m, k)))),
+        TileKind::new_PlanePartition(PlanePartition::mma_operands::<E>(
+            comptime!(MatrixIdent::A),
+            spec,
+            tiles,
+            comptime!((m, k)),
+        )),
         Factor::none(),
         place,
         elem_type_of::<E>(),
@@ -963,15 +987,13 @@ fn opened_accumulator<EA: Numeric>(
     if comptime!(instruction == Instruction::Wgmma) {
         comptime!(assert_groups_own_their_box(&this.placement()));
     }
-    let vector_size = this.vector_size();
-    accumulator_in::<EA>(
-        &place,
-        lhs,
-        instruction,
-        vector_size,
-        1usize,
-        comptime!(Accumulation::Contraction(semiring)),
-    )
+    let spec = comptime!(AccumulatorSpec {
+        form: instruction,
+        register_cells: None,
+        accumulation: Accumulation::Contraction(semiring),
+    });
+    // The sum decides what it takes of its operands' scales.
+    accumulator_in::<EA>(&place, lhs, spec).with_operand_scales(lhs, rhs)
 }
 
 /// The instruction a plane-held sum at `out` of `lhs · rhs`, summed in `EA`, contracts
@@ -1011,7 +1033,7 @@ fn plane_call_on<EA: Numeric>(
     let sum = elem_type_of::<EA>();
     comptime!({
         let grid = GridShape::new(out, lhs);
-        let shape = [grid.m, grid.n, grid.k];
+        let shape = [grid.shape.m, grid.shape.n, grid.shape.k];
         Instruction::for_plane(
             &device,
             &target,
@@ -1039,6 +1061,16 @@ const WHOLE_DRAIN_CHUNKS: usize = 1;
 /// A descent starts at the first level below the sum, at the first place of its grid.
 const ROOT_LEVEL: usize = 0;
 const ROOT_PLACE: usize = 0;
+
+/// A drain's descent over the levels below its sum: the `levels` it walks, the `pass` it applies
+/// at every leaf, and the chunks its fragments are dealt into, a whole drain one.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct DrainDescent {
+    /// The levels below the sum, outermost first, each read at its depth.
+    pub levels: Vec<Level>,
+    pub pass: DrainPass,
+    pub chunk_count: usize,
+}
 
 /// The drain of `acc` into `dest` as `plan` passes over its grid, landing the fragments of chunk
 /// `turn` of `chunks`.
@@ -1087,113 +1119,97 @@ fn drain_from_root<A: Numeric, O: Numeric>(
     turn: usize,
     #[comptime] chunks: usize,
 ) {
-    drain_below::<A, O>(
-        acc,
-        dest,
-        comptime!(acc.placement().below().to_vec()),
-        ROOT_LEVEL,
+    let descent = comptime!(DrainDescent {
+        levels: acc.placement().below().to_vec(),
         pass,
-        ROOT_PLACE,
-        turn,
-        chunks,
-    );
+        chunk_count: chunks,
+    });
+    drain_below::<A, O>(acc, dest, &descent, ROOT_LEVEL, ROOT_PLACE, turn);
 }
 
-/// A drain's descent over `levels[i..]`, applying `pass` at every leaf: the fragment grid's
+/// `descent` over its levels from `i` on, applying its pass at every leaf: the fragment grid's
 /// coordinates are summed along the way into `place`, and a fragment lands where `place` modulo
-/// `chunks` is `turn`, every fragment of a whole drain, its one chunk.
+/// the chunks is `turn`, every fragment of a whole drain, its one chunk.
 #[cube]
 fn drain_below<A: Numeric, O: Numeric>(
     acc: &Tile,
     dest: &Tile,
-    #[comptime] levels: Vec<Level>,
+    #[comptime] descent: &DrainDescent,
     #[comptime] i: usize,
-    #[comptime] pass: DrainPass,
     place: usize,
     turn: usize,
-    #[comptime] chunks: usize,
 ) {
-    if i == levels.len() {
-        drain_landing_leaf::<A, O>(acc, dest, pass, place, turn, chunks);
+    if i == descent.levels.len() {
+        drain_landing_leaf::<A, O>(acc, dest, descent.pass, place, turn, descent.chunk_count);
     } else {
-        drain_through_level::<A, O>(acc, dest, levels, i, pass, place, turn, chunks);
+        drain_through_level::<A, O>(acc, dest, descent, i, place, turn);
     }
 }
 
-/// [`drain_below`] each region `levels[i]` cuts. A walked level's coordinates must be constants:
-/// its regions select fragments.
+/// [`drain_below`] each region level `i` of `descent` cuts. A walked level's coordinates must be
+/// constants: its regions select fragments.
 #[cube]
 fn drain_through_level<A: Numeric, O: Numeric>(
     acc: &Tile,
     dest: &Tile,
-    #[comptime] levels: Vec<Level>,
+    #[comptime] descent: &DrainDescent,
     #[comptime] i: usize,
-    #[comptime] pass: DrainPass,
     place: usize,
     turn: usize,
-    #[comptime] chunks: usize,
 ) {
-    if comptime!(levels[i].coverage() == Coverage::Walk) {
-        drain_walked::<A, O>(acc, dest, levels, i, pass, place, turn, chunks);
+    if comptime!(descent.levels[i].coverage() == Coverage::Walk) {
+        drain_walked::<A, O>(acc, dest, descent, i, place, turn);
     } else {
-        drain_dealt::<A, O>(acc, dest, levels, i, pass, place, turn, chunks);
+        drain_dealt::<A, O>(acc, dest, descent, i, place, turn);
     }
 }
 
-/// [`drain_below`] each region of the walked level `levels[i]`, unrolled. Only the fragment grid,
-/// a walked level, places a fragment: every plane holding the same tile reaches its fragments at
-/// the same places, the planes' own level adding nothing.
+/// [`drain_below`] each region of the walked level `i` of `descent`, unrolled. Only the fragment
+/// grid, a walked level, places a fragment: every plane holding the same tile reaches its
+/// fragments at the same places, the planes' own level adding nothing.
 #[cube]
 fn drain_walked<A: Numeric, O: Numeric>(
     acc: &Tile,
     dest: &Tile,
-    #[comptime] levels: Vec<Level>,
+    #[comptime] descent: &DrainDescent,
     #[comptime] i: usize,
-    #[comptime] pass: DrainPass,
     place: usize,
     turn: usize,
-    #[comptime] chunks: usize,
 ) {
-    let level = comptime!(levels[i].clone());
+    let level = comptime!(descent.levels[i].clone());
     let dimensions = comptime!(dest.placement().space.dimensions().collect::<Vec<_>>());
     for region in dest.over(&level).unrolled() {
-        let here = fragment_place(place, &region, dimensions.clone(), chunks);
+        let here = fragment_place(place, &region, dimensions.clone(), descent.chunk_count);
         drain_below::<A, O>(
             &acc.at(&region),
             &dest.at(&region),
-            levels.clone(),
+            descent,
             i + 1,
-            pass,
             here,
             turn,
-            chunks,
         );
     }
 }
 
-/// [`drain_below`] each region of the level `levels[i]` deals out.
+/// [`drain_below`] each region of the level `i` of `descent` deals out.
 #[cube]
 fn drain_dealt<A: Numeric, O: Numeric>(
     acc: &Tile,
     dest: &Tile,
-    #[comptime] levels: Vec<Level>,
+    #[comptime] descent: &DrainDescent,
     #[comptime] i: usize,
-    #[comptime] pass: DrainPass,
     place: usize,
     turn: usize,
-    #[comptime] chunks: usize,
 ) {
-    let level = comptime!(levels[i].clone());
+    let level = comptime!(descent.levels[i].clone());
     for region in dest.over(&level) {
         drain_below::<A, O>(
             &acc.at(&region),
             &dest.at(&region),
-            levels.clone(),
+            descent,
             i + 1,
-            pass,
             place,
             turn,
-            chunks,
         );
     }
 }
@@ -1299,7 +1315,10 @@ fn bounce_where_lands<A: Numeric, O: Numeric>(acc: &Tile, dest: &Tile, lands: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::space::partition::base::Partitioning;
+    extern crate cubecl as cubecl_runtime;
     use crate::space::{CubeOrder, PlaneOrder};
+    use cubecl_runtime::TestRuntime;
 
     const M: Dimension = Dimension(0);
     const N: Dimension = Dimension(1);
@@ -1342,5 +1361,15 @@ mod tests {
             )
             .build();
         assert_eq!(windows(levels), 2);
+    }
+
+    #[test]
+    fn the_first_lane_of_the_first_line_lies_at_zero() {
+        assert_eq!(line_cell::harness::<TestRuntime>(0, 4, 0), 0);
+    }
+
+    #[test]
+    fn a_lane_lies_after_the_lines_before_it() {
+        assert_eq!(line_cell::harness::<TestRuntime>(3, 4, 1), 13);
     }
 }

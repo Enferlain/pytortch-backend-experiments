@@ -4,7 +4,9 @@
 use super::{
     ComputeScope, Count, Coverage, CubeAxis, CubeOrder, GridCount, PlaneOrder, Spread, UnitCube,
 };
-use crate::{Dimension, DimensionMap, Extent, Space};
+use crate::space::dimension::DimensionMap;
+use crate::space::extent::Extent;
+use crate::{Dimension, Space};
 
 /// The one dimension of a copy's lines, which its level deals
 /// ([`copied_by`](Level::copied_by)).
@@ -15,9 +17,12 @@ pub const COPIED_LINE_DIMENSION: Dimension = Dimension(0);
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Level {
     coverage: Coverage,
+    /// How the level cuts each dimension it names: a Keyed Usage by dimension, and an Arrival
+    /// Usage for the order it named them in.
     cuts: DimensionMap<Cut>,
     /// Dimensions a cube level hands one tile of, riding the grid's `Z`
-    /// ([`batching`](Level::batching)).
+    /// ([`batching`](Level::batching)): asked whether it holds a dimension, and
+    /// read in the order the dimensions were added.
     batches: Vec<Dimension>,
     shared_by: Option<usize>,
     fillers: usize,
@@ -25,7 +30,8 @@ pub struct Level {
     /// Who across the whole launch takes this level's tiles, where it spans the launch rather than
     /// one cube.
     launch_span: Option<LaunchSpan>,
-    /// Dimensions whose tiles go out last first ([`Levels::reversed`](crate::Levels::reversed)).
+    /// Dimensions whose tiles go out last first ([`Levels::reversed`](crate::Levels::reversed)):
+    /// asked whether it holds a dimension.
     reversed: Vec<Dimension>,
 }
 
@@ -77,10 +83,10 @@ impl Level {
     }
 
     /// The dimensions this level names, in the order it named them.
-    pub fn dimensions(&self) -> Vec<Dimension> {
-        (0..self.cuts.len())
-            .map(|i| self.cuts.dimension_at(i))
-            .collect()
+    pub fn dimensions(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = Dimension> + ExactSizeIterator + '_ {
+        self.cuts.dimensions()
     }
 
     /// The tile this level steps `dimension` in, where it names it.
@@ -109,6 +115,10 @@ impl Level {
     }
 
     /// The space one region of this level covers.
+    ///
+    /// # Assumptions
+    ///
+    /// `space` holds every dimension this level names.
     pub fn child(&self, space: &Space) -> Space {
         Space::from_extents(
             &space
@@ -473,11 +483,7 @@ impl Level {
             !self.cuts.contains(dimension),
             "Level: {dimension:?} is named twice; a level states each of its dimensions once"
         );
-        let mut cuts: Vec<_> = self
-            .dimensions()
-            .into_iter()
-            .map(|a| (a, self.cuts.get(a)))
-            .collect();
+        let mut cuts: Vec<_> = self.dimensions().map(|a| (a, self.cuts.get(a))).collect();
         cuts.push((dimension, cut));
         self.cuts = DimensionMap::new(&cuts);
     }
@@ -524,32 +530,72 @@ impl Level {
         let cube_axes = [CubeAxis::X, CubeAxis::Y, CubeAxis::Z];
         let position = self
             .dimensions()
-            .into_iter()
             .filter(|a| !self.batches.contains(a))
             .position(|a| a == dimension)
-            .expect("the dimension is named and not a batch");
+            .expect("the dimension should be named and not a batch");
         Some(cube_axes[position])
+    }
+
+    /// The grid axes this level's dimensions ride, none off a cube level.
+    pub(crate) fn cube_axes(&self) -> impl Iterator<Item = CubeAxis> + '_ {
+        self.dimensions()
+            .filter_map(|dimension| self.cube_axis(dimension))
     }
 
     /// The extent one region of this level covers along `dimension` of `space`.
     pub(crate) fn extent_in(&self, space: &Space, dimension: Dimension) -> Extent {
         match self.tile(dimension) {
             Some(tile) => Extent::Static(tile),
-            None => space.extent_raw(dimension),
+            None => space.shape().extent_raw(dimension),
         }
     }
 
-    /// Whether some tile of this level reaches past the extent `space` hands it along `dimension`:
-    /// one the tile does not divide, or one the planes or units of the launch run past
-    /// ([`PlaneOrder::overruns`]). Static extents only.
-    pub(crate) fn overhangs(&self, space: &Space, dimension: Dimension) -> bool {
+    /// Whether some tile of this level reaches past the extent of `operand` along `dimension`:
+    /// one the tile does not divide, or one the planes or units run past ([`PlaneOrder::overruns`]).
+    /// `parent` is the space the level cuts and `operand` is `parent` or a box projected from it,
+    /// which may lack dimensions the level cuts. Static extents only.
+    pub(crate) fn overhangs(&self, parent: &Space, operand: &Space, dimension: Dimension) -> bool {
+        self.overhangs_within(
+            parent,
+            operand,
+            dimension,
+            crate::space::partition::plane_order::FALLBACK_MAX_CUBE_COUNT,
+        )
+    }
+
+    /// [`overhangs`](Self::overhangs) for a device whose grid axes cap at `max_cube_count`.
+    pub(crate) fn overhangs_within(
+        &self,
+        parent: &Space,
+        operand: &Space,
+        dimension: Dimension,
+        max_cube_count: (u32, u32, u32),
+    ) -> bool {
         let Some(tile) = self.tile(dimension) else {
             return false;
         };
-        let cut = !space.extent(dimension).is_multiple_of(tile);
+        let misaligned = !operand.extent(dimension).is_multiple_of(tile);
         match self.launch_order() {
-            None => cut,
-            Some(order) => cut || order.overruns(self, space, dimension),
+            None => misaligned,
+            Some(order) => misaligned || order.overruns(self, parent, dimension, max_cube_count),
+        }
+    }
+
+    /// [`overhangs`](Self::overhangs) for a launch running on an explicitly stated 2D cube `grid`.
+    pub(crate) fn overhangs_grid(
+        &self,
+        parent: &Space,
+        operand: &Space,
+        dimension: Dimension,
+        grid: (usize, usize),
+    ) -> bool {
+        let Some(tile) = self.tile(dimension) else {
+            return false;
+        };
+        let misaligned = !operand.extent(dimension).is_multiple_of(tile);
+        match self.launch_order() {
+            None => misaligned,
+            Some(order) => misaligned || order.overruns_grid(self, parent, dimension, grid),
         }
     }
 
@@ -566,7 +612,10 @@ impl Level {
     pub(crate) fn tiles_const(&self, space: &Space, dimension: Dimension) -> Option<usize> {
         match self.count(dimension) {
             None => Some(1),
-            Some(count) => count.tiles_const(space.extent_raw(dimension), self.cut(dimension).tile),
+            Some(count) => count.tiles_const(
+                space.shape().extent_raw(dimension),
+                self.cut(dimension).tile,
+            ),
         }
     }
 
@@ -589,5 +638,55 @@ impl Level {
                 None => self.tiles_const(space, dimension),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Levels;
+
+    const M: Dimension = Dimension(0);
+    const N: Dimension = Dimension(1);
+    const K: Dimension = Dimension(2);
+
+    #[test]
+    fn a_level_cuts_each_dimension_to_its_tile() {
+        let level = Level::every(&[(M, 4), (N, 3), (K, 2)]);
+        let tile = level.child(&Space::new(&[(M, 16), (N, 12), (K, 8)]));
+        assert_eq!(tile.extent(M), 4);
+        assert_eq!(tile.extent(N), 3);
+        assert_eq!(tile.extent(K), 2);
+        assert_eq!(tile.rank(), 3);
+    }
+
+    /// The plane's units combine in registers, which needs them in lockstep. Units holding
+    /// different shares are on different regions, so they never reach a reduction together.
+    #[test]
+    #[should_panic = "combine in registers"]
+    fn sharing_tiles_across_units_is_refused() {
+        let _ = Levels::leaf(&[(M, 16), (N, 32), (K, 16)])
+            .units(&[(M, 4), (N, 4), (K, 4)])
+            .shared_by(4)
+            .build();
+    }
+
+    /// A share is a run of one index, so its entries say nothing of their own: a count or a spread
+    /// on one of them would size a box a share has no use for.
+    #[test]
+    #[should_panic = "states a count or a spread of its own"]
+    fn sharing_tiles_with_a_knob_on_an_entry_is_refused() {
+        let _ = Levels::leaf(&[(M, 16), (N, 32), (K, 16)])
+            .cubes(&[M, N, K])
+            .interleaved(M)
+            .shared_by(5)
+            .build();
+    }
+
+    /// A level states each of its dimensions once, whichever way it states them.
+    #[test]
+    #[should_panic = "a level states each of its dimensions once"]
+    fn a_dimension_named_twice_is_refused() {
+        let _ = Levels::leaf(&[(M, 16)]).cubes(&[M, M]).build();
     }
 }

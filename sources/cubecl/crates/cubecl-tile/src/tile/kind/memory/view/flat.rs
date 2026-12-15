@@ -1,10 +1,14 @@
 //! The flat 1-D view over a [`Tile`]: [`FlatLayout`] and its masked [`FlatView`].
 
+use crate::algebra::constant::{Integer, IntegerExpand};
 use cubecl::prelude::*;
 
 use cubecl_std::tensor::layout::{Coords1d, CoordsDyn, Layout, LayoutExpand};
 
-use crate::*;
+use crate::space::coords::Coords;
+use crate::tile::base::Tile;
+use crate::tile::kind::memory::view::masked::Masked;
+use crate::tile::kind::memory::view::masked_mut::MaskedMut;
 
 /// A masked flat row-major scan over a [`Tile`].
 pub type FlatView<'a, T> = Masked<'a, T, Coords1d>;
@@ -15,6 +19,7 @@ pub type FlatViewMut<'a, T> = MaskedMut<'a, T, Coords1d>;
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
 pub struct FlatLayout {
+    /// The extent the index unravels over, one per dimension, read by position.
     shape: Coords<u32>,
 }
 

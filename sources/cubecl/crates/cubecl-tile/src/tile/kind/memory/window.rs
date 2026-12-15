@@ -1,23 +1,31 @@
 //! Addressing the bytes: [`Window`] and [`SourceWindow`].
 
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::tile::kind::memory::base::Guard;
 use cubecl::prelude::*;
 use cubecl::zspace::SmallVec;
 use cubecl_std::tensor::layout::{CoordsDyn, Layout, LayoutExpand};
 
-use crate::*;
+use crate::operand::boundary::Boundary;
+use crate::space::base::MAX_RANK;
+use crate::space::coords::Coords;
 
 /// The layout [`Tile::at`] applies: shift every axis to `origin` and crop it to `extent`.
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
 pub struct Window {
+    /// Where the window starts, one coordinate per axis, read by the axis's position.
     pub origin: Coords<i32>,
+    /// The window's extent, one per axis, read by the axis's position.
     pub extent: Coords<u32>,
     /// Absolute logical extent; `is_in_bounds` clips against it, while `shape()` stays `extent`.
+    /// Read by the axis's position.
     pub bound: Coords<u32>,
     /// Whether the origin can be negative.
     #[cube(comptime)]
     pub signed: bool,
     /// Per-axis boundary handling; `None` (or an empty list) means in bounds by construction.
+    /// Read by the axis's position.
     #[cube(comptime)]
     pub boundaries: SmallVec<[Option<Boundary>; MAX_RANK]>,
 }
@@ -64,7 +72,7 @@ impl Window {
                     .flatten()
                     .is_some_and(Boundary::masks)
             ) {
-                valid = valid && self.axis_in_bounds(pos[i], i);
+                valid &= self.axis_in_bounds(pos[i], i);
             }
         }
         valid
@@ -81,10 +89,35 @@ impl Window {
         #[unroll]
         for i in 0..self.origin.len() {
             if comptime!(self.boundaries.get(i).copied().flatten() != Some(Boundary::Clamp)) {
-                valid = valid && self.lands(pos[i], i);
+                // Branchless, as each axis's comparison is cheaper than a branch: this runs per
+                // cell of every checked read and write.
+                valid &= self.lands(pos[i], i);
             }
         }
         valid
+    }
+
+    /// This window without axis `position`: its origin, extent, bound and boundary there dropped,
+    /// the other axes in order. What a window reads once that axis is held at one index folded
+    /// into its buffer's base ([`Memory::restricted`]).
+    ///
+    /// # Assumptions
+    ///
+    /// - `position` is one of the window's axes, and its bound states one extent per axis.
+    /// - Nothing along that axis is masked or clamped: its bound and boundary go with it, so a
+    ///   cell past its edge there is read and written as any other.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where the first Assumption is broken.
+    pub fn without_axis(&self, #[comptime] position: usize) -> Window {
+        Window {
+            origin: self.origin.without_at(position),
+            extent: self.extent.without_at(position),
+            bound: self.bound.without_at(position),
+            signed: comptime!(self.signed),
+            boundaries: comptime!(boundaries_without(&self.boundaries, position)),
+        }
     }
 
     /// This window under `guard`: [`Guard::Proved`] drops clamping and [`Boundary`] modes.
@@ -141,7 +174,7 @@ impl Window {
     fn lands(&self, pos: u32, #[comptime] axis: usize) -> bool {
         let abs = self.origin.at(axis).plus(pos.cast::<i32>());
         if comptime!(self.signed) {
-            abs >= 0i32 && abs.cast::<u32>() < self.bound.at(axis)
+            (abs >= 0i32) & (abs.cast::<u32>() < self.bound.at(axis))
         } else {
             abs.cast::<u32>() < self.bound.at(axis)
         }
@@ -156,22 +189,36 @@ impl Window {
     }
 }
 
+/// `boundaries` without the one of axis `position`; none stated stays none.
+fn boundaries_without(
+    boundaries: &SmallVec<[Option<Boundary>; MAX_RANK]>,
+    position: usize,
+) -> SmallVec<[Option<Boundary>; MAX_RANK]> {
+    boundaries
+        .iter()
+        .enumerate()
+        .filter(|&(axis, _)| axis != position)
+        .map(|(_, &boundary)| boundary)
+        .collect()
+}
+
 /// Where a gathered stage sits inside the buffer it was filled from; invariant under
 /// [`at`](Memory::at).
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
 pub struct SourceWindow {
-    /// The source window's origin.
+    /// The source window's origin, read by the axis's position.
     pub origin: Coords<i32>,
-    /// The source buffer's logical extent.
+    /// The source buffer's logical extent, read by the axis's position.
     pub bound: Coords<u32>,
-    /// Per physical axis, what a stage coordinate is multiplied by to land on the source.
+    /// Per physical axis, what a stage coordinate is multiplied by to land on the source, read
+    /// by the axis's position.
     #[cube(comptime)]
     pub steps: SmallVec<[usize; MAX_RANK]>,
     /// Whether the source origin can be negative.
     #[cube(comptime)]
     pub signed: bool,
-    /// The source's per-axis boundary handling.
+    /// The source's per-axis boundary handling, read by the axis's position.
     #[cube(comptime)]
     pub boundaries: SmallVec<[Option<Boundary>; MAX_RANK]>,
 }
@@ -227,7 +274,7 @@ impl SourceWindow {
         let cell = (stage_origin + pos.cast::<i32>()) * step;
         let abs = self.origin.at(axis) + cell;
         if comptime!(self.signed) {
-            abs >= 0i32 && abs.cast::<u32>() < self.bound.at(axis)
+            (abs >= 0i32) & (abs.cast::<u32>() < self.bound.at(axis))
         } else {
             abs.cast::<u32>() < self.bound.at(axis)
         }

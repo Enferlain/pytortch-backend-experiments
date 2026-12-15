@@ -1,24 +1,14 @@
-//! [`Delivery::Tma`]: one elected unit hands the stage's whole box to the TMA engine through a
+//! [`CopyEngine::Tma`]: one elected unit hands the stage's whole box to the TMA engine through a
 //! tensor map (`cp.async.bulk.tensor`). The box lands after the fill returns, counted in bytes on
 //! a barrier the issuer announced them to, through the async proxy. The tensor map is the source's
 //! binding ([`TmaData`]), which knows how a box lands; who issues it, and how a copy waits for it,
 //! is here.
 
-use cubecl::{ir::DeviceProperties, ir::features::Tma, prelude::barrier::Barrier, prelude::*};
+use cubecl::{prelude::barrier::Barrier, prelude::*};
 
-use crate::*;
-
-/// What the TMA engine states. A box edge is at most CUDA's cap on a descriptor's box dimension,
-/// and a stage starts on the span a 128-byte swizzle repeats over, which the engine keys off the
-/// address, so a stage's first row takes the first key as the fragment reading it does.
-pub const TMA: Engine = Engine {
-    issuer: Issuer::Cube,
-    route: Route::MemoryToMemory,
-    present: |device: &DeviceProperties| device.features.tma.contains(Tma::Base),
-    line_bytes: None,
-    box_edge: Some(256),
-    stage_alignment: 1024,
-};
+use crate::stage::engine::base::end_blocking_barrier;
+use crate::tile::kind::memory::base::{AddressSpace, Memory};
+use crate::tile::kind::memory::tma::TmaData;
 
 /// Issue `src`'s box into the stage `dest` on the slot's `full` barrier: the `elected` unit alone
 /// announces the bytes and issues, since the transaction count is the issuer's alone.
@@ -57,4 +47,5 @@ pub fn load_box<T: Numeric>(dest: &mut Memory, src: &TmaData) {
     }
     let token = barrier.arrive_and_expect_tx(1, expected);
     barrier.wait(token);
+    end_blocking_barrier(&barrier);
 }

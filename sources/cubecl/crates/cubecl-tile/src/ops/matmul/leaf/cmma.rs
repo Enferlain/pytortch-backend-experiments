@@ -1,13 +1,28 @@
 //! The tensor-core leaf: `acc += lhs · rhs` via `cmma::execute`, with non-fragment operands
 //! loaded into transient `A`/`B` fragments.
 
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::tile::accumulator::base::plane_windows;
+use crate::tile::kind::base::TileKindExpand;
+use crate::tile::kind::memory::base::Guard;
+use crate::tile::kind::plane::base::PlaneTileExpand;
 use cubecl::{
     cmma::{self, Matrix, MatrixIdent, MatrixLayout},
     prelude::*,
 };
 
+use crate::layout::row_arrangement::stage_order::StageOrder;
+use crate::ops::matmul::instruction::Instruction;
 use crate::ops::matmul::leaf::Side;
-use crate::*;
+use crate::space::base::Space;
+use crate::space::coords::Coords;
+use crate::space::dimension::Dimension;
+use crate::space::matrix::MatrixDimensions;
+use crate::tile::base::Tile;
+use crate::tile::kind::base::TileKind;
+use crate::tile::kind::memory::base::{AddressSpace, Memory};
+use crate::tile::kind::plane::base::PlaneTile;
+use crate::tile::kind::plane::cmma::CmmaData;
 
 /// [`CmmaData::mma`]: `this += lhs · rhs` through the tensor cores.
 #[cube]
@@ -103,7 +118,7 @@ impl FragmentRead {
         let m = acc_dimensions.rows(out);
         let n = acc_dimensions.cols(out);
         // A split contraction is one `k` edge.
-        let k = own.contracted_extent(out);
+        let k = own.shape().contracted_extent(out.shape());
         // Whether the window's innermost dimension is one of the output's, its rows for the lhs and
         // its columns for the rhs, or the contracted one: a window is read as it is laid out.
         let (trailing_kept, _) = innermost_run(own, out, order);
@@ -231,6 +246,17 @@ fn load_in_place<E: Numeric>(this: &Tile, frag: &mut Matrix<E>, #[comptime] read
     }
 }
 
+/// Whether `this` lands through the plane's shared-memory landing buffer for `instruction`.
+#[cube]
+pub(crate) fn needs_landing(
+    this: &Tile,
+    #[comptime] instruction: Instruction,
+) -> comptime_type!(bool) {
+    let scaled = this.quantized();
+    let packing = this.packing();
+    comptime!(instruction == Instruction::Cmma && (scaled || !packing.as_stored()))
+}
+
 #[cube]
 pub fn landed_for<S: Numeric>(
     this: &Tile,
@@ -238,9 +264,8 @@ pub fn landed_for<S: Numeric>(
     #[comptime] out: &Space,
     #[comptime] instruction: Instruction,
 ) -> Tile {
-    let scaled = this.quantized();
-    let packing = this.packing();
-    if comptime!(instruction == Instruction::Cmma && (scaled || !packing.as_stored())) {
+    let lands = needs_landing(this, instruction);
+    if comptime!(lands) {
         this.landed::<S>(side, out)
     } else {
         this.clone()
@@ -270,7 +295,7 @@ pub fn landed<S: Numeric>(this: &Tile, #[comptime] side: Side, #[comptime] out: 
         out.clone(),
         acc_dimensions,
     );
-    let lines = load.count(&space);
+    let lines = comptime!(load.as_stated().load_count(&space) as u32).runtime();
     let rank = space.rank();
     let strides = comptime!(dense_strides(&space));
     let run_stride = comptime!(strides[space.position(finest)]);
@@ -290,7 +315,9 @@ pub fn landed<S: Numeric>(this: &Tile, #[comptime] side: Side, #[comptime] out: 
             for p in 0..rank {
                 at.push(
                     start.at(p)
-                        + comptime!(load.offset_along(offset, space.dimension_at(p)) as u32),
+                        + comptime!(
+                            load.as_stated().offset_along(offset, space.dimension_at(p)) as u32
+                        ),
                 );
             }
             let mut values = Vector::<S, RUN>::empty();

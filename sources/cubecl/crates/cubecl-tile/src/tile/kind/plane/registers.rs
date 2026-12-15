@@ -3,8 +3,21 @@
 
 use cubecl::prelude::*;
 
+use crate::algebra::monoid::Monoid;
+use crate::algebra::semiring::Semiring;
+use crate::algebra::unit_share::UnitShare;
 use crate::ops::matmul::leaf::promoted;
-use crate::*;
+use crate::ops::matmul::software_matmul::SoftwareMatmul;
+use crate::space::base::Space;
+use crate::space::matrix::MatrixDimensions;
+use crate::tile::accumulator::drain::Drain;
+use crate::tile::base::Tile;
+use crate::tile::cell_scales::{CellScales, HeldCell};
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::memory::view::matrix::MatrixViewMut;
+use crate::tile::kind::procedural::kind::Procedural;
+use crate::tile::kind::raw::{Raw, Registers};
+use crate::tile::slices::{Broadcast, DimensionSlices};
 
 // The block's line width, bound by `alloc` via `register_size`. Allocated at the vector
 // element: the CPU backend refuses a scalar array re-viewed as lines.
@@ -152,11 +165,13 @@ impl RegisterData {
 
     /// The block's `mr * nr` lines, at the element `T` it holds.
     pub fn lines<T: Numeric>(&self) -> &Array<Vector<T, RA>> {
+        register_line_width(self.vector_size);
         self.data.at::<T>()
     }
 
     /// The block's `mr * nr` lines, at the element `T` it holds, to write.
     pub fn lines_mut<T: Numeric>(&mut self) -> &mut Array<Vector<T, RA>> {
+        register_line_width(self.vector_size);
         self.data.at_mut::<T>()
     }
 
@@ -249,7 +264,7 @@ impl RegisterData {
             let factor = Vector::<T, RA>::cast_from(factors[first + r]);
             #[unroll]
             for n in 0..self.nr {
-                data[r * self.nr + n] *= factor;
+                data[self.line_index(r, n)] *= factor;
             }
         }
     }
@@ -278,7 +293,7 @@ impl RegisterData {
                         first_unit: comptime!(Some((row, col))),
                     });
                 }
-                let at = r * self.nr + n;
+                let at = self.line_index(r, n);
                 data[at] = scales.applied::<T, RA>(data[at], &cells);
             }
         }
@@ -313,16 +328,17 @@ impl RegisterData {
         bias: &Procedural,
         #[comptime] space: &Space,
     ) {
+        register_line_width(self.vector_size);
         let data = self.data.at_mut::<E>();
         #[unroll]
         for r in 0..self.mr {
             #[unroll]
             for n in 0..self.nr {
-                let at = r * self.nr + n;
+                let at = self.line_index(r, n);
                 let mut line = data[at];
                 #[unroll]
                 for j in 0..self.vector_size {
-                    let column = n * self.vector_size + j;
+                    let column = self.column_index(n, j);
                     let cell = bias.value_at::<E>(r as u32, column as u32, space);
                     line.insert(j, line.extract(j) * scale + cell);
                 }
@@ -334,16 +350,17 @@ impl RegisterData {
     /// `self[i, s] = self[i, s] · exp(bias[i, s])` at every cell, the bias read at the cell of a
     /// tile over `space` that the block holds ([`DimensionSlices::mul_exp`]).
     pub fn mul_exp_along<E: Float>(&mut self, bias: &Procedural, #[comptime] space: &Space) {
+        register_line_width(self.vector_size);
         let data = self.data.at_mut::<E>();
         #[unroll]
         for r in 0..self.mr {
             #[unroll]
             for n in 0..self.nr {
-                let at = r * self.nr + n;
+                let at = self.line_index(r, n);
                 let mut line = data[at];
                 #[unroll]
                 for j in 0..self.vector_size {
-                    let column = n * self.vector_size + j;
+                    let column = self.column_index(n, j);
                     let cell = bias.value_at::<E>(r as u32, column as u32, space);
                     line.insert(j, DimensionSlices::mul_exp_cell::<E>(line.extract(j), cell));
                 }
@@ -354,6 +371,7 @@ impl RegisterData {
 
     /// Each slice's max, starting from `seed`'s.
     pub fn maxima_along<E: Float>(&self, seed: &Array<E>) -> Array<E> {
+        register_line_width(self.vector_size);
         let data = self.data.at::<E>();
         let mut maxima = Array::<E>::new(self.mr);
         #[unroll]
@@ -361,7 +379,7 @@ impl RegisterData {
             let mut slice = seed[r];
             #[unroll]
             for n in 0..self.nr {
-                let line = data[r * self.nr + n];
+                let line = data[self.line_index(r, n)];
                 #[unroll]
                 for j in 0..self.vector_size {
                     slice = max(slice, line.extract(j));
@@ -375,12 +393,13 @@ impl RegisterData {
     /// `self[i, s] = 2^(self[i, s] · scale − offsets[i])`
     /// ([`DimensionSlices::exp2_scaled_minus_cell`]).
     pub fn exp2_scaled_minus_along<E: Float>(&mut self, scale: E, offsets: &Array<E>) {
+        register_line_width(self.vector_size);
         let data = self.data.at_mut::<E>();
         #[unroll]
         for r in 0..self.mr {
             #[unroll]
             for n in 0..self.nr {
-                let at = r * self.nr + n;
+                let at = self.line_index(r, n);
                 let mut line = data[at];
                 #[unroll]
                 for j in 0..self.vector_size {
@@ -409,19 +428,20 @@ impl RegisterData {
         #[comptime] space: &Space,
         #[comptime] broadcast: Broadcast,
     ) {
+        register_line_width(self.vector_size);
         let data = self.data.at_mut::<E>();
         #[unroll]
         for r in 0..self.mr {
             #[unroll]
             for n in 0..self.nr {
-                let at = r * self.nr + n;
+                let at = self.line_index(r, n);
                 let mut line = data[at];
                 #[unroll]
                 for j in 0..self.vector_size {
-                    let column = n * self.vector_size + j;
+                    let column = self.column_index(n, j);
                     let score = line.extract(j) * scale
                         + bias.value_at::<E>(r as u32, column as u32, space);
-                    let slot = comptime!(broadcast.at(r, n * self.vector_size + j));
+                    let slot = comptime!(broadcast.at(r, column));
                     line.insert(
                         j,
                         DimensionSlices::exp_minus_cell::<E>(score, logsumexp[slot]),
@@ -454,18 +474,20 @@ impl RegisterData {
             self.nr,
             self.vector_size
         ));
+        register_line_width(self.vector_size);
         let read = probabilities.data.at::<E>();
         let data = self.data.at_mut::<E>();
         #[unroll]
         for r in 0..self.mr {
             #[unroll]
             for n in 0..self.nr {
-                let at = r * self.nr + n;
+                let at = self.line_index(r, n);
                 let mut line = data[at];
                 let probability = read[at];
                 #[unroll]
                 for j in 0..self.vector_size {
-                    let slot = comptime!(broadcast.at(r, n * self.vector_size + j));
+                    let column = self.column_index(n, j);
+                    let slot = comptime!(broadcast.at(r, column));
                     line.insert(j, probability.extract(j) * (line.extract(j) - delta[slot]));
                 }
                 data[at] = line;
@@ -475,6 +497,7 @@ impl RegisterData {
 
     /// Each slice's sum.
     pub fn sums_along<E: Float>(&self) -> Array<E> {
+        register_line_width(self.vector_size);
         let data = self.data.at::<E>();
         let mut sums = Array::<E>::new(self.mr);
         #[unroll]
@@ -482,7 +505,7 @@ impl RegisterData {
             let mut slice = E::from_int(0);
             #[unroll]
             for n in 0..self.nr {
-                let line = data[r * self.nr + n];
+                let line = data[self.line_index(r, n)];
                 #[unroll]
                 for j in 0..self.vector_size {
                     slice += line.extract(j);
@@ -496,6 +519,16 @@ impl RegisterData {
 
 #[cube]
 impl RegisterData {
+    /// The line that holds column-line `n` of row `r` of the block.
+    fn line_index(&self, #[comptime] r: usize, #[comptime] n: usize) -> comptime_type!(usize) {
+        comptime!(r * self.nr + n)
+    }
+
+    /// The column of the block that lane `j` of column-line `n` holds.
+    fn column_index(&self, #[comptime] n: usize, #[comptime] j: usize) -> comptime_type!(usize) {
+        comptime!(n * self.vector_size + j)
+    }
+
     /// The cell a line drains to: the line, or the sum of its partials.
     fn drained<T: Numeric, Out: Numeric, A: Size>(&self, line: Vector<T, RA>) -> Vector<Out, A> {
         if comptime!(holds_partials(self.contracted_per_step, self.vector_size)) {
@@ -542,7 +575,7 @@ impl RegisterData {
         for i in 0..comptime!(self.mr) {
             #[unroll]
             for n in 0..comptime!(self.nr) {
-                let cell = self.drained::<T, Out, A>(data[comptime!(i * self.nr + n)]);
+                let cell = self.drained::<T, Out, A>(data[self.line_index(i, n)]);
                 sink.write(((i as u32).runtime(), (n as u32).runtime()), cell);
             }
         }
@@ -558,7 +591,7 @@ impl RegisterData {
         for i in 0..comptime!(self.mr) {
             #[unroll]
             for n in 0..comptime!(self.nr) {
-                let cell = self.drained::<T, Out, A>(data[comptime!(i * self.nr + n)]);
+                let cell = self.drained::<T, Out, A>(data[self.line_index(i, n)]);
                 if UNIT_POS_X == 0 {
                     sink.write(((i as u32).runtime(), (n as u32).runtime()), cell);
                 }
@@ -578,8 +611,8 @@ impl RegisterData {
         for i in 0..comptime!(self.mr) {
             #[unroll]
             for n in 0..comptime!(self.nr) {
-                let combined = UnitShare::Plane
-                    .reduce::<Vector<T, RA>>(data[comptime!(i * self.nr + n)], monoid);
+                let combined =
+                    UnitShare::Plane.reduce::<Vector<T, RA>>(data[self.line_index(i, n)], monoid);
                 let cell = self.drained::<T, Out, A>(combined);
                 if UNIT_POS_X == 0 {
                     sink.write(((i as u32).runtime(), (n as u32).runtime()), cell);
@@ -602,7 +635,7 @@ impl RegisterData {
             #[unroll]
             for n in 0..comptime!(self.nr) {
                 let combined = comptime!(UnitShare::Group { unit_bits })
-                    .reduce::<Vector<T, RA>>(data[comptime!(i * self.nr + n)], monoid);
+                    .reduce::<Vector<T, RA>>(data[self.line_index(i, n)], monoid);
                 let cell = self.drained::<T, Out, A>(combined);
                 let unit_in_group = UNIT_POS_X & comptime!(unit_bits as u32);
                 if unit_in_group == 0 {
@@ -651,5 +684,59 @@ impl RegisterDataExpand {
     /// What the block accumulates, readable as the kernel expands.
     pub fn accumulation(&self) -> Accumulation {
         self.accumulation
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::space::dimension::Dimension;
+    use crate::test_scope::test_scope;
+
+    /// A block of `2 × 4` cells in lines `vector_size` wide.
+    fn block(scope: &Scope, vector_size: usize) -> RegisterDataExpand {
+        let space = Space::new(&[(Dimension(0), 2), (Dimension(1), 4)]);
+        RegisterData::__expand_alloc::<f32>(
+            scope,
+            2,
+            4,
+            MatrixDimensions::trailing(&space),
+            vector_size,
+            1,
+            SoftwareMatmul::with_register_budget(16),
+            Accumulation::Contraction(Semiring::SumProd),
+        )
+    }
+
+    /// Two blocks of one kernel in lines of different widths: each access to one binds the width
+    /// `RA` its lines are named at to its own, whichever block was allocated or read last.
+    #[test]
+    fn each_access_binds_its_own_line_width() {
+        let scope = test_scope();
+        let mut narrow = block(&scope, 1);
+        let wide = block(&scope, 4);
+        let bound = || RA::__expand_value(&scope);
+        let seed = Array::<f32>::__expand_new(&scope, 2usize);
+
+        narrow.__expand_lines_method::<f32>(&scope);
+        assert_eq!(bound(), 1);
+        wide.__expand_lines_method::<f32>(&scope);
+        narrow.__expand_lines_mut_method::<f32>(&scope);
+        assert_eq!(bound(), 1);
+        wide.__expand_lines_method::<f32>(&scope);
+        narrow.__expand_maxima_along_method::<f32>(&scope, &seed);
+        assert_eq!(bound(), 1);
+        wide.__expand_lines_method::<f32>(&scope);
+        narrow.__expand_sums_along_method::<f32>(&scope);
+        assert_eq!(bound(), 1);
+        wide.__expand_lines_method::<f32>(&scope);
+        narrow.__expand_exp2_scaled_minus_along_method::<f32>(
+            &scope,
+            1.0f32.into_expand(&scope),
+            &seed,
+        );
+        assert_eq!(bound(), 1);
+        wide.__expand_sums_along_method::<f32>(&scope);
+        assert_eq!(bound(), 4);
     }
 }

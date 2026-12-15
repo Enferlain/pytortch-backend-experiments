@@ -8,6 +8,7 @@ use syn::{
 use crate::{
     expression::{Block, Expression, MatchArm},
     operator::Operator,
+    parse::kernel::is_closure_ty,
     paths::{frontend_path, frontend_type, prelude_path, prelude_type},
     scope::{ClosureScope, Context},
 };
@@ -56,15 +57,19 @@ impl Expression {
 
     fn to_tokens_inner(&self, context: &mut Context) -> TokenStream {
         match self {
-            // `||` and `&&` short-circuit via if/else over the left operand.
-            // Pure operands fall through to the eager binary path below.
+            // `||` and `&&` short-circuit via if/else over the left operand. A comptime left
+            // operand picks the branch on the host. Otherwise pure operands fall through to the
+            // eager binary path below.
             Expression::Binary {
                 left,
                 operator: op @ (Operator::Or | Operator::And),
                 right,
                 span,
                 ..
-            } if !left.is_always_pure() || !right.is_always_pure() => {
+            } if left.is_const() || !left.is_always_pure() || !right.is_always_pure() => {
+                if let Some(tokens) = comptime_short_circuit(left, *op, right, context) {
+                    return tokens;
+                }
                 let path = frontend_path();
                 let native = frontend_type("NativeExpand");
                 let mut operands = Operands::new(context);
@@ -237,6 +242,22 @@ impl Expression {
                     #expr.__expand_index_mut_method(scope, #index)
                 }
             }
+            // A closure parameter takes the scope first ([`expand_closure_ty`]).
+            Expression::FunctionCall {
+                func,
+                args,
+                associated_type: None,
+                span,
+                ..
+            } if closure_variable(func).is_some() => {
+                let name = closure_variable(func)
+                    .expect("the match guard should have found a closure parameter");
+                let mut operands = Operands::new(context);
+                let arg_tokens = operands.track_args(context, args);
+                let args =
+                    args_with_position(args, arg_tokens, operands.position(context, *span), false);
+                quote_spanned! {*span=>#name(#args)}
+            }
             Expression::FunctionCall {
                 func,
                 args,
@@ -384,6 +405,7 @@ impl Expression {
                 var_ty,
                 block,
                 scope,
+                likely_uniform,
             } => {
                 let for_ty = frontend_type("branch");
 
@@ -395,29 +417,35 @@ impl Expression {
                 let block = context.in_fn_mut(scope, |ctx| block.to_tokens(ctx));
                 let var_ty = var_ty.as_ref().map(|it| quote![: #it]);
 
-                quote![#for_ty::for_expand(scope, #range, #unroll, |scope, #var_name #var_ty| {#block})]
+                quote![#for_ty::for_expand_with_likely_uniform(scope, #range, #unroll, #likely_uniform, |scope, #var_name #var_ty| {#block})]
             }
             Expression::WhileLoop {
                 cond,
                 cond_scope,
                 body,
                 scope,
+                likely_uniform,
             } => {
                 let loop_ty = frontend_type("WhileBuilder");
                 let cond = context.in_fn_mut(cond_scope, |ctx| cond.to_tokens(ctx));
                 let block = context.in_fn_mut(scope, |ctx| body.to_tokens(ctx));
-                quote![#loop_ty::new(scope, |scope| #cond).with_body(scope, |scope| {#block})]
+                quote![#loop_ty::new_with_likely_uniform(scope, #likely_uniform, |scope| #cond).with_body(scope, |scope| {#block})]
             }
-            Expression::Loop { block, scope } => {
+            Expression::Loop {
+                block,
+                scope,
+                likely_uniform,
+            } => {
                 let loop_ty = frontend_type("branch");
                 let block = context.in_fn_mut(scope, |ctx| block.to_tokens(ctx));
 
-                quote![#loop_ty::loop_expand(scope, |scope| {#block})]
+                quote![#loop_ty::loop_expand_with_likely_uniform(scope, #likely_uniform, |scope| {#block})]
             }
             Expression::If {
                 condition,
                 then_block,
                 else_branch,
+                ..
             } if condition.is_const() => {
                 let as_const = condition.as_const(context).unwrap();
                 let then_block = then_block.to_tokens(context);
@@ -431,13 +459,14 @@ impl Expression {
                 condition,
                 then_block,
                 else_branch: Some(else_branch),
+                likely_uniform,
             } if then_block.ret.is_some() && else_branch.needs_terminator() => {
                 let path = frontend_path();
                 let condition = into_expand(condition.to_tokens(context));
                 let then_block = then_block.to_tokens(context);
                 let else_branch = else_branch.to_tokens(context);
                 quote! {
-                    #path::branch::if_else_expr_expand(scope, #condition, |scope| {#then_block})
+                    #path::branch::if_else_expr_expand_with_likely_uniform(scope, #condition, #likely_uniform, |scope| {#then_block})
                         .or_else(scope, |scope| {#else_branch})
                 }
             }
@@ -445,26 +474,28 @@ impl Expression {
                 condition,
                 then_block,
                 else_branch: Some(else_branch),
+                likely_uniform,
             } => {
                 let path = frontend_path();
                 let condition = into_expand(condition.to_tokens(context));
                 let then_block = then_block.to_tokens(context);
                 let else_branch = else_branch.to_tokens(context);
                 quote! {
-                    #path::branch::if_else_expand(scope, #condition, |scope| {#then_block})
+                    #path::branch::if_else_expand(scope, #condition, #likely_uniform, |scope| {#then_block})
                         .or_else(scope, |scope| {#else_branch})
                 }
             }
             Expression::If {
                 condition,
                 then_block,
+                likely_uniform,
                 ..
             } => {
                 let path = frontend_path();
                 let condition = into_expand(condition.to_tokens(context));
                 let then_block = then_block.to_tokens(context);
                 quote! {
-                    #path::branch::if_expand(scope, #condition, |scope| {#then_block})
+                    #path::branch::if_expand(scope, #condition, #likely_uniform, |scope| {#then_block})
                 }
             }
             Expression::Switch {
@@ -568,6 +599,9 @@ impl Expression {
             Expression::Reference { inner } => {
                 if let Some(as_const) = inner.as_const(context) {
                     quote![&#as_const]
+                } else if let Some(name) = closure_variable(inner) {
+                    // A closure parameter has no expand form: it is borrowed as it is.
+                    quote![&#name]
                 } else if let Expression::FieldAccess { .. } = **inner {
                     // A field of a cube type is either an expand value, whose reference is the
                     // value itself, or a `#[cube(comptime)]` host value, which has no expand form:
@@ -583,6 +617,8 @@ impl Expression {
             Expression::MutReference { inner } => {
                 if let Some(as_const) = inner.as_const(context) {
                     quote![&mut #as_const]
+                } else if let Some(name) = closure_variable(inner) {
+                    quote![&mut #name]
                 } else {
                     let inner = inner.to_tokens(context);
                     quote![#inner.__expand_ref_mut_method(scope)]
@@ -809,10 +845,10 @@ impl Expression {
                         Some(else_branch) => {
                             let else_branch = else_branch.to_tokens(context);
                             quote! {
-                                #if_else_expand(scope, __cond, |scope| {#block}).or_else(scope, |scope| {#else_branch});
+                                #if_else_expand(scope, __cond, false, |scope| {#block}).or_else(scope, |scope| {#else_branch});
                             }
                         }
-                        None => quote![#if_expand(scope, __cond, |scope| {#block});],
+                        None => quote![#if_expand(scope, __cond, false, |scope| {#block});],
                     };
 
                     quote! {{
@@ -1125,7 +1161,15 @@ fn is_closure(expr: &Expression) -> bool {
     match expr {
         Expression::Reference { inner } | Expression::MutReference { inner } => is_closure(inner),
         Expression::Closure { .. } => true,
-        _ => false,
+        _ => closure_variable(expr).is_some(),
+    }
+}
+
+/// The name of the closure parameter `expr` reads, if it reads one.
+fn closure_variable(expr: &Expression) -> Option<&Ident> {
+    match expr {
+        Expression::Variable(var) if var.ty.as_ref().is_some_and(is_closure_ty) => Some(&var.name),
+        _ => None,
     }
 }
 
@@ -1191,6 +1235,35 @@ fn debug_position(context: &mut Context, span: Option<Span>) -> TokenStream {
     span.and_then(|span| debug_pos_call(context, span))
         .map(|call| quote![#call;])
         .unwrap_or_default()
+}
+
+/// `left && right` or `left || right` over a comptime `left`, as a host `if` that emits no op and no
+/// branch: `if left { right } else { false }` and `if left { true } else { right }`. The value is
+/// comptime when `right` is. `None` when `left` has no host value, as for a compiler intrinsic.
+fn comptime_short_circuit(
+    left: &Expression,
+    op: Operator,
+    right: &Expression,
+    context: &mut Context,
+) -> Option<TokenStream> {
+    if !left.is_const() {
+        return None;
+    }
+    let left = left.as_const(context)?;
+    let native = frontend_type("NativeExpand");
+    // The right operand runs only on one side of the host `if`.
+    let (pos, count) = (context.debug_pos, context.debug_pos_count);
+    let right = into_expand(right.to_tokens(context));
+    context.debug_pos = if context.debug_pos_count == count {
+        pos
+    } else {
+        None
+    };
+    let tokens = match op {
+        Operator::Or => quote![if #left { #native::from_lit(scope, true) } else { #right }],
+        _ => quote![if #left { #right } else { #native::from_lit(scope, false) }],
+    };
+    Some(tokens)
 }
 
 /// The debug position of the operands of one expression.

@@ -40,6 +40,9 @@ impl DeviceService for MetalServer {
         let hardware_props = HardwareProperties {
             load_width: 128,
             vector_register_count: None,
+            max_unit_register_count: metal_device
+                .supportsFamily(MTLGPUFamily::Apple7)
+                .then_some(128),
             plane_size_min: 32,
             plane_size_max: 32,
             // Metal allows 31 buffer bindings; one is reserved for the per-kernel info buffer.
@@ -88,6 +91,7 @@ impl DeviceService for MetalServer {
         );
 
         cubecl_cpp::metal::register_metal_features(&mut device_props);
+        device_props.features.host_memory_import = true;
 
         let logger = std::sync::Arc::new(cubecl_server::logging::ServerLogger::default());
         let allocator = ContiguousMemoryLayoutPolicy::new(mem_props.alignment as usize);

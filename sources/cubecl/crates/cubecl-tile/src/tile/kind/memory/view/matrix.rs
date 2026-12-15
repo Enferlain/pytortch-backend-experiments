@@ -1,10 +1,21 @@
 //! The 2-D matrix views over a [`Tile`]: [`TileMatrix`] and its masked [`MatrixView`].
 
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::tile::kind::memory::base::Guard;
+use crate::tile::kind::memory::view::projected::line_extents;
 use cubecl::prelude::*;
 
 use cubecl_std::tensor::layout::{Coords2d, CoordsDyn, Layout, LayoutExpand};
 
-use crate::*;
+use crate::layout::projection::axis_map::Composition;
+use crate::layout::storage::vector_tile::VectorTile;
+use crate::space::base::Space;
+use crate::space::coords::Coords;
+use crate::space::matrix::MatrixDimensions;
+use crate::tile::base::Tile;
+use crate::tile::kind::memory::view::masked::Masked;
+use crate::tile::kind::memory::view::masked_mut::MaskedMut;
+use crate::tile::kind::memory::view::projected::Projected;
 
 /// A masked 2-D view: one matrix of a [`Tile`].
 pub type MatrixView<'a, T> = Masked<'a, T, Coords2d>;
@@ -16,11 +27,11 @@ pub type MatrixViewMut<'a, T> = MaskedMut<'a, T, Coords2d>;
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
 pub struct TileMatrix {
-    /// Leading coordinates, already resolved to this matrix.
+    /// Leading coordinates, already resolved to this matrix, read by position.
     batches: Coords<u32>,
-    /// The group `row` unravels over, in the space's dimension order.
+    /// The group `row` unravels over, in the space's dimension order, read by position.
     row_extents: Coords<u32>,
-    /// The group `col` unravels over, the innermost a line count.
+    /// The group `col` unravels over, the innermost a line count, read by position.
     col_extents: Coords<u32>,
     tile_shape: Coords2d,
 }
@@ -48,7 +59,9 @@ impl TileMatrix {
     /// The `i`-th matrix of a tile whose window is `bound`, over the dimensions
     /// [`MatrixDimensions`] names, each dimension counted in `load`s: a run along the innermost
     /// dimension for a plain buffer, and for one stored in tiles, every dimension the load spans
-    /// ([`VectorTile::counts`]).
+    /// ([`StatedVectorTile::counts`]).
+    ///
+    /// [`StatedVectorTile::counts`]: crate::layout::storage::vector_tile::StatedVectorTile::counts
     pub fn batch(
         bound: &Coords<u32>,
         #[comptime] space: &Space,
@@ -60,7 +73,7 @@ impl TileMatrix {
         let rank = space.rank();
         // Rounded up like the buffer's own load count, so a checked read covers a partial last
         // load.
-        let counts = load.counts(space);
+        let counts = load.as_stated().counts(space);
         // A row, or a column, steps the innermost dimension of its group, so a load may reach along
         // that dimension and no other: the loads of a group are then consecutive rows (or columns),
         // in order. A dimension of one inside a group steps nothing, so the innermost is the last

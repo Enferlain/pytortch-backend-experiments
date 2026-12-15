@@ -1,34 +1,53 @@
 //! The [`Walk`]: the regions one [`Level`] of a [`Space`] hands the instance running the code.
 
+use cubecl::ir::ExpandValue;
 use cubecl::prelude::*;
-use cubecl::unexpanded;
 
+use crate::algebra::{Integer, IntegerExpand};
 use crate::dialect::LevelOp;
-use crate::{
-    ComputeScope, Coords, Dimension, Extent, Integer, IntegerExpand, Level, Planes, Region,
-    RegionExpand, Space, StageOwner,
-};
+use crate::space::base::Space;
+use crate::space::coords::Coords;
+use crate::space::dimension::Dimension;
+use crate::space::extent::Extent;
+use crate::space::partition::GridCount;
+use crate::space::partition::compute_scope::ComputeScope;
+use crate::space::partition::count::Count;
+use crate::space::partition::level::{COPIED_LINE_DIMENSION, Level};
+use crate::space::partition::spread::Spread;
+use crate::space::planes::Planes;
+use crate::space::region::{Region, RegionExpand};
+use crate::space::walk::level_tiles::{LevelTiles, LevelTilesExpand};
+use crate::space::walk::portion::{self, Portion};
 
-use super::distribution::{DimensionDistribution, Distribution, Workers};
+use super::distribution::{DimensionDistribution, Distribution, Workers, quotient_rounded_up};
 use super::launch_span::launch_tiles;
 use super::swizzled::{in_plane_dimensions, swizzled_positions};
-use crate::COPIED_LINE_DIMENSION;
-use crate::Count;
-use crate::Spread;
-use crate::space::partition::GridCount;
-use crate::space::walk::portion::{self, Portion};
+
+/// The scope, cube plane count and filling plane count of a [`Walk`]: the facts a stage reads off
+/// the walk to decide who owns its allocation.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct WalkScope {
+    pub scope: ComputeScope,
+    pub plane_count: usize,
+    pub filler_count: usize,
+}
 
 /// The runtime odometer over a [`Space`]'s tiles under one [`Level`].
 #[derive(CubeType)]
 pub struct Walk {
     /// The level's tiles along each dimension, which a reversed dimension counts back from.
     tiles: Coords<usize>,
+    /// The steps the walk takes along each dimension: a Position Usage by dimension.
     counts: Coords<usize>,
+    /// This instance's position along each dimension: a Position Usage by dimension.
     positions: Coords<usize>,
+    /// The steps between this instance's tiles along each dimension: a Position Usage by
+    /// dimension.
     scales: Coords<usize>,
     /// Per-dimension routed coordinate ([`routed`](Walk::routed)), `0` elsewhere.
     route: Coords<u32>,
-    /// Which dimensions [`route`](Self::route) speaks for.
+    /// Which dimensions [`route`](Self::route) speaks for: a Membership Usage, asked whether it
+    /// holds a dimension's position.
     #[cube(comptime)]
     routed_at: Vec<usize>,
     base: usize,
@@ -41,7 +60,7 @@ pub struct Walk {
     space: Space,
     #[cube(comptime)]
     level: Level,
-    /// How the level distributes each dimension of the space, in dimension order.
+    /// How the level distributes each dimension of the space: a Position Usage by dimension.
     #[cube(comptime)]
     distributes: Vec<DimensionDistribution>,
     /// Whether iterating this walk unrolls.
@@ -71,12 +90,12 @@ impl Walk {
     /// - Where `dimension` is not one of this walk's space, as the kernel expands.
     pub fn routed(self, #[comptime] dimension: Dimension, coord: usize) -> Walk {
         let rank = comptime!(self.space.rank());
-        let at = comptime!(self.space.position(dimension));
         comptime!(assert!(
             self.space.contains(dimension),
             "Walk::routed: {dimension:?} is not a dimension of this walk's space, so it has no \
              coordinate to state"
         ));
+        let at = comptime!(self.space.position(dimension));
 
         let mut counts = Coords::<usize>::new();
         let mut route = Coords::<u32>::new();
@@ -84,7 +103,7 @@ impl Walk {
         for p in 0..rank {
             // Clamped: a data-derived coordinate may be out of range, and a panic here goes unseen.
             if p == at {
-                self.push_routed(dimension, coord, &mut counts, &mut route);
+                self.push_routed(at, coord, &mut counts, &mut route);
             } else {
                 self.push_kept(p, &mut counts, &mut route);
             }
@@ -141,10 +160,11 @@ impl Walk {
 }
 
 /// The settings a walk is told after it is built.
+#[cube]
 impl Walk {
     /// This walk, unrolled when iterated (static spaces only).
     pub fn unrolled(self) -> Walk {
-        unexpanded!()
+        intrinsic!(|_| self.with_unroll())
     }
 
     /// This walk, which steps `dimension` alone and in order, over the run its operands are cut to
@@ -158,14 +178,17 @@ impl Walk {
     ///
     /// At expansion, where the walk's level steps another dimension than `dimension`, or steps it
     /// back.
-    pub fn over_run(self, _dimension: Dimension) -> Walk {
-        unexpanded!()
+    pub fn over_run(self, #[comptime] dimension: Dimension) -> Walk {
+        intrinsic!(|_| self.with_run(dimension))
     }
 
     /// This walk over the `steps` regions starting at flat step `base`.
-    /// The caller must keep `base + steps` within [`total`](Walk::total); nothing checks it.
-    pub fn range(self, _base: usize, _steps: usize) -> Walk {
-        unexpanded!()
+    ///
+    /// # Assumptions
+    ///
+    /// `base + steps` is within [`total`](Walk::total); nothing checks it.
+    pub fn range(self, base: usize, steps: usize) -> Walk {
+        intrinsic!(|_| self.with_range(base, steps))
     }
 }
 
@@ -187,18 +210,20 @@ impl Walk {
 
 #[cube]
 impl Walk {
-    /// Pushes the one step a [`routed`](Walk::routed) walk takes along `dimension`, at `coord`
-    /// clamped to the dimension's last tile.
+    /// Pushes the one step a [`routed`](Walk::routed) walk takes along dimension `at`, at `coord`
+    /// clamped to the dimension's last tile (or zero steps where the dimension has no tiles).
     fn push_routed(
         &self,
-        #[comptime] dimension: Dimension,
+        #[comptime] at: usize,
         coord: usize,
         counts: &mut Coords<usize>,
         route: &mut Coords<u32>,
     ) {
-        // The dimension's own tiles, not `counts`, which is this instance's share.
-        let last = comptime!(self.level.tiles(&self.space, dimension) - 1).runtime();
-        counts.push(1usize);
+        // The dimension's own tiles (static or dynamic), not `counts`, which is this instance's
+        // share.
+        let total = self.tiles.at(at);
+        let last = total.max_with(1usize).minus(1usize);
+        counts.push(total.min_with(1usize));
         route.push(coord.min_with(last).cast::<u32>());
     }
 
@@ -235,28 +260,24 @@ impl Walk {
         }
 
         // A level distributed over a scope reaches the IR as one `tile.level` op.
-        let (counts, positions, scales) = match level.coverage().scope() {
-            Some(_) => intrinsic!(
-                |scope| LevelOp::trace(scope, |scope| Walk::__expand_tiles_of(
-                    scope,
-                    &host,
-                    &level,
-                    distributes.clone(),
-                    &grid
-                ))
-            ),
+        let tiles = match level.coverage().scope() {
+            Some(_) => intrinsic!(|scope| trace_level_tiles(scope, |child| {
+                Walk::__expand_tiles_of(child, &host, &level, distributes.clone(), &grid)
+            })),
             None => Walk::tiles_of(&host, &level, distributes.clone(), &grid),
         };
 
         // Computed whole, not accumulated, so a static walk can unroll.
-        let steps = counts.product(comptime!((0..rank).collect::<Vec<_>>()));
+        let steps = tiles
+            .counts
+            .product(comptime!((0..rank).collect::<Vec<_>>()));
 
         let bounds = comptime!(Walk::bounds(&host, &level));
         Walk {
             tiles: grid,
-            counts,
-            positions,
-            scales,
+            counts: tiles.counts,
+            positions: tiles.positions,
+            scales: tiles.scales,
             route: Coords::constant(comptime!(vec![0; rank])),
             routed_at: comptime!(Vec::new()),
             base: 0usize,
@@ -311,27 +332,15 @@ impl Walk {
         #[comptime] level: &Level,
         #[comptime] distributes: Vec<DimensionDistribution>,
         grid: &Coords<usize>,
-    ) -> (Coords<usize>, Coords<usize>, Coords<usize>) {
+    ) -> LevelTiles {
         if level.spans_launch() {
-            Walk::spanning_launch(host, level, grid)
+            launch_tiles(host, level, grid)
         } else {
             Walk::dealt(host, level, distributes, grid)
         }
     }
 
-    /// `(counts, positions, scales)` of a level spanning the launch: along each of its dimensions,
-    /// the one tile this plane's or unit's place in the launch names, past the last for one past
-    /// the last tile, which the binding masks; every tile of the others.
-    fn spanning_launch(
-        #[comptime] host: &Space,
-        #[comptime] level: &Level,
-        grid: &Coords<usize>,
-    ) -> (Coords<usize>, Coords<usize>, Coords<usize>) {
-        let (positions, counts, scales) = launch_tiles(host, level, grid);
-        (counts, positions, scales)
-    }
-
-    /// `(counts, positions, scales)` of a level dealt to the instances of one cube, or of the
+    /// The tiles of a level dealt to the instances of one cube, or of the
     /// grid's cubes, each dimension as `distributes` says.
     #[allow(clippy::needless_range_loop)]
     fn dealt(
@@ -339,7 +348,7 @@ impl Walk {
         #[comptime] level: &Level,
         #[comptime] distributes: Vec<DimensionDistribution>,
         grid: &Coords<usize>,
-    ) -> (Coords<usize>, Coords<usize>, Coords<usize>) {
+    ) -> LevelTiles {
         let rank = host.rank();
         // Computed whole, so a constant grid's decode stays constant too.
         let mut instances = Coords::<usize>::new();
@@ -388,7 +397,11 @@ impl Walk {
             }
         }
 
-        (counts, positions, scales)
+        LevelTiles {
+            counts,
+            positions,
+            scales,
+        }
     }
 
     /// This instance's position along dimension `p`, which `distribution` deals: its place in
@@ -411,11 +424,11 @@ impl Walk {
                     within, fillers, ..
                 },
             ) => DimensionDistribution::unit_within(within, fillers),
-            (None, _) => {
-                DimensionDistribution::hardware(distribution.scope, distribution.cube_axis)
-                    .divided_by(inner_weight)
-                    .remainder(instances.at(p))
-            }
+            (None, _) => mixed_radix_digit_of(
+                DimensionDistribution::hardware(distribution.scope, distribution.cube_axis),
+                inner_weight,
+                instances.at(p),
+            ),
         }
     }
 
@@ -432,9 +445,7 @@ impl Walk {
     ) {
         let divides = distribution.divides;
         let run = match distribution.workers {
-            Workers::Across(workers) => extent
-                .plus(comptime!(workers - 1).runtime())
-                .divided_by(workers.runtime()),
+            Workers::Across(workers) => quotient_rounded_up(extent, workers),
             // Units taking turns, where the host proved the deal even, each take every
             // `instances`-th tile; elsewhere their count is reckoned per unit.
             Workers::Units { .. } if divides => extent.divided_by(instances),
@@ -455,18 +466,18 @@ impl Walk {
         }
     }
 
-    /// Who the stages filled along this walk belong to ([`StageOwner`]): each plane, where the
-    /// walk sits under a level handing every plane a region of its own, or hands planes their own
-    /// regions itself; the cube otherwise.
-    pub(crate) fn stage_owner(&self) -> comptime_type!(StageOwner) {
-        comptime!(StageOwner::new(
-            self.parent
+    /// The scope, cube plane count and filling plane count of this walk: what a stage filled
+    /// along it reads to decide its owner.
+    pub(crate) fn walk_scope(&self) -> comptime_type!(WalkScope) {
+        comptime!(WalkScope {
+            scope: self
+                .parent
                 .path()
                 .scope()
                 .min(self.level.coverage().scope().unwrap_or(ComputeScope::Cube)),
-            self.parent.path().planes_per_cube(),
-            self.level.fillers(),
-        ))
+            plane_count: self.parent.path().planes_per_cube(),
+            filler_count: self.level.fillers(),
+        })
     }
 
     /// Whether this instance takes turn `t` of a bounded walk: a constant for a turn every
@@ -530,10 +541,9 @@ impl Walk {
     /// The coordinate of step `idx` along dimension `p` (last dimension fastest).
     fn step_coord(&self, idx: usize, #[comptime] p: usize) -> usize {
         let rank = comptime!(self.space.rank());
-        let quot = idx.divided_by(
-            self.counts
-                .product(comptime!(((p + 1)..rank).collect::<Vec<_>>())),
-        );
+        let inner = self
+            .counts
+            .product(comptime!(((p + 1)..rank).collect::<Vec<_>>()));
         // `% count` is skipped when `idx` has no more significant coordinate, which constant
         // evaluation cannot know; except for a count of one, where `% 1` is `0`.
         let count = self.counts.at(p);
@@ -542,35 +552,52 @@ impl Walk {
             .counts
             .product(comptime!((0..p).collect::<Vec<_>>()))
             .constant();
-        if comptime!(one != Some(1) && earlier == Some(1)) {
-            quot
-        } else {
-            quot.remainder(count)
-        }
+        let outermost = comptime!(one != Some(1) && earlier == Some(1));
+        step_coordinate(idx, inner, count, outermost)
     }
 
     /// The tile dimension `p`'s step coordinate `coord` reaches, with the instance's position added
     /// per the [`Spread`], counted from the last tile where the level hands the dimension out
     /// [`reversed`](crate::Levels::reversed).
     fn tile_coord(&self, coord: usize, #[comptime] p: usize) -> usize {
-        let tile = match comptime!(self.distributes[p].clone()) {
-            DimensionDistribution::Walked => coord,
-            DimensionDistribution::Distributed(Distribution {
-                spread: Spread::Contiguous,
-                ..
-            }) => coord.plus(self.positions.at(p).times(self.scales.at(p))),
-            DimensionDistribution::Distributed(Distribution {
-                spread: Spread::Interleaved,
-                ..
-            }) => coord.times(self.scales.at(p)).plus(self.positions.at(p)),
-        };
-        let tiles = self.tiles.at(p);
-        // A plane past the last tile stays past it, where the binding masks it.
-        if comptime!(self.level.is_reversed(self.space.dimension_at(p))) && tile < tiles {
-            tiles.minus(1usize).minus(tile)
-        } else {
-            tile
-        }
+        let spread = comptime!(match &self.distributes[p] {
+            DimensionDistribution::Walked => None,
+            DimensionDistribution::Distributed(distribution) => Some(distribution.spread),
+        });
+        reached_tile(
+            coord,
+            self.positions.at(p),
+            self.scales.at(p),
+            self.tiles.at(p),
+            spread,
+            comptime!(self.level.is_reversed(self.space.dimension_at(p))),
+        )
+    }
+}
+
+/// The tile a step coordinate `coord` reaches along a dimension of `tiles` tiles: `coord` itself
+/// along a walked dimension (`spread` none), else with the instance's `position` among the
+/// workers added per the [`Spread`], their runs `scale` tiles long or their turns `scale` tiles
+/// apart; counted from the last tile where the dimension is handed out `reversed`.
+#[cube(harness)]
+fn reached_tile(
+    coord: usize,
+    position: usize,
+    scale: usize,
+    tiles: usize,
+    #[comptime] spread: Option<Spread>,
+    #[comptime] reversed: bool,
+) -> usize {
+    let tile = match spread {
+        None => coord,
+        Some(Spread::Contiguous) => coord.plus(position.times(scale)),
+        Some(Spread::Interleaved) => coord.times(scale).plus(position),
+    };
+    // A plane past the last tile stays past it, where the binding masks it.
+    if reversed && tile < tiles {
+        tiles.minus(1usize).minus(tile)
+    } else {
+        tile
     }
 }
 
@@ -602,15 +629,24 @@ impl Iterable for WalkExpand {
     type Item = RegionExpand;
 
     fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {
+        self.expand_with_likely_uniform(scope, false, body)
+    }
+
+    fn expand_with_likely_uniform(
+        self,
+        scope: &Scope,
+        likely_uniform: bool,
+        body: &mut dyn FnMut(&Scope, RegionExpand),
+    ) {
         match self.expansion() {
             WalkExpansion::Bounded { sure, most } => self.expand_bounded(scope, body, sure, most),
-            WalkExpansion::Strided => self.expand_strided(scope, body),
-            WalkExpansion::Steps => self.expand_steps(scope, body, self.unroll),
+            WalkExpansion::Strided => self.expand_strided(scope, body, likely_uniform),
+            WalkExpansion::Steps => self.expand_steps(scope, body, self.unroll, likely_uniform),
         }
     }
 
     fn expand_unroll(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {
-        self.expand_steps(scope, body, true)
+        self.expand_steps(scope, body, true, false)
     }
 
     /// The region count when it is a constant, so a single region needs no loop.
@@ -623,14 +659,14 @@ impl Walk {
     /// The most turns a copy's walk writes out one after another ([`copy`](Walk::copy)): past
     /// it, a loop strides by the units. A runtime stride stalls each store on Metal's in-order
     /// pipe; a long run written out bloats the kernel.
-    const MOST_WRITTEN_TURNS: usize = 8;
+    const MOST_WRITTEN_TURN_COUNT: usize = 8;
 
     /// Whether a copy of `lines` lines that `level` deals writes its turns out: where each unit
     /// takes a known few of them, a known count of lines dealt to a known count of units.
     pub(crate) fn copy_turns_written(level: &Level, lines: Option<usize>) -> bool {
         lines
             .and_then(|lines| level.copy_turns(lines))
-            .is_some_and(|turns| turns <= Walk::MOST_WRITTEN_TURNS)
+            .is_some_and(|turns| turns <= Walk::MOST_WRITTEN_TURN_COUNT)
     }
 
     /// The position of the one dimension `level`'s units take in turns ([`Count::InTurns`]): such a
@@ -702,34 +738,30 @@ impl Walk {
 }
 
 impl WalkExpand {
-    pub fn __expand_unrolled_method(mut self, _scope: &Scope) -> Self {
+    /// This walk, unrolled when iterated.
+    fn with_unroll(mut self) -> Self {
         self.unroll = true;
         self
     }
 
-    pub fn __expand_over_run_method(mut self, _scope: &Scope, dimension: Dimension) -> Self {
+    /// This walk, stepping the run along `dimension`.
+    fn with_run(mut self, dimension: Dimension) -> Self {
         assert!(
-            self.level.dimensions() == [dimension] && !self.level.is_reversed(dimension),
+            self.level.dimensions().eq([dimension]) && !self.level.is_reversed(dimension),
             "Walk::over_run: a walk over a run along {dimension:?} steps that dimension alone, in order"
         );
         self.run = Some(dimension);
         self
     }
 
-    pub fn __expand_range_method(
-        mut self,
-        _scope: &Scope,
-        base: NativeExpand<usize>,
-        steps: NativeExpand<usize>,
-    ) -> Self {
+    /// This walk over the `steps` regions starting at flat step `base`.
+    fn with_range(mut self, base: NativeExpand<usize>, steps: NativeExpand<usize>) -> Self {
         self.base = base;
         self.steps = steps;
         self.ranged = true;
         self
     }
-}
 
-impl WalkExpand {
     /// How iterating this walk writes its steps out.
     fn expansion(&self) -> WalkExpansion {
         // A bounded walk writes out its most steps, and guards those not every instance takes.
@@ -790,16 +822,22 @@ impl WalkExpand {
         step: NativeExpand<usize>,
     ) {
         let taken = self.__expand_takes_step_method(scope, step);
-        if_expand(scope, taken, |scope| {
+        if_expand(scope, taken, false, |scope| {
             body(scope, self.__expand_region_method(scope, step))
         });
     }
 
     /// `body` over the regions of a walk whose units take its one dimension in turns, as a
     /// stride from the unit's place.
-    fn expand_strided(&self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {
+    fn expand_strided(
+        &self,
+        scope: &Scope,
+        body: &mut dyn FnMut(&Scope, RegionExpand),
+        likely_uniform: bool,
+    ) {
         let (first, lines, units) = self.__expand_stride_method(scope);
-        range_stepped::expand(scope, first, lines, units).expand(scope, &mut |scope, tile| {
+        let tiles = range_stepped::expand(scope, first, lines, units);
+        tiles.expand_with_likely_uniform(scope, likely_uniform, &mut |scope, tile| {
             body(scope, self.__expand_region_at_tile_method(scope, tile))
         });
     }
@@ -810,6 +848,7 @@ impl WalkExpand {
         scope: &Scope,
         body: &mut dyn FnMut(&Scope, RegionExpand),
         unroll: bool,
+        likely_uniform: bool,
     ) {
         let start = 0usize.into_expand(scope);
         let total = self.__expand_total_method(scope);
@@ -818,7 +857,7 @@ impl WalkExpand {
         if unroll {
             range.expand_unroll(scope, &mut each)
         } else {
-            range.expand(scope, &mut each)
+            range.expand_with_likely_uniform(scope, likely_uniform, &mut each)
         }
     }
 }
@@ -838,6 +877,14 @@ impl Walk {
     pub(crate) fn parent(&self) -> &Region {
         &self.parent
     }
+
+    pub(crate) fn run(&self) -> comptime_type!(Option<Dimension>) {
+        comptime!(self.run)
+    }
+
+    pub(crate) fn unroll(&self) -> comptime_type!(bool) {
+        comptime!(self.unroll)
+    }
 }
 
 impl WalkExpand {
@@ -856,10 +903,6 @@ impl WalkExpand {
     pub(crate) fn run_mut(&mut self) -> &mut Option<Dimension> {
         &mut self.run
     }
-
-    pub(crate) fn unroll(&self) -> bool {
-        self.unroll
-    }
 }
 
 #[cube]
@@ -875,9 +918,101 @@ impl WalkExpand {
     }
 }
 
+/// The coordinate of step `idx` along a dimension `count` steps long, below which `inner` steps
+/// of the finer dimensions pass for each of its own: no remainder taken where it is the
+/// `outermost` one, whose quotient no coarser dimension wraps.
+#[cube(harness)]
+fn step_coordinate(idx: usize, inner: usize, count: usize, #[comptime] outermost: bool) -> usize {
+    let quotient = idx.divided_by(inner);
+    if outermost {
+        quotient
+    } else {
+        quotient.remainder(count)
+    }
+}
+
+/// The digit of `index` of radix `count` whose finer digits weigh `weight` together.
+#[cube(harness)]
+fn mixed_radix_digit_of(index: usize, weight: usize, count: usize) -> usize {
+    index.divided_by(weight).remainder(count)
+}
+
+/// Traces a distributed level's tiles inside a `tile.level` op, yielding its runtime coordinates
+/// and rebinding them to the op's results.
+fn trace_level_tiles(
+    scope: &Scope,
+    body: impl FnOnce(&Scope) -> LevelTilesExpand,
+) -> LevelTilesExpand {
+    let (mut tiles, results) = LevelOp::trace(scope, |child| {
+        let mut tiles = body(child);
+        let yielded = tiles
+            .counts
+            .runtime_mut()
+            .chain(tiles.positions.runtime_mut())
+            .chain(tiles.scales.runtime_mut())
+            .map(|v| v.expand.value(child))
+            .collect();
+        (tiles, yielded)
+    });
+    for (v, result) in tiles
+        .counts
+        .runtime_mut()
+        .chain(tiles.positions.runtime_mut())
+        .chain(tiles.scales.runtime_mut())
+        .zip(results)
+    {
+        *v = ExpandValue::Value(result).into();
+    }
+    tiles
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
+
+    #[test]
+    fn a_walked_dimension_reaches_its_coordinate() {
+        assert_eq!(
+            reached_tile::harness::<TestRuntime>(3, 9, 9, 10, None, false),
+            3
+        );
+    }
+
+    #[test]
+    fn a_contiguous_spread_adds_the_runs_before_the_instance() {
+        let spread = Some(Spread::Contiguous);
+        assert_eq!(
+            reached_tile::harness::<TestRuntime>(1, 2, 4, 16, spread, false),
+            9
+        );
+    }
+
+    #[test]
+    fn an_interleaved_spread_adds_the_instance_to_its_turn() {
+        let spread = Some(Spread::Interleaved);
+        assert_eq!(
+            reached_tile::harness::<TestRuntime>(1, 2, 4, 16, spread, false),
+            6
+        );
+    }
+
+    #[test]
+    fn a_reversed_dimension_counts_from_the_last_tile() {
+        assert_eq!(
+            reached_tile::harness::<TestRuntime>(3, 0, 1, 10, None, true),
+            6
+        );
+    }
+
+    #[test]
+    fn a_reversed_tile_past_the_last_stays_past_it() {
+        assert_eq!(
+            reached_tile::harness::<TestRuntime>(12, 0, 1, 10, None, true),
+            12
+        );
+    }
 
     fn bounds(lines: usize, units: Option<usize>) -> Option<(usize, usize)> {
         Walk::bounds(
@@ -901,7 +1036,7 @@ mod tests {
         assert!(Walk::copy_turns_written(&level, Some(256)));
         assert!(Walk::copy_turns_written(
             &level,
-            Some(64 * Walk::MOST_WRITTEN_TURNS)
+            Some(64 * Walk::MOST_WRITTEN_TURN_COUNT)
         ));
     }
 
@@ -911,10 +1046,28 @@ mod tests {
     fn a_copy_of_many_or_unknown_turns_strides() {
         let known = Level::copied_by(ComputeScope::Cube, Some(64));
         let unknown = Level::copied_by(ComputeScope::Cube, None);
-        let many = 64 * (Walk::MOST_WRITTEN_TURNS + 1);
+        let many = 64 * (Walk::MOST_WRITTEN_TURN_COUNT + 1);
         assert!(!Walk::copy_turns_written(&known, Some(many)));
         assert!(!Walk::copy_turns_written(&known, None));
         assert!(!Walk::copy_turns_written(&unknown, Some(256)));
+    }
+
+    /// A step's coordinate is its quotient by the finer steps, wrapped by its own count.
+    #[test]
+    fn a_step_coordinate_wraps_within_its_count() {
+        assert_eq!(step_coordinate::harness::<TestRuntime>(23, 4, 3, false), 2);
+    }
+
+    /// The outermost dimension's coordinate is its quotient whole.
+    #[test]
+    fn an_outermost_step_coordinate_is_not_wrapped() {
+        assert_eq!(step_coordinate::harness::<TestRuntime>(23, 4, 3, true), 5);
+    }
+
+    /// A digit is the index past its finer digits, within its radix.
+    #[test]
+    fn a_digit_is_read_past_its_finer_digits() {
+        assert_eq!(mixed_radix_digit_of::harness::<TestRuntime>(23, 4, 3), 2);
     }
 
     /// An even deal takes a constant count, and an unknown count of units bounds nothing.
@@ -922,5 +1075,44 @@ mod tests {
     fn an_even_or_unknown_deal_has_no_bounds() {
         assert_eq!(bounds(256, Some(64)), None);
         assert_eq!(bounds(256, None), None);
+    }
+
+    #[test]
+    fn walk_scope_reports_scope_planes_and_fillers() {
+        use crate::space::partition::base::Partitioning;
+        use crate::space::partition::levels::Levels;
+        use crate::test_scope::test_scope;
+
+        const M: Dimension = Dimension(0);
+        const N: Dimension = Dimension(1);
+        const K: Dimension = Dimension(2);
+
+        let scope = test_scope();
+        let space = Space::new(&[(M, 64), (N, 64), (K, 128)]);
+        let levels = Levels::leaf(&[(M, 16), (N, 16), (K, 16)])
+            .planes(&[(M, 2), (N, 2)])
+            .walk_every(&[K])
+            .filled_by(1)
+            .cubes(&[M, N])
+            .build();
+        let partitioning = Partitioning::new(space, levels);
+        let space_expand = Space::__expand_with_sizes(
+            &scope,
+            &partitioning.space().clone(),
+            Sequence::<usize>::__expand_new(&scope),
+        );
+        let root =
+            Region::__expand_rooted(&scope, &space_expand, partitioning.levels().to_vec(), 0);
+        let cube_walk = root.__expand_walk_method(&scope);
+        let cube = cube_walk.__expand_region_method(&scope, 0usize.into());
+        let k_walk = cube.__expand_walk_method(&scope);
+        assert_eq!(
+            k_walk.__expand_walk_scope_method(&scope),
+            WalkScope {
+                scope: ComputeScope::Cube,
+                plane_count: 5,
+                filler_count: 1,
+            }
+        );
     }
 }

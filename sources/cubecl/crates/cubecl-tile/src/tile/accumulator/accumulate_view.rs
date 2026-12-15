@@ -1,11 +1,17 @@
 //! The view a register block accumulates through ([`AccumulateView`]), what it starts from
 //! ([`InitFrom`]) and where it reads a cell's own value ([`CellRead`]).
 
+use crate::tile::kind::memory::base::AccumulationDrain;
 use cubecl::prelude::*;
 
 use cubecl_std::tensor::layout::{Coordinates, Coords2d};
 
-use crate::*;
+use crate::algebra::monoid::Monoid;
+use crate::algebra::unit_share::UnitShare;
+use crate::operand::storage::Write;
+use crate::space::share::SplitShare;
+use crate::tile::accumulator::drain::Drain;
+use crate::tile::kind::memory::view::masked_mut::MaskedMut;
 
 /// What an accumulation starts from.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -69,7 +75,14 @@ impl<'a, E: Numeric, V: Size, C: Coordinates + 'a> AccumulateView<'a, E, V, C> {
         #[comptime] monoid: Monoid,
         #[comptime] init_from: InitFrom,
     ) -> Self {
-        write.admits(split_share, monoid, "AccumulateView");
+        comptime!(
+            AccumulationDrain {
+                write,
+                split: split_share,
+                monoid
+            }
+            .assert_admitted("AccumulateView")
+        );
         AccumulateView::<'a, E, V, C> {
             values,
             units,
@@ -153,6 +166,7 @@ impl<'a, E: Numeric, V: Size, C: Coordinates + 'a> AccumulateView<'a, E, V, C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::operand::storage::Schedule;
 
     /// A destination that adds, atomically or in turns, is never read back by the drain, and
     /// units repeating each other's cells elect one to add them, or the cell would take the value

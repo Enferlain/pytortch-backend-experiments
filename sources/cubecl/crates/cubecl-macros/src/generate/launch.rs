@@ -75,6 +75,7 @@ impl Launch {
                 self.func.sig.name
             );
             let generics = &self.launch_generics;
+            let where_clause = &generics.where_clause;
             let args = self.launch_args();
             let body = self.launch_body(ExecutionMode::Checked);
 
@@ -92,7 +93,7 @@ impl Launch {
                     __cube_dim: #cube_dim,
                     #address_type
                     #(#args),*
-                ) {
+                ) #where_clause {
                     #body
                     launcher.launch(__cube_count, __kernel, __client)
                 }
@@ -119,6 +120,7 @@ impl Launch {
                 self.func.sig.name
             );
             let generics = &self.kernel_generics;
+            let where_clause = &generics.where_clause;
             let args = self.launch_args();
             let body = self.launch_body(ExecutionMode::Unchecked);
 
@@ -136,7 +138,7 @@ impl Launch {
                     __cube_dim: #cube_dim,
                     #address_type
                     #(#args),*
-                ) {
+                ) #where_clause {
                     #body
                     launcher.launch(__cube_count, __kernel, __client)
                 }
@@ -386,7 +388,7 @@ impl Launch {
             let target_properties = prelude_type("TargetProperties");
             let private = core_type("__private");
             let generics = &self.kernel_generics;
-            let (_, generic_names, _) = self.kernel_generics.split_for_impl();
+            let (_, generic_names, where_clause) = self.kernel_generics.split_for_impl();
 
             let kernel_name = self.kernel_name();
             let comptime_args = self.launch_args();
@@ -409,7 +411,7 @@ impl Launch {
                     __cube_dim: #cube_dim,
                     #address_type
                     #(#comptime_args),*
-                ) -> #kernel_name #generic_names {
+                ) -> #kernel_name #generic_names #where_clause {
                     // The same registration a launch does, so the kernel's
                     // compilation arguments, and with them its id, come out
                     // identical. The launcher has nothing to launch here, so

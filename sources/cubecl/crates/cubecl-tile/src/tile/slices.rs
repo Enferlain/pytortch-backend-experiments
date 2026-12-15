@@ -1,9 +1,18 @@
 //! A tile cut into slices along one dimension, where its holder keeps them ([`DimensionSlices`]).
 
+use crate::tile::kind::base::TileKindExpand;
+use crate::tile::kind::plane::base::PlaneTileExpand;
 use cubecl::prelude::*;
 
-use crate::ops::softmax::Rescale;
-use crate::*;
+use crate::space::base::Space;
+use crate::space::dimension::Dimension;
+use crate::space::partition::compute_scope::ComputeScope;
+use crate::tile::base::Tile;
+use crate::tile::kind::base::TileKind;
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::plane::base::{PlanePartition, PlaneTile};
+use crate::tile::kind::plane::mma::base::MmaData;
+use crate::tile::kind::plane::registers::RegisterData;
 
 /// Who keeps a tile's slices, and so how a slice is read whole.
 #[allow(clippy::large_enum_variant)]
@@ -27,8 +36,13 @@ pub enum DimensionSlicesKind {
 /// and written whole where the tile's holder keeps it: the verbs an op reducing or broadcasting
 /// along one dimension runs. The slices write through to the tile.
 ///
-/// `dimension` is the tile's innermost, the one its cells are contiguous along; any other is
-/// refused by name.
+/// # Assumptions
+///
+/// `dimension` is the tile's innermost, the one its cells are contiguous along.
+///
+/// # Panics
+///
+/// As the kernel expands, naming the dimension, where `dimension` breaks that Assumption.
 #[derive(CubeType)]
 pub struct DimensionSlices {
     kind: DimensionSlicesKind,
@@ -77,7 +91,7 @@ fn window_slices(window: &Memory, #[comptime] holder: ComputeScope) -> Dimension
 #[cube]
 pub fn slices_per_unit(this: &Tile, #[comptime] dimension: Dimension) -> comptime_type!(usize) {
     let define!(Served) = this.element();
-    let every = comptime!(this.placement().space.slices_along(dimension));
+    let every = this.slices_along(dimension);
     match &this.kind() {
         TileKind::PlanePartition(partition) => match partition.at(0usize, 0usize) {
             PlaneTile::Mma(fragment) => fragments_slices_per_unit::<Served>(partition, &fragment),
@@ -173,7 +187,9 @@ impl DimensionSlices {
         }
     }
 
-    /// `self[i, s] *= factors[i]`. A plane's fragments bounce through its scratch, met on
+    /// `self[i, s] *= factors[i]`: what a softmax's earlier blocks were summed into, under the
+    /// factors [`OnlineSoftmax::step`](crate::ops::softmax::OnlineSoftmax::step) returns, held as
+    /// this tile's slices are cut. A plane's fragments bounce through its scratch, met on
     /// `sync_plane`: every unit of the plane calls it.
     pub fn mul<E: Float>(&mut self, factors: &Array<E>) {
         match &mut self.kind {
@@ -183,24 +199,6 @@ impl DimensionSlices {
             }
             DimensionSlicesKind::Fragments(partition) => partition.mul_along::<E>(factors),
             DimensionSlicesKind::Fragment(tile) => tile.mul_along(factors, 0usize),
-        }
-    }
-
-    /// This tile, what a softmax's earlier blocks were summed into, under `rescale`
-    /// ([`OnlineSoftmax::step`](crate::ops::softmax::OnlineSoftmax::step)): each slice by its
-    /// factor, which a state kept as this tile's slices are cut holds ([`mul`](Self::mul)), and
-    /// skipped where no factor the unit holds moved.
-    pub fn rescale<E: Float>(&mut self, rescale: &Rescale<E>) {
-        if comptime!(!rescale.lazy()) || rescale.moved() {
-            self.mul::<E>(rescale.factors());
-        }
-    }
-
-    /// [`rescale`](Self::rescale) by a softmax holding one factor for every slice of the tile in
-    /// every unit ([`mul_every_slice`](Self::mul_every_slice)).
-    pub fn rescale_every_slice<E: Float>(&mut self, rescale: &Rescale<E>) {
-        if comptime!(!rescale.lazy()) || rescale.moved() {
-            self.mul_every_slice::<E>(rescale.factors());
         }
     }
 
@@ -361,10 +359,11 @@ impl DimensionSlices {
     pub(crate) fn store_held<E: Float>(&self, values: &Array<E>, window: &mut Tile) {
         comptime!(assert!(
             window.placement().holder() == ComputeScope::Plane
-                && window.placement().space.cells() == self.space.slices_along(self.dimension),
+                && window.placement().space.cells()
+                    == self.space.shape().slices_along(self.dimension),
             "DimensionSlices::store_held: a plane's window of one cell for each of the {} slices of \
              {:?}, not {:?} held by {:?}",
-            self.space.slices_along(self.dimension),
+            self.space.shape().slices_along(self.dimension),
             self.space,
             window.placement().space,
             window.placement().holder()
@@ -377,6 +376,22 @@ impl DimensionSlices {
             | TileKind::Procedural(_)
             | TileKind::Lines(_) => panic!(
                 "DimensionSlices::store_held: the slices' state lands in a window of shared memory"
+            ),
+        }
+    }
+
+    /// `every`, one value a slice in slice order held by every unit, cut down to the slots a unit
+    /// of a manual-mma grid keeps for the rows it holds cells of ([`Tile::slices_per_unit`]): the
+    /// read [`store_held`](Self::store_held) writes back.
+    pub(crate) fn held<E: Float>(&self, every: &Array<E>) -> Array<E> {
+        match &self.kind {
+            DimensionSlicesKind::Fragments(partition) => partition.held_along::<E>(every),
+            DimensionSlicesKind::Fragment(tile) => {
+                tile.manual_fragment().held_rows::<E>(every, 0usize)
+            }
+            DimensionSlicesKind::Registers(_) | DimensionSlicesKind::Window(_) => panic!(
+                "DimensionSlices::held: a unit's block and a plane's window keep every slice's \
+                 slot alike; only a manual-mma grid's units keep their own rows"
             ),
         }
     }
@@ -418,7 +433,7 @@ impl DimensionSlices {
 /// one step for each position along the slice.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Broadcast {
-    /// The cell of the broadcast tile each slice's first position reads.
+    /// The cell of the broadcast tile each slice's first position reads, read by the slice's index.
     pub slice: Vec<usize>,
     /// Cells of the broadcast tile one position along a slice moves: zero where the slices run
     /// along an omitted dimension.
@@ -426,12 +441,16 @@ pub struct Broadcast {
 }
 
 impl Broadcast {
-    /// How a tile over `space` reads one over `broadcast`, whose every dimension is one of
-    /// `space`'s at its extent, or one wide where `space` omits it.
+    /// How a tile over `space` reads one over `broadcast`.
+    ///
+    /// # Assumptions
+    ///
+    /// Every dimension of `broadcast` is one of `space`'s at its extent, or one wide where `space`
+    /// omits it.
     ///
     /// # Panics
     ///
-    /// Where a dimension of `broadcast` is neither.
+    /// Where a dimension of `broadcast` breaks that Assumption.
     pub fn new(space: &Space, broadcast: &Space) -> Self {
         assert!(
             broadcast
@@ -507,5 +526,45 @@ fn broadcast_stride(broadcast: &Space, dimension: Dimension) -> usize {
             .product::<usize>()
     } else {
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const M: Dimension = Dimension(0);
+    const N: Dimension = Dimension(1);
+
+    /// A tile over a dimension the space spans at another extent is no broadcast of it.
+    #[test]
+    #[should_panic(expected = "Broadcast::new: every dimension")]
+    fn a_broadcast_at_another_extent_panics() {
+        let _ = Broadcast::new(&Space::new(&[(M, 4), (N, 8)]), &Space::new(&[(N, 4)]));
+    }
+
+    /// A row read by every slice steps along the slice and stays put across slices.
+    #[test]
+    fn a_row_broadcast_over_the_slices_steps_along_each_slice() {
+        let broadcast = Broadcast::new(&Space::new(&[(M, 4), (N, 8)]), &Space::new(&[(N, 8)]));
+        assert_eq!(broadcast.strides(), (0, 0, 1));
+    }
+
+    /// A column read along each slice stays put along the slice and steps across slices.
+    #[test]
+    fn a_column_broadcast_along_the_slices_steps_across_them() {
+        let broadcast = Broadcast::new(&Space::new(&[(M, 4), (N, 8)]), &Space::new(&[(M, 4)]));
+        assert_eq!(broadcast.strides(), (0, 1, 0));
+    }
+
+    /// Slices that read a tile unevenly have no one stride between them.
+    #[test]
+    #[should_panic(expected = "Broadcast::strides")]
+    fn uneven_slices_have_no_strides() {
+        let broadcast = Broadcast {
+            slice: vec![0, 1, 3],
+            position: 1,
+        };
+        let _ = broadcast.strides();
     }
 }

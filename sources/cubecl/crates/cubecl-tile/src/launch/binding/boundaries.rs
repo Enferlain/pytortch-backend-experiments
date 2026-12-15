@@ -1,10 +1,12 @@
 //! Where the [`Arg`](super::Arg) builder lands the bounds-check ([`Boundaries`]).
 
-use crate::MAX_RANK;
+use crate::space::base::MAX_RANK;
 use cubecl::zspace::SmallVec;
 
-use crate::BoundaryPolicy;
-use crate::{Boundary, Decline, Dimension, Projection, Space};
+use crate::operand::boundary::Boundary;
+use crate::operand::boundary::BoundaryPolicy;
+use crate::operand::decline::Decline;
+use crate::{Dimension, Projection, Space};
 
 /// Where the bounds-check lands: on the coordinate dimensions that can leave the buffer, only
 /// those.
@@ -43,6 +45,7 @@ impl Boundaries {
         let settled = |pa: usize| {
             coords
                 .physical_axis(pa)
+                .as_stated()
                 .flattened_dimensions(concrete)
                 .is_some_and(|dimensions| {
                     dimensions
@@ -64,6 +67,7 @@ impl Boundaries {
                 && !projection.may_underflow()
                 && coords
                     .physical_axis(pa)
+                    .as_stated()
                     .flattened_dimensions(concrete)
                     .is_some_and(|dimensions| match dimensions.as_slice() {
                         [dimension] => concrete.extent(*dimension).is_multiple_of(width),

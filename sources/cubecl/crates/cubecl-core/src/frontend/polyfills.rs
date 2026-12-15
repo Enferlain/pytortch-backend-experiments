@@ -235,18 +235,65 @@ pub fn expand_byte_permute_polyfill(
         .read_value(scope)
 }
 
+/// `ln(1 + x)` that stays accurate for small `|x|`.
+///
+/// `1 + x` rounds away the low bits of `x`, so `(1 + x).ln()` alone is 0 for tiny `x` and
+/// loses relative precision below about `1e-3`. Recovering those bits with `(1 + x) - 1` does
+/// not survive compilers that fold it back to `x` (the Vulkan drivers do), so near zero this
+/// uses `ln(1 + x) = 2 atanh(s)` with `s = x / (2 + x)` instead, which has no cancellation.
+/// For `|s| < 1/3` (`-0.5 < x < 1`) eight terms of the odd atanh series keep f32 within a few
+/// ulp; outside that range `1 + x` is exact or its rounding is already small relative to the
+/// result, so the plain log is used. `s` is NaN for infinite `x`, which also picks the plain log.
 #[cube]
-pub fn log1p<T: Float, N: Size>(input: Vector<T, N>) -> Vector<T, N> {
-    (input + Vector::one()).ln()
+pub fn log1p<T: Float, N: Size>(x: Vector<T, N>) -> Vector<T, N> {
+    let two = Vector::new(T::new(2.0));
+    let s = x / (x + two);
+    let s2 = s * s;
+    let mut p = Vector::new(T::new(1.0 / 15.0));
+    p = p * s2 + Vector::new(T::new(1.0 / 13.0));
+    p = p * s2 + Vector::new(T::new(1.0 / 11.0));
+    p = p * s2 + Vector::new(T::new(1.0 / 9.0));
+    p = p * s2 + Vector::new(T::new(1.0 / 7.0));
+    p = p * s2 + Vector::new(T::new(1.0 / 5.0));
+    p = p * s2 + Vector::new(T::new(1.0 / 3.0));
+    p = p * s2 + Vector::one();
+    let series = two * s * p;
+    let near_zero = s.abs().less_than(&Vector::new(T::new(1.0 / 3.0)));
+    select_many(near_zero, series, (x + Vector::one()).ln())
 }
 
+/// `exp(x) - 1` without losing precision for small `|x|`.
+///
+/// For `|x| < 0.5` this uses the Taylor series `x + x^2/2! + ... + x^n/n!` in Horner form, whose
+/// truncation error there is below `0.5^n / (n + 1)!` relative to the result. `n` follows the
+/// precision of `T`: `9` (about `5e-10`) is enough for f32 and narrower types, while f64 takes
+/// `n = 15` (about `1.5e-18`, under its epsilon of `2.2e-16`). Outside that range `exp(x)` is far
+/// enough from one that `exp(x) - 1` keeps full precision. The series doesn't rely on the rounding
+/// of `exp(x) - 1`, so compilers that fold `(a + 1) - 1` can't change the result. `0`, `-0`, `inf`
+/// (`inf`), `-inf` (`-1`) and `NaN` (`NaN`) are kept.
 #[cube]
 pub fn expm1<T: Float, N: Size>(x: Vector<T, N>) -> Vector<T, N> {
-    let sq = x * x;
-    let a = sq * Vector::new(T::new(0.5));
-    let b = sq * x * Vector::new(T::new(1.0 / 6.0));
-    let taylor = x + a + b;
-    let is_small = x.abs().less_than(&Vector::new(T::new(1e-5)));
+    let mut p = Vector::new(T::new(1.0 / 362_880.0));
+    if T::size_bits().comptime() > 32 {
+        // Six more terms, from x^15/15! down to x^9/9!, keep f64 within a few ulp.
+        p = Vector::new(T::new(1.0 / 1_307_674_368_000.0));
+        p = p * x + Vector::new(T::new(1.0 / 87_178_291_200.0));
+        p = p * x + Vector::new(T::new(1.0 / 6_227_020_800.0));
+        p = p * x + Vector::new(T::new(1.0 / 479_001_600.0));
+        p = p * x + Vector::new(T::new(1.0 / 39_916_800.0));
+        p = p * x + Vector::new(T::new(1.0 / 3_628_800.0));
+        p = p * x + Vector::new(T::new(1.0 / 362_880.0));
+    }
+    p = p * x + Vector::new(T::new(1.0 / 40_320.0));
+    p = p * x + Vector::new(T::new(1.0 / 5_040.0));
+    p = p * x + Vector::new(T::new(1.0 / 720.0));
+    p = p * x + Vector::new(T::new(1.0 / 120.0));
+    p = p * x + Vector::new(T::new(1.0 / 24.0));
+    p = p * x + Vector::new(T::new(1.0 / 6.0));
+    p = p * x + Vector::new(T::new(0.5));
+    p = p * x + Vector::one();
+    let taylor = x * p;
+    let is_small = x.abs().less_than(&Vector::new(T::new(0.5)));
     select_many(is_small, taylor, x.exp() - Vector::one())
 }
 

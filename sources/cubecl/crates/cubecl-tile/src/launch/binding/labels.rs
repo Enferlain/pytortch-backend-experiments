@@ -1,12 +1,11 @@
 //! The labelled reading of a buffer the [`Arg`](super::Arg) builder derives ([`Labels`]).
 
-use crate::MAX_RANK;
+use crate::space::base::MAX_RANK;
 use cubecl::zspace::{SmallVec, Tiling};
 
-use crate::{
-    Decline, Dimension, Geometry, Launcher, PhysicalAxisMap, Projection,
-    layout::storage::names_of_pieces,
-};
+use crate::layout::projection::axis_map::PhysicalAxisMap;
+use crate::operand::decline::Decline;
+use crate::{Dimension, Geometry, Launcher, Projection, layout::storage::names_of_pieces};
 
 /// The labelled reading of a buffer, as a [`Projection`] and the settled geometry.
 pub struct Labels {
@@ -140,7 +139,8 @@ fn kept_axes(
 ) -> (KeptPieces, AxisSteps) {
     let mut kept = KeptPieces::new();
     let mut axes = AxisSteps::new();
-    for (&(dimension, piece), (extent, stride)) in addressed.iter().zip(geometry.axes()) {
+    for (&(dimension, piece), (extent, stride)) in addressed.iter().zip(geometry.as_stated().axes())
+    {
         // A labelled dimension never drops out: the tile is shaped over it.
         if batches.contains(&dimension) && extent == 1 && !dimensions.contains(&dimension) {
             continue;

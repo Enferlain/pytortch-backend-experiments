@@ -1,11 +1,23 @@
 //! A tile the plane holds in its units: loaded once, coalesced, and shared by shuffle.
 //! Unit `t` holds line `t`, so the box must not hold more lines than the plane has units.
 
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::tile::accumulator::base::plane_windows;
+use crate::tile::kind::memory::base::Guard;
+use crate::tile::kind::memory::span::plane_span;
 use cubecl::{ir::ElemType, prelude::*};
 
 use cubecl_std::tensor::layout::CoordsDyn;
 
-use crate::*;
+use crate::layout::projection::base::Projection;
+use crate::operand::packing::{Field, Packing};
+use crate::space::base::Space;
+use crate::space::coords::Coords;
+use crate::space::partition::level::Level;
+use crate::space::step::Step;
+use crate::stage::base::UnitRead;
+use crate::tile::base::Tile;
+use crate::tile::packing::decoder::{DecodeSite, Decoder};
 
 // Words one line holds, bound where the tile is opened.
 define_size!(pub LW);
@@ -23,15 +35,19 @@ fn register_line_words(#[comptime] words: usize) {
 #[expand(derive(Clone))]
 pub struct Lines {
     /// This unit's line, as words (unit `t` holds line `t`); filled under [`UnitRead::Shuffle`].
+    /// One entry, read and written at position zero.
     line: Array<Vector<u32, LW>>,
     /// Every line, in this plane's shared-memory window; only under [`UnitRead::PlaneShared`].
+    /// Read and written by position, a line's words after the lines before it.
     window: ComptimeOption<Shared<[u32]>>,
-    /// Where this window starts inside the box, in scalars, one entry per dimension of it.
+    /// Where this window starts inside the box, in scalars, one entry per dimension of it, read
+    /// by the dimension's position.
     origin: Coords<u32>,
     /// The box the lines were loaded as: the lines' dimensions, then the line's.
     #[cube(comptime)]
     loaded: Space,
     /// What a coordinate along each dimension of the box counts in lines; zero if not addressed.
+    /// Read by the dimension's position.
     #[cube(comptime)]
     strides: Vec<usize>,
     /// Lines the box holds, which is the units it takes.
@@ -124,6 +140,8 @@ impl Lines {
 
     /// Load from `src`, the box's memory window: unit `t` reads line `t`.
     pub fn load<S: Numeric>(&mut self, src: &Tile) {
+        let words = comptime!(self.words);
+        register_line_words(words);
         let line = self.line();
         let lines = self.lines();
         let served = src.vector_size();
@@ -133,7 +151,6 @@ impl Lines {
              serves {served} a read"
         ));
         let reads = comptime!(line / served);
-        let words = comptime!(self.words);
         let per_read = words / reads;
         let size!(WR) = per_read;
         let unit = UNIT_POS_PLANE;
@@ -180,21 +197,26 @@ impl Lines {
     #[allow(dead_code)] // Reached through its expand, from [`Tile::scale_at`].
     pub fn read<E: Numeric>(&self, coords: &Coords<u32>) -> E {
         let rank = comptime!(self.loaded.rank());
-        let line = self.line_at(coords);
+        let line = box_line(
+            self.origin.clone(),
+            coords.clone(),
+            comptime!(self.strides.clone()),
+            rank,
+        );
         let byte = self.origin.at(rank - 1).plus(coords.at(rank - 1));
-        let per_word = comptime!(self.field.per_word());
-        let word = byte.divided_by(comptime!(per_word as u32));
-        let field = byte.remainder(comptime!(per_word as u32));
+        let per_word = comptime!(self.field.per_word() as u32);
+        let place = word_field(byte, per_word);
         let held = match comptime!(self.read) {
-            UnitRead::Shuffle => self.shuffled_word(line, word),
-            UnitRead::PlaneShared => self.window_word(line, word),
+            UnitRead::Shuffle => self.shuffled_word(line, place.word),
+            UnitRead::PlaneShared => self.window_word(line, place.word),
         };
-        let only = self.field_shifted_down(held, field);
-        unpack_line::<E, Const<1>, Const<1>>(
-            Vector::<u32, Const<1>>::new(only),
-            comptime!(self.field),
-        )
-        .extract(0usize)
+        let only = self.field_shifted_down(held, place.field);
+        let field = comptime!(self.field);
+        let decoder = Decoder::new(
+            comptime!(Packing::Packed { field }),
+            comptime!(DecodeSite::Registers),
+        );
+        decoder.decode_field::<E>(only)
     }
 }
 
@@ -268,22 +290,6 @@ impl Lines {
         }
     }
 
-    /// The word `word` of the line unit `line` holds, shuffled across the plane: `word` is
-    /// runtime, so every word is shuffled and one kept.
-    /// The line of the box that `coords` of this window fall in.
-    fn line_at(&self, coords: &Coords<u32>) -> u32 {
-        let rank = comptime!(self.loaded.rank());
-        let mut line = 0u32.runtime();
-        #[unroll]
-        for p in 0..rank - 1 {
-            let stride = comptime!(self.strides[p] as u32);
-            if stride > 0 {
-                line = line.plus(self.origin.at(p).plus(coords.at(p)).times(stride));
-            }
-        }
-        line
-    }
-
     /// Word `word` of line `line`, read from the window the plane shares.
     fn window_word(&self, line: u32, word: u32) -> u32 {
         let words = comptime!(self.words);
@@ -308,8 +314,11 @@ impl Lines {
         }
     }
 
+    /// The word `word` of the line unit `line` holds, shuffled across the plane: `word` is
+    /// runtime, so every word is shuffled and one kept.
     fn shuffled_word(&self, line: u32, word: u32) -> u32 {
         let words = comptime!(self.words);
+        register_line_words(words);
         let mine = self.line[0usize];
         let mut got = Vector::<u32, LW>::empty();
         #[unroll]
@@ -342,6 +351,46 @@ impl Lines {
     }
 }
 
+/// Where a value at `position` of a line lies among words of `per_word` fields each.
+#[derive(CubeType, CubeLaunch, CubeHarness, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WordField {
+    /// The word of the line that holds the value.
+    pub word: u32,
+    /// The field of that word the value fills.
+    pub field: u32,
+}
+
+/// The word and field the value at `position` of a line fills, `per_word` fields a word.
+#[cube(harness)]
+fn word_field(position: u32, #[comptime] per_word: u32) -> WordField {
+    WordField {
+        word: position.divided_by(per_word),
+        field: position.remainder(per_word),
+    }
+}
+
+/// The line of a box of `rank` dimensions that `coords` of a window at `origin` fall in, each
+/// dimension but the line's counted in `strides` lines, zero where the box does not address it.
+#[cube(harness)]
+fn box_line(
+    origin: Coords<u32>,
+    coords: Coords<u32>,
+    #[comptime] strides: Vec<usize>,
+    #[comptime] rank: usize,
+) -> u32 {
+    let mut line = 0u32.runtime();
+    // `#[unroll]` needs a range loop.
+    #[allow(clippy::needless_range_loop)]
+    #[unroll]
+    for p in 0..rank - 1 {
+        let stride = comptime!(strides[p] as u32);
+        if stride > 0 {
+            line = line.plus(origin.at(p).plus(coords.at(p)).times(stride));
+        }
+    }
+    line
+}
+
 /// This plane's window of the shared memory every plane's `lines` lines of `words` words lie in.
 #[cube]
 fn plane_window(
@@ -354,9 +403,10 @@ fn plane_window(
         &operand.placement().levels
     ));
     let cells = lines * words;
-    let start = PLANE_POS.cast::<usize>() * cells;
-    let end = start + cells;
-    ComptimeOption::new_Some(Shared::<[u32]>::new_slice(cells * planes).map(|all| &all[start..end]))
+    let span = plane_span(PLANE_POS, cells, cells);
+    ComptimeOption::new_Some(
+        Shared::<[u32]>::new_slice(cells * planes).map(|all| &all[span.start..span.end]),
+    )
 }
 
 /// One read of `served` plain values at `at` of `src`, as the `per_read` words that hold their
@@ -406,5 +456,54 @@ fn store_line(
     #[unroll]
     for j in 0..words {
         window[base + j] = held.extract(j);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
+
+    /// The first values of a line fill the fields of its first word in turn.
+    #[test]
+    fn the_first_values_fill_the_first_word() {
+        let place = word_field::harness::<TestRuntime>(3, 4);
+        assert_eq!(place, WordField { word: 0, field: 3 });
+    }
+
+    /// A value past a whole word starts the next word's fields.
+    #[test]
+    fn a_value_past_a_word_starts_the_next() {
+        let place = word_field::harness::<TestRuntime>(9, 4);
+        assert_eq!(place, WordField { word: 2, field: 1 });
+    }
+
+    /// The window's origin and the coordinates add up along each dimension but the line's.
+    #[test]
+    fn a_line_counts_each_dimension_in_its_strides() {
+        let line = box_line::harness::<TestRuntime>(vec![1, 2, 0], vec![0, 1, 5], vec![4, 1, 0], 3);
+        assert_eq!(line, 7);
+    }
+
+    #[test]
+    fn a_dimension_the_box_does_not_address_adds_nothing() {
+        let line = box_line::harness::<TestRuntime>(vec![5, 2, 0], vec![5, 1, 0], vec![0, 1, 0], 3);
+        assert_eq!(line, 3);
+    }
+
+    #[test]
+    fn a_box_of_one_dimension_has_one_line() {
+        assert_eq!(
+            box_line::harness::<TestRuntime>(vec![3], vec![4], vec![0], 1),
+            0
+        );
+    }
+
+    /// A word of one field holds one value, which fills it whole.
+    #[test]
+    fn a_word_of_one_field_holds_one_value() {
+        let place = word_field::harness::<TestRuntime>(6, 1);
+        assert_eq!(place, WordField { word: 6, field: 0 });
     }
 }

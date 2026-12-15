@@ -1,16 +1,29 @@
 //! The tensor-core encoding of a plane tile ([`CmmaData`]) and its fragment↔memory transports.
 
+use crate::operand::storage::Write;
+use crate::tile::held::Held;
+use crate::tile::kind::memory::base::{Access, Overhang};
+use crate::tile::kind::plane::cells::store_cells;
+use crate::tile::kind::plane::cells::{cell_sink, plane_turns};
+use crate::tile::kind::plane::mma::base::register_acc_size;
 use cubecl::{
     cmma::{self, Matrix, MatrixIdent, MatrixLayout, MmaDefinition},
-    ir::{ElemType, FloatKind, FragmentPositions, Scope},
+    ir::{ElemType, FragmentPositions, Scope, features::CmmaAccumulatorCast},
     prelude::*,
     unexpanded,
 };
 
 use super::mma::widths::NA;
+use crate::ops::matmul::instruction::MmaShape;
 use crate::ops::matmul::leaf::cmma as cmma_leaf;
 use crate::ops::matmul::leaf::laid_fragment_read;
-use crate::*;
+use crate::space::base::Space;
+use crate::space::matrix::MatrixDimensions;
+use crate::tile::base::Tile;
+use crate::tile::cell_scales::{CellScales, HeldCell};
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::plane::cells::CellLines;
+use crate::tile::kind::raw::{Raw, SharedSlice};
 
 /// A tensor-core fragment plus the comptime config its load/store paths dispatch on.
 /// `Clone` duplicates the handle, not the fragment.
@@ -33,14 +46,13 @@ pub struct CmmaData {
 
 #[cube]
 impl CmmaData {
-    /// Allocate an uninitialized fragment. `m`/`n`/`k` are the whole MMA tile, whatever the role.
+    /// Allocate an uninitialized fragment. `shape` is the whole MMA tile's, whatever the role.
     pub fn alloc<T: Numeric>(
         #[comptime] ident: MatrixIdent,
-        #[comptime] m: usize,
-        #[comptime] n: usize,
-        #[comptime] k: usize,
+        #[comptime] shape: MmaShape,
         #[comptime] layout: MatrixLayout,
     ) -> CmmaData {
+        let MmaShape { m, n, k } = shape;
         let matrix = unsafe { Matrix::<T>::uninitialized(ident, m, n, k, layout) };
         CmmaData {
             fragment: unsafe { matrix.downcast_unchecked::<Held>() },
@@ -229,10 +241,8 @@ impl CmmaData {
             for e in 0..width {
                 value.insert(e, Out::cast_from(scratch[line * width + e]));
             }
-            sink.write(
-                ((line / lines_per_row) as u32, (line % lines_per_row) as u32),
-                value,
-            );
+            let at = scratch_line(line, lines_per_row);
+            sink.write((at.row, at.in_row), value);
         }
     }
 
@@ -477,52 +487,120 @@ pub fn casts_in_place<T: Numeric, Out: Numeric>(
                 .device_properties
                 .as_ref()
                 .is_none_or(|properties| {
-                    cmma_cast_layout_is_compatible(&properties.identity.fingerprint, from, to)
-                        && properties.features.matmul.cmma.iter().any(|offered| {
-                            offered.cd_type == to
-                                && offered.m as usize == m
-                                && offered.n as usize == n
-                        })
+                    cmma_cast_layout_is_compatible(
+                        properties.features.matmul.cmma_accumulator_cast,
+                        from,
+                        to,
+                    ) && properties.features.matmul.cmma.iter().any(|offered| {
+                        offered.cd_type == to && offered.m as usize == m && offered.n as usize == n
+                    })
                 })
     })
 }
 
-/// Volta uses different register layouts for f32 and f16 accumulator fragments, so cross-type
-/// casts must bounce through shared memory.
-fn cmma_cast_layout_is_compatible(fingerprint: &str, from: ElemType, to: ElemType) -> bool {
-    let f32 = ElemType::Float(FloatKind::F32);
-    let f16 = ElemType::Float(FloatKind::F16);
-    !(fingerprint == "ptx_sm70" && ((from == f32 && to == f16) || (from == f16 && to == f32)))
+/// Whether `cmma::cast` can convert an accumulator fragment from `from` to `to` in place: always
+/// for the same element, otherwise only where the device's CMMA accumulators share one register
+/// layout across element types.
+fn cmma_cast_layout_is_compatible(cast: CmmaAccumulatorCast, from: ElemType, to: ElemType) -> bool {
+    from == to || cast == CmmaAccumulatorCast::InPlace
+}
+
+/// Where one line of a fragment's spilled cells lies in the fragment.
+#[derive(CubeType, CubeLaunch, CubeHarness, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScratchLine {
+    /// The fragment's row that holds the line.
+    pub row: u32,
+    /// Which line of that row it is.
+    pub in_row: u32,
+}
+
+/// Where line `line` of a fragment's spilled cells lies, `lines_per_row` lines a row.
+#[cube(harness)]
+fn scratch_line(line: usize, #[comptime] lines_per_row: usize) -> ScratchLine {
+    ScratchLine {
+        row: (line / lines_per_row) as u32,
+        in_row: (line % lines_per_row) as u32,
+    }
+}
+
+#[cfg(test)]
+mod scratch_line_tests {
+    use super::*;
+
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
+
+    /// The first line of a row starts it.
+    #[test]
+    fn a_rows_first_line_starts_it() {
+        let at = scratch_line::harness::<TestRuntime>(8, 4);
+        assert_eq!(at, ScratchLine { row: 2, in_row: 0 });
+    }
+
+    /// The last line of a row ends it, one before the next row's first.
+    #[test]
+    fn a_rows_last_line_ends_it() {
+        let at = scratch_line::harness::<TestRuntime>(7, 4);
+        assert_eq!(at, ScratchLine { row: 1, in_row: 3 });
+    }
+
+    /// Rows of one line each are the lines themselves.
+    #[test]
+    fn rows_of_one_line_are_the_lines() {
+        let at = scratch_line::harness::<TestRuntime>(5, 1);
+        assert_eq!(at, ScratchLine { row: 5, in_row: 0 });
+    }
 }
 
 #[cfg(test)]
 mod accumulator_cast_layout_tests {
     use super::*;
+    use cubecl::ir::FloatKind;
 
     #[test]
-    fn volta_bounces_f32_f16_accumulator_casts() {
+    fn distinct_accumulator_layouts_bounce_cross_type_casts() {
         let (f32, f16) = (
             ElemType::Float(FloatKind::F32),
             ElemType::Float(FloatKind::F16),
         );
-        assert!(!cmma_cast_layout_is_compatible("ptx_sm70", f32, f16));
-        assert!(!cmma_cast_layout_is_compatible("ptx_sm70", f16, f32));
+        assert!(!cmma_cast_layout_is_compatible(
+            CmmaAccumulatorCast::DistinctLayouts,
+            f32,
+            f16
+        ));
+        assert!(!cmma_cast_layout_is_compatible(
+            CmmaAccumulatorCast::DistinctLayouts,
+            f16,
+            f32
+        ));
     }
 
     #[test]
-    fn later_architectures_keep_the_in_place_cast_path() {
+    fn shared_accumulator_layout_keeps_the_in_place_cast_path() {
         let (f32, f16) = (
             ElemType::Float(FloatKind::F32),
             ElemType::Float(FloatKind::F16),
         );
-        assert!(cmma_cast_layout_is_compatible("ptx_sm75", f32, f16));
-        assert!(cmma_cast_layout_is_compatible("ptx_sm80", f32, f16));
+        assert!(cmma_cast_layout_is_compatible(
+            CmmaAccumulatorCast::InPlace,
+            f32,
+            f16
+        ));
+        assert!(cmma_cast_layout_is_compatible(
+            CmmaAccumulatorCast::InPlace,
+            f16,
+            f32
+        ));
     }
 
     #[test]
-    fn same_type_cast_does_not_depend_on_architecture() {
+    fn same_type_cast_does_not_depend_on_layout_mode() {
         let f16 = ElemType::Float(FloatKind::F16);
-        assert!(cmma_cast_layout_is_compatible("ptx_sm70", f16, f16));
+        assert!(cmma_cast_layout_is_compatible(
+            CmmaAccumulatorCast::DistinctLayouts,
+            f16,
+            f16
+        ));
     }
 }
 
@@ -577,6 +655,10 @@ impl FragmentDrain {
 #[cfg(test)]
 mod fragment_drain_tests {
     use super::*;
+    use crate::operand::copy_engine::CopyEngine;
+    use crate::operand::storage::{Schedule, Storage, Write};
+    use crate::space::partition::level::Level;
+    use crate::tile::kind::memory::base::{Access, Overhang, WindowStorage};
 
     fn access(write: Write, overhang: Overhang) -> Access {
         Access {
@@ -585,7 +667,7 @@ mod fragment_drain_tests {
             write,
             copy: Level::copied_by_cube(0),
             storage: WindowStorage::Stored(Storage::Strided),
-            delivery: Delivery::SyncPerUnit,
+            delivery: CopyEngine::Units,
         }
     }
 
@@ -683,9 +765,7 @@ mod held_fragment_tests {
     fn fragment_stored_at<H: Numeric, N: Numeric>() {
         let data = CmmaData::alloc::<H>(
             MatrixIdent::Accumulator,
-            16usize,
-            16usize,
-            16usize,
+            comptime!(MmaShape::new(16, 16, 16)),
             MatrixLayout::Undefined,
         );
         let scratch = Shared::<[N]>::new_slice(256usize);

@@ -4,9 +4,10 @@ use core::marker::PhantomData;
 
 use cubecl::prelude::*;
 
-use crate::algebra::indexed::{nan_lanes, ordered_only, step_cursor, wins};
-use crate::space::UnitShare;
-use crate::{Carrier, Indexed, Monoid};
+use super::carrier::Carrier;
+use super::indexed::{Indexed, nan_lanes, ordered_only, step_cursor, wins};
+use super::monoid::Monoid;
+use super::unit_share::UnitShare;
 
 /// The most steps a `K`-by-`K` walk of a [`TopK`] is unrolled to, up to `k = 64`: within it the
 /// list stays in registers. Past it, as for the `k = 300` of an object-detection head, the walks
@@ -31,7 +32,9 @@ pub const TOP_K_UNROLL_BUDGET: usize = 4096;
 #[derive(CubeType, CubeTypeMut, Clone, Copy)]
 #[expand(derive(Clone, Copy))]
 pub struct TopK<E: Numeric, N: Size, K: Size> {
+    /// The kept values, best first, read by their slot.
     values: Array<Vector<E, N>>,
+    /// The index each kept value was read at, read by the value's slot.
     indices: Array<Vector<u32, N>>,
     #[cube(comptime)]
     k: PhantomData<K>,

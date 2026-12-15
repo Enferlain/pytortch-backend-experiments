@@ -1,7 +1,9 @@
 use super::storage::gpu::{GpuResource, GpuStorage};
 use crate::compute::driver::Cuda;
 use crate::compute::modules::CudaCompiledKernel;
-use crate::compute::{Captures, Command, Window, context::CudaContext, stream::CudaStreamBackend};
+use crate::compute::{
+    Captures, Command, Window, context::CudaContext, stream::CudaEventStreamSyncer,
+};
 use cubecl_common::device::Device;
 use cubecl_common::{bytes::Bytes, profile::ProfileDuration};
 use cubecl_core::server::{DeviceCaptures, ServerStorage, StreamAllocator};
@@ -33,59 +35,17 @@ use cubecl_server::{
     logging::ServerLogger,
     memory_management::{ManagedMemoryHandle, MemoryAllocationMode, StreamMemoryReport},
     server::Server,
-    storage::{HostRange, ManagedResource},
-    stream::{
-        ExecuteScope, FailureStore, MultiStream, ScopedOutcome, StreamCapture, WriteScoped,
-        failed_writing,
-    },
+    storage::{HostImport, ManagedResource},
+    stream::{ExecuteScope, MultiStream, ScopedOutcome, ScopedWriter, StreamCapture},
 };
 use cudarc::driver::sys::{
     CUstream, CUtensorMap, CUtensorMapDataType, CUtensorMapFloatOOBfill, CUtensorMapInterleave,
     CUtensorMapL2promotion, CUtensorMapSwizzle, cuTensorMapEncodeIm2col, cuTensorMapEncodeTiled,
 };
-use std::collections::{HashMap, HashSet};
+use cubecl_server::info_memory::StagedInfo;
+use cubecl_server::server::IoError;
+use std::collections::HashMap;
 use std::{ffi::c_void, sync::Arc};
-
-/// Stage `words` into a device buffer, reusing a cached one when a launch has
-/// already staged these exact info words. The info is read-only metadata (no
-/// tensor pointers), so sharing it across launches — even of different kernels
-/// — is sound, and it means a stable-shape decode allocates and copies no info
-/// inside a capture window (all launches hit warm buffers, so the captured
-/// graph gains no memcpy nodes for them).
-///
-/// The cache's policy makes every decision (see
-/// [`MetadataInfoCache`](cubecl_server::metadata_cache::MetadataInfoCache)),
-/// and the capture lifecycle drives its mode so that during capture every
-/// buffer is cached and none is evicted. We ask the policy first and only touch
-/// the cache when it says to — otherwise we just build the buffer, never
-/// cloning a key we wouldn't keep. The buffer's bytes always equal the key
-/// bytes, so a hit is byte-identical to what the miss path would have built.
-fn info_buffer(command: &mut Command<'_>, words: &[u64]) -> Result<Handle, ServerError> {
-    let size = core::mem::size_of_val(words);
-    // A stream its owner is capturing: the buffer is written by a node of the
-    // owner's graph, so it holds the words only once that graph runs, and the
-    // graph needs it for its own life. Neither fits a cache entry.
-    if command.stream().words.is_some() && owner_capturing(command.stream().sys)? {
-        return create_info(command, words);
-    }
-    let cache_mode = command.stream().capturing.cache_mode();
-    command.stream().info_cache.mode(cache_mode);
-
-    if !command.stream().info_cache.should_cache(size) {
-        return create_info(command, words);
-    }
-    // Look up by the borrowed words — a hit clones nothing. On a miss we build
-    // the buffer and clone the words into the cache as the key.
-    if let Some(handle) = command.stream().info_cache.get(words) {
-        return Ok(handle);
-    }
-    let handle = create_info(command, words)?;
-    command
-        .stream()
-        .info_cache
-        .insert(words.to_vec(), handle.clone());
-    Ok(handle)
-}
 
 /// Whether `stream`, one a caller owns, is being captured by its owner.
 fn owner_capturing(stream: cudarc::driver::sys::CUstream) -> Result<bool, ServerError> {
@@ -98,23 +58,64 @@ fn owner_capturing(stream: cudarc::driver::sys::CUstream) -> Result<bool, Server
     Ok(status != Status::CU_STREAM_CAPTURE_STATUS_NONE)
 }
 
-/// A device buffer holding `words`: staged through pinned host memory, or, on
-/// a stream a caller owns (which its owner may be capturing), written by a
-/// kernel that carries them (see `compute/words.rs`).
-fn create_info(command: &mut Command<'_>, words: &[u64]) -> Result<Handle, ServerError> {
+/// Stages `words` into device info memory for a launch:
+/// - On regular CubeCL streams, delegates directly to `Command::info_resource` (dedicated
+///   per-stream `InfoMemory` uploaded via staged HtoD).
+/// - On caller-owned bound streams (`stream.words.is_some()`), avoids host-pinned staging pools
+///   by writing misses with `WordWriter`; while the caller's stream is capturing a CUDA graph,
+///   bypasses `InfoMemory` caching and allocates a fresh graph-owned device buffer populated by
+///   the `WordWriter` kernel node.
+fn stage_info_resource(
+    command: &mut Command<'_>,
+    words: Vec<u64>,
+) -> Result<(Option<Handle>, GpuResource), ServerError> {
     if command.stream().words.is_none() {
-        return Ok(command.create_metadata(bytemuck::cast_slice(words))?);
+        return Ok((None, command.info_resource(words)?));
     }
-    let handle = command.empty(core::mem::size_of_val(words) as u64)?;
-    let dst = command.resource(handle.clone().binding())?.ptr;
+    if owner_capturing(command.stream().sys)? {
+        let handle = command.empty(core::mem::size_of_val(words.as_slice()) as u64)?;
+        let resource = command.resource(handle.clone().binding())?;
+        let dst = resource.ptr;
+        let stream = command.stream();
+        let sys = stream.sys;
+        stream
+            .words
+            .as_mut()
+            .expect("checked above")
+            .write(sys, dst, &words)?;
+        return Ok((Some(handle), resource));
+    }
     let stream = command.stream();
+    let mode = stream.capturing.cache_mode();
+    let update = stream.capturing.page_update();
+    let staged = match stream.info_memory.stage(&words, mode, update) {
+        Ok(staged) => staged,
+        Err(err @ IoError::PageUpdateForbidden { .. }) => {
+            stream.capturing.fail(err.clone().into());
+            return Err(err.into());
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let (slot, keep) = match staged {
+        StagedInfo::Hit(slot) => return Ok((None, stream.info_memory.resolve(slot))),
+        StagedInfo::Miss { slot, keep } => (slot, keep),
+    };
+    let resource = stream.info_memory.resolve(slot);
     let sys = stream.sys;
-    stream
+    if let Err(err) = stream
         .words
         .as_mut()
         .expect("checked above")
-        .write(sys, dst, words)?;
-    Ok(handle)
+        .write(sys, resource.ptr, &words)
+    {
+        stream.info_memory.release(slot);
+        return Err(err);
+    }
+    match keep {
+        true => stream.info_memory.keep(words, slot),
+        false => stream.info_memory.release(slot),
+    }
+    Ok((None, resource))
 }
 
 /// Immutable CUDA executable stored inside a backend [`PreparedKernel`].
@@ -130,16 +131,11 @@ struct CudaPrepared {
 // access via `DeviceHandle`.
 unsafe impl Send for CudaPrepared {}
 unsafe impl Sync for CudaPrepared {}
-
 #[derive(Debug)]
 pub struct CudaServer {
     ctx: CudaContext,
     device_id: DeviceId,
-    /// The devices whose memory kernels here can address: peer access is
-    /// enabled once per pair, the first time a kernel binds that device's
-    /// memory.
-    peers: HashSet<DeviceId>,
-    streams: MultiStream<CudaStreamBackend>,
+    streams: MultiStream<CudaEventStreamSyncer>,
     utilities: Arc<ServerUtilities>,
     /// The groups this device has joined — see [`Collectives`].
     collectives: Collectives<Cuda, crate::compute::events::Cuda>,
@@ -153,6 +149,24 @@ pub struct CudaServer {
     bound_streams: HashMap<u64, StreamId>,
 }
 
+impl Drop for CudaServer {
+    /// Waits for the device, cleans every stream and destroys every graph. Needed before dropping
+    /// the context.
+    fn drop(&mut self) {
+        // Every command makes the context current, and panics when it cannot.
+        if self.ctx.unsafe_set_current().is_err() {
+            return;
+        }
+        let _ = cudarc::driver::result::ctx::synchronize();
+        for stream_id in self.stream_ids() {
+            if let Ok(mut command) = self.command_no_inputs(stream_id) {
+                let _ = command.memory_cleanup();
+            }
+        }
+        self.graphs.clear();
+    }
+}
+
 // SAFETY: `CudaServer` is only accessed from one thread at a time via the `DeviceHandle`,
 // which serializes all server access. The CUDA context, streams, and NCCL communicators
 // it manages are never shared across threads without synchronization.
@@ -160,7 +174,7 @@ unsafe impl Send for CudaServer {}
 
 impl Server for CudaServer {
     fn logger(&self) -> Arc<ServerLogger> {
-        self.streams.logger.clone()
+        self.streams.logger().clone()
     }
 
     fn staging(&mut self, sizes: &[usize], stream_id: StreamId) -> Result<Vec<Bytes>, ServerError> {
@@ -198,7 +212,7 @@ impl Server for CudaServer {
 
     fn import_host_memory(
         &mut self,
-        host: HostRange,
+        host: HostImport,
         stream_id: StreamId,
     ) -> Result<Handle, ServerError> {
         Ok(self
@@ -295,7 +309,7 @@ impl Server for CudaServer {
         };
         let compiled = self
             .ctx
-            .load_kernel(&*kernel, &id, &self.streams.logger)
+            .load_kernel(&*kernel, &id, self.streams.logger())
             .map_err(ServerError::Launch)?;
         Ok(PreparedKernel::backend(
             self.device_id,
@@ -351,7 +365,7 @@ impl Server for CudaServer {
             let mut written = self.write_set();
             written.extend(bindings.buffers_written(None).cloned());
             PeerLaunch::new(&bindings, None).failed(&err);
-            failed_writing(self, stream_id, written, err);
+            self.fail_writing(stream_id, written, err);
         } else {
             self.profile_failure(&err);
         }
@@ -366,7 +380,7 @@ impl Server for CudaServer {
     }
 
     fn compile_queued(&mut self) {
-        self.ctx.compile_queued(&self.streams.logger);
+        self.ctx.compile_queued(self.streams.logger());
     }
 
     fn bind_stream_with(
@@ -503,7 +517,7 @@ impl Server for CudaServer {
         ExecuteScope::over(self, stream_id, written)
             .execute(|server| {
                 let mut streams = server.streams.resolve(stream_id, [].into_iter())?;
-                server.graphs.replay(graph, streams.current())
+                server.graphs.replay(graph, streams.current_mut())
             })
             .into_result()
     }
@@ -524,7 +538,7 @@ impl Server for CudaServer {
         // returns at enqueue time, so one may still be running against it. A
         // failed wait means no replay is still running, so destroying is safe.
         let synced = cubecl_environment::future::block_on(self.sync(Vec::new(), stream_id));
-        let stream = self.streams.try_stream_mut(&stream_id);
+        let stream = self.streams.get_mut(&stream_id);
         self.graphs.destroy(graph, stream);
         if let Err(err) = synced {
             // Claimed rather than reported at large: work on this stream that
@@ -536,7 +550,7 @@ impl Server for CudaServer {
             // and goes unclaimed. That is deliberate: whatever else was
             // enqueued reports through its own read, and widening this to the
             // stream is exactly the contamination the claim exists to avoid.
-            failed_writing(self, stream_id, written, err);
+            self.fail_writing(stream_id, written, err);
         }
     }
 
@@ -600,7 +614,7 @@ impl Server for CudaServer {
 
     fn memory_report(&mut self, stream_id: StreamId) -> Option<StreamMemoryReport> {
         // A stream that cannot be created has no memory to report.
-        self.streams.try_stream_mut(&stream_id)?;
+        self.streams.get_mut(&stream_id)?;
         // The stream exists, so resolving it creates nothing and cannot fail.
         self.command_no_inputs(stream_id)
             .ok()
@@ -614,6 +628,13 @@ impl Server for CudaServer {
     fn memory_cleanup(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
         let mut command = self.command_no_inputs(stream_id)?;
         command.memory_cleanup()
+    }
+
+    fn memory_available(&mut self, _stream_id: StreamId) -> Option<u64> {
+        self.unsafe_set_current();
+        cudarc::driver::result::mem_get_info()
+            .ok()
+            .map(|(free, _)| free as u64)
     }
 
     fn allocation_mode(&mut self, mode: MemoryAllocationMode, stream_id: StreamId) {
@@ -745,7 +766,7 @@ impl ServerCommunication for CudaServer {
             return;
         };
         match error {
-            Some(error) => failed_writing(self, stream, written, error),
+            Some(error) => self.fail_writing(stream, written, error),
             None => self.streams.written(written.iter()),
         }
     }
@@ -761,15 +782,13 @@ fn cuda_device(device_id: DeviceId) -> Result<cudarc::driver::sys::CUdevice, Ser
 }
 
 impl CudaServer {
-    /// Let kernels on this device address the memory of `peer`, once.
+    /// Let kernels on this device address the memory of `peer`.
     ///
     /// Unified addressing maps every allocation of the peer, present and
     /// future, into this context, so the address the peer resolved is the one
-    /// a kernel here dereferences.
+    /// a kernel here dereferences. Asked at every launch that binds the peer's
+    /// memory, never remembered: a released peer comes back with a new context.
     fn enable_peer(&mut self, peer: DeviceId) -> Result<(), ServerError> {
-        if self.peers.contains(&peer) {
-            return Ok(());
-        }
         let device = cuda_device(peer)?;
         // Access is granted to the current context, so this device's is made
         // current first rather than trusting whatever the thread last set.
@@ -803,7 +822,6 @@ impl CudaServer {
                 backtrace: BackTrace::capture(),
             })?;
         }
-        self.peers.insert(peer);
         Ok(())
     }
 }
@@ -826,7 +844,7 @@ impl CollectiveServer for CudaServer {
         &mut self.ctx.profiler
     }
 
-    fn streams(&mut self) -> &mut MultiStream<CudaStreamBackend> {
+    fn streams(&mut self) -> &mut MultiStream<CudaEventStreamSyncer> {
         &mut self.streams
     }
 
@@ -878,8 +896,8 @@ impl CollectiveServer for CudaServer {
     }
 }
 
-impl WriteScoped for CudaServer {
-    type Streams = MultiStream<CudaStreamBackend>;
+impl ScopedWriter for CudaServer {
+    type Streams = MultiStream<CudaEventStreamSyncer>;
 
     fn write_streams(&mut self) -> &mut Self::Streams {
         &mut self.streams
@@ -889,9 +907,9 @@ impl WriteScoped for CudaServer {
         self.profile_failure(error);
     }
 
-    fn capturing(&mut self, stream: StreamId) -> Option<&mut StreamCapture> {
+    fn capturing_mut(&mut self, stream: StreamId) -> Option<&mut StreamCapture> {
         self.streams
-            .try_stream_mut(&stream)
+            .get_mut(&stream)
             .map(|stream| &mut stream.capturing)
     }
 }
@@ -913,17 +931,16 @@ impl CudaServer {
         ctx.unsafe_set_current().unwrap();
 
         Self {
-            ctx,
             device_id,
-            peers: HashSet::new(),
             streams: MultiStream::new(
                 utilities.logger.clone(),
-                CudaStreamBackend::new(
+                CudaEventStreamSyncer::new(
                     mem_props,
                     mem_config,
                     utilities.logger.clone(),
                     stream_priority,
                     captures,
+                    ctx.retained(),
                 ),
                 max_stream_count,
             ),
@@ -931,6 +948,7 @@ impl CudaServer {
             collectives: Collectives::new(device_id),
             graphs: Captures::default(),
             bound_streams: HashMap::new(),
+            ctx,
         }
     }
 
@@ -977,7 +995,7 @@ impl CudaServer {
         stream_id: StreamId,
         launch_mode: LaunchMode,
     ) -> Option<CudaCompiledKernel> {
-        let err = match self.ctx.load_kernel(&*kernel, id, &self.streams.logger) {
+        let err = match self.ctx.load_kernel(&*kernel, id, self.streams.logger()) {
             Ok(loaded) => return Some(loaded),
             Err(err) => err,
         };
@@ -991,7 +1009,7 @@ impl CudaServer {
             written.extend(bindings.buffers_written(None).cloned());
             let err = ServerError::Launch(err);
             PeerLaunch::new(bindings, None).failed(&err);
-            failed_writing(self, stream_id, written, err);
+            self.fail_writing(stream_id, written, err);
         } else {
             self.profile_failure(&ServerError::Launch(err));
         }
@@ -1020,7 +1038,7 @@ impl CudaServer {
     ) -> Result<cudarc::driver::sys::CUstream, ServerError> {
         self.unsafe_set_current();
         let mut streams = self.streams.resolve(stream_id, [].into_iter())?;
-        let stream = streams.current();
+        let stream = streams.current_mut();
 
         if stream.capturing.is_recording() {
             return Err(ServerError::graph_state(format!(
@@ -1032,10 +1050,10 @@ impl CudaServer {
         Ok(stream.sys)
     }
 
-    /// Mark every open profile invalid: a failure inside a profiling window
-    /// invalidates the measurement, and this is what keeps a tuning candidate
-    /// that failed from benchmarking at close to zero and winning the tune. A
-    /// no-op with no profile open.
+    /// Mark the innermost open profile invalid: a failure inside a profiling
+    /// window invalidates the measurement, and this is what keeps a tuning
+    /// candidate that failed from benchmarking at close to zero and winning the
+    /// tune. A no-op with no profile open.
     fn profile_failure(&mut self, error: &ServerError) {
         self.ctx.profiler.failure(error);
     }
@@ -1134,7 +1152,7 @@ impl CudaServer {
                 let mut written = self.write_set();
                 written.extend(bindings.buffers_written(io).cloned());
                 peers.failed(&err);
-                failed_writing(self, stream_id, written, err);
+                self.fail_writing(stream_id, written, err);
                 return;
             }
         };
@@ -1160,7 +1178,7 @@ impl CudaServer {
         // input of this device would: nothing runs on its stale bytes.
         if let Some(error) = peers.input_failure() {
             peers.failed(&error);
-            failed_writing(self, stream_id, written, error);
+            self.fail_writing(stream_id, written, error);
             return;
         }
         let outcome = ExecuteScope::launching(
@@ -1192,12 +1210,12 @@ impl CudaServer {
         // leaves the outputs carrying why.
         bindings.check_arguments()?;
         let address_type = kernel_id.address_type();
-        let grid_constants = self
+        let info_by_value = self
             .ctx
             .compilation_options()
             .cpp
             .supports_features
-            .grid_constants;
+            .info_by_value;
         for peer in bindings.peers() {
             self.enable_peer(peer.binding().service.device)?;
         }
@@ -1210,25 +1228,31 @@ impl CudaServer {
 
         let mut command = self.command(stream_id, bindings.buffers())?;
 
-        let (info_const, info_binding) = if grid_constants {
+        let (info_const, _info_handle, info_binding) = if info_by_value {
             let info = &bindings.info;
 
             let mut handle = Option::None;
+            let mut resource = Option::None;
             if info.dynamic_metadata_offset < info.data.len() {
                 // Only the dynamic tail (shape/stride arrays) becomes a device
                 // buffer on this path; scalars and static metadata ride in the
                 // kernel's parameter block via `info_const` below.
                 let dyn_meta = &info.data[info.dynamic_metadata_offset..];
-                handle = Some(info_buffer(&mut command, dyn_meta)?);
+                let (h, r) = stage_info_resource(&mut command, dyn_meta.to_vec())?;
+                handle = h;
+                resource = Some(r);
             }
 
-            (Some(info.data.as_ptr() as *mut c_void), handle)
+            (Some(info.data.as_ptr() as *mut c_void), handle, resource)
         } else {
             let mut handle = Option::None;
+            let mut resource = Option::None;
             if !bindings.info.data.is_empty() {
-                handle = Some(info_buffer(&mut command, &bindings.info.data)?);
+                let (h, r) = stage_info_resource(&mut command, bindings.info.data.clone())?;
+                handle = h;
+                resource = Some(r);
             }
-            (None, handle)
+            (None, handle, resource)
         };
 
         let mut resources = SmallVec::<[_; 5]>::with_capacity(bindings.resources.len());
@@ -1237,9 +1261,6 @@ impl CudaServer {
         // refine this to minimize allocations.
         let mut tensor_maps = Vec::new();
 
-        // Resolving is also where a discarded launch's deferred allocations get their
-        // device backing, so this can fail on a device the measured plan does
-        // not fit — reported, not panicked.
         for resource in bindings.resources.into_iter() {
             match resource {
                 KernelResource::Buffer(binding) => {
@@ -1262,8 +1283,8 @@ impl CudaServer {
             }
         }
 
-        if let Some(binding) = info_binding {
-            resources.push(command.resource(binding.binding())?.binding);
+        if let Some(info) = info_binding {
+            resources.push(info.binding);
         }
         resources.extend(info_const);
         if launch_mode == LaunchMode::Resolve {
