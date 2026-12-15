@@ -21,9 +21,9 @@
 
 ## 4. Dual-GPU Timing Qualification, Coverage Inventory & Full Gates
 
-- [ ] 4.1 Benchmark representative 4M-element `int32`, `int16`, `int8`, and `uint8` pointwise kernels (and `frexp` direct `int32` output) against Inductor+Triton on RTX 3080 (primary) and confirm on RTX 3090 with warm clocks, recording results in `cubecl_torch/testing/results/coverage-families/narrow-integer-storage.{md,json}`; resolve any measurable gap in scope or file a bead with profiler/SASS evidence (specifically evaluating whether `int8`/`uint8` `width = 8` meets Triton's bandwidth floor).
-- [ ] 4.2 Update `cubecl_torch/testing/coverage_inventory.py` and regenerate `cubecl_torch/testing/coverage_inventory.md` (`int8/int16/int32/uint8 storage` -> `implemented` with declared domain; update `frexp` note), and verify `pytest -q cubecl_torch/testing/test_coverage_inventory.py` passes.
-- [ ] 4.3 Run full repository quality gates: `ruff format --check`, `ruff check`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, full `pytest -q -n 4 cubecl_torch/testing`, and 336-case `manifest_check` (reviewing any expected diffs before re-recording), plus clean temporary scratch/cache directories.
+- [x] 4.1 Benchmark representative 4M-element `int32`, `int16`, `int8`, and `uint8` pointwise kernels (and `frexp` direct `int32` output) against Inductor+Triton on RTX 3080 (primary) and confirm on RTX 3090 with warm clocks, recording results in `cubecl_torch/testing/results/coverage-families/narrow-integer-storage.{md,json}`; resolve any measurable gap in scope or file a bead with profiler/SASS evidence (specifically evaluating whether `int8`/`uint8` `width = 8` meets Triton's bandwidth floor).
+- [x] 4.2 Update `cubecl_torch/testing/coverage_inventory.py` and regenerate `cubecl_torch/testing/coverage_inventory.md` (`int8/int16/int32/uint8 storage` -> `implemented` with declared domain; update `frexp` note), and verify `pytest -q cubecl_torch/testing/test_coverage_inventory.py` passes.
+- [x] 4.3 Run full repository quality gates: `ruff format --check`, `ruff check`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, full `pytest -q -n 4 cubecl_torch/testing`, and 336-case `manifest_check` (reviewing any expected diffs before re-recording), plus clean temporary scratch/cache directories.
 
 ## Workflow follow-up
 

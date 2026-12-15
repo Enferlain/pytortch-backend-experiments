@@ -30,7 +30,7 @@ Statuses:
 | `reduce-other` | any, prod and xor_sum reductions. any covers GradScaler/isfinite checks. | `reduce`, `int` | 4x9.9 | 0 | 0 | 3 |
 | `reduce-softmax` | Online softmax reductions. Inductor's fused max+sum softmax lowering. | `reduce`, `reduce-extrema`, `transcendental` | 4x9.10 | 0 | 0 | 3 |
 | `index` | Index-expression and reduction-shape completeness. Max/Min and Abs in layouts and indices, provable divisor positivity, float constants in index math, multi-dim reductions. | - | 4z8.18, 4z8.8, 4z8.7, 4z8.22, 4z8.26 | 0 | 0 | 4 |
-| `dtypes` | Storage dtypes beyond float32/16/bf16, bool and int64. float64, fp8, int8/16/32, uint8 storage. | `int`, `policy` | 4x9.11 | 0 | 0 | 3 |
+| `dtypes` | Storage dtypes beyond float32/16/bf16, bool and int64. float64, fp8, int8/16/32, uint8 storage. | `int`, `policy` | 4x9.11 | 1 | 0 | 2 |
 | `effects` | Mutation, in-place buffers and scatter. User-visible mutation, Inductor buffer reuse, masked scatter, determinism. | - | 4z8.9, fm5, 4x9.12 | 0 | 0 | 4 |
 | `scan` | Scan, sort and bucketize kernels. New kernel shapes with their own combine semantics. | `reduce`, `int` | 4x9.13 | 0 | 0 | 7 |
 | `templates` | Matmul/convolution templates with fused epilogues. The CubeK path; needs the artifact contract extended. | `reduce` | 4x9.14 | 0 | 0 | 3 |
@@ -115,7 +115,7 @@ Statuses:
 | `remainder` | `extrema` | implemented | floats as eager: exact fmod plus the divisor when the signs differ (Triton's frem remainder is inexact for large quotients and loses -0.0); integers: the divisor's sign, as eager |
 | `mod` | `extrema` | implemented | float32/16/bf16: exact fmod; integers: C remainder, zero divisor unspecified |
 | `nextafter` | `extrema` | implemented | as eager: steps in the operands' own format (float16/bf16 in 16 bits), subnormals kept, where Triton steps in float32 and flushes |
-| `frexp` | `extrema` | implemented | float32/16/bf16 as eager (musl frexpf), subnormals and -0.0 included where Triton is wrong; an int32 exponent output waits for int32 storage (4x9.11) |
+| `frexp` | `extrema` | implemented | float32/16/bf16 as eager (musl frexpf), subnormals and -0.0 included where Triton is wrong; directly stores (mantissa, exponent_int32) in one multi-output kernel (4x9.11.1) |
 | `ldexp` | `extrema` | implemented | float x, integer n wrapped to int32: musl scalbnf, one rounding, subnormals as eager where Triton is wrong; a float n lowers through pow/exp2 (4x9.3) |
 | `bitwise_and` | `int` | implemented | bool and int8/16/32/64/uint8 operands; xor on bool is != |
 | `bitwise_or` | `int` | implemented | bool and int8/16/32/64/uint8 operands; xor on bool is != |
@@ -244,7 +244,7 @@ Statuses:
 | `int64 storage` | `core` | implemented | load/store; values feed index arithmetic only |
 | `float64 storage` | `dtypes` | missing | float64 runtime scalar values exist |
 | `fp8 storage (e4m3fn, e5m2)` | `dtypes` | missing |  |
-| `int8/int16/int32/uint8 storage` | `dtypes` | missing |  |
+| `int8/int16/int32/uint8 storage` | `dtypes` | implemented | pointwise scalar/vector (<=16B, catalog widths 2/4/8), frexp int32 output, public int32 indexing + internal narrow-int widening, direct non-indirect reduction/CubeK buffers (4x9.11.1); uint16/32/64 rejected |
 | `complex dtypes` | `n/a` | n/a | Inductor falls back to ATen |
 | `complex graph inputs feeding ATen fallbacks` | `core` | implemented | admitted at backend selection for ATen fallbacks (RoPE tables); generated SchedulerNodes touching complex storage remain rejected at pre-fusion (4z8.24) |
 | `rank 0..25 tensors` | `core` | implemented | MAX_RANK sanity bound |

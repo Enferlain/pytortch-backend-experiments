@@ -525,7 +525,7 @@ OPS = {
         "extrema",
         "implemented",
         (
-            "float32/16/bf16 as eager (musl frexpf), subnormals and -0.0 included where Triton is wrong; an int32 exponent output waits for int32 storage (4x9.11)"
+            "float32/16/bf16 as eager (musl frexpf), subnormals and -0.0 included where Triton is wrong; directly stores (mantissa, exponent_int32) in one multi-output kernel (4x9.11.1)"
         ),
     ),
     "ldexp": (
@@ -875,7 +875,11 @@ SURFACES = {
     ),
     "float64 storage": ("dtypes", "missing", "float64 runtime scalar values exist"),
     "fp8 storage (e4m3fn, e5m2)": ("dtypes", "missing", ""),
-    "int8/int16/int32/uint8 storage": ("dtypes", "missing", ""),
+    "int8/int16/int32/uint8 storage": (
+        "dtypes",
+        "implemented",
+        "pointwise scalar/vector (<=16B, catalog widths 2/4/8), frexp int32 output, public int32 indexing + internal narrow-int widening, direct non-indirect reduction/CubeK buffers (4x9.11.1); uint16/32/64 rejected",
+    ),
     "complex dtypes": ("n/a", "n/a", "Inductor falls back to ATen"),
     "complex graph inputs feeding ATen fallbacks": (
         "core",

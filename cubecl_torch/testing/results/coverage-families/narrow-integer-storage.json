@@ -1,0 +1,534 @@
+{
+  "change": "narrow-integer-storage",
+  "bead": "4x9.11.1",
+  "elements": 4194304,
+  "rounds": 3,
+  "rtx_3080": {
+    "captures": [
+      {
+        "backend": "cubecl",
+        "device": "NVIDIA GeForce RTX 3080",
+        "us": {
+          "int32_add_mul": 74.70522999999989,
+          "int16_add_mul": 38.243159999999925,
+          "int8_add_mul": 20.156289999999952,
+          "uint8_add": 19.965880000000194,
+          "uint8_dequant_f16": 20.23657000000007,
+          "f32_to_int8": 31.656079999999992,
+          "frexp_f32_direct": 75.3248900000001,
+          "int8_sum_rows": 10.176790000000091
+        },
+        "round": 0,
+        "clocks_before": [
+          "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 210 MHz, 405 MHz, 19 %, Enabled",
+          "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 210 MHz, 405 MHz, 0 %, Disabled"
+        ],
+        "clocks_after": [
+          "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 210 MHz, 405 MHz, 0 %, Enabled",
+          "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 390 MHz, 5001 MHz, 0 %, Disabled"
+        ]
+      },
+      {
+        "backend": "triton",
+        "device": "NVIDIA GeForce RTX 3080",
+        "us": {
+          "int32_add_mul": 74.15460999999989,
+          "int16_add_mul": 38.07360999999991,
+          "int8_add_mul": 19.829369999999944,
+          "uint8_add": 19.87097000000002,
+          "uint8_dequant_f16": 19.902330000000074,
+          "f32_to_int8": 31.59168999999992,
+          "frexp_f32_direct": 75.50131999999981,
+          "int8_sum_rows": 8.600840000000094
+        },
+        "round": 0,
+        "clocks_before": [
+          "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 210 MHz, 405 MHz, 0 %, Enabled",
+          "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 360 MHz, 5001 MHz, 0 %, Disabled"
+        ],
+        "clocks_after": [
+          "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 210 MHz, 405 MHz, 6 %, Enabled",
+          "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 405 MHz, 5001 MHz, 0 %, Disabled"
+        ]
+      },
+      {
+        "backend": "triton",
+        "device": "NVIDIA GeForce RTX 3080",
+        "us": {
+          "int32_add_mul": 74.21591000000004,
+          "int16_add_mul": 38.115219999999965,
+          "int8_add_mul": 19.78770000000004,
+          "uint8_add": 19.84475999999988,
+          "uint8_dequant_f16": 19.91249999999999,
+          "f32_to_int8": 31.621040000000015,
+          "frexp_f32_direct": 75.7871500000001,
+          "int8_sum_rows": 8.351589999999856
+        },
+        "round": 1,
+        "clocks_before": [
+          "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 210 MHz, 405 MHz, 6 %, Enabled",
+          "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 405 MHz, 5001 MHz, 0 %, Disabled"
+        ],
+        "clocks_after": [
+          "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 210 MHz, 405 MHz, 7 %, Enabled",
+          "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 480 MHz, 5001 MHz, 0 %, Disabled"
+        ]
+      },
+      {
+        "backend": "cubecl",
+        "device": "NVIDIA GeForce RTX 3080",
+        "us": {
+          "int32_add_mul": 74.36798999999979,
+          "int16_add_mul": 38.361480000000064,
+          "int8_add_mul": 20.341860000000047,
+          "uint8_add": 20.1196700000002,
+          "uint8_dequant_f16": 20.235030000000098,
+          "f32_to_int8": 31.735069999999922,
+          "frexp_f32_direct": 75.51674999999996,
+          "int8_sum_rows": 10.702409999999965
+        },
+        "round": 1,
+        "clocks_before": [
+          "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 210 MHz, 405 MHz, 16 %, Enabled",
+          "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 480 MHz, 5001 MHz, 0 %, Disabled"
+        ],
+        "clocks_after": [
+          "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 210 MHz, 405 MHz, 5 %, Enabled",
+          "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 1905 MHz, 9251 MHz, 0 %, Disabled"
+        ]
+      },
+      {
+        "backend": "cubecl",
+        "device": "NVIDIA GeForce RTX 3080",
+        "us": {
+          "int32_add_mul": 74.44299000000012,
+          "int16_add_mul": 38.2770799999999,
+          "int8_add_mul": 20.418660000000024,
+          "uint8_add": 20.16259000000015,
+          "uint8_dequant_f16": 20.283350000000006,
+          "f32_to_int8": 31.703440000000004,
+          "frexp_f32_direct": 75.42469999999999,
+          "int8_sum_rows": 10.592170000000019
+        },
+        "round": 2,
+        "clocks_before": [
+          "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 210 MHz, 405 MHz, 6 %, Enabled",
+          "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 1905 MHz, 9501 MHz, 0 %, Disabled"
+        ],
+        "clocks_after": [
+          "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 210 MHz, 405 MHz, 6 %, Enabled",
+          "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 1905 MHz, 9251 MHz, 0 %, Disabled"
+        ]
+      },
+      {
+        "backend": "triton",
+        "device": "NVIDIA GeForce RTX 3080",
+        "us": {
+          "int32_add_mul": 74.21719999999992,
+          "int16_add_mul": 38.1715199999999,
+          "int8_add_mul": 19.769730000000205,
+          "uint8_add": 19.853990000000127,
+          "uint8_dequant_f16": 19.985650000000067,
+          "f32_to_int8": 31.61613000000008,
+          "frexp_f32_direct": 75.74480000000001,
+          "int8_sum_rows": 8.674579999999969
+        },
+        "round": 2,
+        "clocks_before": [
+          "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 210 MHz, 405 MHz, 6 %, Enabled",
+          "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 1905 MHz, 9251 MHz, 0 %, Disabled"
+        ],
+        "clocks_after": [
+          "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 210 MHz, 405 MHz, 14 %, Enabled",
+          "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 390 MHz, 5001 MHz, 0 %, Disabled"
+        ]
+      }
+    ],
+    "summary": {
+      "int32_add_mul": {
+        "cubecl_us": [
+          74.71,
+          74.37,
+          74.44
+        ],
+        "triton_us": [
+          74.15,
+          74.22,
+          74.22
+        ],
+        "cubecl_median": 74.44,
+        "triton_median": 74.22,
+        "slower": false
+      },
+      "int16_add_mul": {
+        "cubecl_us": [
+          38.24,
+          38.36,
+          38.28
+        ],
+        "triton_us": [
+          38.07,
+          38.12,
+          38.17
+        ],
+        "cubecl_median": 38.28,
+        "triton_median": 38.12,
+        "slower": true
+      },
+      "int8_add_mul": {
+        "cubecl_us": [
+          20.16,
+          20.34,
+          20.42
+        ],
+        "triton_us": [
+          19.83,
+          19.79,
+          19.77
+        ],
+        "cubecl_median": 20.34,
+        "triton_median": 19.79,
+        "slower": true
+      },
+      "uint8_add": {
+        "cubecl_us": [
+          19.97,
+          20.12,
+          20.16
+        ],
+        "triton_us": [
+          19.87,
+          19.84,
+          19.85
+        ],
+        "cubecl_median": 20.12,
+        "triton_median": 19.85,
+        "slower": true
+      },
+      "uint8_dequant_f16": {
+        "cubecl_us": [
+          20.24,
+          20.24,
+          20.28
+        ],
+        "triton_us": [
+          19.9,
+          19.91,
+          19.99
+        ],
+        "cubecl_median": 20.24,
+        "triton_median": 19.91,
+        "slower": true
+      },
+      "f32_to_int8": {
+        "cubecl_us": [
+          31.66,
+          31.74,
+          31.7
+        ],
+        "triton_us": [
+          31.59,
+          31.62,
+          31.62
+        ],
+        "cubecl_median": 31.7,
+        "triton_median": 31.62,
+        "slower": true
+      },
+      "frexp_f32_direct": {
+        "cubecl_us": [
+          75.32,
+          75.52,
+          75.42
+        ],
+        "triton_us": [
+          75.5,
+          75.79,
+          75.74
+        ],
+        "cubecl_median": 75.42,
+        "triton_median": 75.74,
+        "slower": false
+      },
+      "int8_sum_rows": {
+        "cubecl_us": [
+          10.18,
+          10.7,
+          10.59
+        ],
+        "triton_us": [
+          8.6,
+          8.35,
+          8.67
+        ],
+        "cubecl_median": 10.59,
+        "triton_median": 8.6,
+        "slower": true
+      }
+    }
+  },
+  "rtx_3090": {
+    "captures": [
+      {
+        "backend": "cubecl",
+        "device": "NVIDIA GeForce RTX 3090",
+        "us": {
+          "int32_add_mul": 62.0141899999998,
+          "int16_add_mul": 32.45446000000013,
+          "int8_add_mul": 15.699179999999965,
+          "uint8_add": 15.540960000000005,
+          "uint8_dequant_f16": 17.061580000000053,
+          "f32_to_int8": 26.38305999999987,
+          "frexp_f32_direct": 63.30555999999991,
+          "int8_sum_rows": 10.208219999999843
+        },
+        "round": 0,
+        "clocks_before": [
+          "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 210 MHz, 405 MHz, 6 %, Enabled",
+          "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 360 MHz, 5001 MHz, 0 %, Disabled"
+        ],
+        "clocks_after": [
+          "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 450 MHz, 5001 MHz, 3 %, Enabled",
+          "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 210 MHz, 405 MHz, 0 %, Disabled"
+        ]
+      },
+      {
+        "backend": "triton",
+        "device": "NVIDIA GeForce RTX 3090",
+        "us": {
+          "int32_add_mul": 61.94778000000004,
+          "int16_add_mul": 32.80656999999991,
+          "int8_add_mul": 15.33292999999996,
+          "uint8_add": 17.813959999999923,
+          "uint8_dequant_f16": 18.35143000000006,
+          "f32_to_int8": 25.924449999999812,
+          "frexp_f32_direct": 63.217390000000066,
+          "int8_sum_rows": 7.866989999999933
+        },
+        "round": 0,
+        "clocks_before": [
+          "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 450 MHz, 5001 MHz, 3 %, Enabled",
+          "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 210 MHz, 405 MHz, 0 %, Disabled"
+        ],
+        "clocks_after": [
+          "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 510 MHz, 5001 MHz, 3 %, Enabled",
+          "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 210 MHz, 405 MHz, 0 %, Disabled"
+        ]
+      },
+      {
+        "backend": "triton",
+        "device": "NVIDIA GeForce RTX 3090",
+        "us": {
+          "int32_add_mul": 61.961439999999996,
+          "int16_add_mul": 32.87546,
+          "int8_add_mul": 15.357650000000062,
+          "uint8_add": 18.39712000000004,
+          "uint8_dequant_f16": 17.994150000000147,
+          "f32_to_int8": 26.135660000000144,
+          "frexp_f32_direct": 62.828780000000016,
+          "int8_sum_rows": 7.345130000000126
+        },
+        "round": 1,
+        "clocks_before": [
+          "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 510 MHz, 5001 MHz, 3 %, Enabled",
+          "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 210 MHz, 405 MHz, 0 %, Disabled"
+        ],
+        "clocks_after": [
+          "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 1905 MHz, 9501 MHz, 0 %, Enabled",
+          "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 210 MHz, 405 MHz, 0 %, Disabled"
+        ]
+      },
+      {
+        "backend": "cubecl",
+        "device": "NVIDIA GeForce RTX 3090",
+        "us": {
+          "int32_add_mul": 61.86813999999997,
+          "int16_add_mul": 32.485550000000075,
+          "int8_add_mul": 15.845169999999872,
+          "uint8_add": 15.653160000000117,
+          "uint8_dequant_f16": 17.539560000000066,
+          "f32_to_int8": 26.29513000000013,
+          "frexp_f32_direct": 63.12060999999994,
+          "int8_sum_rows": 9.650150000000007
+        },
+        "round": 1,
+        "clocks_before": [
+          "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 1905 MHz, 9501 MHz, 2 %, Enabled",
+          "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 210 MHz, 405 MHz, 0 %, Disabled"
+        ],
+        "clocks_after": [
+          "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 1905 MHz, 9501 MHz, 1 %, Enabled",
+          "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 210 MHz, 405 MHz, 0 %, Disabled"
+        ]
+      },
+      {
+        "backend": "cubecl",
+        "device": "NVIDIA GeForce RTX 3090",
+        "us": {
+          "int32_add_mul": 62.07830000000013,
+          "int16_add_mul": 32.25268999999997,
+          "int8_add_mul": 15.771639999999966,
+          "uint8_add": 15.882000000000184,
+          "uint8_dequant_f16": 17.66697000000001,
+          "f32_to_int8": 26.225699999999996,
+          "frexp_f32_direct": 63.34243000000012,
+          "int8_sum_rows": 9.962140000000156
+        },
+        "round": 2,
+        "clocks_before": [
+          "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 1905 MHz, 9751 MHz, 1 %, Enabled",
+          "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 210 MHz, 405 MHz, 0 %, Disabled"
+        ],
+        "clocks_after": [
+          "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 1905 MHz, 9501 MHz, 0 %, Enabled",
+          "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 210 MHz, 405 MHz, 0 %, Disabled"
+        ]
+      },
+      {
+        "backend": "triton",
+        "device": "NVIDIA GeForce RTX 3090",
+        "us": {
+          "int32_add_mul": 61.486809999999984,
+          "int16_add_mul": 32.715119999999786,
+          "int8_add_mul": 15.201079999999925,
+          "uint8_add": 17.45926000000005,
+          "uint8_dequant_f16": 18.335899999999903,
+          "f32_to_int8": 25.967580000000066,
+          "frexp_f32_direct": 63.217420000000054,
+          "int8_sum_rows": 8.096780000000026
+        },
+        "round": 2,
+        "clocks_before": [
+          "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 1905 MHz, 9501 MHz, 1 %, Enabled",
+          "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 210 MHz, 405 MHz, 0 %, Disabled"
+        ],
+        "clocks_after": [
+          "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 510 MHz, 5001 MHz, 7 %, Enabled",
+          "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 210 MHz, 405 MHz, 0 %, Disabled"
+        ]
+      }
+    ],
+    "summary": {
+      "int32_add_mul": {
+        "cubecl_us": [
+          62.01,
+          61.87,
+          62.08
+        ],
+        "triton_us": [
+          61.95,
+          61.96,
+          61.49
+        ],
+        "cubecl_median": 62.01,
+        "triton_median": 61.95,
+        "slower": false
+      },
+      "int16_add_mul": {
+        "cubecl_us": [
+          32.45,
+          32.49,
+          32.25
+        ],
+        "triton_us": [
+          32.81,
+          32.88,
+          32.72
+        ],
+        "cubecl_median": 32.45,
+        "triton_median": 32.81,
+        "slower": false
+      },
+      "int8_add_mul": {
+        "cubecl_us": [
+          15.7,
+          15.85,
+          15.77
+        ],
+        "triton_us": [
+          15.33,
+          15.36,
+          15.2
+        ],
+        "cubecl_median": 15.77,
+        "triton_median": 15.33,
+        "slower": true
+      },
+      "uint8_add": {
+        "cubecl_us": [
+          15.54,
+          15.65,
+          15.88
+        ],
+        "triton_us": [
+          17.81,
+          18.4,
+          17.46
+        ],
+        "cubecl_median": 15.65,
+        "triton_median": 17.81,
+        "slower": false
+      },
+      "uint8_dequant_f16": {
+        "cubecl_us": [
+          17.06,
+          17.54,
+          17.67
+        ],
+        "triton_us": [
+          18.35,
+          17.99,
+          18.34
+        ],
+        "cubecl_median": 17.54,
+        "triton_median": 18.34,
+        "slower": false
+      },
+      "f32_to_int8": {
+        "cubecl_us": [
+          26.38,
+          26.3,
+          26.23
+        ],
+        "triton_us": [
+          25.92,
+          26.14,
+          25.97
+        ],
+        "cubecl_median": 26.3,
+        "triton_median": 25.97,
+        "slower": true
+      },
+      "frexp_f32_direct": {
+        "cubecl_us": [
+          63.31,
+          63.12,
+          63.34
+        ],
+        "triton_us": [
+          63.22,
+          62.83,
+          63.22
+        ],
+        "cubecl_median": 63.31,
+        "triton_median": 63.22,
+        "slower": false
+      },
+      "int8_sum_rows": {
+        "cubecl_us": [
+          10.21,
+          9.65,
+          9.96
+        ],
+        "triton_us": [
+          7.87,
+          7.35,
+          8.1
+        ],
+        "cubecl_median": 9.96,
+        "triton_median": 7.87,
+        "slower": true
+      }
+    }
+  }
+}
