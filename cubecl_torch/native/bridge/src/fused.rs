@@ -596,7 +596,7 @@ pub fn prepare(
                     buffer_slots: prologue_slots,
                     total_buffers,
                     mapping: read_mapping,
-                    vector_size: unbound.vector_size,
+                    vector_size: unbound.vector_value_count,
                     spec: unbound.spec,
                 });
                 let arg = RecordedReadOperand::arg_prepared(
@@ -627,7 +627,7 @@ pub fn prepare(
                     buffer_slots: epilogue_slots,
                     total_buffers,
                     mapping: write_mapping,
-                    vector_size: unbound.vector_size,
+                    vector_size: unbound.vector_value_count,
                     spec: unbound.spec,
                 });
                 let operand = RecordedWriteOperand::Prepared {

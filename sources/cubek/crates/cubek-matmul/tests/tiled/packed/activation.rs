@@ -2,9 +2,8 @@
 //! one, through the cube staged routines that stage a packed input for a matrix instruction.
 
 use cubek_matmul::kernels::{
-    CubeStagedAsyncCopyMatmulRoutine, CubeStagedMatmulRoutine, CubeStagedMatmulRoutineSettings,
-    CubeStagedTmaFillerMatmulRoutine, CubeStagedTmaMatmulRoutine, CubeStagedTmaStoredMatmulRoutine,
-    PlaneShuffleMatmulRoutine,
+    CubeStagedFillerMatmulRoutine, CubeStagedMatmulRoutine, CubeStagedMatmulRoutineSettings,
+    CubeStagedTmaStoredMatmulRoutine, HypercubeLastArrivalMatmulRoutine, PlaneShuffleMatmulRoutine,
 };
 use cubek_test_utils::ScopeChecker;
 
@@ -30,8 +29,8 @@ fn a_packed_activation_against_a_float_weight_answers_at_every_setting() {
     let products = [projection.clone().n(48), projection.n(44)];
     let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
     let settings = [
-        CubeStagedMatmulRoutine.packed_settings(staged.hw()),
-        CubeStagedMatmulRoutine.packed_one_step_settings(),
+        CubeStagedMatmulRoutine::packed_settings(staged.hw()),
+        CubeStagedMatmulRoutine::packed_one_step_settings(),
     ]
     .concat();
     staged.check(staged.at(settings, &products));
@@ -65,36 +64,28 @@ fn a_packed_activation_against_a_packed_weight_answers_at_every_setting() {
 
     let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
     let settings = [
-        CubeStagedMatmulRoutine.packed_settings(staged.hw()),
-        CubeStagedMatmulRoutine.packed_one_step_settings(),
+        CubeStagedMatmulRoutine::packed_settings(staged.hw()),
+        CubeStagedMatmulRoutine::block_scaled_settings(staged.hw()),
         vec![CubeStagedMatmulRoutineSettings::DEFAULT],
     ]
     .concat();
     staged.check(staged.at(settings, products));
 
-    let async_copy = ByRoutine::new(CubeStagedAsyncCopyMatmulRoutine, Declines::AsItStates);
-    let settings = [
-        CubeStagedAsyncCopyMatmulRoutine.packed_settings(async_copy.hw()),
-        CubeStagedAsyncCopyMatmulRoutine.block_scaled_settings(async_copy.hw()),
-    ]
-    .concat();
-    async_copy.check(async_copy.at(settings, products));
-
-    let filler = ByRoutine::new(CubeStagedTmaFillerMatmulRoutine, Declines::AsItStates);
+    let filler = ByRoutine::new(CubeStagedFillerMatmulRoutine, Declines::AsItStates);
     filler.check(filler.at(
-        CubeStagedTmaFillerMatmulRoutine.packed_settings(filler.hw()),
-        products,
-    ));
-
-    let tma = ByRoutine::new(CubeStagedTmaMatmulRoutine, Declines::AsItStates);
-    tma.check(tma.at(
-        CubeStagedTmaMatmulRoutine.block_scaled_settings(tma.hw()),
+        CubeStagedFillerMatmulRoutine::packed_settings(filler.hw()),
         products,
     ));
 
     let stored = ByRoutine::new(CubeStagedTmaStoredMatmulRoutine, Declines::AsItStates);
     stored.check(stored.at(
-        CubeStagedTmaStoredMatmulRoutine.block_scaled_settings(stored.hw()),
+        CubeStagedTmaStoredMatmulRoutine::block_scaled_settings(stored.hw()),
+        products,
+    ));
+
+    let hypercube = ByRoutine::new(HypercubeLastArrivalMatmulRoutine, Declines::AsItStates);
+    hypercube.check(hypercube.at(
+        HypercubeLastArrivalMatmulRoutine::block_scaled_settings(hypercube.hw()),
         products,
     ));
 }
@@ -103,7 +94,7 @@ fn a_packed_activation_against_a_packed_weight_answers_at_every_setting() {
 /// runs: every packed setting of the plane shuffle. A `q8` activation against a `q4` weight is lined
 /// at the eight values a step of the weight serves, two words of the activation; a `q4`
 /// activation's word of eight against a `q8` weight's step of four is declined
-/// ([`PlaneShuffleMicrokernel::PACKED_LHS_READ_PAST_RHS`](cubek_microkernel::matmul::plane::PlaneShuffleMicrokernel::PACKED_LHS_READ_PAST_RHS)):
+/// (`PlaneShuffleMatmulMicrokernel::PACKED_LHS_READ_PAST_RHS`):
 /// on an RTX PRO 6000 it once panicked compiling every setting.
 #[test]
 fn packed_inputs_of_two_widths_answer_or_are_declined_by_the_plane_shuffle() {
@@ -116,11 +107,11 @@ fn packed_inputs_of_two_widths_answer_or_are_declined_by_the_plane_shuffle() {
     };
     let shuffle = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
     shuffle.check_some(shuffle.at(
-        PlaneShuffleMatmulRoutine::packed_settings(),
+        PlaneShuffleMatmulRoutine::packed_settings(shuffle.hw()),
         &[product(PackedFormat::Q8, PackedFormat::Q4)],
     ));
     shuffle.check(shuffle.at(
-        PlaneShuffleMatmulRoutine::packed_settings(),
+        PlaneShuffleMatmulRoutine::packed_settings(shuffle.hw()),
         &[product(PackedFormat::Q4, PackedFormat::Q8)],
     ));
 }

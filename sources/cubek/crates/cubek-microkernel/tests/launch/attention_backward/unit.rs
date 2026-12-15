@@ -9,11 +9,10 @@ use cubecl::tile::{Partitioning, TileTensor};
 use cubecl::{self as cubecl, cube};
 use cubek_microkernel::attention::{AttentionVisibility, B, G, KV, Q, S, VisibleKeys};
 use cubek_microkernel::attention_backward::key_gradient::unit::{
-    UnitKeyGradientMicrokernel, UnitKeyGradientMicrokernelSettings, unit_key_gradient_microkernel,
+    UnitKeyGradientMicrokernel, UnitKeyGradientMicrokernelSettings,
 };
 use cubek_microkernel::attention_backward::query_gradient::unit::{
     UnitQueryGradientMicrokernel, UnitQueryGradientMicrokernelSettings,
-    unit_query_gradient_microkernel,
 };
 use cubek_microkernel::attention_backward::{AttentionBackwardOperand, AttentionBackwardWorkItem};
 use cubek_std::Hardware;
@@ -25,8 +24,8 @@ use super::{
 
 /// The one unit a launch here holds.
 const ONE_UNIT: UnitCube = UnitCube {
-    plane_width: 1,
-    planes: 1,
+    plane_unit_count: 1,
+    plane_count: 1,
 };
 
 /// One unit query gradient microkernel ready to launch on one unit's queries over `steps` of its
@@ -200,6 +199,18 @@ impl AttentionBackwardLaunch for UnitKeyGradientLaunch {
 }
 
 /// The one unit's queries: their dot products, then their gradient over every key.
+///
+/// # Operands
+///
+/// - `query` `[b, kv, g, q, d]`, `key` `[b, kv, s, d]`, `value` `[b, kv, s, dv]`: the forward's
+///   operands, read.
+/// - `out`, `out_gradient` `[b, kv, g, q, dv]`: the forward's output and its gradient, read.
+/// - `logsumexp` `[b, kv, g, q]`: each query's logsumexp the forward left, read.
+/// - `delta` `[b, kv, g, q]`: each query's `Σ_dv out_gradient · out`, written.
+/// - `query_gradient` `[b, kv, g, q, d]`: written.
+/// - `queries`, `keys`: the problem's extents along `Q` and `S`, which the visibility reads.
+/// - `scale`: the scale the forward multiplied the scores by.
+/// - `partitioning`: the test's partitioning of the problem's space.
 #[cube(launch_unchecked)]
 fn unit_query_gradient_kernel<EA: Float>(
     query: &TileTensor<'_>,
@@ -229,8 +240,8 @@ fn unit_query_gradient_kernel<EA: Float>(
     let visible = VisibleKeys::of_keys(keys, queries, visibility);
     let bias = visible.bias::<EA>(&partitioning);
     for unit in &partitioning {
-        let steps = visible.steps(&unit, microkernel.seq_q(), microkernel.seq_kv(), 1usize);
-        unit_query_gradient_microkernel::<EA>(
+        let steps = visible.key_steps(&unit, microkernel.seq_q(), microkernel.seq_kv());
+        microkernel.runtime().query_gradient::<EA>(
             &unit,
             &d_q.at(&unit),
             &delta.at(&unit),
@@ -243,12 +254,22 @@ fn unit_query_gradient_kernel<EA: Float>(
             &bias.at(&unit),
             steps,
             EA::cast_from(scale),
-            microkernel,
         );
     }
 }
 
 /// The one unit's keys: their gradient and their values' over every query.
+///
+/// # Operands
+///
+/// - `query` `[b, kv, g, q, d]`, `key` `[b, kv, s, d]`, `value` `[b, kv, s, dv]`: the forward's
+///   operands, read.
+/// - `out_gradient` `[b, kv, g, q, dv]`: the output's gradient, read.
+/// - `logsumexp`, `delta` `[b, kv, g, q]`: each query's logsumexp and dot product, read.
+/// - `key_gradient` `[b, kv, s, d]`, `value_gradient` `[b, kv, s, dv]`: written.
+/// - `queries`, `keys`: the problem's extents along `Q` and `S`, which the visibility reads.
+/// - `scale`: the scale the forward multiplied the scores by.
+/// - `partitioning`: the test's partitioning of the problem's space.
 #[cube(launch_unchecked)]
 fn unit_key_gradient_kernel<EA: Float>(
     query: &TileTensor<'_>,
@@ -281,8 +302,8 @@ fn unit_key_gradient_kernel<EA: Float>(
     let visible = VisibleKeys::of_keys(keys, queries, visibility);
     let bias = visible.keys_first_bias::<EA>(&partitioning);
     for unit in &partitioning {
-        let first_step = visible.first_query_step(&unit, microkernel.seq_q());
-        unit_key_gradient_microkernel::<EA>(
+        let steps = visible.query_steps(&unit, microkernel.seq_kv(), microkernel.seq_q());
+        microkernel.runtime().key_gradient::<EA>(
             &unit,
             &d_k.at(&unit),
             &d_v.at(&unit),
@@ -293,9 +314,8 @@ fn unit_key_gradient_kernel<EA: Float>(
             &lse.at(&unit),
             &delta.at(&unit),
             &bias.at(&unit),
-            first_step,
+            steps,
             EA::cast_from(scale),
-            microkernel,
         );
     }
 }

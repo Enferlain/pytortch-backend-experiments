@@ -7,7 +7,7 @@ use cubecl::tile::space::{ComputeScope, UnitCube};
 use cubecl::tile::{Launcher, Partitioning, Space, Tile, TileTensor, TileTensorLaunch};
 use cubecl::{self as cubecl, cube};
 use cubek_microkernel::attention::unit::{
-    UnitAttentionMicrokernel, UnitAttentionMicrokernelSettings, unit_attention_microkernel,
+    UnitAttentionMicrokernel, UnitAttentionMicrokernelSettings,
 };
 use cubek_microkernel::attention::{
     AttentionVisibility, AttentionWorkItem, B, D, DV, G, KV, Q, S, VisibleKeys,
@@ -47,10 +47,7 @@ impl UnitAttentionLaunch {
         let microkernel = UnitAttentionMicrokernel::best(hw, &item, settings)?;
         Ok(Self {
             lines: AttentionLines::new(hw, lines, &item),
-            seq: [
-                microkernel.settings.seq_q.get(),
-                microkernel.seq_kv() * steps,
-            ],
+            seq: [microkernel.seq_q(), microkernel.seq_kv() * steps],
             microkernel,
             item,
         })
@@ -74,6 +71,7 @@ impl AttentionLaunch for UnitAttentionLaunch {
         value: TensorBinding,
         out: TensorBinding,
         logsumexp: Option<TensorBinding>,
+        distance_bias: Option<TensorBinding>,
         lengths: TensorArg,
         scale: f32,
         visibility: AttentionVisibility,
@@ -96,8 +94,8 @@ impl AttentionLaunch for UnitAttentionLaunch {
                 .launch_units(
                     &[Q, G, B, KV],
                     UnitCube {
-                        plane_width: 1,
-                        planes: 1,
+                        plane_unit_count: 1,
+                        plane_count: 1,
                     },
                 )
                 .build(),
@@ -127,6 +125,10 @@ impl AttentionLaunch for UnitAttentionLaunch {
         let logsumexp = logsumexp
             .map(|logsumexp| bound(logsumexp, item.sum, 1, &[B, KV, G, Q]))
             .transpose()?;
+        // A table of distances over the queries, read a cell a score.
+        let distance_bias = distance_bias
+            .map(|table| bound(table, item.sum, 1, &[B, KV, G, Q, S]))
+            .transpose()?;
         // SAFETY: every operand is bound through the launcher at the problem's own extents, the
         // keys and values are read no further than the attended length, and the kernel indexes
         // no buffer but through its tiles and the one entry of the lengths.
@@ -141,6 +143,7 @@ impl AttentionLaunch for UnitAttentionLaunch {
                 out.arg(),
                 logsumexp.map(|logsumexp| logsumexp.arg()).into(),
                 Option::<TileTensorLaunch>::None.into(),
+                distance_bias.map(|table| table.arg()).into(),
                 lengths,
                 queries as u32,
                 keys as u32,
@@ -164,6 +167,7 @@ fn unit_attention_kernel<EA: Float>(
     out: &mut TileTensor<'_>,
     logsumexp: ComptimeOption<&mut TileTensor<'static>>,
     mask: ComptimeOption<&TileTensor<'static>>,
+    distance_bias: ComptimeOption<&TileTensor<'static>>,
     len: &Tensor<u32>,
     queries: u32,
     keys: u32,
@@ -174,6 +178,7 @@ fn unit_attention_kernel<EA: Float>(
     #[define(EA)] _sum: ElemType,
 ) {
     let mask = mask.map(|mask| mask.tile(&partitioning));
+    let distance_bias = distance_bias.map(|table| table.tile(&partitioning));
     let q = query.tile(&partitioning);
     let key = key.tile(&partitioning);
     let value = value.tile(&partitioning);
@@ -188,17 +193,13 @@ fn unit_attention_kernel<EA: Float>(
             keys,
             &mask,
             visibility,
-        );
-        let k = key.within(S, 0, visible.attended as usize);
-        let v = value.within(S, 0, visible.attended as usize);
+        )
+        .with_distance_bias(&distance_bias);
+        let k = key.within(S, 0, visible.attended() as usize);
+        let v = value.within(S, 0, visible.attended() as usize);
         let bias = visible.bias::<EA>(&partitioning);
-        let steps = visible.steps(
-            &unit,
-            microkernel.settings.seq_q.get(),
-            microkernel.seq_kv(),
-            1usize,
-        );
-        unit_attention_microkernel::<EA>(
+        let steps = visible.key_steps(&unit, microkernel.seq_q(), microkernel.seq_kv());
+        microkernel.runtime().attention::<EA>(
             &unit,
             &o.at(&unit),
             &lse.clone().map(|lse| lse.at(&unit)),
@@ -208,7 +209,6 @@ fn unit_attention_kernel<EA: Float>(
             &bias.at(&unit),
             steps,
             EA::cast_from(scale),
-            microkernel,
         );
     }
 }

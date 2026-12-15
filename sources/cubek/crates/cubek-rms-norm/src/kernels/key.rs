@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 /// What makes two norms want the same kernel.
 ///
 /// The row width is **exact**: it is a `d_model` or a `head_dim`, fixed by the model config, and
-/// every owner sizes its registers by it. The row count is anchored — it is the dimension a caller
+/// every owner sizes its registers by it. The row count is anchored: it is the dimension a caller
 /// varies freely (batch × sequence) and the one that decides whether the grid is full.
 #[derive(Hash, Eq, PartialEq, Debug, Clone, Serialize, Deserialize, AutotuneKey)]
 pub struct RmsNormKey {
@@ -24,10 +24,10 @@ pub struct RmsNormKey {
 /// The key of the norm of `x`'s rows: what tells it apart is the rows' element, width and count.
 impl From<&PlainTensor> for RmsNormKey {
     fn from(x: &PlainTensor) -> Self {
-        let shape = &x.binding.shape;
+        let shape = &x.binding().shape;
         let d = shape[shape.len() - 1];
         let rows = shape.iter().product::<usize>() / d;
-        Self::new(x.elem, d, rows)
+        Self::new(x.elem(), d, rows)
     }
 }
 

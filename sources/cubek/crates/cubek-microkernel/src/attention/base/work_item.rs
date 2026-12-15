@@ -5,7 +5,8 @@ use crate::matmul::{
 };
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::{Dimension, FragmentSource, Space};
-use cubek_std::microkernel::StagedOperand;
+use cubek_std::microkernel::OperandSource;
+use cubek_std::microkernel::{CubeStaging, GlobalStream, StagedOperand};
 
 /// A work item of this kind as its microkernels see it: the elements it reads and writes, the
 /// one it sums in, the query heads that share each key head, and the dims a row of the query and
@@ -62,6 +63,40 @@ impl AttentionRead {
             score: element,
             value: element,
         }
+    }
+
+    /// The power of two an online softmax stores the probabilities times before they are cast to
+    /// the values' element, summed against the values in `sum`
+    /// ([`OnlineSoftmax::with_probability_scale`](cubecl::tile::ops::softmax::OnlineSoftmax::with_probability_scale)):
+    /// the largest power of two below the values' element's largest value, as far as the sums
+    /// leave room for it. It keeps the smallest probabilities above the element's least value, so
+    /// a narrow element loses fewer of a long row's.
+    ///
+    /// # Assumptions
+    ///
+    /// - A row sums fewer than `2^32` keys: a key count is a `u32`.
+    /// - The value's matrix instruction forms each product of a probability and a value in `sum`'s
+    ///   range.
+    /// - `sum` is the element the softmax computes in, which holds a score and its kept max to at
+    ///   least `f32`'s precision where the exponent is above 0.
+    ///
+    /// # Guarantees
+    ///
+    /// - `2^e` is below the values' element's largest finite value, so the largest probability, a
+    ///   rounding above `2^e`, casts finite.
+    /// - Where `e` is above 0, `2^32` keys of values as large as their element holds, under `2^e`,
+    ///   sum finite in `sum`, so a row's running sum and its sum against the values stay finite.
+    ///   At 0 they are the plain softmax's sums.
+    /// - It is 0, the plain softmax, where either element is not a float, and where the sums
+    ///   leave no room, as beside values as wide as `f32`.
+    pub fn probability_scale_exponent(&self, sum: ElemType) -> u32 {
+        let (Some(value), Some(sum)) = (self.value.as_float(), sum.as_float()) else {
+            return 0;
+        };
+        let largest = value.largest_finite();
+        let held = largest.log2().ceil() - 1.0;
+        let summable = (sum.largest_finite() / largest).log2().floor() - u32::BITS as f64;
+        held.min(summable).max(0.0) as u32
     }
 }
 
@@ -124,63 +159,9 @@ impl AttentionWorkItem {
     /// where the reading allows it, at the query's, the values widened to the element the model
     /// computes in. `f32` throughout is also rounded to tf32, ten bits of mantissa, the
     /// instruction an NVIDIA GPU offers `f32` operands, the sum staying `f32`.
+    #[cfg(feature = "testing")]
     pub fn readings(&self) -> impl Iterator<Item = AttentionRead> {
-        let AttentionOperands {
-            query, key, value, ..
-        } = self.elements;
-        let converted = self.reading == AttentionReading::Rounded;
-        let scores = [Some(key), (converted && query != key).then_some(query)];
-        let values = [Some(value), (converted && query != value).then_some(query)];
-        let f32 = ElemType::Float(FloatKind::F32);
-        let tf32 = (converted
-            && AttentionRead::all(f32) == AttentionRead { score: key, value }
-            && query == f32)
-            .then(|| AttentionRead::all(ElemType::Float(FloatKind::TF32)));
-        let pairs: Vec<_> = scores
-            .into_iter()
-            .flatten()
-            .flat_map(|score| {
-                values
-                    .into_iter()
-                    .flatten()
-                    .map(move |value| AttentionRead { score, value })
-            })
-            .collect();
-        pairs.into_iter().chain(tf32)
-    }
-
-    /// The keys and the values as a kernel reading them at `read` opens its sums on them, in the
-    /// order [`stage`](Self::stage) stages them: values its stages' fill decodes
-    /// ([`FragmentSource::Decoded`]) where they lie packed, or are read at another element than
-    /// they are stored in, bound as their words ([`served_kernel_elements`]); values of their
-    /// element otherwise.
-    ///
-    /// [`served_kernel_elements`]: Self::served_kernel_elements
-    pub fn stage_sources(&self, read: AttentionRead) -> [FragmentSource; 2] {
-        let source = |stored: ElemType, read: ElemType| match (self.cache, stored == read) {
-            (AttentionCacheKind::Sequences | AttentionCacheKind::Pages { .. }, true) => {
-                FragmentSource::Values(read)
-            }
-            (AttentionCacheKind::Packed, _) | (_, false) => FragmentSource::Decoded,
-        };
-        [
-            source(self.elements.key, read.score),
-            source(self.elements.value, read.value),
-        ]
-    }
-
-    /// This work item with its query and keys read in `read.score` and its values in
-    /// `read.value`; the output stays as it is stored.
-    pub fn read_as(&self, read: AttentionRead) -> AttentionWorkItem {
-        AttentionWorkItem {
-            elements: AttentionOperands {
-                query: read.score,
-                key: read.score,
-                value: read.value,
-                out: self.elements.out,
-            },
-            ..*self
-        }
+        self.readings_iter()
     }
 
     /// The score, `query · keyᵀ`, as a shared multiplication microkernel is handed it: rows `Q` by
@@ -203,6 +184,7 @@ impl AttentionWorkItem {
             destination: MatmulDestination::Buffer,
             dimensions: MatmulDimensions { m: Q, n: S, k: D },
             reading: MatmulReading::AsStored,
+            sources: MatmulOperands::all(OperandSource::Direct),
         }
     }
 
@@ -226,6 +208,7 @@ impl AttentionWorkItem {
             destination: MatmulDestination::Buffer,
             dimensions: MatmulDimensions { m: Q, n: DV, k: S },
             reading: MatmulReading::AsStored,
+            sources: MatmulOperands::all(OperandSource::Direct),
         }
     }
 
@@ -245,9 +228,82 @@ impl AttentionWorkItem {
         ]
     }
 
+    /// What one cube writes of its partial of a box covering `cube_space`: every row of the value
+    /// dim, its max and its sum, in the sum's element.
+    pub fn partial_stream(&self, cube_space: &Space) -> GlobalStream {
+        let rows = (cube_space.extent(Q) * cube_space.extent(G)) as u64;
+        let size = self.sum.size();
+        GlobalStream {
+            bytes: rows * (self.val_dim as u64 + 2) * size as u64,
+            run_bytes: self.val_dim * size,
+        }
+    }
+}
+
+impl AttentionWorkItem {
+    /// The elements its operands may reach its two matrix instructions in, the cache as stored
+    /// first.
+    pub(crate) fn readings_iter(&self) -> impl Iterator<Item = AttentionRead> {
+        let AttentionOperands {
+            query, key, value, ..
+        } = self.elements;
+        let converted = self.reading == AttentionReading::Rounded;
+        let scores = [Some(key), (converted && query != key).then_some(query)];
+        let values = [Some(value), (converted && query != value).then_some(query)];
+        let f32 = ElemType::Float(FloatKind::F32);
+        let tf32 = (converted
+            && AttentionRead::all(f32) == AttentionRead { score: key, value }
+            && query == f32)
+            .then(|| AttentionRead::all(ElemType::Float(FloatKind::TF32)));
+        scores
+            .into_iter()
+            .flatten()
+            .flat_map(move |score| {
+                values
+                    .into_iter()
+                    .flatten()
+                    .map(move |value| AttentionRead { score, value })
+            })
+            .chain(tf32)
+    }
+
+    /// The keys and the values as a kernel reading them at `read` opens its sums on them, in the
+    /// order [`stage`](Self::stage) stages them: values its stages' fill decodes
+    /// ([`FragmentSource::Decoded`]) where they lie packed, or are read at another element than
+    /// they are stored in, bound as their words ([`served_kernel_elements`]); values of their
+    /// element otherwise.
+    ///
+    /// [`served_kernel_elements`]: Self::served_kernel_elements
+    pub(crate) fn stage_sources(&self, read: AttentionRead) -> [FragmentSource; 2] {
+        let source = |stored: ElemType, read: ElemType| match (self.cache, stored == read) {
+            (AttentionCacheKind::Sequences | AttentionCacheKind::Pages { .. }, true) => {
+                FragmentSource::Values(read)
+            }
+            (AttentionCacheKind::Packed, _) | (_, false) => FragmentSource::Decoded,
+        };
+        [
+            source(self.elements.key, read.score),
+            source(self.elements.value, read.value),
+        ]
+    }
+
+    /// This work item with its query and keys read in `read.score` and its values in
+    /// `read.value`; the output stays as it is stored.
+    pub(crate) fn read_as(&self, read: AttentionRead) -> AttentionWorkItem {
+        AttentionWorkItem {
+            elements: AttentionOperands {
+                query: read.score,
+                key: read.score,
+                value: read.value,
+                out: self.elements.out,
+            },
+            ..*self
+        }
+    }
+
     /// The query as a cube stages it once for its walk: one batch and one head of keys, `queries`
     /// rows of each of `heads` of its heads, over the whole head dim, its lines along it.
-    pub fn staged_query(&self, heads: usize, queries: usize) -> StagedOperand {
+    pub(crate) fn staged_query(&self, heads: usize, queries: usize) -> StagedOperand {
         StagedOperand::new(
             self.elements.get(AttentionOperand::Query),
             Space::new(&[
@@ -259,5 +315,76 @@ impl AttentionWorkItem {
             ]),
             D,
         )
+    }
+
+    /// `staging` with one cube's partial of a box covering `cube_space` written to its slot
+    /// ([`partial_stream`](Self::partial_stream)); none where there is no staging.
+    pub(crate) fn with_partial_write(
+        &self,
+        staging: Option<CubeStaging>,
+        cube_space: &Space,
+    ) -> Option<CubeStaging> {
+        staging.map(|mut staging| {
+            staging.writes.push(self.partial_stream(cube_space));
+            staging
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const F32: ElemType = ElemType::Float(FloatKind::F32);
+
+    fn values_in(kind: FloatKind) -> AttentionRead {
+        AttentionRead::all(ElemType::Float(kind))
+    }
+
+    #[test]
+    fn a_narrow_reading_scales_by_the_largest_power_of_two_its_element_holds() {
+        assert_eq!(
+            values_in(FloatKind::E4M3).probability_scale_exponent(F32),
+            8
+        );
+        assert_eq!(
+            values_in(FloatKind::E5M2).probability_scale_exponent(F32),
+            15
+        );
+        assert_eq!(
+            values_in(FloatKind::F16).probability_scale_exponent(F32),
+            15
+        );
+    }
+
+    #[test]
+    fn a_wide_reading_keeps_its_probabilities_unscaled() {
+        for kind in [FloatKind::BF16, FloatKind::TF32, FloatKind::F32] {
+            assert_eq!(
+                values_in(kind).probability_scale_exponent(F32),
+                0,
+                "{kind:?}"
+            );
+        }
+    }
+
+    /// `2^32` keys of `e4m3` values summed in `f16` already pass `f16`'s largest value.
+    #[test]
+    fn a_narrow_sum_keeps_the_probabilities_unscaled() {
+        let f16 = ElemType::Float(FloatKind::F16);
+        assert_eq!(
+            values_in(FloatKind::E4M3).probability_scale_exponent(f16),
+            0
+        );
+    }
+
+    #[test]
+    fn an_element_with_no_range_keeps_the_probabilities_unscaled() {
+        let word = ElemType::UInt(cubecl::ir::UIntKind::U32);
+        assert_eq!(AttentionRead::all(word).probability_scale_exponent(F32), 0);
+        assert_eq!(
+            values_in(FloatKind::F16).probability_scale_exponent(word),
+            0
+        );
     }
 }

@@ -4,7 +4,7 @@ use cubecl::{
     throughput::{ThroughputKey, ThroughputMode},
     tune::Work,
 };
-use cubek_matmul::definition::{MatmulCost, MatmulGlobalElems};
+use cubek_matmul::definition::{MatmulCost, MatmulGlobalElems, MatmulInputBytes};
 
 /// Minimal representation of a convolution's cost over any number of spatial
 /// dims: the shapes it moves and the element types it moves them in.
@@ -98,7 +98,8 @@ impl ConvCost {
             m: self.batch * self.positions(|dim| dim.out),
             n: self.channels_out,
             k: self.channels_in * self.positions(|dim| dim.kernel),
-            elems: self.elems.clone(),
+            elems: self.elems,
+            inputs: MatmulInputBytes::Dense,
         }
     }
 }

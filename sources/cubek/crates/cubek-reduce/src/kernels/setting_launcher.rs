@@ -4,8 +4,8 @@
 use crate::PrepareLaunchError;
 use crate::kernels::{
     HypercubeAtomicReduceRoutine, NonAtomicBlueprint, PreparedReduceLaunch,
-    PreparedReduceUnboundLaunch, ReduceBlueprint, ReduceRoutine, ReduceRoutineProblem,
-    ReduceTensors, launch_zeroed_atomic, launch_zeroed_atomic_unbound, prepare_stored_atomic,
+    PreparedReduceUnboundLaunch, ReduceBlueprint, ReduceExecutor, ReduceKey, ReduceRoutine,
+    ReduceRoutineProblem, ReduceTensors, UnitDirectZeroReduceRoutine, prepare_stored_atomic,
     prepare_stored_non_atomic, prepare_unbound_to_non_atomic,
 };
 use core::marker::PhantomData;
@@ -13,13 +13,21 @@ use cubecl::prelude::{LaunchArg, TensorBinding};
 use cubecl::tile::Geometry;
 use cubecl::tile::launch::{Decline, DestinationLaunch, TileOperand, Unbound};
 use cubek_std::Hardware;
-use cubek_std::microkernel::KernelEstimate;
+use cubek_std::microkernel::{CubeStaging, KernelEstimate};
 use cubek_std::routine::{EstimatedProblem, Grid, Routine};
 
-/// Launches one routine at one of its settings, on the device it was listed for: what a
-/// [`ReduceCandidate`](crate::kernels::ReduceCandidate) holds.
+/// The launch and analytical estimate prepared by one setting for a [`ReduceKey`].
 #[derive(Debug, Clone)]
-pub(crate) struct ReduceSettingLauncher<R: Routine> {
+pub struct ReduceSettingPlan<M> {
+    pub blueprint: ReduceBlueprint<M>,
+    pub grid: Grid,
+    pub estimate: KernelEstimate,
+}
+
+/// Launches one routine at one of its settings, on the device it was listed for: what a
+/// [`ReduceCandidate`](crate::ReduceCandidate) holds.
+#[derive(Debug, Clone)]
+pub struct ReduceSettingLauncher<R: Routine> {
     routine: PhantomData<R>,
     settings: R::Settings,
     /// The routine's prefix and its setting: what a tuning cache names it by.
@@ -27,13 +35,13 @@ pub(crate) struct ReduceSettingLauncher<R: Routine> {
     hw: Hardware,
 }
 
-impl<R, M> ReduceSettingLauncher<R>
+impl<R> ReduceSettingLauncher<R>
 where
-    R: ReduceRoutine<M> + Routine<Microkernel = M>,
+    R: ReduceRoutine,
     R::Settings: core::fmt::Display,
 {
     /// Every setting `R` lists on `hw`, each named by the routine's prefix and its setting.
-    pub(crate) fn list(hw: &Hardware) -> Vec<Self> {
+    pub fn list(hw: &Hardware) -> Vec<Self> {
         R::settings(hw)
             .into_iter()
             .map(|settings| Self {
@@ -46,12 +54,9 @@ where
     }
 }
 
-impl<R, M> ReduceSettingLauncher<R>
-where
-    R: ReduceRoutine<M> + Routine<Microkernel = M>,
-{
+impl<R: ReduceRoutine> ReduceSettingLauncher<R> {
     /// The routine's prefix and its setting, which a tuning cache is keyed by.
-    pub(crate) fn name(&self) -> &String {
+    pub fn name(&self) -> &str {
         &self.name
     }
 
@@ -60,39 +65,41 @@ where
     /// # Errors
     ///
     /// Why the routine cannot run the problem at its setting.
-    pub(crate) fn launch(&self, tensors: &ReduceTensors) -> Result<(), Decline> {
+    pub fn launch(&self, tensors: &ReduceTensors) -> Result<(), Decline> {
         let (blueprint, grid) = R::prepare(&self.hw, tensors.problem(), &self.settings)?;
         R::launch(tensors, blueprint, grid)
     }
 
-    /// The launch this setting prepares for `problem`, or the [`Decline`] reason on this device.
-    pub(crate) fn try_prepare_problem(
+    /// The prepared blueprint, grid, and analytical estimate for `problem`, or the [`Decline`]
+    /// reason on this device.
+    pub(crate) fn try_plan_problem(
         &self,
         problem: &ReduceRoutineProblem,
-    ) -> Result<(ReduceBlueprint<M>, Grid), Decline> {
-        R::prepare(&self.hw, problem, &self.settings)
-    }
-
-    /// The estimate of the launch this setting prepares for `problem` on this device.
-    pub(crate) fn estimate_problem(&self, problem: &ReduceRoutineProblem) -> Option<KernelEstimate>
-    where
-        R: Routine<Problem = ReduceRoutineProblem>,
-    {
-        let (blueprint, grid) = R::prepare(&self.hw, problem, &self.settings).ok()?;
+    ) -> Result<ReduceSettingPlan<R::Microkernel>, Decline> {
+        let (blueprint, grid) = R::prepare(&self.hw, problem, &self.settings)?;
         let mut estimate = KernelEstimate::from(&grid);
         R::estimate(problem, &blueprint, &grid, &mut estimate);
         estimate.demand = Some(problem.demand());
-        Some(estimate)
+        Ok(ReduceSettingPlan {
+            blueprint,
+            grid,
+            estimate,
+        })
     }
 
-    /// `tensors`, whose input the caller binds, reduced at this setting
-    /// ([`ReduceRoutine::launch_unbound`]).
+    /// The prepared blueprint, grid, and analytical estimate for `key`, or `None` when the
+    /// routine declines `key` on this device.
+    pub fn plan(&self, key: &ReduceKey) -> Option<ReduceSettingPlan<R::Microkernel>> {
+        self.try_plan_problem(&ReduceRoutineProblem::from(key)).ok()
+    }
+
+    /// `tensors`, whose input the caller binds, reduced at this setting.
     ///
     /// # Errors
     ///
     /// Why the routine cannot run the problem at its setting, its reading the caller's input
     /// included.
-    pub(crate) fn launch_unbound<I: TileOperand>(
+    pub fn launch_unbound<I: TileOperand>(
         &self,
         tensors: &ReduceTensors<Geometry>,
         input: impl FnOnce(Unbound) -> <I::Arg as LaunchArg>::RuntimeArg,
@@ -127,7 +134,7 @@ where
     pub(crate) fn prepare_launch(
         &self,
         tensors: &ReduceTensors,
-        wrap: impl FnOnce(ReduceBlueprint<M>) -> NonAtomicBlueprint,
+        wrap: impl FnOnce(ReduceBlueprint<R::Microkernel>) -> NonAtomicBlueprint,
     ) -> Result<PreparedReduceLaunch, PrepareLaunchError> {
         let (blueprint, grid) = R::prepare(&self.hw, tensors.problem(), &self.settings)?;
         prepare_stored_non_atomic(tensors, blueprint, grid, wrap)
@@ -139,10 +146,12 @@ where
         tensors: &ReduceTensors<Geometry, Geometry>,
         input: impl FnOnce(Unbound) -> <I::Arg as LaunchArg>::RuntimeArg,
         output: impl FnOnce(Unbound) -> O::Operand,
-        wrap: impl FnOnce(ReduceBlueprint<M>) -> NonAtomicBlueprint,
+        wrap: impl FnOnce(ReduceBlueprint<R::Microkernel>) -> NonAtomicBlueprint,
     ) -> Result<PreparedReduceUnboundLaunch<I, O>, PrepareLaunchError> {
         let (blueprint, grid) = R::prepare(&self.hw, tensors.problem(), &self.settings)?;
-        prepare_unbound_to_non_atomic::<M, I, O>(tensors, blueprint, grid, input, output, wrap)
+        prepare_unbound_to_non_atomic::<R::Microkernel, I, O>(
+            tensors, blueprint, grid, input, output, wrap,
+        )
     }
 }
 
@@ -156,15 +165,53 @@ impl ReduceSettingLauncher<HypercubeAtomicReduceRoutine> {
             HypercubeAtomicReduceRoutine::prepare(&self.hw, tensors.problem(), &self.settings)?;
         prepare_stored_atomic(&self.hw, tensors, prepared)
     }
+
+    /// Plans an atomic hypercube launch for `problem` after verifying that its prerequisite
+    /// output-zeroing routine also prepares on this device.
+    pub(crate) fn try_plan_zeroed_problem(
+        &self,
+        problem: &ReduceRoutineProblem,
+    ) -> Result<ReduceSettingPlan<<HypercubeAtomicReduceRoutine as Routine>::Microkernel>, Decline>
+    {
+        let (zero_blueprint, zero_grid) =
+            UnitDirectZeroReduceRoutine::prepare_first_served(&self.hw, problem)?;
+        let mut plan = self.try_plan_problem(problem)?;
+        // Include the prerequisite zeroing launch's output writes in the combined estimate.
+        let mut zero_estimate = KernelEstimate::from(&zero_grid);
+        UnitDirectZeroReduceRoutine::estimate(
+            problem,
+            &zero_blueprint,
+            &zero_grid,
+            &mut zero_estimate,
+        );
+        amortize_zero_writes(
+            &mut plan.estimate.staging,
+            zero_estimate.staging,
+            zero_grid.cubes().unwrap_or(1),
+            plan.grid.cubes().unwrap_or(1),
+        );
+        Ok(plan)
+    }
+
+    /// Plans an atomic hypercube launch after verifying that its prerequisite output-zeroing
+    /// routine also prepares on this device.
+    pub fn plan_zeroed(
+        &self,
+        key: &ReduceKey,
+    ) -> Option<ReduceSettingPlan<<HypercubeAtomicReduceRoutine as Routine>::Microkernel>> {
+        self.try_plan_zeroed_problem(&ReduceRoutineProblem::from(key))
+            .ok()
+    }
     /// `tensors` summed at this setting into their output, which the zeroing sets first. Both
     /// routines prepare before either launches.
     ///
     /// # Errors
     ///
     /// Why the routine or the zeroing cannot run the problem at its setting.
-    pub(crate) fn launch_zeroed(&self, tensors: &ReduceTensors) -> Result<(), Decline> {
-        HypercubeAtomicReduceRoutine::prepare(&self.hw, tensors.problem(), &self.settings)
-            .and_then(|prepared| launch_zeroed_atomic(&self.hw, tensors, prepared))
+    pub fn launch_zeroed(&self, tensors: &ReduceTensors) -> Result<(), Decline> {
+        let prepared =
+            HypercubeAtomicReduceRoutine::prepare(&self.hw, tensors.problem(), &self.settings)?;
+        ReduceExecutor::execute_zeroed_atomic(&self.hw, tensors, prepared)
     }
 
     /// [`launch_unbound`](Self::launch_unbound) after the output is zeroed, since the routine only
@@ -173,44 +220,59 @@ impl ReduceSettingLauncher<HypercubeAtomicReduceRoutine> {
     /// # Errors
     ///
     /// As [`launch_unbound`](Self::launch_unbound), and why the zeroing cannot run the problem.
-    pub(crate) fn launch_zeroed_unbound<I: TileOperand>(
+    pub fn launch_zeroed_unbound<I: TileOperand>(
         &self,
         tensors: &ReduceTensors<Geometry>,
         input: impl FnOnce(Unbound) -> <I::Arg as LaunchArg>::RuntimeArg,
     ) -> Result<(), Decline> {
         let prepared =
             HypercubeAtomicReduceRoutine::prepare(&self.hw, tensors.problem(), &self.settings)?;
-        launch_zeroed_atomic_unbound::<I>(&self.hw, tensors, prepared, input)
+        ReduceExecutor::execute_zeroed_atomic_unbound::<I>(&self.hw, tensors, prepared, input)
+    }
+}
+
+/// Scales the prerequisite zeroing launch's per-cube writes into the atomic hypercube's per-cube
+/// staging frame so total estimated write bytes equal `zero_cubes * zero_cube_bytes`.
+fn amortize_zero_writes(
+    plan_staging: &mut Option<CubeStaging>,
+    zero_staging: Option<CubeStaging>,
+    zero_cube_count: u64,
+    atomic_cube_count: u64,
+) {
+    let (Some(staging), Some(zero_staging)) = (plan_staging, zero_staging) else {
+        return;
+    };
+    let atomic_cubes = u128::from(atomic_cube_count.max(1));
+    let zero_cubes = u128::from(zero_cube_count);
+    for mut stream in zero_staging.writes {
+        stream.bytes = ((u128::from(stream.bytes) * zero_cubes) / atomic_cubes).max(1) as u64;
+        staging.writes.push(stream);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::testing::{BufferScopeChecker, sum_of_long_rows};
+    use crate::kernels::testing::{ReduceScopeChecker, sum_of_long_rows};
     use crate::kernels::{CubeStagedReduceRoutine, UnitDirectReduceRoutine};
     use cubecl::tile::launch::StoredTileOperand;
     use cubek_microkernel::reduce::ReduceOperation;
     use cubek_std::devices;
     use cubek_test_utils::ScopeChecker;
 
-    /// The first setting of the cube routine on a device that runs none of it.
     fn declining() -> ReduceSettingLauncher<CubeStagedReduceRoutine> {
         let hw = devices::lacking_every_feature(devices::m2_pro());
         ReduceSettingLauncher::list(&hw).remove(0)
     }
 
-    /// The unit routine's first setting on an M2 Pro.
     fn unit() -> ReduceSettingLauncher<UnitDirectReduceRoutine> {
         ReduceSettingLauncher::list(&devices::m2_pro()).remove(0)
     }
 
-    /// The atomic hypercube's first setting on an M2 Pro.
     fn atomic() -> ReduceSettingLauncher<HypercubeAtomicReduceRoutine> {
         ReduceSettingLauncher::list(&devices::m2_pro()).remove(0)
     }
 
-    /// The key of sums of eight rows of 16 values.
     fn key_of_eight_rows() -> ReduceKey {
         ReduceKey::from(&ReduceRoutineProblem::dense(
             &[8, 16],
@@ -232,11 +294,11 @@ mod tests {
     #[test]
     fn a_setting_is_named_by_its_routine_and_setting() {
         let settings = UnitDirectReduceRoutine::settings(&devices::m2_pro())[0];
-        assert_eq!(unit().name(), &format!("unit-direct-reduce {settings}"));
+        assert_eq!(unit().name(), format!("unit-direct-reduce {settings}"));
     }
 
     #[test]
-    fn a_settings_blueprint_is_the_one_it_prepares_for_the_keys_problem() {
+    fn a_settings_plan_holds_blueprint_and_populated_estimate() {
         let key = key_of_eight_rows();
         let hw = devices::m2_pro();
         let (prepared, _) = UnitDirectReduceRoutine::prepare(
@@ -245,15 +307,16 @@ mod tests {
             &UnitDirectReduceRoutine::settings(&hw)[0],
         )
         .expect("the unit routine serves every problem");
-        assert_eq!(
-            unit().prepared(&key).map(|(blueprint, _)| blueprint),
-            Some(prepared)
-        );
+        let plan = unit().plan(&key).expect("unit serves key");
+        assert_eq!(plan.blueprint, prepared);
+        assert!(plan.estimate.demand.is_some());
+        assert!(plan.estimate.staging.is_some());
+        assert!(plan.estimate.work.is_some());
     }
 
     #[test]
-    fn a_setting_that_declines_the_key_prepares_nothing() {
-        assert!(declining().prepared(&key_of_eight_rows()).is_none());
+    fn a_setting_that_declines_the_key_plans_nothing() {
+        assert!(declining().plan(&key_of_eight_rows()).is_none());
     }
 
     #[test]
@@ -287,8 +350,32 @@ mod tests {
     }
 
     #[test]
+    fn an_atomic_plan_amortizes_zeroing_writes_across_atomic_cubes() {
+        let key = ReduceKey::from(&ReduceRoutineProblem::dense(
+            &[512, 16384],
+            1,
+            ReduceOperation::Sum,
+        ));
+        let plan = atomic()
+            .plan_zeroed(&key)
+            .expect("atomic serves f32 sum on m2 pro");
+        let staging = plan.estimate.staging.expect("staging populated");
+        assert!(staging.writes.len() >= 2);
+        let zero_write = staging.writes.last().expect("zeroing write stream present");
+        let total_output_bytes = (key.row_count * size_of::<f32>()) as u64;
+        let atomic_cubes = plan.grid.cubes().unwrap_or(1).max(1);
+        assert!(
+            zero_write.bytes <= total_output_bytes / atomic_cubes + 1,
+            "zero_write={} total_output_bytes={} atomic_cubes={}",
+            zero_write.bytes,
+            total_output_bytes,
+            atomic_cubes
+        );
+    }
+
+    #[test]
     fn a_setting_that_prepares_the_tensors_reduces_them() {
-        BufferScopeChecker::new(|hw, tensors| {
+        ReduceScopeChecker::buffers(|hw, tensors| {
             ReduceSettingLauncher::<UnitDirectReduceRoutine>::list(hw)
                 .remove(0)
                 .launch(tensors)
@@ -298,7 +385,7 @@ mod tests {
 
     #[test]
     fn an_atomic_setting_sums_into_an_output_it_zeroes() {
-        BufferScopeChecker::new(|hw, tensors| {
+        ReduceScopeChecker::buffers(|hw, tensors| {
             ReduceSettingLauncher::<HypercubeAtomicReduceRoutine>::list(hw)
                 .remove(0)
                 .launch_zeroed(tensors)

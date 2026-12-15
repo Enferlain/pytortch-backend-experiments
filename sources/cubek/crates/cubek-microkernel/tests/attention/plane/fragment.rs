@@ -7,13 +7,17 @@ use cubek_microkernel::attention::plane::{
     PlaneFragmentAttentionMicrokernel, PlaneFragmentAttentionMicrokernelSettings,
 };
 use cubek_std::Hardware;
+use cubek_std::microkernel::Microkernel;
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{Attention, AttentionSettings, DIMS};
 
 impl AttentionSettings for PlaneFragmentAttentionMicrokernelSettings {
-    type Microkernel = PlaneFragmentAttentionMicrokernel;
     type Launch = PlaneFragmentAttentionLaunch;
+
+    fn listed(hw: &Hardware) -> Vec<Self> {
+        PlaneFragmentAttentionMicrokernel::settings(hw)
+    }
 
     fn launch(
         &self,
@@ -34,4 +38,14 @@ fn plane_fragment_attention_matches_the_cpu() {
         Hardware::from_client(&cubecl::test_device().client()),
     );
     attention.check(attention.every_setting());
+}
+
+/// The plane fragment attention microkernel at its first setting with each seen score summed with
+/// a distance bias, causal with the queries last.
+#[test]
+fn plane_fragment_attention_adds_a_distance_bias() {
+    let attention = Attention::<PlaneFragmentAttentionMicrokernelSettings>::new(
+        Hardware::from_client(&cubecl::test_device().client()),
+    );
+    attention.check(attention.with_distance_bias(|_| true));
 }

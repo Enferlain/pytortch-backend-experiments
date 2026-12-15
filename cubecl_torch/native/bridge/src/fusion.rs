@@ -465,7 +465,7 @@ impl RecordedReadOperand {
     ) -> RecordedReadArgLaunch {
         let Unbound {
             spec,
-            vector_size,
+            vector_value_count: vector_size,
             geometry,
         } = unbound;
         let shape: SequenceArg<u32> = geometry
@@ -687,7 +687,7 @@ impl DestinationLaunch for RecordedWriteDestination {
             } => {
                 let Unbound {
                     spec,
-                    vector_size,
+                    vector_value_count: vector_size,
                     geometry,
                 } = *unbound;
                 let shape: SequenceArg<u32> = geometry

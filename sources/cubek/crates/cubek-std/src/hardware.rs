@@ -5,7 +5,7 @@ use core::cmp::Reverse;
 use std::sync::Arc;
 
 use crate::routine::LaunchSettings;
-use cubecl::tile::launch::{Decline, Delivery};
+use cubecl::tile::launch::{CopyEngine, Decline, MoveDestination, MoveSource};
 use cubecl::tile::layout::Stagger;
 use cubecl::{
     CubeCount, CubeDim,
@@ -33,10 +33,11 @@ pub struct Hardware {
     /// its `A` holds them one after another, so a product contracted again reads them as that
     /// operand in the same registers (the tile DSL's `accumulators_as_a`).
     ///
-    /// True on CUDA, and on Metal, whose simdgroup matrix gives every lane two cells of one row
-    /// in each operand. False on RDNA, whose `A` runs along its rows against an accumulator down
-    /// its columns, and whose RDNA3 `A` is held twice across the wave. Read off
-    /// [`target`](Self::target).
+    /// True on CUDA, on Metal, whose simdgroup matrix gives every lane two cells of one row in
+    /// each operand, and on RDNA, which runs its instruction transposed: RDNA3 reads a row's
+    /// cells across the halves of its wave. False on CDNA, whose accumulator runs down its
+    /// columns. Read off [`target`](Self::target)
+    /// ([`MmaProperties::accumulator_as_a`](cubecl::ir::MmaProperties::accumulator_as_a)).
     pub accumulator_as_a: bool,
 }
 
@@ -66,8 +67,7 @@ impl Hardware {
         let mma = &target.mma;
         Self {
             properties,
-            accumulator_as_a: mma.register_layout_a == mma.register_layout_acc
-                && mma.register_copy_count_a == mma.register_copy_count_acc,
+            accumulator_as_a: mma.accumulator_as_a().is_some(),
             target: Arc::new(target.clone()),
         }
     }
@@ -332,9 +332,9 @@ impl Hardware {
     }
 
     /// Whether a stage may be filled by the TMA engine: the bulk tensor copy, and the barriers its
-    /// copies land on, as the tile DSL asks ([`Delivery::runs_on`]).
+    /// copies land on, as the tile DSL asks ([`CopyEngine::runs_on`]).
     pub fn bulk_tensor_copy(&self) -> bool {
-        Delivery::Tma.runs_on(&self.properties).is_ok()
+        CopyEngine::Tma.runs_on(&self.properties).is_ok()
     }
 
     /// Whether the device contracts 8-bit floats through its manual matrix instruction, whose units
@@ -353,9 +353,16 @@ impl Hardware {
     }
 
     /// Whether a stage may be filled by the units' async copies: the copy engine, and the
-    /// barriers its copies land on, as the tile DSL asks ([`Delivery::runs_on`]).
+    /// barriers its copies land on, as the tile DSL asks ([`CopyEngine::runs_on`]).
     pub fn unit_async_copy(&self) -> bool {
-        Delivery::AsyncPerUnit.runs_on(&self.properties).is_ok()
+        CopyEngine::AsyncCopy.runs_on(&self.properties).is_ok()
+    }
+
+    /// The engine the tile's Lowering moves `source` into its stage with on this device: every
+    /// engine decision a kernel selection makes, the tensor maps a launch binds included, is this
+    /// one, so the two never disagree.
+    pub fn stage_engine(&self, source: &MoveSource, destination: &MoveDestination) -> CopyEngine {
+        CopyEngine::for_move(&self.properties, source, destination)
     }
 }
 
@@ -508,7 +515,9 @@ impl BlockScaledMma {
             true => (self.shape.a_type, self.form.lhs),
             false => (self.shape.b_type, self.form.rhs),
         };
-        code == values && block == self.form.block && ElemType::Float(kind).size_bits() == 8
+        code == values
+            && block == self.form.block_value_count
+            && ElemType::Float(kind).size_bits() == 8
     }
 
     /// Whether the instruction reads, as the `lhs` input or the other, codes packed under
@@ -566,7 +575,7 @@ pub const NVFP4_FORM: BlockScaledOperands = BlockScaledOperands {
     lhs: FloatKind::E2M1x2,
     rhs: FloatKind::E2M1x2,
     scales: FloatKind::E4M3,
-    block: NVFP4_BLOCK,
+    block_value_count: NVFP4_BLOCK,
 };
 
 /// Whether `hw` offers NVFP4's block-scaled instruction ([`NVFP4_FORM`]): a preset of
@@ -677,6 +686,7 @@ mod tests {
             min_tensor_cores_dim: None,
             max_vector_size: 4,
             cube_mma_reserved_shared_memory: 0,
+            max_unit_register_count: None,
         };
         let identity = DeviceIdentity {
             name: "fixture".into(),
@@ -876,7 +886,7 @@ mod tests {
         let offered: Vec<_> = block_scaled_mma(&hw).collect();
         assert_eq!(offered.len(), 1);
         assert_eq!(offered[0].shape, MmaConfig { k: 64, ..unscaled });
-        assert_eq!(offered[0].form.block, 16);
+        assert_eq!(offered[0].form.block_value_count, 16);
     }
 
     /// Each format reaches the instruction of its own codes, scales and block, and only it: NVFP4
@@ -912,13 +922,13 @@ mod tests {
                     lhs: fp4,
                     rhs: fp4,
                     scales: FloatKind::E4M3,
-                    block: 16
+                    block_value_count: 16
                 },
                 64
             ))
         );
         assert_eq!(
-            form((&mxfp4, 32), (&mxfp4, 32)).map(|(f, k)| (f.scales, f.block, k)),
+            form((&mxfp4, 32), (&mxfp4, 32)).map(|(f, k)| (f.scales, f.block_value_count, k)),
             Some((FloatKind::UE8M0, 32, 64))
         );
         assert_eq!(
@@ -928,7 +938,7 @@ mod tests {
                     lhs: FloatKind::E4M3,
                     rhs: FloatKind::E4M3,
                     scales: FloatKind::UE8M0,
-                    block: 32
+                    block_value_count: 32
                 },
                 32
             ))

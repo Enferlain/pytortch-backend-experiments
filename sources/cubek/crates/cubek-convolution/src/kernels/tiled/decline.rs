@@ -13,7 +13,8 @@ pub enum ConvDecline {
     /// Input channels that are not a whole number of groups of the weight's input channels, or
     /// filters that the same number of groups does not divide.
     Groups,
-    /// A group of one input and one output channel, which the depthwise kernel serves.
+    /// A group of one input and one output channel, whose channels the operation, the bias or the
+    /// routine would have to contract or read along.
     Depthwise,
     /// A convolution over no spatial dim.
     NoSpatialDim,
@@ -60,10 +61,17 @@ pub enum ConvDecline {
     /// A setting that asks for a warpgroup MMA, whose stages only the TMA engine lands and which
     /// this convolution's fill never does.
     WgmmaUnserved,
-    /// Flattened output positions in an operation other than a forward, or over one spatial dim.
+    /// A flattened batch and output positions in a transposed forward or a phased data backward,
+    /// or over one spatial dim.
     Unflattenable,
-    /// A setting that flattens the output positions where the problem does not, or the reverse.
+    /// A setting that flattens the batch and the output positions where the problem does not, or
+    /// the reverse.
     FlattenElsewhere,
+    /// A setting that spreads planes across a dimension the problem does not have: a forward
+    /// that flattens its batch into the rows and has no groups.
+    NothingAcross,
+    /// A setting whose stages are not cut into tiles of the instruction.
+    StageNotInTiles,
 }
 
 impl ConvDecline {
@@ -78,7 +86,7 @@ impl ConvDecline {
                 "the tiled convolution's input channels are a whole number of groups of the weight's input channels, and its filters split into that same number of groups"
             }
             Self::Depthwise => {
-                "a group of one input and one output channel is a depthwise convolution, which has a kernel of its own"
+                "a group of one input and one output channel is a depthwise convolution, which has no channels to contract and none for a bias to read along"
             }
             Self::NoSpatialDim => "the tiled convolution has at least one spatial dimension",
             Self::TooManySpatialDims => {
@@ -105,13 +113,13 @@ impl ConvDecline {
                 "the tiled convolution contracts at least one cell for each element it writes, a sum of nothing is not stored"
             }
             Self::ForwardExtent => {
-                "the forward output's extent is (input + 2 padding - dilation (taps - 1) - 1) / stride + 1 along each spatial dimension"
+                "the forward output's extent is (input + padding + end padding - dilation (taps - 1) - 1) / stride + 1 along each spatial dimension, the end padding the padding or, omitted, none"
             }
             Self::WeightGradExtent => {
-                "the output gradient's extent is (input + 2 padding - dilation (weight gradient taps - 1) - 1) / stride + 1 along each spatial dimension"
+                "the output gradient's extent is (input + padding + end padding - dilation (weight gradient taps - 1) - 1) / stride + 1 along each spatial dimension, the end padding the padding or, omitted, none"
             }
             Self::DataGradExtent => {
-                "the output gradient's extent is (input gradient + 2 padding - dilation (taps - 1) - 1) / stride + 1 along each spatial dimension"
+                "the output gradient's extent is (input gradient + padding + end padding - dilation (taps - 1) - 1) / stride + 1 along each spatial dimension, the end padding the padding or, omitted, none"
             }
             Self::PermutedTiled => {
                 "the tiled convolution cannot reorder a tiled tensor's dims or split its channels by group"
@@ -127,10 +135,16 @@ impl ConvDecline {
             }
             Self::WgmmaUnserved => "a warpgroup MMA reads its stages as the TMA engine lands them",
             Self::Unflattenable => {
-                "the tiled convolution flattens the output positions of a forward of two spatial dims or more"
+                "the tiled convolution flattens the batch and the output positions of a forward, a weight backward or an unphased data backward of two spatial dims or more"
             }
             Self::FlattenElsewhere => {
-                "the setting flattens the output positions where the problem does not, or the reverse"
+                "the setting flattens the batch and the output positions where the problem does not, or the reverse"
+            }
+            Self::NothingAcross => {
+                "the setting spreads planes across a dimension the problem does not have"
+            }
+            Self::StageNotInTiles => {
+                "the tiled convolution's stages lie in tiles of the instruction"
             }
         }
     }

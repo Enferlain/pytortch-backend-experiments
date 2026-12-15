@@ -4,12 +4,12 @@ use cubecl::tile::launch::TileOperand;
 use cubecl::tile::space::ComputeScope;
 use cubecl::tile::{Partitioning, Region, Tile, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
-use cubek_microkernel::reduce::ReduceCarrierFamily;
 use cubek_microkernel::reduce::hypercube::HypercubeLastArrivalReduceMicrokernel;
+use cubek_microkernel::reduce::{ReduceCarrierFamily, ReduceWorkItem};
 
 /// The extents a hypercube launch is handed at run time, which its kernel does not compile.
 #[derive(CubeType, CubeLaunch, Debug, Clone, Copy)]
-pub(crate) struct ReduceSplitExtents {
+pub struct ReduceSplitExtents {
     /// Parts a row is split into, a cube each.
     pub part_count: u32,
     /// Values a row holds, which a mean divides by.
@@ -17,8 +17,8 @@ pub(crate) struct ReduceSplitExtents {
 }
 
 impl ReduceSplitExtents {
-    /// The extents of `problem` split by `partitioning`, as a routine prepared it: prepare declines a
-    /// row of more values than 32 bits count.
+    /// The extents of `problem` split by `partitioning`, as a routine prepared it: prepare declines
+    /// a row of more values than 32 bits count.
     pub fn new(problem: &ReduceRoutineProblem, partitioning: &Partitioning) -> Self {
         let part = partitioning.box_of(ComputeScope::Cube).extent(REDUCED);
         Self {
@@ -29,8 +29,8 @@ impl ReduceSplitExtents {
 }
 
 /// Where `cube` sits along its row: its box of rows' counter, its part, and its part's first line
-/// in the row, its lines `row_lanes` values of the row. A box of rows' cubes share its [`BATCH`]
-/// coordinate, which counts them in.
+/// in the row, as many of the row's values a line as `item` puts in a line `N` wide. A box of
+/// rows' cubes share its [`BATCH`] coordinate, which counts them in.
 #[derive(CubeType)]
 struct SplitPlace {
     pub counter: usize,
@@ -39,7 +39,9 @@ struct SplitPlace {
 }
 
 #[cube]
-fn split_place(cube: &Region, #[comptime] row_lanes: usize) -> SplitPlace {
+fn split_place<N: Size>(cube: &Region, #[comptime] item: ReduceWorkItem) -> SplitPlace {
+    let width = N::value();
+    let row_lanes = comptime!(item.row_lanes_at_lane_count(width));
     SplitPlace {
         counter: cube.coord(BATCH),
         part: cube.coord(REDUCED),
@@ -63,14 +65,12 @@ reduce_kernel! {
     ]: HypercubeLastArrivalReduceMicrokernel,
     |microkernel, partitioning, cube, x, o, i|
     {
-        let load = x.vector_tile();
-        let row_lanes = comptime!(load.extent_along(REDUCED));
         let p = partials.tile_mut(&partitioning);
         let pi: ComptimeOption<Tile> =
             partial_indices.map(|partial_indices| partial_indices.tile_mut(&partitioning));
     }
     {
-        let place = split_place(&cube, row_lanes);
+        let place = split_place::<N>(&cube, microkernel.item());
         microkernel
             .runtime()
             .reduce::<In, Acc, Out, Idx, N, F::Carrier<Acc, N, K>>(
@@ -92,6 +92,7 @@ reduce_kernel! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernels::ReducePlanner;
     use cubecl::tile::Levels;
     use cubek_microkernel::reduce::ReduceOperation;
 
@@ -99,9 +100,13 @@ mod tests {
     fn a_row_is_split_into_as_many_parts_as_cover_it() {
         const PART_VALUE_COUNT: usize = 128;
         let problem = ReduceRoutineProblem::dense(&[2, 300], 1, ReduceOperation::Sum);
-        let levels = Levels::leaf(&problem.split_owner_box(1, PART_VALUE_COUNT))
-            .cubes(&[REDUCED, BATCH])
-            .build();
+        let levels = Levels::leaf(&ReducePlanner::split_owner_box(
+            &problem,
+            1,
+            PART_VALUE_COUNT,
+        ))
+        .cubes(&[REDUCED, BATCH])
+        .build();
         let partitioning = Partitioning::new(problem.space(), levels);
         let extents = ReduceSplitExtents::new(&problem, &partitioning);
         assert_eq!((extents.part_count, extents.value_count), (3, 300));

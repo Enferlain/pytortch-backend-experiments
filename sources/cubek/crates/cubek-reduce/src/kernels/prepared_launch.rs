@@ -12,8 +12,9 @@ use crate::kernels::routines::{ReduceSplitExtents, ReduceSplitExtentsLaunch};
 use crate::kernels::{
     CubeStagedReduceBlueprint, HypercubeAtomicReduceBlueprint, HypercubeAtomicReduceRoutine,
     HypercubeLastArrivalReduceBlueprint, PARTIALS, PlaneShuffleReduceBlueprint, ReduceBlueprint,
-    ReducePartials, ReduceRoutineProblem, ReduceTensors, ReduceWorkspace, StoredTileDestination,
-    UnitDirectReduceBlueprint, UnitDirectZeroReduceRoutine, WORKSPACE_CHECKED_BY_PREPARE, bound_at,
+    ReduceBinder, ReduceRoutineProblem, ReduceTensors, ReduceWorkspace, ReduceWorkspaceCapacity,
+    StoredTileDestination, UnitDirectReduceBlueprint, UnitDirectZeroReduceRoutine,
+    WORKSPACE_CHECKED_BY_PREPARE,
     cube_staged_reduce_kernel, hypercube_atomic_reduce_kernel,
     hypercube_last_arrival_reduce_kernel, plane_shuffle_reduce_kernel, unit_direct_reduce_kernel,
     unit_direct_zero_reduce_kernel,
@@ -196,7 +197,7 @@ struct LastArrivalPrepared {
     row_boxes: usize,
     extents: ReduceSplitExtents,
     accumulator: ElemType,
-    required_partials: ReducePartials,
+    required_partials: ReduceWorkspaceCapacity,
 }
 
 /// Shared non-atomic prepared kernel state (used by both [`PreparedReduceLaunch`]
@@ -331,7 +332,7 @@ impl PreparedNonAtomicCore {
                         });
                     };
                     if !ws
-                        .partials_in(last.accumulator)
+                        .capacity_in(last.accumulator)
                         .holds(&last.required_partials)
                     {
                         return Err(Decline::Unserved {
@@ -819,7 +820,7 @@ fn prepare_last_arrival_carrier<I: TileOperand, O: DestinationLaunch>(
     let row_boxes = problem.row_box_count_at_lane_count(blueprint.lane_count);
     let arrivals_handle = TensorHandle::new_contiguous([row_boxes], workspace.arrivals, counter);
     let bind_partials = |handle: TensorHandle, element| {
-        bound_at(
+        ReduceBinder::bind_at(
             launcher,
             problem,
             handle.binding(),
@@ -944,13 +945,15 @@ fn prepare_last_arrival_carrier<I: TileOperand, O: DestinationLaunch>(
         }
     };
 
-    let required_partials = ReducePartials {
+    let required_partials = ReduceWorkspaceCapacity {
         value_count: partial_value_count,
         index_count: match problem.operation.carrier().carries_indices() {
             true => partial_value_count,
             false => 0,
         },
         arrival_count: row_boxes,
+        partials_start_bytes: 0,
+        partial_indices_start_bytes: 0,
     };
 
     Ok((
@@ -1042,7 +1045,7 @@ pub(crate) fn prepare_stored_non_atomic<M>(
     wrap: impl FnOnce(ReduceBlueprint<M>) -> NonAtomicBlueprint,
 ) -> Result<PreparedReduceLaunch, PrepareLaunchError> {
     let problem = tensors.problem();
-    let (launcher, binding) = tensors.bind(&blueprint, &grid)?;
+    let (launcher, binding) = ReduceBinder::bind(tensors, &blueprint, &grid)?;
     let (in_prep, in_arg) = PreparedTileTensor::from_bound(binding.input, problem.elements.input);
     let (out_prep, out_arg) = PreparedTileTensor::from_bound(binding.out, problem.elements.out);
     let (idx_prep, idx_arg) = match (binding.indices, problem.indices) {
@@ -1082,7 +1085,7 @@ pub(crate) fn prepare_unbound_to_non_atomic<M, I: TileOperand, O: DestinationLau
     wrap: impl FnOnce(ReduceBlueprint<M>) -> NonAtomicBlueprint,
 ) -> Result<PreparedReduceUnboundLaunch<I, O>, PrepareLaunchError> {
     let problem = tensors.problem();
-    let (launcher, binding) = tensors.bind(&blueprint, &grid)?;
+    let (launcher, binding) = ReduceBinder::bind_unbound_io(tensors, &blueprint, &grid)?;
     let input_unbound = binding.input.clone();
     let input_spec = Arc::new(input_unbound.spec.clone());
     let output_unbound = binding.out.clone();
@@ -1118,8 +1121,8 @@ pub(crate) fn prepare_stored_atomic(
     let problem = tensors.problem();
     let (zero_bp, zero_grid) = UnitDirectZeroReduceRoutine::prepare_first_served(hw, problem)?;
     let (blueprint, grid) = prepared;
-    let (zero_launcher, zero_out_bound) = tensors.bind_out(&zero_bp, &zero_grid)?;
-    let (atomic_launcher, binding) = tensors.bind(&blueprint, &grid)?;
+    let (zero_launcher, zero_out_bound) = ReduceBinder::bind_out(tensors, &zero_bp, &zero_grid)?;
+    let (atomic_launcher, binding) = ReduceBinder::bind(tensors, &blueprint, &grid)?;
 
     let (zero_out_prep, zero_out_arg) =
         PreparedTileTensor::from_bound(zero_out_bound, problem.elements.out);

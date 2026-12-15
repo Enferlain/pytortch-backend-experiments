@@ -12,15 +12,25 @@ use cubecl::prelude::{CubeElement, Scalar};
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
 use cubecl::zspace::{Shape, shape};
+use cubek_matmul::Matmul;
 use cubek_matmul::kernels::{
-    MatmulRoutine,
+    MatmulRoutine, MatmulTensors, MatmulWorkspace, MatmulWorkspaceBytes,
     tensor::{PlainTensor, StoredTensor},
 };
 use cubek_microkernel::matmul::MatmulMicrokernel;
+use cubek_microkernel::matmul::cube::MatmulCubeWrite;
 use cubek_std::Hardware;
 use cubek_test_utils::{HostData, ScopeChecker, TestInput, Written};
 
 use crate::matmul::{Declines, F16, F32, I32, Product};
+
+/// A workspace of `bytes` on `client` that an earlier launch left its counters away from zero in.
+pub(crate) fn used_workspace(client: &Client, bytes: MatmulWorkspaceBytes) -> MatmulWorkspace {
+    MatmulWorkspace {
+        arrivals: client.create_from_slice(&vec![7; bytes.arrivals_bytes as usize]),
+        ..MatmulWorkspace::allocate(client, bytes)
+    }
+}
 
 /// A product a routine launches by name: the tensors it hands the routine, and what the host says
 /// the routine writes.
@@ -52,7 +62,7 @@ pub(crate) trait RoutineProduct: Debug + Clone {
             .dtype(element)
             .custom(vec![f32::NAN; cells])
             .generate_without_host_data();
-        (handle.clone(), PlainTensor::of_handle(handle))
+        (handle.clone(), PlainTensor::from_handle(handle))
     }
 
     /// The largest difference from the reference accepted.
@@ -72,14 +82,24 @@ impl RoutineProduct for Product {
         M: MatmulMicrokernel,
     {
         let (lhs, rhs, out) = self.tensors(client);
-        routine.launch_into(
-            hw,
+        let _ = routine;
+        let tensors = MatmulTensors::writing_into(
             client,
-            StoredTensor::plain(PlainTensor::of_handle(lhs)),
-            StoredTensor::plain(PlainTensor::of_handle(rhs)),
-            PlainTensor::of_handle(out.clone()),
-            settings,
+            StoredTensor::plain(PlainTensor::from_handle(lhs)),
+            StoredTensor::plain(PlainTensor::from_handle(rhs)),
+            PlainTensor::from_handle(out.clone()),
+            R::ROWS_KIND,
         )?;
+        let tensors = if R::WRITE == MatmulCubeWrite::LastArrival {
+            match Matmul::workspace_bytes_for_problem(hw, &tensors.problem()) {
+                Some(bytes) => tensors.with_workspace(used_workspace(client, bytes)),
+                None => tensors,
+            }
+        } else {
+            tensors
+        };
+        let (blueprint, grid) = R::prepare(hw, &tensors.problem(), settings)?;
+        R::dispatch_into_buffer(&tensors, blueprint, grid)?;
         Ok(out)
     }
 
@@ -253,5 +273,5 @@ pub(crate) fn upload<E: CubeElement + Scalar>(
         client.create(Bytes::from_elems(values.to_vec())),
         E::elem_type_native(),
     );
-    PlainTensor::of_handle(handle)
+    PlainTensor::from_handle(handle)
 }

@@ -439,7 +439,7 @@ fn device(index: u32) -> Result<&'static Bridged, String> {
     let candidate_by_name = candidates
         .iter()
         .enumerate()
-        .map(|(i, c)| (c.name().clone(), i))
+        .map(|(i, c)| (c.name().to_owned(), i))
         .collect();
     let composed_candidates = ComposeCandidate::list(&hw);
     let composed_candidate_by_name = composed_candidates
@@ -717,7 +717,7 @@ fn query_reduce_candidates(
         axis,
         ReduceOperation::Sum,
         elements,
-        false,
+        cubek_reduce::ReduceOutputMode::Single,
     );
 
     let mut prepared_groups: Vec<ReducePrepared> = Vec::new();
@@ -1041,7 +1041,8 @@ pub unsafe extern "C" fn bridge_reduce_launch(
                     )
                 };
                 let mut tensors =
-                    ReduceTensors::new(client, input, output, axis, ReduceOperation::Sum, elements);
+                    ReduceTensors::new(client, input, output, axis, ReduceOperation::Sum, elements)
+                        .map_err(|e| format!("{e}"))?;
                 if has_ws {
                     tensors = tensors.with_workspace(ReduceWorkspace {
                         partials: handles[2].clone(),
@@ -1684,7 +1685,8 @@ pub unsafe extern "C" fn bridge_prepare_reduce(
                 )
             };
             let mut tensors =
-                ReduceTensors::new(client, input, output, axis, ReduceOperation::Sum, elements);
+                ReduceTensors::new(client, input, output, axis, ReduceOperation::Sum, elements)
+                    .map_err(|e| format!("{e}"))?;
             if has_ws {
                 tensors = tensors.with_workspace(ReduceWorkspace {
                     partials: handles[2].clone(),
@@ -2336,7 +2338,8 @@ mod prepared_tests {
             1,
             ReduceOperation::Sum,
             elements,
-        );
+        )
+        .expect("ReduceTensors::new");
         let launcher = cand.prepare_launch(&tensors).expect("prepare_launch");
         PreparedEntry::Reduce(PreparedReduceEntry {
             launcher,

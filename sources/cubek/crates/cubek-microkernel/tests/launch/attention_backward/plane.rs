@@ -5,20 +5,19 @@
 use cubecl::prelude::*;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::space::{CubeOrder, PlaneOrder};
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Partitioning, TileTensor};
 use cubecl::{self as cubecl, cube};
 use cubek_microkernel::attention::{AttentionVisibility, B, G, KV, Q, S, VisibleKeys};
 use cubek_microkernel::attention_backward::key_gradient::plane::{
     PlaneKeyGradientMicrokernel, PlaneKeyGradientMicrokernelSettings,
-    plane_fragment_key_gradient_microkernel,
 };
 use cubek_microkernel::attention_backward::query_gradient::plane::{
     PlaneQueryGradientMicrokernel, PlaneQueryGradientMicrokernelSettings,
-    plane_fragment_query_gradient_microkernel,
 };
 use cubek_microkernel::attention_backward::{AttentionBackwardOperand, AttentionBackwardWorkItem};
 use cubek_std::Hardware;
-use cubek_std::microkernel::{Microkernel, StageRing};
+use cubek_std::microkernel::Microkernel;
 
 use super::{
     AttentionBackwardLaunch, AttentionBackwardOperandArgs, AttentionBackwardWrites, OneSequence,
@@ -31,7 +30,7 @@ pub struct PlaneQueryGradientLaunch {
     pub microkernel: PlaneQueryGradientMicrokernel,
     pub item: AttentionBackwardWorkItem,
     pub seq: [usize; 2],
-    ring: StageRing,
+    ring: Pipelining,
     plane_width: u32,
 }
 
@@ -54,7 +53,6 @@ impl PlaneQueryGradientLaunch {
             microkernel.seq_kv(),
             microkernel.window_bytes(&item),
             0,
-            plane_width,
         )?;
         Ok(Self {
             microkernel,
@@ -134,7 +132,7 @@ pub struct PlaneKeyGradientLaunch {
     pub microkernel: PlaneKeyGradientMicrokernel,
     pub item: AttentionBackwardWorkItem,
     pub seq: [usize; 2],
-    ring: StageRing,
+    ring: Pipelining,
     plane_width: u32,
 }
 
@@ -157,7 +155,6 @@ impl PlaneKeyGradientLaunch {
             microkernel.seq_q(),
             microkernel.window_bytes(&item),
             0,
-            plane_width,
         )?;
         Ok(Self {
             microkernel,
@@ -228,6 +225,18 @@ impl AttentionBackwardLaunch for PlaneKeyGradientLaunch {
 }
 
 /// The one plane's queries: their dot products, then their gradient over every key.
+///
+/// # Operands
+///
+/// - `query` `[b, kv, g, q, d]`, `key` `[b, kv, s, d]`, `value` `[b, kv, s, dv]`: the forward's
+///   operands, read.
+/// - `out`, `out_gradient` `[b, kv, g, q, dv]`: the forward's output and its gradient, read.
+/// - `logsumexp` `[b, kv, g, q]`: each query's logsumexp the forward left, read.
+/// - `delta` `[b, kv, g, q]`: each query's `Σ_dv out_gradient · out`, written.
+/// - `query_gradient` `[b, kv, g, q, d]`: written.
+/// - `queries`, `keys`: the problem's extents along `Q` and `S`, which the visibility reads.
+/// - `scale`: the scale the forward multiplied the scores by.
+/// - `partitioning`: the test's partitioning of the problem's space.
 #[cube(launch_unchecked)]
 fn plane_query_gradient_kernel<EA: Float, ES: Float>(
     query: &TileTensor<'_>,
@@ -243,7 +252,7 @@ fn plane_query_gradient_kernel<EA: Float, ES: Float>(
     scale: f32,
     partitioning: Partitioning,
     #[comptime] microkernel: PlaneQueryGradientMicrokernel,
-    #[comptime] ring: StageRing,
+    #[comptime] ring: Pipelining,
     #[comptime] visibility: AttentionVisibility,
     #[define(EA, ES)] _elements: [ElemType; 2],
 ) {
@@ -258,8 +267,8 @@ fn plane_query_gradient_kernel<EA: Float, ES: Float>(
     let visible = VisibleKeys::of_keys(keys, queries, visibility);
     let bias = visible.bias::<EA>(&partitioning);
     for plane in &partitioning {
-        let steps = visible.steps(&plane, microkernel.seq_q(), microkernel.seq_kv(), 1usize);
-        plane_fragment_query_gradient_microkernel::<EA, ES>(
+        let steps = visible.key_steps(&plane, microkernel.seq_q(), microkernel.seq_kv());
+        microkernel.runtime().query_gradient::<EA, ES>(
             &plane,
             &d_q.at(&plane),
             &delta.at(&plane),
@@ -272,7 +281,6 @@ fn plane_query_gradient_kernel<EA: Float, ES: Float>(
             &bias.at(&plane),
             steps,
             EA::cast_from(scale),
-            microkernel,
             ring,
             1usize,
         );
@@ -280,6 +288,17 @@ fn plane_query_gradient_kernel<EA: Float, ES: Float>(
 }
 
 /// The one plane's keys: their gradient and their values' over every query.
+///
+/// # Operands
+///
+/// - `query` `[b, kv, g, q, d]`, `key` `[b, kv, s, d]`, `value` `[b, kv, s, dv]`: the forward's
+///   operands, read.
+/// - `out_gradient` `[b, kv, g, q, dv]`: the output's gradient, read.
+/// - `logsumexp`, `delta` `[b, kv, g, q]`: each query's logsumexp and dot product, read.
+/// - `key_gradient` `[b, kv, s, d]`, `value_gradient` `[b, kv, s, dv]`: written.
+/// - `queries`, `keys`: the problem's extents along `Q` and `S`, which the visibility reads.
+/// - `scale`: the scale the forward multiplied the scores by.
+/// - `partitioning`: the test's partitioning of the problem's space.
 #[cube(launch_unchecked)]
 fn plane_key_gradient_kernel<EA: Float, ES: Float>(
     query: &TileTensor<'_>,
@@ -295,7 +314,7 @@ fn plane_key_gradient_kernel<EA: Float, ES: Float>(
     scale: f32,
     partitioning: Partitioning,
     #[comptime] microkernel: PlaneKeyGradientMicrokernel,
-    #[comptime] ring: StageRing,
+    #[comptime] ring: Pipelining,
     #[comptime] visibility: AttentionVisibility,
     #[define(EA, ES)] _elements: [ElemType; 2],
 ) {
@@ -313,8 +332,8 @@ fn plane_key_gradient_kernel<EA: Float, ES: Float>(
     let visible = VisibleKeys::of_keys(keys, queries, visibility);
     let bias = visible.keys_first_bias::<EA>(&partitioning);
     for plane in &partitioning {
-        let first_step = visible.first_query_step(&plane, microkernel.seq_q());
-        plane_fragment_key_gradient_microkernel::<EA, ES>(
+        let steps = visible.query_steps(&plane, microkernel.seq_kv(), microkernel.seq_q());
+        microkernel.runtime().key_gradient::<EA, ES>(
             &plane,
             &d_k.at(&plane),
             &d_v.at(&plane),
@@ -325,9 +344,8 @@ fn plane_key_gradient_kernel<EA: Float, ES: Float>(
             &lse.at(&plane),
             &delta.at(&plane),
             &bias.at(&plane),
-            first_step,
+            steps,
             EA::cast_from(scale),
-            microkernel,
             ring,
             1usize,
         );
