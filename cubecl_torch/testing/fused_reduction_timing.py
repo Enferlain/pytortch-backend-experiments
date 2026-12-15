@@ -6,7 +6,7 @@ range, its kernels' durations summed. Burn (an external program, ``--burn``):
 twenty calls per case; each kernel name's median over the last ten calls,
 summed, is one call. From the repository root::
 
-    stage0/.venv/bin/python -m cubecl_torch.testing.fused_reduction_timing run \\
+    .venv/bin/python -m cubecl_torch.testing.fused_reduction_timing run \\
         --gpu 3080 --burn BIN --burn-mode stock --burn-mode PROBE_CREDIT=1 \\
         --out cubecl_torch/testing/results/fused-reduction-timing-3080.json
 

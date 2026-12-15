@@ -63,35 +63,10 @@ def injected_ms(identity, perturb=None):
 
 
 def _stage5_setup(cache):
-    os.environ.setdefault("STAGE0_CARGO_PROFILE", "release")
-    from stage1 import evidence
-
-    evidence.guard()
-    import torch
-
-    # The harness installed the Inductor overlay once; concurrent re-installs
-    # would race on its fixed directory, so workers only put it on the path.
-    overlay = REPO / "stage1/overlay/torch"
-    if not (overlay / "_inductor").is_dir():
-        raise RuntimeError(
-            "Inductor overlay missing; run the harness, which installs it"
-        )
-    torch.__path__.insert(0, str(overlay))
-    from stage5 import artifact, timing
-    from stage5 import runtime as tuning
-    from stage5.backend import compile_backend
-
-    # Fixed cache root under stage5/: redirect it to an empty directory whose
-    # source files are symlinks, so identity hashing still reads the originals.
-    artifact.compiler_identity(0)
-    root = Path(cache) / "stage5-root"
-    root.mkdir(parents=True, exist_ok=True)
-    for path in (REPO / "stage5").iterdir():
-        if path.suffix in (".py", ".json"):
-            with contextlib.suppress(FileExistsError):  # a concurrent worker's
-                (root / path.name).symlink_to(path)
-    artifact.ROOT = tuning.ROOT = root
-    return torch, compile_backend, tuning, timing, lambda c: c.kernel.plan
+    raise RuntimeError(
+        "stage5 was retired and archived under git tag archive/pre-consolidation-stages; "
+        "run with impls=('package',) or use manifest_check instead."
+    )
 
 
 def _package_setup(cache):
@@ -195,7 +170,7 @@ def worker(impl, policy, names, cache, perturb=None, out=None):
     torch, compile_backend, tuning, timing, plan_of = setup(cache)
     from functools import partial
 
-    from stage5.corpus import cases, fixture
+    from cubecl_torch.testing.corpus import cases, fixture
 
     torch._dynamo.config.recompile_limit = 128
     torch._dynamo.config.suppress_errors = False
@@ -509,7 +484,7 @@ def main(argv=None):
         )
         Path(args.out).write_text(json.dumps(results, indent=1))
         return 0
-    from stage5.corpus import cases
+    from cubecl_torch.testing.corpus import cases
 
     names = [n for n in args.names.split(",") if n] or [c.name for c in cases()]
     # compare() reads the saved output tensors, so the work directory must

@@ -4,9 +4,9 @@ Each path runs in the interpreter that matches it: eager and CubeCL in the isola
 Triton-free 3.14t environment, Triton in the sd-scripts environment.
 
 Example:
-  stage0/.venv/bin/python scoreboard/run_all.py                      # everything, fail-fast CubeCL
-  stage0/.venv/bin/python scoreboard/run_all.py --on-reject record   # CubeCL inventory run
-  stage0/.venv/bin/python scoreboard/run_all.py --workloads sdxl --resolution 512
+  .venv/bin/python scoreboard/run_all.py                      # everything, fail-fast CubeCL
+  .venv/bin/python scoreboard/run_all.py --on-reject record   # CubeCL inventory run
+  .venv/bin/python scoreboard/run_all.py --workloads sdxl --resolution 512
 """
 
 from __future__ import annotations
@@ -26,10 +26,10 @@ from scoreboard.report import render
 
 PYTHON = {
     "eager": os.environ.get(
-        "SCOREBOARD_ISOLATED_PYTHON", str(ROOT / "stage0/.venv/bin/python")
+        "SCOREBOARD_ISOLATED_PYTHON", str(ROOT / ".venv/bin/python")
     ),
     "cubecl": os.environ.get(
-        "SCOREBOARD_ISOLATED_PYTHON", str(ROOT / "stage0/.venv/bin/python")
+        "SCOREBOARD_ISOLATED_PYTHON", str(ROOT / ".venv/bin/python")
     ),
     "triton": os.environ.get(
         "SCOREBOARD_TRITON_PYTHON", "/home/imi/Projects/sd-scripts/.venv-wsl/bin/python"

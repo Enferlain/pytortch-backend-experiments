@@ -19,7 +19,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 MARKDOWN = HERE / "coverage_inventory.md"
-INDUCTOR = REPO / "stage0" / "python-deps" / "torch" / "_inductor"
+INDUCTOR = REPO / ".venv" / "python-deps" / "torch" / "_inductor"
 
 STATUS_MEANING = {
     "implemented": "works for the declared domain in its note (dtypes, modes, "

@@ -27,7 +27,12 @@ from pathlib import Path
 
 import torch
 
-DATA = Path(__file__).resolve().parent / "results" / "transcendental-reference.pt"
+DATA = (
+    Path(__file__).resolve().parent
+    / "results"
+    / "transcendental-float-math"
+    / "transcendental-reference.pt"
+)
 FLOATS = (torch.float32, torch.float16, torch.bfloat16)
 N = 2048
 INF, NAN = float("inf"), float("nan")

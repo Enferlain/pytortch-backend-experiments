@@ -17,9 +17,9 @@ unseen dynamic geometries, with optional matched Inductor+Triton comparison:
      with the GIL disabled.
 
 Examples:
-    stage0/.venv/bin/python -m cubecl_torch.testing.dispatch_benchmark --dry-run
+    .venv/bin/python -m cubecl_torch.testing.dispatch_benchmark --dry-run
 
-    stage0/.venv/bin/python -m cubecl_torch.testing.dispatch_benchmark \\
+    .venv/bin/python -m cubecl_torch.testing.dispatch_benchmark \\
         --device 3080 --with-triton \\
         --out cubecl_torch/testing/results/warm-dispatch-baseline-3080.json
 """

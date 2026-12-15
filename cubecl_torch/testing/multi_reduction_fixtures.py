@@ -4,7 +4,7 @@ Milestone 2A/2B (`multi-reduction-compose` and `welford-compose-carrier`).
 Run with the isolated CubeCL venv on a CUDA GPU to regenerate::
 
     CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 \
-        stage0/.venv/bin/python -m cubecl_torch.testing.multi_reduction_fixtures
+        .venv/bin/python -m cubecl_torch.testing.multi_reduction_fixtures
 
 Each fixture records the exact schema-3 semantic descriptor, resolved load/store
 layouts, runtime scalar values, and expected structural properties emitted by

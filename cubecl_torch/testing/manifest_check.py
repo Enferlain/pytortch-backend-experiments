@@ -117,7 +117,7 @@ def check(names=None, policies=("baseline", "first_use"), jobs=6, work=None):
 def compile_corpus(policies=("baseline", "first_use"), jobs=6, work=None):
     """Package results for every corpus case, as ``record`` takes them."""
     from cubecl_torch.testing import equivalence
-    from stage5.corpus import cases
+    from cubecl_torch.testing.corpus import cases
 
     names = [c.name for c in cases()]
     return equivalence.run(

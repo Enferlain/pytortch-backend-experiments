@@ -13,7 +13,8 @@ from cubecl_torch.runtime.artifact import (
 )
 
 REPO = Path(__file__).resolve().parents[2]
-STAGE0_PTX = REPO / "stage0/artifacts/cpp/kernel.ptx"
+DATA = Path(__file__).resolve().parent / "data"
+STAGE0_PTX = DATA / "stage0_sin_plus_one.ptx"
 EXTENT_LIMIT = 1 << 24
 
 
@@ -54,7 +55,6 @@ def stage0_sin_plus_one(**overrides):
     return KernelArtifact(**{**fields, **overrides})
 
 
-DATA = Path(__file__).resolve().parent / "data"
 STORAGE_DTYPES = {
     "float32": "float32",
     "float16": "float16",

@@ -635,7 +635,8 @@ def test_launch_host_cost_against_triton():
     ``results/torch-runtime-bridge.md``."""
     reference = json.loads(
         (
-            REPO / "cubecl_torch/testing/results/launch-cost-instructions.json"
+            REPO
+            / "cubecl_torch/testing/results/runtime-bridge/launch-cost-instructions.json"
         ).read_text()
     )
     triton = min(reference["instructions_per_launch"]["triton"])

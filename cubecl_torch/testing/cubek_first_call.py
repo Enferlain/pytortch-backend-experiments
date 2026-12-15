@@ -7,7 +7,7 @@ measured slower than Triton withdrawn: unit everywhere, plane on 2048x4099
 and 7x2049) and ``triton`` (Inductor's own backend, in the Triton venv). From
 the repository root::
 
-    stage0/.venv/bin/python -m cubecl_torch.testing.cubek_first_call run --gpu 3080 \\
+    .venv/bin/python -m cubecl_torch.testing.cubek_first_call run --gpu 3080 \\
         --rounds 5 --out cubecl_torch/testing/results/cubek-first-call-3080.json
 
 ``once`` is the per-process worker.

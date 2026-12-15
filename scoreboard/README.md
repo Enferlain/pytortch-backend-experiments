@@ -5,7 +5,7 @@ the two alternatives a CPython 3.14t user has today:
 
 | Path | Environment | GIL | Role |
 | --- | --- | --- | --- |
-| `eager` | isolated 3.14t, no Triton (`stage0/.venv`) | off | floor: what users have without compilation |
+| `eager` | isolated 3.14t, no Triton (`.venv`) | off | floor: what users have without compilation |
 | `triton` | sd-scripts environment (`.venv-wsl`) | re-enabled by libtriton | target: get within a small % of this |
 | `cubecl` | isolated 3.14t, no Triton | off | the CubeCL backend (`cubecl_torch.inductor`; results before 2026-10-20 used `stage5.backend`) |
 
@@ -101,10 +101,10 @@ Deviations from the trainer, deliberately recorded:
 ## Running
 
 ```bash
-stage0/.venv/bin/python scoreboard/run_all.py                      # all workloads/paths, CubeCL fail-fast
-stage0/.venv/bin/python scoreboard/run_all.py --on-reject record   # CubeCL inventory: record every rejection
-stage0/.venv/bin/python scoreboard/run_all.py --workloads sdxl --paths triton,cubecl --passthrough --resolution 512
-stage0/.venv/bin/python scoreboard/report.py scoreboard/results/<run>   # re-render summary.md
+.venv/bin/python scoreboard/run_all.py                      # all workloads/paths, CubeCL fail-fast
+.venv/bin/python scoreboard/run_all.py --on-reject record   # CubeCL inventory: record every rejection
+.venv/bin/python scoreboard/run_all.py --workloads sdxl --paths triton,cubecl --passthrough --resolution 512
+.venv/bin/python scoreboard/report.py scoreboard/results/<run>   # re-render summary.md
 ```
 
 Raw results go to `scoreboard/results/<run>/` (not tracked in git). Each run writes one JSON and

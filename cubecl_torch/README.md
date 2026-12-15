@@ -35,7 +35,7 @@ versions; `main.rs` dispatches on them.
 
 ## Environment
 
-Everything runs in the isolated free-threaded venv, `stage0/.venv` (CPython 3.14t, no Triton,
+Everything runs in the isolated free-threaded venv, `.venv` (CPython 3.14t, no Triton,
 PyTorch symlinked from the pinned wheel). Run from the repository root with that interpreter.
 
 The artifact cache root is resolved in this order: `cubecl_torch.runtime.cache.configure(path)`,
@@ -86,9 +86,9 @@ records a watchdog live dump. Run it when changing indirect indexing or bounds c
 GPU nothing else is using:
 
 ```bash
-stage0/.venv/bin/python -m pytest cubecl_torch/testing
-CUBECL_TORCH_SLOW=1 stage0/.venv/bin/python -m pytest cubecl_torch/testing -k rust_suite
-CUBECL_TORCH_GPU_TRAPS=1 stage0/.venv/bin/python -m pytest cubecl_torch/testing -k device_bounds_trap
+.venv/bin/python -m pytest cubecl_torch/testing
+CUBECL_TORCH_SLOW=1 .venv/bin/python -m pytest cubecl_torch/testing -k rust_suite
+CUBECL_TORCH_GPU_TRAPS=1 .venv/bin/python -m pytest cubecl_torch/testing -k device_bounds_trap
 ```
 
 Use the backend:
@@ -109,8 +109,8 @@ which cases, regions and files changed. Re-record only after reviewing every dif
 (`record` compiles the corpus with this package):
 
 ```bash
-stage0/.venv/bin/python -m cubecl_torch.testing.manifest_check check --jobs 6
-stage0/.venv/bin/python -m cubecl_torch.testing.manifest_check record --jobs 6
+.venv/bin/python -m cubecl_torch.testing.manifest_check check --jobs 6
+.venv/bin/python -m cubecl_torch.testing.manifest_check record --jobs 6
 ```
 
 The corpus is mostly sums. `native_matrix` byte-compares two compiler binaries over a reduction
@@ -120,7 +120,7 @@ checks determinism across processes (the suite does this); for a refactor or Cub
 build the old revision in a worktree with its own `CARGO_TARGET_DIR` and compare:
 
 ```bash
-stage0/.venv/bin/python -m cubecl_torch.testing.native_matrix OLD_BIN \
+.venv/bin/python -m cubecl_torch.testing.native_matrix OLD_BIN \
     cubecl_torch/native/target/release/cubecl-stage0
 ```
 
@@ -138,9 +138,9 @@ Structural equivalence against the Stage 5 backend was retired when CubeCL moved
 Warm per-launch host overhead against Stage 5, and regeneration of the gate contract inventory:
 
 ```bash
-stage0/.venv/bin/python -m cubecl_torch.testing.host_overhead \
+.venv/bin/python -m cubecl_torch.testing.host_overhead \
     --out cubecl_torch/testing/results/host-overhead.json
-stage0/.venv/bin/python -m cubecl_torch.testing.contract_inventory
+.venv/bin/python -m cubecl_torch.testing.contract_inventory
 ```
 
 ## Running the checks
@@ -151,7 +151,7 @@ stored Triton data (`test_reduction_extrema`, `test_float_extrema`, the Welford 
 special-value and band tests, each 40–90 s).
 
 ```bash
-stage0/.venv/bin/python -m pytest -q -n 4 cubecl_torch/testing
+.venv/bin/python -m pytest -q -n 4 cubecl_torch/testing
 ```
 
 Approximate durations on this machine: manifest check and record about 10 minutes each

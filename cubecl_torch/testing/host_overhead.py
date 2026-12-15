@@ -12,7 +12,6 @@ that noise.
 
 import argparse
 import json
-import os
 import statistics
 import sys
 import time
@@ -94,42 +93,25 @@ def time_launches(call, scalars, tensors, count):
 def measure(rounds=15, launches=400):
     import torch
 
-    os.environ.setdefault("STAGE0_CARGO_PROFILE", "release")
     from cubecl_torch.compiler.nvrtc import STAGE5
     from cubecl_torch.inductor.kernels import CompiledKernel
-    from stage5 import artifact
 
     rows = []
     for label, semantic, plan, scalars, tensors in kernels():
-        stage5 = artifact.CompiledKernel(semantic, 0, plan)
-        # Byte-identical PTX needs Stage 5's numerics.
         package = CompiledKernel(semantic, 0, plan, numerics=STAGE5)
-        assert (
-            stage5.directory / "kernel.ptx"
-        ).read_bytes() == package.kernel.artifact.ptx
-        for call in (stage5, package):
-            time_launches(call, scalars, tensors, 50)  # warm layout/metadata caches
+        time_launches(package, scalars, tensors, 50)  # warm layout/metadata caches
         torch.cuda.synchronize()
-        samples = {"stage5": [], "package": []}
-        for r in range(rounds):
-            order = ("stage5", "package") if r % 2 == 0 else ("package", "stage5")
-            for name in order:
-                call = stage5 if name == "stage5" else package
-                samples[name].append(time_launches(call, scalars, tensors, launches))
-                torch.cuda.synchronize()
-        medians = {k: statistics.median(v) for k, v in samples.items()}
-        noise = max(
-            statistics.median(abs(v - medians[k]) for v in samples[k]) * 3
-            for k in samples
-        )
+        samples = []
+        for _ in range(rounds):
+            samples.append(time_launches(package, scalars, tensors, launches))
+            torch.cuda.synchronize()
+        median = statistics.median(samples)
+        noise = statistics.median(abs(v - median) for v in samples) * 3
         rows.append(
             {
                 "kernel": label,
-                "stage5_median_us": medians["stage5"],
-                "package_median_us": medians["package"],
-                "difference_us": medians["package"] - medians["stage5"],
+                "package_median_us": median,
                 "noise_us": noise,
-                "within_noise": medians["package"] <= medians["stage5"] + noise,
                 "round_medians_us": samples,
             }
         )
@@ -145,17 +127,16 @@ def main(argv=None):
     sys.path.insert(0, str(REPO))
     rows = measure(args.rounds, args.launches)
     payload = {
-        "method": "alternating rounds; per-launch host time of warm launches; noise = 3x the larger median absolute deviation of round medians",
+        "method": "per-launch host time of warm launches; noise = 3x median absolute deviation of round medians",
         "rows": rows,
-        "all_within_noise": all(r["within_noise"] for r in rows),
     }
     Path(args.out).write_text(json.dumps(payload, indent=2))
     for r in rows:
         print(
-            f"{r['kernel']:32s} stage5 {r['stage5_median_us']:7.2f}us  package {r['package_median_us']:7.2f}us"
-            f"  diff {r['difference_us']:+6.2f}  noise {r['noise_us']:5.2f}  {'ok' if r['within_noise'] else 'SLOWER'}"
+            f"{r['kernel']:32s} package {r['package_median_us']:7.2f}us"
+            f"  noise {r['noise_us']:5.2f}"
         )
-    return 0 if payload["all_within_noise"] else 1
+    return 0
 
 
 if __name__ == "__main__":

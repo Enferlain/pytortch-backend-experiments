@@ -40,7 +40,7 @@ def install():
         raise RuntimeError("run without PYTHON_GIL forcing")
     sys.meta_path.insert(0, PROBE)
     if importlib.util.find_spec("triton") is not None:
-        raise RuntimeError("run in an environment without Triton (stage0/.venv)")
+        raise RuntimeError("run in an environment without Triton (.venv)")
 
     def guarded(name, globals=None, locals=None, fromlist=(), level=0):
         if level == 0 and _is_triton(name):

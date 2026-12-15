@@ -8,8 +8,10 @@ checking helper (``assert_close``, ``assert_equal``, ``expect``, ``rejects``,
 
 import ast
 import re
+import subprocess
 from pathlib import Path
 
+ARCHIVE_TAG = "archive/pre-consolidation-stages"
 REPO = Path(__file__).resolve().parents[2]
 SCRIPTS = (
     # Stage 5 final gates.
@@ -46,8 +48,19 @@ def _function_name(stack):
     return next((n.name for n in reversed(stack) if hasattr(n, "name")), "<module>")
 
 
-def python_sites(path):
-    source = path.read_text()
+def _read_script(script):
+    path = REPO / script
+    if path.is_file():
+        return path.read_text()
+    return subprocess.run(
+        ["git", "-C", str(REPO), "show", f"{ARCHIVE_TAG}:{script}"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+
+
+def python_sites(source):
     tree = ast.parse(source)
     lines = source.splitlines()
     sites = []
@@ -83,9 +96,9 @@ def python_sites(path):
     return sorted(sites, key=lambda s: s["line"])
 
 
-def rust_sites(path):
+def rust_sites(source):
     sites, function = [], "<module>"
-    for number, line in enumerate(path.read_text().splitlines(), 1):
+    for number, line in enumerate(source.splitlines(), 1):
         if m := re.match(r"\s*(?:pub\s+)?fn\s+(\w+)", line):
             function = m[1]
         if RUST.search(line):
@@ -104,9 +117,9 @@ def sites():
     """``{script: [site, ...]}`` for every gate script."""
     result = {}
     for script in SCRIPTS:
-        path = REPO / script
+        source = _read_script(script)
         result[script] = (
-            rust_sites(path) if path.suffix == ".rs" else python_sites(path)
+            rust_sites(source) if script.endswith(".rs") else python_sites(source)
         )
     return result
 

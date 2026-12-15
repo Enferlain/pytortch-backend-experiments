@@ -7,7 +7,7 @@ kernels' durations summed per call. Our best native plan is first-use
 selection's with the bridged plans withdrawn, found first without ``ncu``
 (selection times with CUPTI, which ``ncu`` excludes). From the repository root::
 
-    stage0/.venv/bin/python -m cubecl_torch.testing.cubek_timing run --gpu 3080 \\
+    .venv/bin/python -m cubecl_torch.testing.cubek_timing run --gpu 3080 \\
         --rounds 3 --out cubecl_torch/testing/results/cubek-timing-3080.json
 
 ``best`` and ``measure`` are the per-process workers.

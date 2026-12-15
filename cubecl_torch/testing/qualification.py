@@ -8,7 +8,7 @@ it, the case's other kernels held at the plan selection chose, and the band is
 measured. The result is one verdict per (case, kernel, plan), the record the
 runtime output check stands in for today. From the repository root::
 
-    stage0/.venv/bin/python -m cubecl_torch.testing.qualification --gpu 3090 \\
+    .venv/bin/python -m cubecl_torch.testing.qualification --gpu 3090 \\
         --out cubecl_torch/testing/results/qualification-3090.json
 
 ``names`` limits the cases. Run with an empty ``CUBECL_TORCH_CACHE_DIR`` so

@@ -2,7 +2,7 @@
 
 This file provides instructions and context for AI coding agents working on this project.
 
-Run Python that imports torch or the backend with `stage0/.venv/bin/python` (isolated free-threaded 3.14t, no Triton, pinned PyTorch). The Triton reference runs use `/home/imi/Projects/sd-scripts/.venv-wsl/bin/python`.
+Run Python that imports torch or the backend with `.venv/bin/python` (isolated free-threaded 3.14t, no Triton, pinned PyTorch). The Triton reference runs use `/home/imi/Projects/sd-scripts/.venv-wsl/bin/python`.
 
 ## Tools and subagents
 
@@ -14,10 +14,13 @@ Run Python that imports torch or the backend with `stage0/.venv/bin/python` (iso
 ## Folders
 
 - `cubecl_torch` — **the live CubeCL backend**: kernel runtime, descriptor compiler, `torch.compile` front end (`cubecl_torch.inductor`) and custom ops. Build, test and manifest commands are in [`cubecl_torch/README.md`](cubecl_torch/README.md).
-- `stage0`–`stage5`, `fp_hardening` — historic work, kept only as reference (built on CubeCL `6bba5fdf`; Stage 5 equivalence retired 2026-10-25). Do not fix bugs or add capabilities there; fixes go only into `cubecl_torch`.
-- `scoreboard` — real-workload coverage and cost harness (SDXL, Anima, optimizer); its `cubecl` path uses `cubecl_torch.inductor`.
+- `scoreboard` — real-workload coverage and cost harness (MOSS Image, SDXL, Anima, Krea2, MiniMax, optimizer, etc.); its `cubecl` path uses `cubecl_torch.inductor`.
 - `sources` — **CubeCL and CubeK as we develop them**: imported with `git subtree --squash`, our changes as ordinary commits here, upstream revision in `sources/LOCK.toml`, our forks' main (`enferlain/*`) updated with `git subtree push`. We own them: change them as deeply as needed, expect no upstream merges. What we changed and real upstream issues: [`sources/NOTES.md`](sources/NOTES.md).
+- `docs` — live architecture (`docs/architecture.md`) and archived research/audit notes (`docs/archive/`).
+- `openspec` — specification-driven contracts (`openspec/specs/`) and archived change records (`openspec/changes/archive/`).
+- `scripts` — local environment helpers (e.g. `scripts/isolate_python.py` for recreating `.venv`).
 - `.stage0-sources` — Read-only reference checkouts of `pytorch`, `tilelang`, `triton`, `burn` and `KohakuMossTrainer` (its `cubecl` and `cubek` checkouts are superseded by `sources/`); see [`.stage0-sources/README.md`](.stage0-sources/README.md) for per-repo summaries, pinned commits and clone dates.
+- Historic `stage0`–`stage5`, `fp_hardening`, and pre-consolidation reports are preserved in git history under tag `archive/pre-consolidation-stages`.
 
 ## Working rules learned on this repo
 

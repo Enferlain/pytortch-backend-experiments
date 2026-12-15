@@ -3,7 +3,7 @@ name = "cubecl-torch"
 version = "0.1.0"
 description = "CubeCL kernels for PyTorch: torch.compile backend and custom ops"
 requires-python = ">=3.14"
-# torch comes from the isolated free-threaded venv (stage0/.venv, no Triton); the
+# torch comes from the isolated free-threaded venv (.venv, no Triton); the
 # Inductor overlay is pinned to one wheel commit, so no resolver may pick torch.
 dependencies = []
 
@@ -20,10 +20,7 @@ cubecl_torch = ["**/*.json"]
 [tool.ruff]
 # py313 formatting: keep parenthesised multi-exception handlers (no PEP 758 rewrite).
 target-version = "py313"
-# The stage directories are frozen history and keep their original style.
-extend-exclude = ["stage0", "stage1", "stage1_5", "stage2", "stage3", "stage4", "stage5", "fp_hardening", ".stage0-sources", "sources",
-    # Installed third-party skills and the dated 2026-10-12 investigation snapshot.
-    ".agents", "cubecl-inductor-investigation.md"]
+extend-exclude = [".stage0-sources", "sources", ".agents"]
 
 [tool.pytest.ini_options]
 # The isolated venv cannot take an editable install; run from the repository root.
@@ -57,7 +54,7 @@ line-ending = "auto"
 [tool.ty.environment]
 python-version = "3.14"
 # The isolated free-threaded venv carries the pinned torch.
-python = "stage0/.venv"
+python = ".venv"
 
 [tool.ty.src]
-exclude = ["stage0", "stage1", "stage1_5", "stage2", "stage3", "stage4", "stage5", "fp_hardening", ".stage0-sources", "sources", ".agents"]
+exclude = [".stage0-sources", "sources", ".agents"]

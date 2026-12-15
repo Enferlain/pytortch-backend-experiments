@@ -605,7 +605,7 @@ def cubek_qualification_reason(plan, semantic, scalars):
       44/44 live 4-family sweep, 6/6 fused RMSNorm ``weight_gradient`` (RTX
       3080 & 3090), and 9/9 varied non-RMSNorm fused test patterns.
     - Stage 4 (``composed-reduction-bridge``,
-      ``cubecl_torch/testing/results/composed-reduction-bridge.md``) qualified
+      ``cubecl_torch/testing/results/composed-reductions/composed-reduction-bridge.md``) qualified
       ``COMPOSED_REDUCE`` (single ``float32``-accumulated ``sum`` reduction with
       per-element consumers and optional outer-scope stores) under CubeK's
       zero-tuning ``ComposeCandidate::select_by_rule`` across float32, float16,
@@ -614,7 +614,7 @@ def cubek_qualification_reason(plan, semantic, scalars):
       transitions + 0 local-memory spills across all 41 3080 and 19 3090
       profiled kernels).
     - Milestone 2A (``multi-reduction-compose``,
-      ``cubecl_torch/testing/results/multi-reduction-compose.md``) qualified
+      ``cubecl_torch/testing/results/composed-reductions/multi-reduction-compose.md``) qualified
       ``COMPOSED_REDUCE`` across generalized ``K >= 1`` barriers, ``M_k >= 1``
       parallel ``float32``-accumulated scalar reductions (``sum``, ``max``,
       ``min``; 1 to 4 per schema-3 kernel under ``admission.py`` and
@@ -626,7 +626,7 @@ def cubek_qualification_reason(plan, semantic, scalars):
       transitions, and dual-GPU fixed-clock ``ncu`` / CUPTI / cold-first-call
       timing).
     - Milestone 2B (``welford-compose-carrier``,
-      ``cubecl_torch/testing/results/welford-compose-carrier.md``) qualified
+      ``cubecl_torch/testing/results/composed-reductions/welford-compose-carrier.md``) qualified
       ``COMPOSED_REDUCE`` across coupled ``float32``-accumulated Welford
       reductions (``welford_reduce``, ``welford_combine``, mixed
       ``welford_reduce + sum`` barriers, and ``reduction_component``

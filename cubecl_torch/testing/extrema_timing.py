@@ -22,7 +22,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 PYTHON = {
-    "cubecl": str(REPO / "stage0/.venv/bin/python"),
+    "cubecl": str(REPO / ".venv/bin/python"),
     "triton": "/home/imi/Projects/sd-scripts/.venv-wsl/bin/python",
 }
 SHAPES = ((37, 129), (300, 4096), (8, 65539), (2, 1048579))

@@ -18,7 +18,7 @@ Reuses the established Stage 3 / ``welford_band`` methodology:
   device time (including memsets), warm host dispatch latency, and cold
   first-call compile time.
 
-Run with ``stage0/.venv/bin/python -m cubecl_torch.testing.composed_qualify``.
+Run with ``.venv/bin/python -m cubecl_torch.testing.composed_qualify``.
 Triton reference generation/timing invokes ``PYTHON['triton']`` in an isolated
 subprocess.
 """

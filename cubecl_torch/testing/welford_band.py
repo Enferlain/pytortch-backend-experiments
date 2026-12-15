@@ -13,7 +13,7 @@ triton-floor-band: compare at matched settings; the test only separates a
 consistent difference from rounding noise). Record a run from the repository
 root::
 
-    stage0/.venv/bin/python -m cubecl_torch.testing.welford_band \\
+    .venv/bin/python -m cubecl_torch.testing.welford_band \\
         --out cubecl_torch/testing/results/welford-band-3090.json
 """
 

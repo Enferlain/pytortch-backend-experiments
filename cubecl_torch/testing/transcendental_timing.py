@@ -5,7 +5,7 @@ measures 14 representative 4M-element float32 kernels (exp2, expm1, log2, log10,
 tanh, sigmoid, erf, erfc, erfinv, lgamma, pow, hypot, gelu, silu) using the
 established alternating-round PyTorch profiler protocol from ``extrema_timing``::
 
-    stage0/.venv/bin/python -m cubecl_torch.testing.transcendental_timing run \\
+    .venv/bin/python -m cubecl_torch.testing.transcendental_timing run \\
         --rounds 3 --gpu 3080 \\
         --out cubecl_torch/testing/results/transcendental-timing-3080.json
 """
