@@ -749,3 +749,540 @@ print(json.dumps({
     assert res["cat_ok"] is True, res
     assert res["bridge_ok"] is True, res
     assert res["overlap_refused"] is True, res
+
+
+def test_store_indices_confined_to_view_unit_and_oracle():
+    """Verify store_indices_confined_to_view proves legitimate strided store
+    ASTs confined while failing closed on unconfined/overlapping store ASTs."""
+    import itertools
+
+    c = lambda v: {"op": "constant", "value": v}  # noqa: E731
+    lin = {"op": "linear"}
+    red = {"op": "reduction"}
+
+    # 1. MOSS Image SwiGLU backward cat([d_gate, d_up], dim=-1) store AST.
+    moss_idx = {
+        "op": "add",
+        "args": [
+            {
+                "op": "mul",
+                "args": [c(16384), {"op": "floor_div", "args": [lin, c(8192)]}],
+            },
+            {"op": "mod", "args": [lin, c(8192)]},
+        ],
+    }
+    assert (
+        validation.store_indices_confined_to_view(
+            ({"index": moss_idx, "scope": "linear"},),
+            (1, 4296, 8192),
+            (70385664, 16384, 1),
+            0,
+            (),
+            4296 * 8192,
+        )
+        is True
+    )
+
+    # 2. 4D NCHW cat along dim=1 (both coalesced and uncoalesced ASTs).
+    nchw_coal = {
+        "op": "add",
+        "args": [
+            {
+                "op": "mul",
+                "args": [c(6144), {"op": "floor_div", "args": [lin, c(2048)]}],
+            },
+            {"op": "mod", "args": [lin, c(2048)]},
+        ],
+    }
+    nchw_uncoal = {
+        "op": "add",
+        "args": [
+            {
+                "op": "mul",
+                "args": [c(6144), {"op": "floor_div", "args": [lin, c(2048)]}],
+            },
+            {
+                "op": "mul",
+                "args": [
+                    c(64),
+                    {
+                        "op": "mod",
+                        "args": [{"op": "floor_div", "args": [lin, c(64)]}, c(32)],
+                    },
+                ],
+            },
+            {
+                "op": "mul",
+                "args": [
+                    c(8),
+                    {
+                        "op": "mod",
+                        "args": [{"op": "floor_div", "args": [lin, c(8)]}, c(8)],
+                    },
+                ],
+            },
+            {"op": "mod", "args": [lin, c(8)]},
+        ],
+    }
+    for ast in (nchw_coal, nchw_uncoal):
+        assert (
+            validation.store_indices_confined_to_view(
+                ({"index": ast, "scope": "linear"},),
+                (2, 32, 8, 8),
+                (6144, 64, 8, 1),
+                0,
+                (),
+                2 * 32 * 8 * 8,
+            )
+            is True
+        )
+
+    # 3. Dynamic scalar stride/size confinement.
+    dyn_idx = {
+        "op": "add",
+        "args": [
+            {
+                "op": "mul",
+                "args": [
+                    {"op": "scalar", "slot": 1},
+                    {"op": "floor_div", "args": [lin, {"op": "scalar", "slot": 0}]},
+                ],
+            },
+            {"op": "mod", "args": [lin, {"op": "scalar", "slot": 0}]},
+        ],
+    }
+    assert (
+        validation.store_indices_confined_to_view(
+            ({"index": dyn_idx, "scope": "linear"},),
+            (8, 16),
+            (32, 1),
+            0,
+            (16, 32),
+            8 * 16,
+        )
+        is True
+    )
+
+    # 4. Fail-closed negative cases: flat linear over strided view, constant shift
+    #    into gap, wrong stride, indirect value, missing write_indices, nonzero offset,
+    #    and reduction var in linear scope.
+    assert (
+        validation.store_indices_confined_to_view(
+            ({"index": lin, "scope": "linear"},), (4, 4), (8, 1), 0, (), 16
+        )
+        is False
+    )
+    shifted_gap = {
+        "op": "add",
+        "args": [
+            {"op": "mul", "args": [c(8), {"op": "floor_div", "args": [lin, c(4)]}]},
+            {"op": "mod", "args": [lin, c(4)]},
+            c(4),
+        ],
+    }
+    assert (
+        validation.store_indices_confined_to_view(
+            ({"index": shifted_gap, "scope": "linear"},), (4, 4), (8, 1), 0, (), 16
+        )
+        is False
+    )
+    assert (
+        validation.store_indices_confined_to_view(
+            ({"index": c(4), "scope": "linear"},), (4, 4), (8, 1), 0, (), 16
+        )
+        is False
+    )
+    assert (
+        validation.store_indices_confined_to_view(
+            ({"index": {"op": "value", "id": "idx0"}, "scope": "linear"},),
+            (4, 4),
+            (8, 1),
+            0,
+            (),
+            16,
+        )
+        is False
+    )
+    assert (
+        validation.store_indices_confined_to_view((), (4, 4), (8, 1), 0, (), 16)
+        is False
+    )
+    assert (
+        validation.store_indices_confined_to_view(
+            ({"index": lin, "scope": "linear"},), (4, 4), (4, 1), 1, (), 16
+        )
+        is False
+    )
+    assert (
+        validation.store_indices_confined_to_view(
+            ({"index": red, "scope": "linear"},), (4, 4), (8, 1), 0, (), 4, 4
+        )
+        is False
+    )
+
+    # 4b. Signed int64 intermediate overflow and mul-by-0 short-circuit defenses.
+    i64_overflow_bypass = {
+        "op": "add",
+        "args": [
+            {"op": "mul", "args": [c(16), {"op": "floor_div", "args": [lin, c(8)]}]},
+            {
+                "op": "floor_div",
+                "args": [
+                    {
+                        "op": "mul",
+                        "args": [c(1 << 61), {"op": "mod", "args": [lin, c(8)]}],
+                    },
+                    c(1 << 61),
+                ],
+            },
+        ],
+    }
+    assert (
+        validation.store_indices_confined_to_view(
+            ({"index": i64_overflow_bypass, "scope": "linear"},),
+            (4, 8),
+            (16, 1),
+            0,
+            (),
+            32,
+        )
+        is False
+    )
+    cancelling_add_overflow = {
+        "op": "add",
+        "args": [c(1 << 62), c(1 << 62), c(-(1 << 62)), c(-(1 << 62))],
+    }
+    assert (
+        validation.store_indices_confined_to_view(
+            ({"index": cancelling_add_overflow, "scope": "linear"},),
+            (4, 4),
+            (8, 1),
+            0,
+            (),
+            16,
+        )
+        is False
+    )
+    for bad_zero_mul in (
+        {"op": "mul", "args": [c(0), {"op": "value", "id": "idx0"}]},
+        {"op": "mul", "args": [c(0), {"op": "mul", "args": [c(1 << 62), lin]}]},
+        {"op": "mul", "args": [c(0), red]},
+    ):
+        assert (
+            validation.store_indices_confined_to_view(
+                ({"index": bad_zero_mul, "scope": "linear"},),
+                (4, 4),
+                (8, 1),
+                0,
+                (),
+                16,
+                4,
+            )
+            is False
+        )
+    for bad_typed in (
+        {"op": "constant", "value": False},
+        {"op": "constant", "value": 0.0},
+        {"op": "scalar", "slot": -1},
+        {"op": "scalar", "slot": True},
+    ):
+        assert (
+            validation.store_indices_confined_to_view(
+                ({"index": bad_typed, "scope": "linear"},),
+                (4, 4),
+                (8, 1),
+                0,
+                (0, 0),
+                16,
+            )
+            is False
+        )
+
+    # 5. Brute-force confinement oracle over small strided footprints.
+    def eval_idx(node, lv, rv):
+        op = node["op"]
+        if op == "constant":
+            return node["value"]
+        if op == "linear":
+            return lv
+        if op == "reduction":
+            return rv
+        args = [eval_idx(a, lv, rv) for a in node["args"]]
+        if op == "add":
+            return sum(args)
+        if op == "mul":
+            p = 1
+            for x in args:
+                p *= x
+            return p
+        if op == "floor_div":
+            return args[0] // args[1]
+        if op == "mod":
+            return args[0] % args[1]
+        raise AssertionError(op)
+
+    def footprint(size, stride):
+        return {
+            sum(i * st for i, st in zip(idx, stride, strict=True))
+            for idx in itertools.product(*(range(s) for s in size))
+        }
+
+    # (size, stride, linear_bound, red_bound, scope, ast)
+    oracle_cases = [
+        (
+            (4, 4),
+            (8, 1),
+            16,
+            None,
+            "linear",
+            {
+                "op": "add",
+                "args": [
+                    {
+                        "op": "mul",
+                        "args": [c(8), {"op": "floor_div", "args": [lin, c(4)]}],
+                    },
+                    {"op": "mod", "args": [lin, c(4)]},
+                ],
+            },
+        ),
+        ((4, 4), (8, 1), 16, None, "linear", lin),
+        ((4, 4), (8, 1), 16, None, "linear", shifted_gap),
+        ((4, 4), (8, 1), 16, None, "linear", {"op": "mul", "args": [c(2), lin]}),
+        (
+            (4, 4),
+            (8, 1),
+            4,
+            4,
+            "reduction",
+            {"op": "add", "args": [{"op": "mul", "args": [c(8), lin]}, red]},
+        ),
+        (
+            (4, 4),
+            (8, 1),
+            4,
+            4,
+            "reduction",
+            {"op": "add", "args": [{"op": "mul", "args": [c(4), lin]}, red]},
+        ),
+        (
+            (4, 4),
+            (8, 1),
+            4,
+            4,
+            "reduction",
+            {"op": "add", "args": [{"op": "mul", "args": [c(8), lin]}, red, c(4)]},
+        ),
+        ((6,), (2,), 6, None, "linear", {"op": "mul", "args": [c(2), lin]}),
+        ((6,), (2,), 6, None, "linear", lin),
+        (
+            (2, 2, 3),
+            (12, 6, 1),
+            12,
+            None,
+            "linear",
+            {
+                "op": "add",
+                "args": [
+                    {
+                        "op": "mul",
+                        "args": [c(12), {"op": "floor_div", "args": [lin, c(6)]}],
+                    },
+                    {
+                        "op": "mul",
+                        "args": [
+                            c(6),
+                            {
+                                "op": "mod",
+                                "args": [
+                                    {"op": "floor_div", "args": [lin, c(3)]},
+                                    c(2),
+                                ],
+                            },
+                        ],
+                    },
+                    {"op": "mod", "args": [lin, c(3)]},
+                ],
+            },
+        ),
+    ]
+    for size, stride, l_bound, r_bound, scope, ast in oracle_cases:
+        claimed = validation.store_indices_confined_to_view(
+            ({"index": ast, "scope": scope},), size, stride, 0, (), l_bound, r_bound
+        )
+        if claimed:
+            fp = footprint(size, stride)
+            r_vals = range(r_bound) if scope == "reduction" else (0,)
+            for lv in range(l_bound):
+                for rv in r_vals:
+                    off = eval_idx(ast, lv, rv)
+                    assert off in fp, (size, stride, ast, lv, rv, off)
+
+
+def test_unconfined_store_over_disjoint_strided_views_refused(tmp_path):
+    """Negative regression: direct compile_descriptor and public
+    bridge.composed_reduce_launch with two disjoint strided output views whose
+    descriptor store expressions address overlapping bytes within their bounding
+    spans MUST be refused as aliasing violations, while properly confined
+    strided stores succeed."""
+    from cubecl_torch.testing.fixtures import run_python
+
+    code = """
+from cubecl_torch.compiler.build import compile_descriptor
+from cubecl_torch.compiler.plan import CUBEK_RULE, PhysicalCandidate
+from cubecl_torch.runtime import bridge
+from cubecl_torch.runtime.artifact import KernelArtifact
+from cubecl_torch.runtime.launch import LaunchContractError, LoadedKernel
+
+c = lambda v: {"op": "constant", "value": v}
+lin = {"op": "linear"}
+red = {"op": "reduction"}
+
+strided_pw_idx = {
+    "op": "add",
+    "args": [
+        {"op": "mul", "args": [c(8), {"op": "floor_div", "args": [lin, c(4)]}]},
+        {"op": "mod", "args": [lin, c(4)]},
+    ],
+}
+shifted_overlap_idx = {
+    "op": "add",
+    "args": [
+        {"op": "mul", "args": [c(8), {"op": "floor_div", "args": [lin, c(4)]}]},
+        {"op": "mod", "args": [lin, c(4)]},
+        c(4),
+    ],
+}
+
+def make_pw_desc(store1_idx):
+    buf_in = {"access": "read", "dtype": "float32", "size": [c(4), c(4)], "stride": [c(4), c(1)], "offset": c(0)}
+    buf_out = {"access": "write", "dtype": "float32", "size": [c(4), c(4)], "stride": [c(8), c(1)], "offset": c(0)}
+    return {
+        "schema": 4,
+        "index_dtype": "int64",
+        "effects": {"rng": None, "mutation": False},
+        "numel": c(16),
+        "scalars": [],
+        "buffers": [buf_in, buf_out, buf_out],
+        "ops": [
+            {"id": "x", "op": "load", "args": [], "buffer": 0, "index": lin, "dtype": "float32", "semantic_dtype": "float32"},
+            {"id": "one", "op": "constant", "args": [], "value": 1.0, "dtype": "float32", "semantic_dtype": "float32"},
+            {"id": "two", "op": "constant", "args": [], "value": 2.0, "dtype": "float32", "semantic_dtype": "float32"},
+            {"id": "y1", "op": "add", "args": ["x", "one"], "dtype": "float32", "semantic_dtype": "float32"},
+            {"id": "y2", "op": "add", "args": ["x", "two"], "dtype": "float32", "semantic_dtype": "float32"},
+            {"op": "store", "args": ["y1"], "buffer": 1, "index": store1_idx, "dtype": "float32", "semantic_dtype": "float32"},
+            {"op": "store", "args": ["y2"], "buffer": 2, "index": strided_pw_idx, "dtype": "float32", "semantic_dtype": "float32"},
+        ],
+    }
+
+plan = PhysicalCandidate("scalar_pointwise_baseline").to_dict()
+x = torch.arange(16, device="cuda", dtype=torch.float32).reshape(4, 4)
+parent = torch.zeros(4, 8, device="cuda", dtype=torch.float32)
+left, right = parent[:, :4], parent[:, 4:]
+
+# 1. Legitimate strided store on both outputs: accepted & exact, contract round-trips.
+good_comp = compile_descriptor(make_pw_desc(strided_pw_idx), plan)
+rt_art = KernelArtifact.from_contract(good_comp.artifact.contract(), good_comp.artifact.ptx)
+good_kern = LoadedKernel(rt_art)
+good_kern((), x, left, right)
+torch.cuda.synchronize()
+good_ok = bool(torch.equal(left, x + 1.0) and torch.equal(right, x + 2.0))
+
+# 2. Stripped contract (no write_indices / loop_bounds): fails closed -> alias refused!
+stripped_c = good_comp.artifact.contract()
+for t in stripped_c["tensors"]:
+    t.pop("write_indices", None)
+stripped_c.pop("loop_bounds", None)
+stripped_kern = LoadedKernel(KernelArtifact.from_contract(stripped_c, good_comp.artifact.ptx))
+stripped_refused = False
+try:
+    stripped_kern((), x, left, right)
+except LaunchContractError as err:
+    stripped_refused = err.kind == "alias"
+
+# 3. Direct compile_descriptor with flat linear store on strided output 1 (overlaps right at 4..7): refused!
+flat_kern = LoadedKernel(compile_descriptor(make_pw_desc(lin), plan).artifact)
+flat_refused = False
+try:
+    flat_kern((), x, left, right)
+except LaunchContractError as err:
+    flat_refused = err.kind == "alias"
+
+# 4. Direct compile_descriptor with +4 shifted store on output 1 (overwrites right directly): refused!
+shift_kern = LoadedKernel(compile_descriptor(make_pw_desc(shifted_overlap_idx), plan).artifact)
+shift_refused = False
+try:
+    shift_kern((), x, left, right)
+except LaunchContractError as err:
+    shift_refused = err.kind == "alias"
+
+# 5. Public bridge.composed_reduce_launch with overlapping store AST over disjoint strided views: refused!
+rows, cols = 8, 64
+good_ridx = {"op": "add", "args": [{"op": "mul", "args": [lin, c(2 * cols)]}, red]}
+bad_stride_ridx = {"op": "add", "args": [{"op": "mul", "args": [lin, c(cols)]}, red]}
+bad_shift_ridx = {"op": "add", "args": [{"op": "mul", "args": [lin, c(2 * cols)]}, red, c(cols)]}
+buf_in_r = {"access": "read", "dtype": "float32", "size": [c(rows), c(cols)], "stride": [c(2 * cols), c(1)], "offset": c(0)}
+buf_out_r = {"access": "write", "dtype": "float32", "size": [c(rows), c(cols)], "stride": [c(2 * cols), c(1)], "offset": c(0)}
+
+def make_comp_desc(store1_idx):
+    return {
+        "schema": 3,
+        "index_dtype": "int64",
+        "effects": {"rng": None, "mutation": False},
+        "outer": c(rows),
+        "reduction_extent": c(cols),
+        "numel": c(rows),
+        "scalars": [],
+        "buffers": [buf_in_r, buf_out_r, buf_out_r],
+        "ops": [
+            {"id": "x", "op": "load", "args": [], "buffer": 0, "index": good_ridx, "dtype": "float32", "semantic_dtype": "float32"},
+            {"id": "s", "op": "reduction", "args": ["x"], "reduction_type": "sum", "dtype": "float32", "semantic_dtype": "float32", "source_dtype": "float32", "accumulator_dtype": "float32"},
+            {"id": "inv", "op": "constant", "args": [], "value": 1.0 / cols, "dtype": "float32", "semantic_dtype": "float32"},
+            {"id": "m", "op": "mul", "args": ["s", "inv"], "dtype": "float32", "semantic_dtype": "float32"},
+            {"id": "y1", "op": "sub", "args": ["x", "m"], "dtype": "float32", "semantic_dtype": "float32"},
+            {"id": "y2", "op": "add", "args": ["x", "m"], "dtype": "float32", "semantic_dtype": "float32"},
+            {"op": "store", "args": ["y1"], "buffer": 1, "index": store1_idx, "iteration_scope": "reduction", "dtype": "float32", "semantic_dtype": "float32"},
+            {"op": "store", "args": ["y2"], "buffer": 2, "index": good_ridx, "iteration_scope": "reduction", "dtype": "float32", "semantic_dtype": "float32"},
+        ],
+    }
+
+layout = {
+    "outer": {"dims": [rows], "strides": [2 * cols]},
+    "reduction": {"dims": [cols], "strides": [1]},
+    "offset": 0,
+}
+in_parent = torch.randn(rows, 2 * cols, device="cuda", dtype=torch.float32)
+rx = in_parent[:, :cols]
+out_parent = torch.empty(rows, 2 * cols, device="cuda", dtype=torch.float32)
+r_left, r_right = out_parent[:, :cols], out_parent[:, cols:]
+
+bridge_bad_stride_refused = False
+try:
+    bridge.composed_reduce_launch(make_comp_desc(bad_stride_ridx), layout, (rx, r_left, r_right), CUBEK_RULE)
+except bridge.BridgeError as err:
+    bridge_bad_stride_refused = "overlap" in str(err)
+
+bridge_bad_shift_refused = False
+try:
+    bridge.composed_reduce_launch(make_comp_desc(bad_shift_ridx), layout, (rx, r_left, r_right), CUBEK_RULE)
+except bridge.BridgeError as err:
+    bridge_bad_shift_refused = "overlap" in str(err)
+
+print(json.dumps({
+    "good_ok": good_ok,
+    "stripped_refused": stripped_refused,
+    "flat_refused": flat_refused,
+    "shift_refused": shift_refused,
+    "bridge_bad_stride_refused": bridge_bad_stride_refused,
+    "bridge_bad_shift_refused": bridge_bad_shift_refused,
+}))
+"""
+    res = run_python(code, tmp_path)
+    assert res == {
+        "good_ok": True,
+        "stripped_refused": True,
+        "flat_refused": True,
+        "shift_refused": True,
+        "bridge_bad_stride_refused": True,
+        "bridge_bad_shift_refused": True,
+    }, res

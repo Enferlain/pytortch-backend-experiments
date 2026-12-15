@@ -11,8 +11,6 @@ Producers translate their own expressions into rules; the runtime never sees
 descriptors.
 """
 
-import math
-
 LIMIT = (1 << 63) - 1
 
 
@@ -57,9 +55,17 @@ def evaluate(tree, scalars):
     else:
         args = [evaluate(a, scalars) for a in tree["args"]]
         if op == "add":
-            result = sum(args)
+            result = 0
+            for a in args:
+                result += a
+                if not -LIMIT <= result <= LIMIT:
+                    raise RuleDomainError("signed index arithmetic overflow")
         elif op == "mul":
-            result = math.prod(args)
+            result = 1
+            for a in args:
+                result *= a
+                if not -LIMIT <= result <= LIMIT:
+                    raise RuleDomainError("signed index arithmetic overflow")
         elif op in ("floor_div", "mod"):
             if args[1] == 0:
                 raise RuleDomainError(f"{op} rule divides by zero")

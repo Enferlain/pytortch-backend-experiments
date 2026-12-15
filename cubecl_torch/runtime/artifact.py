@@ -29,6 +29,7 @@ class TensorParam:
     stride: tuple
     offset: dict
     access: str = "read"
+    write_indices: tuple = ()
 
     def __post_init__(self):
         if self.dtype not in DTYPES or self.access not in ("read", "write"):
@@ -107,6 +108,9 @@ class KernelArtifact:
     # Pure kernels (no RNG or mutation) may be launched repeatedly for timing.
     repeatable: bool = True
     provenance: dict = field(default_factory=dict)
+    # Optional loop-extent rules ({"linear": rule, "reduction": rule?}) used to
+    # prove write indices stay confined to declared strided output footprints.
+    loop_bounds: dict | None = None
 
     def contract(self):
         """JSON-serialisable contract without the PTX bytes."""
@@ -119,6 +123,11 @@ class KernelArtifact:
                     "stride": list(t.stride),
                     "offset": t.offset,
                     "access": t.access,
+                    **(
+                        {}
+                        if not t.write_indices
+                        else {"write_indices": list(t.write_indices)}
+                    ),
                 }
                 for t in self.tensors
             ],
@@ -149,6 +158,7 @@ class KernelArtifact:
             "plane_width": self.plane_width,
             "repeatable": self.repeatable,
             "provenance": self.provenance,
+            **({} if self.loop_bounds is None else {"loop_bounds": self.loop_bounds}),
         }
 
     @classmethod
@@ -164,6 +174,7 @@ class KernelArtifact:
                     tuple(t["stride"]),
                     t["offset"],
                     t["access"],
+                    tuple(t.get("write_indices", ())),
                 )
                 for t in c["tensors"]
             ),
@@ -195,6 +206,7 @@ class KernelArtifact:
             plane_width=c["plane_width"],
             repeatable=c["repeatable"],
             provenance=c["provenance"],
+            loop_bounds=c.get("loop_bounds"),
         )
 
     def contract_json(self):

@@ -154,6 +154,12 @@ def _geometry_scalar_slots(artifact):
         for expr in param.stride:
             validation.rule_scalar_slots(expr, slots)
         validation.rule_scalar_slots(param.offset, slots)
+        for wi in param.write_indices:
+            if isinstance(wi, dict) and "index" in wi:
+                validation.rule_scalar_slots(wi["index"], slots)
+    if artifact.loop_bounds:
+        for bound in artifact.loop_bounds.values():
+            validation.rule_scalar_slots(bound, slots)
     for guard in artifact.guards:
         for rule in guard.rules:
             validation.rule_scalar_slots(rule, slots)
@@ -329,6 +335,18 @@ class LoadedKernel:
         views = []
         span_elems_list = []
         span_bytes_list = []
+        linear_bound = None
+        reduction_bound = None
+        if artifact.loop_bounds is not None:
+            try:
+                linear_bound = evaluate(artifact.loop_bounds["linear"], scalars)
+                if "reduction" in artifact.loop_bounds:
+                    reduction_bound = evaluate(
+                        artifact.loop_bounds["reduction"], scalars
+                    )
+            except (RuleDomainError, KeyError, ValueError, TypeError):
+                linear_bound = None
+                reduction_bound = None
         for param, dtype, elem_size in self._tensors:
             size = tuple(evaluate(v, scalars) for v in param.size)
             stride = tuple(evaluate(v, scalars) for v in param.stride)
@@ -354,7 +372,22 @@ class LoadedKernel:
                     invalid_layout,
                 )
             )
-            views.append((size, stride, elem_size, offset))
+            if (
+                not invalid_layout
+                and param.access == "write"
+                and validation.store_indices_confined_to_view(
+                    param.write_indices,
+                    size,
+                    stride,
+                    offset,
+                    scalars,
+                    linear_bound,
+                    reduction_bound,
+                )
+            ):
+                views.append((size, stride, elem_size, offset))
+            else:
+                views.append(None)
             span_elems_list.append(s_elems)
             span_bytes_list.append(s_bytes)
         expected = []

@@ -1352,9 +1352,64 @@ def _validate_composed_runtime(semantic, layout, tensors, packed_scalars):
 
     # Descriptor access declarations do not prove runtime memory independence:
     # unified stronger aliasing check shared with LoadedKernel._validate.
+    # Only enable strided-view disjointness for write buffers whose descriptor
+    # store index expressions are proven confined to their declared footprint.
     write_set = frozenset(write_indices)
+    confined_views = None
+    if len(write_indices) >= 2:
+        has_shared_out_bbox = False
+        for idx_pos, wi in enumerate(write_indices):
+            si = spans[wi]
+            if si == 0:
+                continue
+            sp_i, pi = storage_ptrs[wi], ptrs[wi]
+            end_i = pi + si
+            for wj in write_indices[idx_pos + 1 :]:
+                sj = spans[wj]
+                if sj > 0 and storage_ptrs[wj] == sp_i:
+                    pj = ptrs[wj]
+                    if pi < pj + sj and pj < end_i:
+                        has_shared_out_bbox = True
+                        break
+            if has_shared_out_bbox:
+                break
+        if has_shared_out_bbox:
+            try:
+                outer_bound = evaluate(semantic["outer"], packed_scalars)
+                red_bound = evaluate(semantic["reduction_extent"], packed_scalars)
+            except (
+                RuleDomainError,
+                ValueError,
+                KeyError,
+                IndexError,
+                TypeError,
+                ZeroDivisionError,
+            ):
+                outer_bound = None
+                red_bound = None
+            if outer_bound is not None and red_bound is not None:
+                write_by_buf = validation.collect_write_indices(
+                    semantic.get("ops") or ()
+                )
+                confined_views = [
+                    views[i]
+                    if (
+                        i in write_set
+                        and validation.store_indices_confined_to_view(
+                            write_by_buf.get(i, ()),
+                            views[i][0],
+                            views[i][1],
+                            views[i][3],
+                            packed_scalars,
+                            outer_bound,
+                            red_bound,
+                        )
+                    )
+                    else None
+                    for i in range(len(tensors))
+                ]
     alias_err = validation.check_output_aliasing(
-        storage_ptrs, ptrs, spans, write_indices, write_set, views=views
+        storage_ptrs, ptrs, spans, write_indices, write_set, views=confined_views
     )
     if alias_err is not None:
         kind, out_i, other_j = alias_err

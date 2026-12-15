@@ -96,7 +96,7 @@ Kernels SHALL read and write PyTorch-owned storage in place on the caller's curr
 
 ### Requirement: Contract-driven launch validation
 
-Before each launch, the runtime SHALL check tensor arguments and runtime scalars against declared guards using a unified contract shared with bridged launches, raising an error naming any mismatch instead of launching. Every output tensor SHALL be guarded, storage bounds SHALL be checked in bytes from `storage_offset`, and aliasing checks SHALL reject output-input storage sharing (regardless of slice offsets) and overlapping or unprovably disjoint non-empty output views, while permitting outputs whose accessed byte sets are provably disjoint via either flat 1D bounding-box intervals or conservative byte-level periodic strided-view separation over the declared descriptor layouts (sizes, strides, element sizes, and zero descriptor offset).
+Before each launch, the runtime SHALL check tensor arguments and runtime scalars against declared guards using a unified contract shared with bridged launches, raising an error naming any mismatch instead of launching. Every output tensor SHALL be guarded, storage bounds SHALL be checked in bytes from `storage_offset`, and aliasing checks SHALL reject output-input storage sharing (regardless of slice offsets) and overlapping or unprovably disjoint non-empty output views, while permitting outputs whose accessed byte sets are provably disjoint via either flat 1D bounding-box intervals or conservative byte-level periodic strided-view separation over declared descriptor layouts whose write index expressions are proven confined to those layouts (sizes, strides, element sizes, and zero descriptor offset).
 
 #### Scenario: Wrong device
 
@@ -133,9 +133,9 @@ Before each launch, the runtime SHALL check tensor arguments and runtime scalars
 - **WHEN** a multi-output kernel is launched with two non-empty output views over provably disjoint byte sets of one shared storage — either disjoint 1D bounding-box intervals or interleaved strided slices with disjoint periodic byte residues (such as `cat(..., dim=-1)` or `cat(..., dim=1)` views of a concatenated buffer with zero descriptor offset)
 - **THEN** validation accepts the launch and both outputs are written accurately
 
-#### Scenario: Conservative refusal of unprovably disjoint or nonzero-offset strided outputs
+#### Scenario: Conservative refusal of unprovably disjoint, unconfined, or nonzero-offset strided outputs
 
-- **WHEN** two non-empty output views share underlying storage with overlapping 1D bounding boxes and either overlap at any accessed byte, carry a non-zero descriptor offset, or cannot be proven disjoint by the periodic byte-residue check
+- **WHEN** two non-empty output views share underlying storage with overlapping 1D bounding boxes and either overlap at any accessed byte, carry a non-zero descriptor offset, contain a write expression not proven confined to the declared strided footprint (such as flat linear addressing across padding gaps, shifted offsets, or indirect writes), or cannot be proven disjoint by the periodic byte-residue check
 - **THEN** validation refuses the launch with an aliasing error rather than launching
 
 ### Requirement: Compiler provenance and FP state

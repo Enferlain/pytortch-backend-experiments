@@ -7,7 +7,7 @@ and messages match ``stage5/artifact.py``.
 
 from cubecl_torch.compiler import column_plan
 from cubecl_torch.compiler.errors import MalformedDescriptor
-from cubecl_torch.runtime import rules
+from cubecl_torch.runtime import rules, validation
 from cubecl_torch.runtime.artifact import Guard, LaunchShape, ScalarParam, TensorParam
 
 REDUCTION_EXTENT = (
@@ -106,6 +106,12 @@ def bind(semantic, plan, manifest):
     if metadata["bytes"] != 8 * (len(semantic["buffers"]) + len(info)):
         raise MalformedDescriptor("InfoBuilder metadata ABI mismatch")
     x, y, z = plan["workgroup"]
+    write_by_buf = validation.collect_write_indices(semantic["ops"])
+    loop_bounds = (
+        {"linear": semantic["outer"], "reduction": semantic["reduction_extent"]}
+        if reduction
+        else {"linear": semantic["numel"]}
+    )
     return {
         "tensors": tuple(
             TensorParam(
@@ -114,8 +120,9 @@ def bind(semantic, plan, manifest):
                 tuple(b["stride"]),
                 b["offset"],
                 b["access"],
+                write_by_buf.get(i, ()) if b["access"] == "write" else (),
             )
-            for b in semantic["buffers"]
+            for i, b in enumerate(semantic["buffers"])
         ),
         "scalars": tuple(
             ScalarParam(s["positive"], s["dtype"]) for s in semantic["scalars"]
@@ -128,4 +135,5 @@ def bind(semantic, plan, manifest):
         "threads": x * y * z,
         "plane_width": plan["plane_width"],
         "repeatable": not (effects.get("rng") or effects.get("mutation")),
+        "loop_bounds": loop_bounds,
     }

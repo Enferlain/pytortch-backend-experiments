@@ -174,7 +174,7 @@ def rule_scalar_slots(tree, out=None):
     op = tree.get("op")
     if op == "scalar":
         out.add(tree["slot"])
-    for arg in tree.get("args", ()):
+    for arg in tree.get("args") or ():
         rule_scalar_slots(arg, out)
     return out
 
@@ -241,6 +241,331 @@ def tensor_span_bytes(tensor):
         (n - 1) * st for n, st in zip(tensor.shape, tensor.stride(), strict=True)
     )
     return (last + 1) * tensor.element_size()
+
+
+def collect_write_indices(ops):
+    """Collects ``{"index": ..., "scope": ...}`` records for every ``store`` and
+    ``atomic_add`` op (including inside ``masked`` blocks), keyed by buffer index."""
+    by_buf = {}
+
+    def _walk(op_list):
+        for op in op_list:
+            if not isinstance(op, dict):
+                continue
+            name = op.get("op")
+            buf = op.get("buffer")
+            if (
+                name in ("store", "atomic_add")
+                and type(buf) is int
+                and buf >= 0
+                and "index" in op
+            ):
+                entry = {
+                    "index": op["index"],
+                    "scope": op.get("iteration_scope", "linear"),
+                }
+                by_buf.setdefault(buf, []).append(entry)
+            body = op.get("body")
+            if isinstance(body, (list, tuple)):
+                _walk(body)
+
+    _walk(ops or ())
+    return {buf: tuple(items) for buf, items in by_buf.items()}
+
+
+def _is_pure_scalar(node):
+    if not isinstance(node, dict):
+        return False
+    op = node.get("op")
+    if op == "constant":
+        return type(node.get("value")) is int
+    if op == "scalar":
+        slot = node.get("slot")
+        return type(slot) is int and slot >= 0
+    if op in ("add", "mul", "floor_div", "mod"):
+        args = node.get("args")
+        return (
+            isinstance(args, list)
+            and bool(args)
+            and all(_is_pure_scalar(a) for a in args)
+        )
+    return False
+
+
+def _eval_pure_scalar_i64(node, scalars):
+    """Evaluates a pure-scalar AST with strict left-to-right signed i64 overflow
+    and exact-int checks. Returns ``int`` or ``None``."""
+    rng = _index_range(node, scalars, None, None)
+    if rng is None or rng[0] != rng[1]:
+        return None
+    return rng[0]
+
+
+def _index_range(node, scalars, linear_bound, reduction_bound):
+    """Conservative exact integer range ``(lo, hi)`` (inclusive) for a direct
+    index AST over ``linear in [0, linear_bound)`` and optional
+    ``reduction in [0, reduction_bound)``, enforcing signed ``int64`` bounds
+    ``[-I64_LIMIT, I64_LIMIT]`` at every left-to-right intermediate operation so
+    CUDA ``int64`` execution cannot overflow. Returns ``None`` on any violation."""
+    if not isinstance(node, dict):
+        return None
+    op = node.get("op")
+    if op == "constant":
+        val = node.get("value")
+        if type(val) is not int or not -I64_LIMIT <= val <= I64_LIMIT:
+            return None
+        return (val, val)
+    if op == "scalar":
+        slot = node.get("slot")
+        if type(slot) is not int or not 0 <= slot < len(scalars):
+            return None
+        val = scalars[slot]
+        if type(val) is not int or not -I64_LIMIT <= val <= I64_LIMIT:
+            return None
+        return (val, val)
+    if op == "linear":
+        if (
+            type(linear_bound) is not int
+            or linear_bound < 1
+            or linear_bound - 1 > I64_LIMIT
+        ):
+            return None
+        return (0, linear_bound - 1)
+    if op == "reduction":
+        if (
+            type(reduction_bound) is not int
+            or reduction_bound < 1
+            or reduction_bound - 1 > I64_LIMIT
+        ):
+            return None
+        return (0, reduction_bound - 1)
+    args = node.get("args")
+    if not isinstance(args, list) or not args:
+        return None
+    if op == "add":
+        first = _index_range(args[0], scalars, linear_bound, reduction_bound)
+        if first is None:
+            return None
+        lo, hi = first
+        for a in args[1:]:
+            r = _index_range(a, scalars, linear_bound, reduction_bound)
+            if r is None:
+                return None
+            lo += r[0]
+            hi += r[1]
+            if lo < -I64_LIMIT or hi > I64_LIMIT:
+                return None
+        return (lo, hi)
+    if op == "mul":
+        first = _index_range(args[0], scalars, linear_bound, reduction_bound)
+        if first is None:
+            return None
+        lo, hi = first
+        for a in args[1:]:
+            r = _index_range(a, scalars, linear_bound, reduction_bound)
+            if r is None:
+                return None
+            prods = (lo * r[0], lo * r[1], hi * r[0], hi * r[1])
+            lo, hi = min(prods), max(prods)
+            if lo < -I64_LIMIT or hi > I64_LIMIT:
+                return None
+        return (lo, hi)
+    if op in ("floor_div", "mod"):
+        if len(args) != 2 or not _is_pure_scalar(args[1]):
+            return None
+        rhs = _eval_pure_scalar_i64(args[1], scalars)
+        if rhs is None or rhs <= 0:
+            return None
+        lhs = _index_range(args[0], scalars, linear_bound, reduction_bound)
+        # Require non-negative dividend so C/CUDA truncation matches Python //.
+        if lhs is None or lhs[0] < 0:
+            return None
+        if op == "floor_div":
+            return (lhs[0] // rhs, lhs[1] // rhs)
+        if lhs[1] < rhs:
+            return (lhs[0], lhs[1])
+        return (0, rhs - 1)
+    return None
+
+
+def _extract_affine_terms(node, scalars, linear_bound, reduction_bound):
+    """Decomposes an already overflow-checked direct index AST into
+    ``(const_offset, [(coeff, hi), ...])`` where every term satisfies
+    ``0 <= val <= hi`` and ``coeff > 0``. Returns ``None`` if the AST uses
+    indirect values, negative coefficients, overflow, or unbounded/negative
+    sub-expressions."""
+    if not isinstance(node, dict):
+        return None
+    if _is_pure_scalar(node):
+        val = _eval_pure_scalar_i64(node, scalars)
+        return None if val is None else (val, [])
+    op = node.get("op")
+    if op == "add":
+        args = node.get("args")
+        if not isinstance(args, list) or not args:
+            return None
+        const_off = 0
+        terms = []
+        for a in args:
+            part = _extract_affine_terms(a, scalars, linear_bound, reduction_bound)
+            if part is None:
+                return None
+            const_off += part[0]
+            if not -I64_LIMIT <= const_off <= I64_LIMIT:
+                return None
+            terms.extend(part[1])
+        return (const_off, terms)
+    if op == "mul":
+        args = node.get("args")
+        if not isinstance(args, list) or not args:
+            return None
+        scale = 1
+        var_args = []
+        for a in args:
+            if _is_pure_scalar(a):
+                val = _eval_pure_scalar_i64(a, scalars)
+                if val is None:
+                    return None
+                scale *= val
+                if not -I64_LIMIT <= scale <= I64_LIMIT:
+                    return None
+            else:
+                var_args.append(a)
+        if scale == 0:
+            # Still validate every non-scalar operand against i64 overflow and
+            # legal index ops (never short-circuit over indirect values or UB).
+            for va in var_args:
+                if _index_range(va, scalars, linear_bound, reduction_bound) is None:
+                    return None
+            return (0, [])
+        if scale < 0:
+            return None
+        if (
+            len(var_args) == 1
+            and isinstance(var_args[0], dict)
+            and var_args[0].get("op") == "add"
+        ):
+            inner = _extract_affine_terms(
+                var_args[0], scalars, linear_bound, reduction_bound
+            )
+            if inner is None:
+                return None
+            scaled_off = scale * inner[0]
+            if not -I64_LIMIT <= scaled_off <= I64_LIMIT:
+                return None
+            scaled_terms = []
+            for c, hi in inner[1]:
+                sc = scale * c
+                if sc > I64_LIMIT or sc * hi > I64_LIMIT:
+                    return None
+                scaled_terms.append((sc, hi))
+            return (scaled_off, scaled_terms)
+        var_node = (
+            var_args[0] if len(var_args) == 1 else {"op": "mul", "args": var_args}
+        )
+        rng = _index_range(var_node, scalars, linear_bound, reduction_bound)
+        if rng is None or rng[0] < 0 or scale * rng[1] > I64_LIMIT:
+            return None
+        return (0, [(scale, rng[1])])
+    rng = _index_range(node, scalars, linear_bound, reduction_bound)
+    if rng is None or rng[0] < 0:
+        return None
+    return (0, [(1, rng[1])])
+
+
+def store_indices_confined_to_view(
+    write_indices,
+    size,
+    stride,
+    offset,
+    scalars,
+    linear_bound,
+    reduction_bound=None,
+):
+    """Returns True iff EVERY write op in ``write_indices`` is proven to write
+    exclusively to element offsets inside the declared strided footprint
+    ``{sum(i_m * stride[m]) | 0 <= i_m < size[m]}`` (with ``offset == 0``) and
+    without signed ``int64`` intermediate overflow.
+
+    Fail-closed: empty/missing ``write_indices``, non-zero ``offset``, indirect
+    (``value``) indices, negative strides/coefficients, signed ``int64``
+    overflow, or any write offset that could land in a padding gap return
+    ``False`` (falling back to the flat 1D bounding-box aliasing check).
+    """
+    if (
+        not write_indices
+        or offset != 0
+        or len(size) != len(stride)
+        or linear_bound is None
+        or linear_bound < 0
+        or (reduction_bound is not None and reduction_bound < 0)
+    ):
+        return False
+    empty_buf = False
+    active = []
+    for s, st in zip(size, stride, strict=True):
+        if s < 0 or st < 0:
+            return False
+        if s == 0:
+            empty_buf = True
+        elif s > 1 and st > 0:
+            active.append((s, st))
+    if linear_bound == 0:
+        return True
+    if empty_buf:
+        return False
+
+    # Coalesce exact contiguous dimension chains (set-preserving identity):
+    # {i * st + j * (s * st)} == {u * st | 0 <= u < s * s2}.
+    active.sort(key=lambda pair: pair[1])
+    coalesced = []
+    for s, st in active:
+        if coalesced and coalesced[-1][0] * coalesced[-1][1] == st:
+            prev_s, prev_st = coalesced[-1]
+            coalesced[-1] = (prev_s * s, prev_st)
+        else:
+            coalesced.append((s, st))
+    coalesced.sort(key=lambda pair: pair[1], reverse=True)
+
+    for wi in write_indices:
+        if not isinstance(wi, dict) or "index" not in wi:
+            return False
+        scope = wi.get("scope", "linear")
+        if scope == "reduction":
+            if reduction_bound is None:
+                return False
+            if reduction_bound == 0:
+                continue
+            r_bound = reduction_bound
+        elif scope in ("linear", "outer"):
+            r_bound = None
+        else:
+            return False
+        # First prove the entire AST executes left-to-right in signed int64
+        # without overflow, indirect values, or invalid scopes/operands.
+        if _index_range(wi["index"], scalars, linear_bound, r_bound) is None:
+            return False
+        extracted = _extract_affine_terms(wi["index"], scalars, linear_bound, r_bound)
+        if extracted is None:
+            return False
+        const_off, terms = extracted
+        if const_off != 0:
+            return False
+        used = [0] * len(coalesced)
+        for coeff, hi in terms:
+            if hi == 0:
+                continue
+            matched = False
+            for idx, (dim_s, dim_st) in enumerate(coalesced):
+                if coeff % dim_st == 0:
+                    step = coeff // dim_st
+                    if used[idx] + hi * step < dim_s:
+                        used[idx] += hi * step
+                        matched = True
+                        break
+            if not matched:
+                return False
+    return True
 
 
 def strided_views_disjoint(ptr_a, view_a, ptr_b, view_b):
