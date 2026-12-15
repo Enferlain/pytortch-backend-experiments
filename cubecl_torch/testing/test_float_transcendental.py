@@ -349,11 +349,21 @@ print(json.dumps({"mismatches": mismatches, "unfolded": unfolded_checks, "folded
 
 def test_shared_replay_across_all_kernel_classes_and_activations(tmp_path):
     """Verify transcendental ops execute through CubeCL via shared semantic
-    replay across pointwise activations, fused reductions, composed reductions,
-    indirect gathers, and RNG kernels."""
+    replay across pointwise activations, CubeK fused reductions, CubeK composed
+    reductions (epilogue and Stage-0 prologue), indirect gathers, and RNG."""
     code = """
 import torch.nn.functional as F
+from cubecl_torch.inductor import tuning
+from cubecl_torch.runtime import bridge
 from cubecl_torch.testing.fixtures import native_launches
+
+seen_kernels = []
+orig_call = tuning.AutotunedKernel.__call__
+def track_call(self, scalars, *tensors):
+    res = orig_call(self, scalars, *tensors)
+    seen_kernels.append(type(self.last).__name__)
+    return res
+tuning.AutotunedKernel.__call__ = track_call
 
 g = torch.Generator(device="cuda").manual_seed(42)
 x = torch.randn(64, 512, device="cuda", generator=g)
@@ -385,7 +395,8 @@ cases = {
     "softplus_f32": (F.softplus, (x,), 1e-6, 1e-6, 1),
     "fused_tanh_sum": (lambda t: torch.tanh(t).sum(-1), (x,), 1e-5, 1e-4, 1),
     "fused_sigmoid_sum": (lambda t: torch.sigmoid(t).sum(-1), (x,), 1e-5, 1e-4, 1),
-    "fused_exp2_amax": (lambda t: torch.exp2(t).amax(-1), (x,), 1e-6, 1e-6, 1),
+    "fused_exp2_sum": (lambda t: torch.exp2(t).sum(-1), (x,), 1e-5, 1e-3, 1),
+    "composed_exp2_amax": (lambda t: torch.exp2(t).amax(-1), (x,), 1e-6, 1e-6, 1),
     "composed_rms_gated": (rms_gated, (x, w, gate, bias), 1e-5, 1e-4, 1),
     "composed_ln_tanh": (ln_tanh, (x,), 1e-5, 1e-4, 1),
     "composed_tanh_ln": (tanh_ln, (x,), 1e-5, 1e-4, 1),
@@ -398,23 +409,37 @@ for name, (fn, args, rtol, atol, min_launches) in cases.items():
     torch._dynamo.reset()
     compiled = torch.compile(fn, backend=ci.compile_backend)
     compiled(*args)
-    before = native_launches()
+    seen_kernels.clear()
+    before_total = native_launches()
+    before_bridge = bridge.launch_count()
     got = compiled(*args)
-    launches = native_launches() - before
+    launches = native_launches() - before_total
+    bridge_launches = bridge.launch_count() - before_bridge
     want = fn(*args)
     ok = bool(torch.equal(got, want)) if (rtol == 0.0 and atol == 0.0) else bool(torch.allclose(got, want, rtol=rtol, atol=atol))
-    out[name] = {"ok": ok, "launches": launches, "min_launches": min_launches}
+    out[name] = {
+        "ok": ok,
+        "launches": launches,
+        "bridge_launches": bridge_launches,
+        "kernels": list(seen_kernels),
+        "min_launches": min_launches,
+    }
 
 # RNG kernel with transcendental consumer.
 torch._dynamo.reset()
 rng_fn = torch.compile(lambda t: torch.tanh(torch.rand_like(t)), backend=ci.compile_backend)
 rng_fn(x)
-before = native_launches()
+seen_kernels.clear()
+before_total = native_launches()
+before_bridge = bridge.launch_count()
 rng_out = rng_fn(x)
-rng_launches = native_launches() - before
+rng_launches = native_launches() - before_total
+rng_bridge = bridge.launch_count() - before_bridge
 out["rng_tanh"] = {
     "ok": bool(torch.isfinite(rng_out).all() and (rng_out >= 0.0).all() and (rng_out <= 1.0).all()),
     "launches": rng_launches,
+    "bridge_launches": rng_bridge,
+    "kernels": list(seen_kernels),
     "min_launches": 1,
 }
 print(json.dumps(out))
@@ -423,8 +448,12 @@ print(json.dumps(out))
     for name, row in result.items():
         assert row["ok"] is True, (name, row)
         assert row["launches"] >= row["min_launches"], (name, row)
-        if name.startswith(("fused_", "composed_")):
-            assert row["launches"] == 1, (name, row)
+        if name.startswith("fused_"):
+            assert row["launches"] == 1 and row["bridge_launches"] == 1, (name, row)
+            assert row["kernels"] == ["FusedCompiled"], (name, row)
+        elif name.startswith("composed_"):
+            assert row["launches"] == 1 and row["bridge_launches"] == 1, (name, row)
+            assert row["kernels"] == ["ComposedCompiled"], (name, row)
 
 
 def test_non_float_and_float64_rejected_with_clear_reason(tmp_path):

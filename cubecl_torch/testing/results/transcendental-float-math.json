@@ -1,0 +1,1201 @@
+{
+  "change": "transcendental-float-math",
+  "bead": "pytortch-backend-experiments-4x9.3",
+  "artifacts": {
+    "reference": "cubecl_torch/testing/results/transcendental-reference.pt",
+    "numerical_summary": "cubecl_torch/testing/results/transcendental-numerical-summary.json",
+    "timing_3080": "cubecl_torch/testing/results/transcendental-timing-3080.json",
+    "timing_3090": "cubecl_torch/testing/results/transcendental-timing-3090.json",
+    "timing_3090_repeat": "cubecl_torch/testing/results/transcendental-timing-3090-repeat.json"
+  },
+  "moss_image_strict": {
+    "eager": {
+      "workload": "moss_image",
+      "path": "eager",
+      "on_reject": null,
+      "status": "ok",
+      "gil": {
+        "start": false,
+        "after_backend_import": false,
+        "after_build": false,
+        "after_first_step": false,
+        "end": false
+      },
+      "device": "NVIDIA GeForce RTX 3090",
+      "revision": "ea23f757ebf93cd5666dbf7de3a5013bd7cacada",
+      "dynamo": {
+        "unique_graphs": 0,
+        "graph_breaks": {},
+        "inductor_counters": {}
+      },
+      "coverage": {
+        "regions": null,
+        "by_status": null,
+        "rejection_reasons": null
+      },
+      "first_step_s": 1.099794715992175,
+      "steady_gpu_ms": {
+        "median": 194.5036849975586,
+        "min": 185.7945556640625,
+        "max": 220.63308715820312,
+        "p10": 188.2071075439453,
+        "p90": 220.63308715820312,
+        "n": 10
+      },
+      "steady_wall_ms": {
+        "median": 195.0264179977239,
+        "min": 186.15903200407047,
+        "max": 221.0452260042075,
+        "p10": 188.68727900553495,
+        "p90": 221.0452260042075,
+        "n": 10
+      },
+      "peak_memory_bytes": null,
+      "correctness": null,
+      "gpu_kernels": {
+        "total_us": 232017.149,
+        "kernels": 598,
+        "by_class": {
+          "aten_other": {
+            "calls": 509,
+            "us": 46267.77200000002
+          },
+          "vendor_library": {
+            "calls": 73,
+            "us": 142542.693
+          },
+          "attention": {
+            "calls": 16,
+            "us": 43206.683999999994
+          }
+        },
+        "attention_kernels": [
+          "void pytorch_flash::flash_bwd_convert_dq_kernel<Flash_bwd_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 64, 64, 8, cutlass::bfloat16_t> > >(pytorch_",
+          "void pytorch_flash::flash_bwd_dot_do_o_kernel<true, Flash_bwd_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 64, 64, 8, cutlass::bfloat16_t> > >(pyto",
+          "void pytorch_flash::flash_bwd_dq_dk_dv_loop_seqk_parallel_kernel<Flash_bwd_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 64, 64, 8, cutlass::bfloat1",
+          "void pytorch_flash::flash_fwd_kernel<Flash_fwd_kernel_traits<128, 128, 32, 4, false, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 128, 32, 4, cutlass::bfloat16_t> >, false, false, false, false"
+        ]
+      },
+      "failure": null
+    },
+    "triton": {
+      "workload": "moss_image",
+      "path": "triton",
+      "on_reject": null,
+      "status": "ok",
+      "gil": {
+        "start": false,
+        "after_backend_import": false,
+        "after_build": true,
+        "after_first_step": true,
+        "end": true
+      },
+      "device": "NVIDIA GeForce RTX 3090",
+      "revision": "ea23f757ebf93cd5666dbf7de3a5013bd7cacada",
+      "dynamo": {
+        "unique_graphs": 1,
+        "graph_breaks": {},
+        "inductor_counters": {}
+      },
+      "coverage": {
+        "regions": null,
+        "by_status": null,
+        "rejection_reasons": null
+      },
+      "first_step_s": 12.07423574301356,
+      "steady_gpu_ms": {
+        "median": 162.81234741210938,
+        "min": 157.69190979003906,
+        "max": 178.11148071289062,
+        "p10": 158.09228515625,
+        "p90": 178.11148071289062,
+        "n": 10
+      },
+      "steady_wall_ms": {
+        "median": 163.12412649131147,
+        "min": 158.13883500231896,
+        "max": 178.74052601109724,
+        "p10": 158.53819400945213,
+        "p90": 178.74052601109724,
+        "n": 10
+      },
+      "peak_memory_bytes": null,
+      "correctness": {
+        "output_rel_l2_max": 0.005667306948453188,
+        "output_rel_l2": {
+          "output": 0.005667306948453188,
+          "loss": 8.305844858114142e-06
+        },
+        "grad_norm_rel_max": 0.0010730463545769453,
+        "grad_norm_rel_median": 0.00016970492288237438,
+        "nonfinite_grads": 0
+      },
+      "gpu_kernels": {
+        "total_us": 147487.85,
+        "kernels": 432,
+        "by_class": {
+          "aten_other": {
+            "calls": 285,
+            "us": 3566.6910000000003
+          },
+          "vendor_library": {
+            "calls": 73,
+            "us": 111795.60300000008
+          },
+          "attention": {
+            "calls": 16,
+            "us": 25308.838
+          },
+          "triton_poi": {
+            "calls": 24,
+            "us": 3911.39
+          },
+          "triton_red": {
+            "calls": 12,
+            "us": 2036.615
+          },
+          "triton_per": {
+            "calls": 22,
+            "us": 868.7130000000001
+          }
+        },
+        "attention_kernels": [
+          "void pytorch_flash::flash_bwd_convert_dq_kernel<Flash_bwd_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 64, 64, 8, cutlass::bfloat16_t> > >(pytorch_",
+          "void pytorch_flash::flash_bwd_dot_do_o_kernel<true, Flash_bwd_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 64, 64, 8, cutlass::bfloat16_t> > >(pyto",
+          "void pytorch_flash::flash_bwd_dq_dk_dv_loop_seqk_parallel_kernel<Flash_bwd_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 64, 64, 8, cutlass::bfloat1",
+          "void pytorch_flash::flash_fwd_kernel<Flash_fwd_kernel_traits<128, 128, 32, 4, false, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 128, 32, 4, cutlass::bfloat16_t> >, false, false, false, false"
+        ]
+      },
+      "failure": null
+    },
+    "cubecl": {
+      "workload": "moss_image",
+      "path": "cubecl",
+      "on_reject": "fail",
+      "status": "failed",
+      "gil": {
+        "start": false,
+        "after_backend_import": false,
+        "after_build": false,
+        "end": false
+      },
+      "device": "NVIDIA GeForce RTX 3090",
+      "revision": "ea23f757ebf93cd5666dbf7de3a5013bd7cacada",
+      "dynamo": {
+        "unique_graphs": 1,
+        "graph_breaks": {},
+        "inductor_counters": {}
+      },
+      "coverage": {
+        "regions": 1,
+        "by_status": {
+          "cubecl": 1
+        },
+        "rejection_reasons": {}
+      },
+      "first_step_s": null,
+      "steady_gpu_ms": null,
+      "steady_wall_ms": null,
+      "peak_memory_bytes": null,
+      "correctness": null,
+      "gpu_kernels": null,
+      "failure": {
+        "stage": "first_step",
+        "error": "LaunchContractError: output must be disjoint [alias mismatch]"
+      }
+    }
+  },
+  "moss_image_runtime_blocker": {
+    "bead": "pytortch-backend-experiments-g8b",
+    "kernel": "cubecl_kernel_3((), buf4, mm_2, buf5, buf6)",
+    "stage": "backward",
+    "error": "LaunchContractError: output must be disjoint [alias mismatch]",
+    "violation": [
+      "output_overlap",
+      2,
+      3
+    ],
+    "parent_buffer": {
+      "name": "buf7",
+      "shape": [
+        1,
+        4296,
+        16384
+      ],
+      "stride": [
+        70385664,
+        16384,
+        1
+      ],
+      "dtype": "torch.bfloat16",
+      "nbytes": 140771328
+    },
+    "outputs": [
+      {
+        "arg_index": 2,
+        "name": "buf5",
+        "shape": [
+          1,
+          4296,
+          8192
+        ],
+        "stride": [
+          70385664,
+          16384,
+          1
+        ],
+        "storage_offset": 8192,
+        "span_bytes": 140754944
+      },
+      {
+        "arg_index": 3,
+        "name": "buf6",
+        "shape": [
+          1,
+          4296,
+          8192
+        ],
+        "stride": [
+          70385664,
+          16384,
+          1
+        ],
+        "storage_offset": 0,
+        "span_bytes": 140754944
+      }
+    ],
+    "other_backward_kernels_with_shared_output_alias": 0,
+    "total_backward_cubecl_kernels": 22
+  },
+  "inventory_10_workloads": {
+    "anima": {
+      "workload": "anima",
+      "path": "cubecl",
+      "on_reject": "record",
+      "status": "ok",
+      "gil": {
+        "start": false,
+        "after_backend_import": false,
+        "after_build": false,
+        "after_first_step": false,
+        "end": false
+      },
+      "device": "NVIDIA GeForce RTX 3090",
+      "revision": "ea23f757ebf93cd5666dbf7de3a5013bd7cacada",
+      "dynamo": {
+        "unique_graphs": 1,
+        "graph_breaks": {},
+        "inductor_counters": {}
+      },
+      "coverage": {
+        "regions": 2,
+        "by_status": {
+          "restarted": 1,
+          "rejected": 1
+        },
+        "rejection_reasons": {
+          "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, ((s89**2)//s89)) (Max)": 1,
+          "CubeCL unsupported before fusion: layout/index expression unsupported: unsupported direct index expression: Max(1, ((s89**2)//s89)) (Max)": 1,
+          "CubeCL unsupported before fusion: index modulus must be provably positive: ModularIndexing(p0*(((s89*(((s89**2)//s89)) + 17)//18)) + p2, 1, ((s89**2)//s89))": 1,
+          "CubeCL unsupported before fusion: index modulus must be provably positive: ModularIndexing(p0*(((s89*(((s89**2)//s89)) + 17)//18)) + p2, 1, s89*(((s89**2)//s89)))": 1,
+          "CubeCL unsupported before fusion: index modulus must be provably positive: ModularIndexing(p0, 1, s89*(((s89**2)//s89)))": 1
+        }
+      },
+      "first_step_s": 19.419645427988144,
+      "steady_gpu_ms": {
+        "median": 953.7510681152344,
+        "min": 929.4376831054688,
+        "max": 970.791748046875,
+        "p10": 943.4644775390625,
+        "p90": 970.791748046875,
+        "n": 10
+      },
+      "steady_wall_ms": {
+        "median": 954.2985410007532,
+        "min": 929.8874930100283,
+        "max": 971.2178290064912,
+        "p10": 944.5228480035439,
+        "p90": 971.2178290064912,
+        "n": 10
+      },
+      "peak_memory_bytes": null,
+      "correctness": {
+        "output_rel_l2_max": 0.0,
+        "output_rel_l2": {
+          "output": 0.0,
+          "loss": 0.0
+        },
+        "grad_norm_rel_max": 0.0014650137163698673,
+        "grad_norm_rel_median": 1.5206714124360587e-05,
+        "nonfinite_grads": 0
+      },
+      "gpu_kernels": {
+        "total_us": 835868.085,
+        "kernels": 9256,
+        "by_class": {
+          "aten_other": {
+            "calls": 7375,
+            "us": 248204.14699999944
+          },
+          "vendor_library": {
+            "calls": 1621,
+            "us": 467915.9250000015
+          },
+          "attention": {
+            "calls": 260,
+            "us": 119748.01300000002
+          }
+        },
+        "attention_kernels": [
+          "fmha_cutlassB_bf16_aligned_64x64_k64_seqaligned_sm80(PyTorchMemEffAttention::AttentionBackwardKernel<cutlass::arch::Sm80, cutlass::bfloat16_t, true, false, true, 64, 64, 64, true>::Params)",
+          "fmha_cutlassF_bf16_aligned_64x64_rf_sm80(PyTorchMemEffAttention::AttentionKernel<cutlass::bfloat16_t, cutlass::arch::Sm80, true, 64, 64, 64, true, true>::Params)",
+          "void pytorch_flash::flash_bwd_convert_dq_kernel<Flash_bwd_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 64, 64, 8, cutlass::bfloat16_t> > >(pytorch_",
+          "void pytorch_flash::flash_bwd_convert_dq_kernel<Flash_bwd_kernel_traits<64, 64, 128, 8, 2, 4, 4, true, false, cutlass::bfloat16_t, Flash_kernel_traits<64, 64, 128, 8, cutlass::bfloat16_t> > >(pytorch_",
+          "void pytorch_flash::flash_bwd_dot_do_o_kernel<true, Flash_bwd_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 64, 64, 8, cutlass::bfloat16_t> > >(pyto",
+          "void pytorch_flash::flash_bwd_dot_do_o_kernel<true, Flash_bwd_kernel_traits<64, 64, 128, 8, 2, 4, 4, true, false, cutlass::bfloat16_t, Flash_kernel_traits<64, 64, 128, 8, cutlass::bfloat16_t> > >(pyto",
+          "void pytorch_flash::flash_bwd_dq_dk_dv_loop_seqk_parallel_kernel<Flash_bwd_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 64, 64, 8, cutlass::bfloat1",
+          "void pytorch_flash::flash_bwd_dq_dk_dv_loop_seqk_parallel_kernel<Flash_bwd_kernel_traits<64, 64, 128, 8, 2, 4, 4, true, false, cutlass::bfloat16_t, Flash_kernel_traits<64, 64, 128, 8, cutlass::bfloat1",
+          "void pytorch_flash::flash_fwd_kernel<Flash_fwd_kernel_traits<128, 128, 32, 4, false, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 128, 32, 4, cutlass::bfloat16_t> >, false, false, false, false",
+          "void pytorch_flash::flash_fwd_kernel<Flash_fwd_kernel_traits<64, 128, 128, 4, false, false, cutlass::bfloat16_t, Flash_kernel_traits<64, 128, 128, 4, cutlass::bfloat16_t> >, false, false, false, false"
+        ]
+      },
+      "failure": null
+    },
+    "cosyvoice3": {
+      "workload": "cosyvoice3",
+      "path": "cubecl",
+      "on_reject": "record",
+      "status": "ok",
+      "gil": {
+        "start": false,
+        "after_backend_import": false,
+        "after_build": false,
+        "after_first_step": false,
+        "end": false
+      },
+      "device": "NVIDIA GeForce RTX 3090",
+      "revision": "ea23f757ebf93cd5666dbf7de3a5013bd7cacada",
+      "dynamo": {
+        "unique_graphs": 11,
+        "graph_breaks": {
+          "Unsupported Tensor.item() call with capture_scalar_outputs=False\n  Explanation: Dynamo does not support tracing `Tensor.item()` with config.capture_scalar_outputs=False.\n  Hint: Set `torch._dynamo.config.capture_scalar_outputs = True` or `export TORCHDYNAMO_CAPTURE_SCALAR_OUTPUTS=1` to include these": 3
+        },
+        "inductor_counters": {}
+      },
+      "coverage": {
+        "regions": 11,
+        "by_status": {
+          "rejected": 10,
+          "cubecl": 1
+        },
+        "rejection_reasons": {
+          "CubeCL unsupported before fusion: one logical reduction dimension required": 4,
+          "CubeCL unsupported input contract: CUDA tensor inputs required": 3,
+          "unsupported user-visible mutation/alias pattern; functional atomic destinations only": 2,
+          "CubeCL unsupported before fusion: unsupported reduction sum over torch.int64: sum/max/min with floating accumulation, Welford over float32 only": 2,
+          "CubeCL unsupported before fusion: tensor storage dtype torch.int64 unsupported": 2,
+          "CubeCL unsupported before fusion: unsupported direct index expression: Abs(7*p1 + p2 - 24959) (Abs)": 2,
+          "CubeCL unsupported before fusion: unsupported direct index expression: Abs(11*p1 + p2 - 24959) (Abs)": 2,
+          "CubeCL unsupported before fusion: unsupported direct index expression: Abs(Abs(120*p1 + p2 - 512) - 24959) (Abs)": 2,
+          "CubeCL unsupported before fusion: unsupported direct index expression: Abs(Abs(240*p1 + p2 - 1024) - 24959) (Abs)": 2,
+          "CubeCL unsupported before fusion: unsupported direct index expression: Abs(Abs(50*p1 + p2 - 256) - 24959) (Abs)": 2,
+          "CubeCL unsupported input contract: storage dtype torch.int32 unsupported (float32/float16/bfloat16/bool/int64 only)": 1,
+          "CubeCL unsupported before fusion: tensor storage dtype torch.int32 unsupported": 1,
+          "CubeCL unsupported before fusion: atomic/mutation store mode unsupported": 1
+        }
+      },
+      "first_step_s": 219.21353008999722,
+      "steady_gpu_ms": {
+        "median": 775.2159118652344,
+        "min": 730.3128662109375,
+        "max": 921.6421508789062,
+        "p10": 736.0450439453125,
+        "p90": 921.6421508789062,
+        "n": 10
+      },
+      "steady_wall_ms": {
+        "median": 775.6375080061844,
+        "min": 730.4797659890028,
+        "max": 921.833857006277,
+        "p10": 736.4682009938406,
+        "p90": 921.833857006277,
+        "n": 10
+      },
+      "peak_memory_bytes": null,
+      "correctness": {
+        "output_rel_l2_max": 0.0004923637607134879,
+        "output_rel_l2": {
+          "llm": 0.0,
+          "flow": 8.783607336226851e-05,
+          "generator": 0.0004923637607134879,
+          "discriminator": 5.985333473290666e-08
+        },
+        "grad_norm_rel_max": 0.17269711196422577,
+        "grad_norm_rel_median": 0.005347473081201315,
+        "nonfinite_grads": 0
+      },
+      "gpu_kernels": {
+        "total_us": 158513.24,
+        "kernels": 12774,
+        "by_class": {
+          "aten_other": {
+            "calls": 8828,
+            "us": 55242.124999999854
+          },
+          "vendor_library": {
+            "calls": 3790,
+            "us": 101615.52000000009
+          },
+          "attention": {
+            "calls": 8,
+            "us": 400.347
+          },
+          "cubecl": {
+            "calls": 148,
+            "us": 1255.248
+          }
+        },
+        "attention_kernels": [
+          "fmha_cutlassB_bf16_aligned_64x64_k64_sm80(PyTorchMemEffAttention::AttentionBackwardKernel<cutlass::arch::Sm80, cutlass::bfloat16_t, true, false, true, 64, 64, 64, false>::Params)",
+          "fmha_cutlassF_bf16_aligned_64x64_rf_sm80(PyTorchMemEffAttention::AttentionKernel<cutlass::bfloat16_t, cutlass::arch::Sm80, true, 64, 64, 64, true, true>::Params)"
+        ]
+      },
+      "failure": null
+    },
+    "kohaku_moss_ops": {
+      "workload": "kohaku_moss_ops",
+      "path": "cubecl",
+      "on_reject": "record",
+      "status": "ok",
+      "gil": {
+        "start": false,
+        "after_backend_import": false,
+        "after_build": false,
+        "after_first_step": false,
+        "end": false
+      },
+      "device": "NVIDIA GeForce RTX 3090",
+      "revision": "ea23f757ebf93cd5666dbf7de3a5013bd7cacada",
+      "dynamo": {
+        "unique_graphs": 11,
+        "graph_breaks": {},
+        "inductor_counters": {}
+      },
+      "coverage": {
+        "regions": 12,
+        "by_status": {
+          "cubecl": 2,
+          "rejected": 9,
+          "restarted": 1
+        },
+        "rejection_reasons": {
+          "CubeCL unsupported input contract: storage dtype torch.int32 unsupported (float32/float16/bfloat16/bool/int64 only)": 5,
+          "CubeCL unsupported before fusion: tensor storage dtype torch.int32 unsupported": 5,
+          "CubeCL unsupported before fusion: indirect reduction/lazy subblock scheduling unsupported": 3,
+          "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, 2*s0 - 2*(((s0 + 1)//2))) (Max)": 1,
+          "CubeCL unsupported before fusion: layout/index expression unsupported: unsupported direct index expression: Max(1, 2*s0 - 2*(((s0 + 1)//2))) (Max)": 1,
+          "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s27 - (((s27 + 1)//2))) (Max)": 1,
+          "CubeCL unsupported before fusion: layout/index expression unsupported: unsupported direct index expression: Max(1, s27 - (((s27 + 1)//2))) (Max)": 1,
+          "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, 2*s27 - 2*(((s27 + 1)//2))) (Max)": 1,
+          "CubeCL unsupported before fusion: layout/index expression unsupported: unsupported direct index expression: Max(1, 2*s27 - 2*(((s27 + 1)//2))) (Max)": 1,
+          "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s15 - (((s15 + 1)//2))) (Max)": 1,
+          "CubeCL unsupported before fusion: layout/index expression unsupported: unsupported direct index expression: Max(1, s15 - (((s15 + 1)//2))) (Max)": 1,
+          "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)": 1,
+          "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s26) (Max)": 1,
+          "CubeCL unsupported before fusion: layout/index expression unsupported: unsupported direct index expression: Max(1, s26) (Max)": 1,
+          "CubeCL unsupported before fusion: layout/index expression unsupported: index divisor must be provably positive: (s94//s26)": 1,
+          "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, (s94//s26)) (Max)": 1
+        }
+      },
+      "first_step_s": 42.768846210994525,
+      "steady_gpu_ms": {
+        "median": 269.67750549316406,
+        "min": 243.9938507080078,
+        "max": 274.9063720703125,
+        "p10": 264.4463806152344,
+        "p90": 274.9063720703125,
+        "n": 10
+      },
+      "steady_wall_ms": {
+        "median": 270.22989800025243,
+        "min": 244.47975600196514,
+        "max": 275.4315929923905,
+        "p10": 265.6861370051047,
+        "p90": 275.4315929923905,
+        "n": 10
+      },
+      "peak_memory_bytes": null,
+      "correctness": {
+        "output_rel_l2_max": 1.3865384062228259e-05,
+        "output_rel_l2": {
+          "rms_norm.0": 1.2141562365286518e-05,
+          "rms_norm.grad0": 1.3865384062228259e-05,
+          "rms_norm.grad1": 1.6441461525573686e-07,
+          "rms_norm_mod.0": 0.0,
+          "rms_norm_mod.grad0": 0.0,
+          "rms_norm_mod.grad1": 0.0,
+          "rms_norm_mod.grad2": 0.0,
+          "rms_norm_mod.grad3": 9.378114782521152e-07,
+          "gated_residual.0": 0.0,
+          "gated_residual.grad0": 0.0,
+          "gated_residual.grad1": 0.0,
+          "gated_residual.grad2": 4.7374054901183626e-08,
+          "qk_norm_rope.0": 0.0,
+          "qk_norm_rope.1": 0.0,
+          "qk_norm_rope.grad0": 0.0,
+          "qk_norm_rope.grad1": 0.0,
+          "qk_norm_rope.grad2": 0.0,
+          "qk_norm_rope.grad3": 0.0,
+          "situ_glu.0": 0.0,
+          "situ_glu.grad0": 0.0,
+          "token_mse.0": 0.0,
+          "token_mse.grad0": 0.0,
+          "linear_situ.0": 0.0,
+          "linear_situ.grad0": 0.0,
+          "linear_situ.grad1": 0.0,
+          "linear_gated_residual.0": 0.0,
+          "linear_gated_residual.grad0": 0.0,
+          "linear_gated_residual.grad1": 0.0,
+          "linear_gated_residual.grad3": 0.0,
+          "linear_gated_residual.grad4": 4.962169342093148e-08,
+          "linear_qk_rope.0": 0.0,
+          "linear_qk_rope.1": 0.0,
+          "linear_qk_rope.grad0": 0.0,
+          "linear_qk_rope.grad1": 0.0,
+          "linear_qk_rope.grad2": 0.0,
+          "linear_qk_rope.grad3": 0.0,
+          "linear_qk_rope.grad4": 0.0,
+          "causal_conv_varlen.0": 0.0,
+          "rms_norm_gated.0": 6.302188467088854e-06
+        }
+      },
+      "gpu_kernels": {
+        "total_us": 258057.743,
+        "kernels": 340,
+        "by_class": {
+          "cubecl": {
+            "calls": 5,
+            "us": 738.1389999999999
+          },
+          "aten_other": {
+            "calls": 323,
+            "us": 165235.91099999985
+          },
+          "vendor_library": {
+            "calls": 12,
+            "us": 92083.693
+          }
+        },
+        "attention_kernels": []
+      },
+      "failure": null
+    },
+    "krea2": {
+      "workload": "krea2",
+      "path": "cubecl",
+      "on_reject": "record",
+      "status": "ok",
+      "gil": {
+        "start": false,
+        "after_backend_import": false,
+        "after_build": false,
+        "after_first_step": false,
+        "end": false
+      },
+      "device": "NVIDIA GeForce RTX 3090",
+      "revision": "ea23f757ebf93cd5666dbf7de3a5013bd7cacada",
+      "dynamo": {
+        "unique_graphs": 7,
+        "graph_breaks": {
+          "Data-dependent branching\n  Explanation: Detected data-dependent branching (e.g. `if my_tensor.sum() > 0:`). Dynamo does not support tracing dynamic control flow.\n\n      The branch condition involves a tensor computed as follows:\n        # File \"/home/imi/Projects/sd-scripts-resources/musubi-tuner/sr": 1,
+          "Unsupported Tensor.item() call with capture_scalar_outputs=False\n  Explanation: Dynamo does not support tracing `Tensor.item()` with config.capture_scalar_outputs=False.\n  Hint: Set `torch._dynamo.config.capture_scalar_outputs = True` or `export TORCHDYNAMO_CAPTURE_SCALAR_OUTPUTS=1` to include these": 1
+        },
+        "inductor_counters": {}
+      },
+      "coverage": {
+        "regions": 7,
+        "by_status": {
+          "cubecl": 5,
+          "rejected": 2
+        },
+        "rejection_reasons": {
+          "CubeCL unsupported input contract: storage dtype torch.int32 unsupported (float32/float16/bfloat16/bool/int64 only)": 2,
+          "CubeCL unsupported before fusion: tensor storage dtype torch.int32 unsupported": 1
+        }
+      },
+      "first_step_s": 265.2482940649934,
+      "steady_gpu_ms": {
+        "median": 635.4762878417969,
+        "min": 620.1419067382812,
+        "max": 641.7962036132812,
+        "p10": 624.1885986328125,
+        "p90": 641.7962036132812,
+        "n": 10
+      },
+      "steady_wall_ms": {
+        "median": 635.9233924958971,
+        "min": 620.6380340008764,
+        "max": 642.1776990027865,
+        "p10": 624.5425090019125,
+        "p90": 642.1776990027865,
+        "n": 10
+      },
+      "peak_memory_bytes": null,
+      "correctness": {
+        "output_rel_l2_max": 0.0036504215095192194,
+        "output_rel_l2": {
+          "output": 0.0036504215095192194,
+          "loss": 1.1844344953715336e-05
+        },
+        "grad_norm_rel_max": 0.0014141770079731941,
+        "grad_norm_rel_median": 0.00029138200625311583,
+        "nonfinite_grads": 0
+      },
+      "gpu_kernels": {
+        "total_us": 605723.517,
+        "kernels": 708,
+        "by_class": {
+          "vendor_library": {
+            "calls": 188,
+            "us": 462372.256
+          },
+          "aten_other": {
+            "calls": 420,
+            "us": 15889.296000000011
+          },
+          "attention": {
+            "calls": 26,
+            "us": 68333.27399999999
+          },
+          "cubecl": {
+            "calls": 74,
+            "us": 59128.69100000001
+          }
+        },
+        "attention_kernels": [
+          "void pytorch_flash::flash_bwd_convert_dq_kernel<Flash_bwd_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 64, 64, 8, cutlass::bfloat16_t> > >(pytorch_",
+          "void pytorch_flash::flash_bwd_dot_do_o_kernel<true, Flash_bwd_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 64, 64, 8, cutlass::bfloat16_t> > >(pyto",
+          "void pytorch_flash::flash_bwd_dq_dk_dv_loop_seqk_parallel_kernel<Flash_bwd_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 64, 64, 8, cutlass::bfloat1",
+          "void pytorch_flash::flash_fwd_kernel<Flash_fwd_kernel_traits<128, 128, 32, 4, false, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 128, 32, 4, cutlass::bfloat16_t> >, false, false, false, false",
+          "void pytorch_flash::flash_fwd_splitkv_combine_kernel<Flash_fwd_kernel_traits<128, 64, 128, 4, false, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 64, 128, 4, cutlass::bfloat16_t> >, 4, 1, true",
+          "void pytorch_flash::flash_fwd_splitkv_kernel<Flash_fwd_kernel_traits<128, 64, 128, 4, false, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 64, 128, 4, cutlass::bfloat16_t> >, false, false, fals"
+        ]
+      },
+      "failure": null
+    },
+    "minimax_h3": {
+      "workload": "minimax_h3",
+      "path": "cubecl",
+      "on_reject": "record",
+      "status": "ok",
+      "gil": {
+        "start": false,
+        "after_backend_import": false,
+        "after_build": false,
+        "after_first_step": false,
+        "end": false
+      },
+      "device": "NVIDIA GeForce RTX 3090",
+      "revision": "ea23f757ebf93cd5666dbf7de3a5013bd7cacada",
+      "dynamo": {
+        "unique_graphs": 4,
+        "graph_breaks": {
+          "torch.* op returned non-Tensor\n  Explanation: torch.* ops that return a non-Tensor cannot be traced into the Dynamo FX graph output\n\n\n  Developer debug context: example_value type: int; op: call_method; target: storage_offset\n\n For more details about this graph break, please visit: https://meta-pyto": 3
+        },
+        "inductor_counters": {}
+      },
+      "coverage": {
+        "regions": 4,
+        "by_status": {
+          "rejected": 2,
+          "cubecl": 2
+        },
+        "rejection_reasons": {
+          "unsupported user-visible mutation/alias pattern; functional atomic destinations only": 2
+        }
+      },
+      "first_step_s": 63.07840501199826,
+      "steady_gpu_ms": {
+        "median": 453.95892333984375,
+        "min": 445.279541015625,
+        "max": 458.99224853515625,
+        "p10": 448.7672424316406,
+        "p90": 458.99224853515625,
+        "n": 10
+      },
+      "steady_wall_ms": {
+        "median": 454.53734449256444,
+        "min": 445.56801598810125,
+        "max": 459.48756899451837,
+        "p10": 449.35211099800654,
+        "p90": 459.48756899451837,
+        "n": 10
+      },
+      "peak_memory_bytes": null,
+      "correctness": {
+        "output_rel_l2_max": 0.0007345034391619265,
+        "output_rel_l2": {
+          "output": 0.0007345034391619265,
+          "loss": 1.247746126864513e-06
+        },
+        "grad_norm_rel_max": 0.001311739906668663,
+        "grad_norm_rel_median": 1.6603831227257615e-05,
+        "nonfinite_grads": 0
+      },
+      "gpu_kernels": {
+        "total_us": 432523.779,
+        "kernels": 1663,
+        "by_class": {
+          "aten_other": {
+            "calls": 522,
+            "us": 25455.882999999994
+          },
+          "vendor_library": {
+            "calls": 1085,
+            "us": 365548.6620000005
+          },
+          "attention": {
+            "calls": 16,
+            "us": 35701.645000000004
+          },
+          "cubecl": {
+            "calls": 40,
+            "us": 5817.589
+          }
+        },
+        "attention_kernels": [
+          "void pytorch_flash::flash_bwd_convert_dq_kernel<Flash_bwd_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 64, 64, 8, cutlass::bfloat16_t> > >(pytorch_",
+          "void pytorch_flash::flash_bwd_dot_do_o_kernel<true, Flash_bwd_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 64, 64, 8, cutlass::bfloat16_t> > >(pyto",
+          "void pytorch_flash::flash_bwd_dq_dk_dv_loop_seqk_parallel_kernel<Flash_bwd_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 64, 64, 8, cutlass::bfloat1",
+          "void pytorch_flash::flash_fwd_kernel<Flash_fwd_kernel_traits<128, 128, 32, 4, false, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 128, 32, 4, cutlass::bfloat16_t> >, false, false, false, false"
+        ]
+      },
+      "failure": null
+    },
+    "moss_image": {
+      "workload": "moss_image",
+      "path": "cubecl",
+      "on_reject": "record",
+      "status": "failed",
+      "gil": {
+        "start": false,
+        "after_backend_import": false,
+        "after_build": false,
+        "end": false
+      },
+      "device": "NVIDIA GeForce RTX 3090",
+      "revision": "ea23f757ebf93cd5666dbf7de3a5013bd7cacada",
+      "dynamo": {
+        "unique_graphs": 1,
+        "graph_breaks": {},
+        "inductor_counters": {}
+      },
+      "coverage": {
+        "regions": 1,
+        "by_status": {
+          "cubecl": 1
+        },
+        "rejection_reasons": {}
+      },
+      "first_step_s": null,
+      "steady_gpu_ms": null,
+      "steady_wall_ms": null,
+      "peak_memory_bytes": null,
+      "correctness": null,
+      "gpu_kernels": null,
+      "failure": {
+        "stage": "first_step",
+        "error": "LaunchContractError: output must be disjoint [alias mismatch]"
+      }
+    },
+    "optimizer": {
+      "workload": "optimizer",
+      "path": "cubecl",
+      "on_reject": "record",
+      "status": "ok",
+      "gil": {
+        "start": false,
+        "after_backend_import": false,
+        "after_build": false,
+        "after_first_step": false,
+        "end": false
+      },
+      "device": "NVIDIA GeForce RTX 3090",
+      "revision": "ea23f757ebf93cd5666dbf7de3a5013bd7cacada",
+      "dynamo": {
+        "unique_graphs": 5,
+        "graph_breaks": {},
+        "inductor_counters": {}
+      },
+      "coverage": {
+        "regions": 5,
+        "by_status": {
+          "cubecl": 3,
+          "rejected": 2
+        },
+        "rejection_reasons": {
+          "unsupported user-visible mutation/alias pattern; functional atomic destinations only": 2
+        }
+      },
+      "first_step_s": 99.74470481800381,
+      "steady_gpu_ms": {
+        "median": 75.12588882446289,
+        "min": 72.96054077148438,
+        "max": 81.16480255126953,
+        "p10": 74.00975799560547,
+        "p90": 81.16480255126953,
+        "n": 10
+      },
+      "steady_wall_ms": {
+        "median": 75.52182749350322,
+        "min": 73.35949499974959,
+        "max": 81.56219600641634,
+        "p10": 74.48153800214641,
+        "p90": 81.56219600641634,
+        "n": 10
+      },
+      "peak_memory_bytes": null,
+      "correctness": {
+        "output_rel_l2_max": 3.1048557502799667e-06,
+        "output_rel_l2": {
+          "ns6.0": 9.619462844057125e-07,
+          "bias.0": 0.0,
+          "ns6.1": 3.1048557502799667e-06,
+          "bias.1": 0.0,
+          "ns6.2": 1.6272440461762017e-06,
+          "bias.2": 0.0,
+          "ns6.3": 1.0821034948094166e-06,
+          "bias.3": 0.0,
+          "ns6.4": 2.248315695396741e-06,
+          "bias.4": 0.0,
+          "ns6.5": 1.006588718155399e-06,
+          "bias.5": 0.0,
+          "ns6.6": 1.786596385500161e-06,
+          "bias.6": 0.0
+        }
+      },
+      "gpu_kernels": {
+        "total_us": 68308.871,
+        "kernels": 291,
+        "by_class": {
+          "aten_other": {
+            "calls": 44,
+            "us": 689.808
+          },
+          "cubecl": {
+            "calls": 107,
+            "us": 4497.988
+          },
+          "vendor_library": {
+            "calls": 140,
+            "us": 63121.075
+          }
+        },
+        "attention_kernels": []
+      },
+      "failure": null
+    },
+    "qwen_image21": {
+      "workload": "qwen_image21",
+      "path": "cubecl",
+      "on_reject": "record",
+      "status": "ok",
+      "gil": {
+        "start": false,
+        "after_backend_import": false,
+        "after_build": false,
+        "after_first_step": false,
+        "end": false
+      },
+      "device": "NVIDIA GeForce RTX 3090",
+      "revision": "ea23f757ebf93cd5666dbf7de3a5013bd7cacada",
+      "dynamo": {
+        "unique_graphs": 1,
+        "graph_breaks": {},
+        "inductor_counters": {}
+      },
+      "coverage": {
+        "regions": 1,
+        "by_status": {
+          "rejected": 1
+        },
+        "rejection_reasons": {
+          "CubeCL unsupported input contract: storage dtype torch.complex64 unsupported (float32/float16/bfloat16/bool/int64 only)": 1
+        }
+      },
+      "first_step_s": 7.481304820990772,
+      "steady_gpu_ms": {
+        "median": 429.6120300292969,
+        "min": 424.2257995605469,
+        "max": 435.48046875,
+        "p10": 424.9385070800781,
+        "p90": 435.48046875,
+        "n": 10
+      },
+      "steady_wall_ms": {
+        "median": 429.8633149956004,
+        "min": 424.3458959972486,
+        "max": 435.69975800346583,
+        "p10": 425.0407920044381,
+        "p90": 435.69975800346583,
+        "n": 10
+      },
+      "peak_memory_bytes": null,
+      "correctness": {
+        "output_rel_l2_max": 0.0,
+        "output_rel_l2": {
+          "output": 0.0,
+          "loss": 0.0
+        },
+        "grad_norm_rel_max": 0.00014895091590005904,
+        "grad_norm_rel_median": 8.793137595830558e-08,
+        "nonfinite_grads": 0
+      },
+      "gpu_kernels": {
+        "total_us": 412392.988,
+        "kernels": 563,
+        "by_class": {
+          "vendor_library": {
+            "calls": 58,
+            "us": 196548.228
+          },
+          "aten_other": {
+            "calls": 497,
+            "us": 53270.51099999999
+          },
+          "attention": {
+            "calls": 8,
+            "us": 162574.24899999998
+          }
+        },
+        "attention_kernels": [
+          "fmha_cutlassB_bf16_aligned_64x64_k128_seqaligned_sm80(PyTorchMemEffAttention::AttentionBackwardKernel<cutlass::arch::Sm80, cutlass::bfloat16_t, true, false, false, 64, 64, 128, true>::Params)",
+          "fmha_cutlassF_bf16_aligned_64x128_rf_sm80(PyTorchMemEffAttention::AttentionKernel<cutlass::bfloat16_t, cutlass::arch::Sm80, true, 64, 128, 128, true, true>::Params)"
+        ]
+      },
+      "failure": null
+    },
+    "sdxl": {
+      "workload": "sdxl",
+      "path": "cubecl",
+      "on_reject": "record",
+      "status": "ok",
+      "gil": {
+        "start": false,
+        "after_backend_import": false,
+        "after_build": false,
+        "after_first_step": false,
+        "end": false
+      },
+      "device": "NVIDIA GeForce RTX 3090",
+      "revision": "ea23f757ebf93cd5666dbf7de3a5013bd7cacada",
+      "dynamo": {
+        "unique_graphs": 18,
+        "graph_breaks": {},
+        "inductor_counters": {}
+      },
+      "coverage": {
+        "regions": 21,
+        "by_status": {
+          "restarted": 3,
+          "rejected": 18
+        },
+        "rejection_reasons": {
+          "CubeCL unsupported before fusion: one logical reduction dimension required": 16,
+          "CubeCL unsupported before fusion: dtype for constant unsupported: torch.float64": 16,
+          "CubeCL unsupported before fusion: dtype for to_dtype unsupported: torch.float64": 14,
+          "CubeCL unsupported before fusion: dtype for index_expr unsupported: torch.float64": 2,
+          "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, ((s53**2)//s53)) (Max)": 1,
+          "CubeCL unsupported before fusion: layout/index expression unsupported: unsupported direct index expression: Max(1, ((s53**2)//s53)) (Max)": 1,
+          "CubeCL unsupported before fusion: index divisor must be provably positive: ((p1*(((10*s53*(((s53**2)//s53)) + 7)//8)) + p2*((((((10*s53*(((s53**2)//s53)) + 7)//8)) + 159)//160)) + p3)//(s53*(((s53**2)//s53))))": 1,
+          "CubeCL unsupported before fusion: index divisor must be provably positive: (p1//(((s53**2)//s53)))": 1,
+          "CubeCL unsupported before fusion: index divisor must be provably positive: (p2//(((s53**2)//s53)))": 1,
+          "CubeCL unsupported before fusion: layout/index expression unsupported: unsupported direct index expression: Max(1, s33*(((s33**2)//s33))) (Max)": 1,
+          "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, ((s33**2)//s33)) (Max)": 1,
+          "CubeCL unsupported before fusion: layout/index expression unsupported: unsupported direct index expression: Max(1, ((s33**2)//s33)) (Max)": 1,
+          "CubeCL unsupported before fusion: index modulus must be provably positive: ModularIndexing(p1, 1, s33*(((s33**2)//s33)))": 1,
+          "CubeCL unsupported before fusion: index divisor must be provably positive: (p1//(((s33**2)//s33)))": 1,
+          "CubeCL unsupported before fusion: index modulus must be provably positive: ModularIndexing(p2, 1, s33*(((s33**2)//s33)))": 1
+        }
+      },
+      "first_step_s": 165.2781927199976,
+      "steady_gpu_ms": {
+        "median": 647.0522766113281,
+        "min": 610.7852783203125,
+        "max": 747.599853515625,
+        "p10": 613.813232421875,
+        "p90": 747.599853515625,
+        "n": 10
+      },
+      "steady_wall_ms": {
+        "median": 647.5691324958461,
+        "min": 611.5226700057974,
+        "max": 748.7364120024722,
+        "p10": 614.285450996249,
+        "p90": 748.7364120024722,
+        "n": 10
+      },
+      "peak_memory_bytes": null,
+      "correctness": {
+        "output_rel_l2_max": 0.0,
+        "output_rel_l2": {
+          "output": 0.0,
+          "loss": 0.0
+        },
+        "grad_norm_rel_max": 0.0011217256542295218,
+        "grad_norm_rel_median": 0.00012868415069533512,
+        "nonfinite_grads": 0
+      },
+      "gpu_kernels": {
+        "total_us": 541072.224,
+        "kernels": 8536,
+        "by_class": {
+          "aten_other": {
+            "calls": 5227,
+            "us": 109512.55399999976
+          },
+          "vendor_library": {
+            "calls": 2749,
+            "us": 368074.6909999995
+          },
+          "attention": {
+            "calls": 560,
+            "us": 63484.97899999999
+          }
+        },
+        "attention_kernels": [
+          "void pytorch_flash::flash_bwd_convert_dq_kernel<Flash_bwd_kernel_traits<64, 64, 128, 8, 2, 4, 4, true, false, cutlass::bfloat16_t, Flash_kernel_traits<64, 64, 128, 8, cutlass::bfloat16_t> > >(pytorch_",
+          "void pytorch_flash::flash_bwd_dot_do_o_kernel<true, Flash_bwd_kernel_traits<64, 64, 128, 8, 2, 4, 4, true, false, cutlass::bfloat16_t, Flash_kernel_traits<64, 64, 128, 8, cutlass::bfloat16_t> > >(pyto",
+          "void pytorch_flash::flash_bwd_dq_dk_dv_loop_seqk_parallel_kernel<Flash_bwd_kernel_traits<64, 64, 128, 8, 2, 4, 4, true, false, cutlass::bfloat16_t, Flash_kernel_traits<64, 64, 128, 8, cutlass::bfloat1",
+          "void pytorch_flash::flash_fwd_kernel<Flash_fwd_kernel_traits<64, 128, 128, 4, false, false, cutlass::bfloat16_t, Flash_kernel_traits<64, 128, 128, 4, cutlass::bfloat16_t> >, false, false, false, false"
+        ]
+      },
+      "failure": null
+    },
+    "wan22": {
+      "workload": "wan22",
+      "path": "cubecl",
+      "on_reject": "record",
+      "status": "failed",
+      "gil": {
+        "start": false,
+        "after_backend_import": false,
+        "after_build": false,
+        "end": false
+      },
+      "device": "NVIDIA GeForce RTX 3090",
+      "revision": "ea23f757ebf93cd5666dbf7de3a5013bd7cacada",
+      "dynamo": {
+        "unique_graphs": 8,
+        "graph_breaks": {
+          "Data dependent operator\n  Explanation: Operator `aten._local_scalar_dense.default` has a non-Tensor output whose value is dependent on the data of Tensor inputs.\n  Hint: Enable tracing of data-dependent output operators with `torch._dynamo.config.capture_scalar_outputs = True`\n\n  Developer debug con": 5,
+          "Data-dependent branching\n  Explanation: Detected data-dependent branching (e.g. `if my_tensor.sum() > 0:`). Dynamo does not support tracing dynamic control flow.\n\n      The branch condition involves a tensor computed as follows:\n        # File \"/home/imi/Projects/sd-scripts-resources/musubi-tuner/sr": 1
+        },
+        "inductor_counters": {}
+      },
+      "coverage": {
+        "regions": 8,
+        "by_status": {
+          "cubecl": 5,
+          "rejected": 3
+        },
+        "rejection_reasons": {
+          "CubeCL unsupported input contract: CUDA tensor inputs required": 2,
+          "CubeCL unsupported input contract: storage dtype torch.complex128 unsupported (float32/float16/bfloat16/bool/int64 only)": 1,
+          "CubeCL unsupported before fusion: dtype for to_dtype unsupported: torch.float64": 1,
+          "CubeCL unsupported before fusion: tensor storage dtype torch.float64 unsupported": 1
+        }
+      },
+      "first_step_s": null,
+      "steady_gpu_ms": null,
+      "steady_wall_ms": null,
+      "peak_memory_bytes": null,
+      "correctness": null,
+      "gpu_kernels": null,
+      "failure": {
+        "stage": "first_step",
+        "error": "OutOfMemoryError: CUDA out of memory. Tried to allocate 7.14 GiB. GPU 0 has a total capacity of 24.00 GiB of which 2.38 GiB is free. Including non-PyTorch memory, this process has 17179869184.00 GiB memory in use. Of the allocated memory 18.79 GiB is allocated by PyTorch, and 1.02 GiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://docs.pytorch.org/docs/stable/notes/cuda.html#optimizing-memory-usage-with-pytorch-cuda-alloc-conf)"
+      }
+    }
+  },
+  "baseline_post_warm_dispatch_coverage": {
+    "anima": {
+      "status": "ok",
+      "by_status": {
+        "restarted": 1,
+        "rejected": 1
+      },
+      "cubecl_calls": 0
+    },
+    "cosyvoice3": {
+      "status": "ok",
+      "by_status": {
+        "rejected": 11
+      },
+      "cubecl_calls": 0
+    },
+    "kohaku_moss_ops": {
+      "status": "ok",
+      "by_status": {
+        "cubecl": 2,
+        "rejected": 9,
+        "restarted": 1
+      },
+      "cubecl_calls": 5
+    },
+    "krea2": {
+      "status": "ok",
+      "by_status": {
+        "cubecl": 3,
+        "rejected": 4
+      },
+      "cubecl_calls": 56
+    },
+    "minimax_h3": {
+      "status": "ok",
+      "by_status": {
+        "rejected": 2,
+        "cubecl": 2
+      },
+      "cubecl_calls": 40
+    },
+    "moss_image": {
+      "status": "ok",
+      "by_status": {
+        "rejected": 1
+      },
+      "cubecl_calls": 0
+    },
+    "optimizer": {
+      "status": "ok",
+      "by_status": {
+        "cubecl": 3,
+        "rejected": 2
+      },
+      "cubecl_calls": 107
+    },
+    "qwen_image21": {
+      "status": "ok",
+      "by_status": {
+        "rejected": 1
+      },
+      "cubecl_calls": 0
+    },
+    "sdxl": {
+      "status": "ok",
+      "by_status": {
+        "restarted": 3,
+        "rejected": 18
+      },
+      "cubecl_calls": 0
+    },
+    "wan22": {
+      "status": "failed",
+      "by_status": {
+        "cubecl": 4,
+        "rejected": 4
+      },
+      "cubecl_calls": 0
+    }
+  }
+}

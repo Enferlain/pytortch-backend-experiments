@@ -11,6 +11,7 @@ established alternating-round PyTorch profiler protocol from ``extrema_timing``:
 """
 
 import argparse
+import os
 import sys
 
 from cubecl_torch.testing import extrema_timing
@@ -91,8 +92,12 @@ def measure(backend, gpu):
     torch.cuda.set_device(device)
     spin = extrema_timing.spin_for(torch)
     spin(3.0)
+    selected = os.environ.get("CUBECL_TIMING_CASES")
+    only = {c.strip() for c in selected.split(",") if c.strip()} if selected else None
     results = {}
     for name, make in graphs(torch).items():
+        if only is not None and name not in only:
+            continue
         for size, n in SIZES.items():
             torch._dynamo.reset()
             torch.manual_seed(0)
