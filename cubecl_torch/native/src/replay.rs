@@ -41,6 +41,8 @@ pub fn bind_reduction(ops: &[Value], slot: usize) -> Vec<Value> {
     }
 }
 
+pub use crate::ir::{DtypeFact, dtype_fact, dtype_facts, dtype_facts_json, elem_bytes, elem_name};
+
 /// The element type of a descriptor dtype name (`"float32"`, `"bfloat16"`, ...).
 pub fn elem(dtype: &str) -> Result<cubecl_core::ir::ElemType, Error> {
     crate::ir::elem(dtype)
@@ -53,9 +55,10 @@ pub fn constant(scope: &Scope, value: i64, dtype: &str) -> Result<IrValue, Error
 
 /// A zero constant of descriptor dtype `dtype` (`false` for `"bool"`, `0.0` for floats, `0` for ints).
 pub fn zero(scope: &Scope, dtype: &str) -> Result<IrValue, Error> {
-    let val = match dtype {
+    let fact = crate::ir::dtype_fact(dtype).ok_or_else(|| format!("unsupported dtype {dtype}"))?;
+    let val = match fact.kind {
         "bool" => serde_json::json!(false),
-        "float16" | "bfloat16" | "float32" | "float64" => serde_json::json!(0.0),
+        "float" => serde_json::json!(0.0),
         _ => serde_json::json!(0),
     };
     crate::ir::constant(scope, &val, dtype)

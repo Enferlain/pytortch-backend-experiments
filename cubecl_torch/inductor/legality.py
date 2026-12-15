@@ -14,6 +14,7 @@ from cubecl_torch.compiler.plan import (
     catalog,
     welford_catalog,
 )
+from cubecl_torch.runtime import dtypes
 
 # Experimental continuity policy, not an accepted final default. Qualification
 # and timing are separate from structural legality and from input tensor values.
@@ -51,7 +52,11 @@ SUM_ONLY_STRATEGIES = frozenset(
 )
 # CubeK vectorizes by shape and strides alone (runtime/bridge.py ALIGNMENT).
 CUBEK_ALIGNMENT = 16
-BRIDGE_FLOATS = ("float32", "float16", "bfloat16")
+BRIDGE_FLOATS = tuple(
+    dtypes.BY_NAME[name].name for name in ("float32", "float16", "bfloat16")
+)
+REDUCTION_VECTOR_DTYPES = BRIDGE_FLOATS
+POINTWISE_VECTOR_DTYPES = (*BRIDGE_FLOATS, dtypes.BY_NAME["int64"].name)
 ATOMIC_HOLD_OUT_REASON = (
     "atomic floating-point reductions held out until determinism, "
     "initialization and epilogue contracts are established"
@@ -208,7 +213,6 @@ def structural_reason(plan, semantic, scalars, tensors, target):
         for op in semantic["ops"]
     ):
         return "vector lazy/effect region unsupported"
-    floats = ("float32", "float16", "bfloat16")
     for op in semantic["ops"]:
         # Per-row stores stay scalar. The per-element pass stores vectors when
         # every one of its stores can (reduction emit `vector_stores`: a float
@@ -226,9 +230,14 @@ def structural_reason(plan, semantic, scalars, tensors, target):
         tensor = tensors[op["buffer"]]
         # 16-byte transactions at most; int64 (two lanes, as Triton's 16-byte
         # loads) in pointwise plans only, as native plan.rs.
-        if op["dtype"] not in (floats if reduction else (*floats, "int64")) or (
-            tensor.element_size() * width > 16
-            and not (reduction and op["op"] == "store")
+        allowed = REDUCTION_VECTOR_DTYPES if reduction else POINTWISE_VECTOR_DTYPES
+        elem_size = (
+            dtypes.BY_NAME[op["dtype"]].itemsize
+            if op["dtype"] in dtypes.BY_NAME
+            else tensor.element_size()
+        )
+        if op["dtype"] not in allowed or (
+            elem_size * width > 16 and not (reduction and op["op"] == "store")
         ):
             return "unsupported storage transaction width"
         try:
@@ -255,7 +264,7 @@ def structural_reason(plan, semantic, scalars, tensors, target):
                 continue
             elif op["index"] != {"op": "linear"}:
                 return "pointwise vector direct-linear address not proven"
-            if tensor.data_ptr() % min(16, width * tensor.element_size()):
+            if tensor.data_ptr() % min(16, width * elem_size):
                 return "runtime pointer is misaligned"
         except ValueError:
             return "vector access not proven affine"

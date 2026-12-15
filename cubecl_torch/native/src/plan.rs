@@ -205,7 +205,7 @@ pub fn build(d: &Value) -> Result<cubecl_runtime::kernel::KernelDefinition, Erro
                 if op["op"] == "load" {
                     let ty = op["dtype"].as_str().unwrap();
                     if !matches!(ty, "float32" | "float16" | "bfloat16")
-                        || width * if ty == "float32" { 4 } else { 2 } > 16
+                        || width * crate::ir::elem_bytes(ty)? > 16
                     {
                         return Err("reduction vector storage width".into());
                     }
@@ -286,12 +286,11 @@ pub fn build(d: &Value) -> Result<cubecl_runtime::kernel::KernelDefinition, Erro
                     return Err("vector addressing requires proven direct linear access".into());
                 }
                 // 16-byte transactions at most; int64 vectors have two lanes.
-                let bytes = match op["dtype"].as_str().unwrap() {
-                    "float32" => 4,
-                    "float16" | "bfloat16" => 2,
-                    "int64" => 8,
-                    _ => return Err("vector storage width".into()),
-                };
+                let ty = op["dtype"].as_str().unwrap();
+                if !matches!(ty, "float32" | "float16" | "bfloat16" | "int64") {
+                    return Err("vector storage width".into());
+                }
+                let bytes = crate::ir::elem_bytes(ty)?;
                 if width * bytes > 16 {
                     return Err("vector storage width".into());
                 }

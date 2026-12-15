@@ -15,39 +15,156 @@ use cubecl_core::ir::{
     },
     types::{PointerType, VectorType, scalar::IndexType},
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 type Error = Box<dyn std::error::Error>;
-/// Integer and bool value dtypes: (name, signed, width in bits; bool is 1).
-/// Floats are separate: their constants and arithmetic follow the numerical policy.
-pub(crate) const INTEGERS: [(&str, bool, u32); 6] = [
-    ("bool", false, 1),
-    ("int8", true, 8),
-    ("int16", true, 16),
-    ("int32", true, 32),
-    ("int64", true, 64),
-    ("uint8", false, 8),
-];
-pub(crate) fn integer(name: &str) -> Option<(bool, u32)> {
-    INTEGERS
-        .iter()
-        .find(|(n, _, _)| *n == name)
-        .map(|&(_, signed, width)| (signed, width))
+
+/// Authoritative static dtype facts for the Rust compiler and bridge.
+///
+/// Mirrors `cubecl_torch/runtime/dtypes.py` `SPECS` and is checked for exact
+/// parity by `cubecl_torch/testing/test_dtype_consistency.py`. Capability
+/// policies (storage, reductions, vectorization) stay owned by their callers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DtypeFact {
+    pub name: &'static str,
+    pub elem: ElemType,
+    pub bytes: usize,
+    pub kind: &'static str,
+    pub signed: bool,
+    pub bits: u32,
 }
-pub(crate) fn elem(name: &str) -> Result<ElemType, Error> {
-    Ok(match name {
-        "float32" => ElemType::Float(FloatKind::F32),
-        "float16" => ElemType::Float(FloatKind::F16),
-        "bfloat16" => ElemType::Float(FloatKind::BF16),
-        // Runtime float scalar values only; never storage or arithmetic.
-        "float64" => ElemType::Float(FloatKind::F64),
-        "bool" => ElemType::Bool,
-        "int8" => ElemType::Int(IntKind::I8),
-        "int16" => ElemType::Int(IntKind::I16),
-        "int32" => ElemType::Int(IntKind::I32),
-        "int64" => ElemType::Int(IntKind::I64),
-        "uint8" => ElemType::UInt(UIntKind::U8),
-        _ => return Err(format!("unsupported dtype {name}").into()),
-    })
+
+pub const DTYPE_FACTS: &[DtypeFact] = &[
+    DtypeFact {
+        name: "float32",
+        elem: ElemType::Float(FloatKind::F32),
+        bytes: 4,
+        kind: "float",
+        signed: true,
+        bits: 32,
+    },
+    DtypeFact {
+        name: "float16",
+        elem: ElemType::Float(FloatKind::F16),
+        bytes: 2,
+        kind: "float",
+        signed: true,
+        bits: 16,
+    },
+    DtypeFact {
+        name: "bfloat16",
+        elem: ElemType::Float(FloatKind::BF16),
+        bytes: 2,
+        kind: "float",
+        signed: true,
+        bits: 16,
+    },
+    // Runtime float scalar values only; never storage or arithmetic.
+    DtypeFact {
+        name: "float64",
+        elem: ElemType::Float(FloatKind::F64),
+        bytes: 8,
+        kind: "float",
+        signed: true,
+        bits: 64,
+    },
+    DtypeFact {
+        name: "bool",
+        elem: ElemType::Bool,
+        bytes: 1,
+        kind: "bool",
+        signed: false,
+        bits: 1,
+    },
+    DtypeFact {
+        name: "int8",
+        elem: ElemType::Int(IntKind::I8),
+        bytes: 1,
+        kind: "int",
+        signed: true,
+        bits: 8,
+    },
+    DtypeFact {
+        name: "int16",
+        elem: ElemType::Int(IntKind::I16),
+        bytes: 2,
+        kind: "int",
+        signed: true,
+        bits: 16,
+    },
+    DtypeFact {
+        name: "int32",
+        elem: ElemType::Int(IntKind::I32),
+        bytes: 4,
+        kind: "int",
+        signed: true,
+        bits: 32,
+    },
+    DtypeFact {
+        name: "int64",
+        elem: ElemType::Int(IntKind::I64),
+        bytes: 8,
+        kind: "int",
+        signed: true,
+        bits: 64,
+    },
+    DtypeFact {
+        name: "uint8",
+        elem: ElemType::UInt(UIntKind::U8),
+        bytes: 1,
+        kind: "int",
+        signed: false,
+        bits: 8,
+    },
+];
+
+pub fn dtype_facts() -> &'static [DtypeFact] {
+    DTYPE_FACTS
+}
+
+pub fn dtype_fact(name: &str) -> Option<&'static DtypeFact> {
+    DTYPE_FACTS.iter().find(|f| f.name == name)
+}
+
+pub fn integer(name: &str) -> Option<(bool, u32)> {
+    dtype_fact(name)
+        .filter(|f| matches!(f.kind, "bool" | "int"))
+        .map(|f| (f.signed, f.bits))
+}
+
+pub fn elem(name: &str) -> Result<ElemType, Error> {
+    dtype_fact(name)
+        .map(|f| f.elem)
+        .ok_or_else(|| format!("unsupported dtype {name}").into())
+}
+
+pub fn elem_name(elem: ElemType) -> Result<&'static str, Error> {
+    DTYPE_FACTS
+        .iter()
+        .find(|f| f.elem == elem)
+        .map(|f| f.name)
+        .ok_or_else(|| format!("unsupported elem dtype {elem:?}").into())
+}
+
+pub fn elem_bytes(name: &str) -> Result<usize, Error> {
+    dtype_fact(name)
+        .map(|f| f.bytes)
+        .ok_or_else(|| format!("unsupported dtype {name}").into())
+}
+
+pub fn dtype_facts_json() -> String {
+    let entries: Vec<Value> = DTYPE_FACTS
+        .iter()
+        .map(|f| {
+            json!({
+                "name": f.name,
+                "itemsize": f.bytes,
+                "kind": f.kind,
+                "signed": f.signed,
+                "bits": f.bits,
+            })
+        })
+        .collect();
+    Value::Array(entries).to_string()
 }
 /// The descriptor constant `v` as a value of `ty`, range-checked for integers.
 pub(crate) fn constant_value(v: &Value, ty: &str) -> Result<ConstantValue, Error> {
@@ -161,5 +278,19 @@ mod tests {
         assert!(elem("uint16").is_err());
         assert_eq!(integer("uint8"), Some((false, 8)));
         assert_eq!(integer("float32"), None);
+    }
+
+    #[test]
+    fn dtype_facts_round_trip_and_match_elem_size() {
+        for fact in dtype_facts() {
+            assert_eq!(elem(fact.name).unwrap(), fact.elem);
+            assert_eq!(elem_name(fact.elem).unwrap(), fact.name);
+            assert_eq!(elem_bytes(fact.name).unwrap(), fact.bytes);
+            assert_eq!(fact.elem.size(), fact.bytes);
+        }
+        assert!(elem_name(ElemType::UInt(UIntKind::U16)).is_err());
+        assert!(elem_bytes("uint16").is_err());
+        let parsed: Value = serde_json::from_str(&dtype_facts_json()).unwrap();
+        assert_eq!(parsed.as_array().unwrap().len(), dtype_facts().len());
     }
 }

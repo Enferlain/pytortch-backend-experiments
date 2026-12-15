@@ -36,16 +36,18 @@ from cubecl_torch.inductor.admission import (
     FLOATS,
     INTEGERS,
     OP_RULES,
+    STORAGE,
     VALUES,
     WELFORD,
     fusion_allowed,
     scalar_input,
 )
 from cubecl_torch.inductor.diagnostics import TraceLog
+from cubecl_torch.runtime import dtypes
 
 TRACE = TraceLog()
 # float64 names runtime scalar values only; it is never storage or arithmetic.
-DTYPES = {d: str(d).removeprefix("torch.") for d in (*FLOATS, *INTEGERS, torch.float64)}
+DTYPES = {d: dtypes.BY_TORCH[d].name for d in (*FLOATS, *INTEGERS, torch.float64)}
 
 
 class CubeCLValue(CSEVariable):
@@ -79,9 +81,7 @@ def fill(other, dtype):
 
 # The signed integer of each float format's width: bit-level float ops.
 FLOAT_BITS = {
-    torch.float32: torch.int32,
-    torch.float16: torch.int16,
-    torch.bfloat16: torch.int16,
+    d: dtypes.BY_NAME[f"int{dtypes.BY_TORCH[d].bits}"].torch_dtype for d in FLOATS
 }
 
 
@@ -747,7 +747,7 @@ class CubeCLKernel(SIMDKernel):
 
     def check_buffer(self, name):
         dtype = V.graph.get_dtype(name)
-        if dtype not in (*FLOATS, torch.bool, torch.int64):
+        if dtype not in STORAGE:
             raise UnsupportedCubeCL(f"buffer storage {dtype}")
         return dtype
 

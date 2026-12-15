@@ -23,9 +23,12 @@ from cubecl_torch.compiler.errors import UnsupportedCubeCL
 from cubecl_torch.compiler.indexing import encode
 from cubecl_torch.inductor import diagnostics, rejections
 from cubecl_torch.inductor.diagnostics import TraceLog
+from cubecl_torch.runtime import dtypes
 
 TRACE = TraceLog()
-FLOATS = (torch.float32, torch.float16, torch.bfloat16)
+FLOATS = tuple(
+    dtypes.BY_NAME[name].torch_dtype for name in ("float32", "float16", "bfloat16")
+)
 # Inductor upcasts Welford inputs to float32 before reducing.
 WELFORD = ("welford_reduce", "welford_combine")
 REDUCTIONS = ("sum", "max", "min", *WELFORD)
@@ -55,7 +58,9 @@ def frexp_component(node):
 
 
 # Integer and bool value dtypes, (signed, width), from the compiler's table.
-INTEGERS = {getattr(torch, name): v for name, v in descriptor.INTEGERS.items()}
+INTEGERS = {
+    dtypes.BY_NAME[name].torch_dtype: v for name, v in descriptor.INTEGERS.items()
+}
 VALUES = (*FLOATS, *INTEGERS)
 # Tensor storage the generated kernels read and write.
 STORAGE = (*FLOATS, torch.bool, torch.int64)

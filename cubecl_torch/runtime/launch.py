@@ -20,15 +20,18 @@ from contextlib import contextmanager
 
 import torch
 
-from cubecl_torch.runtime import native, trace, validation
+from cubecl_torch.runtime import dtypes, native, trace, validation
 from cubecl_torch.runtime.artifact import check_provenance
 from cubecl_torch.runtime.rules import RuleDomainError, evaluate
 
+_STORAGE_DTYPE_NAMES = ("float32", "float16", "bfloat16", "bool", "int64")
 STORAGE_DTYPES = {
-    str(t).removeprefix("torch."): t
-    for t in (torch.float32, torch.float16, torch.bfloat16, torch.bool, torch.int64)
+    name: dtypes.BY_NAME[name].torch_dtype for name in _STORAGE_DTYPE_NAMES
 }
-DTYPE_ELEM_SIZES = {t: t.itemsize for t in STORAGE_DTYPES.values()}
+DTYPE_ELEM_SIZES = {
+    dtypes.BY_NAME[name].torch_dtype: dtypes.BY_NAME[name].itemsize
+    for name in _STORAGE_DTYPE_NAMES
+}
 RESOURCE_NAMES = (
     "device_max_threads",
     "plane_width",

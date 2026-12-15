@@ -11,9 +11,12 @@ and ``info_scalars``.
 import json
 from dataclasses import dataclass, field
 
-from cubecl_torch.runtime import native
+from cubecl_torch.runtime import dtypes, native
 
-DTYPES = ("float32", "float16", "bfloat16", "bool", "int64")
+DTYPES = tuple(
+    dtypes.BY_NAME[name].name
+    for name in ("float32", "float16", "bfloat16", "bool", "int64")
+)
 
 
 class ProvenanceError(ValueError):

@@ -2471,26 +2471,8 @@ impl HeldLineFamily for RecordedHeldFamily {
 // ---------------------------------------------------------------------------
 
 fn zero_scalar(scope: &Scope, elem: ElemType) -> IrValue {
-    replay::zero(scope, elem_dtype_name(elem)).expect("zero constant for held slot")
-}
-
-fn elem_dtype_name(elem: ElemType) -> &'static str {
-    match elem {
-        ElemType::Float(FloatKind::F32) => "float32",
-        ElemType::Float(FloatKind::F16) => "float16",
-        ElemType::Float(FloatKind::BF16) => "bfloat16",
-        ElemType::Float(FloatKind::F64) => "float64",
-        ElemType::Int(IntKind::I8) => "int8",
-        ElemType::Int(IntKind::I16) => "int16",
-        ElemType::Int(IntKind::I32) => "int32",
-        ElemType::Int(IntKind::I64) => "int64",
-        ElemType::UInt(UIntKind::U8) => "uint8",
-        ElemType::UInt(UIntKind::U16) => "uint16",
-        ElemType::UInt(UIntKind::U32) => "uint32",
-        ElemType::UInt(UIntKind::U64) => "uint64",
-        ElemType::Bool => "bool",
-        other => panic!("unsupported elem dtype {other:?}"),
-    }
+    let name = replay::elem_name(elem).expect("supported elem dtype for held slot");
+    replay::zero(scope, name).expect("zero constant for held slot")
 }
 
 fn cast_if_needed(scope: &Scope, val: IrValue, from: ElemType, to: ElemType) -> IrValue {

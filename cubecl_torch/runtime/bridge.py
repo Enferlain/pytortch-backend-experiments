@@ -39,7 +39,7 @@ from pathlib import Path
 
 import torch
 
-from cubecl_torch.runtime import native, toolkit, validation
+from cubecl_torch.runtime import dtypes, native, toolkit, validation
 
 
 class BridgeError(RuntimeError):
@@ -112,13 +112,11 @@ _TLS = threading.local()
 _U64_TYPES = tuple(C.c_uint64 * i for i in range(33))
 _I64_TYPES = tuple(C.c_int64 * i for i in range(33))
 _NULL_I64_PTR = C.POINTER(C.c_int64)()
+_BRIDGE_DTYPE_NAMES = ("float32", "float16", "bfloat16")
 _DTYPE_INFO = {
-    torch.float32: ("float32", b"float32"),
-    torch.float16: ("float16", b"float16"),
-    torch.bfloat16: ("bfloat16", b"bfloat16"),
-    "float32": ("float32", b"float32"),
-    "float16": ("float16", b"float16"),
-    "bfloat16": ("bfloat16", b"bfloat16"),
+    key: dtypes.DTYPE_INFO[key]
+    for name in _BRIDGE_DTYPE_NAMES
+    for key in (dtypes.BY_NAME[name].torch_dtype, name)
 }
 
 
@@ -276,6 +274,8 @@ def _load():
     lib = C.CDLL(str(path))
     lib.bridge_last_error.restype = C.c_char_p
     lib.bridge_free_string.argtypes = [C.c_void_p]
+    lib.bridge_dtype_facts_json.argtypes = [C.POINTER(C.c_void_p)]
+    lib.bridge_dtype_facts_json.restype = C.c_int32
     lib.bridge_set_allocator.argtypes = [_ALLOCATE, _FREE]
     lib.bridge_init.argtypes = [C.c_uint32]
     lib.bridge_set_observer.argtypes = [C.c_uint32, _COMPILED]
@@ -590,6 +590,19 @@ def _read_owned_str(lib, ptr):
 
 def _read_owned_json(lib, ptr):
     return json.loads(_read_owned_str(lib, ptr))
+
+
+def dtype_facts():
+    """Return the authoritative Rust static dtype-fact table as a list of dicts.
+
+    Pure read-only inspection query used for Python <-> Rust consistency checks.
+    """
+    lib = _LIBRARY or library()
+    out = C.c_void_p()
+    code = lib.bridge_dtype_facts_json(C.byref(out))
+    if code != 0:
+        raise BridgeError(lib.bridge_last_error().decode(errors="replace"))
+    return _read_owned_json(lib, out)
 
 
 def test_add_one(input, output, *, record_stream=None):
