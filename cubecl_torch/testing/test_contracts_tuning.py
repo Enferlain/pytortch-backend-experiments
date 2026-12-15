@@ -435,3 +435,111 @@ def test_failing_candidate_is_fatal_in_strict_mode(tmp_path):
     )
     assert result["error"].startswith("physical candidate correctness:")
     assert '"plane_shared"' in result["error"]
+
+
+def test_compare_chunked_preserves_semantics_and_bounds_memory(monkeypatch):
+    """Bead zf1: chunked comparison avoids nonzero() int64 coordinate explosions
+    while preserving exact finite, NaN, signed-inf, and signed-zero semantics."""
+    from cubecl_torch.inductor import tuning
+
+    pointwise = {"schema": 4, "ops": [{"op": "store", "args": ["x"]}]}
+    exact_max = {
+        "schema": 3,
+        "ops": [
+            {"id": "r", "op": "reduction", "reduction_type": "max", "args": []},
+            {"op": "store", "args": ["r"]},
+        ],
+    }
+    welford = {
+        "schema": 3,
+        "ops": [
+            {
+                "id": "r",
+                "op": "reduction",
+                "reduction_type": "welford_reduce",
+                "args": [],
+            },
+            {"id": "m", "op": "welford_component", "args": ["r", 0]},
+            {"op": "store", "args": ["m"]},
+        ],
+    }
+
+    with monkeypatch.context() as mp:
+        mp.setattr(tuning, "_COMPARE_CHUNK_ELEMS", 64)
+
+        # Contiguous and non-contiguous multi-D tensors spanning several chunks.
+        base = torch.linspace(-5.0, 5.0, 240, dtype=torch.float32).reshape(2, 3, 4, 10)
+        base[0, 0, 0, 0] = float("nan")
+        base[0, 1, 2, 3] = float("inf")
+        base[1, 0, 1, 4] = float("-inf")
+        base[1, 2, 3, 5] = 0.0
+        base[1, 2, 3, 6] = -0.0
+
+        for a, e in (
+            (base.clone(), base.clone()),
+            (base.transpose(1, 3), base.clone().transpose(1, 3)),
+        ):
+            tuning.compare(a, e, pointwise)
+            tuning.compare(a, e, exact_max)
+
+        # Signed-zero mismatch in a later chunk is caught on pointwise.
+        neg_zero = base.clone()
+        neg_zero[1, 2, 3, 5] = -0.0
+        with pytest.raises(AssertionError):
+            tuning.compare(neg_zero, base, pointwise)
+
+        # Signed-infinity mismatch in a later chunk is caught.
+        bad_inf = base.clone()
+        bad_inf[1, 0, 1, 4] = float("inf")
+        with pytest.raises(AssertionError):
+            tuning.compare(bad_inf, base, pointwise)
+
+        # Exact max catches non-NaN bit difference (signed zero) across chunks,
+        # including on non-contiguous views, while ignoring NaN payload.
+        with pytest.raises(AssertionError):
+            tuning.compare(neg_zero.transpose(1, 3), base.transpose(1, 3), exact_max)
+
+        # Welford combines scale and delta across distinct chunks.
+        wf_exp = torch.zeros(160, dtype=torch.float32)
+        wf_exp[0] = 100.0  # chunk 0 sets scale = 100 -> limit 1.0 + atol
+        wf_exp[150] = 1.0  # chunk 2 holds the finite perturbation
+        wf_ok = wf_exp.clone()
+        wf_ok[150] = 1.5
+        tuning.compare(wf_ok, wf_exp, welford)
+        wf_bad = wf_exp.clone()
+        wf_bad[150] = 3.0
+        with pytest.raises(AssertionError, match="Welford candidate"):
+            tuning.compare(wf_bad, wf_exp, welford)
+
+        # Sum corruption guard and exclusion record across chunks.
+        sum_exp = torch.zeros(160, dtype=torch.float32)
+        sum_exp[0] = 200.0
+        sum_bad = sum_exp.clone()
+        sum_bad[150] = 1.0
+        with pytest.raises(AssertionError, match="corruption guard") as exc:
+            tuning.compare(sum_bad, sum_exp, SUM_SEMANTIC)
+        rec = tuning.exclusion(sum_bad, sum_exp, SUM_SEMANTIC, exc.value)
+        assert rec["max_abs_difference"] == pytest.approx(1.0)
+        assert rec["guard"] == pytest.approx(2e-5 + 2e-5 * 200.0)
+
+        # Empty tensors pass cleanly.
+        empty = torch.empty((0, 4), dtype=torch.float32)
+        tuning.compare(empty, empty.clone(), pointwise)
+        tuning.compare(empty, empty.clone(), SUM_SEMANTIC)
+        tuning.compare(empty, empty.clone(), exact_max)
+        tuning.compare(empty, empty.clone(), welford)
+
+    # GPU memory bound: a large 5D all-zero bf16 tensor (8M elements, 16 MiB)
+    # previously spiked >320 MiB in actual[finite_zero] via nonzero() int64 coords.
+    if torch.cuda.is_available():
+        a = torch.zeros((1, 8, 64, 128, 128), device="cuda", dtype=torch.bfloat16)
+        e = torch.zeros_like(a)
+        torch.cuda.synchronize()
+        base_bytes = torch.cuda.memory_allocated()
+        torch.cuda.reset_peak_memory_stats()
+        tuning.compare(a, e, pointwise)
+        torch.cuda.synchronize()
+        peak_delta = torch.cuda.max_memory_allocated() - base_bytes
+        assert peak_delta < 96 * 1024 * 1024, (
+            f"compare() allocated {peak_delta / (1024 * 1024):.1f} MiB temporary VRAM"
+        )

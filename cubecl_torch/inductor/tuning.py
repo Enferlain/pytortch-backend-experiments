@@ -261,6 +261,62 @@ def output_semantic(semantic, buffer):
     return projected
 
 
+# Cap temporary comparison buffers in compare() / sum_guard() / exclusion() so
+# large multi-dimensional tensors never blow up VRAM (e.g. nonzero() int64
+# coordinate materialization during boolean indexing, bead zf1).
+_COMPARE_CHUNK_ELEMS = 4 * 1024 * 1024
+
+
+def _iter_chunks(actual, expected, max_elems=_COMPARE_CHUNK_ELEMS):
+    """Yield matching zero-copy views with at most ``max_elems`` elements each."""
+    numel = actual.numel()
+    if numel == 0:
+        return
+    if numel <= max_elems:
+        yield actual, expected
+        return
+    if actual.is_contiguous() and expected.is_contiguous():
+        flat_a = actual.view(-1)
+        flat_e = expected.view(-1)
+        for start in range(0, numel, max_elems):
+            end = min(start + max_elems, numel)
+            yield flat_a[start:end], flat_e[start:end]
+        return
+    for dim, size in enumerate(actual.shape):
+        if size > 1:
+            rest = numel // size
+            step = max(1, max_elems // rest)
+            for start in range(0, size, step):
+                length = min(step, size - start)
+                yield from _iter_chunks(
+                    actual.narrow(dim, start, length),
+                    expected.narrow(dim, start, length),
+                    max_elems,
+                )
+            return
+
+
+def _max_finite_diff(actual, expected, *, double=True):
+    """``(any_finite, max_abs_diff, max_expected_abs)`` without boolean indexing."""
+    any_finite = False
+    largest = 0.0
+    magnitude = 0.0
+    zero = actual.new_zeros(())
+    for a, e in _iter_chunks(actual, expected):
+        finite = torch.isfinite(a) & torch.isfinite(e)
+        if not finite.any():
+            continue
+        any_finite = True
+        af = torch.where(finite, a, zero)
+        ef = torch.where(finite, e, zero)
+        if double:
+            af = af.double()
+            ef = ef.double()
+        largest = max(largest, (af - ef).abs().max().item())
+        magnitude = max(magnitude, ef.abs().max().item())
+    return any_finite, largest, magnitude
+
+
 def compare(actual, expected, semantic, plan=None):
     assert actual.dtype == expected.dtype and actual.shape == expected.shape
     dtype = actual.dtype
@@ -269,38 +325,47 @@ def compare(actual, expected, semantic, plan=None):
         # a candidate that differs from the baseline beyond NaN payload is a
         # codegen bug, not reassociation.
         if dtype not in BITS:
-            assert torch.equal(actual, expected)
+            for a, e in _iter_chunks(actual, expected):
+                assert torch.equal(a, e)
             return
-        nan = torch.isnan(actual)
-        assert torch.equal(nan, torch.isnan(expected))
-        assert torch.equal(
-            actual[~nan].view(BITS[dtype]), expected[~nan].view(BITS[dtype])
-        )
+        for a, e in _iter_chunks(actual, expected):
+            a_c = a if a.is_contiguous() else a.contiguous()
+            e_c = e if e.is_contiguous() else e.contiguous()
+            nan = torch.isnan(a_c)
+            assert torch.equal(nan, torch.isnan(e_c))
+            assert ((a_c.view(BITS[dtype]) == e_c.view(BITS[dtype])) | nan).all().item()
         return
     rtol, atol = tolerances(dtype, semantic)
     if welford_reduction(semantic):
         # Rows holding an infinity are non-finite in every plan, but whether
         # inf or NaN depends on where empty lanes meet it (as in Triton).
-        finite = torch.isfinite(expected)
-        assert torch.equal(torch.isfinite(actual), finite)
         # A coarse corruption guard, not an accuracy oracle: variance of rows
         # with a large mean is ill-conditioned, so correct plans legitimately
         # differ by far more than a sum tolerance (2e-5 relative already at
         # mean 1e3, std 1). Accuracy is qualified by the band test.
-        if finite.any():
-            delta = (actual[finite].double() - expected[finite].double()).abs()
-            scale = expected[finite].double().abs().max().item()
-            assert delta.max().item() <= 0.01 * scale + atol, (
+        any_finite = False
+        largest = 0.0
+        scale = 0.0
+        zero = actual.new_zeros(())
+        for a, e in _iter_chunks(actual, expected):
+            finite = torch.isfinite(e)
+            assert torch.equal(torch.isfinite(a), finite)
+            if not finite.any():
+                continue
+            any_finite = True
+            af = torch.where(finite, a, zero).double()
+            ef = torch.where(finite, e, zero).double()
+            largest = max(largest, (af - ef).abs().max().item())
+            scale = max(scale, ef.abs().max().item())
+        if any_finite:
+            assert largest <= 0.01 * scale + atol, (
                 "Welford candidate exceeded the corruption guard"
             )
         return
     if plan is not None and qualified_for_runtime(semantic, plan):
         # Offline-qualified reassociation is not vetoed by the old tree's finite
         # result. These differences are diagnostics, never runtime input tuning.
-        finite = torch.isfinite(actual) & torch.isfinite(expected)
-        delta = (actual[finite] - expected[finite]).abs()
-        largest = delta.max().item() if delta.numel() else 0.0
-        magnitude = expected[finite].abs().max().item() if delta.numel() else 0.0
+        _, largest, magnitude = _max_finite_diff(actual, expected, double=False)
         limit = sanity_limit(str(dtype), magnitude)
         assert largest <= limit, "qualified reduction exceeded coarse corruption guard"
         EVENTS.append(
@@ -330,20 +395,28 @@ def compare(actual, expected, semantic, plan=None):
             }
         )
     else:
-        torch.testing.assert_close(
-            actual, expected, rtol=rtol, atol=atol, equal_nan=True
-        )
-    assert torch.equal(torch.isnan(actual), torch.isnan(expected))
-    assert torch.equal(torch.isinf(actual), torch.isinf(expected))
-    infinite = torch.isinf(actual) & torch.isinf(expected)
-    assert torch.equal(
-        torch.signbit(actual[infinite]), torch.signbit(expected[infinite])
-    )
-    finite_zero = (actual == 0) & (expected == 0)
-    if semantic["schema"] != 3:
-        assert torch.equal(
-            torch.signbit(actual[finite_zero]), torch.signbit(expected[finite_zero])
-        )
+        if actual.numel() <= _COMPARE_CHUNK_ELEMS:
+            torch.testing.assert_close(
+                actual, expected, rtol=rtol, atol=atol, equal_nan=True
+            )
+        else:
+            for a, e in _iter_chunks(actual, expected):
+                torch.testing.assert_close(a, e, rtol=rtol, atol=atol, equal_nan=True)
+    check_zero_sign = semantic["schema"] != 3
+    for a, e in _iter_chunks(actual, expected):
+        assert torch.equal(torch.isnan(a), torch.isnan(e))
+        a_inf = torch.isinf(a)
+        assert torch.equal(a_inf, torch.isinf(e))
+        if a_inf.any():
+            assert not (a_inf & (torch.signbit(a) != torch.signbit(e))).any().item()
+        if check_zero_sign:
+            finite_zero = (a == 0) & (e == 0)
+            if finite_zero.any():
+                assert (
+                    not (finite_zero & (torch.signbit(a) != torch.signbit(e)))
+                    .any()
+                    .item()
+                )
 
 
 def tolerances(dtype, semantic):
@@ -358,23 +431,21 @@ def tolerances(dtype, semantic):
 def sum_guard(actual, expected, rtol, atol):
     """``(largest finite difference, guard)``; the guard is ``atol + rtol *
     max|expected|``, never tighter than the elementwise tolerance it replaces."""
-    finite = torch.isfinite(actual) & torch.isfinite(expected)
-    if not finite.any():
+    any_finite, largest, magnitude = _max_finite_diff(actual, expected, double=True)
+    if not any_finite:
         return 0.0, atol
-    a, e = actual[finite].double(), expected[finite].double()
-    return (a - e).abs().max().item(), atol + rtol * e.abs().max().item()
+    return largest, atol + rtol * magnitude
 
 
 def exclusion(actual, expected, semantic, error):
     """The selection record of a candidate that failed its comparison."""
     record = {"correctness": False, "excluded": EXCLUDED}
     if actual.dtype.is_floating_point:
-        finite = torch.isfinite(actual) & torch.isfinite(expected)
-        delta = (actual[finite].double() - expected[finite].double()).abs()
-        record["max_abs_difference"] = delta.max().item() if delta.numel() else None
+        any_finite, largest, magnitude = _max_finite_diff(actual, expected, double=True)
+        record["max_abs_difference"] = largest if any_finite else None
         if semantic["schema"] == 3:
             rtol, atol = tolerances(actual.dtype, semantic)
-            record["guard"] = sum_guard(actual, expected, rtol, atol)[1]
+            record["guard"] = atol + rtol * magnitude if any_finite else atol
             record["guard_version"] = SUM_GUARD_VERSION
     lines = [line for line in str(error).splitlines() if line.strip()]
     record["reason"] = lines[0] if lines else type(error).__name__
@@ -958,6 +1029,7 @@ class AutotunedKernel:
                             }
                         )
                 assert torch.equal(before, torch.cuda.get_rng_state())
+                del expected
                 compiled = [(ch, c) for ch, c in compiled if ch not in excluded]
                 items = [ch for ch in items if ch not in excluded]
                 timings = {choice: [] for choice in items}

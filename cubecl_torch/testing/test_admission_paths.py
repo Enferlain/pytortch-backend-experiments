@@ -140,3 +140,121 @@ print(json.dumps(report))
     )
     assert result["gather"] == result["mask"] == 1
     assert "check_bounds with requested bounds unsupported" in result["past end"]
+
+
+def test_complex_inputs_feeding_aten_fallbacks_compile(cache_dir):
+    """Bead 4z8.24: complex graph inputs (RoPE frequency tables) pass backend
+    selection when consumed only by Inductor's ATen fallbacks, while any
+    generated SchedulerNode touching complex storage stays rejected."""
+    result = run(
+        """
+from dataclasses import dataclass
+from types import SimpleNamespace
+import torch.fx as fx
+from torch._inductor.scheduler import SchedulerNode
+from torch._inductor.virtualized import V
+from cubecl_torch.inductor import admission
+
+# 1. RoPE-style complex64 forward + backward compiles real ops through CubeCL.
+x = torch.randn(4, 16, device="cuda", dtype=torch.float32, requires_grad=True)
+freqs = torch.polar(
+    torch.ones(4, 8, device="cuda", dtype=torch.float32),
+    torch.randn(4, 8, device="cuda", dtype=torch.float32),
+)
+
+def rope_fn(x, freqs):
+    rot = torch.view_as_real(torch.view_as_complex(x.reshape(4, 8, 2)) * freqs)
+    return rot.flatten(1) * 2.0 + 1.0
+
+out, ref, rope_kernels, _ = compiled(rope_fn, x, freqs)
+torch.testing.assert_close(out, ref, rtol=1e-6, atol=1e-6)
+out.sum().backward()
+grad_compiled = x.grad.clone()
+x.grad = None
+rope_fn(x, freqs).sum().backward()
+torch.testing.assert_close(grad_compiled, x.grad, rtol=1e-6, atol=1e-6)
+
+# 2. complex128 input feeding only ATen fallbacks alongside float32 CubeCL ops.
+x2 = torch.randn(64, device="cuda", dtype=torch.float32)
+z128 = torch.polar(
+    torch.ones(16, device="cuda", dtype=torch.float64),
+    torch.randn(16, device="cuda", dtype=torch.float64),
+)
+(y_out, z_out), (y_ref, z_ref), c128_kernels, _ = compiled(
+    lambda a, z: (a * 2.0 + 1.0, z * z), x2, z128
+)
+torch.testing.assert_close(y_out, y_ref, rtol=1e-6, atol=1e-6)
+torch.testing.assert_close(z_out, z_ref, rtol=1e-12, atol=1e-12)
+
+# 3. CPU complex input is still rejected by the CUDA input contract.
+cpu_reasons = list(
+    admission.input_reasons([torch.zeros(4, dtype=torch.complex64)], admission.STORAGE)
+)
+
+# 4. A generated SchedulerNode reading/writing complex storage is rejected at
+# pre-fusion with a reason naming the dtype.
+g = fx.Graph()
+ops = g.placeholder("ops")
+idx = g.call_module("get_index", args=("index0",))
+val = g.call_method("load", args=(ops, "arg_c64", idx))
+g.call_method("store", args=(ops, "buf_c64", idx, val, None))
+g.output(None)
+
+class _FakeLayout:
+    size = (4,)
+    stride = (1,)
+    offset = 0
+
+class _FakeBuf:
+    def get_dtype(self):
+        return torch.complex64
+    def get_layout(self):
+        return _FakeLayout()
+
+class _FakeGraph:
+    def is_unspec_arg(self, name):
+        return False
+    def get_dtype(self, name):
+        return torch.complex64
+    def get_buffer(self, name):
+        return _FakeBuf()
+
+fake_node = object.__new__(SchedulerNode)
+fake_node.is_template = lambda: False
+fake_node.is_reduction = lambda: False
+fake_node.get_ranges = lambda: ((4,), ())
+fake_node._body = SimpleNamespace(
+    indirect_vars=[],
+    iter_vars=[],
+    indexing_exprs={},
+    root_block=SimpleNamespace(graph=g),
+    subblocks={},
+)
+@dataclass(frozen=True)
+class _FakeDep:
+    name: str
+
+fake_node.read_writes = SimpleNamespace(
+    reads={_FakeDep("arg_c64")},
+    writes={_FakeDep("buf_c64")},
+)
+with V.set_graph_handler(_FakeGraph()):
+    node_reasons = list(admission.node_reasons(fake_node))
+
+print(
+    json.dumps(
+        {
+            "rope_kernels": rope_kernels,
+            "c128_kernels": c128_kernels,
+            "cpu_reasons": cpu_reasons,
+            "node_reasons": node_reasons,
+        }
+    )
+)
+""",
+        cache_dir,
+    )
+    assert result["rope_kernels"] >= 1
+    assert result["c128_kernels"] >= 1
+    assert result["cpu_reasons"] == ["CUDA tensor inputs required"]
+    assert "tensor storage dtype torch.complex64 unsupported" in result["node_reasons"]

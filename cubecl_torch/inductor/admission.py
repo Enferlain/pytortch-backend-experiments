@@ -59,6 +59,11 @@ INTEGERS = {getattr(torch, name): v for name, v in descriptor.INTEGERS.items()}
 VALUES = (*FLOATS, *INTEGERS)
 # Tensor storage the generated kernels read and write.
 STORAGE = (*FLOATS, torch.bool, torch.int64)
+# Complex tensors are handled by Inductor's ATen fallbacks, never generated
+# CubeCL kernels (4z8.24). Admitted at backend selection so regions whose
+# complex inputs only feed extern ops compile; pre-fusion still refuses any
+# generated SchedulerNode that reads or writes complex storage.
+EXTERN_INPUT_DTYPES = (torch.complex32, torch.complex64, torch.complex128)
 COMPARISONS = ("eq", "ne", "lt", "le", "gt", "ge")
 NUMBERS = (*FLOATS, *(t for t in INTEGERS if t != torch.bool))
 # Value-op typing: op -> (operand dtypes, result dtype or "same" for the
@@ -279,7 +284,7 @@ def scalar_input(name):
 CUDA_INPUTS = "CUDA tensor inputs required"
 
 
-def input_reasons(inputs, storage_dtypes):
+def input_reasons(inputs, storage_dtypes, extern_dtypes=EXTERN_INPUT_DTYPES):
     """Why the region's inputs are outside the backend's contract, in check order."""
     # Lifted float scalars become kernel scalar values, not tensor arguments.
     tensors = [x for x in inputs if isinstance(x, torch.Tensor) and not cpu_scalar(x)]
@@ -288,7 +293,8 @@ def input_reasons(inputs, storage_dtypes):
         return
     if any(not isinstance(x, (torch.Tensor, torch.SymInt, int)) for x in inputs):
         yield "only tensor and integer shape/stride arguments supported"
-    if bad := sorted({str(x.dtype) for x in tensors if x.dtype not in storage_dtypes}):
+    allowed_dtypes = (*storage_dtypes, *extern_dtypes)
+    if bad := sorted({str(x.dtype) for x in tensors if x.dtype not in allowed_dtypes}):
         yield (
             f"storage dtype {', '.join(bad)} unsupported ("
             + "/".join(str(t).removeprefix("torch.") for t in storage_dtypes)
@@ -306,8 +312,8 @@ def input_reasons(inputs, storage_dtypes):
         yield "negative strides unsupported"
 
 
-def check_inputs(inputs, *, storage_dtypes=STORAGE):
-    reasons = rejections.scan(input_reasons(inputs, storage_dtypes))
+def check_inputs(inputs, *, storage_dtypes=STORAGE, extern_dtypes=EXTERN_INPUT_DTYPES):
+    reasons = rejections.scan(input_reasons(inputs, storage_dtypes, extern_dtypes))
     TRACE.append(
         {
             "event": "capability",
@@ -603,7 +609,9 @@ def body_reasons(n, path):
                 if target == "to_dtype_bitcast" and (
                     operation.args[2].itemsize != operation.args[3].itemsize
                     or torch.bool in operation.args[2:4]
-                    or types.get(operation.args[1]) in (torch.float64, torch.bool)
+                    or operation.args[3] not in VALUES
+                    or types.get(operation.args[1]) not in VALUES
+                    or types.get(operation.args[1]) == torch.bool
                 ):
                     raise UnsupportedCubeCL(
                         "to_dtype_bitcast requires equal sizes and non-bool tensor values"
@@ -640,6 +648,13 @@ def body_reasons(n, path):
                 ):
                     raise UnsupportedCubeCL(
                         "float64 scalar values require an explicit cast to floating compute"
+                    )
+                if (
+                    types.get(operation.args[2]) not in VALUES
+                    or types.get(operation.args[3]) not in VALUES
+                ):
+                    raise UnsupportedCubeCL(
+                        f"unsupported where operand dtype ({types.get(operation.args[2])}, {types.get(operation.args[3])})"
                     )
                 types[operation] = torch.promote_types(
                     types[operation.args[2]], types[operation.args[3]]

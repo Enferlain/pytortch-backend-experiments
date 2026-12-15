@@ -16,7 +16,7 @@ Statuses:
 | Family | Scope | Prerequisites | Beads | Implemented (declared domain) | Complete | Missing |
 |---|---|---|---|---|---|---|
 | `policy` | Numerical policy: Inductor+Triton as a floor, per-family contracts. Never measurably worse than Triton; keep proven improvements. Fused math rounds once to storage, graph casts round, FMA contraction, div.full division; Inductor's emulation/division switches restore eager's. | - | 4z8.17 | 0 | 0 | 0 |
-| `core` | Memory, control flow and conversions. Loads/stores, masks, where, constants, index values, casts, indirect indexing. | - | 4z8.23, 4z8.24, 4z8.25, 4z8.30 | 25 | 0 | 4 |
+| `core` | Memory, control flow and conversions. Loads/stores, masks, where, constants, index values, casts, indirect indexing. | - | 4z8.23, 4z8.24, 4z8.25, 4z8.30 | 26 | 0 | 3 |
 | `int` | Integer, bool and bitwise value arithmetic. Values carry their width and signedness (bool, int8/16/32/64, uint8); storage beyond bool/int64 is the dtypes family. | `policy` | 4x9.1 | 19 | 0 | 0 |
 | `basic` | Basic float arithmetic. The common pointwise float ops. | `policy` | 4x9.2 | 17 | 0 | 0 |
 | `extrema` | Extrema, rounding and remainder. Contracts in openspec/specs float-extrema, float-remainder, float-rounding and float-sign-exponent; eager where Triton is wrong. | `policy` | x3c, njp, ddu | 21 | 0 | 0 |
@@ -246,7 +246,7 @@ Statuses:
 | `fp8 storage (e4m3fn, e5m2)` | `dtypes` | missing |  |
 | `int8/int16/int32/uint8 storage` | `dtypes` | missing |  |
 | `complex dtypes` | `n/a` | n/a | Inductor falls back to ATen |
-| `complex graph inputs feeding ATen fallbacks` | `core` | missing | rejected at backend selection (Wan 2.2, Qwen-Image 2.1 RoPE; 4z8.24) |
+| `complex graph inputs feeding ATen fallbacks` | `core` | implemented | admitted at backend selection for ATen fallbacks (RoPE tables); generated SchedulerNodes touching complex storage remain rejected at pre-fusion (4z8.24) |
 | `rank 0..25 tensors` | `core` | implemented | MAX_RANK sanity bound |
 | `dynamic shapes, int64 shape scalars` | `core` | implemented | sizes/strides as int64 launch scalars; no Max/Min (4z8.18) |
 | `lifted Python floats (0-d CPU float64)` | `core` | implemented | float64 scalar values feeding a cast to float compute |

@@ -879,8 +879,8 @@ SURFACES = {
     "complex dtypes": ("n/a", "n/a", "Inductor falls back to ATen"),
     "complex graph inputs feeding ATen fallbacks": (
         "core",
-        "missing",
-        "rejected at backend selection (Wan 2.2, Qwen-Image 2.1 RoPE; 4z8.24)",
+        "implemented",
+        "admitted at backend selection for ATen fallbacks (RoPE tables); generated SchedulerNodes touching complex storage remain rejected at pre-fusion (4z8.24)",
     ),
     "rank 0..25 tensors": ("core", "implemented", "MAX_RANK sanity bound"),
     "dynamic shapes, int64 shape scalars": (
