@@ -206,7 +206,7 @@ Prepared launch handles SHALL have explicit ownership, bounded prepared-state ca
 
 ### Requirement: Unified runtime validation on bridged composed launches
 
-Bridged composed launches invoked from Inductor wrappers SHALL share one unified validation pass with `LoadedKernel` rather than validating twice, enforcing the stronger combined contract (effect refusal, buffer count, device, dtype, shape/stride, byte-accurate storage spans, output-input and output-output byte-interval disjointness, and logical-vs-physical layout agreement). Direct public bridge API calls SHALL enforce the same complete contract.
+Bridged composed launches invoked from Inductor wrappers SHALL share one unified validation pass with `LoadedKernel` rather than validating twice, enforcing the stronger combined contract (effect refusal, buffer count, device, dtype, shape/stride, byte-accurate storage spans, output-input storage prohibition, output-output byte-interval and conservative strided-view disjointness, and logical-vs-physical layout agreement). Direct public bridge API calls SHALL enforce the same complete contract.
 
 #### Scenario: Direct and wrapper-dispatched composed launches enforce identical rejection boundaries
 

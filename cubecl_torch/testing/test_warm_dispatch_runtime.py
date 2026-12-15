@@ -489,3 +489,263 @@ print("OK")
         check=True,
     )
     assert out.stdout.strip().endswith("OK")
+
+
+def test_strided_views_disjoint_unit_and_oracle():
+    """Periodic modular residue check proves disjoint strided output views
+    (cat along inner dims, interleaved slices, transposed views, GCD periods,
+    mixed dtypes) while never falsely accepting overlapping byte sets."""
+    # 1. MOSS Image SwiGLU backward cat([d_gate, d_up], dim=-1) geometry:
+    # parent (1, 4296, 16384), stride (70385664, 16384, 1), bf16 (elem=2).
+    view_a = ((1, 4296, 8192), (70385664, 16384, 1), 2, 0)
+    view_b = ((1, 4296, 8192), (70385664, 16384, 1), 2, 0)
+    span = ((4295 * 16384 + 8191) + 1) * 2
+    assert (
+        validation.check_output_aliasing(
+            [0x1000, 0x1000],
+            [0x1000 + 16384, 0x1000],
+            [span, span],
+            (0, 1),
+            frozenset({0, 1}),
+            views=(view_a, view_b),
+        )
+        is None
+    )
+    # Off-by-one overlap into the same row must still be refused.
+    assert validation.check_output_aliasing(
+        [0x1000, 0x1000],
+        [0x1000 + 16382, 0x1000],
+        [span, span],
+        (0, 1),
+        frozenset({0, 1}),
+        views=(view_a, view_b),
+    ) == ("output_overlap", 0, 1)
+
+    # 2. 4D NCHW three-way cat along dim=1 (channels):
+    # parent (2, 96, 8, 8), strides (6144, 64, 8, 1), bf16.
+    v_ch = ((2, 32, 8, 8), (6144, 64, 8, 1), 2, 0)
+    ch_span = ((1 * 6144 + 31 * 64 + 7 * 8 + 7) + 1) * 2
+    assert (
+        validation.check_output_aliasing(
+            [1, 1, 1],
+            [0, 32 * 64 * 2, 64 * 64 * 2],
+            [ch_span, ch_span, ch_span],
+            (0, 1, 2),
+            frozenset({0, 1, 2}),
+            views=(v_ch, v_ch, v_ch),
+        )
+        is None
+    )
+
+    # 3. Even/odd interleaved slices (e.g. RoPE pairs): [::2] vs [1::2].
+    v_step2 = ((128,), (2,), 2, 0)
+    assert validation.strided_views_disjoint(0, v_step2, 2, v_step2) is True
+    assert validation.strided_views_disjoint(0, v_step2, 1, v_step2) is False
+
+    # 4. GCD period: stride 6 at offset 0 vs stride 4 at offset 1 (disjoint)
+    #    vs offset 2 (overlaps at element 6).
+    assert (
+        validation.strided_views_disjoint(0, ((8,), (6,), 4, 0), 4, ((8,), (4,), 4, 0))
+        is True
+    )
+    assert (
+        validation.strided_views_disjoint(0, ((8,), (6,), 4, 0), 8, ((8,), (4,), 4, 0))
+        is False
+    )
+
+    # 5. Non-zero descriptor offset and negative strides stay conservative.
+    assert (
+        validation.strided_views_disjoint(
+            0, ((4, 4), (8, 1), 4, 1), 16, ((4, 4), (8, 1), 4, 0)
+        )
+        is False
+    )
+    assert (
+        validation.strided_views_disjoint(
+            0, ((0, 4), (1, -1), 4, 0), 16, ((4, 4), (8, 1), 4, 0)
+        )
+        is False
+    )
+
+    # 6. Input sharing storage with disjoint strided output is STILL refused.
+    assert validation.check_output_aliasing(
+        [0x1000, 0x1000],
+        [0x1000, 0x1000 + 16384],
+        [span, span],
+        (1,),
+        frozenset({1}),
+        views=(view_a, view_b),
+    ) == ("input_alias", 1, 0)
+
+    # 7. Exact byte-set brute-force soundness oracle over small 2D/3D strided pairs.
+    import itertools
+
+    def exact_bytes(ptr, size, stride, elem):
+        out = set()
+        for idx in itertools.product(*(range(s) for s in size)):
+            base = ptr + sum(i * st for i, st in zip(idx, stride, strict=True)) * elem
+            for b in range(elem):
+                out.add(base + b)
+        return out
+
+    oracle_views = [
+        # (ptr, size, stride, elem)
+        (0, (3, 4), (8, 1), 2),
+        (8, (3, 4), (8, 1), 2),
+        (6, (3, 4), (8, 1), 2),
+        (0, (3, 3), (8, 1), 2),
+        (6, (3, 3), (8, 1), 2),
+        (0, (4, 3), (1, 8), 2),  # transposed inner/outer
+        (6, (4, 3), (1, 8), 2),
+        (0, (6,), (2,), 4),
+        (4, (6,), (2,), 4),
+        (2, (6,), (2,), 2),  # mixed dtype
+        (0, (2, 2, 3), (12, 6, 1), 2),
+        (6, (2, 2, 3), (12, 6, 1), 2),
+        (4, (2, 2, 3), (12, 6, 1), 2),
+        (0, (4,), (6,), 2),
+        (2, (4,), (4,), 2),
+        (4, (4,), (4,), 2),
+        (0, (0, 4), (8, 1), 2),  # empty view
+        (0, (1, 4), (8, 1), 2),  # size-1 outer dim
+        (8, (3, 4), (0, 1), 2),  # broadcast stride-0 outer dim
+    ]
+    for a, b in itertools.product(oracle_views, oracle_views):
+        pa, sa, sta, ea = a
+        pb, sb, stb, eb = b
+        claimed_disjoint = validation.strided_views_disjoint(
+            pa, (sa, sta, ea, 0), pb, (sb, stb, eb, 0)
+        )
+        if claimed_disjoint:
+            assert exact_bytes(pa, sa, sta, ea).isdisjoint(
+                exact_bytes(pb, sb, stb, eb)
+            ), (a, b)
+
+
+def test_strided_disjoint_outputs_gpu_compiled_and_bridged(tmp_path):
+    """End-to-end GPU verification of disjoint strided outputs in both:
+    (1) torch.compile SwiGLU backward / inner-dim cat (MOSS Image pattern), and
+    (2) bridge.composed_reduce_launch with disjoint vs overlapping strided outputs."""
+    from cubecl_torch.testing.fixtures import run_python
+
+    code = """
+import torch.nn.functional as F
+from cubecl_torch.compiler.plan import CUBEK_RULE
+from cubecl_torch.runtime import bridge
+from cubecl_torch.testing.fixtures import native_launches
+
+# 1. SwiGLU forward + backward (Inductor lowers cat([d_gate, d_up], dim=-1)
+#    as a single multi-output kernel writing two strided halves of one buffer).
+torch.manual_seed(0)
+x = torch.randn(1, 64, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+w1 = (torch.randn(256, 128, device="cuda", dtype=torch.bfloat16) * 0.1).detach().requires_grad_(True)
+w2 = (torch.randn(128, 128, device="cuda", dtype=torch.bfloat16) * 0.1).detach().requires_grad_(True)
+grad_out = torch.randn(1, 64, 128, device="cuda", dtype=torch.bfloat16)
+
+def swiglu(inp, lin1_w, lin2_w):
+    h = F.linear(inp, lin1_w)
+    gate, up = h.chunk(2, dim=-1)
+    return F.linear(F.silu(gate) * up, lin2_w)
+
+# Eager reference
+x_e = x.detach().clone().requires_grad_(True)
+w1_e = w1.detach().clone().requires_grad_(True)
+w2_e = w2.detach().clone().requires_grad_(True)
+y_e = swiglu(x_e, w1_e, w2_e)
+y_e.backward(grad_out)
+
+# Compiled CubeCL
+torch._dynamo.reset()
+compiled = torch.compile(swiglu, backend=ci.compile_backend)
+before = native_launches()
+y_c = compiled(x, w1, w2)
+y_c.backward(grad_out)
+swiglu_launches = native_launches() - before
+
+# 2. Direct 4D NCHW cat along channel dim=1 compiled into one multi-output kernel.
+a = torch.randn(2, 16, 8, 8, device="cuda", dtype=torch.bfloat16)
+b = torch.randn(2, 16, 8, 8, device="cuda", dtype=torch.bfloat16)
+torch._dynamo.reset()
+cat_fn = torch.compile(lambda u, v: torch.cat([u + 1.0, v * 2.0, u - v], dim=1), backend=ci.compile_backend)
+cat_before = native_launches()
+cat_got = cat_fn(a, b)
+cat_launches = native_launches() - cat_before
+cat_want = torch.cat([a + 1.0, b * 2.0, a - b], dim=1)
+
+# 3. Bridged composed reduction with strided disjoint vs overlapping output slices.
+rows, cols = 8, 64
+c = lambda v: {"op": "constant", "value": v}
+strided_idx = {"op": "add", "args": [{"op": "mul", "args": [{"op": "linear"}, c(2 * cols)]}, {"op": "reduction"}]}
+buf_in = {"access": "read", "dtype": "float32", "size": [c(rows), c(cols)], "stride": [c(2 * cols), c(1)], "offset": c(0)}
+buf_out = {"access": "write", "dtype": "float32", "size": [c(rows), c(cols)], "stride": [c(2 * cols), c(1)], "offset": c(0)}
+desc = {
+    "schema": 3,
+    "index_dtype": "int64",
+    "effects": {"rng": None, "mutation": False},
+    "outer": c(rows),
+    "reduction_extent": c(cols),
+    "numel": c(rows),
+    "scalars": [],
+    "buffers": [buf_in, buf_out, buf_out],
+    "ops": [
+        {"id": "x", "op": "load", "args": [], "buffer": 0, "index": strided_idx, "dtype": "float32", "semantic_dtype": "float32"},
+        {"id": "s", "op": "reduction", "args": ["x"], "reduction_type": "sum", "dtype": "float32", "semantic_dtype": "float32", "source_dtype": "float32", "accumulator_dtype": "float32"},
+        {"id": "inv", "op": "constant", "args": [], "value": 1.0 / cols, "dtype": "float32", "semantic_dtype": "float32"},
+        {"id": "m", "op": "mul", "args": ["s", "inv"], "dtype": "float32", "semantic_dtype": "float32"},
+        {"id": "y1", "op": "sub", "args": ["x", "m"], "dtype": "float32", "semantic_dtype": "float32"},
+        {"id": "y2", "op": "add", "args": ["x", "m"], "dtype": "float32", "semantic_dtype": "float32"},
+        {"op": "store", "args": ["y1"], "buffer": 1, "index": strided_idx, "iteration_scope": "reduction", "dtype": "float32", "semantic_dtype": "float32"},
+        {"op": "store", "args": ["y2"], "buffer": 2, "index": strided_idx, "iteration_scope": "reduction", "dtype": "float32", "semantic_dtype": "float32"},
+    ],
+}
+layout = {
+    "outer": {"dims": [rows], "strides": [2 * cols]},
+    "reduction": {"dims": [cols], "strides": [1]},
+    "offset": 0,
+}
+in_parent = torch.randn(rows, 2 * cols, device="cuda", dtype=torch.float32)
+rx = in_parent[:, :cols]
+parent = torch.empty(rows, 2 * cols, device="cuda", dtype=torch.float32)
+out_left = parent[:, :cols]
+out_right = parent[:, cols:]
+bridge.composed_reduce_launch(desc, layout, (rx, out_left, out_right), CUBEK_RULE)
+torch.cuda.synchronize()
+mean = rx.mean(-1, keepdim=True)
+bridge_ok = bool(
+    torch.allclose(out_left, rx - mean, atol=1e-5, rtol=1e-5)
+    and torch.allclose(out_right, rx + mean, atol=1e-5, rtol=1e-5)
+)
+overlap_refused = False
+try:
+    bridge.composed_reduce_launch(
+        desc, layout, (rx, parent[:, :cols], parent[:, cols // 2 : cols // 2 + cols]), CUBEK_RULE
+    )
+except bridge.BridgeError as err:
+    overlap_refused = "overlap" in str(err)
+
+def rel_l2(a, b):
+    a, b = a.float(), b.float()
+    return float(((a - b).norm() / b.norm().clamp_min(1e-30)).item())
+
+print(json.dumps({
+    "swiglu_launches": swiglu_launches,
+    "swiglu_y_rel": rel_l2(y_c, y_e),
+    "swiglu_dx_rel": rel_l2(x.grad, x_e.grad),
+    "swiglu_dw1_rel": rel_l2(w1.grad, w1_e.grad),
+    "swiglu_dw2_rel": rel_l2(w2.grad, w2_e.grad),
+    "cat_launches": cat_launches,
+    "cat_ok": bool(torch.equal(cat_got, cat_want)),
+    "bridge_ok": bridge_ok,
+    "overlap_refused": overlap_refused,
+}))
+"""
+    res = run_python(code, tmp_path)
+    assert res["swiglu_launches"] >= 2, res
+    assert res["swiglu_y_rel"] < 1e-2, res
+    assert res["swiglu_dx_rel"] < 1e-2, res
+    assert res["swiglu_dw1_rel"] < 1e-2, res
+    assert res["swiglu_dw2_rel"] < 1e-2, res
+    assert res["cat_launches"] >= 1, res
+    assert res["cat_ok"] is True, res
+    assert res["bridge_ok"] is True, res
+    assert res["overlap_refused"] is True, res

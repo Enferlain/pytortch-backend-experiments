@@ -326,6 +326,7 @@ class LoadedKernel:
     def _evaluate_layout(self, scalars):
         artifact = self.artifact
         layouts = []
+        views = []
         span_elems_list = []
         span_bytes_list = []
         for param, dtype, elem_size in self._tensors:
@@ -353,6 +354,7 @@ class LoadedKernel:
                     invalid_layout,
                 )
             )
+            views.append((size, stride, elem_size, offset))
             span_elems_list.append(s_elems)
             span_bytes_list.append(s_bytes)
         expected = []
@@ -382,6 +384,7 @@ class LoadedKernel:
             tuple(span_elems_list),
             evaluate(artifact.launch.grid, scalars),
             tuple(span_bytes_list),
+            tuple(views),
         )
 
     def _eval_info_scalars(self, packed_scalars):
@@ -408,9 +411,15 @@ class LoadedKernel:
                 raise LaunchContractError(
                     "scalar", f"runtime scalar: {error}"
                 ) from error
-        layouts, n, expected, span_elems_tuple, grid, span_bytes_tuple = self._layout(
-            packed
-        )
+        (
+            layouts,
+            n,
+            expected,
+            span_elems_tuple,
+            grid,
+            span_bytes_tuple,
+            views_tuple,
+        ) = self._layout(packed)
         info = self._eval_info_scalars(packed)
         if expected:
             for buffer, numel, message in expected:
@@ -454,8 +463,8 @@ class LoadedKernel:
             storage_pointers.append(storage.data_ptr())
             pointers.append(tensor.data_ptr())
         # Unified stronger aliasing contract: an output never shares storage
-        # with an input, and two non-empty outputs sharing storage must cover
-        # disjoint byte intervals. Empty outputs / empty grids write nothing.
+        # with an input, and two non-empty outputs sharing storage must access
+        # provably disjoint byte sets. Empty outputs / empty grids write nothing.
         if n and (
             validation.check_output_aliasing(
                 storage_pointers,
@@ -463,6 +472,7 @@ class LoadedKernel:
                 span_bytes_tuple,
                 self._outputs,
                 self._outputs_set,
+                views=views_tuple,
             )
             is not None
         ):

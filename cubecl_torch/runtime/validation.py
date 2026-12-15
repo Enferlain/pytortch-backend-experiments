@@ -243,13 +243,94 @@ def tensor_span_bytes(tensor):
     return (last + 1) * tensor.element_size()
 
 
-def check_output_aliasing(storage_ptrs, ptrs, spans_bytes, output_indices, output_set):
+def strided_views_disjoint(ptr_a, view_a, ptr_b, view_b):
+    """Returns True when two non-empty strided byte-views are provably disjoint
+    via periodic modular residue separation.
+
+    Each view is ``(size, stride, elem_size, offset)`` where ``size`` and
+    ``stride`` are element counts, ``elem_size`` is bytes per element, and
+    ``offset`` is an extra descriptor element offset. Non-zero descriptor
+    offsets, negative sizes/strides, or missing views conservatively return
+    ``False`` (requiring 1D flat bounding-box disjointness).
+
+    Proof: for any positive byte modulus ``P``, partitioning a view's active
+    dimensions (``s > 1`` and ``d = stride * elem_size > 0``) into coarse dims
+    (``d % P == 0``) and inner dims (``d % P != 0``) guarantees every accessed
+    byte satisfies ``addr mod P in [(ptr + t) mod P | 0 <= t < w]`` where
+    ``w = elem_size + sum((s - 1) * d for inner dims)``. When ``w_a <= P``,
+    ``w_b <= P``, and ``delta = (ptr_b - ptr_a) % P`` satisfies
+    ``delta >= w_a`` and ``delta + w_b <= P``, the two residue arcs on
+    ``Z / P Z`` are disjoint, so no byte address can lie in both views.
+    """
+    if view_a is None or view_b is None:
+        return False
+    size_a, stride_a, elem_a, off_a = view_a
+    size_b, stride_b, elem_b, off_b = view_b
+    if (
+        off_a != 0
+        or off_b != 0
+        or elem_a <= 0
+        or elem_b <= 0
+        or len(size_a) != len(stride_a)
+        or len(size_b) != len(stride_b)
+    ):
+        return False
+    dims_a = []
+    empty = False
+    for s, st in zip(size_a, stride_a, strict=True):
+        if s < 0 or st < 0:
+            return False
+        if s == 0:
+            empty = True
+        elif s > 1 and st > 0:
+            dims_a.append((s, st * elem_a))
+    dims_b = []
+    for s, st in zip(size_b, stride_b, strict=True):
+        if s < 0 or st < 0:
+            return False
+        if s == 0:
+            empty = True
+        elif s > 1 and st > 0:
+            dims_b.append((s, st * elem_b))
+    if empty:
+        return True
+
+    candidates = set()
+    for _, da in dims_a:
+        candidates.add(da)
+    for _, db in dims_b:
+        candidates.add(db)
+    for _, da in dims_a:
+        for _, db in dims_b:
+            g = math.gcd(da, db)
+            if g > 1:
+                candidates.add(g)
+
+    for period in candidates:
+        w_a = elem_a + sum((s - 1) * d for s, d in dims_a if d % period != 0)
+        if w_a > period:
+            continue
+        w_b = elem_b + sum((s - 1) * d for s, d in dims_b if d % period != 0)
+        if w_b > period:
+            continue
+        delta = (ptr_b - ptr_a) % period
+        if delta >= w_a and delta + w_b <= period:
+            return True
+    return False
+
+
+def check_output_aliasing(
+    storage_ptrs, ptrs, spans_bytes, output_indices, output_set, views=None
+):
     """Unified output aliasing check (stronger combined contract).
 
     An output must never share underlying storage with any input buffer, and
-    two non-empty outputs may share underlying storage only as disjoint byte
-    intervals ``[ptr, ptr + span_bytes)``. Empty outputs (``span_bytes == 0``)
-    write nothing and cannot alias.
+    two non-empty outputs may share underlying storage only when their accessed
+    byte sets are provably disjoint: either their 1D flat bounding boxes
+    ``[ptr, ptr + span_bytes)`` do not overlap (fast path), or ``views`` proves
+    their strided layouts disjoint (e.g. interleaved slices of a ``cat`` buffer
+    along an inner dimension). Empty outputs (``span_bytes == 0``) write
+    nothing and cannot alias.
 
     Returns ``None`` when disjoint, or ``("input_alias", out_i, in_j)`` /
     ``("output_overlap", out_i, out_j)`` on violation.
@@ -270,7 +351,14 @@ def check_output_aliasing(storage_ptrs, ptrs, spans_bytes, output_indices, outpu
             sj = spans_bytes[j]
             if sj > 0:
                 pj = ptrs[j]
-                if pi < pj + sj and pj < end_i:
+                if (
+                    pi < pj + sj
+                    and pj < end_i
+                    and (
+                        views is None
+                        or not strided_views_disjoint(pi, views[i], pj, views[j])
+                    )
+                ):
                     return ("output_overlap", i, j)
     return None
 

@@ -22,7 +22,7 @@
         "end": false
       },
       "device": "NVIDIA GeForce RTX 3090",
-      "revision": "ea23f757ebf93cd5666dbf7de3a5013bd7cacada",
+      "revision": "0b4bb969cab6093d02b8a962d3eda900224690dd",
       "dynamo": {
         "unique_graphs": 0,
         "graph_breaks": {},
@@ -33,40 +33,40 @@
         "by_status": null,
         "rejection_reasons": null
       },
-      "first_step_s": 1.099794715992175,
+      "first_step_s": 0.764252254011808,
       "steady_gpu_ms": {
-        "median": 194.5036849975586,
-        "min": 185.7945556640625,
-        "max": 220.63308715820312,
-        "p10": 188.2071075439453,
-        "p90": 220.63308715820312,
+        "median": 172.73651123046875,
+        "min": 169.60000610351562,
+        "max": 175.94253540039062,
+        "p10": 170.16217041015625,
+        "p90": 175.94253540039062,
         "n": 10
       },
       "steady_wall_ms": {
-        "median": 195.0264179977239,
-        "min": 186.15903200407047,
-        "max": 221.0452260042075,
-        "p10": 188.68727900553495,
-        "p90": 221.0452260042075,
+        "median": 172.99503048707265,
+        "min": 169.99982399283908,
+        "max": 176.18381799547933,
+        "p10": 170.56642699753866,
+        "p90": 176.18381799547933,
         "n": 10
       },
       "peak_memory_bytes": null,
       "correctness": null,
       "gpu_kernels": {
-        "total_us": 232017.149,
+        "total_us": 164231.143,
         "kernels": 598,
         "by_class": {
           "aten_other": {
             "calls": 509,
-            "us": 46267.77200000002
+            "us": 32885.41900000003
           },
           "vendor_library": {
             "calls": 73,
-            "us": 142542.693
+            "us": 102223.23800000004
           },
           "attention": {
             "calls": 16,
-            "us": 43206.683999999994
+            "us": 29122.485999999997
           }
         },
         "attention_kernels": [
@@ -91,7 +91,7 @@
         "end": true
       },
       "device": "NVIDIA GeForce RTX 3090",
-      "revision": "ea23f757ebf93cd5666dbf7de3a5013bd7cacada",
+      "revision": "0b4bb969cab6093d02b8a962d3eda900224690dd",
       "dynamo": {
         "unique_graphs": 1,
         "graph_breaks": {},
@@ -102,61 +102,61 @@
         "by_status": null,
         "rejection_reasons": null
       },
-      "first_step_s": 12.07423574301356,
+      "first_step_s": 11.884157655003946,
       "steady_gpu_ms": {
-        "median": 162.81234741210938,
-        "min": 157.69190979003906,
-        "max": 178.11148071289062,
-        "p10": 158.09228515625,
-        "p90": 178.11148071289062,
+        "median": 147.83429718017578,
+        "min": 144.81398010253906,
+        "max": 154.0782012939453,
+        "p10": 145.04550170898438,
+        "p90": 154.0782012939453,
         "n": 10
       },
       "steady_wall_ms": {
-        "median": 163.12412649131147,
-        "min": 158.13883500231896,
-        "max": 178.74052601109724,
-        "p10": 158.53819400945213,
-        "p90": 178.74052601109724,
+        "median": 148.07905351335648,
+        "min": 145.04897900042124,
+        "max": 154.39559900551103,
+        "p10": 145.3142740065232,
+        "p90": 154.39559900551103,
         "n": 10
       },
       "peak_memory_bytes": null,
       "correctness": {
-        "output_rel_l2_max": 0.005667306948453188,
+        "output_rel_l2_max": 0.005661478266119957,
         "output_rel_l2": {
-          "output": 0.005667306948453188,
-          "loss": 8.305844858114142e-06
+          "output": 0.005661478266119957,
+          "loss": 9.91342676570639e-06
         },
-        "grad_norm_rel_max": 0.0010730463545769453,
-        "grad_norm_rel_median": 0.00016970492288237438,
+        "grad_norm_rel_max": 0.0006725741550326347,
+        "grad_norm_rel_median": 0.00017135746020358056,
         "nonfinite_grads": 0
       },
       "gpu_kernels": {
-        "total_us": 147487.85,
+        "total_us": 136288.594,
         "kernels": 432,
         "by_class": {
           "aten_other": {
             "calls": 285,
-            "us": 3566.6910000000003
+            "us": 3519.102999999999
           },
           "vendor_library": {
             "calls": 73,
-            "us": 111795.60300000008
+            "us": 99177.11800000003
           },
           "attention": {
             "calls": 16,
-            "us": 25308.838
+            "us": 27681.166
           },
           "triton_poi": {
             "calls": 24,
-            "us": 3911.39
+            "us": 2951.5400000000004
           },
           "triton_red": {
             "calls": 12,
-            "us": 2036.615
+            "us": 2066.8579999999997
           },
           "triton_per": {
             "calls": 22,
-            "us": 868.7130000000001
+            "us": 892.8089999999995
           }
         },
         "attention_kernels": [
@@ -172,15 +172,16 @@
       "workload": "moss_image",
       "path": "cubecl",
       "on_reject": "fail",
-      "status": "failed",
+      "status": "ok",
       "gil": {
         "start": false,
         "after_backend_import": false,
         "after_build": false,
+        "after_first_step": false,
         "end": false
       },
       "device": "NVIDIA GeForce RTX 3090",
-      "revision": "ea23f757ebf93cd5666dbf7de3a5013bd7cacada",
+      "revision": "0b4bb969cab6093d02b8a962d3eda900224690dd",
       "dynamo": {
         "unique_graphs": 1,
         "graph_breaks": {},
@@ -193,16 +194,63 @@
         },
         "rejection_reasons": {}
       },
-      "first_step_s": null,
-      "steady_gpu_ms": null,
-      "steady_wall_ms": null,
+      "first_step_s": 91.23222699199687,
+      "steady_gpu_ms": {
+        "median": 155.2562026977539,
+        "min": 151.5711669921875,
+        "max": 158.7012481689453,
+        "p10": 152.92431640625,
+        "p90": 158.7012481689453,
+        "n": 10
+      },
+      "steady_wall_ms": {
+        "median": 155.56670651130844,
+        "min": 151.8457290076185,
+        "max": 158.96403099759482,
+        "p10": 153.1784209946636,
+        "p90": 158.96403099759482,
+        "n": 10
+      },
       "peak_memory_bytes": null,
-      "correctness": null,
-      "gpu_kernels": null,
-      "failure": {
-        "stage": "first_step",
-        "error": "LaunchContractError: output must be disjoint [alias mismatch]"
-      }
+      "correctness": {
+        "output_rel_l2_max": 0.005664193071424961,
+        "output_rel_l2": {
+          "output": 0.005664193071424961,
+          "loss": 7.0555024649365805e-06
+        },
+        "grad_norm_rel_max": 0.0009390375344082713,
+        "grad_norm_rel_median": 0.00018583464407129213,
+        "nonfinite_grads": 0
+      },
+      "gpu_kernels": {
+        "total_us": 145304.077,
+        "kernels": 428,
+        "by_class": {
+          "aten_other": {
+            "calls": 281,
+            "us": 3457.2239999999997
+          },
+          "vendor_library": {
+            "calls": 73,
+            "us": 103340.12000000004
+          },
+          "attention": {
+            "calls": 16,
+            "us": 28839.978999999996
+          },
+          "cubecl": {
+            "calls": 58,
+            "us": 9666.753999999995
+          }
+        },
+        "attention_kernels": [
+          "void pytorch_flash::flash_bwd_convert_dq_kernel<Flash_bwd_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 64, 64, 8, cutlass::bfloat16_t> > >(pytorch_",
+          "void pytorch_flash::flash_bwd_dot_do_o_kernel<true, Flash_bwd_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 64, 64, 8, cutlass::bfloat16_t> > >(pyto",
+          "void pytorch_flash::flash_bwd_dq_dk_dv_loop_seqk_parallel_kernel<Flash_bwd_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 64, 64, 8, cutlass::bfloat1",
+          "void pytorch_flash::flash_fwd_kernel<Flash_fwd_kernel_traits<128, 128, 32, 4, false, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 128, 32, 4, cutlass::bfloat16_t> >, false, false, false, false"
+        ]
+      },
+      "failure": null
     }
   },
   "moss_image_runtime_blocker": {
@@ -265,7 +313,9 @@
       }
     ],
     "other_backward_kernels_with_shared_output_alias": 0,
-    "total_backward_cubecl_kernels": 22
+    "total_backward_cubecl_kernels": 22,
+    "status": "fixed",
+    "fix": "Added periodic modular residue disjointness (validation.strided_views_disjoint) shared by LoadedKernel._validate_core and bridge._validate_composed_runtime"
   },
   "inventory_10_workloads": {
     "anima": {
@@ -775,16 +825,17 @@
     "moss_image": {
       "workload": "moss_image",
       "path": "cubecl",
-      "on_reject": "record",
-      "status": "failed",
+      "on_reject": "fail",
+      "status": "ok",
       "gil": {
         "start": false,
         "after_backend_import": false,
         "after_build": false,
+        "after_first_step": false,
         "end": false
       },
       "device": "NVIDIA GeForce RTX 3090",
-      "revision": "ea23f757ebf93cd5666dbf7de3a5013bd7cacada",
+      "revision": "0b4bb969cab6093d02b8a962d3eda900224690dd",
       "dynamo": {
         "unique_graphs": 1,
         "graph_breaks": {},
@@ -797,16 +848,63 @@
         },
         "rejection_reasons": {}
       },
-      "first_step_s": null,
-      "steady_gpu_ms": null,
-      "steady_wall_ms": null,
+      "first_step_s": 91.23222699199687,
+      "steady_gpu_ms": {
+        "median": 155.2562026977539,
+        "min": 151.5711669921875,
+        "max": 158.7012481689453,
+        "p10": 152.92431640625,
+        "p90": 158.7012481689453,
+        "n": 10
+      },
+      "steady_wall_ms": {
+        "median": 155.56670651130844,
+        "min": 151.8457290076185,
+        "max": 158.96403099759482,
+        "p10": 153.1784209946636,
+        "p90": 158.96403099759482,
+        "n": 10
+      },
       "peak_memory_bytes": null,
-      "correctness": null,
-      "gpu_kernels": null,
-      "failure": {
-        "stage": "first_step",
-        "error": "LaunchContractError: output must be disjoint [alias mismatch]"
-      }
+      "correctness": {
+        "output_rel_l2_max": 0.005664193071424961,
+        "output_rel_l2": {
+          "output": 0.005664193071424961,
+          "loss": 7.0555024649365805e-06
+        },
+        "grad_norm_rel_max": 0.0009390375344082713,
+        "grad_norm_rel_median": 0.00018583464407129213,
+        "nonfinite_grads": 0
+      },
+      "gpu_kernels": {
+        "total_us": 145304.077,
+        "kernels": 428,
+        "by_class": {
+          "aten_other": {
+            "calls": 281,
+            "us": 3457.2239999999997
+          },
+          "vendor_library": {
+            "calls": 73,
+            "us": 103340.12000000004
+          },
+          "attention": {
+            "calls": 16,
+            "us": 28839.978999999996
+          },
+          "cubecl": {
+            "calls": 58,
+            "us": 9666.753999999995
+          }
+        },
+        "attention_kernels": [
+          "void pytorch_flash::flash_bwd_convert_dq_kernel<Flash_bwd_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 64, 64, 8, cutlass::bfloat16_t> > >(pytorch_",
+          "void pytorch_flash::flash_bwd_dot_do_o_kernel<true, Flash_bwd_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 64, 64, 8, cutlass::bfloat16_t> > >(pyto",
+          "void pytorch_flash::flash_bwd_dq_dk_dv_loop_seqk_parallel_kernel<Flash_bwd_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 64, 64, 8, cutlass::bfloat1",
+          "void pytorch_flash::flash_fwd_kernel<Flash_fwd_kernel_traits<128, 128, 32, 4, false, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 128, 32, 4, cutlass::bfloat16_t> >, false, false, false, false"
+        ]
+      },
+      "failure": null
     },
     "optimizer": {
       "workload": "optimizer",

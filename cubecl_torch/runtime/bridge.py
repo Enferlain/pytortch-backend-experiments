@@ -1292,6 +1292,7 @@ def _validate_composed_runtime(semantic, layout, tensors, packed_scalars):
     spans = []
     storage_ptrs = []
     ptrs = []
+    views = []
     write_indices = []
     for i, (t, decl) in enumerate(zip(tensors, buffers, strict=True)):
         expected_dtype = decl["dtype"]
@@ -1345,6 +1346,7 @@ def _validate_composed_runtime(semantic, layout, tensors, packed_scalars):
         spans.append(required)
         storage_ptrs.append(storage.data_ptr())
         ptrs.append(t.data_ptr())
+        views.append((desc_size, desc_stride, t.element_size(), desc_offset))
         if decl.get("access") == "write":
             write_indices.append(i)
 
@@ -1352,7 +1354,7 @@ def _validate_composed_runtime(semantic, layout, tensors, packed_scalars):
     # unified stronger aliasing check shared with LoadedKernel._validate.
     write_set = frozenset(write_indices)
     alias_err = validation.check_output_aliasing(
-        storage_ptrs, ptrs, spans, write_indices, write_set
+        storage_ptrs, ptrs, spans, write_indices, write_set, views=views
     )
     if alias_err is not None:
         kind, out_i, other_j = alias_err

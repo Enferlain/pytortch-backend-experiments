@@ -68,29 +68,25 @@ Primary measurements on non-display RTX 3080 (`transcendental-timing-3080.json`,
 
 ---
 
-## 4. Strict MOSS Image Qualification & Exposed Runtime Blocker (`g8b`)
+## 4. Strict MOSS Image Qualification (Task 4.1 — PASS)
 
-Command: `stage0/.venv/bin/python scoreboard/run_all.py --workloads moss_image --paths eager,triton,cubecl` (strict mode, no `--on-reject record`, RTX 3090).
+Command: `stage0/.venv/bin/python scoreboard/run_all.py --workloads moss_image --paths eager,triton,cubecl` (strict mode, no `--on-reject record`, RTX 3090, after resolving `pytortch-backend-experiments-g8b`).
 
-| Path | Status | GIL at end | Dynamo regions | Graph breaks | CubeCL regions | Step GPU ms (med) | Kernel sum ms | Generated ms (calls) | Vendor ms (calls) | Attention ms (calls) | ATen/other ms (calls) | Peak GiB | Output rel err | Grad-norm rel err (max) |
-| --- | --- | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `eager` | ok | off | 0 | 0 | – | 194.5 | 232.0 | 0.0 (0) | 142.5 (73) | 43.2 (16) | 46.3 (509) | 4.1 | – | – |
-| `triton` | ok | on | 1 | 0 | – | 162.8 | 147.5 | 6.8 (58) | 111.8 (73) | 25.3 (16) | 3.6 (285) | 4.1 | 0.00567 | 0.00107 |
-| `cubecl` | **failed (bwd runtime)** | **off** | **1** | **0** | **`cubecl 1` (0 rejected)** | – | – | – | – | – | – | – | – | – |
+| Path | Status | GIL at end | Dynamo regions | Graph breaks | CubeCL regions | Step GPU ms (med) | Kernel sum ms | Generated ms (calls) | Vendor ms (calls) | Attention ms (calls) | ATen/other ms (calls) | vs eager | vs Triton | First step s | Peak GiB | Output rel err | Grad-norm rel err (max / med) | Nonfinite grads |
+| --- | --- | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `eager` | ok | off | 0 | 0 | – | 172.7 | 164.2 | 0.0 (0) | 102.2 (73) | 29.1 (16) | 32.9 (509) | 1.00× | 1.17× | 0.8 | 4.1 | – | – | – |
+| `triton` | ok | on | 1 | 0 | – | 147.8 | 136.3 | 5.9 (58) | 99.2 (73) | 27.7 (16) | 3.5 (285) | 0.86× | 1.00× | 11.9 | 4.1 | 0.00566 | 0.000673 / 0.000171 | 0 |
+| `cubecl` | **ok** | **off** | **1** | **0** | **`cubecl 1` (0 rejected)** | **155.3** | **145.3** | **9.7 (58)** | **103.3 (73)** | **28.8 (16)** | **3.5 (281)** | **0.90×** | **1.05×** | **91.2** | **4.1** | **0.00566** (loss `7.06e-6`) | **0.000939 / 0.000186** | **0** |
 
-### Exact cause of the exposed MOSS Image backward blocker (tracked on P1 bead `g8b`)
-- **Compilation & forward pass:** With `tanh` and `sigmoid` admitted, MOSS Image compiled **100% of its Dynamo regions (`cubecl: 1`, 0 rejections, 0 graph breaks, GIL off throughout)** and completed the forward pass cleanly.
-- **Backward runtime failure:** In backward, `cubecl_kernel_3((), buf4, mm_2, buf5, buf6)` raised:
-  ```text
-  cubecl_torch.runtime.launch.LaunchContractError: output must be disjoint [alias mismatch]
-  ```
-- **Root cause (`validation.check_output_aliasing` 1D bounding-box limitation):**
-  - Inductor lowers SwiGLU/gated-MLP backward `cat([d_gate, d_up], dim=-1)` by allocating one parent buffer `buf7` (`shape=(1, 4296, 16384)`, `stride=(70385664, 16384, 1)`, `bfloat16`, `140,771,328` bytes) and passing two strided half-row views as outputs to a single multi-output kernel:
-    - `buf5` (`t[2]`): `shape=(1, 4296, 8192)`, `stride=(70385664, 16384, 1)`, `storage_offset=8192` (`ptr = storage + 16384`, `span_bytes = 140,754,944`)
-    - `buf6` (`t[3]`): `shape=(1, 4296, 8192)`, `stride=(70385664, 16384, 1)`, `storage_offset=0` (`ptr = storage + 0`, `span_bytes = 140,754,944`)
-  - Element-wise, `buf6` writes `[r*16384 .. r*16384 + 8191]` and `buf5` writes `[r*16384 + 8192 .. r*16384 + 16383]` for each row `r in [0, 4296)`: **0 overlapping elements or bytes**.
-  - However, `cubecl_torch/runtime/validation.py:check_output_aliasing` only tests 1D flat bounding boxes `[ptr, ptr + span_bytes)`, which overlap across rows (`('output_overlap', 2, 3)`).
-- **Scope boundary:** Inspection of the full 22-kernel generated backward wrapper (`cubecl_kernel_0..21`) confirms `cubecl_kernel_3` is the **only** kernel with shared-storage strided outputs. Per Group 4 review guidance (*"If MOSS exposes additional blockers, document their exact causes before expanding scope"*), modifying the `kernel-runtime` aliasing contract is filed separately as P1 bead **`pytortch-backend-experiments-g8b`** rather than folded into `transcendental-float-math`.
+### Highlights
+- **First 100%-CubeCL-accepted real training model forward + backward step:** `cubecl 1`, `rejected 0`, `graph_breaks 0`, **GIL disabled throughout** (`start`, `after_backend_import`, `after_build`, `after_first_step`, `end` all `false`, whereas Triton forces GIL `on`).
+- **Exact kernel-count parity with Triton:** **58** generated CubeCL kernel calls matching Triton's **58** (`24 triton_poi + 12 triton_red + 22 triton_per`), identical **73** vendor-library and **16** FlashAttention calls, cutting `aten_other` from `32.9 ms` (509 calls) to `3.5 ms` (281 calls).
+- **Speed and memory:** **155.3 ms** steady step (**10% faster than eager** at `172.7 ms`, **1.05× vs. Triton** at `147.8 ms`), identical **4.1 GiB** peak VRAM.
+- **Accuracy:** output rel L2 `0.00566` (matching Triton's `0.00566`), loss rel err `7.06e-6`, max grad-norm rel err `0.000939` (median `0.000186`), **0 non-finite gradients**.
+
+### Exposed and resolved runtime blocker (`pytortch-backend-experiments-g8b`)
+- On the first strict MOSS Image run after `4x9.3`, forward succeeded and backward `cubecl_kernel_3((), buf4, mm_2, buf5, buf6)` hit `LaunchContractError: output must be disjoint [alias mismatch]` because Inductor lowers SwiGLU backward `cat([d_gate, d_up], dim=-1)` into two strided half-row views (`buf5` at `storage_offset=8192`, `buf6` at `storage_offset=0`, both `shape=(1, 4296, 8192)`, `stride=(70385664, 16384, 1)`, `bfloat16`) of one parent buffer `buf7`, whose 1D flat bounding boxes overlap across rows despite zero overlapping elements.
+- Resolved soundly in `cubecl_torch/runtime/validation.py` (`strided_views_disjoint` periodic modular residue check) wired into both `LoadedKernel._validate_core` (`launch.py`, cached in `_layouts` with zero extra work on non-overlapping launches) and `bridge._validate_composed_runtime` (`bridge.py`), preserving the strict refusal of all output-input storage sharing and truly overlapping outputs. Verified via unit tests, a 256-pair exact byte-set brute-force oracle, compiled SwiGLU forward+backward, 4D `cat(..., dim=1)`, and bridged `composed_reduce_launch` tests in `test_warm_dispatch_runtime.py`.
 
 ---
 
@@ -109,7 +105,7 @@ Command: `stage0/.venv/bin/python scoreboard/run_all.py --workloads anima,cosyvo
 | `kohaku_moss_ops` | ok | off | 11 | `2 -> 2` (rejected 9, restarted 1) | `5 -> 5` (`0.7 ms`) | 1.39e-05 | – | `dtypes`: `int32` (`4x9.11`); `index` (`4z8.18`/`4z8.22`); `core` (`4z8.25`) |
 | `krea2` | ok | off | 7 | **`3 -> 5`** (rejected 2, cubecl 5) | **`56 -> 74`** (`59.1 ms`) | 0.00365 | 0.00141 (0 nonfinite) | `dtypes`: `int32` (`4x9.11`) |
 | `minimax_h3` | ok | off | 4 | `2 -> 2` (rejected 2, cubecl 2) | `40 -> 40` (`5.8 ms`) | 0.000735 | 0.00131 (0 nonfinite) | `effects`: mutation/alias (`4z8.9`) |
-| `moss_image` | failed | off | 1 | **`0 -> 1`** (0 rejected) | `0 -> 0` (bwd runtime fail) | – | – | Runtime alias check on disjoint strided `cat(..., dim=-1)` outputs (`g8b`) |
+| `moss_image` | **ok (strict)** | off | 1 | **`0 -> 1`** (0 rejected) | **`0 -> 58`** (`9.7 ms`) | 0.00566 | 0.000939 (0 nonfinite) | None (100% CubeCL-accepted after `g8b`) |
 | `optimizer` | ok | off | 5 | `3 -> 3` (rejected 2, cubecl 3) | `107 -> 107` (`4.5 ms`) | 3.1e-06 | – | `effects`: mutation/alias (`4z8.9`) |
 | `qwen_image21` | ok | off | 1 | `0 -> 0` (rejected 1) | `0 -> 0` | 0 | 0.000149 | `core`: `complex64` (`4z8.24`) |
 | `sdxl` | ok | off | 18 | `0 -> 0` (restarted 3, rejected 18) | `0 -> 0` | 0 | 0.00112 | `dtypes`: `float64` (`4x9.11`); `index`: multi-dim reductions (`4z8.7`), `Max`/`ModularIndexing` (`4z8.18`/`4z8.22`) |
@@ -132,8 +128,10 @@ Reproduced in the fresh inventory (with Wan 2.2 now accepting 5/8 regions): `tor
 
 ## 6. Final Regression Gates
 
-- **336-case structural manifest (`manifest_check check --jobs 6`):** `PASS` (0 diffs).
-- **Full Python test suite (`pytest -q -n 4 cubecl_torch/testing`):** **735 passed, 7 skipped, 0 failed** (including 73/73 in `test_float_transcendental.py` with `FusedCompiled`/`ComposedCompiled` CubeK bridge verification).
+- **336-case structural manifest (`manifest_check check --jobs 6`):** `PASS` (0 diffs; no native/Rust changes after manifest verification).
+- **Full Python test suite (`pytest -q -n 4 cubecl_torch/testing`):** **737 passed, 7 skipped, 0 failed** (including 73/73 in `test_float_transcendental.py` with `FusedCompiled`/`ComposedCompiled` CubeK bridge verification, plus 2 new `g8b` strided-aliasing unit/oracle/GPU tests in `test_warm_dispatch_runtime.py`; 64/64 runtime/bridge tests re-verified after final `s == 0` ordering polish).
+- **Warm-dispatch regression spot-check (RTX 3080, post-`g8b`):** `check_output_aliasing` fast path (distinct storages) `0.71 µs/call`, MOSS strided disjoint path `7.92 µs/call`; `ln_welford_f32_static` wrapper `64.7 µs` vs. committed baseline `66.1 µs` (zero meaningful warm-dispatch regression).
+- **OpenSpec validation (`openspec validate --specs`):** **17/17 passed, 0 errors** (including updated `kernel-runtime` and `runtime-bridge` strided-view aliasing contracts).
 - **Rust unit tests (verified across Groups 1–3, unchanged since `ea23f757e`):**
   - `cubecl-ir`: 51 passed
   - `cubecl-cpp`: 42 passed
@@ -146,5 +144,7 @@ Reproduced in the fresh inventory (with Wan 2.2 now accepting 5/8 regions): `tor
   - `ruff check cubecl_torch/`: clean
   - `cargo fmt --check` (`native`, `native/bridge`): clean
   - `cargo clippy --all-targets -- -D warnings` (`native`, `native/bridge`): clean
-- **Temporary caches:** cleaned `/tmp/pytest-of-$USER`, `/tmp/torchinductor_$USER`, `/tmp/scoreboard-cubecl*`, `/tmp/transcendental-{moss-qual,inventory}`.
-- **Hydrogen full-diff code review (`09bf8792`):** **PASS — 0 blocking findings** across `git diff 9a7f988a1~1` + working tree.
+- **Temporary caches:** cleaned `/tmp/pytest-of-$USER`, `/tmp/torchinductor_$USER`, `/tmp/scoreboard-cubecl*`, `/tmp/transcendental-{moss-qual,moss-strict,inventory}`, `/tmp/g8b-dispatch-spot.json`.
+- **Hydrogen code reviews:**
+  - Full-diff `transcendental-float-math` (`09bf8792`): **PASS — 0 blocking findings**.
+  - `g8b` strided-view aliasing + MOSS Image qualification (`51fa0457`): **PASS — 0 blocking findings** (all non-blocking polish items applied).
