@@ -29,6 +29,11 @@ TRACE = TraceLog()
 FLOATS = tuple(
     dtypes.BY_NAME[name].torch_dtype for name in ("float32", "float16", "bfloat16")
 )
+# FP8 storage dtypes are distinct from FLOATS: pointwise storage, select,
+# masked fill, bitcast, and explicit conversions only (never arithmetic/reductions).
+FP8 = tuple(
+    dtypes.BY_NAME[name].torch_dtype for name in ("float8_e4m3fn", "float8_e5m2")
+)
 # Inductor upcasts Welford inputs to float32 before reducing.
 WELFORD = ("welford_reduce", "welford_combine")
 REDUCTIONS = ("sum", "max", "min", *WELFORD)
@@ -62,8 +67,8 @@ INTEGERS = {
     dtypes.BY_NAME[name].torch_dtype: v for name, v in descriptor.INTEGERS.items()
 }
 VALUES = (*FLOATS, *INTEGERS)
-# Tensor storage the generated kernels read and write.
-STORAGE = (
+# Tensor storage admitted in float-accumulated reduction kernels (excludes FP8).
+REDUCTION_STORAGE = (
     *FLOATS,
     torch.bool,
     torch.int8,
@@ -72,6 +77,8 @@ STORAGE = (
     torch.int64,
     torch.uint8,
 )
+# Tensor storage the generated kernels read and write.
+STORAGE = (*REDUCTION_STORAGE, *FP8)
 # Complex tensors are handled by Inductor's ATen fallbacks, never generated
 # CubeCL kernels (4z8.24). Admitted at backend selection so regions whose
 # complex inputs only feed extern ops compile; pre-fusion still refuses any
@@ -233,10 +240,9 @@ OP_RULES.update({a: OP_RULES[t] for a, t in ALIASES.items() if a not in OP_RULES
 # Ops whose result dtype is their third argument.
 # Rounding to an integer dtype: the rounding op, then the cast (CubeCLOps).
 ROUND_TO_INT = ("floor_to_int", "ceil_to_int", "trunc_to_int", "round_to_int")
+FP8_CONVERTIBLE = ("constant", "to_dtype", "to_dtype_bitcast")
 CONVERSIONS = (
-    "constant",
-    "to_dtype",
-    "to_dtype_bitcast",
+    *FP8_CONVERTIBLE,
     "index_expr",
     "value_expr",
     *ROUND_TO_INT,
@@ -265,9 +271,10 @@ class Path:
     indirect: bool = False
     # atomic_add stores.
     atomic: bool = False
-    # Admitted tensor storage dtypes for this path (all STORAGE dtypes, including
-    # direct non-indirect integer buffers in float-accumulated reductions).
+    # Admitted tensor storage dtypes for this path.
     storage: tuple = STORAGE
+    # Whether transient or stored FP8 values are admitted on this path.
+    allow_fp8: bool = True
     # A node writes one buffer; the rest of the kernel's buffers may be inputs.
     max_inputs: int = MAX_BUFFERS - 1
 
@@ -275,7 +282,7 @@ class Path:
 PATHS = {
     "rng": Path(extra_ops=("rand", "load_seed")),
     "indirect": Path(indirect=True, atomic=True),
-    "reduction": Path(storage=STORAGE),
+    "reduction": Path(storage=REDUCTION_STORAGE, allow_fp8=False),
     "pointwise": Path(),
 }
 
@@ -525,6 +532,7 @@ def body_reasons(n, path):
         except UnsupportedCubeCL as error:
             yield str(error)
     admitted = OPS | frozenset(path.extra_ops)
+    allowed_fp8_values = (*VALUES, *FP8) if path.allow_fp8 else VALUES
 
     def check_operation(op):
         if op.op == "call_method":
@@ -537,8 +545,12 @@ def body_reasons(n, path):
                 return None
             if op.target not in admitted:
                 return f"semantic operation {op.target} unsupported"
-            if op.target in CONVERSIONS and op.args[2] not in VALUES:
-                return f"dtype for {op.target} unsupported: {op.args[2]}"
+            if op.target in CONVERSIONS:
+                allowed_targets = (
+                    allowed_fp8_values if op.target in FP8_CONVERTIBLE else VALUES
+                )
+                if op.args[2] not in allowed_targets:
+                    return f"dtype for {op.target} unsupported: {op.args[2]}"
             if op.target == "reduction" and (
                 op.args[1] not in FLOATS
                 or op.args[2] not in FLOATS
@@ -623,21 +635,23 @@ def body_reasons(n, path):
                 if target == "to_dtype_bitcast" and (
                     operation.args[2].itemsize != operation.args[3].itemsize
                     or torch.bool in operation.args[2:4]
-                    or operation.args[3] not in VALUES
-                    or types.get(operation.args[1]) not in VALUES
+                    or operation.args[3] not in allowed_fp8_values
+                    or types.get(operation.args[1]) not in allowed_fp8_values
                     or types.get(operation.args[1]) == torch.bool
                 ):
                     raise UnsupportedCubeCL(
                         "to_dtype_bitcast requires equal sizes and non-bool tensor values"
                     )
-                if (
-                    target == "to_dtype"
-                    and types.get(operation.args[1]) == torch.float64
-                    and operation.args[2] not in FLOATS
-                ):
-                    raise UnsupportedCubeCL(
-                        "float64 scalar values cast only to floating compute"
-                    )
+                if target == "to_dtype":
+                    src_ty = types.get(operation.args[1])
+                    if src_ty == torch.float64 and operation.args[2] not in FLOATS:
+                        raise UnsupportedCubeCL(
+                            "float64 scalar values cast only to floating compute"
+                        )
+                    if src_ty not in (*allowed_fp8_values, torch.float64):
+                        raise UnsupportedCubeCL(
+                            f"source dtype for to_dtype unsupported: {src_ty}"
+                        )
                 if (
                     target in ROUND_TO_INT
                     and types.get(operation.args[1]) not in NUMBERS
@@ -656,23 +670,35 @@ def body_reasons(n, path):
             elif target == "where":
                 if types.get(operation.args[1]) != torch.bool:
                     raise UnsupportedCubeCL("where requires bool predicate")
-                if torch.float64 in (
-                    types.get(operation.args[2]),
-                    types.get(operation.args[3]),
-                ):
+                lhs_ty = types.get(operation.args[2])
+                rhs_ty = types.get(operation.args[3])
+                if torch.float64 in (lhs_ty, rhs_ty):
                     raise UnsupportedCubeCL(
                         "float64 scalar values require an explicit cast to floating compute"
                     )
-                if (
-                    types.get(operation.args[2]) not in VALUES
-                    or types.get(operation.args[3]) not in VALUES
-                ):
+                if lhs_ty in FP8 or rhs_ty in FP8:
+                    if not path.allow_fp8:
+                        raise UnsupportedCubeCL(
+                            f"FP8 where operand unsupported in reduction ({lhs_ty}, {rhs_ty})"
+                        )
+                    if lhs_ty != rhs_ty:
+                        raise UnsupportedCubeCL(
+                            f"where over FP8 requires matching dtypes ({lhs_ty}, {rhs_ty})"
+                        )
+                    types[operation] = lhs_ty
+                elif lhs_ty not in VALUES or rhs_ty not in VALUES:
                     raise UnsupportedCubeCL(
-                        f"unsupported where operand dtype ({types.get(operation.args[2])}, {types.get(operation.args[3])})"
+                        f"unsupported where operand dtype ({lhs_ty}, {rhs_ty})"
                     )
-                types[operation] = torch.promote_types(
-                    types[operation.args[2]], types[operation.args[3]]
-                )
+                else:
+                    types[operation] = torch.promote_types(lhs_ty, rhs_ty)
+            elif target == "identity":
+                src_ty = types.get(operation.args[1])
+                if src_ty not in allowed_fp8_values:
+                    raise UnsupportedCubeCL(
+                        f"unsupported identity operand (identity over {src_ty})"
+                    )
+                types[operation] = src_ty
             elif target not in ("store", "store_reduction", "check_bounds"):
                 allowed, result, reason = OP_RULES.get(target, ARITHMETIC)
                 operands = [types.get(a) for a in operation.args[1:]]
@@ -787,6 +813,25 @@ def pre_fusion(nodes):
     return nodes
 
 
+def _node_uses_fp8(node):
+    """Whether ``node`` touches an FP8 storage buffer or transient FP8 SSA op."""
+    if not isinstance(node, SchedulerNode):
+        return False
+    for dep in node.read_writes.reads | node.read_writes.writes:
+        if (
+            hasattr(dep, "name")
+            and not V.graph.is_unspec_arg(dep.name)
+            and V.graph.get_dtype(dep.name) in FP8
+        ):
+            return True
+    for block in (node._body.root_block, *node._body.subblocks.values()):
+        for op in block.graph.nodes:
+            if op.op == "call_method" and op.target in FP8_CONVERTIBLE:
+                if any(arg in FP8 for arg in (*op.args[2:], *op.kwargs.values())):
+                    return True
+    return False
+
+
 def fusion_allowed(a, b):
     nodes = [*a.get_nodes(), *b.get_nodes()]
     # Keep RNG generation separate until effect-aware duplicate replay is proved.
@@ -819,6 +864,8 @@ def fusion_allowed(a, b):
             ),
             None,
         )
+        if reason is None and any(_node_uses_fp8(n) for n in nodes):
+            reason = "transient FP8 values unsupported in reduction kernels"
     if any(not isinstance(n, SchedulerNode) for n in nodes):
         reason = "extern fusion unsupported"
     writes = {d.name for n in nodes for d in n.read_writes.writes if hasattr(d, "name")}

@@ -1,7 +1,7 @@
 //! The frozen scalar pointwise kernel (256 units, one element each) for
 //! schema 2, and for schema 4 through `effects`.
 use crate::ir::{constant, elem};
-use crate::semantic::{Emitter, Validator, dtype, emit, validate_description, validate_ops};
+use crate::semantic::{Emitter, Validator, dtype, emit, validate_description, validate_ops_no_fp8};
 use cubecl_core::{
     compute::KernelBuilder,
     ir::{
@@ -20,7 +20,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 type Error = Box<dyn std::error::Error>;
 pub fn build(d: &Value) -> Result<cubecl_runtime::kernel::KernelDefinition, Error> {
-    build_with(d, 2, validate_ops, emit)
+    build_with(d, 2, validate_ops_no_fp8, emit)
 }
 
 pub(crate) fn build_with(

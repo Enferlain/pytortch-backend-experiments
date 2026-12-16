@@ -205,6 +205,7 @@ BITS = {
     torch.float16: torch.int16,
     torch.bfloat16: torch.int16,
 }
+_FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
 
 
 def references(node):
@@ -301,8 +302,12 @@ def _max_finite_diff(actual, expected, *, double=True):
     any_finite = False
     largest = 0.0
     magnitude = 0.0
-    zero = actual.new_zeros(())
+    is_fp8 = actual.dtype in _FP8_DTYPES
+    zero = actual.new_zeros((), dtype=torch.float32) if is_fp8 else actual.new_zeros(())
     for a, e in _iter_chunks(actual, expected):
+        if is_fp8:
+            a = a.float()
+            e = e.float()
         finite = torch.isfinite(a) & torch.isfinite(e)
         if not finite.any():
             continue
@@ -323,6 +328,12 @@ def compare(actual, expected, semantic, plan=None):
     if not dtype.is_floating_point:
         for a, e in _iter_chunks(actual, expected):
             assert torch.equal(a, e)
+        return
+    if dtype in _FP8_DTYPES:
+        for a, e in _iter_chunks(actual, expected):
+            a_u8 = (a if a.is_contiguous() else a.contiguous()).view(torch.uint8)
+            e_u8 = (e if e.is_contiguous() else e.contiguous()).view(torch.uint8)
+            assert torch.equal(a_u8, e_u8)
         return
     if exact_reduction(semantic) or welford_weight_output(semantic):
         # Max/min and Welford weights (element counts) are order-independent:

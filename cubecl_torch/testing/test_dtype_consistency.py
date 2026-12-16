@@ -145,7 +145,7 @@ def test_python_internal_dtype_tables_are_coherent():
 
     # Legality vectorization and bridge subsets must lie within descriptor storage,
     # while preserving intentional policy differences (e.g. scalar-only bool,
-    # scalar/codegen-only float64, extern-only complex inputs).
+    # scalar/codegen-only float64, extern-only complex inputs, pointwise-only FP8).
     bridge_floats = set(legality.BRIDGE_FLOATS)
     assert bridge_floats <= descriptor_names
     assert all(dtypes.BY_NAME[name].kind == "float" for name in bridge_floats)
@@ -156,6 +156,24 @@ def test_python_internal_dtype_tables_are_coherent():
     assert "bool" not in legality.POINTWISE_VECTOR_DTYPES
     assert set(descriptor.SCALAR_DTYPES) <= set(dtypes.BY_NAME)
     assert set(admission.EXTERN_INPUT_DTYPES).isdisjoint(admission.STORAGE)
+
+    # FP8 policy separation: static dtype registration and pointwise storage
+    # admission must remain cleanly separated from FLOATS arithmetic/reductions.
+    fp8_torch = set(admission.FP8)
+    fp8_names = {dtypes.BY_TORCH[d].name for d in fp8_torch}
+    assert fp8_names == {"float8_e4m3fn", "float8_e5m2"}
+    assert fp8_torch.isdisjoint(admission.FLOATS)
+    assert fp8_torch.isdisjoint(admission.VALUES)
+    assert fp8_torch <= set(admission.STORAGE)
+    assert fp8_torch.isdisjoint(admission.REDUCTION_STORAGE)
+    assert set(admission.PATHS["reduction"].storage) == set(admission.REDUCTION_STORAGE)
+    assert admission.PATHS["reduction"].allow_fp8 is False
+    for path_name in ("pointwise", "indirect", "rng"):
+        assert fp8_torch <= set(admission.PATHS[path_name].storage)
+        assert admission.PATHS[path_name].allow_fp8 is True
+    assert fp8_names <= set(legality.POINTWISE_VECTOR_DTYPES)
+    assert fp8_names.isdisjoint(legality.BRIDGE_FLOATS)
+    assert fp8_names.isdisjoint(legality.REDUCTION_VECTOR_DTYPES)
 
 
 def test_runtime_dtypes_layer_independence():
@@ -200,3 +218,119 @@ def test_native_dtype_facts_is_cpu_only_without_bridge_or_cuda():
             f"native.dtype_facts CPU-only check failed:\n"
             f"stdout: {proc.stdout}\nstderr: {proc.stderr}"
         )
+
+
+def test_fp8_round_to_odd_constant_materialization_vs_exact_math_and_torch(tmp_path):
+    """Qualify round-to-odd JSON f64 -> FP8 constant materialization on CPU.
+
+    Verifies that the Rust descriptor constant path matches exact mathematical
+    RTNE rounding of f64 midpoints (avoiding double rounding through f32) and
+    agrees with PyTorch's CPU scalar contract on representable, boundary,
+    signed-zero, saturation/overflow, and infinity literals, without
+    initializing CUDA.
+    """
+    import json
+    import re
+    import struct
+    from fractions import Fraction
+
+    import torch
+
+    from cubecl_torch.compiler import build
+
+    # Midpoint between e4m3fn 1.0 (0x38, even) and 1.125 (0x39, odd) is 1.0625.
+    # 1.0625 + 2^-40 is strictly above the midpoint (exact RTNE -> 1.125 = 0x39),
+    # whereas naive f64->f32 rounds down to 1.0625f32 and double-rounds to 1.0 (0x38).
+    just_above = 1.0625 + 2.0**-40
+    assert struct.unpack(">f", struct.pack(">f", just_above))[0] == 1.0625
+    assert Fraction(just_above) > Fraction(17, 16)
+
+    def _emitted_fp8_const(idx: int, dtype_name: str, literal) -> str:
+        semantic = {
+            "schema": 4,
+            "index_dtype": "int64",
+            "effects": {"rng": None, "mutation": False},
+            "buffers": [
+                {
+                    "access": "write",
+                    "dtype": dtype_name,
+                    "offset": {"op": "constant", "value": 0},
+                    "size": [{"op": "constant", "value": 4}],
+                    "stride": [{"op": "constant", "value": 1}],
+                }
+            ],
+            "numel": {"op": "constant", "value": 4},
+            "scalars": [],
+            "ops": [
+                {
+                    "id": "c",
+                    "op": "constant",
+                    "args": [],
+                    "dtype": dtype_name,
+                    "semantic_dtype": dtype_name,
+                    "value": literal,
+                },
+                {
+                    "op": "store",
+                    "args": ["c"],
+                    "buffer": 0,
+                    "dtype": dtype_name,
+                    "semantic_dtype": dtype_name,
+                    "index": {"op": "linear"},
+                },
+            ],
+        }
+        plan = {
+            "version": 2,
+            "strategy": "scalar_pointwise_baseline",
+            "workgroup": [256, 1, 1],
+            "vector_width": 1,
+            "elements_per_unit": 1,
+            "outputs_per_workgroup": 1,
+            "plane_width": 0,
+        }
+        packet, _ = descriptor.packet(semantic, plan)
+        case_dir = tmp_path / f"case_{idx}"
+        case_dir.mkdir()
+        desc_path = case_dir / "descriptor.json"
+        desc_path.write_text(json.dumps(packet, sort_keys=True))
+        proc = subprocess.run(
+            [str(build.compiler_path()), str(case_dir), "cpp", str(desc_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"compiler failed: {proc.stderr}"
+        return (case_dir / "kernel.cu").read_text()
+
+    # Check exact raw byte emitted in generated CUDA for key FP8 literals.
+    cases = [
+        (
+            "float8_e4m3fn",
+            just_above,
+            0x39,
+            None,
+        ),  # exact RTNE (avoids double rounding)
+        ("float8_e4m3fn", 1.0625, 0x38, torch.float8_e4m3fn),
+        ("float8_e4m3fn", -0.0, 0x80, torch.float8_e4m3fn),
+        ("float8_e4m3fn", 500.0, 0x7E, torch.float8_e4m3fn),
+        ("float8_e4m3fn", "-nan", 0xFF, None),
+        ("float8_e4m3fn", "nan", 0x7F, None),
+        ("float8_e5m2", -0.0, 0x80, torch.float8_e5m2),
+        ("float8_e5m2", 61440.0, 0x7C, torch.float8_e5m2),
+        ("float8_e5m2", "-inf", 0xFC, torch.float8_e5m2),
+        ("float8_e5m2", "inf", 0x7C, torch.float8_e5m2),
+        ("float8_e5m2", "-nan", 0xFE, None),
+        ("float8_e5m2", "nan", 0x7E, None),
+    ]
+    for idx, (dtype_name, literal, expected_byte, torch_dtype) in enumerate(cases):
+        cuda = _emitted_fp8_const(idx, dtype_name, literal)
+        assert re.search(rf"=\s*{expected_byte}\s*;", cuda), (
+            f"{dtype_name} literal {literal!r}: expected raw byte {expected_byte} in:\n{cuda}"
+        )
+        if torch_dtype is not None:
+            val = float(literal) if isinstance(literal, str) else literal
+            pt_byte = torch.tensor(val, dtype=torch_dtype).view(torch.uint8).item()
+            assert pt_byte == expected_byte, (
+                f"{dtype_name} literal {literal!r}: PyTorch={pt_byte:#x} vs expected={expected_byte:#x}"
+            )

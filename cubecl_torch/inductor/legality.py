@@ -61,7 +61,15 @@ POINTWISE_VECTOR_DTYPES = (
     *BRIDGE_FLOATS,
     *(
         dtypes.BY_NAME[name].name
-        for name in ("int8", "int16", "int32", "int64", "uint8")
+        for name in (
+            "float8_e4m3fn",
+            "float8_e5m2",
+            "int8",
+            "int16",
+            "int32",
+            "int64",
+            "uint8",
+        )
     ),
 )
 ATOMIC_HOLD_OUT_REASON = (

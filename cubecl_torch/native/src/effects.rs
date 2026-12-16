@@ -1,5 +1,5 @@
 //! Stage4 stateful/data-dependent semantics. Existing scalar physical builder is reused.
-use crate::ir::{constant, constant_value, elem};
+use crate::ir::{constant, elem, fp8_format, validate_constant};
 use crate::{pointwise, semantic};
 use cubecl_core::ir::{
     ConstantValue, ElemType, Scope, UIntKind,
@@ -179,10 +179,15 @@ fn validate_region(
                 depth + 1,
             )?;
             let ty = op["dtype"].as_str().ok_or("mask dtype")?;
+            let sem_ty = op["semantic_dtype"].as_str().ok_or("mask semantic dtype")?;
             elem(ty)?;
-            if ty == "float64" {
+            elem(sem_ty)?;
+            if ty == "float64" || sem_ty == "float64" {
                 // float64 exists only as a scalar_value read before its cast.
                 return Err("mask result dtype float64".into());
+            }
+            if (fp8_format(ty).is_some() || fp8_format(sem_ty).is_some()) && ty != sem_ty {
+                return Err("mask fp8 semantic dtype mismatch".into());
             }
             if inner
                 .get(op["result"].as_str().ok_or("mask result")?)
@@ -191,7 +196,7 @@ fn validate_region(
             {
                 return Err("mask result type".into());
             }
-            constant_value(&op["other"], ty).map_err(|e| format!("mask fill: {e}"))?;
+            validate_constant(&op["other"], ty).map_err(|e| format!("mask fill: {e}"))?;
             let id = op["id"].as_str().ok_or("mask SSA")?;
             if values.insert(id.into(), ty.into()).is_some() {
                 return Err("duplicate SSA".into());
@@ -218,7 +223,14 @@ fn validate_region(
                 return Err("duplicate RNG SSA".into());
             }
         } else {
-            semantic::validate_ops(std::slice::from_ref(op), buffers, scalars, values, depth)?;
+            semantic::validate_ops(
+                std::slice::from_ref(op),
+                buffers,
+                scalars,
+                values,
+                depth,
+                true,
+            )?;
         }
     }
     Ok(())

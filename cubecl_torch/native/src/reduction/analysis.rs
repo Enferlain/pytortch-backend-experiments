@@ -298,6 +298,7 @@ pub(crate) fn validate_description(d: &Value) -> Result<(), Error> {
             &extended_defs,
             &mut types,
             0,
+            false,
         )?;
     }
     let reduced_ids: HashSet<_> = ops
@@ -402,5 +403,51 @@ mod tests {
             component(json!(["tmp2", "tmp2"]), 0),
             "reduction component requires one reduction operand"
         );
+    }
+
+    #[test]
+    fn reduction_rejects_fp8_buffers_and_transient_fp8_values() {
+        // FP8 storage buffer rejected.
+        let mut fp8_buf = sum_descriptor();
+        fp8_buf["buffers"][0]["dtype"] = json!("float8_e4m3fn");
+        assert!(validate_description(&fp8_buf).is_err());
+
+        // Top-level transient FP8 SSA value (f32 -> e4m3fn -> f32) with non-FP8 buffers rejected.
+        let mut transient = sum_descriptor();
+        let ops = transient["ops"].as_array_mut().unwrap();
+        ops.insert(
+            2,
+            json!({"op": "cast", "id": "fp8_tmp", "args": ["tmp1"], "dtype": "float8_e4m3fn",
+                   "semantic_dtype": "float8_e4m3fn", "overflow": "saturate_finite"}),
+        );
+        ops.insert(
+            3,
+            json!({"op": "cast", "id": "fp8_back", "args": ["fp8_tmp"], "dtype": "float32",
+                   "semantic_dtype": "float32"}),
+        );
+        ops[4]["args"] = json!(["fp8_back"]);
+        assert!(validate_description(&transient).is_err());
+
+        // Nested transient FP8 SSA value inside a masked body rejected.
+        let mut masked_transient = sum_descriptor();
+        let ops = masked_transient["ops"].as_array_mut().unwrap();
+        ops.insert(
+            2,
+            json!({"op": "constant", "id": "pred", "args": [], "dtype": "bool",
+                   "semantic_dtype": "bool", "value": true}),
+        );
+        ops.insert(
+            3,
+            json!({"op": "masked", "id": "masked_out", "args": ["pred"], "dtype": "float32",
+            "semantic_dtype": "float32", "other": 0.0, "result": "inner_f32",
+            "body": [
+                {"op": "cast", "id": "inner_fp8", "args": ["tmp1"], "dtype": "float8_e5m2",
+                 "semantic_dtype": "float8_e5m2", "overflow": "overflow_to_inf"},
+                {"op": "cast", "id": "inner_f32", "args": ["inner_fp8"], "dtype": "float32",
+                 "semantic_dtype": "float32"},
+            ]}),
+        );
+        ops[4]["args"] = json!(["masked_out"]);
+        assert!(validate_description(&masked_transient).is_err());
     }
 }

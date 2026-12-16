@@ -34,6 +34,7 @@ from cubecl_torch.inductor.admission import (
     ALIASES,
     ARITHMETIC,
     FLOATS,
+    FP8,
     INTEGERS,
     OP_RULES,
     STORAGE,
@@ -46,8 +47,13 @@ from cubecl_torch.inductor.diagnostics import TraceLog
 from cubecl_torch.runtime import dtypes
 
 TRACE = TraceLog()
+# Default PyTorch-matching overflow policies for FP8 target conversions.
+FP8_OVERFLOW_POLICY = {
+    torch.float8_e4m3fn: "saturate_finite",
+    torch.float8_e5m2: "overflow_to_inf",
+}
 # float64 names runtime scalar values only; it is never storage or arithmetic.
-DTYPES = {d: dtypes.BY_TORCH[d].name for d in (*FLOATS, *INTEGERS, torch.float64)}
+DTYPES = {d: dtypes.BY_TORCH[d].name for d in (*FLOATS, *FP8, *INTEGERS, torch.float64)}
 
 
 class CubeCLValue(CSEVariable):
@@ -60,12 +66,14 @@ class CubeCLValue(CSEVariable):
         self.semantic_dtype = dtype
 
 
-def json_float(value):
+def json_float(value, *, preserve_nan_sign=False):
     """A float literal for the descriptor: non-finite values as strings."""
     value = float(value)
     if math.isfinite(value):
         return value
-    return "nan" if math.isnan(value) else ("inf" if value > 0 else "-inf")
+    if math.isnan(value):
+        return "-nan" if preserve_nan_sign and math.copysign(1.0, value) < 0 else "nan"
+    return "inf" if value > 0 else "-inf"
 
 
 def fill(other, dtype):
@@ -76,6 +84,8 @@ def fill(other, dtype):
         if isinstance(other, float) and not other.is_integer():
             raise UnsupportedCubeCL(f"masked fill {other} is not a {dtype} value")
         return int(other)
+    if dtype in FP8:
+        return json_float(other, preserve_nan_sign=True)
     return json_float(other) if isinstance(other, float) else other
 
 
@@ -186,10 +196,13 @@ class CubeCLOps(DefaultHandler):
     def to_dtype_bitcast(x, dtype, src_dtype):
         # As Triton: round a float16/bfloat16 value held in float32 compute to
         # its source dtype first, reinterpret, then compute in float32 again.
+        # FP8 values stay in their 1-byte representation directly (zero casts).
         # Never to or from bool: a reinterpreted byte need not be 0 or 1.
+        allowed = (*VALUES, *FP8)
         if (
             dtype.itemsize != src_dtype.itemsize
-            or dtype not in VALUES
+            or dtype not in allowed
+            or src_dtype not in allowed
             or torch.bool in (dtype, src_dtype)
         ):
             raise UnsupportedCubeCL(f"to_dtype_bitcast {src_dtype} to {dtype}")
@@ -412,7 +425,7 @@ class CubeCLOps(DefaultHandler):
 
     @staticmethod
     def constant(value, dtype):
-        if dtype not in VALUES:
+        if dtype not in (*VALUES, *FP8):
             raise UnsupportedCubeCL(f"constant dtype {dtype}")
         if dtype == torch.bool:
             value = bool(value)
@@ -424,7 +437,7 @@ class CubeCLOps(DefaultHandler):
             if not isinstance(value, int) or not low <= value < high:
                 raise UnsupportedCubeCL(f"{dtype} constant out of range")
         else:
-            value = json_float(value)
+            value = json_float(value, preserve_nan_sign=(dtype in FP8))
         # A scalar literal is not a load from low-precision tensor storage.
         # ATen CUDA's opmath scalar functors retain it in compute precision.
         # Explicit materialization/cast/store barriers still round tensor values.
@@ -434,17 +447,22 @@ class CubeCLOps(DefaultHandler):
 
     @staticmethod
     def to_dtype(x, dtype, src_dtype=None, use_compute_types=True):
-        if dtype not in VALUES:
+        if dtype not in (*VALUES, *FP8):
             raise UnsupportedCubeCL(f"cast dtype {dtype}")
         if dtype == torch.bool:
             if x.dtype == torch.bool:
                 return x
+            if x.dtype in FP8:
+                # Decode FP8 to float32 before nonzero test so ±0.0 -> False and NaN -> True.
+                x = V.kernel.convert(x, torch.float32)
             # As Triton: a nonzero test, so NaN is True by definition.
             zero = CubeCLOps.constant(
                 0 if x.dtype in INTEGERS else 0.0, x.semantic_dtype
             )
             return V.kernel.operation("ne", x, zero)
-        if dtype == torch.uint8 and x.dtype in FLOATS:
+        if dtype == torch.uint8 and x.dtype in (*FLOATS, *FP8):
+            if x.dtype in FP8:
+                x = V.kernel.convert(x, torch.float32)
             # Through int64 as eager's cast (c10 static_cast_with_inter_type):
             # values wrap instead of saturating at 0 or 255. Triton goes
             # through int16, which saturates beyond +-32767.
@@ -570,7 +588,7 @@ class CubeCLKernel(SIMDKernel):
         )
 
     def create_cse_var(self, name, bounds, dtype=None, shape=None):
-        if dtype not in (*VALUES, torch.float64) or shape not in (None, ()):
+        if dtype not in (*VALUES, *FP8, torch.float64) or shape not in (None, ()):
             raise UnsupportedCubeCL(f"CSE dtype/shape {dtype}/{shape}")
         return CubeCLValue(name, bounds, dtype, ())
 
@@ -602,22 +620,54 @@ class CubeCLKernel(SIMDKernel):
         semantic = semantic or dtype
         if dtype == x.dtype and semantic == x.semantic_dtype:
             return x
+        if dtype in FP8:
+            # Never emit a same-format FP8 cast (forbidden at IR boundary).
+            if x.dtype == dtype:
+                return x
+            return self.emit(
+                "cast",
+                x,
+                dtype=dtype,
+                semantic=semantic,
+                overflow=FP8_OVERFLOW_POLICY[dtype],
+            )
         # Even same-compute-type semantic transitions have explicit typed records.
         return self.emit("cast", x, dtype=dtype, semantic=semantic)
 
     def operation(self, name, *args):
-        # A Python scalar operand takes the first typed operand's dtype.
-        typed = next((x for x in args if hasattr(x, "ssa")), None)
-        if typed is None:
-            raise UnsupportedCubeCL("operation requires a typed operand")
-        args = tuple(
-            x if hasattr(x, "ssa") else CubeCLOps.constant(x, typed.semantic_dtype)
-            for x in args
-        )
         if name == "where":
             mask, x, y = args
+            if not hasattr(mask, "ssa"):
+                mask = CubeCLOps.constant(mask, torch.bool)
             if mask.dtype != torch.bool:
                 raise UnsupportedCubeCL("where predicate must be bool")
+            typed_val = next((v for v in (x, y) if hasattr(v, "ssa")), None)
+            if typed_val is None:
+                raise UnsupportedCubeCL("where requires a typed value operand")
+            x = (
+                x
+                if hasattr(x, "ssa")
+                else CubeCLOps.constant(x, typed_val.semantic_dtype)
+            )
+            y = (
+                y
+                if hasattr(y, "ssa")
+                else CubeCLOps.constant(y, typed_val.semantic_dtype)
+            )
+            if x.semantic_dtype in FP8 or y.semantic_dtype in FP8:
+                if x.semantic_dtype != y.semantic_dtype:
+                    raise UnsupportedCubeCL(
+                        f"where over FP8 requires matching dtypes ({x.semantic_dtype}, {y.semantic_dtype})"
+                    )
+                fp8_dtype = x.semantic_dtype
+                return self.emit(
+                    name,
+                    mask,
+                    self.convert(x, fp8_dtype),
+                    self.convert(y, fp8_dtype),
+                    dtype=fp8_dtype,
+                    semantic=fp8_dtype,
+                )
             semantic = torch.promote_types(x.semantic_dtype, y.semantic_dtype)
             dtype = get_computation_dtype(semantic)
             return self.emit(
@@ -628,6 +678,14 @@ class CubeCLKernel(SIMDKernel):
                 dtype=dtype,
                 semantic=semantic,
             )
+        # A Python scalar operand takes the first typed operand's dtype.
+        typed = next((x for x in args if hasattr(x, "ssa")), None)
+        if typed is None:
+            raise UnsupportedCubeCL("operation requires a typed operand")
+        args = tuple(
+            x if hasattr(x, "ssa") else CubeCLOps.constant(x, typed.semantic_dtype)
+            for x in args
+        )
         allowed, result, reason = OP_RULES.get(name, ARITHMETIC)
         semantic = functools.reduce(
             torch.promote_types, (x.semantic_dtype for x in args)

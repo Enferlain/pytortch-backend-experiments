@@ -293,6 +293,8 @@ pub fn build(d: &Value) -> Result<cubecl_runtime::kernel::KernelDefinition, Erro
                     "float32"
                         | "float16"
                         | "bfloat16"
+                        | "float8_e4m3fn"
+                        | "float8_e5m2"
                         | "int8"
                         | "int16"
                         | "int32"
@@ -464,6 +466,83 @@ mod tests {
                 .err()
                 .expect("refused");
             assert_eq!(error.to_string(), why, "{strategy} {workgroup:?}");
+        }
+    }
+
+    #[test]
+    fn pointwise_vector_plans_admit_fp8_widths_2_4_8() {
+        for ty in ["float8_e4m3fn", "float8_e5m2"] {
+            let policy = if ty == "float8_e4m3fn" {
+                "saturate_finite"
+            } else {
+                "overflow_to_inf"
+            };
+            for width in [1u64, 2, 4, 8] {
+                let strategy = if width == 1 {
+                    "scalar_pointwise_baseline"
+                } else {
+                    "vector_pointwise"
+                };
+                let desc = json!({
+                    "schema": 5, "semantic_schema": 4, "index_dtype": "int64",
+                    "entrypoint": "cubecl5_fp8_vec_test",
+                    "physical_plan": {
+                        "version": 2, "strategy": strategy, "workgroup": [256, 1, 1],
+                        "vector_width": width, "elements_per_unit": 1,
+                        "outputs_per_workgroup": 1, "plane_width": 0
+                    },
+                    "effects": {"rng": null, "mutation": false},
+                    "buffers": [
+                        {"access": "read", "dtype": "float32", "offset": {"op": "constant", "value": 0},
+                         "size": [{"op": "scalar", "slot": 0}], "stride": [{"op": "constant", "value": 1}]},
+                        {"access": "write", "dtype": ty, "offset": {"op": "constant", "value": 0},
+                         "size": [{"op": "scalar", "slot": 0}], "stride": [{"op": "constant", "value": 1}]}
+                    ],
+                    "numel": {"op": "scalar", "slot": 0},
+                    "scalars": [{"dtype": "int64", "id": 0, "positive": true}],
+                    "ops": [
+                        {"op": "load", "id": "x", "args": [], "buffer": 0, "dtype": "float32",
+                         "semantic_dtype": "float32", "index": {"op": "linear"}},
+                        {"op": "cast", "id": "y", "args": ["x"], "dtype": ty,
+                         "semantic_dtype": ty, "overflow": policy},
+                        {"op": "store", "args": ["y"], "buffer": 1, "dtype": ty,
+                         "semantic_dtype": ty, "index": {"op": "linear"}}
+                    ]
+                });
+                let result = build(&desc);
+                if width == 8 {
+                    // float32 input at width 8 exceeds 16 bytes (32 > 16) and must be refused.
+                    assert!(result.is_err(), "{ty} f32->fp8 width 8 must exceed 16B");
+                } else {
+                    result.unwrap_or_else(|e| panic!("{ty} width {width}: {e}"));
+                }
+            }
+            // Pure fp8 -> fp8 copy admits width 8 (8 * 1B <= 16B).
+            let copy_w8 = json!({
+                "schema": 5, "semantic_schema": 4, "index_dtype": "int64",
+                "entrypoint": "cubecl5_fp8_copy8_test",
+                "physical_plan": {
+                    "version": 2, "strategy": "vector_pointwise", "workgroup": [256, 1, 1],
+                    "vector_width": 8, "elements_per_unit": 1,
+                    "outputs_per_workgroup": 1, "plane_width": 0
+                },
+                "effects": {"rng": null, "mutation": false},
+                "buffers": [
+                    {"access": "read", "dtype": ty, "offset": {"op": "constant", "value": 0},
+                     "size": [{"op": "scalar", "slot": 0}], "stride": [{"op": "constant", "value": 1}]},
+                    {"access": "write", "dtype": ty, "offset": {"op": "constant", "value": 0},
+                     "size": [{"op": "scalar", "slot": 0}], "stride": [{"op": "constant", "value": 1}]}
+                ],
+                "numel": {"op": "scalar", "slot": 0},
+                "scalars": [{"dtype": "int64", "id": 0, "positive": true}],
+                "ops": [
+                    {"op": "load", "id": "x", "args": [], "buffer": 0, "dtype": ty,
+                     "semantic_dtype": ty, "index": {"op": "linear"}},
+                    {"op": "store", "args": ["x"], "buffer": 1, "dtype": ty,
+                     "semantic_dtype": ty, "index": {"op": "linear"}}
+                ]
+            });
+            build(&copy_w8).unwrap_or_else(|e| panic!("{ty} copy width 8: {e}"));
         }
     }
 }

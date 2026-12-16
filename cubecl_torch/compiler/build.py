@@ -76,6 +76,8 @@ def identity(device=0):
         "cuda_fp16.hpp",
         "cuda_bf16.h",
         "cuda_bf16.hpp",
+        "cuda_fp8.h",
+        "cuda_fp8.hpp",
         "vector_types.h",
         "vector_functions.h",
     )

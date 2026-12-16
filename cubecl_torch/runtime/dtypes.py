@@ -40,6 +40,8 @@ SPECS: tuple[DtypeSpec, ...] = (
     DtypeSpec("float32", torch.float32, 4, "float", True, 32),
     DtypeSpec("float16", torch.float16, 2, "float", True, 16),
     DtypeSpec("bfloat16", torch.bfloat16, 2, "float", True, 16),
+    DtypeSpec("float8_e4m3fn", torch.float8_e4m3fn, 1, "float", True, 8),
+    DtypeSpec("float8_e5m2", torch.float8_e5m2, 1, "float", True, 8),
     DtypeSpec("float64", torch.float64, 8, "float", True, 64),
     DtypeSpec("bool", torch.bool, 1, "bool", False, 1),
     DtypeSpec("int8", torch.int8, 1, "int", True, 8),

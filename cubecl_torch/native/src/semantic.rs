@@ -1,7 +1,7 @@
 //! The semantic op layer shared by every descriptor schema: index
 //! expressions, op validation and scalar replay into IR. Physical choices
 //! remain a separate, checked plan.
-use crate::ir::{constant, constant_value, elem, integer};
+use crate::ir::{constant, elem, fp8_format, integer, validate_constant};
 use cubecl_core::ir::{
     ElemType, OpInserter, Scope, UIntKind,
     dialect::{
@@ -10,12 +10,12 @@ use cubecl_core::ir::{
         },
         branch::IfOp,
         cmp::*,
-        general::{BoolNotOp, BufferLenOp, CastOp, ReinterpretCastOp, SelectOp},
+        general::{BoolNotOp, BufferLenOp, CastOp, FpCastOp, ReinterpretCastOp, SelectOp},
         math::*,
         memory::{IndexOp, LoadOp, StoreOp},
     },
     pliron::{r#type::Typed, value::Value as IrValue},
-    types::scalar::IndexType,
+    types::{FloatOverflowPolicy, Fp8Format, scalar::IndexType},
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -152,6 +152,7 @@ fn size(ty: &str) -> Result<u32, Error> {
     Ok(match (ty, integer(ty)) {
         ("float32", _) => 4,
         ("float16" | "bfloat16", _) => 2,
+        ("float8_e4m3fn" | "float8_e5m2", _) => 1,
         (_, Some((_, width))) => width / 8,
         _ => return Err(format!("no size for {ty}").into()),
     })
@@ -235,12 +236,23 @@ const VALUE_OPS: &[(&str, usize, &[&str], Option<&str>)] = &[
     ("gt", 2, ANY, Some("bool")),
     ("ge", 2, ANY, Some("bool")),
 ];
+pub(crate) fn validate_ops_no_fp8(
+    ops: &[Value],
+    buffers: &[Value],
+    scalars: &[Value],
+    values: &mut HashMap<String, String>,
+    depth: usize,
+) -> Result<(), Error> {
+    validate_ops(ops, buffers, scalars, values, depth, false)
+}
+
 pub(crate) fn validate_ops(
     ops: &[Value],
     buffers: &[Value],
     scalars: &[Value],
     values: &mut HashMap<String, String>,
     depth: usize,
+    allow_fp8: bool,
 ) -> Result<(), Error> {
     if depth > 8 || ops.len() > 4096 {
         return Err("descriptor region limit".into());
@@ -251,6 +263,7 @@ pub(crate) fn validate_ops(
         let scalar_value = op["op"] == "scalar_value";
         let value = |t: &str| {
             matches!(t, "float32" | "float16" | "bfloat16")
+                || (allow_fp8 && fp8_format(t).is_some())
                 || integer(t).is_some()
                 || scalar_value && t == "float64"
         };
@@ -299,7 +312,7 @@ pub(crate) fn validate_ops(
                 }
             }
             "constant" => {
-                constant_value(&op["value"], ty)?;
+                validate_constant(&op["value"], ty)?;
             }
             "index" => {
                 if ty != "int64" {
@@ -318,6 +331,7 @@ pub(crate) fn validate_ops(
                     scalars,
                     &mut inner,
                     depth + 1,
+                    allow_fp8,
                 )?;
                 if inner
                     .get(op["result"].as_str().ok_or("region result")?)
@@ -326,7 +340,7 @@ pub(crate) fn validate_ops(
                 {
                     return Err("region result type".into());
                 }
-                constant_value(&op["other"], ty).map_err(|e| format!("masked fill: {e}"))?;
+                validate_constant(&op["other"], ty).map_err(|e| format!("masked fill: {e}"))?;
             }
             "where" => {
                 if types[0] != "bool" || types[1] != ty || types[2] != ty {
@@ -354,6 +368,26 @@ pub(crate) fn validate_ops(
             "cast" => {
                 if types[0] == "float64" && !matches!(ty, "float32" | "float16" | "bfloat16") {
                     return Err("float64 scalar values cast only to floating compute".into());
+                }
+                if let Some(dst_fp8) = fp8_format(ty) {
+                    if types[0] == ty {
+                        return Err(
+                            "same-format fp8 cast is forbidden; use identity or copy".into()
+                        );
+                    }
+                    let valid_policy = matches!(
+                        (dst_fp8, op.get("overflow").and_then(Value::as_str)),
+                        (Fp8Format::E4M3, Some("saturate_finite"))
+                            | (Fp8Format::E5M2, Some("saturate_finite" | "overflow_to_inf"))
+                    );
+                    if !valid_policy {
+                        return Err(format!(
+                            "cast to {ty} requires valid explicit overflow policy"
+                        )
+                        .into());
+                    }
+                } else if op.get("overflow").is_some() {
+                    return Err("cast overflow policy is only valid for fp8 target dtypes".into());
                 }
             }
             _ => {
@@ -666,11 +700,36 @@ pub(crate) fn emit_with(
                 elem(ty)?.to_type(s.ctx()),
                 args[0],
             )),
-            "cast" => s.register_with_result(&CastOp::new(
-                s.ctx_mut(),
-                elem(ty)?.to_type(s.ctx()),
-                args[0],
-            )),
+            "cast" => {
+                let dst_ty = elem(ty)?.to_type(s.ctx());
+                if let Some(dst_fp8) = fp8_format(ty) {
+                    let policy = match (dst_fp8, op["overflow"].as_str()) {
+                        (Fp8Format::E4M3, Some("saturate_finite")) => {
+                            FloatOverflowPolicy::SaturateFinite
+                        }
+                        (Fp8Format::E5M2, Some("saturate_finite")) => {
+                            FloatOverflowPolicy::SaturateFinite
+                        }
+                        (Fp8Format::E5M2, Some("overflow_to_inf")) => {
+                            FloatOverflowPolicy::OverflowToInf
+                        }
+                        _ => return Err("invalid fp8 cast overflow policy".into()),
+                    };
+                    s.register_with_result(&FpCastOp::new(s.ctx_mut(), dst_ty, args[0], policy))
+                } else if matches!(
+                    Fp8Format::of_type(s.ctx(), args[0].get_type(s.ctx())),
+                    Some(Fp8Format::E4M3 | Fp8Format::E5M2)
+                ) {
+                    s.register_with_result(&FpCastOp::new(
+                        s.ctx_mut(),
+                        dst_ty,
+                        args[0],
+                        FloatOverflowPolicy::DecodePreserve,
+                    ))
+                } else {
+                    s.register_with_result(&CastOp::new(s.ctx_mut(), dst_ty, args[0]))
+                }
+            }
             "load" | "store" => {
                 let idx = index(s, &op["index"], linear, scalars)?;
                 let idx = s.register_with_result(&CastOp::new(
@@ -883,7 +942,17 @@ pub(crate) fn validate_description(
     check_index(&d["numel"], scalar_defs, false)?;
     for b in buffers {
         if !(matches!(dtype(b)?, "float32" | "float16" | "bfloat16" | "bool")
-            || schema == 4 && matches!(dtype(b)?, "int8" | "int16" | "int32" | "int64" | "uint8"))
+            || schema == 4
+                && matches!(
+                    dtype(b)?,
+                    "int8"
+                        | "int16"
+                        | "int32"
+                        | "int64"
+                        | "uint8"
+                        | "float8_e4m3fn"
+                        | "float8_e5m2"
+                ))
         {
             return Err("storage dtype".into());
         }
@@ -908,7 +977,25 @@ mod tests {
     use serde_json::json;
 
     fn check(ops: Value) -> Result<(), Error> {
-        validate_ops(ops.as_array().unwrap(), &[], &[], &mut HashMap::new(), 0)
+        validate_ops(
+            ops.as_array().unwrap(),
+            &[],
+            &[],
+            &mut HashMap::new(),
+            0,
+            true,
+        )
+    }
+
+    fn check_no_fp8(ops: Value) -> Result<(), Error> {
+        validate_ops(
+            ops.as_array().unwrap(),
+            &[],
+            &[],
+            &mut HashMap::new(),
+            0,
+            false,
+        )
     }
 
     fn constant_op(id: &str, ty: &str, value: Value) -> Value {
@@ -1182,5 +1269,122 @@ mod tests {
             .to_string();
             assert_eq!(bad_arity, "operation arity");
         }
+    }
+
+    #[test]
+    fn fp8_cast_overflow_bitcast_and_allow_fp8_rules() {
+        // Valid FP8 casts and overflow policies.
+        check(json!([
+            constant_op("x", "float32", json!(1.5)),
+            {"id": "a", "op": "cast", "args": ["x"], "dtype": "float8_e4m3fn",
+             "semantic_dtype": "float8_e4m3fn", "overflow": "saturate_finite"},
+            {"id": "b", "op": "cast", "args": ["x"], "dtype": "float8_e5m2",
+             "semantic_dtype": "float8_e5m2", "overflow": "saturate_finite"},
+            {"id": "c", "op": "cast", "args": ["x"], "dtype": "float8_e5m2",
+             "semantic_dtype": "float8_e5m2", "overflow": "overflow_to_inf"},
+            {"id": "d", "op": "cast", "args": ["a"], "dtype": "float32", "semantic_dtype": "float32"},
+            {"id": "e", "op": "cast", "args": ["a"], "dtype": "float8_e5m2",
+             "semantic_dtype": "float8_e5m2", "overflow": "overflow_to_inf"},
+            {"id": "f", "op": "bitcast", "args": ["a"], "dtype": "uint8", "semantic_dtype": "uint8"},
+            {"id": "g", "op": "bitcast", "args": ["f"], "dtype": "float8_e5m2",
+             "semantic_dtype": "float8_e5m2"},
+            {"id": "h", "op": "bitcast", "args": ["g"], "dtype": "int8", "semantic_dtype": "int8"},
+        ]))
+        .unwrap();
+
+        // Invalid overflow policies (missing, null, wrong policy for e4m3, present on non-fp8).
+        for bad in [
+            json!([
+                constant_op("x", "float32", json!(1.5)),
+                {"id": "a", "op": "cast", "args": ["x"], "dtype": "float8_e4m3fn",
+                 "semantic_dtype": "float8_e4m3fn"},
+            ]),
+            json!([
+                constant_op("x", "float32", json!(1.5)),
+                {"id": "a", "op": "cast", "args": ["x"], "dtype": "float8_e4m3fn",
+                 "semantic_dtype": "float8_e4m3fn", "overflow": "overflow_to_inf"},
+            ]),
+            json!([
+                constant_op("x", "float32", json!(1.5)),
+                {"id": "a", "op": "cast", "args": ["x"], "dtype": "float8_e5m2",
+                 "semantic_dtype": "float8_e5m2", "overflow": null},
+            ]),
+            json!([
+                constant_op("x", "float8_e4m3fn", json!(1.5)),
+                {"id": "a", "op": "cast", "args": ["x"], "dtype": "float32",
+                 "semantic_dtype": "float32", "overflow": "saturate_finite"},
+            ]),
+            json!([
+                constant_op("x", "float32", json!(1.5)),
+                {"id": "a", "op": "cast", "args": ["x"], "dtype": "float16",
+                 "semantic_dtype": "float16", "overflow": null},
+            ]),
+            // Same-format FP8 cast rejected.
+            json!([
+                constant_op("x", "float8_e4m3fn", json!(1.5)),
+                {"id": "a", "op": "cast", "args": ["x"], "dtype": "float8_e4m3fn",
+                 "semantic_dtype": "float8_e4m3fn", "overflow": "saturate_finite"},
+            ]),
+            // FP8 bitcast to bool or wrong size rejected.
+            json!([
+                constant_op("x", "float8_e4m3fn", json!(1.5)),
+                {"id": "a", "op": "bitcast", "args": ["x"], "dtype": "bool", "semantic_dtype": "bool"},
+            ]),
+            json!([
+                constant_op("x", "float8_e4m3fn", json!(1.5)),
+                {"id": "a", "op": "bitcast", "args": ["x"], "dtype": "int16", "semantic_dtype": "int16"},
+            ]),
+            // FP8 arithmetic rejected.
+            json!([
+                constant_op("x", "float8_e4m3fn", json!(1.5)),
+                {"id": "a", "op": "add", "args": ["x", "x"], "dtype": "float8_e4m3fn",
+                 "semantic_dtype": "float8_e4m3fn"},
+            ]),
+        ] {
+            assert!(check(bad.clone()).is_err(), "expected rejection: {bad}");
+        }
+
+        // float64 scalar_value -> fp8 rejected.
+        let scalars = vec![json!({"dtype": "float64", "id": 0, "positive": false})];
+        let f64_to_fp8 = json!([
+            {"id": "s", "op": "scalar_value", "args": [], "slot": 0,
+             "dtype": "float64", "semantic_dtype": "float64"},
+            {"id": "c", "op": "cast", "args": ["s"], "dtype": "float8_e4m3fn",
+             "semantic_dtype": "float8_e4m3fn", "overflow": "saturate_finite"},
+        ]);
+        assert!(
+            validate_ops(
+                f64_to_fp8.as_array().unwrap(),
+                &[],
+                &scalars,
+                &mut HashMap::new(),
+                0,
+                true,
+            )
+            .is_err()
+        );
+
+        // allow_fp8 = false rejects FP8 both at top level and recursively inside masked.
+        let transient_fp8 = json!([
+            constant_op("x", "float32", json!(1.5)),
+            {"id": "a", "op": "cast", "args": ["x"], "dtype": "float8_e4m3fn",
+             "semantic_dtype": "float8_e4m3fn", "overflow": "saturate_finite"},
+            {"id": "b", "op": "cast", "args": ["a"], "dtype": "float32", "semantic_dtype": "float32"},
+        ]);
+        check(transient_fp8.clone()).unwrap();
+        assert!(check_no_fp8(transient_fp8).is_err());
+
+        let masked_transient_fp8 = json!([
+            constant_op("m", "bool", json!(true)),
+            constant_op("x", "float32", json!(1.5)),
+            {"id": "r", "op": "masked", "args": ["m"], "dtype": "float32", "semantic_dtype": "float32",
+             "other": 0.0, "result": "b", "body": [
+                {"id": "a", "op": "cast", "args": ["x"], "dtype": "float8_e5m2",
+                 "semantic_dtype": "float8_e5m2", "overflow": "overflow_to_inf"},
+                {"id": "b", "op": "cast", "args": ["a"], "dtype": "float32", "semantic_dtype": "float32"},
+             ]},
+        ]);
+        check(masked_transient_fp8.clone()).unwrap();
+        assert!(check_no_fp8(masked_transient_fp8).is_err());
     }
 }

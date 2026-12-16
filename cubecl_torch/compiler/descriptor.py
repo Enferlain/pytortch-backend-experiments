@@ -23,6 +23,8 @@ DTYPES = tuple(
         "float32",
         "float16",
         "bfloat16",
+        "float8_e4m3fn",
+        "float8_e5m2",
         "bool",
         "int8",
         "int16",

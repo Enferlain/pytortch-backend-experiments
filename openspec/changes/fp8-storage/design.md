@@ -98,9 +98,8 @@ Current state in the pinned tree (`sources/cubecl @ 831ada82c`, `sources/cubek @
   - Add `"float8_e4m3fn"` and `"float8_e5m2"` to `POINTWISE_VECTOR_DTYPES` and `plan.rs` pointwise vector storage allowlist (1-byte element size → widths `2, 4, 8`, alignment `2, 4, 8` bytes bound into `TensorParam.alignment` and enforced pre-enqueue by `LoadedKernel._validate_core()`).
   - Add `"float8_e4m3fn"` and `"float8_e5m2"` to `descriptor.DTYPES`, `artifact.DTYPES`, `launch._STORAGE_DTYPE_NAMES`, and `codegen.DTYPES`.
 - **Autotuner comparison (`inductor/tuning.py`):**
-  - Add `torch.float8_e4m3fn: torch.uint8` and `torch.float8_e5m2: torch.uint8` to `BITS`.
-  - In `compare()`, handle `dtype in (torch.float8_e4m3fn, torch.float8_e5m2)` via chunked `.contiguous().view(torch.uint8)` exact bit equality.
-  - In `_max_finite_diff` (used by `exclusion()`), allocate `zero` as `torch.float32` when `actual.dtype in FP8` and cast chunks per-iteration to `.float()`.
+  - Track `_FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)` and in `compare()` handle `dtype in _FP8_DTYPES` immediately after `not dtype.is_floating_point` via chunked `.contiguous().view(torch.uint8)` exact bit equality.
+  - In `_max_finite_diff` (used by `exclusion()`), allocate `zero` as `torch.float32` when `actual.dtype in _FP8_DTYPES` and cast chunks per-iteration to `.float()`.
 
 ### Decision 4: Reconciled Oracle Policy, `ddu` NaN-Sign Boundaries, Independent 16-Bit Oracle, and Timing Policy (F01, F03, F06, F08, F10)
 
