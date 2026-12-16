@@ -93,8 +93,8 @@ Auditing all 13 dtype touchpoints across Python, the Rust descriptor compiler, a
 
 - **PyTorch eager CUDA (probed on RTX 3080, `cuda:1`):**
   - `float8_e4m3fn`: saturates `500.0 -> 448.0` and `±inf -> ±448.0`, `NaN -> NaN`.
-  - `float8_e5m2`: saturates finite overflow `60000.0 -> 57344.0`, **preserves `+inf -> +inf` (`0x7c`) and `-inf -> -inf` (`0xfc`)**, `NaN -> NaN`.
-- **CubeCL software FP8 codec (`cubecl-core/src/post_processing/minifloat.rs:182-241`, used by `LowerMinifloatCastPass` on HIP/Metal):** explicitly saturates *both* finite overflows and `±inf` to `±max_value` (`±57344.0` even for `E5M2`).
+  - `float8_e5m2`: overflows finite values `>= 61440.0` (including exact tie `61440.0`) **and** `±inf` to `±inf` (`0x7c`/`0xfc`, IEEE non-saturating `__NV_NOSAT`; `60000.0 -> 57344.0` is ordinary nearest rounding because `60000.0 < 61440.0`), `NaN -> NaN`.
+- **CubeCL software FP8 codec (`cubecl-core/src/post_processing/minifloat.rs:182-241`, used by `LowerMinifloatCastPass` on HIP/Metal):** explicitly saturates *both* finite overflows and `±inf` to `±max_value` (`±57344.0` even for `E5M2`). See [`docs/research/fp8-conversion-contracts.md`](research/fp8-conversion-contracts.md) and [`cubecl_torch/testing/results/research/fp8-probe-results.json`](../cubecl_torch/testing/results/research/fp8-probe-results.json) for complete verified truth tables and revised Option A design.
 - **CubeCL CUDA emitter (`cubecl-cpp/src/cuda/convert.rs:275-286`):** emits `__nv_cvt_*_to_fp8(..., __NV_SATFINITE, __NV_E4M3 / __NV_E5M2)` (using `cuda_fp8.h`, which carries its own software path below `sm_89`).
 - **Next step before changing `CastOp` (`uaj.3`):** run a dedicated conversion-contract comparison across eager CUDA, Inductor+Triton (note Inductor's `use_uint8_triton_storage_for_cuda_float8_e4m3fn` path), native `sm_89+` hardware, and CubeCL's CUDA/software lowerings covering finite overflow, `±inf`, `NaN`, underflow/subnormals, signed zero, bitcasts, and rounding modes.
 - **Wide-to-BF16 casts:** CubeCL already runs `LowerWideBf16CastPass` across CUDA/HIP/Metal to prevent double rounding from `f64`/`i64` to `bf16`.
