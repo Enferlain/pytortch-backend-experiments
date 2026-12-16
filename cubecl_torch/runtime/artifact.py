@@ -43,12 +43,19 @@ class TensorParam:
     offset: dict
     access: str = "read"
     write_indices: tuple = ()
+    alignment: int = 1
 
     def __post_init__(self):
         if self.dtype not in DTYPES or self.access not in ("read", "write"):
             raise ValueError(f"unsupported tensor parameter {self.dtype}/{self.access}")
         if len(self.size) != len(self.stride):
             raise ValueError("tensor parameter size and stride ranks differ")
+        if (
+            type(self.alignment) is not int
+            or self.alignment < 1
+            or (self.alignment & (self.alignment - 1)) != 0
+        ):
+            raise ValueError(f"unsupported tensor alignment {self.alignment!r}")
 
 
 @dataclass(frozen=True)
@@ -141,6 +148,7 @@ class KernelArtifact:
                         if not t.write_indices
                         else {"write_indices": list(t.write_indices)}
                     ),
+                    **({} if t.alignment == 1 else {"alignment": t.alignment}),
                 }
                 for t in self.tensors
             ],
@@ -188,6 +196,7 @@ class KernelArtifact:
                     t["offset"],
                     t["access"],
                     tuple(t.get("write_indices", ())),
+                    t.get("alignment", 1),
                 )
                 for t in c["tensors"]
             ),

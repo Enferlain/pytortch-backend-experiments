@@ -33,6 +33,49 @@ _I64 = struct.Struct("=q")
 ALIGN_CLASS = (16, 1, 2, 1, 4, 1, 2, 1, 8, 1, 2, 1, 4, 1, 2, 1)
 
 
+def reduction_coefficient(tree):
+    """Same static axis proof as Rust: only literal multipliers on the axis.
+
+    Runtime coefficients that happen to equal zero/one are deliberately excluded
+    until both compile-time lowering and runtime proof can express them. This
+    also decides scalar broadcast vs vector memory, including syntactic r*0.
+    """
+    op = tree["op"]
+    if op == "reduction":
+        return 1
+    if op in ("constant", "scalar", "linear"):
+        return 0
+    values = [reduction_coefficient(a) for a in tree.get("args", ())]
+    if any(v is None for v in values):
+        return None
+    if op == "add":
+        result = 0
+        for value in values:
+            result += value
+            if not -(1 << 63) <= result < (1 << 63):
+                return None
+        return result
+    if op == "mul":
+        terms = [(i, c) for i, c in enumerate(values) if c != 0]
+        if not terms:
+            return 0
+        if len(terms) != 1:
+            return None
+        i, result = terms[0]
+        for j, a in enumerate(tree["args"]):
+            if j != i:
+                if a["op"] != "constant":
+                    return None
+                value = a["value"]
+                if type(value) is not int or not -(1 << 63) <= value < (1 << 63):
+                    return None
+                result *= value
+                if not -(1 << 63) <= result < (1 << 63):
+                    return None
+        return result
+    return None
+
+
 def _is_bool_like(val):
     if isinstance(val, bool):
         return True

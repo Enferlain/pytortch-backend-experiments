@@ -20,11 +20,11 @@ import torch
 
 from cubecl_torch.compiler.build import compile_descriptor
 from cubecl_torch.compiler.plan import PhysicalCandidate
-from cubecl_torch.inductor import legality
+from cubecl_torch.inductor import legality, tuning
 from cubecl_torch.runtime import rules
 from cubecl_torch.runtime.cache import ArtifactCache
 from cubecl_torch.runtime.launch import LaunchContractError, LoadedKernel
-from cubecl_torch.testing.fixtures import run_python
+from cubecl_torch.testing.fixtures import native_launches, run_python
 
 LAUNCH_HELPER = """
 from cubecl_torch.testing.fixtures import native_launches
@@ -171,10 +171,13 @@ def test_float_to_narrow_int_conversions_classified(tmp_path):
     """Float <-> narrow-int storage conversions with explicit semantic classification.
 
     Classification (Design Decision 6):
-    1. Documented semantics: finite in-range values truncate toward zero.
+    1. Documented semantics: finite source values whose *actual represented value
+       after conversion to the source float dtype* truncates inside ``[min, max]``
+       truncate toward zero.
     2. Observed target-specific behavior: NaN, +-inf, negative->uint8, and
-       out-of-range finite values wrap via a wider integer on eager CUDA
-       whereas Triton saturates them.
+       out-of-range represented finite values (including FP32 literals that round
+       out-of-range when converted to FP16/BF16, e.g. BF16(127.9) == 128.0 for
+       INT8) wrap via a wider integer on eager CUDA whereas Triton saturates.
     3. Intentional compatibility policy: per ``integer-arithmetic``, CubeCL
        matches eager CUDA on exceptional conversions rather than Triton's
        saturation.
@@ -184,48 +187,78 @@ def test_float_to_narrow_int_conversions_classified(tmp_path):
         + """
 out = {}
 
-# (1) Documented semantics: finite in-range truncation toward zero, plus round-trip to float.
-finite_signed = torch.tensor([-127.9, -127.1, -2.9, -1.5, -0.9, -0.0, 0.0, 0.9, 1.5, 2.9, 126.9, 127.0], device="cuda", dtype=torch.float32)
-finite_unsigned = torch.tensor([0.0, 0.9, 1.5, 127.9, 128.1, 254.9, 255.0], device="cuda", dtype=torch.float32)
+# Concrete check that FP16/BF16 source rounding changes classification:
+# BF16 rounds 127.9 -> 128.0 (outside int8 [-128, 127]), while FP16 rounds 127.9 -> 127.875 (in-range).
+assert torch.tensor([127.9], dtype=torch.float32).to(torch.bfloat16).item() == 128.0
+assert torch.tensor([127.9], dtype=torch.float32).to(torch.float16).item() == 127.875
 
-for fdt in (torch.float32, torch.float16, torch.bfloat16):
-    fs = finite_signed.to(fdt)
-    fu = finite_unsigned.to(fdt)
-    for idt in (torch.int8, torch.int16, torch.int32):
-        out[f"doc_f2i_{fdt}_{idt}"] = check_exact(lambda x, t=idt: x.to(t), fs)
-        # Round-trip narrow integer storage -> float storage.
-        ints = fs.to(idt)
-        out[f"doc_i2f_{idt}_{fdt}"] = check_exact(lambda x, t=fdt: x.to(t), ints)
-    out[f"doc_f2i_{fdt}_uint8"] = check_exact(lambda x: x.to(torch.uint8), fu)
-    out[f"doc_i2f_uint8_{fdt}"] = check_exact(lambda x, t=fdt: x.to(t), fu.to(torch.uint8))
-
-# (2) Observed target-specific exceptional behavior & (3) Intentional eager-CUDA compatibility policy:
-# NaN, +-inf, negative -> uint8, and out-of-range finite values (where Triton saturates but eager CUDA wraps).
-exceptional = torch.tensor(
-    [
-        float("nan"),
-        float("inf"),
-        float("-inf"),
-        -1e10,
-        -3e9,
-        -1e6,
-        -300.5,
-        -129.9,
-        -1.5,
-        128.5,
-        256.5,
-        33000.0,
-        1e6,
-        3e9,
-        1e10,
+# Destination-specific candidate pools covering fractional edges, exact min/max,
+# rounded-to-boundary values, out-of-range finite values, NaN, and +-inf.
+pools = {
+    torch.int8: [
+        float("nan"), float("inf"), float("-inf"),
+        -300.5, -129.9, -129.0, -128.9, -128.5, -128.0, -127.9, -127.1,
+        -2.9, -1.5, -0.9, -0.0, 0.0, 0.9, 1.5, 2.9,
+        126.9, 127.0, 127.4, 127.5, 127.9, 128.0, 128.5, 256.5,
     ],
-    device="cuda",
-    dtype=torch.float32,
-)
-for fdt in (torch.float32, torch.float16, torch.bfloat16):
-    fe = exceptional.to(fdt)
-    for idt in (torch.int8, torch.int16, torch.int32, torch.uint8):
-        out[f"policy_exceptional_{fdt}_{idt}"] = check_exact(lambda x, t=idt: x.to(t), fe)
+    torch.uint8: [
+        float("nan"), float("inf"), float("-inf"),
+        -129.9, -1.5, -1.0, -0.9, -0.5, -0.0, 0.0, 0.9, 1.5,
+        127.5, 127.9, 128.0, 128.5,
+        254.9, 255.0, 255.4, 255.5, 255.9, 256.0, 256.5, 512.0,
+    ],
+    torch.int16: [
+        float("nan"), float("inf"), float("-inf"),
+        -1e6, -70000.0, -65504.0, -33000.0, -32769.0, -32768.5, -32768.0,
+        -32767.5, -32767.0, -256.5, -1.5, -0.0, 0.0, 1.5, 256.5,
+        32640.0, 32766.0, 32767.0, 32767.4, 32767.5, 32768.0, 32768.5,
+        33000.0, 65504.0, 70000.0, 1e6,
+    ],
+    torch.int32: [
+        float("nan"), float("inf"), float("-inf"),
+        -1e10, -3e9, -2147483904.0, -2147483648.0, -2147483520.0, -16777216.0,
+        -65536.5, -32768.5, -1.5, -0.0, 0.0, 1.5, 32768.5, 65536.5,
+        16777216.0, 2147483520.0, 2147483648.0, 2147483904.0, 3e9, 1e10,
+    ],
+}
+
+for idt, literals in pools.items():
+    info = torch.iinfo(idt)
+    base_pool = torch.tensor(literals, device="cuda", dtype=torch.float32)
+    for fdt in (torch.float32, torch.float16, torch.bfloat16):
+        # Classify strictly by the ACTUAL represented source value after fdt conversion.
+        src = base_pool.to(fdt)
+        rep = src.to(torch.float64)
+        trunc = torch.trunc(rep)
+        in_range = torch.isfinite(rep) & (trunc >= info.min) & (trunc <= info.max)
+        doc_vals = src[in_range]
+        exc_vals = src[~in_range]
+        assert doc_vals.numel() > 0 and exc_vals.numel() > 0, (fdt, idt)
+
+        # Verify BF16(127.9) == 128.0 is placed in exc_vals for int8, not doc_vals.
+        if fdt is torch.bfloat16 and idt is torch.int8:
+            assert (doc_vals.to(torch.float64) < 128.0).all()
+            assert (exc_vals.to(torch.float64) == 128.0).any()
+
+        # (1) Documented finite in-range truncation toward zero: verify both
+        # independent truncation formula and compiled-vs-eager exact equality.
+        expected_trunc = torch.trunc(doc_vals.to(torch.float64)).to(torch.int64).to(idt)
+        assert torch.equal(doc_vals.to(idt), expected_trunc), (fdt, idt)
+        out[f"doc_f2i_{fdt}_{idt}"] = check_exact(lambda x, t=idt: x.to(t), doc_vals)
+
+        # (2)/(3) Observed target-specific exceptional values & eager-CUDA policy.
+        out[f"policy_exceptional_{fdt}_{idt}"] = check_exact(
+            lambda x, t=idt: x.to(t), exc_vals
+        )
+
+    # Round-trip narrow integer boundary values -> float storage.
+    if idt is torch.uint8:
+        ibound = [0, 1, 127, 128, 254, 255]
+    else:
+        ibound = [info.min, info.min + 1, -128, -1, 0, 1, 127, info.max - 1, info.max]
+    ints = torch.tensor(ibound, device="cuda", dtype=idt)
+    for fdt in (torch.float32, torch.float16, torch.bfloat16):
+        out[f"doc_i2f_{idt}_{fdt}"] = check_exact(lambda x, t=fdt: x.to(t), ints)
 
 print(json.dumps(out))
 """
@@ -486,9 +519,29 @@ def test_scalar_vs_vectorized_equivalence_tails_and_alignments(tmp_path):
                         reason,
                     )
 
-            vec_kernel = LoadedKernel(
-                compile_descriptor(desc, vec_plan.to_dict(), cache=cache).artifact
-            )
+            vec_artifact = compile_descriptor(
+                desc, vec_plan.to_dict(), cache=cache
+            ).artifact
+            req_align = min(16, width * torch_dtype.itemsize)
+            assert [t.alignment for t in vec_artifact.tensors] == [req_align, req_align]
+            vec_kernel = LoadedKernel(vec_artifact)
+            assert vec_kernel.launch_check is None
+
+            # Direct LoadedKernel enforces alignment before enqueue (both input & output).
+            misaligned_in = aligned_in[1:33]
+            misaligned_out = aligned_out[1:33]
+            assert misaligned_in.data_ptr() % req_align != 0
+            assert misaligned_out.data_ptr() % req_align != 0
+            before_launches = native_launches()
+            with pytest.raises(LaunchContractError, match="misaligned") as exc_in:
+                vec_kernel([32], misaligned_in, aligned_out[:32])
+            assert exc_in.value.kind == "layout"
+            assert vec_kernel.launch_count == 0 and native_launches() == before_launches
+            with pytest.raises(LaunchContractError, match="misaligned") as exc_out:
+                vec_kernel([32], aligned_in[:32], misaligned_out)
+            assert exc_out.value.kind == "layout"
+            assert vec_kernel.launch_count == 0 and native_launches() == before_launches
+
             for n in extents:
                 # Seed with boundary-spanning values (including negative / >=128 / wrap edges).
                 base = torch.arange(n, device="cuda", dtype=torch.int64) - (n // 2)
@@ -619,6 +672,433 @@ def test_runtime_abi_guards_for_narrow_integers(tmp_path):
         kernel([n], inp, out)
         torch.cuda.synchronize()
         assert torch.equal(out, inp + 1), dtype_name
+
+
+def _pointwise_cast_descriptor(in_dtype: str, out_dtype: str) -> dict:
+    """Dynamic schema-4 descriptor for ``y = x.to(out_dtype)``."""
+    n = rules.scalar(0)
+    in_buf = {
+        "access": "read",
+        "dtype": in_dtype,
+        "offset": rules.constant(0),
+        "size": [n],
+        "stride": [rules.constant(1)],
+    }
+    out_buf = {
+        "access": "write",
+        "dtype": out_dtype,
+        "offset": rules.constant(0),
+        "size": [n],
+        "stride": [rules.constant(1)],
+    }
+    return {
+        "schema": 4,
+        "index_dtype": "int64",
+        "effects": {"rng": None, "mutation": False},
+        "numel": n,
+        "scalars": [{"id": 0, "dtype": "int64", "positive": True}],
+        "buffers": [in_buf, out_buf],
+        "ops": [
+            {
+                "id": "x",
+                "op": "load",
+                "args": [],
+                "buffer": 0,
+                "index": {"op": "linear"},
+                "dtype": in_dtype,
+                "semantic_dtype": in_dtype,
+            },
+            {
+                "id": "y",
+                "op": "cast",
+                "args": ["x"],
+                "dtype": out_dtype,
+                "semantic_dtype": out_dtype,
+            },
+            {
+                "op": "store",
+                "args": ["y"],
+                "buffer": 1,
+                "index": {"op": "linear"},
+                "dtype": out_dtype,
+                "semantic_dtype": out_dtype,
+            },
+        ],
+    }
+
+
+def _mixed_two_input_descriptor(a_dtype: str, b_dtype: str, out_dtype: str) -> dict:
+    """Dynamic schema-4 descriptor for ``y = a.to(out_dtype) + b.to(out_dtype)``."""
+    n = rules.scalar(0)
+
+    def _buf(access: str, dt: str) -> dict:
+        return {
+            "access": access,
+            "dtype": dt,
+            "offset": rules.constant(0),
+            "size": [n],
+            "stride": [rules.constant(1)],
+        }
+
+    ops = [
+        {
+            "id": "a",
+            "op": "load",
+            "args": [],
+            "buffer": 0,
+            "index": {"op": "linear"},
+            "dtype": a_dtype,
+            "semantic_dtype": a_dtype,
+        },
+        {
+            "id": "b",
+            "op": "load",
+            "args": [],
+            "buffer": 1,
+            "index": {"op": "linear"},
+            "dtype": b_dtype,
+            "semantic_dtype": b_dtype,
+        },
+    ]
+    a_id, b_id = "a", "b"
+    if a_dtype != out_dtype:
+        ops.append(
+            {
+                "id": "ac",
+                "op": "cast",
+                "args": ["a"],
+                "dtype": out_dtype,
+                "semantic_dtype": out_dtype,
+            }
+        )
+        a_id = "ac"
+    if b_dtype != out_dtype:
+        ops.append(
+            {
+                "id": "bc",
+                "op": "cast",
+                "args": ["b"],
+                "dtype": out_dtype,
+                "semantic_dtype": out_dtype,
+            }
+        )
+        b_id = "bc"
+    ops.extend(
+        [
+            {
+                "id": "y",
+                "op": "add",
+                "args": [a_id, b_id],
+                "dtype": out_dtype,
+                "semantic_dtype": out_dtype,
+            },
+            {
+                "op": "store",
+                "args": ["y"],
+                "buffer": 2,
+                "index": {"op": "linear"},
+                "dtype": out_dtype,
+                "semantic_dtype": out_dtype,
+            },
+        ]
+    )
+    return {
+        "schema": 4,
+        "index_dtype": "int64",
+        "effects": {"rng": None, "mutation": False},
+        "numel": n,
+        "scalars": [{"id": 0, "dtype": "int64", "positive": True}],
+        "buffers": [
+            _buf("read", a_dtype),
+            _buf("read", b_dtype),
+            _buf("write", out_dtype),
+        ],
+        "ops": ops,
+    }
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_narrow_integer_vector_tail_canaries_and_mixed_width(tmp_path):
+    """F02: Vectorized narrow-integer tail stores stay confined inside surrounding storage canaries."""
+    cache = ArtifactCache(tmp_path)
+    tail_extents = (1, 3, 7, 9, 15, 17, 255, 257)
+    sentinels = {
+        torch.int8: -91,
+        torch.uint8: 213,
+        torch.int16: -12345,
+        torch.int32: -135792468,
+    }
+
+    # 1. Same-width vectorized kernels across all legal widths.
+    same_specs = [
+        ("int32", torch.int32, (2, 4)),
+        ("int16", torch.int16, (2, 4, 8)),
+        ("int8", torch.int8, (2, 4, 8)),
+        ("uint8", torch.uint8, (2, 4, 8)),
+    ]
+    for dtype_name, torch_dt, widths in same_specs:
+        desc = _pointwise_add_one_descriptor(dtype_name)
+        sentinel = sentinels[torch_dt]
+        for width in widths:
+            plan = PhysicalCandidate("vector_pointwise", (128, 1, 1), width).to_dict()
+            kernel = LoadedKernel(compile_descriptor(desc, plan, cache=cache).artifact)
+            pad = max(16 // torch_dt.itemsize, width)
+            canary = torch.full((pad,), sentinel, device="cuda", dtype=torch_dt)
+            for n in tail_extents:
+                x = (torch.arange(n, device="cuda", dtype=torch.int64) - 50).to(
+                    torch_dt
+                )
+                backing = torch.full(
+                    (n + 2 * pad,), sentinel, device="cuda", dtype=torch_dt
+                )
+                y = backing[pad : pad + n]
+                kernel([n], x, y)
+                torch.cuda.synchronize()
+                assert torch.equal(y, x + 1), (dtype_name, width, n)
+                assert torch.equal(backing[:pad], canary), (
+                    dtype_name,
+                    width,
+                    n,
+                    "leading canary corrupted",
+                )
+                assert torch.equal(backing[pad + n :], canary), (
+                    dtype_name,
+                    width,
+                    n,
+                    "trailing canary corrupted",
+                )
+
+    # 2. Mixed-width vectorized kernels (widening, narrowing, and 2-input mixed width).
+    cast_specs = [
+        ("int8", torch.int8, "int32", torch.int32, (2, 4)),
+        ("int32", torch.int32, "int8", torch.int8, (2, 4)),
+        ("int16", torch.int16, "uint8", torch.uint8, (2, 4, 8)),
+    ]
+    for in_name, in_dt, out_name, out_dt, widths in cast_specs:
+        desc = _pointwise_cast_descriptor(in_name, out_name)
+        sentinel = sentinels[out_dt]
+        for width in widths:
+            plan = PhysicalCandidate("vector_pointwise", (128, 1, 1), width).to_dict()
+            art = compile_descriptor(desc, plan, cache=cache).artifact
+            assert art.tensors[0].alignment == min(16, width * in_dt.itemsize)
+            assert art.tensors[1].alignment == min(16, width * out_dt.itemsize)
+            kernel = LoadedKernel(art)
+            pad = max(16 // out_dt.itemsize, width)
+            canary = torch.full((pad,), sentinel, device="cuda", dtype=out_dt)
+            for n in tail_extents:
+                x = (torch.arange(n, device="cuda", dtype=torch.int64) * 19 - 300).to(
+                    in_dt
+                )
+                backing = torch.full(
+                    (n + 2 * pad,), sentinel, device="cuda", dtype=out_dt
+                )
+                y = backing[pad : pad + n]
+                kernel([n], x, y)
+                torch.cuda.synchronize()
+                assert torch.equal(y, x.to(out_dt)), (in_name, out_name, width, n)
+                assert torch.equal(backing[:pad], canary), (
+                    in_name,
+                    out_name,
+                    width,
+                    n,
+                    "leading canary",
+                )
+                assert torch.equal(backing[pad + n :], canary), (
+                    in_name,
+                    out_name,
+                    width,
+                    n,
+                    "trailing canary",
+                )
+
+    # 3. Two-input mixed-width (uint8 + int16 -> int16).
+    desc_mix = _mixed_two_input_descriptor("uint8", "int16", "int16")
+    sentinel = sentinels[torch.int16]
+    for width in (2, 4, 8):
+        plan = PhysicalCandidate("vector_pointwise", (128, 1, 1), width).to_dict()
+        art = compile_descriptor(desc_mix, plan, cache=cache).artifact
+        assert [t.alignment for t in art.tensors] == [
+            min(16, width * 1),
+            min(16, width * 2),
+            min(16, width * 2),
+        ]
+        kernel = LoadedKernel(art)
+        pad = max(16 // torch.int16.itemsize, width)
+        canary = torch.full((pad,), sentinel, device="cuda", dtype=torch.int16)
+        for n in tail_extents:
+            a = (torch.arange(n, device="cuda", dtype=torch.int64) + 120).to(
+                torch.uint8
+            )
+            b = (torch.arange(n, device="cuda", dtype=torch.int64) * 3 - 500).to(
+                torch.int16
+            )
+            backing = torch.full(
+                (n + 2 * pad,), sentinel, device="cuda", dtype=torch.int16
+            )
+            y = backing[pad : pad + n]
+            kernel([n], a, b, y)
+            torch.cuda.synchronize()
+            want = a.to(torch.int16) + b
+            assert torch.equal(y, want), ("uint8+int16", width, n)
+            assert torch.equal(backing[:pad], canary)
+            assert torch.equal(backing[pad + n :], canary)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_narrow_integer_backing_storage_byte_span_guard(tmp_path):
+    """F03: Independently qualify the backing-storage byte-span guard without unsafe launches."""
+    cache = ArtifactCache(tmp_path)
+    plan = PhysicalCandidate("scalar_pointwise_baseline").to_dict()
+    n = 64
+
+    def _offset_descriptor(dtype_name: str, in_off: int, out_off: int) -> dict:
+        desc = _pointwise_add_one_descriptor(dtype_name)
+        desc["buffers"][0]["offset"] = rules.constant(in_off)
+        desc["buffers"][1]["offset"] = rules.constant(out_off)
+        return desc
+
+    for dtype_name, torch_dt in (
+        ("int8", torch.int8),
+        ("int16", torch.int16),
+        ("int32", torch.int32),
+        ("uint8", torch.uint8),
+    ):
+        # A. Input descriptor offset pushes required span past backing storage bytes
+        # while shape, stride, and output numel all match the contract.
+        in_kernel = LoadedKernel(
+            compile_descriptor(
+                _offset_descriptor(dtype_name, in_off=4, out_off=0), plan, cache=cache
+            ).artifact
+        )
+        tight_in = torch.zeros(n, device="cuda", dtype=torch_dt)
+        tight_out = torch.empty(n, device="cuda", dtype=torch_dt)
+        before = native_launches()
+        with pytest.raises(
+            LaunchContractError, match="direct layout exceeds original storage"
+        ) as exc_in:
+            in_kernel([n], tight_in, tight_out)
+        assert exc_in.value.kind == "layout"
+        assert in_kernel.launch_count == 0 and native_launches() == before
+
+        # B. Output descriptor offset pushes required span past backing storage bytes
+        # while output shape, numel, and stride all pass earlier guards.
+        out_kernel = LoadedKernel(
+            compile_descriptor(
+                _offset_descriptor(dtype_name, in_off=0, out_off=4), plan, cache=cache
+            ).artifact
+        )
+        before = native_launches()
+        with pytest.raises(
+            LaunchContractError, match="direct layout exceeds original storage"
+        ) as exc_out:
+            out_kernel([n], tight_in, tight_out)
+        assert exc_out.value.kind == "layout"
+        assert out_kernel.launch_count == 0 and native_launches() == before
+
+        # C. Exact 1-element (elem_size-byte) boundary with non-zero storage_offset():
+        # backing has n+3 elements, slice starts at offset 2 -> available_bytes = (n+1)*elem_size,
+        # while descriptor offset=2 requires (n+2)*elem_size (short by exactly 1 element).
+        edge_kernel = LoadedKernel(
+            compile_descriptor(
+                _offset_descriptor(dtype_name, in_off=2, out_off=0), plan, cache=cache
+            ).artifact
+        )
+        short_backing = torch.zeros(n + 3, device="cuda", dtype=torch_dt)
+        short_sub = short_backing[2 : 2 + n]
+        before = native_launches()
+        with pytest.raises(
+            LaunchContractError, match="direct layout exceeds original storage"
+        ) as exc_edge:
+            edge_kernel([n], short_sub, tight_out)
+        assert exc_edge.value.kind == "layout"
+        assert edge_kernel.launch_count == 0 and native_launches() == before
+
+        # Adding 1 element makes available_bytes == s_bytes == (n+2)*elem_size,
+        # which passes _validate cleanly (checked without launching an offset kernel).
+        exact_backing = torch.zeros(n + 4, device="cuda", dtype=torch_dt)
+        exact_sub = exact_backing[2 : 2 + n]
+        edge_kernel._validate([n], (exact_sub, tight_out))
+
+
+def test_tuning_compare_exact_non_floating_regressions():
+    """F04: CPU regression tests for exact chunked non-floating comparison in tuning.compare."""
+    semantic = {"schema": 4, "ops": []}
+
+    # 1. One-unit integer discrepancies at dtype limits across every integer dtype.
+    for dt in (torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64):
+        info = torch.iinfo(dt)
+        base = torch.tensor([info.min, 0, info.max], dtype=dt)
+        tuning.compare(base, base.clone(), semantic)
+
+        off_min = base.clone()
+        off_min[0] = info.min + 1
+        with pytest.raises(AssertionError):
+            tuning.compare(off_min, base, semantic)
+
+        off_max = base.clone()
+        off_max[-1] = info.max - 1
+        with pytest.raises(AssertionError):
+            tuning.compare(off_max, base, semantic)
+
+    # 2. int64 values beyond float64 exactness (2^53 + 1 vs 2^53).
+    hi = torch.tensor([(1 << 53), -(1 << 53)], dtype=torch.int64)
+    hi_plus = torch.tensor([(1 << 53) + 1, -(1 << 53)], dtype=torch.int64)
+    hi_minus = torch.tensor([(1 << 53), -(1 << 53) - 1], dtype=torch.int64)
+    tuning.compare(hi, hi.clone(), semantic)
+    with pytest.raises(AssertionError):
+        tuning.compare(hi_plus, hi, semantic)
+    with pytest.raises(AssertionError):
+        tuning.compare(hi_minus, hi, semantic)
+
+    # 3. Bool mismatches.
+    b_expected = torch.tensor([True, False, True, False], dtype=torch.bool)
+    tuning.compare(b_expected, b_expected.clone(), semantic)
+    b_actual = b_expected.clone()
+    b_actual[2] = False
+    with pytest.raises(AssertionError):
+        tuning.compare(b_actual, b_expected, semantic)
+
+    # 4. Non-contiguous tensors and empty tensors.
+    mat = torch.arange(24, dtype=torch.int16).view(4, 6).t()
+    assert not mat.is_contiguous()
+    tuning.compare(mat, mat.clone(), semantic)
+    mat_diff = mat.clone()
+    mat_diff[-1, -1] += 1
+    with pytest.raises(AssertionError):
+        tuning.compare(mat_diff, mat, semantic)
+
+    empty_a = torch.empty((3, 0, 4), dtype=torch.int8)
+    empty_b = torch.empty((3, 0, 4), dtype=torch.int8)
+    tuning.compare(empty_a, empty_b, semantic)
+    with pytest.raises(AssertionError):
+        tuning.compare(empty_a, torch.empty((3, 0, 5), dtype=torch.int8), semantic)
+    with pytest.raises(AssertionError):
+        tuning.compare(empty_a, torch.empty((3, 0, 4), dtype=torch.uint8), semantic)
+
+    # 5. Mismatches in later chunks (> _COMPARE_CHUNK_ELEMS) for contiguous and non-contiguous views.
+    chunk_n = tuning._COMPARE_CHUNK_ELEMS + 19
+    big_a = torch.zeros(chunk_n, dtype=torch.int8)
+    big_b = torch.zeros(chunk_n, dtype=torch.int8)
+    tuning.compare(big_a, big_b, semantic)
+    big_b[-1] = 1
+    with pytest.raises(AssertionError):
+        tuning.compare(big_a, big_b, semantic)
+
+    nc_a = torch.zeros((4097, 1025), dtype=torch.int8).t()
+    nc_b = torch.zeros((4097, 1025), dtype=torch.int8).t()
+    assert not nc_a.is_contiguous() and nc_a.numel() > tuning._COMPARE_CHUNK_ELEMS
+    tuning.compare(nc_a, nc_b, semantic)
+    nc_b[-1, -1] = -1
+    with pytest.raises(AssertionError):
+        tuning.compare(nc_a, nc_b, semantic)
+
+    # 6. Dtype mismatch with identical numeric values is rejected.
+    with pytest.raises(AssertionError):
+        tuning.compare(
+            torch.tensor([1, 2, 3], dtype=torch.int8),
+            torch.tensor([1, 2, 3], dtype=torch.uint8),
+            semantic,
+        )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")

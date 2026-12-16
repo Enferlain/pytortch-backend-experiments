@@ -7,7 +7,7 @@ and messages match ``stage5/artifact.py``.
 
 from cubecl_torch.compiler import column_plan
 from cubecl_torch.compiler.errors import MalformedDescriptor
-from cubecl_torch.runtime import rules, validation
+from cubecl_torch.runtime import dtypes, rules, validation
 from cubecl_torch.runtime.artifact import Guard, LaunchShape, ScalarParam, TensorParam
 
 REDUCTION_EXTENT = (
@@ -32,6 +32,56 @@ def _column_rules():
         {"op": "table", "args": args, "entries": [[list(k), words[k][i]] for k in keys]}
         for i in range(4)
     ]
+
+
+def _buffer_alignments(semantic, plan):
+    """Required base-pointer byte alignment per buffer for compiled vector accesses.
+
+    Matches the exact vector_pointer emission rules in native pointwise/physical.rs
+    and reduction/{vector,emit}.rs so direct LoadedKernel launches cannot bypass
+    hardware alignment requirements.
+    """
+    alignments = [1] * len(semantic["buffers"])
+    width = plan["vector_width"]
+    if width <= 1:
+        return alignments
+    ops = semantic["ops"]
+    if semantic["schema"] == 3:
+        per_elem_stores = [
+            op
+            for op in ops
+            if op["op"] == "store" and op.get("iteration_scope") != "outer"
+        ]
+        vec_stores = all(
+            op["dtype"] in ("float32", "float16", "bfloat16")
+            and validation.reduction_coefficient(op["index"]) == 1
+            for op in per_elem_stores
+        )
+        for op in ops:
+            kind = op["op"]
+            if kind == "load":
+                if validation.reduction_coefficient(op["index"]) != 1:
+                    continue
+            elif kind == "store":
+                if op.get("iteration_scope") == "outer" or not vec_stores:
+                    continue
+            else:
+                continue
+            buf = op["buffer"]
+            req = min(16, width * dtypes.BY_NAME[op["dtype"]].itemsize)
+            alignments[buf] = max(alignments[buf], req)
+    else:
+        for op in ops:
+            kind = op["op"]
+            if kind == "load":
+                if op["index"].get("op") == "constant":
+                    continue
+            elif kind != "store":
+                continue
+            buf = op["buffer"]
+            req = min(16, width * dtypes.BY_NAME[op["dtype"]].itemsize)
+            alignments[buf] = max(alignments[buf], req)
+    return alignments
 
 
 def bind(semantic, plan, manifest):
@@ -107,6 +157,7 @@ def bind(semantic, plan, manifest):
         raise MalformedDescriptor("InfoBuilder metadata ABI mismatch")
     x, y, z = plan["workgroup"]
     write_by_buf = validation.collect_write_indices(semantic["ops"])
+    alignments = _buffer_alignments(semantic, plan)
     loop_bounds = (
         {"linear": semantic["outer"], "reduction": semantic["reduction_extent"]}
         if reduction
@@ -121,6 +172,7 @@ def bind(semantic, plan, manifest):
                 b["offset"],
                 b["access"],
                 write_by_buf.get(i, ()) if b["access"] == "write" else (),
+                alignments[i],
             )
             for i, b in enumerate(semantic["buffers"])
         ),

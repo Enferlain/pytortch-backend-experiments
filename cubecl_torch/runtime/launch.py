@@ -383,6 +383,7 @@ class LoadedKernel:
                     dtype,
                     elem_size,
                     invalid_layout,
+                    param.alignment,
                 )
             )
             if (
@@ -483,6 +484,7 @@ class LoadedKernel:
             dtype,
             elem_size,
             invalid_layout,
+            alignment,
         ) in zip(tensors, layouts, strict=True):
             if tensor.device != target_device:
                 raise LaunchContractError(
@@ -506,8 +508,14 @@ class LoadedKernel:
                 raise LaunchContractError(
                     "layout", "direct layout exceeds original storage"
                 )
+            ptr = tensor.data_ptr()
+            if alignment > 1 and (ptr % alignment):
+                raise LaunchContractError(
+                    "layout",
+                    f"runtime tensor pointer is misaligned (requires {alignment}-byte alignment)",
+                )
             storage_pointers.append(storage.data_ptr())
-            pointers.append(tensor.data_ptr())
+            pointers.append(ptr)
         # Unified stronger aliasing contract: an output never shares storage
         # with an input, and two non-empty outputs sharing storage must access
         # provably disjoint byte sets. Empty outputs / empty grids write nothing.
