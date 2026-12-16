@@ -396,6 +396,39 @@ impl MatchRewrite for LowerMinifloatCast {
             self.emulated(ctx, op.result(ctx))
         };
 
+        // Fold constant-input FP8 encodes here before lowering to runtime bit ops:
+        // `LowerMinifloatCastPass` runs ahead of `SCCPPass`, and folding directly to
+        // raw FP8 bits preserves `+NaN` sign (`0x7f`/`0x7e`) instead of lowering
+        // `(0.0f/0.0f)` through CUDA division (which evaluates to `-qNaN`).
+        if let (Some(fp_cast), Some(_)) = (fp_cast, dst_format) {
+            let folded = op
+                .operand(ctx, 0)
+                .defining_op()
+                .and_then(|def| def.as_op::<pliron::builtin::ops::ConstantOp>(ctx))
+                .and_then(|const_op| {
+                    const_op
+                        .get_attr_builtin_constant_value(ctx)
+                        .map(|r| r.clone())
+                })
+                .and_then(|const_attr| {
+                    pliron::opts::constants::ConstFoldInterface::check_fold(
+                        &fp_cast,
+                        ctx,
+                        &[Some(const_attr)],
+                    )
+                    .into_iter()
+                    .next()
+                    .flatten()
+                })
+                .and_then(pliron::attribute::boxed_attr_cast);
+            if let Some(typed) = folded {
+                let folded_op = pliron::builtin::ops::ConstantOp::new(ctx, typed);
+                rewriter.insert_op(ctx, &folded_op);
+                rewriter.replace_operation_with_values(ctx, op, vec![folded_op.get_result(ctx)]);
+                return Ok(());
+            }
+        }
+
         let scope = Scope::from_context_and_inserter(ctx, rewriter);
         let input = op.operand(ctx, 0);
         let result_ty = op.result(ctx).get_type(ctx);

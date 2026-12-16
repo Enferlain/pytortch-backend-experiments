@@ -19,7 +19,7 @@ Automated executable probing (`fp8_probe.py`) against an independent pure-Python
 
 2. **CubeCL's current CUDA & software FP8 lowerings disagree with PyTorch on `e5m2`:**
    - `sources/cubecl/crates/cubecl-cpp/src/cuda/convert.rs:283-286` emits `__nv_cvt_{src}_to_fp8(x, __NV_SATFINITE, __NV_E5M2)` for `E5M2`, and `sources/cubecl/crates/cubecl-core/src/post_processing/minifloat.rs:185-241` (`f32_to_fp8_bits`) also saturates `magnitude > max_value` (`57344.0`) and `±inf` to `±57344.0` (`0x7b` / `0xfb`).
-   - Extending CubeCL's existing `f32_to_fp8_bits` codec with an `overflow_to_inf` branch for `E5M2` (`mag_bits >= 0x47700000` → `0x7c`) matches our exact `Fraction` oracle and PyTorch eager CUDA on **65,536/65,536** `f16`, **65,536/65,536** `bf16`, and **392/392** `f32` cases (including exact `-NaN` sign preservation `0xff`).
+   - Extending CubeCL's existing `f32_to_fp8_bits` codec with an `overflow_to_inf` branch for `E5M2` (`mag_bits >= 0x47700000` → `0x7c`) matches our exact `Fraction` oracle and PyTorch eager CUDA on **65,536/65,536** `f16`, **65,536/65,536** `bf16`, and **392/392** `f32` non-NaN cases, while preserving NaN classification and sign (`e4m3fn`: `0x7f`/`0xff`; `e5m2`: IEEE canonical quiet NaN `0x7e`/`0xfe` via `Fp8Format::E5M2.nan_code()` in the implemented `fp8-storage` Group 1 codec, matching `e5m2::from_f32(f32::NAN)` vs. eager CUDA's all-ones `0x7f`/`0xff`).
 
 3. **Inductor+Triton vs. standalone `@triton.jit` isolation on RTX 3080 (`sm_86`, Triton `3.8.0`):**
    - **`float8_e4m3fn`:** Standalone `@triton.jit` fails compilation on `sm_86` with `ValueError("type fp8e4nv not supported in this architecture. The supported fp8 dtypes are ('fp8e4b15', 'fp8e5')")`. Inductor therefore falls back to ATen eager (`at::native::ConvertToFloat8E4M3fnOp<float>`) on encode, while Inductor's decode emits `triton_poi_fused__to_copy_0` matching eager bit-for-bit (including `0x7ff00000`/`0xfff00000` NaN payloads).
@@ -38,6 +38,8 @@ Automated executable probing (`fp8_probe.py`) against an independent pure-Python
 All hex values and decimal descriptions below are taken verbatim from `cubecl_torch/testing/results/research/fp8-probe-results.json`. *(Corrections from prior manual draft: `1.375` (`0x3fb00000`) encodes to `0x3e` (`1.5`, even) across every implementation — the earlier `0x3d` was a manual transcription error; `0x3bd00000` is `0.00634765625` (`13 * 2^-11`), distinct from `7.5 * 2^-9 = 0.0146484375` (`0x3c700000 -> 0x24`).)*
 
 ### 2.1 Exhaustive 16-Bit & Generated `float32` Encode Summary
+
+> **Scope clarification (F10):** In the table below, the exhaustive 16-bit Inductor and standalone `@triton.jit` probe results measure `float32 -> fp8` conversion after Inductor/probe widening of `float16`/`bfloat16` source values (matching how Inductor widens 16-bit loads to `float32` compute). Direct native `float16 -> fp8` and `bfloat16 -> fp8` Triton conversions remain a separate qualification target.
 
 | Source → Target | Cases | Eager vs. Ref | `minifloat.rs` (current `sat`) vs. Ref (`sat`) | `minifloat.rs` (proposed `OverflowToInf` for `e5m2`) vs. PyTorch Ref | `cuda_fp8.h` (`satfinite` / `nosat`) | Inductor vs. PyTorch Ref | Standalone Triton vs. Inductor |
 | --- | ---: | --- | --- | --- | --- | --- | --- |

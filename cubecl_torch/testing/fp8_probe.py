@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import ctypes as C
 import json
+import random
 import struct
 import subprocess
 import sys
@@ -56,6 +57,9 @@ FP8_FORMATS = {
         "nan_code": 0x7F,
     },
 }
+# CubeCL `Fp8Format::nan_code()` emits IEEE canonical quiet NaN (`0x7e` for E5M2,
+# `0x7f` for E4M3FN), matching `e5m2::from_f32(f32::NAN)` while preserving sign.
+CUBECL_FP8_NAN_CODE = {"e4m3fn": 0x7F, "e5m2": 0x7E}
 
 
 # ---------------------------------------------------------------------------
@@ -89,6 +93,48 @@ def f32_bits_to_exact(u: int) -> tuple[int, str, Fraction | None]:
         mag = Fraction((1 << 23) + mant) * (1 << (e - 23))
     else:
         mag = Fraction((1 << 23) + mant, 1 << (23 - e))
+    return sign, "normal", mag
+
+
+def f16_bits_to_exact(u: int) -> tuple[int, str, Fraction | None]:
+    """Independent IEEE-754 binary16 raw-bit decoder (no PyTorch widening)."""
+    sign = (u >> 15) & 1
+    exp = (u >> 10) & 0x1F
+    mant = u & 0x3FF
+    if exp == 0x1F:
+        if mant == 0:
+            return sign, "inf", None
+        return sign, "nan", None
+    if exp == 0:
+        if mant == 0:
+            return sign, "zero", Fraction(0)
+        return sign, "subnormal", Fraction(mant, 1 << 24)
+    e = exp - 15
+    if e >= 10:
+        mag = Fraction((1 << 10) + mant) * (1 << (e - 10))
+    else:
+        mag = Fraction((1 << 10) + mant, 1 << (10 - e))
+    return sign, "normal", mag
+
+
+def bf16_bits_to_exact(u: int) -> tuple[int, str, Fraction | None]:
+    """Independent bfloat16 raw-bit decoder (no PyTorch widening)."""
+    sign = (u >> 15) & 1
+    exp = (u >> 7) & 0xFF
+    mant = u & 0x7F
+    if exp == 0xFF:
+        if mant == 0:
+            return sign, "inf", None
+        return sign, "nan", None
+    if exp == 0:
+        if mant == 0:
+            return sign, "zero", Fraction(0)
+        return sign, "subnormal", Fraction(mant, 1 << 133)
+    e = exp - 127
+    if e >= 7:
+        mag = Fraction((1 << 7) + mant) * (1 << (e - 7))
+    else:
+        mag = Fraction((1 << 7) + mant, 1 << (7 - e))
     return sign, "normal", mag
 
 
@@ -150,14 +196,17 @@ def _finite_table(fmt: str) -> list[tuple[int, Fraction]]:
 _FINITE_TABLES = {fmt: _finite_table(fmt) for fmt in FP8_FORMATS}
 
 
-def encode_f32_bits_ref(
-    u: int,
+def encode_exact_to_fp8(
+    sign: int,
+    kind: str,
+    mag: Fraction | None,
     fmt: str,
     *,
     overflow: str = "saturate_finite",
     preserve_nan_sign: bool = True,
+    nan_code: int | None = None,
 ) -> int:
-    """Exact mathematical RNE binary32 -> FP8 encoder using `fractions.Fraction`.
+    """Exact mathematical RNE encoder from ``(sign, kind, Fraction)`` to FP8 bits.
 
     ``overflow``:
       - ``"saturate_finite"``: finite overflow and +-inf clamp to ``±max_code``
@@ -165,10 +214,10 @@ def encode_f32_bits_ref(
       - ``"overflow_to_nan"``: finite overflow and +-inf map to ``±nan_code`` (E4M3FN `__NV_NOSAT`)
     """
     spec = FP8_FORMATS[fmt]
-    sign, kind, mag = f32_bits_to_exact(u)
-    sbit = sign << 7
+    chosen_nan = spec["nan_code"] if nan_code is None else nan_code
+    sbit = (sign & 1) << 7
     if kind == "nan":
-        return (sbit if preserve_nan_sign else 0) | spec["nan_code"]
+        return (sbit if preserve_nan_sign else 0) | chosen_nan
     if kind == "zero":
         return sbit
     if kind == "inf":
@@ -179,7 +228,7 @@ def encode_f32_bits_ref(
                 raise ValueError(f"{fmt} has no infinity for overflow_to_inf")
             return sbit | spec["inf_code"]
         if overflow == "overflow_to_nan":
-            return sbit | spec["nan_code"]
+            return sbit | chosen_nan
         raise ValueError(f"unknown overflow policy {overflow!r}")
 
     assert mag is not None
@@ -198,7 +247,7 @@ def encode_f32_bits_ref(
                 raise ValueError(f"{fmt} has no infinity for overflow_to_inf")
             return sbit | spec["inf_code"]
         if overflow == "overflow_to_nan":
-            return sbit | spec["nan_code"]
+            return sbit | chosen_nan
         raise ValueError(f"unknown overflow policy {overflow!r}")
     if mag >= max_val:
         return sbit | max_code
@@ -224,10 +273,77 @@ def encode_f32_bits_ref(
     return sbit | chosen
 
 
-def simulate_cubecl_minifloat_encode(
-    u: int, fmt: str, *, overflow: str = "saturate_finite"
+def encode_f32_bits_ref(
+    u: int,
+    fmt: str,
+    *,
+    overflow: str = "saturate_finite",
+    preserve_nan_sign: bool = True,
+    nan_code: int | None = None,
 ) -> int:
-    """Bit-faithful Python simulation of `cubecl-core/src/post_processing/minifloat.rs::f32_to_fp8_bits`."""
+    """Exact mathematical RNE binary32 -> FP8 encoder using `fractions.Fraction`."""
+    sign, kind, mag = f32_bits_to_exact(u)
+    return encode_exact_to_fp8(
+        sign,
+        kind,
+        mag,
+        fmt,
+        overflow=overflow,
+        preserve_nan_sign=preserve_nan_sign,
+        nan_code=nan_code,
+    )
+
+
+def encode_f16_bits_ref(
+    u16: int,
+    fmt: str,
+    *,
+    overflow: str = "saturate_finite",
+    preserve_nan_sign: bool = True,
+    nan_code: int | None = None,
+) -> int:
+    """Independent exact RNE binary16 -> FP8 encoder (no PyTorch widening)."""
+    sign, kind, mag = f16_bits_to_exact(u16)
+    return encode_exact_to_fp8(
+        sign,
+        kind,
+        mag,
+        fmt,
+        overflow=overflow,
+        preserve_nan_sign=preserve_nan_sign,
+        nan_code=nan_code,
+    )
+
+
+def encode_bf16_bits_ref(
+    u16: int,
+    fmt: str,
+    *,
+    overflow: str = "saturate_finite",
+    preserve_nan_sign: bool = True,
+    nan_code: int | None = None,
+) -> int:
+    """Independent exact RNE bfloat16 -> FP8 encoder (no PyTorch widening)."""
+    sign, kind, mag = bf16_bits_to_exact(u16)
+    return encode_exact_to_fp8(
+        sign,
+        kind,
+        mag,
+        fmt,
+        overflow=overflow,
+        preserve_nan_sign=preserve_nan_sign,
+        nan_code=nan_code,
+    )
+
+
+def simulate_cubecl_minifloat_encode(
+    u: int,
+    fmt: str,
+    *,
+    overflow: str = "saturate_finite",
+    nan_code: int | None = None,
+) -> int:
+    """Bit-faithful Python simulation of `cubecl-core/src/post_processing/minifloat.rs::f32_to_fp8_bits_with_policy`."""
     spec = FP8_FORMATS[fmt]
     mbits = spec["mant_bits"]
     mshift = 23 - mbits
@@ -239,13 +355,13 @@ def simulate_cubecl_minifloat_encode(
     min_normal = 2.0 ** (1 - bias)
     max_code = spec["max_code"]
     max_val = float(_FINITE_TABLES[fmt][-1][1])
-    nan_code = spec["nan_code"]
+    chosen_nan = CUBECL_FP8_NAN_CODE[fmt] if nan_code is None else nan_code
 
     sign = (u >> 24) & 0x80
     mag_bits = u & 0x7FFFFFFF
     mag = u32_to_f32(mag_bits)
 
-    # Subnormal branch (float32 arithmetic matching minifloat.rs lines 207-215).
+    # Subnormal branch (float32 arithmetic matching minifloat.rs).
     if mag < min_normal:
         steps = struct.unpack("<f", struct.pack("<f", mag * subnormal_scale))[0]
         truncated = int(steps)
@@ -265,15 +381,13 @@ def simulate_cubecl_minifloat_encode(
     elif overflow == "overflow_to_inf":
         if not spec["has_inf"]:
             raise ValueError(f"{fmt} has no infinity")
-        # For E5M2: max_code=0x7b (57344), inf_code=0x7c (61440 tie rounds to 0x7c).
-        # Above 57344, normal rounding already yields 0x7b (< 61440) or >= 0x7c (>= 61440).
         if mag_bits >= f32_to_u32(61440.0):
             code = spec["inf_code"]
     else:
         raise ValueError(f"unsupported overflow {overflow!r}")
 
     if mag_bits > 0x7F800000:
-        code = nan_code
+        code = chosen_nan
     return (code | sign) & 0xFF
 
 
@@ -300,15 +414,22 @@ def describe_f32_bits(u: int) -> str:
     return f"{val:.10g}"
 
 
-def generate_f32_cases(fmt: str) -> list[dict]:
-    """Generate boundary, midpoint, predecessor, successor, and special binary32 cases."""
+def generate_f32_cases(
+    fmt: str,
+    *,
+    mirror_negatives: bool = True,
+    include_all_finite: bool = True,
+    random_count: int = 2048,
+    seed: int = 0x465038,
+) -> list[dict]:
+    """Generate symmetric boundary, midpoint, predecessor, successor, all-finite,
+    and deterministic seeded randomized binary32 cases (F09)."""
     table = _FINITE_TABLES[fmt]
     max_val = table[-1][1]
     prev_val = table[-2][1]
     overflow_mid = max_val + (max_val - prev_val) / 2
     min_sub = table[1][1]
 
-    # Curated canonical cases (all derived mathematically, zero hand hex!).
     raw_u32: list[tuple[str, int]] = []
     seen: set[int] = set()
 
@@ -318,34 +439,41 @@ def generate_f32_cases(fmt: str) -> list[dict]:
             seen.add(u)
             raw_u32.append((label, u))
 
+    def add_sym(label: str, u: int) -> None:
+        add(label, u)
+        if mirror_negatives:
+            add(f"{label} (neg)", u | 0x80000000)
+
     # Signed zeros & half-min-subnormal midpoint + neighbors.
     add("+0.0", 0x00000000)
     add("-0.0", 0x80000000)
     half_sub_u = f32_to_u32(float(min_sub / 2))
-    add("min_sub/2 - ulp", half_sub_u - 1)
-    add("min_sub/2 (tie->0)", half_sub_u)
-    add("min_sub/2 + ulp", half_sub_u + 1)
+    add_sym("min_sub/2 - ulp", half_sub_u - 1)
+    add_sym("min_sub/2 (tie->0)", half_sub_u)
+    add_sym("min_sub/2 + ulp", half_sub_u + 1)
 
-    # All midpoints between consecutive positive finite FP8 values, plus pred/succ.
+    # All representable finite FP8 values (both positive and negative).
+    if include_all_finite:
+        for code, val in table:
+            add_sym(f"exact(0x{code:02x})", f32_to_u32(float(val)))
+
+    # All midpoints between consecutive positive finite FP8 values, plus pred/succ (mirrored to negative).
     for i in range(len(table) - 1):
         c0, v0 = table[i]
         c1, v1 = table[i + 1]
         mid_f = (v0 + v1) / 2
         mid_u = f32_to_u32(float(mid_f))
-        add(f"mid(0x{c0:02x},0x{c1:02x}) - ulp", mid_u - 1)
-        add(f"mid(0x{c0:02x},0x{c1:02x}) tie", mid_u)
-        add(f"mid(0x{c0:02x},0x{c1:02x}) + ulp", mid_u + 1)
+        add_sym(f"mid(0x{c0:02x},0x{c1:02x}) - ulp", mid_u - 1)
+        add_sym(f"mid(0x{c0:02x},0x{c1:02x}) tie", mid_u)
+        add_sym(f"mid(0x{c0:02x},0x{c1:02x}) + ulp", mid_u + 1)
 
     # Max finite, overflow midpoint + pred/succ, and explicit above-overflow values.
     max_u = f32_to_u32(float(max_val))
     ov_u = f32_to_u32(float(overflow_mid))
-    add("max_finite", max_u)
-    add("max_finite (neg)", max_u | 0x80000000)
-    add("overflow_mid - ulp", ov_u - 1)
-    add("overflow_mid (tie)", ov_u)
-    add("overflow_mid + ulp", ov_u + 1)
-    add("overflow_mid (neg)", ov_u | 0x80000000)
-    add("overflow_mid + ulp (neg)", (ov_u + 1) | 0x80000000)
+    add_sym("max_finite", max_u)
+    add_sym("overflow_mid - ulp", ov_u - 1)
+    add_sym("overflow_mid (tie)", ov_u)
+    add_sym("overflow_mid + ulp", ov_u + 1)
 
     # Extra named values referenced in prior notes & F01/F02 checks.
     for label, u in (
@@ -370,6 +498,26 @@ def generate_f32_cases(fmt: str) -> list[dict]:
     ):
         add(label, u)
 
+    # Deterministic seeded randomized raw u32 patterns (subnormals, active exponents, full u32).
+    if random_count > 0:
+        rng = random.Random(seed ^ (0xE4 if fmt == "e4m3fn" else 0xE5))
+        for idx in range(random_count):
+            if idx % 4 == 0:
+                # Active FP8 exponent range (biased f32 exp 100..150) for dense rounding coverage.
+                sign = rng.getrandbits(1)
+                exp = rng.randint(100, 150)
+                mant = rng.getrandbits(23)
+                u = (sign << 31) | (exp << 23) | mant
+            elif idx % 4 == 1:
+                # Binary32 subnormals & very small magnitudes.
+                sign = rng.getrandbits(1)
+                exp = rng.randint(0, 10)
+                mant = rng.getrandbits(23)
+                u = (sign << 31) | (exp << 23) | mant
+            else:
+                u = rng.getrandbits(32)
+            add(f"rand_{idx}", u)
+
     out = []
     for label, u in raw_u32:
         sign, kind, _mag = f32_bits_to_exact(u)
@@ -384,6 +532,59 @@ def generate_f32_cases(fmt: str) -> list[dict]:
             }
         )
     return out
+
+
+def qualify_16bit_widening_to_f32(torch_mod, device) -> dict[str, dict]:
+    """Separately qualify CUDA ``float16 -> float32`` and ``bfloat16 -> float32``
+    widening across all 65,536 raw bit patterns against independent Fraction decoders."""
+    all16 = torch_mod.arange(65536, device=device, dtype=torch_mod.int32).to(
+        torch_mod.uint16
+    )
+    summary = {}
+    for name, dt, exact_fn in (
+        ("float16", torch_mod.float16, f16_bits_to_exact),
+        ("bfloat16", torch_mod.bfloat16, bf16_bits_to_exact),
+    ):
+        widened = [
+            v & 0xFFFFFFFF
+            for v in all16.view(dt)
+            .to(torch_mod.float32)
+            .view(torch_mod.int32)
+            .cpu()
+            .tolist()
+        ]
+        non_nan_mismatches = 0
+        pos_nan_preserved = 0
+        neg_nan_preserved = 0
+        neg_nan_canonicalized_pos = 0
+        for u16, u32 in enumerate(widened):
+            s16, k16, m16 = exact_fn(u16)
+            s32, k32, m32 = f32_bits_to_exact(u32)
+            if k16 == "nan":
+                if k32 != "nan":
+                    non_nan_mismatches += 1
+                elif s16 == 0 and s32 == 0:
+                    pos_nan_preserved += 1
+                elif s16 == 1 and s32 == 1:
+                    neg_nan_preserved += 1
+                elif s16 == 1 and s32 == 0:
+                    neg_nan_canonicalized_pos += 1
+            elif (s16, k16, m16) != (s32, k32, m32):
+                # Normal/subnormal kind can promote (f16 subnormal -> f32 normal),
+                # so compare exact signed value and inf/zero classification.
+                if k16 in ("zero", "inf"):
+                    if (s16, k16) != (s32, k32):
+                        non_nan_mismatches += 1
+                elif s16 != s32 or m16 != m32:
+                    non_nan_mismatches += 1
+        summary[name] = {
+            "total": 65536,
+            "non_nan_mismatches": non_nan_mismatches,
+            "pos_nan_preserved": pos_nan_preserved,
+            "neg_nan_preserved": neg_nan_preserved,
+            "neg_nan_canonicalized_pos": neg_nan_canonicalized_pos,
+        }
+    return summary
 
 
 # ---------------------------------------------------------------------------
@@ -699,8 +900,13 @@ def worker_cubecl(gpu: str) -> dict:
     nvrtc_res = _nvrtc_cuda_fp8_probe(torch, device_idx, cases_by_fmt)
 
     # 5. Exact reference + CubeCL minifloat.rs simulation summaries (exhaustive 16-bit!).
+    # Raw u16 inputs feed independent binary16/bfloat16 Fraction decoders directly (F03),
+    # without routing the mathematical oracle through PyTorch widening.
     exhaustive_16_summaries = {}
-    for src_name in ("float16", "bfloat16"):
+    for src_name, enc16_ref in (
+        ("float16", encode_f16_bits_ref),
+        ("bfloat16", encode_bf16_bits_ref),
+    ):
         u32s = src16_f32_u32[src_name]
         exhaustive_16_summaries[src_name] = {}
         for fmt, default_ov in (
@@ -708,10 +914,10 @@ def worker_cubecl(gpu: str) -> dict:
             ("e5m2", "overflow_to_inf"),
         ):
             ref_pytorch = [
-                encode_f32_bits_ref(u, fmt, overflow=default_ov) for u in u32s
+                enc16_ref(u16, fmt, overflow=default_ov) for u16 in range(65536)
             ]
             ref_sat = [
-                encode_f32_bits_ref(u, fmt, overflow="saturate_finite") for u in u32s
+                enc16_ref(u16, fmt, overflow="saturate_finite") for u16 in range(65536)
             ]
             sim_sat = [
                 simulate_cubecl_minifloat_encode(u, fmt, overflow="saturate_finite")
