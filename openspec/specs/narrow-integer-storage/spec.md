@@ -60,12 +60,12 @@ Pointwise kernels over contiguous aligned `int8`, `int16`, `int32`, and `uint8` 
 
 ### Requirement: Public int32 indexing operators and internal narrow-integer address expressions
 
-Public indexing operators (`x[idx]`, `index_select`, `F.embedding`, `gather`) SHALL admit `int32` indices preserving eager CUDA per-op negative-index rules and `uint8` mask semantics. Internal `indirect_indexing` SHALL widen `int8`/`int16`/`int32`/`uint8` to `int64` before the `[0, size)` check. Direct non-atomic stores in indirect reads SHALL admit all storage dtypes; `atomic_add` stays `float32`.
+Public indexing ops (`x[idx]`, `index_select`, `F.embedding`, `gather`) SHALL admit `int32` indices preserving per-op negative-index rules (`x[idx]` wraps; `F.embedding`/`gather` trap OOB) and `uint8` masks. Compiled `index_select` negative wrapping is an upstream PyTorch `torch._decomp` eager-vs-compiled discrepancy matching Triton and SHALL NOT alter backend bounds checks. Internal `indirect_indexing` SHALL widen narrow ints to `int64` before the `[0, size)` check. Direct non-atomic stores SHALL admit all storage dtypes; `atomic_add` stays `float32`.
 
 #### Scenario: Public int32 indexing preserves per-operator negative-index semantics
 
 - **WHEN** `x[idx]` (including negative indices wrapped to `[0, N)`), `torch.index_select(x, 0, idx)`, `F.embedding(idx, weight)`, and `torch.gather(x, 0, idx)` are compiled with `int32` index tensors over both floating-point and narrow-integer value tables
-- **THEN** every valid index matches eager CUDA bit for bit, `x[idx]` (and `index_select` as decomposed by PyTorch `torch._decomp`) preserves negative-index wrapping, and non-wrapping operators (`F.embedding`, `gather`) reject out-of-range or negative indices via device bounds checks without unchecked memory accesses
+- **THEN** every valid index matches eager CUDA bit for bit, `x[idx]` preserves negative-index wrapping, non-wrapping operators (`F.embedding`, `gather`) reject negative and upper-OOB indices via device bounds checks without unchecked memory accesses, and compiled `torch.index_select` matches Inductor+Triton's decomposed negative-index wrapping (classified as an upstream eager-versus-compiled discrepancy on pinned PyTorch)
 
 #### Scenario: Public uint8 mask semantics and rejected narrow index dtypes are preserved
 

@@ -1108,6 +1108,7 @@ def test_public_int32_indexing_ops_and_uint8_mask_semantics(tmp_path):
         LAUNCH_HELPER
         + """
 import torch.nn.functional as F
+from cubecl_torch.compiler.errors import UnsupportedCubeCL
 from cubecl_torch.inductor import kernels
 from cubecl_torch.runtime import trace
 
@@ -1116,7 +1117,7 @@ idx_wrap = torch.tensor([-16, -15, -1, 0, 1, 7, 15, -3], device="cuda", dtype=to
 idx_pos = torch.tensor([0, 1, 7, 15, 3, 12, 5, 0], device="cuda", dtype=torch.int32)
 idx_2d = torch.tensor([[0, 2, 1, 3], [3, 1, 2, 0]], device="cuda", dtype=torch.int32)
 
-# 1. Public int32 indexing across float AND narrow-integer value tables.
+# 1. Public int32 indexing across float AND narrow-integer value tables (including exact boundaries).
 for label, dt in (
     ("f32", torch.float32),
     ("f16", torch.float16),
@@ -1136,53 +1137,90 @@ for label, dt in (
         table2d = (torch.arange(16 * 8, device="cuda", dtype=torch.int64) - (64 if dt != torch.uint8 else -120)).to(dt).view(16, 8)
         g_src = (torch.arange(16, device="cuda", dtype=torch.int64) - (8 if dt != torch.uint8 else -120)).to(dt).view(4, 4)
 
-    # x[idx]: preserves negative-index wrapping.
+    # x[idx]: preserves negative-index wrapping across exact boundaries [-N, -1, 0, N-1].
     out[f"adv_{label}"] = check_exact(lambda x, i: x[i], table1d, idx_wrap)
-    # index_select: PyTorch's torch._decomp lowers to x[idx]; valid indices match eager bit for bit.
+    # index_select: valid boundary indices [0, N-1] match eager bit for bit.
     out[f"index_select_{label}"] = check_exact(lambda x, i: torch.index_select(x, 0, i), table2d, idx_pos)
-    # gather: non-wrapping bounds check.
+    # gather: non-wrapping bounds check over exact boundaries [0, N-1].
     out[f"gather_{label}"] = check_exact(lambda x, i: torch.gather(x, 0, i), g_src, idx_2d)
-    # F.embedding: float tables (PyTorch eager embedding supports float/int; test float + int32/int8).
+    # F.embedding: exact boundaries [0, N-1].
     if dt in (torch.float32, torch.float16, torch.bfloat16, torch.int32, torch.int8, torch.uint8):
         out[f"embedding_{label}"] = check_exact(lambda i, w: F.embedding(i, w), idx_pos, table2d)
 
-# 2. Verify non-wrapping ops emit require_in_range indirect op without negative-wrapping where,
-# while x[idx] emits a where-wrapped indirect op.
-def capture_indirect_ops(fn, *args):
+# 1b. Upstream eager-versus-compiled semantic discrepancy for index_select with negative int32 indices:
+# PyTorch eager CUDA asserts 0 <= idx < size, while torch._decomp lowers aten.index_select to x[idx],
+# so compiled CubeCL matches Inductor+Triton's negative wrapping (-1 -> N-1, -N -> 0).
+f32_2d = torch.arange(16 * 8, device="cuda", dtype=torch.float32).view(16, 8)
+neg_idx = torch.tensor([-16, -1, 0, 15], device="cuda", dtype=torch.int32)
+torch._dynamo.reset()
+compiled_isel = torch.compile(lambda x, i: torch.index_select(x, 0, i), backend=ci.compile_backend)
+got_isel_neg = compiled_isel(f32_2d, neg_idx)
+torch.cuda.synchronize()
+assert torch.equal(got_isel_neg, f32_2d[neg_idx]), (got_isel_neg, f32_2d[neg_idx])
+out["index_select_neg_wrapped"] = True
+
+# 2. Trace SSA dependencies of each require_in_range indirect op (not merely any where op in the kernel).
+def capture_indirect_ssa(fn, *args):
     torch._dynamo.reset()
     with trace.scoped():
         start = len(trace.EVENTS)
         torch.compile(fn, backend=ci.compile_backend)(*args)
         torch.cuda.synchronize()
         events = [e for e in list(trace.EVENTS)[start:] if e.get("event") == "kernel"]
-    ops = [op for e in events for op in e["descriptor"]["ops"]]
+    indirect_found = False
+    indirect_fed_by_where = False
+    for e in events:
+        ops = e["descriptor"]["ops"]
+        by_id = {op["id"]: op for op in ops if "id" in op}
+        for op in ops:
+            if op["op"] == "indirect" and op.get("bounds") == "require_in_range":
+                indirect_found = True
+                stack = list(op.get("args", ()))
+                seen = set()
+                while stack:
+                    cur = stack.pop()
+                    if cur in seen or cur not in by_id:
+                        continue
+                    seen.add(cur)
+                    node = by_id[cur]
+                    if node["op"] == "where":
+                        indirect_fed_by_where = True
+                        break
+                    stack.extend(node.get("args", ()))
     return {
-        "has_indirect": any(op["op"] == "indirect" and op.get("bounds") == "require_in_range" for op in ops),
-        "has_where": any(op["op"] == "where" for op in ops),
+        "has_indirect": indirect_found,
+        "indirect_fed_by_where": indirect_fed_by_where,
     }
 
 f32_1d = torch.arange(16, device="cuda", dtype=torch.float32)
-f32_2d = torch.arange(16 * 8, device="cuda", dtype=torch.float32).view(16, 8)
 f32_4x4 = torch.arange(16, device="cuda", dtype=torch.float32).view(4, 4)
-out["ir_adv"] = capture_indirect_ops(lambda x, i: x[i], f32_1d, idx_wrap)
-out["ir_index_select"] = capture_indirect_ops(lambda x, i: torch.index_select(x, 0, i), f32_2d, idx_pos)
-out["ir_embedding"] = capture_indirect_ops(lambda i, w: F.embedding(i, w), idx_pos, f32_2d)
-out["ir_gather"] = capture_indirect_ops(lambda x, i: torch.gather(x, 0, i), f32_4x4, idx_2d)
+out["ir_adv"] = capture_indirect_ssa(lambda x, i: x[i], f32_1d, idx_wrap)
+out["ir_index_select"] = capture_indirect_ssa(lambda x, i: torch.index_select(x, 0, i), f32_2d, idx_pos)
+out["ir_embedding"] = capture_indirect_ssa(lambda i, w: F.embedding(i, w), idx_pos, f32_2d)
+out["ir_gather"] = capture_indirect_ssa(lambda x, i: torch.gather(x, 0, i), f32_4x4, idx_2d)
 
 # 3. Public uint8 advanced indexing retains PyTorch boolean-mask semantics (never treated as int indices).
+# Numerical assertion stays strictly OUTSIDE the exception handler; only recognized
+# unsupported-op / Dynamo fake-tensor rejections are accepted.
 u8_mask = torch.tensor([1, 0, 1, 0, 0, 1, 0, 1], device="cuda", dtype=torch.uint8)
 vals = torch.tensor([10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0], device="cuda")
 want_masked = vals[u8_mask]
 assert want_masked.tolist() == [10.0, 30.0, 60.0, 80.0], want_masked.tolist()
 torch._dynamo.reset()
+got_masked = None
 try:
     got_masked = torch.compile(lambda x, m: x[m], backend=ci.compile_backend)(vals, u8_mask)
     torch.cuda.synchronize()
+except (torch._dynamo.exc.TorchRuntimeError, UnsupportedCubeCL) as e:
+    msg = str(e)
+    assert (
+        "tensors used as indices" in msg
+        or "unsupported" in msg.lower()
+    ), f"unexpected uint8 mask rejection: {msg}"
+    out["uint8_mask"] = f"rejected:{type(e).__name__}"
+if got_masked is not None:
     assert torch.equal(got_masked, want_masked), (got_masked, want_masked)
     out["uint8_mask"] = "matched_mask_semantics"
-except Exception as e:
-    # Refusing dynamic-output masked selection is acceptable; misrouting as integer indexing is not.
-    out["uint8_mask"] = f"rejected:{type(e).__name__}"
 
 # 4. atomic_add (scatter_add) remains restricted to float32 (integer tables stay refused).
 for label, dt in (("i32", torch.int32), ("i8", torch.int8), ("u8", torch.uint8)):
@@ -1204,26 +1242,34 @@ print(json.dumps(out))
     )
     result = run_python(code, tmp_path)
     for key, val in result.items():
-        if key.startswith(("adv_", "index_select_", "gather_", "embedding_")):
+        if (
+            key.startswith(("adv_", "index_select_", "gather_", "embedding_"))
+            and key != "index_select_neg_wrapped"
+        ):
             assert val > 0, (key, val)
-    # PyTorch decomposes index_select -> x[idx], so both adv and index_select
-    # wrap negatives with where() before require_in_range, whereas F.embedding
-    # and torch.gather pass the index directly to require_in_range without wrapping.
+    assert result["index_select_neg_wrapped"] is True
+    # SSA dependency check: x[idx] and decomposed index_select feed a where()
+    # into require_in_range; F.embedding and torch.gather do not.
     for wrapping in ("ir_adv", "ir_index_select"):
         assert result[wrapping]["has_indirect"] is True, (wrapping, result[wrapping])
-        assert result[wrapping]["has_where"] is True, (wrapping, result[wrapping])
+        assert result[wrapping]["indirect_fed_by_where"] is True, (
+            wrapping,
+            result[wrapping],
+        )
     for non_wrapping in ("ir_embedding", "ir_gather"):
         assert result[non_wrapping]["has_indirect"] is True, (
             non_wrapping,
             result[non_wrapping],
         )
-        assert result[non_wrapping]["has_where"] is False, (
+        assert result[non_wrapping]["indirect_fed_by_where"] is False, (
             non_wrapping,
             result[non_wrapping],
         )
-    assert result["uint8_mask"] == "matched_mask_semantics" or result[
-        "uint8_mask"
-    ].startswith("rejected:"), result["uint8_mask"]
+    assert result["uint8_mask"] in (
+        "matched_mask_semantics",
+        "rejected:TorchRuntimeError",
+        "rejected:UnsupportedCubeCL",
+    ), result["uint8_mask"]
     for label in ("i32", "i8", "u8"):
         msg, no_compile = result[f"atomic_{label}"]
         assert no_compile and "atomic" in msg.lower(), (label, msg)
@@ -1435,20 +1481,104 @@ kernel = LoadedKernel(art)
 table = torch.arange(128, device="cuda", dtype=torch.int32)
 idx = torch.tensor([{bad_value}], device="cuda", dtype=torch.{idx_name})
 out = torch.empty(1, device="cuda", dtype=torch.int32)
+kernel([1, 128], table, idx, out)
+launched = kernel.launch_count
 try:
-    kernel([1, 128], table, idx, out)
     torch.cuda.synchronize()
-    outcome = "accepted"
-except RuntimeError:
-    outcome = "trapped"
-print(json.dumps({{"outcome": outcome}}))
+    outcome, msg = "accepted", ""
+except RuntimeError as e:
+    outcome, msg = "trapped", str(e)
+print(json.dumps({{"outcome": outcome, "launched": launched, "msg": msg}}))
 """
-    assert run_python(code, tmp_path) == {"outcome": "trapped"}
+    res = run_python(code, tmp_path)
+    assert res["outcome"] == "trapped" and res["launched"] == 1, res
+    low = res["msg"].lower()
+    assert any(
+        k in low
+        for k in (
+            "unspecified launch failure",
+            "cuda_error_launch_failed",
+            "illegal instruction",
+            "trap",
+            "device-side assert",
+        )
+    ), res
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or os.environ.get("CUBECL_TORCH_GPU_TRAPS") != "1",
+    reason="faults the GPU on purpose (set CUBECL_TORCH_GPU_TRAPS=1)",
+)
+@pytest.mark.parametrize(
+    ("op_kind", "bad_value"),
+    [
+        ("adv", -17),
+        ("adv", 16),
+        ("embedding", -1),
+        ("embedding", 16),
+        ("gather", -1),
+        ("gather", 4),
+    ],
+)
+def test_public_int32_indexing_oob_device_trap(tmp_path, op_kind, bad_value):
+    """F05: Public int32 indexing OOB cases execute and trap on device in isolated subprocesses."""
+    code = f"""
+import torch.nn.functional as F
+from cubecl_torch.testing.fixtures import native_launches
+
+if {op_kind!r} == "adv":
+    table = torch.arange(16, device="cuda", dtype=torch.float32)
+    valid_idx = torch.tensor([0, 15], device="cuda", dtype=torch.int32)
+    bad_idx = torch.tensor([{bad_value}, 0], device="cuda", dtype=torch.int32)
+    fn = lambda t, i: t[i]
+elif {op_kind!r} == "embedding":
+    table = torch.arange(16 * 4, device="cuda", dtype=torch.float32).view(16, 4)
+    valid_idx = torch.tensor([0, 15], device="cuda", dtype=torch.int32)
+    bad_idx = torch.tensor([{bad_value}, 0], device="cuda", dtype=torch.int32)
+    fn = lambda t, i: F.embedding(i, t)
+else:
+    table = torch.arange(16, device="cuda", dtype=torch.float32).view(4, 4)
+    valid_idx = torch.tensor([[0, 1, 2, 3]], device="cuda", dtype=torch.int32)
+    bad_idx = torch.tensor([[{bad_value}, 0, 1, 2]], device="cuda", dtype=torch.int32)
+    fn = lambda t, i: torch.gather(t, 0, i)
+
+compiled = torch.compile(fn, backend=ci.compile_backend)
+# Warm compile & verify valid boundary execution succeeds first.
+_ = compiled(table, valid_idx)
+torch.cuda.synchronize()
+before = native_launches()
+_ = compiled(table, bad_idx)
+launched = native_launches() - before
+try:
+    torch.cuda.synchronize()
+    outcome, msg = "accepted", ""
+except RuntimeError as e:
+    outcome, msg = "trapped", str(e)
+print(json.dumps({{"outcome": outcome, "launched": launched, "msg": msg}}))
+"""
+    res = run_python(code, tmp_path)
+    assert res["outcome"] == "trapped" and res["launched"] > 0, res
+    low = res["msg"].lower()
+    assert any(
+        k in low
+        for k in (
+            "unspecified launch failure",
+            "cuda_error_launch_failed",
+            "illegal instruction",
+            "trap",
+            "device-side assert",
+        )
+    ), res
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_direct_integer_inputs_in_reductions_and_cubek_bridge(tmp_path):
-    """Group 3.3(a): Direct non-indirect integer inputs in float-accumulated CubeK reductions."""
+    """Group 3.3(a) + F07: Direct non-indirect integer inputs in float-accumulated CubeK reductions.
+
+    Covers ordinary magnitudes, destination-specific dtype limits, and FP32
+    representability boundaries around 2^24 (qualifying explicit int->float32
+    conversion independently of summation rounding via exact single-entry rows).
+    """
     code = """
 from cubecl_torch.runtime import bridge
 
@@ -1493,6 +1623,85 @@ for label, dt in (
         )
         assert torch.allclose(got2, want, rtol=1e-5, atol=1e-4), case_name
         out[case_name] = launches
+
+# F07: Destination-specific dtype limits and FP32 representability boundaries (2^24).
+# Each row places a single non-zero boundary value among zeros so the sum is exact
+# in float32 (zero reassociation noise), qualifying explicit int->float32 conversion
+# bit-for-bit independently of reduction rounding.
+limit_cases = {
+    "int8": (torch.int8, [-128, -127, -1, 0, 1, 126, 127]),
+    "uint8": (torch.uint8, [0, 1, 127, 128, 254, 255]),
+    "int16": (torch.int16, [-32768, -32767, -256, -1, 0, 1, 256, 32766, 32767]),
+    "int32": (
+        torch.int32,
+        [
+            -(1 << 31),
+            -(1 << 31) + 1,
+            -(1 << 24) - 3,
+            -(1 << 24) - 2,
+            -(1 << 24) - 1,
+            -(1 << 24),
+            (1 << 24) - 1,
+            (1 << 24),
+            (1 << 24) + 1,
+            (1 << 24) + 2,
+            (1 << 24) + 3,
+            (1 << 31) - 2,
+            (1 << 31) - 1,
+        ],
+    ),
+    "int64": (
+        torch.int64,
+        [
+            -(1 << 63),
+            -(1 << 53) - 1,
+            -(1 << 53),
+            -(1 << 31),
+            -(1 << 24) - 1,
+            -(1 << 24),
+            (1 << 24),
+            (1 << 24) + 1,
+            (1 << 24) + 3,
+            (1 << 31),
+            (1 << 53),
+            (1 << 53) + 1,
+            (1 << 63) - 1,
+        ],
+    ),
+}
+for label, (dt, vals) in limit_cases.items():
+    r = len(vals)
+    exact_rows = torch.zeros((r, 128), device="cuda", dtype=dt)
+    for row_idx, v in enumerate(vals):
+        exact_rows[row_idx, (row_idx * 11 + 3) % 128] = v
+    torch._dynamo.reset()
+    f = torch.compile(lambda t: t.float().sum(-1), backend=ci.compile_backend)
+    want = exact_rows.float().sum(-1)
+    # Also verify exact_rows.float().sum(-1) equals direct float32 conversion of vals.
+    want_conv = torch.tensor(vals, device="cuda", dtype=dt).float()
+    assert torch.equal(want, want_conv), (label, want, want_conv)
+    got = f(exact_rows)
+    torch.cuda.synchronize()
+    before = bridge.launch_count()
+    got2 = f(exact_rows)
+    torch.cuda.synchronize()
+    assert torch.equal(got, want), (label, got, want)
+    assert torch.equal(got2, want), (label, got2, want)
+    out[f"exact_conv_limits_{label}"] = bridge.launch_count() - before
+
+    # Multi-element large-magnitude rows at dtype limits (within float32 reduction band).
+    full_rows = torch.tensor(vals, device="cuda", dtype=dt).repeat(4, (128 + r - 1) // r)[:, :128].contiguous()
+    torch._dynamo.reset()
+    f_full = torch.compile(lambda t: t.float().sum(-1), backend=ci.compile_backend)
+    want_full = full_rows.float().sum(-1)
+    got_full = f_full(full_rows)
+    torch.cuda.synchronize()
+    before = bridge.launch_count()
+    got_full2 = f_full(full_rows)
+    torch.cuda.synchronize()
+    assert torch.allclose(got_full, want_full, rtol=1e-5, atol=1e-4), (label, got_full, want_full)
+    assert torch.allclose(got_full2, want_full, rtol=1e-5, atol=1e-4), label
+    out[f"full_limits_{label}"] = bridge.launch_count() - before
 
 print(json.dumps(out))
 """
@@ -1853,6 +2062,109 @@ def test_composed_reduction_non_reduced_integer_outputs_exact_strided_and_aliase
         assert torch.equal(disjoint_out[:rows], want_tag1), (int_name, "disjoint A")
         assert torch.equal(disjoint_out[rows:], want_tag1), (int_name, "disjoint B")
 
+        # 4b (F03): Interleaved same-width outputs with OVERLAPPING 1D bounding boxes
+        # (exercising g8b periodic-residue strided-footprint proof) + padding canary!
+        desc_inter, layout_inter = _composed_mixed_int_output_fixture(
+            rows,
+            cols,
+            int_name,
+            elem_out_stride=(cols * 3, 3),
+            duplicate_elem_out=True,
+        )
+        # Write distinct values (tag + 1 vs tag + 2) to buffer 4 vs buffer 6.
+        desc_inter["ops"].insert(
+            -1,
+            {
+                "id": "two",
+                "op": "constant",
+                "args": [],
+                "value": 2,
+                "dtype": int_name,
+                "semantic_dtype": int_name,
+            },
+        )
+        desc_inter["ops"].insert(
+            -1,
+            {
+                "id": "tag2",
+                "op": "add",
+                "args": ["tag", "two"],
+                "dtype": int_name,
+                "semantic_dtype": int_name,
+            },
+        )
+        desc_inter["ops"][-1]["args"] = ["tag2"]
+        inter_sentinel = 77
+        inter_backing = torch.full(
+            (rows, cols * 3), inter_sentinel, device="cuda", dtype=dt
+        )
+        inter_a = inter_backing[:, 0::3]
+        inter_b = inter_backing[:, 1::3]
+        span_a = (
+            (rows - 1) * inter_a.stride(0) + (cols - 1) * inter_a.stride(1) + 1
+        ) * dt.itemsize
+        assert inter_a.data_ptr() < inter_b.data_ptr() < inter_a.data_ptr() + span_a
+        bridge.composed_reduce_launch(
+            desc_inter,
+            layout_inter,
+            (x, tag, rtag, out_f32, inter_a, out_outer, inter_b),
+            CUBEK_RULE,
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(inter_a, tag + 1), (int_name, "interleaved A")
+        assert torch.equal(inter_b, tag + 2), (int_name, "interleaved B")
+        assert (inter_backing[:, 2::3] == inter_sentinel).all().item(), (
+            int_name,
+            "interleaved canary clobbered",
+        )
+
+        # 4c (F03): Unprovable store confinement on those exact same disjoint interleaved
+        # views (overlapping bounding boxes) MUST be refused fail-closed without writes.
+        desc_unconfined = {
+            **desc_inter,
+            "ops": [dict(op) for op in desc_inter["ops"]],
+        }
+        buf4_stores = [
+            i
+            for i, op in enumerate(desc_unconfined["ops"])
+            if op.get("op") == "store" and op.get("buffer") == 4
+        ]
+        assert len(buf4_stores) == 1
+        s4_idx = buf4_stores[0]
+        # Adding +1 to buffer 4's store index breaks confinement to view stride (cols*3, 3).
+        desc_unconfined["ops"][s4_idx] = {
+            **desc_unconfined["ops"][s4_idx],
+            "index": {
+                "op": "add",
+                "args": [
+                    desc_unconfined["ops"][s4_idx]["index"],
+                    {"op": "constant", "value": 1},
+                ],
+            },
+        }
+        unconfined_backing = torch.full(
+            (rows, cols * 3), inter_sentinel, device="cuda", dtype=dt
+        )
+        with pytest.raises(bridge.BridgeError, match="overlap in storage"):
+            bridge.composed_reduce_launch(
+                desc_unconfined,
+                layout_inter,
+                (
+                    x,
+                    tag,
+                    rtag,
+                    out_f32,
+                    unconfined_backing[:, 0::3],
+                    out_outer,
+                    unconfined_backing[:, 1::3],
+                ),
+                CUBEK_RULE,
+            )
+        assert (unconfined_backing == inter_sentinel).all().item(), (
+            int_name,
+            "unconfined refusal modified storage",
+        )
+
         # Overlapping integer outputs refused.
         overlap_out = torch.empty(rows + 4, cols, device="cuda", dtype=dt)
         with pytest.raises(bridge.BridgeError, match="overlap in storage"):
@@ -1880,31 +2192,495 @@ def test_composed_reduction_non_reduced_integer_outputs_exact_strided_and_aliase
                 CUBEK_RULE,
             )
 
-    # 5. End-to-end torch.compile composed reduction returning float reduction + exact int outputs.
+    # 4d (F03): Interleaved MIXED-WIDTH outputs (int32 + int16 + int8) in ONE backing
+    # storage with overlapping bounding boxes (8-byte record: [0..4)=i32, [4..6)=i16,
+    # [6]=i8, [7]=0x5A canary), plus actual mixed-width byte-overlap rejection!
+    def c(v):
+        return {"op": "constant", "value": v}
+
+    row_idx = {
+        "op": "add",
+        "args": [
+            {"op": "reduction"},
+            {"op": "mul", "args": [c(cols), {"op": "linear"}]},
+        ],
+    }
+
+    def strided_idx(rs, cs):
+        return {
+            "op": "add",
+            "args": [
+                {"op": "mul", "args": [c(cs), {"op": "reduction"}]},
+                {"op": "mul", "args": [c(rs), {"op": "linear"}]},
+            ],
+        }
+
+    desc_mixed_inter = {
+        "schema": 3,
+        "index_dtype": "int64",
+        "outer": c(rows),
+        "reduction_extent": c(cols),
+        "numel": c(rows),
+        "scalars": [],
+        "buffers": [
+            {
+                "access": "read",
+                "dtype": "float32",
+                "offset": c(0),
+                "size": [c(rows), c(cols)],
+                "stride": [c(cols), c(1)],
+            },
+            {
+                "access": "read",
+                "dtype": "int32",
+                "offset": c(0),
+                "size": [c(rows), c(cols)],
+                "stride": [c(cols), c(1)],
+            },
+            {
+                "access": "write",
+                "dtype": "float32",
+                "offset": c(0),
+                "size": [c(rows), c(cols)],
+                "stride": [c(cols), c(1)],
+            },
+            {
+                "access": "write",
+                "dtype": "int32",
+                "offset": c(0),
+                "size": [c(rows), c(cols)],
+                "stride": [c(cols * 2), c(2)],
+            },
+            {
+                "access": "write",
+                "dtype": "int16",
+                "offset": c(0),
+                "size": [c(rows), c(cols)],
+                "stride": [c(cols * 4), c(4)],
+            },
+            {
+                "access": "write",
+                "dtype": "int8",
+                "offset": c(0),
+                "size": [c(rows), c(cols)],
+                "stride": [c(cols * 8), c(8)],
+            },
+        ],
+        "ops": [
+            {
+                "id": "x",
+                "op": "load",
+                "args": [],
+                "buffer": 0,
+                "dtype": "float32",
+                "semantic_dtype": "float32",
+                "index": row_idx,
+            },
+            {
+                "id": "src_i32",
+                "op": "load",
+                "args": [],
+                "buffer": 1,
+                "dtype": "int32",
+                "semantic_dtype": "int32",
+                "index": row_idx,
+            },
+            {
+                "id": "s",
+                "op": "reduction",
+                "args": ["x"],
+                "dtype": "float32",
+                "semantic_dtype": "float32",
+                "source_dtype": "float32",
+                "accumulator_dtype": "float32",
+                "reduction_type": "sum",
+            },
+            {
+                "id": "inv_n",
+                "op": "constant",
+                "args": [],
+                "value": 1.0 / cols,
+                "dtype": "float32",
+                "semantic_dtype": "float32",
+            },
+            {
+                "id": "mean",
+                "op": "mul",
+                "args": ["s", "inv_n"],
+                "dtype": "float32",
+                "semantic_dtype": "float32",
+            },
+            {
+                "id": "centered",
+                "op": "sub",
+                "args": ["x", "mean"],
+                "dtype": "float32",
+                "semantic_dtype": "float32",
+            },
+            {
+                "id": "one32",
+                "op": "constant",
+                "args": [],
+                "value": 1,
+                "dtype": "int32",
+                "semantic_dtype": "int32",
+            },
+            {
+                "id": "v_i32",
+                "op": "add",
+                "args": ["src_i32", "one32"],
+                "dtype": "int32",
+                "semantic_dtype": "int32",
+            },
+            {
+                "id": "v_i16",
+                "op": "cast",
+                "args": ["v_i32"],
+                "dtype": "int16",
+                "semantic_dtype": "int16",
+            },
+            {
+                "id": "v_i8",
+                "op": "cast",
+                "args": ["v_i32"],
+                "dtype": "int8",
+                "semantic_dtype": "int8",
+            },
+            {
+                "op": "store",
+                "args": ["centered"],
+                "buffer": 2,
+                "dtype": "float32",
+                "semantic_dtype": "float32",
+                "index": row_idx,
+                "iteration_scope": "reduction",
+            },
+            {
+                "op": "store",
+                "args": ["v_i32"],
+                "buffer": 3,
+                "dtype": "int32",
+                "semantic_dtype": "int32",
+                "index": strided_idx(cols * 2, 2),
+                "iteration_scope": "reduction",
+            },
+            {
+                "op": "store",
+                "args": ["v_i16"],
+                "buffer": 4,
+                "dtype": "int16",
+                "semantic_dtype": "int16",
+                "index": strided_idx(cols * 4, 4),
+                "iteration_scope": "reduction",
+            },
+            {
+                "op": "store",
+                "args": ["v_i8"],
+                "buffer": 5,
+                "dtype": "int8",
+                "semantic_dtype": "int8",
+                "index": strided_idx(cols * 8, 8),
+                "iteration_scope": "reduction",
+            },
+        ],
+    }
+    mixed_layout = {
+        "outer": {"dims": [rows], "strides": [cols]},
+        "reduction": {"dims": [cols], "strides": [1]},
+    }
+    src_i32 = (
+        torch.arange(rows * cols, device="cuda", dtype=torch.int32) * 131 - 40000
+    ).view(rows, cols)
+    raw_rec = torch.full((rows, cols, 8), 0x5A, device="cuda", dtype=torch.uint8)
+    out_i32 = raw_rec.view(torch.int32)[:, :, 0]
+    out_i16 = raw_rec.view(torch.int16)[:, :, 2]
+    out_i8 = raw_rec.view(torch.int8)[:, :, 6]
+    span_i32 = ((rows - 1) * out_i32.stride(0) + (cols - 1) * out_i32.stride(1) + 1) * 4
+    assert out_i32.data_ptr() < out_i16.data_ptr() < out_i8.data_ptr()
+    assert out_i8.data_ptr() < out_i32.data_ptr() + span_i32
+    out_f32_m = torch.empty_like(x)
+    bridge.composed_reduce_launch(
+        desc_mixed_inter,
+        mixed_layout,
+        (x, src_i32, out_f32_m, out_i32, out_i16, out_i8),
+        CUBEK_RULE,
+    )
+    torch.cuda.synchronize()
+    assert torch.allclose(out_f32_m, want_centered, rtol=1e-5, atol=1e-4)
+    assert torch.equal(out_i32, src_i32 + 1)
+    assert torch.equal(out_i16, (src_i32 + 1).to(torch.int16))
+    assert torch.equal(out_i8, (src_i32 + 1).to(torch.int8))
+    assert (raw_rec[:, :, 7] == 0x5A).all().item(), "mixed-width byte canary clobbered"
+
+    # Actual mixed-width byte overlap: int16 at byte offset [2..4) overlaps int32 [0..4).
+    raw_overlap = torch.full((rows, cols, 8), 0x5A, device="cuda", dtype=torch.uint8)
+    with pytest.raises(bridge.BridgeError, match="overlap in storage"):
+        bridge.composed_reduce_launch(
+            desc_mixed_inter,
+            mixed_layout,
+            (
+                x,
+                src_i32,
+                out_f32_m,
+                raw_overlap.view(torch.int32)[:, :, 0],
+                raw_overlap.view(torch.int16)[:, :, 1],
+                raw_overlap.view(torch.int8)[:, :, 6],
+            ),
+            CUBEK_RULE,
+        )
+    assert (raw_overlap == 0x5A).all().item()
+
+    # 5 (F06). End-to-end torch.compile composed reduction returning float reduction + exact int outputs
+    # in ONE single fused schema-3 reduction kernel (verified via descriptor trace + warm got_f2 check).
     code = """
-from cubecl_torch.runtime import bridge
+from cubecl_torch.runtime import bridge, trace
 
 rows, cols = 32, 128
 x = torch.randn(rows, cols, device="cuda", dtype=torch.float32)
 out = {}
 for label, dt in (("int8", torch.int8), ("int16", torch.int16), ("int32", torch.int32), ("uint8", torch.uint8), ("int64", torch.int64)):
     tag = (torch.arange(rows * cols, device="cuda", dtype=torch.int64) - (60 if dt != torch.uint8 else -120)).to(dt).view(rows, cols)
-    fn = lambda f, t: (f - f.mean(-1, keepdim=True), t + 1)
+    # Sharing ``t`` in both the reduction input and non-reduced integer output fuses both stores into one schema-3 region.
+    fn = lambda f, t: ((f + t.float() * 0.01) - (f + t.float() * 0.01).mean(-1, keepdim=True), t + 1)
     torch._dynamo.reset()
-    compiled = torch.compile(fn, backend=ci.compile_backend)
-    want_f, want_t = fn(x, tag)
-    got_f, got_t = compiled(x, tag)
-    torch.cuda.synchronize()
+    with trace.scoped():
+        start = len(trace.EVENTS)
+        compiled = torch.compile(fn, backend=ci.compile_backend)
+        want_f, want_t = fn(x, tag)
+        got_f, got_t = compiled(x, tag)
+        torch.cuda.synchronize()
+        kernel_events = [e for e in list(trace.EVENTS)[start:] if e.get("event") == "kernel"]
     before = bridge.launch_count()
     got_f2, got_t2 = compiled(x, tag)
     torch.cuda.synchronize()
     assert torch.allclose(got_f, want_f, rtol=1e-5, atol=1e-4), label
+    assert torch.allclose(got_f2, want_f, rtol=1e-5, atol=1e-4), (label, "warm float")
     assert torch.equal(got_t, want_t) and torch.equal(got_t2, want_t), label
+    fused_regions = [
+        e["descriptor"]
+        for e in kernel_events
+        if e["descriptor"].get("schema") == 3
+        and {op["dtype"] for op in e["descriptor"]["ops"] if op["op"] == "store"} == {"float32", label}
+    ]
+    assert len(fused_regions) == 1, (label, len(kernel_events), [e["descriptor"].get("schema") for e in kernel_events])
     out[label] = bridge.launch_count() - before
 print(json.dumps(out))
 """
     e2e = run_python(code, tmp_path)
     assert all(v > 0 for v in e2e.values()), e2e
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_integer_reduction_forced_execution_paths(tmp_path):
+    """F04: Independently qualify native scalar, CubeK fused, HeldRow, Streaming, and prepared mixed-width paths."""
+    from cubecl_torch.compiler.plan import COMPOSED_REDUCE
+    from cubecl_torch.inductor.tuning import AutotunedKernel
+    from cubecl_torch.runtime import bridge
+
+    rows, cols = 8, 128
+    g = torch.Generator(device="cuda").manual_seed(29)
+    x = torch.randn(rows, cols, device="cuda", dtype=torch.float32, generator=g)
+    want_centered = x - x.mean(-1, keepdim=True)
+    cache = ArtifactCache(tmp_path)
+
+    def c(v):
+        return {"op": "constant", "value": v}
+
+    for int_name, dt in (("int8", torch.int8), ("int32", torch.int32)):
+        tag = (
+            (torch.arange(rows * cols, device="cuda", dtype=torch.int64) - 60)
+            .to(dt)
+            .view(rows, cols)
+        )
+        rtag = (torch.arange(rows, device="cuda", dtype=torch.int64) - 10).to(dt)
+        desc, layout = _composed_mixed_int_output_fixture(rows, cols, int_name)
+
+        # 1. Native scalar reduction (shared_tree_reduction_baseline) via direct LoadedKernel.
+        native_plan = PhysicalCandidate("shared_tree_reduction_baseline").to_dict()
+        native_kernel = LoadedKernel(
+            compile_descriptor(desc, native_plan, cache=cache).artifact
+        )
+        n_f32 = torch.empty_like(x)
+        n_elem = torch.empty_like(tag)
+        n_outer = torch.empty_like(rtag)
+        native_kernel((), x, tag, rtag, n_f32, n_elem, n_outer)
+        torch.cuda.synchronize()
+        assert torch.allclose(n_f32, want_centered, rtol=1e-5, atol=1e-4), (
+            int_name,
+            "native",
+        )
+        assert torch.equal(n_elem, tag + 1), (int_name, "native elem")
+        assert torch.equal(n_outer, rtag + 1), (int_name, "native outer")
+
+        # 2. CubeK fused_reduce on direct integer input -> float32 sum.
+        row_idx = {
+            "op": "add",
+            "args": [
+                {"op": "reduction"},
+                {"op": "mul", "args": [c(cols), {"op": "linear"}]},
+            ],
+        }
+        fused_desc = {
+            "schema": 3,
+            "index_dtype": "int64",
+            "outer": c(rows),
+            "reduction_extent": c(cols),
+            "numel": c(rows),
+            "scalars": [],
+            "buffers": [
+                {
+                    "access": "read",
+                    "dtype": int_name,
+                    "offset": c(0),
+                    "size": [c(rows), c(cols)],
+                    "stride": [c(cols), c(1)],
+                },
+                {
+                    "access": "write",
+                    "dtype": "float32",
+                    "offset": c(0),
+                    "size": [c(rows)],
+                    "stride": [c(1)],
+                },
+            ],
+            "ops": [
+                {
+                    "id": "xi",
+                    "op": "load",
+                    "args": [],
+                    "buffer": 0,
+                    "dtype": int_name,
+                    "semantic_dtype": int_name,
+                    "index": row_idx,
+                },
+                {
+                    "id": "xf",
+                    "op": "cast",
+                    "args": ["xi"],
+                    "dtype": "float32",
+                    "semantic_dtype": "float32",
+                },
+                {
+                    "id": "s",
+                    "op": "reduction",
+                    "args": ["xf"],
+                    "dtype": "float32",
+                    "semantic_dtype": "float32",
+                    "source_dtype": "float32",
+                    "accumulator_dtype": "float32",
+                    "reduction_type": "sum",
+                },
+                {
+                    "op": "store",
+                    "args": ["s"],
+                    "buffer": 1,
+                    "dtype": "float32",
+                    "semantic_dtype": "float32",
+                    "index": {"op": "linear"},
+                    "iteration_scope": "outer",
+                },
+            ],
+        }
+        fused_info = bridge.fused_reduce_candidates(0, fused_desc, layout)
+        fused_cand = next(
+            cand["name"] for cand in fused_info["candidates"] if cand["applicable"]
+        )
+        fused_out = torch.empty(rows, device="cuda", dtype=torch.float32)
+        bridge.fused_reduce(fused_desc, layout, (tag, fused_out), fused_cand)
+        torch.cuda.synchronize()
+        assert torch.allclose(fused_out, tag.float().sum(-1), rtol=1e-5, atol=1e-4), (
+            int_name,
+            fused_cand,
+        )
+
+        # 3. Forced CubeK composed HeldRow AND forced Streaming candidates, plus
+        #    prepared ComposedKernel execution across aligned -> shifted -> aligned transitions!
+        comp_info = bridge.composed_reduce_candidates(0, desc, layout)
+        held_cand = next(
+            (
+                cand["name"]
+                for cand in comp_info["candidates"]
+                if cand["applicable"] and cand["is_held"]
+            ),
+            None,
+        )
+        stream_cand = next(
+            (
+                cand["name"]
+                for cand in comp_info["candidates"]
+                if cand["applicable"] and not cand["is_held"]
+            ),
+            None,
+        )
+        assert held_cand is not None and stream_cand is not None, (
+            int_name,
+            comp_info["candidates"],
+        )
+
+        full_lay = {**layout, "offset": 0}
+        raw_layouts = {
+            "x": full_lay,
+            "tag": full_lay,
+            "store:3": full_lay,
+            "store:4": full_lay,
+        }
+        ak = AutotunedKernel(desc, 0, "baseline", layouts=raw_layouts)
+
+        tag_pad = torch.zeros(rows * cols + 3, device="cuda", dtype=dt)
+        tag_shifted = tag_pad[1 : 1 + rows * cols].view(rows, cols)
+        tag_shifted.copy_(tag)
+        out_elem_pad = torch.empty(rows * cols + 3, device="cuda", dtype=dt)
+        out_elem_shifted = out_elem_pad[1 : 1 + rows * cols].view(rows, cols)
+
+        for mode_label, cname in (("held", held_cand), ("streaming", stream_cand)):
+            # Direct forced candidate launch.
+            c_f32 = torch.empty_like(x)
+            c_elem = torch.empty_like(tag)
+            c_outer = torch.empty_like(rtag)
+            bridge.composed_reduce_launch(
+                desc, layout, (x, tag, rtag, c_f32, c_elem, c_outer), cname
+            )
+            torch.cuda.synchronize()
+            assert torch.allclose(c_f32, want_centered, rtol=1e-5, atol=1e-4), (
+                int_name,
+                mode_label,
+                cname,
+            )
+            assert torch.equal(c_elem, tag + 1), (int_name, mode_label, "elem")
+            assert torch.equal(c_outer, rtag + 1), (int_name, mode_label, "outer")
+
+            # Prepared ComposedKernel across aligned -> shifted (misaligned) -> aligned transitions.
+            ck = ak.compile(PhysicalCandidate(COMPOSED_REDUCE, candidate=cname))
+            p_f32 = torch.empty_like(x)
+            p_elem = torch.empty_like(tag)
+            p_outer = torch.empty_like(rtag)
+
+            ck((), x, tag, rtag, p_f32, p_elem, p_outer)
+            torch.cuda.synchronize()
+            assert len(ck.kernel._prepared_handles) == 1
+            assert torch.allclose(p_f32, want_centered, rtol=1e-5, atol=1e-4)
+            assert torch.equal(p_elem, tag + 1) and torch.equal(p_outer, rtag + 1)
+
+            # Alignment transition: shifted int input & output prepares a distinct handle.
+            p_f32.zero_()
+            p_outer.zero_()
+            ck((), x, tag_shifted, rtag, p_f32, out_elem_shifted, p_outer)
+            torch.cuda.synchronize()
+            assert len(ck.kernel._prepared_handles) == 2
+            assert torch.allclose(p_f32, want_centered, rtol=1e-5, atol=1e-4)
+            assert torch.equal(out_elem_shifted, tag + 1) and torch.equal(
+                p_outer, rtag + 1
+            )
+
+            # Transition back to aligned reuses cached handle without growing table.
+            p_f32.zero_()
+            p_elem.zero_()
+            p_outer.zero_()
+            ck((), x, tag, rtag, p_f32, p_elem, p_outer)
+            torch.cuda.synchronize()
+            assert len(ck.kernel._prepared_handles) == 2
+            assert torch.allclose(p_f32, want_centered, rtol=1e-5, atol=1e-4)
+            assert torch.equal(p_elem, tag + 1) and torch.equal(p_outer, rtag + 1)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
