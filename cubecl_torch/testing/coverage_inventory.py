@@ -185,12 +185,12 @@ OPS = {
     "load": (
         "core",
         "implemented",
-        "float32/16/bf16, bool, int64 storage; 0-d CPU float64 inputs as scalar values",
+        "float32/16/bf16, bool, int8/16/32/64, uint8 storage; 0-d CPU float64 inputs as scalar values",
     ),
     "store": (
         "core",
         "implemented",
-        "plain stores of float32/16/bf16, bool, int64; atomic_add float32 only (nondeterministic); no other store modes",
+        "plain stores of float32/16/bf16, bool, int8/16/32/64, uint8; atomic_add float32 only (nondeterministic); no other store modes",
     ),
     "masked": (
         "core",
@@ -225,7 +225,7 @@ OPS = {
     "indirect_indexing": (
         "core",
         "implemented",
-        "int64 indices, bounds checked on device; not in reductions or masked regions; no indirect quotient/modulo",
+        "int64 and int32 public indices (internal int8/16/32/uint8 widened to int64 before bounds check), bounds checked on device; not in reductions or masked regions; no indirect quotient/modulo",
     ),
     "check_bounds": (
         "core",
@@ -275,8 +275,11 @@ OPS = {
         "reduce",
         "implemented",
         (
-            "sum, max, min: float32/16/bf16 inputs, float32 accumulation; Welford: "
-            "float32; one reduction dimension, at most 4 per kernel"
+            "sum, max, min: float32/16/bf16 inputs (plus direct non-indirect int8/16/32/64 "
+            "and uint8 buffers cast to float32 across native scalar and CubeK fused/composed "
+            "paths; native vectorized reduction loads stay float32/16/bf16), float32 "
+            "accumulation; Welford: float32; one reduction dimension, at most 4 per kernel; "
+            "integer combiners refused (4x9.18)"
         ),
     ),
     "scan": ("scan", "missing", ""),
@@ -871,7 +874,7 @@ SURFACES = {
     "int64 storage": (
         "core",
         "implemented",
-        "load/store; values feed index arithmetic only",
+        "load/store (pointwise scalar and 2-lane 16B vector, plus direct non-indirect reduction/CubeK buffers); values feed integer arithmetic and indexing",
     ),
     "float64 storage": ("dtypes", "missing", "float64 runtime scalar values exist"),
     "fp8 storage (e4m3fn, e5m2)": ("dtypes", "missing", ""),

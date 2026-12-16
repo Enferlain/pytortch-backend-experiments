@@ -43,15 +43,15 @@ Statuses:
 | Item | Family | Status | Note |
 |---|---|---|---|
 | `constant` | `core` | implemented | float (finite, nan, inf), bool and integer literals (int8/16/32/64, uint8, range-checked per width) |
-| `load` | `core` | implemented | float32/16/bf16, bool, int64 storage; 0-d CPU float64 inputs as scalar values |
-| `store` | `core` | implemented | plain stores of float32/16/bf16, bool, int64; atomic_add float32 only (nondeterministic); no other store modes |
+| `load` | `core` | implemented | float32/16/bf16, bool, int8/16/32/64, uint8 storage; 0-d CPU float64 inputs as scalar values |
+| `store` | `core` | implemented | plain stores of float32/16/bf16, bool, int8/16/32/64, uint8; atomic_add float32 only (nondeterministic); no other store modes |
 | `masked` | `core` | implemented | bool mask, scalar-literal fill (float, bool or integer, range-checked) only; not around reductions or stores |
 | `where` | `core` | implemented | bool predicate; float, integer or bool operands promoted as torch.promote_types, floats computed in float32 |
 | `index_expr` | `core` | implemented | index values: int64 arithmetic, then cast to the requested integer width or floating dtype |
 | `value_expr` | `core` | implemented | index values: int64 arithmetic, then cast to the requested integer width or floating dtype |
 | `to_dtype` | `core` | implemented | between float32/16/bf16, bool and int8/16/32/64/uint8: float to integer truncates and wraps as eager (through int32, uint8 through int64; NaN and out-of-range included, where Triton saturates), narrowing wraps, to bool is != 0; float64 scalar values to float only |
 | `identity` | `core` | implemented | every value dtype, returned as is (Inductor's sign over bool; CSE) |
-| `indirect_indexing` | `core` | implemented | int64 indices, bounds checked on device; not in reductions or masked regions; no indirect quotient/modulo |
+| `indirect_indexing` | `core` | implemented | int64 and int32 public indices (internal int8/16/32/uint8 widened to int64 before bounds check), bounds checked on device; not in reductions or masked regions; no indirect quotient/modulo |
 | `check_bounds` | `core` | implemented | emits nothing: indirect indexing checks its own bounds, and only check_bounds without requested bounds is admitted (as Triton); requested bounds rejected (4z8.30) |
 | `store_reduction` | `core` | implemented | results of the implemented reductions |
 | `partial_accumulate` | `core` | missing |  |
@@ -66,7 +66,7 @@ Statuses:
 | `floor_to_int` | `extrema` | implemented | floor, then the cast to the requested dtype (Inductor's generic form) |
 | `round_to_int` | `extrema` | implemented | round, then the cast to the requested dtype (Inductor's generic form) |
 | `to_dtype_bitcast` | `int` | implemented | same-size reinterpretation; float16/bfloat16 values rounded to the source dtype first, as Triton |
-| `reduction` | `reduce` | implemented | sum, max, min: float32/16/bf16 inputs, float32 accumulation; Welford: float32; one reduction dimension, at most 4 per kernel |
+| `reduction` | `reduce` | implemented | sum, max, min: float32/16/bf16 inputs (plus direct non-indirect int8/16/32/64 and uint8 buffers cast to float32 across native scalar and CubeK fused/composed paths; native vectorized reduction loads stay float32/16/bf16), float32 accumulation; Welford: float32; one reduction dimension, at most 4 per kernel; integer combiners refused (4x9.18) |
 | `scan` | `scan` | missing |  |
 | `sort` | `scan` | missing |  |
 | `bucketize` | `scan` | missing |  |
@@ -241,7 +241,7 @@ Statuses:
 |---|---|---|---|
 | `float32/float16/bfloat16 storage` | `core` | implemented | direct strided, nonnegative strides |
 | `bool storage` | `core` | implemented | load/store and predicates; no bool arithmetic |
-| `int64 storage` | `core` | implemented | load/store; values feed index arithmetic only |
+| `int64 storage` | `core` | implemented | load/store (pointwise scalar and 2-lane 16B vector, plus direct non-indirect reduction/CubeK buffers); values feed integer arithmetic and indexing |
 | `float64 storage` | `dtypes` | missing | float64 runtime scalar values exist |
 | `fp8 storage (e4m3fn, e5m2)` | `dtypes` | missing |  |
 | `int8/int16/int32/uint8 storage` | `dtypes` | implemented | pointwise scalar/vector (<=16B, catalog widths 2/4/8), frexp int32 output, public int32 indexing + internal narrow-int widening, direct non-indirect reduction/CubeK buffers (4x9.11.1); uint16/32/64 rejected |
