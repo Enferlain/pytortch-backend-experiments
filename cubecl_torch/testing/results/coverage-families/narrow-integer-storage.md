@@ -2,7 +2,8 @@
 
 - **Change:** `narrow-integer-storage` (OpenSpec, bead `4x9.11.1`)
 - **Methodology:** [`cubecl_torch/testing/narrow_integer_timing.py`](../../narrow_integer_timing.py) (following `integer_timing.py` / `extrema_timing.py`): separate processes per backend, pinned by device name, 3.0 s initial + 0.5 s per-case GPU clock warm-up, 3 alternating rounds (`cubecl`/`triton` order swapped per round), PyTorch CUDA profiler summed device kernel duration per call over `CALLS = 100` back-to-back calls at `N = 4,194,304` (4M) elements. Each capture runs an untimed correctness check against eager CUDA before timing and asserts backend realization (`cubecl_launches_per_call >= 1` before timing on CubeCL, `kernels_per_call >= 1.0` from the timed profiler capture on both backends; all recorded runs executed with `1.0` / `1`).
-- **Raw data:** [`narrow-integer-storage.json`](narrow-integer-storage.json)
+- **Raw timing data:** [`narrow-integer-storage.json`](narrow-integer-storage.json)
+- **Structured qualification record:** [`narrow-integer-storage-qualification.json`](narrow-integer-storage-qualification.json)
 - **Spread criterion (`slower`):** `median(cubecl) > median(triton) * (1 + max_rel_spread(cubecl, triton))`, computed verbatim from `extrema_timing.summarize()`. We do **not** relabel `slower = true` cases as noise; small sub-microsecond regressions (`+0.4%` to `+1.8%`) are explicitly classified as **minor observed regressions**, separated from **within spread / faster (`slower = false`)** and from the **material regression / accepted performance exception (`int8_sum_rows`, bead `zoj`)**.
 
 ## Provenance

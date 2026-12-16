@@ -1,0 +1,175 @@
+{
+  "schema_version": 1,
+  "change": "narrow-integer-storage",
+  "bead": "pytortch-backend-experiments-4x9.11.1",
+  "parent_bead": "pytortch-backend-experiments-4x9.11",
+  "recorded_at": "2026-12-16",
+  "branch": "scoreboard-and-consolidation-plan",
+  "commits": {
+    "archive": "7dc7e6d57",
+    "change_groups": [
+      "e088be973",
+      "482f4e26a",
+      "62b9d076e",
+      "842af874f"
+    ],
+    "external_review_followups": [
+      "05b0dfba0",
+      "19d367795",
+      "79b08b418",
+      "896f5b22b"
+    ]
+  },
+  "canonical_specs": [
+    "openspec/specs/narrow-integer-storage/spec.md",
+    "openspec/specs/composed-reductions/spec.md",
+    "openspec/specs/float-sign-exponent/spec.md",
+    "openspec/specs/integer-arithmetic/spec.md"
+  ],
+  "archived_change": "openspec/changes/archive/2026-12-15-narrow-integer-storage",
+  "environment": {
+    "cubecl_upstream": "831ada82cdb14650934fccc1e68db8edf2fe51e3",
+    "cubecl_tree": "c27971b77114d68ea6f73c9c2287117e4ad6ce54",
+    "cubek_upstream": "c43230fd4c5c403abba0780217c51d25dfe1d21c",
+    "cubek_tree": "aa5bc646cda5453993eab420effaeff6da8e3759",
+    "python_version": "3.14.5",
+    "cubecl_gil_enabled": false,
+    "triton_gil_enabled_startup": false,
+    "triton_gil_enabled_after_compile": true,
+    "torch_version": "2.14.1+cu130",
+    "cuda_version": "13.0",
+    "triton_version": "3.8.0",
+    "driver_version": "621.14",
+    "gpus": {
+      "primary": {
+        "name": "NVIDIA GeForce RTX 3080",
+        "cuda_index": 1,
+        "uuid": "GPU-510ddc27-95ac-c62f-d49b-242cc5183c72",
+        "sm": [8, 6],
+        "display_active": false
+      },
+      "confirmation": {
+        "name": "NVIDIA GeForce RTX 3090",
+        "cuda_index": 0,
+        "uuid": "GPU-4cec666b-991c-fe31-e63f-6455bc828119",
+        "sm": [8, 6],
+        "display_active": true
+      }
+    }
+  },
+  "gates": {
+    "rust_native_tests": {
+      "command": "cargo test --manifest-path cubecl_torch/native/Cargo.toml",
+      "status": "PASS",
+      "passed": 33,
+      "failed": 0,
+      "breakdown": {
+        "unit_tests": 20,
+        "fp_rewrites": 13
+      }
+    },
+    "rust_fmt": {
+      "command": "cargo fmt --manifest-path cubecl_torch/native/Cargo.toml --check && cargo fmt --manifest-path cubecl_torch/native/bridge/Cargo.toml --check",
+      "status": "PASS"
+    },
+    "rust_clippy": {
+      "command": "cargo clippy --manifest-path cubecl_torch/native/Cargo.toml --all-targets -- -D warnings && cargo clippy --manifest-path cubecl_torch/native/bridge/Cargo.toml --all-targets -- -D warnings",
+      "status": "PASS"
+    },
+    "python_ruff": {
+      "command": "ruff format --check cubecl_torch/ && ruff check cubecl_torch/",
+      "status": "PASS",
+      "files_checked": 169
+    },
+    "openspec_validate": {
+      "command": "openspec validate --specs",
+      "status": "PASS",
+      "passed": 19,
+      "failed": 0
+    },
+    "pytest_full": {
+      "command": ".venv/bin/python -m pytest -q -n 4 -rs cubecl_torch/testing",
+      "status": "PASS",
+      "passed": 768,
+      "skipped": 16,
+      "failed": 0,
+      "duration_seconds": 1156.41,
+      "skipped_classification": [
+        {
+          "category": "structural_abi_na",
+          "count": 1,
+          "location": "cubecl_torch/testing/test_contracts_runtime.py:206",
+          "reason": "float32 vector8 exceeds the 16-byte transaction"
+        },
+        {
+          "category": "opt_in_gpu_traps",
+          "count": 5,
+          "location": "cubecl_torch/testing/test_contracts_effects.py:441",
+          "env": "CUBECL_TORCH_GPU_TRAPS=1",
+          "reason": "faults GPU on purpose (RequireOp trap)"
+        },
+        {
+          "category": "opt_in_gpu_traps",
+          "count": 3,
+          "location": "cubecl_torch/testing/test_narrow_integer_storage.py:1456",
+          "env": "CUBECL_TORCH_GPU_TRAPS=1",
+          "reason": "internal narrow-int OOB device traps (separately verified PASS)"
+        },
+        {
+          "category": "opt_in_gpu_traps",
+          "count": 6,
+          "location": "cubecl_torch/testing/test_narrow_integer_storage.py:1508",
+          "env": "CUBECL_TORCH_GPU_TRAPS=1",
+          "reason": "public int32 indexing OOB device traps (separately verified PASS)"
+        },
+        {
+          "category": "opt_in_slow_llvm",
+          "count": 1,
+          "location": "cubecl_torch/testing/test_contracts_fp.py:310",
+          "env": "CUBECL_TORCH_SLOW=1",
+          "reason": "builds cubecl-llvm"
+        }
+      ]
+    },
+    "pytest_narrow_int_gpu_traps": {
+      "command": "CUBECL_TORCH_GPU_TRAPS=1 .venv/bin/python -m pytest -q -n 4 cubecl_torch/testing/test_narrow_integer_storage.py",
+      "status": "PASS",
+      "passed": 25,
+      "skipped": 0,
+      "failed": 0,
+      "trap_cases_executed": 9
+    },
+    "manifest_check": {
+      "command": ".venv/bin/python -m cubecl_torch.testing.manifest_check check --jobs 6",
+      "status": "PASS",
+      "corpus_cases": 336,
+      "diffs": 0
+    }
+  },
+  "performance_evidence": {
+    "raw_json": "cubecl_torch/testing/results/coverage-families/narrow-integer-storage.json",
+    "report_md": "cubecl_torch/testing/results/coverage-families/narrow-integer-storage.md",
+    "pointwise_verdict": "qualified_with_minor_observed_regressions",
+    "pointwise_summary": "RTX 3080: 6 slower=true (+0.4% to +1.8%, +0.22 to +0.36 us), 1 within spread, 1 faster; RTX 3090: 5 faster, 3 within spread; int8_add_mul slower in 6/6 paired rounds (+1.8% / +2.3%).",
+    "reduction_verdict": "accepted_performance_exception",
+    "reduction_exception_bead": "pytortch-backend-experiments-zoj",
+    "reduction_summary": "int8_sum_rows [1024, 4096] x.float().sum(-1): +20.5% on RTX 3080 (10.35 vs 8.59 us), +26.5% on RTX 3090 (8.87 vs 7.01 us); working hypothesis (RecordedReadOperand scalar loads + post-cast f32 n=4) pending PTX/SASS + ncu confirmation and A/B against composed.rs."
+  },
+  "known_exceptions": [
+    {
+      "id": "pytortch-backend-experiments-zoj",
+      "kind": "accepted_performance_exception",
+      "summary": "int8_sum_rows fused-reduction bridge runs +20.5% to +26.5% slower than Triton."
+    },
+    {
+      "id": "pytortch-backend-experiments-ddu",
+      "kind": "known_implementation_incompatibility",
+      "summary": "float16/bfloat16 NaN payload/sign canonicalization through half<->float conversions affects direct storage bitcasts (float16<->int16, bfloat16<->int16) as well as float ops."
+    },
+    {
+      "id": "upstream-pytorch-index-select-decomp",
+      "kind": "upstream_eager_vs_compiled_discrepancy",
+      "summary": "On pinned PyTorch 2.14.1+cu130, torch._decomp lowers aten.index_select to x[idx], so both Inductor+Triton and CubeCL wrap negative int32 indices whereas eager CUDA faults."
+    }
+  ]
+}

@@ -168,14 +168,14 @@ with any gap fixed in ecosystem sources or tracked on a bead.
 
 ### Requirement: Direct non-indirect integer storage buffers in composed reductions
 
-Composed and fused ecosystem reductions with floating-point accumulators SHALL admit direct `int8`, `int16`, `int32`, `uint8`, and `int64` storage buffers, preserving mixed-width alignment, strided storage, and alias/store-footprint guarantees. Non-reduced integer outputs SHALL match eager CUDA bit for bit. Indirect reductions (`4z8.25`) and integer combiners (`4x9.18`) SHALL stay refused.
+Composed and fused ecosystem reductions whose reduction operands have floating-point semantic dtypes (accumulated in `float32`) SHALL admit direct `int8`, `int16`, `int32`, `uint8`, and `int64` buffer storage dtypes across applicable fused/composed candidates (preserving per-candidate applicability rules, mixed-width alignment, strided storage, and alias/store-footprint guarantees; plain single-tensor `cubek_reduce` stays float-storage only). Non-reduced integer outputs SHALL match eager CUDA bit for bit. Indirect reductions (`4z8.25`) and integer combiners (`4x9.18`) SHALL stay refused.
 
 #### Scenario: Dequantized integer input reduced through the ecosystem path
 
 - **WHEN** `(x_int8.float() * scale).sum(-1)` or a composed row normalization reading an `int8`, `uint8`, `int16`, `int32`, or `int64` input buffer cast to `float32` is compiled on a supported contiguous layout
-- **THEN** the ecosystem fused or composed reduction candidate executes directly through the bridge and matches eager CUDA and Inductor+Triton within the float32 reduction accuracy band
+- **THEN** an applicable ecosystem fused or composed reduction candidate executes directly through the bridge, satisfying the float32 reduction accuracy band against eager/higher-precision reference across realizations (with Triton compared where contracts agree)
 
 #### Scenario: Non-reduced integer outputs with mixed widths, strided storage, and alias guards
 
-- **WHEN** a composed reduction writes a non-reduced per-element or outer-scope integer output (`int8`, `int16`, `int32`, `uint8`, or `int64`) alongside floating-point buffers — including mixed element widths, strided output views, disjoint shared-storage slices, and overlapping alias negative controls
-- **THEN** the integer output matches eager CUDA bit for bit (without floating-point tolerances), mixed-width buffer vectorization and alignment checks honor each buffer's element size, disjoint strided views succeed, and overlapping or unconfined output aliases are refused under the existing store-footprint and aliasing contract
+- **WHEN** a composed reduction writes a non-reduced per-element or outer-scope integer output (`int8`, `int16`, `int32`, `uint8`, or `int64`) alongside floating-point buffers — including mixed element widths, strided output views, interleaved shared-storage views with overlapping bounding boxes and provably disjoint byte footprints, and overlapping or unconfined alias negative controls
+- **THEN** the integer output matches eager CUDA bit for bit (without floating-point tolerances), mixed-width buffer vectorization and alignment checks honor each buffer's element size, provably disjoint strided views succeed while preserving padding canaries, and overlapping or unconfined output aliases are refused under the existing store-footprint and aliasing contract
