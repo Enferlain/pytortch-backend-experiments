@@ -186,3 +186,44 @@ pub unsafe extern "C" fn cubecl_torch_metadata(
     }
     data.len()
 }
+
+/// Copies the authoritative Rust static dtype-fact table as UTF-8 JSON bytes
+/// into caller-owned host storage. Returns the required byte length (or 0 on
+/// panic); no CUDA context or GPU runtime is touched.
+///
+/// # Safety
+/// `out` must point to `capacity` writable bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cubecl_torch_dtype_facts_json(out: *mut u8, capacity: usize) -> usize {
+    let Ok(payload) = std::panic::catch_unwind(ir::dtype_facts_json) else {
+        return 0;
+    };
+    let bytes = payload.as_bytes();
+    if !out.is_null() && capacity >= bytes.len() {
+        // SAFETY: `out` is valid for `capacity >= bytes.len()` writable bytes.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len()) };
+    }
+    bytes.len()
+}
+
+#[cfg(test)]
+mod c_abi_tests {
+    use super::*;
+
+    #[test]
+    fn dtype_facts_json_c_abi_two_call_query() {
+        let len = unsafe { cubecl_torch_dtype_facts_json(std::ptr::null_mut(), 0) };
+        assert!(len > 0);
+        // Undersized buffer reports required length without writing past capacity.
+        let mut small = vec![0xAAu8; 4];
+        let reported = unsafe { cubecl_torch_dtype_facts_json(small.as_mut_ptr(), small.len()) };
+        assert_eq!(reported, len);
+        assert_eq!(small, vec![0xAAu8; 4]);
+        // Exact-size buffer receives valid JSON matching ir::dtype_facts().
+        let mut buf = vec![0u8; len];
+        let written = unsafe { cubecl_torch_dtype_facts_json(buf.as_mut_ptr(), buf.len()) };
+        assert_eq!(written, len);
+        let parsed: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+        assert_eq!(parsed.as_array().unwrap().len(), ir::dtype_facts().len());
+    }
+}

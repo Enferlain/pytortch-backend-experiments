@@ -269,8 +269,6 @@ def _load():
     lib = C.CDLL(str(path))
     lib.bridge_last_error.restype = C.c_char_p
     lib.bridge_free_string.argtypes = [C.c_void_p]
-    lib.bridge_dtype_facts_json.argtypes = [C.POINTER(C.c_void_p)]
-    lib.bridge_dtype_facts_json.restype = C.c_int32
     lib.bridge_set_allocator.argtypes = [_ALLOCATE, _FREE]
     lib.bridge_init.argtypes = [C.c_uint32]
     lib.bridge_set_observer.argtypes = [C.c_uint32, _COMPILED]
@@ -585,19 +583,6 @@ def _read_owned_str(lib, ptr):
 
 def _read_owned_json(lib, ptr):
     return json.loads(_read_owned_str(lib, ptr))
-
-
-def dtype_facts():
-    """Return the authoritative Rust static dtype-fact table as a list of dicts.
-
-    Pure read-only inspection query used for Python <-> Rust consistency checks.
-    """
-    lib = _LIBRARY or library()
-    out = C.c_void_p()
-    code = lib.bridge_dtype_facts_json(C.byref(out))
-    if code != 0:
-        raise BridgeError(lib.bridge_last_error().decode(errors="replace"))
-    return _read_owned_json(lib, out)
 
 
 def test_add_one(input, output, *, record_stream=None):

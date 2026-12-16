@@ -80,6 +80,43 @@ def test_producer_edit_changes_artifact_key(package_copy):
     assert key(package_copy) != before
 
 
+TUNING_SOURCE_SCRIPT = """
+from cubecl_torch.compiler import source
+from cubecl_torch.runtime import native
+source.check = lambda *args, **kwargs: native.source_state()
+from cubecl_torch.inductor.tuning import AutotunedKernel
+from cubecl_torch.testing.fixtures import sin_plus_one_descriptor
+k = AutotunedKernel(sin_plus_one_descriptor(), 0, "baseline")
+print(k.identity["tuning_source"])
+"""
+
+
+def _tuning_source(root):
+    env = {
+        **os.environ,
+        "CUBECL_TORCH_SOURCE_STATE": str(native.source_state_path()),
+        "CUBECL_TORCH_COMPILER": str(build.compiler_path()),
+        "CUBECL_TORCH_LAUNCHER": str(native.launcher_path()),
+        "CUBECL_TORCH_METADATA_LIB": str(native.metadata_library_path()),
+    }
+    return subprocess.run(
+        [sys.executable, "-c", TUNING_SOURCE_SCRIPT],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+
+def test_runtime_dtypes_edit_changes_artifact_key_and_tuning_source(package_copy):
+    key_before = key(package_copy)
+    tuning_before = _tuning_source(package_copy)
+    touch([package_copy / "cubecl_torch" / "runtime" / "dtypes.py"])
+    assert key(package_copy) != key_before
+    assert _tuning_source(package_copy) != tuning_before
+
+
 def test_compiler_binary_change_changes_artifact_key(package_copy, tmp_path):
     """The binary's digest reaches the key, so code linked into it reaches the key."""
     compiler = tmp_path / "compiler"

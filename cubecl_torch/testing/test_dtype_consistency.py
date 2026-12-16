@@ -13,7 +13,7 @@ import pytest
 
 from cubecl_torch.compiler import descriptor
 from cubecl_torch.inductor import admission, codegen, legality
-from cubecl_torch.runtime import artifact, bridge, dtypes, launch
+from cubecl_torch.runtime import artifact, bridge, dtypes, launch, native
 
 # Intentionally language-specific entries in the declared static dtype tables.
 # Any unlisted entry on either side fails CI rather than silently drifting.
@@ -35,7 +35,7 @@ def _python_facts_map() -> dict[str, dict]:
 
 
 def _rust_facts_map() -> dict[str, dict]:
-    raw = bridge.dtype_facts()
+    raw = native.dtype_facts()
     names = [entry["name"] for entry in raw]
     assert len(names) == len(set(names)), f"duplicate Rust dtype names: {names}"
     return {entry["name"]: entry for entry in raw}
@@ -95,6 +95,7 @@ def test_python_internal_dtype_tables_are_coherent():
         spec = dtypes.BY_NAME[name]
         assert torch_dtype is spec.torch_dtype
         assert launch.DTYPE_ELEM_SIZES[torch_dtype] == spec.itemsize
+    assert set(launch.DTYPE_ELEM_SIZES) == set(launch.STORAGE_DTYPES.values())
 
     assert descriptor.INTEGERS == dtypes.INTEGERS
     assert set(admission.INTEGERS) == {
@@ -112,9 +113,49 @@ def test_python_internal_dtype_tables_are_coherent():
         assert dtypes.BY_TORCH[int_dtype].signed is True
         assert dtypes.BY_TORCH[int_dtype].kind == "int"
 
-    assert set(legality.BRIDGE_FLOATS) <= set(dtypes.BY_NAME)
-    assert set(legality.POINTWISE_VECTOR_DTYPES) <= set(dtypes.BY_NAME)
-    assert set(legality.REDUCTION_VECTOR_DTYPES) <= set(dtypes.BY_NAME)
+    # Cross-layer storage ABI and marshaling relationships (F04):
+    # Every admitted Inductor storage dtype must be representable in compiler
+    # descriptors, runtime artifacts, launcher buffer tables, codegen naming,
+    # and bridge marshaling metadata, while preserving independent layer policies.
+    admitted_storage_names = {dtypes.BY_TORCH[d].name for d in admission.STORAGE}
+    descriptor_names = set(descriptor.DTYPES)
+    artifact_names = set(artifact.DTYPES)
+    launch_names = set(launch.STORAGE_DTYPES)
+
+    assert admitted_storage_names <= descriptor_names
+    assert descriptor_names <= artifact_names
+    assert artifact_names <= launch_names
+    assert set(admission.STORAGE) <= set(codegen.DTYPES)
+    for path_name, path in admission.PATHS.items():
+        assert set(path.storage) <= set(admission.STORAGE), (
+            f"admission path {path_name!r} admits storage dtypes outside admission.STORAGE"
+        )
+
+    # Bridge marshaling metadata must cover every registered dtype (including all
+    # descriptor/storage/bridge-float dtypes) under both torch.dtype and str keys.
+    assert bridge._DTYPE_INFO is dtypes.DTYPE_INFO
+    for spec in dtypes.SPECS:
+        expected = (spec.name, spec.name.encode("ascii"))
+        assert bridge._DTYPE_INFO[spec.name] == expected
+        assert bridge._DTYPE_INFO[spec.torch_dtype] == expected
+        assert bridge._dtype_name(spec.name) == spec.name
+        assert bridge._dtype_name(spec.torch_dtype) == spec.name
+        assert bridge._dtype_name_and_bytes(spec.name) == expected
+        assert bridge._dtype_name_and_bytes(spec.torch_dtype) == expected
+
+    # Legality vectorization and bridge subsets must lie within descriptor storage,
+    # while preserving intentional policy differences (e.g. scalar-only bool,
+    # scalar/codegen-only float64, extern-only complex inputs).
+    bridge_floats = set(legality.BRIDGE_FLOATS)
+    assert bridge_floats <= descriptor_names
+    assert all(dtypes.BY_NAME[name].kind == "float" for name in bridge_floats)
+    assert set(legality.REDUCTION_VECTOR_DTYPES) <= set(
+        legality.POINTWISE_VECTOR_DTYPES
+    )
+    assert set(legality.POINTWISE_VECTOR_DTYPES) <= descriptor_names
+    assert "bool" not in legality.POINTWISE_VECTOR_DTYPES
+    assert set(descriptor.SCALAR_DTYPES) <= set(dtypes.BY_NAME)
+    assert set(admission.EXTERN_INPUT_DTYPES).isdisjoint(admission.STORAGE)
 
 
 def test_runtime_dtypes_layer_independence():
@@ -135,5 +176,27 @@ def test_runtime_dtypes_layer_independence():
     if proc.returncode != 0:
         pytest.fail(
             f"runtime.dtypes layer independence check failed:\n"
+            f"stdout: {proc.stdout}\nstderr: {proc.stderr}"
+        )
+
+
+def test_native_dtype_facts_is_cpu_only_without_bridge_or_cuda():
+    script = (
+        "import sys, torch; "
+        "from cubecl_torch.runtime import native; "
+        "facts = native.dtype_facts(); "
+        "assert len(facts) > 0; "
+        "assert 'cubecl_torch.runtime.bridge' not in sys.modules, 'bridge loaded unexpectedly'; "
+        "assert not torch.cuda.is_initialized(), 'CUDA initialized unexpectedly'"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        pytest.fail(
+            f"native.dtype_facts CPU-only check failed:\n"
             f"stdout: {proc.stdout}\nstderr: {proc.stderr}"
         )

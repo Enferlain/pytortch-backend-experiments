@@ -59,6 +59,7 @@ def _producer_source_digest():
         *sorted(PACKAGE.glob("*.py")),
         PACKAGE / "column_templates.json",
         PACKAGE.parent / "runtime" / "artifact.py",
+        PACKAGE.parent / "runtime" / "dtypes.py",
     ]
     return digest(b"".join(p.name.encode() + p.read_bytes() for p in files))
 

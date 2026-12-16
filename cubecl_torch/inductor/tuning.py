@@ -492,6 +492,7 @@ class AutotunedKernel:
             + (PACKAGE.parent / "compiler" / "final_plan.py").read_bytes()
             + (PACKAGE.parent / "compiler" / "column_plan.py").read_bytes()
             + (PACKAGE.parent / "compiler" / "column_templates.json").read_bytes()
+            + (PACKAGE.parent / "runtime" / "dtypes.py").read_bytes()
         ).hexdigest()
         self.identity["numerical_policy"] = NUMERICAL_POLICY
         self.identity["math"] = build.math(numerics)

@@ -2302,28 +2302,6 @@ pub extern "C" fn bridge_prepared_count(device_index: u32) -> i64 {
     }
 }
 
-/// Returns the authoritative Rust static dtype-fact table as a newly allocated
-/// JSON array string in `*out_json` (free with [`bridge_free_string`]).
-///
-/// Pure read-only query; does not require CUDA initialization.
-///
-/// # Safety
-///
-/// `out_json` must be a valid non-null pointer.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn bridge_dtype_facts_json(out_json: *mut *mut c_char) -> i32 {
-    guarded(|| {
-        if out_json.is_null() {
-            return Err("out_json pointer is null".into());
-        }
-        let payload = cubecl_stage0::replay::dtype_facts_json();
-        let cstr = CString::new(payload).map_err(|e| e.to_string())?;
-        // SAFETY: `out_json` is checked non-null above.
-        unsafe { *out_json = cstr.into_raw() };
-        Ok(())
-    })
-}
-
 #[cfg(test)]
 mod prepared_tests {
     use super::*;

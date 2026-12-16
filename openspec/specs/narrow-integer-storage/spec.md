@@ -18,7 +18,7 @@ Static dtype facts (canonical name, byte width, signedness, and bit width) SHALL
 #### Scenario: Mechanical consolidation preserves existing behavior and identities
 
 - **WHEN** the dtype-fact consolidation runs before admitting new storage dtypes
-- **THEN** the 336-case structural corpus manifest reports zero IR, CUDA, and PTX differences and unchanged descriptor and artifact-key digests, and existing admission/rejection decisions, physical plan selection, and runtime validation contracts remain unchanged
+- **THEN** the 336-case structural corpus manifest reports zero IR, CUDA, and PTX differences and unchanged descriptor digests (actual cache artifact keys incorporate compiler provenance and are expected to change when producer sources or compiled binaries change), and existing admission/rejection decisions, physical plan selection, and runtime validation contracts remain unchanged
 
 ### Requirement: Narrow integer tensor storage and boundary semantics
 

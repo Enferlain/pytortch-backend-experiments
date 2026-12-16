@@ -127,7 +127,25 @@ def metadata_library():
             C.c_size_t,
         ]
         lib.cubecl_torch_metadata.restype = C.c_size_t
+        lib.cubecl_torch_dtype_facts_json.argtypes = [C.c_void_p, C.c_size_t]
+        lib.cubecl_torch_dtype_facts_json.restype = C.c_size_t
         return lib
+
+
+def dtype_facts():
+    """Return the authoritative Rust static dtype-fact table as a list of dicts.
+
+    Pure CPU read-only query against the metadata library (``libcubecl_stage0``);
+    does not load the CUDA bridge, NVRTC, or initialize a CUDA context.
+    """
+    lib = metadata_library()
+    size = lib.cubecl_torch_dtype_facts_json(None, 0)
+    if not size:
+        raise RuntimeError("metadata library failed to serialize dtype facts")
+    buf = (C.c_char * size)()
+    if lib.cubecl_torch_dtype_facts_json(buf, size) != size:
+        raise RuntimeError("metadata library dtype facts size changed")
+    return json.loads(bytes(buf).decode("utf-8"))
 
 
 def metadata_words(lengths, scalars):

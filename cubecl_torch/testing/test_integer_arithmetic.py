@@ -4,14 +4,14 @@ import pytest
 import torch
 
 from cubecl_torch.compiler import descriptor
-from cubecl_torch.runtime import bridge
+from cubecl_torch.runtime import native
 from cubecl_torch.testing.fixtures import run_python
 
 
 def test_integer_dtype_table_matches_the_compiler():
     rust = {
         entry["name"]: (entry["signed"], entry["bits"])
-        for entry in bridge.dtype_facts()
+        for entry in native.dtype_facts()
         if entry["kind"] in ("bool", "int")
     }
     assert rust == descriptor.INTEGERS
