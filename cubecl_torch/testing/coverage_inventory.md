@@ -30,7 +30,7 @@ Statuses:
 | `reduce-other` | any, prod and xor_sum reductions. any covers GradScaler/isfinite checks. | `reduce`, `int` | 4x9.9 | 0 | 0 | 3 |
 | `reduce-softmax` | Online softmax reductions. Inductor's fused max+sum softmax lowering. | `reduce`, `reduce-extrema`, `transcendental` | 4x9.10 | 0 | 0 | 3 |
 | `index` | Index-expression and reduction-shape completeness. Max/Min and Abs in layouts and indices, provable divisor positivity, float constants in index math, multi-dim reductions. | - | 4z8.18, 4z8.8, 4z8.7, 4z8.22, 4z8.26 | 0 | 0 | 4 |
-| `dtypes` | Storage dtypes beyond float32/16/bf16, bool and int64. float64, fp8, int8/16/32, uint8 storage. | `int`, `policy` | 4x9.11 | 1 | 0 | 2 |
+| `dtypes` | Storage dtypes beyond float32/16/bf16, bool and int64. float64, fp8, int8/16/32, uint8 storage. | `int`, `policy` | 4x9.11 | 2 | 0 | 1 |
 | `effects` | Mutation, in-place buffers and scatter. User-visible mutation, Inductor buffer reuse, masked scatter, determinism. | - | 4z8.9, fm5, 4x9.12 | 0 | 0 | 4 |
 | `scan` | Scan, sort and bucketize kernels. New kernel shapes with their own combine semantics. | `reduce`, `int` | 4x9.13 | 0 | 0 | 7 |
 | `templates` | Matmul/convolution templates with fused epilogues. The CubeK path; needs the artifact contract extended. | `reduce` | 4x9.14 | 0 | 0 | 3 |
@@ -42,14 +42,14 @@ Statuses:
 
 | Item | Family | Status | Note |
 |---|---|---|---|
-| `constant` | `core` | implemented | float (finite, nan, inf), bool and integer literals (int8/16/32/64, uint8, range-checked per width) |
-| `load` | `core` | implemented | float32/16/bf16, bool, int8/16/32/64, uint8 storage; 0-d CPU float64 inputs as scalar values |
-| `store` | `core` | implemented | plain stores of float32/16/bf16, bool, int8/16/32/64, uint8; atomic_add float32 only (nondeterministic); no other store modes |
-| `masked` | `core` | implemented | bool mask, scalar-literal fill (float, bool or integer, range-checked) only; not around reductions or stores |
-| `where` | `core` | implemented | bool predicate; float, integer or bool operands promoted as torch.promote_types, floats computed in float32 |
+| `constant` | `core` | implemented | float (finite, nan, inf), sign-preserving fp8 (e4m3fn/e5m2 incl. -nan, -0.0, e5m2 ±inf), bool and integer literals (int8/16/32/64, uint8, range-checked per width) |
+| `load` | `core` | implemented | float32/16/bf16, float8_e4m3fn/e5m2 (pointwise/indirect/RNG only), bool, int8/16/32/64, uint8 storage; 0-d CPU float64 inputs as scalar values |
+| `store` | `core` | implemented | plain stores of float32/16/bf16, float8_e4m3fn/e5m2 (pointwise/indirect/RNG only), bool, int8/16/32/64, uint8; atomic_add float32 only (nondeterministic); no other store modes |
+| `masked` | `core` | implemented | bool mask, scalar-literal fill (float, sign-preserving fp8, bool or integer, range-checked) only; not around reductions or stores |
+| `where` | `core` | implemented | bool predicate; float, integer or bool operands promoted as torch.promote_types (floats computed in float32), plus same-dtype float8_e4m3fn/e5m2 select in pointwise kernels |
 | `index_expr` | `core` | implemented | index values: int64 arithmetic, then cast to the requested integer width or floating dtype |
 | `value_expr` | `core` | implemented | index values: int64 arithmetic, then cast to the requested integer width or floating dtype |
-| `to_dtype` | `core` | implemented | between float32/16/bf16, bool and int8/16/32/64/uint8: float to integer truncates and wraps as eager (through int32, uint8 through int64; NaN and out-of-range included, where Triton saturates), narrowing wraps, to bool is != 0; float64 scalar values to float only |
+| `to_dtype` | `core` | implemented | between float32/16/bf16, float8_e4m3fn/e5m2 (portable software RTNE via FpCastOp: e4m3fn saturate_finite, e5m2 overflow_to_inf; pointwise only), bool and int8/16/32/64/uint8: float to integer truncates and wraps as eager (through int32, uint8 through int64; NaN and out-of-range included, where Triton saturates), narrowing wraps, to bool is != 0; float64 scalar values to float32/16/bf16 only (rejected for fp8) |
 | `identity` | `core` | implemented | every value dtype, returned as is (Inductor's sign over bool; CSE) |
 | `indirect_indexing` | `core` | implemented | int64 and int32 public indices (internal int8/16/32/uint8 widened to int64 before bounds check), bounds checked on device; not in reductions or masked regions; no indirect quotient/modulo |
 | `check_bounds` | `core` | implemented | emits nothing: indirect indexing checks its own bounds, and only check_bounds without requested bounds is admitted (as Triton); requested bounds rejected (4z8.30) |
@@ -65,7 +65,7 @@ Statuses:
 | `ceil_to_int` | `extrema` | implemented | ceil, then the cast to the requested dtype (Inductor's generic form) |
 | `floor_to_int` | `extrema` | implemented | floor, then the cast to the requested dtype (Inductor's generic form) |
 | `round_to_int` | `extrema` | implemented | round, then the cast to the requested dtype (Inductor's generic form) |
-| `to_dtype_bitcast` | `int` | implemented | same-size reinterpretation; float16/bfloat16 values rounded to the source dtype first, as Triton |
+| `to_dtype_bitcast` | `int` | implemented | same-size non-bool reinterpretation (including 1-byte float8_e4m3fn/e5m2 <-> uint8/int8/other fp8 directly without conversion); float16/bfloat16 values rounded to the source dtype first, as Triton |
 | `reduction` | `reduce` | implemented | sum, max, min: float32/16/bf16 inputs (plus direct non-indirect int8/16/32/64 and uint8 buffers cast to float32 across native scalar and CubeK fused/composed paths; native vectorized reduction loads stay float32/16/bf16), float32 accumulation; Welford: float32; one reduction dimension, at most 4 per kernel; integer combiners refused (4x9.18) |
 | `scan` | `scan` | missing |  |
 | `sort` | `scan` | missing |  |
@@ -243,7 +243,7 @@ Statuses:
 | `bool storage` | `core` | implemented | load/store and predicates; no bool arithmetic |
 | `int64 storage` | `core` | implemented | load/store (pointwise scalar and 2-lane 16B vector, plus direct non-indirect reduction/CubeK buffers); values feed integer arithmetic and indexing |
 | `float64 storage` | `dtypes` | missing | float64 runtime scalar values exist |
-| `fp8 storage (e4m3fn, e5m2)` | `dtypes` | missing |  |
+| `fp8 storage (e4m3fn, e5m2)` | `dtypes` | implemented | pointwise/indirect-non-atomic/RNG storage, exact 256-code identity/where/masked/1-byte bitcasts, vector widths 2/4/8 (<=16B) with mandatory alignment, portable software RTNE conversions via FpCastOp (e4m3fn saturate_finite, e5m2 overflow_to_inf & saturate_finite) (4x9.11.2); fp8 arithmetic, reductions, atomics, f64<->fp8, and native sm_89+ conversion deferred |
 | `int8/int16/int32/uint8 storage` | `dtypes` | implemented | pointwise scalar/vector (<=16B, catalog widths 2/4/8), frexp int32 output, public int32 indexing + internal narrow-int widening, direct non-indirect reduction/CubeK buffers (4x9.11.1); uint16/32/64 rejected |
 | `complex dtypes` | `n/a` | n/a | Inductor falls back to ATen |
 | `complex graph inputs feeding ATen fallbacks` | `core` | implemented | admitted at backend selection for ATen fallbacks (RoPE tables); generated SchedulerNodes touching complex storage remain rejected at pre-fusion (4z8.24) |

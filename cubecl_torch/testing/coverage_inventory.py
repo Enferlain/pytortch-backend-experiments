@@ -180,27 +180,27 @@ OPS = {
     "constant": (
         "core",
         "implemented",
-        "float (finite, nan, inf), bool and integer literals (int8/16/32/64, uint8, range-checked per width)",
+        "float (finite, nan, inf), sign-preserving fp8 (e4m3fn/e5m2 incl. -nan, -0.0, e5m2 ±inf), bool and integer literals (int8/16/32/64, uint8, range-checked per width)",
     ),
     "load": (
         "core",
         "implemented",
-        "float32/16/bf16, bool, int8/16/32/64, uint8 storage; 0-d CPU float64 inputs as scalar values",
+        "float32/16/bf16, float8_e4m3fn/e5m2 (pointwise/indirect/RNG only), bool, int8/16/32/64, uint8 storage; 0-d CPU float64 inputs as scalar values",
     ),
     "store": (
         "core",
         "implemented",
-        "plain stores of float32/16/bf16, bool, int8/16/32/64, uint8; atomic_add float32 only (nondeterministic); no other store modes",
+        "plain stores of float32/16/bf16, float8_e4m3fn/e5m2 (pointwise/indirect/RNG only), bool, int8/16/32/64, uint8; atomic_add float32 only (nondeterministic); no other store modes",
     ),
     "masked": (
         "core",
         "implemented",
-        "bool mask, scalar-literal fill (float, bool or integer, range-checked) only; not around reductions or stores",
+        "bool mask, scalar-literal fill (float, sign-preserving fp8, bool or integer, range-checked) only; not around reductions or stores",
     ),
     "where": (
         "core",
         "implemented",
-        "bool predicate; float, integer or bool operands promoted as torch.promote_types, floats computed in float32",
+        "bool predicate; float, integer or bool operands promoted as torch.promote_types (floats computed in float32), plus same-dtype float8_e4m3fn/e5m2 select in pointwise kernels",
     ),
     "index_expr": (
         "core",
@@ -215,7 +215,7 @@ OPS = {
     "to_dtype": (
         "core",
         "implemented",
-        "between float32/16/bf16, bool and int8/16/32/64/uint8: float to integer truncates and wraps as eager (through int32, uint8 through int64; NaN and out-of-range included, where Triton saturates), narrowing wraps, to bool is != 0; float64 scalar values to float only",
+        "between float32/16/bf16, float8_e4m3fn/e5m2 (portable software RTNE via FpCastOp: e4m3fn saturate_finite, e5m2 overflow_to_inf; pointwise only), bool and int8/16/32/64/uint8: float to integer truncates and wraps as eager (through int32, uint8 through int64; NaN and out-of-range included, where Triton saturates), narrowing wraps, to bool is != 0; float64 scalar values to float32/16/bf16 only (rejected for fp8)",
     ),
     "identity": (
         "core",
@@ -268,7 +268,7 @@ OPS = {
     "to_dtype_bitcast": (
         "int",
         "implemented",
-        "same-size reinterpretation; float16/bfloat16 values rounded to the source dtype first, as Triton",
+        "same-size non-bool reinterpretation (including 1-byte float8_e4m3fn/e5m2 <-> uint8/int8/other fp8 directly without conversion); float16/bfloat16 values rounded to the source dtype first, as Triton",
     ),
     # reductions and kernel classes
     "reduction": (
@@ -877,7 +877,11 @@ SURFACES = {
         "load/store (pointwise scalar and 2-lane 16B vector, plus direct non-indirect reduction/CubeK buffers); values feed integer arithmetic and indexing",
     ),
     "float64 storage": ("dtypes", "missing", "float64 runtime scalar values exist"),
-    "fp8 storage (e4m3fn, e5m2)": ("dtypes", "missing", ""),
+    "fp8 storage (e4m3fn, e5m2)": (
+        "dtypes",
+        "implemented",
+        "pointwise/indirect-non-atomic/RNG storage, exact 256-code identity/where/masked/1-byte bitcasts, vector widths 2/4/8 (<=16B) with mandatory alignment, portable software RTNE conversions via FpCastOp (e4m3fn saturate_finite, e5m2 overflow_to_inf & saturate_finite) (4x9.11.2); fp8 arithmetic, reductions, atomics, f64<->fp8, and native sm_89+ conversion deferred",
+    ),
     "int8/int16/int32/uint8 storage": (
         "dtypes",
         "implemented",

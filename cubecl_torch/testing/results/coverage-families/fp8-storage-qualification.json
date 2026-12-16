@@ -1,0 +1,209 @@
+{
+  "schema_version": 1,
+  "change": "fp8-storage",
+  "bead": "pytortch-backend-experiments-4x9.11.2",
+  "parent_bead": "pytortch-backend-experiments-4x9.11",
+  "recorded_at": "2026-12-16",
+  "branch": "scoreboard-and-consolidation-plan",
+  "status": "implemented_pending_external_review_and_archive",
+  "commits": {
+    "proposal_base": "256d56b0c",
+    "spec_revision_f01_f11": "0e394cffd",
+    "group_1_cubecl_ir_and_minifloat": "f7531ecce",
+    "group_2_compiler_runtime_admission": "36ac2fcc0",
+    "group_3_exhaustive_qualification": "c37780628"
+  },
+  "openspec_change": "openspec/changes/fp8-storage",
+  "environment": {
+    "cubecl_upstream": "831ada82cdb14650934fccc1e68db8edf2fe51e3",
+    "cubecl_tree": "941c492a78e81375580e7470953b07d891dd6985",
+    "cubek_upstream": "c43230fd4c5c403abba0780217c51d25dfe1d21c",
+    "cubek_tree": "aa5bc646cda5453993eab420effaeff6da8e3759",
+    "python_version": "3.14.5",
+    "cubecl_gil_enabled": false,
+    "triton_gil_enabled_startup": false,
+    "triton_gil_enabled_after_compile": true,
+    "torch_version": "2.14.1+cu130",
+    "cuda_version": "13.0",
+    "triton_version": "3.8.0",
+    "driver_version": "621.14",
+    "gpus": {
+      "primary": {
+        "name": "NVIDIA GeForce RTX 3080",
+        "cuda_index": 1,
+        "uuid": "GPU-510ddc27-95ac-c62f-d49b-242cc5183c72",
+        "sm": [8, 6],
+        "display_active": false
+      },
+      "confirmation": {
+        "name": "NVIDIA GeForce RTX 3090",
+        "cuda_index": 0,
+        "uuid": "GPU-4cec666b-991c-fe31-e63f-6455bc828119",
+        "sm": [8, 6],
+        "display_active": true
+      }
+    }
+  },
+  "gates": {
+    "cubecl_modified_crates": {
+      "command": "cargo test --manifest-path sources/cubecl/Cargo.toml --target-dir cubecl_torch/native/target -p cubecl-ir -p cubecl-opt -p cubecl-core -p cubecl-cpp --lib",
+      "status": "PASS",
+      "breakdown": {
+        "cubecl_ir": 68,
+        "cubecl_opt": 48,
+        "cubecl_core": 43,
+        "cubecl_cpp": 44
+      }
+    },
+    "cubek_quant_fp8_cuda": {
+      "command": "cubek-quant quant::fp8:: CUDA integration tests (with CUDA_PATH/LD_LIBRARY_PATH from runtime.toolkit)",
+      "status": "PASS",
+      "passed": 9,
+      "failed": 0
+    },
+    "rust_native_tests": {
+      "command": "cargo test --manifest-path cubecl_torch/native/Cargo.toml --locked",
+      "status": "PASS",
+      "passed": 37,
+      "failed": 0,
+      "breakdown": {
+        "unit_tests": 24,
+        "fp_rewrites": 13
+      }
+    },
+    "rust_bridge_tests": {
+      "command": "cargo test --manifest-path cubecl_torch/native/bridge/Cargo.toml --lib (with CUDA_PATH/LD_LIBRARY_PATH from runtime.toolkit)",
+      "status": "PASS",
+      "passed": 17,
+      "failed": 0
+    },
+    "rust_fmt": {
+      "command": "cargo fmt --manifest-path cubecl_torch/native/Cargo.toml --check && cargo fmt --manifest-path cubecl_torch/native/bridge/Cargo.toml --check",
+      "status": "PASS"
+    },
+    "rust_clippy": {
+      "command": "cargo clippy --manifest-path cubecl_torch/native/Cargo.toml --all-targets -- -D warnings && cargo clippy --manifest-path cubecl_torch/native/bridge/Cargo.toml --all-targets -- -D warnings",
+      "status": "PASS"
+    },
+    "python_ruff": {
+      "command": "ruff format --check cubecl_torch/ && ruff check cubecl_torch/",
+      "status": "PASS",
+      "files_checked": 173
+    },
+    "openspec_validate_specs": {
+      "command": "openspec validate --specs",
+      "status": "PASS",
+      "passed": 19,
+      "failed": 0
+    },
+    "openspec_validate_change": {
+      "command": "openspec validate fp8-storage",
+      "status": "PASS",
+      "warnings": 0
+    },
+    "manifest_check": {
+      "command": ".venv/bin/python -m cubecl_torch.testing.manifest_check check",
+      "status": "PASS",
+      "corpus_cases": 336,
+      "ir_cuda_ptx_diffs": 0,
+      "duration_seconds": 568.0
+    },
+    "compute_sanitizer": {
+      "binary": "/nix/store/d0d651hfjzph8wkgk3fa11f1sh5rw503-cuda13.4-cuda_sanitizer_api-13.4.92/bin/compute-sanitizer",
+      "note": "Default PATH NixOS CUDA 13.5 compute-sanitizer binary terminates before first API call due to a protobuf EncodedDescriptorDatabase init conflict; CUDA 13.4 sanitizer binary verified both memcheck and initcheck with 0 errors across scalar + vector widths 1/2/4/8, tail extent 259, e4m3fn & e5m2 encode/decode/copy.",
+      "memcheck": {
+        "status": "PASS",
+        "errors": 0
+      },
+      "initcheck": {
+        "status": "PASS",
+        "errors": 0
+      }
+    },
+    "pytest_full": {
+      "command": ".venv/bin/python -m pytest -q -n 4 -rs cubecl_torch/testing",
+      "status": "PASS",
+      "passed": 782,
+      "skipped": 16,
+      "failed": 0,
+      "duration_seconds": 1044.24,
+      "skipped_classification": [
+        {
+          "category": "structural_abi_na",
+          "count": 1,
+          "location": "cubecl_torch/testing/test_contracts_runtime.py:206",
+          "reason": "float32 vector8 exceeds the 16-byte transaction"
+        },
+        {
+          "category": "opt_in_gpu_traps",
+          "count": 5,
+          "location": "cubecl_torch/testing/test_contracts_effects.py:441",
+          "env": "CUBECL_TORCH_GPU_TRAPS=1",
+          "reason": "faults GPU on purpose (RequireOp trap)"
+        },
+        {
+          "category": "opt_in_slow_llvm",
+          "count": 1,
+          "location": "cubecl_torch/testing/test_contracts_fp.py:310",
+          "env": "CUBECL_TORCH_SLOW=1",
+          "reason": "builds cubecl-llvm"
+        },
+        {
+          "category": "opt_in_gpu_traps",
+          "count": 3,
+          "location": "cubecl_torch/testing/test_narrow_integer_storage.py:1456",
+          "env": "CUBECL_TORCH_GPU_TRAPS=1",
+          "reason": "internal narrow-int OOB device traps"
+        },
+        {
+          "category": "opt_in_gpu_traps",
+          "count": 6,
+          "location": "cubecl_torch/testing/test_narrow_integer_storage.py:1508",
+          "env": "CUBECL_TORCH_GPU_TRAPS=1",
+          "reason": "public indexing OOB device traps"
+        }
+      ]
+    }
+  },
+  "timing_evidence": {
+    "policy": "evidence_gathering_and_material_regression_tracking",
+    "raw_json": "cubecl_torch/testing/results/coverage-families/fp8-storage.json",
+    "report_md": "cubecl_torch/testing/results/coverage-families/fp8-storage.md",
+    "pure_storage_zero_conversion_ptx_verified": true,
+    "cases": 14,
+    "rounds_per_gpu": 3,
+    "highlights_rtx3080": {
+      "f32_to_e4m3fn_ratio": 0.992,
+      "f32_to_e5m2_ratio": 1.001,
+      "fused_f32_e4m3fn_f32_ratio": 0.788,
+      "fused_f32_e5m2_f32_ratio": 1.008,
+      "e5m2_clone_ratio": 1.022,
+      "e5m2_bitcast_u8_ratio": 0.788
+    },
+    "observed_minor_regressions_rtx3080": [
+      "e4m3fn_clone (1.142x vs hardware Memcpy DtoD; CubeCL vector_pointwise w=8 627 GB/s)",
+      "e4m3fn_where (1.111x; bool mask forces scalar_pointwise w=1)",
+      "e5m2_where (1.094x; bool mask forces scalar_pointwise w=1)",
+      "e4m3fn_dequant_f32 (1.058x)",
+      "f16_to_e4m3fn (1.050x)",
+      "f16_to_e5m2 (1.049x)",
+      "e4m3fn_bitcast_u8 (1.020x)",
+      "e5m2_dequant_f32 (1.013x)",
+      "f32_to_e5m2 (1.001x)"
+    ],
+    "observed_minor_regressions_rtx3090": [
+      "e4m3fn_clone (1.055x vs hardware Memcpy DtoD; CubeCL vector_pointwise w=8 881 GB/s)",
+      "f16_to_e5m2 (1.052x)",
+      "e5m2_clone (1.048x)",
+      "e4m3fn_bitcast_u8 (1.045x)",
+      "e5m2_bitcast_u8 (1.043x)",
+      "f16_to_e4m3fn (1.035x)"
+    ]
+  },
+  "deferred_followups": {
+    "native_sm89_fp8_conversion": "pytortch-backend-experiments-uaj.3",
+    "emulated_conversion_registrations": "pytortch-backend-experiments-uaj.1",
+    "half_nan_sign_preservation": "pytortch-backend-experiments-ddu",
+    "fp64_storage": "pytortch-backend-experiments-4x9.11.3"
+  }
+}
