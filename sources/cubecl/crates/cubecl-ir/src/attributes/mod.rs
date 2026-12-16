@@ -24,13 +24,18 @@ use pliron::{
     utils::apint::{APInt, bw},
 };
 
+use rustc_apfloat::{
+    Float as _,
+    ieee::{self, IeeeFloat},
+};
+
 use crate::{
     ConstantValue,
     apfloat::{APFloat, APFloatType},
     interfaces::{ConstantAttr, TypedExt, control_flow::SymbolVisibility},
     settings::Dim3,
     try_cast_ty,
-    types::scalar::*,
+    types::{Fp8Format, scalar::*},
 };
 
 mod entrypoint;
@@ -359,6 +364,31 @@ impl FloatAttr {
 
     pub fn from_f64(ctx: &Context, ty: TypeHandle, val: f64) -> Self {
         let val = try_cast_ty!(ty.deref(ctx), ctx, dyn APFloatType).value_from_f64(val);
+        Self::new(ty, val)
+    }
+
+    /// Construct an `E4M3` or `E5M2` `FloatAttr` from exact raw 8-bit encodings without
+    /// passing through saturating host `f64` conversion.
+    pub fn from_fp8_bits(ctx: &Context, format: Fp8Format, bits: u8) -> Option<Self> {
+        let (ty, val) = match format {
+            Fp8Format::E4M3 => (
+                Float8E4M3Type::get(ctx).to_handle(),
+                APFloat::from_ieee(IeeeFloat::<ieee::Float8E4M3FNS>::from_bits(bits.into())),
+            ),
+            Fp8Format::E5M2 => (
+                Float8E5M2Type::get(ctx).to_handle(),
+                APFloat::from_ieee(IeeeFloat::<ieee::Float8E5M2S>::from_bits(bits.into())),
+            ),
+            Fp8Format::UE8M0 => return None,
+        };
+        Some(Self::new(ty, val))
+    }
+
+    /// Construct an `F32` `FloatAttr` from exact raw 32-bit encodings (preserving `-0.0` and
+    /// signed NaN bits without `f32 -> f64 -> f32` canonicalization).
+    pub fn from_f32_bits(ctx: &Context, bits: u32) -> Self {
+        let ty = Float32Type::get(ctx).to_handle();
+        let val = APFloat::from_ieee(IeeeFloat::<ieee::SingleS>::from_bits(bits.into()));
         Self::new(ty, val)
     }
 

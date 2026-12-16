@@ -464,7 +464,7 @@ fn bf16_rounded_once(value: ConstantValue) -> half::bf16 {
 }
 
 /// The nearest `f32`, or when inexact the one beside it toward zero with its low bit set.
-fn f64_to_f32_round_to_odd(value: f64) -> f32 {
+pub fn f64_to_f32_round_to_odd(value: f64) -> f32 {
     let nearest = value as f32;
     if nearest as f64 == value || value.is_nan() {
         return nearest;

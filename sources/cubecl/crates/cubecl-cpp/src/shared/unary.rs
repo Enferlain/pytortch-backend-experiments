@@ -8,7 +8,7 @@ use cubecl_core::{
                 BitwiseNotOp, CountOnesOp, FindFirstSetOp, LeadingZerosBitsOp, ReverseBitsOp,
                 TrailingZerosBitsOp,
             },
-            general::{BoolNotOp, CastOp, FreeOp, ReinterpretCastOp},
+            general::{BoolNotOp, CastOp, FpCastOp, FreeOp, ReinterpretCastOp},
             math::*,
             memory::{LoadOp, StoreOp},
             plane::{AtomicUniformLoadOp, UniformLoadOp},
@@ -256,6 +256,7 @@ shared_op_with_out!(CastOp, |op, ctx| {
     format!("{}({})", ty.to_cpp(ctx), input.name(ctx))
 });
 unrolling!(CastOp);
+unrolling!(FpCastOp);
 
 // In and out packability might differ for cast. Also need to exempt bf16<->f16 because CUDA for some
 // reason omits this cast in packed form, even though it allows packed casts to and from minifloats.

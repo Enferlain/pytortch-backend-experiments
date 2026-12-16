@@ -1,11 +1,33 @@
 use crate::EnumSetType;
 use cubecl_common::{e4m3, e5m2, ue8m0};
-use pliron::{context::Context, r#type::TypeHandle};
+use pliron::{context::Context, derive::format, r#type::TypeHandle};
 
 use crate::types::scalar::{Float8E4M3Type, Float8E5M2Type, Float8E8M0Type};
 
 /// Bit mask of the seven magnitude bits of an fp8 code.
 const FP8_MAGNITUDE_MASK: u32 = 0x7F;
+const F32_MANTISSA_BITS: u32 = f32::MANTISSA_DIGITS - 1;
+const F32_MANTISSA_MASK: u32 = (1 << F32_MANTISSA_BITS) - 1;
+const F32_MAGNITUDE_MASK: u32 = u32::MAX >> 1;
+const F32_EXPONENT_BIAS: u32 = (f32::MAX_EXP - 1) as u32;
+const F32_INFINITY_BITS: u32 = f32::INFINITY.to_bits();
+const F32_CANONICAL_QNAN_BITS: u32 = 0x7FC0_0000;
+/// Exact midpoint between `e5m2::MAX` (`57344.0`, `0x7b`, odd) and `65536.0` (`0x7c`, even).
+/// Under RTNE with `OverflowToInf`, magnitudes `>= 61440.0` (`0x4770_0000`) overflow to `±inf`.
+pub const E5M2_OVERFLOW_TO_INF_THRESHOLD_BITS: u32 = 0x4770_0000;
+
+/// Explicit overflow/conversion policy for [`crate::dialect::general::FpCastOp`].
+#[format]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FloatOverflowPolicy {
+    /// Finite overflow and `±inf` saturate to `±max_finite`.
+    SaturateFinite,
+    /// Finite overflow and `±inf` produce `±inf`.
+    OverflowToInf,
+    /// Decode from an FP8 format to a non-FP8 target where no FP8 overflow policy applies:
+    /// decoded `±inf` is preserved as `±inf` (never clamped).
+    DecodePreserve,
+}
 
 /// The 8-bit float formats, described by the field constants their host codecs publish.
 ///
@@ -125,5 +147,101 @@ impl Fp8Format {
         } else {
             None
         }
+    }
+
+    /// Encode an `f32` to 8-bit FP8 bits using deterministic RTNE and the declared overflow policy.
+    ///
+    /// Returns `None` for invalid `(format, policy)` pairs (`UE8M0`, `(E4M3, OverflowToInf)`,
+    /// or `DecodePreserve`). Bit-faithful mirror of `cubecl-core`'s `f32_to_fp8_bits`.
+    pub fn encode_f32_bits(self, value: f32, overflow: FloatOverflowPolicy) -> Option<u8> {
+        match (self, overflow) {
+            (Fp8Format::E4M3, FloatOverflowPolicy::SaturateFinite)
+            | (
+                Fp8Format::E5M2,
+                FloatOverflowPolicy::SaturateFinite | FloatOverflowPolicy::OverflowToInf,
+            ) => {}
+            _ => return None,
+        }
+        let bits = value.to_bits();
+        let sign = ((bits >> 24) & 0x80) as u8;
+        let mag_bits = bits & F32_MAGNITUDE_MASK;
+        let mag = f32::from_bits(mag_bits);
+        let mantissa_bits = self.mantissa_bits();
+        let mantissa_shift = F32_MANTISSA_BITS - mantissa_bits;
+        let rebias = self.bias().wrapping_sub(F32_EXPONENT_BIAS);
+        let half_ulp = 1u32 << (mantissa_shift - 1);
+        let subnormal_scale = 1.0f32 / self.subnormal_step();
+        let min_normal = self.min_normal();
+        let max_value = self.max_value();
+        let max_code = self.max_code();
+        let nan_code = self.nan_code();
+
+        let code = if mag_bits > F32_INFINITY_BITS {
+            nan_code
+        } else if matches!(
+            (self, overflow),
+            (Fp8Format::E5M2, FloatOverflowPolicy::OverflowToInf)
+        ) && mag_bits >= E5M2_OVERFLOW_TO_INF_THRESHOLD_BITS
+        {
+            max_code + 1
+        } else if matches!(overflow, FloatOverflowPolicy::SaturateFinite) && mag > max_value {
+            max_code
+        } else if mag < min_normal {
+            let steps = mag * subnormal_scale;
+            let truncated = steps as u32;
+            let fraction = steps - (truncated as f32);
+            let round_up = u32::from(fraction > 0.5 || (fraction == 0.5 && (truncated & 1) == 1));
+            truncated + round_up
+        } else {
+            let exponent = (mag_bits >> F32_MANTISSA_BITS).wrapping_add(rebias);
+            let mantissa = mag_bits & F32_MANTISSA_MASK;
+            let lsb = (mantissa >> mantissa_shift) & 1;
+            let rounded = ((exponent << F32_MANTISSA_BITS) | mantissa)
+                .wrapping_add(half_ulp - 1)
+                .wrapping_add(lsb);
+            rounded >> mantissa_shift
+        };
+        Some((code as u8) | sign)
+    }
+
+    /// Decode an 8-bit `E4M3` or `E5M2` code to `f32`, preserving sign on zero, inf, and NaN
+    /// (`0x7fc0_0000 | (sign << 31)`).
+    ///
+    /// Unlike `float8-0.7.0`'s `to_f32()` (which strips `-NaN` sign), this matches
+    /// `cubecl-core`'s `fp8_bits_to_f32` bit for bit across all 256 codes.
+    pub fn decode_bits_to_f32(self, code: u8) -> Option<f32> {
+        if matches!(self, Fp8Format::UE8M0) {
+            return None;
+        }
+        let bits = u32::from(code);
+        let mantissa_bits = self.mantissa_bits();
+        let exponent_mask = (1u32 << self.exponent_bits()) - 1;
+        let rebias = (F32_EXPONENT_BIAS - self.bias()) << F32_MANTISSA_BITS;
+        let mantissa_shift = F32_MANTISSA_BITS - mantissa_bits;
+        let subnormal_step = self.subnormal_step();
+        let smallest_normal = 1u32 << mantissa_bits;
+        let special = exponent_mask << mantissa_bits;
+
+        let sign = (bits & 0x80) << 24;
+        let mag = bits & FP8_MAGNITUDE_MASK;
+        let value = if mag < smallest_normal {
+            ((mag as f32) * subnormal_step).to_bits()
+        } else {
+            (mag << mantissa_shift) + rebias
+        };
+        let result = if self.has_infinity() {
+            if mag == special {
+                F32_INFINITY_BITS
+            } else if mag > special {
+                F32_CANONICAL_QNAN_BITS
+            } else {
+                value
+            }
+        } else if mag == FP8_MAGNITUDE_MASK {
+            F32_CANONICAL_QNAN_BITS
+        } else {
+            value
+        };
+        Some(f32::from_bits(result | sign))
     }
 }

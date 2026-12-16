@@ -7,11 +7,11 @@ use cubecl_ir::{
     dialect::{
         base::OperationPtrExt,
         cmp::{FEqualOp, FNotEqualOp},
-        general::CastOp,
+        general::{CastOp, FpCastOp},
     },
     interfaces::TypedExt,
     prelude::*,
-    types::Fp8Format,
+    types::{E5M2_OVERFLOW_TO_INF_THRESHOLD_BITS, FloatOverflowPolicy, Fp8Format},
 };
 use half::f16;
 use pliron::r#type::TypeHandle;
@@ -180,11 +180,21 @@ pub fn fp8_words_to_f16_placed<W: Size, V: Size>(
 }
 
 /// Round to nearest even; overflow and infinities saturate to the largest finite value, as the host
-/// codecs do.
+/// codecs do. Backward-compatible entry point delegating to [`f32_to_fp8_bits_with_policy`].
 #[cube]
 pub fn f32_to_fp8_bits<N: Size>(
     value: Vector<f32, N>,
     #[comptime] format: Fp8Format,
+) -> Vector<u32, N> {
+    f32_to_fp8_bits_with_policy::<N>(value, format, FloatOverflowPolicy::SaturateFinite)
+}
+
+/// Round to nearest even under the declared [`FloatOverflowPolicy`].
+#[cube]
+pub fn f32_to_fp8_bits_with_policy<N: Size>(
+    value: Vector<f32, N>,
+    #[comptime] format: Fp8Format,
+    #[comptime] overflow: FloatOverflowPolicy,
 ) -> Vector<u32, N> {
     let mantissa_bits = format.mantissa_bits();
     let mantissa_shift = comptime![F32_MANTISSA_BITS - mantissa_bits];
@@ -202,9 +212,11 @@ pub fn f32_to_fp8_bits<N: Size>(
     let magnitude = Vector::<f32, N>::reinterpret(magnitude_bits);
 
     // Rounding by hand: the usual magic-number trick does not survive fast-math reassociation.
-    // `steps` overflows for normal magnitudes, which only feeds the lane the select below
-    // discards; no backend traps on a float-to-int overflow.
-    let steps = magnitude * Vector::new(subnormal_scale);
+    // Guard the subnormal lane before scaling so `steps` stays finite and in `[0, 2^mantissa_bits)`
+    // and `Vector::<u32, N>::cast_from(steps)` never sees an out-of-range or non-finite float.
+    let is_subnormal = magnitude.less_than(&Vector::new(min_normal));
+    let sub_mag = select_many(is_subnormal, magnitude, Vector::new(0.0f32));
+    let steps = sub_mag * Vector::new(subnormal_scale);
     let truncated = Vector::<u32, N>::cast_from(steps);
     let fraction = steps - Vector::<f32, N>::cast_from(truncated);
     let above_half = fraction.greater_than(&Vector::new(0.5f32));
@@ -221,16 +233,29 @@ pub fn f32_to_fp8_bits<N: Size>(
         ((exponent << Vector::new(F32_MANTISSA_BITS)) | mantissa) + Vector::new(half_ulp - 1) + lsb;
     let normal = rounded >> Vector::new(mantissa_shift);
 
-    let code = select_many(
-        magnitude.less_than(&Vector::new(min_normal)),
-        subnormal,
-        normal,
-    );
-    let code = select_many(
-        magnitude.greater_than(&Vector::new(max_value)),
-        Vector::new(max_code),
-        code,
-    );
+    let code = select_many(is_subnormal, subnormal, normal);
+    let code = match overflow {
+        FloatOverflowPolicy::SaturateFinite => select_many(
+            magnitude.greater_than(&Vector::new(max_value)),
+            Vector::new(max_code),
+            code,
+        ),
+        FloatOverflowPolicy::OverflowToInf => {
+            comptime!(assert!(
+                matches!(format, Fp8Format::E5M2),
+                "OverflowToInf is only valid for E5M2"
+            ));
+            let inf_code = comptime![max_code + 1];
+            select_many(
+                magnitude_bits.greater_equal(&Vector::new(E5M2_OVERFLOW_TO_INF_THRESHOLD_BITS)),
+                Vector::new(inf_code),
+                code,
+            )
+        }
+        FloatOverflowPolicy::DecodePreserve => {
+            comptime!(panic!("DecodePreserve is invalid for FP8 encoding"))
+        }
+    };
     let code = select_many(
         magnitude_bits.greater_than(&Vector::new(F32_INFINITY_BITS)),
         Vector::new(nan_code),
@@ -337,6 +362,9 @@ impl LowerMinifloatCast {
 
 impl MatchRewrite for LowerMinifloatCast {
     fn r#match(&mut self, ctx: &Context, op: Ptr<Operation>) -> bool {
+        if op.is_op::<FpCastOp>(ctx) {
+            return true;
+        }
         if !op.is_op::<CastOp>(ctx) {
             return false;
         }
@@ -350,6 +378,24 @@ impl MatchRewrite for LowerMinifloatCast {
         rewriter: &mut MatchRewriter,
         op: Ptr<Operation>,
     ) -> Result<()> {
+        let fp_cast = op.as_op::<FpCastOp>(ctx);
+        if let Some(fp_cast) = fp_cast {
+            fp_cast.verify(ctx)?;
+        }
+        let overflow = fp_cast
+            .map(|it| it.overflow(ctx).0)
+            .unwrap_or(FloatOverflowPolicy::SaturateFinite);
+        let src_format = if fp_cast.is_some() {
+            Fp8Format::of_type(ctx, op.operand(ctx, 0).scalar_ty(ctx))
+        } else {
+            self.emulated(ctx, op.operand(ctx, 0))
+        };
+        let dst_format = if fp_cast.is_some() {
+            Fp8Format::of_type(ctx, op.result(ctx).scalar_ty(ctx))
+        } else {
+            self.emulated(ctx, op.result(ctx))
+        };
+
         let scope = Scope::from_context_and_inserter(ctx, rewriter);
         let input = op.operand(ctx, 0);
         let result_ty = op.result(ctx).get_type(ctx);
@@ -363,11 +409,11 @@ impl MatchRewrite for LowerMinifloatCast {
 
         // Bool sources and targets go through the `f32` cast the backends already lower.
         let mut value = input;
-        if let Some(format) = self.emulated(ctx, input) {
+        if let Some(format) = src_format {
             value = self.decode(&scope, value, format);
         }
-        let value = match self.emulated(ctx, result_ty) {
-            Some(format) => self.encode(&scope, value, format, result_ty),
+        let value = match dst_format {
+            Some(format) => self.encode(&scope, value, format, overflow, result_ty),
             None => cast_value(&scope, value, result_ty),
         };
         rewriter.replace_operation_with_values(ctx, op, vec![value]);
@@ -400,12 +446,13 @@ impl LowerMinifloatCast {
         scope: &Scope,
         value: Value,
         format: Fp8Format,
+        overflow: FloatOverflowPolicy,
         result_ty: TypeHandle,
     ) -> Value {
         let value = cast_value(scope, value, Vector::<f32, N>::__expand_as_type(scope));
         let bits = match format {
             Fp8Format::UE8M0 => f32_to_ue8m0_bits::expand::<N>(scope, value.into()),
-            _ => f32_to_fp8_bits::expand::<N>(scope, value.into(), format),
+            _ => f32_to_fp8_bits_with_policy::expand::<N>(scope, value.into(), format, overflow),
         }
         .read_value(scope);
         let container = match self.container {
@@ -552,4 +599,143 @@ fn pack_words<N: Size, W: Size>(lanes: Vector<u32, N>) -> Vector<u32, W> {
         words.insert(index, word);
     }
     words
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::post_processing::unroll::UnrollPass;
+    use cubecl_ir::{
+        dialect::{branch::ReturnOp, general::FpCastOp},
+        types::{
+            VectorType,
+            scalar::{Float8E5M2Type, Float32Type},
+        },
+    };
+    use pliron::{
+        builtin::{ops::FuncOp, types::FunctionType},
+        identifier::Identifier,
+        linked_list::ContainsLinkedList,
+        pass::{AnalysisManager, Pass},
+    };
+
+    #[test]
+    fn unroll_pass_preserves_fp_cast_overflow_policy() -> Result<()> {
+        let mut ctx = Context::new();
+        let f32_ty = Float32Type::get(&ctx).to_handle();
+        let e5m2_ty = Float8E5M2Type::get(&ctx).to_handle();
+        let vec8_f32 = VectorType::get(&ctx, f32_ty, 8).to_handle();
+        let vec8_e5m2 = VectorType::get(&ctx, e5m2_ty, 8).to_handle();
+        let func_ty = FunctionType::get(&ctx, vec![vec8_f32], vec![]);
+        let func = FuncOp::new(
+            &mut ctx,
+            Identifier::try_from("unroll_fp_cast").unwrap(),
+            func_ty,
+        );
+        let entry = func.get_entry_block(&ctx);
+        let arg = entry.deref(&ctx).get_argument(0);
+
+        let cast = FpCastOp::new(&mut ctx, vec8_e5m2, arg, FloatOverflowPolicy::OverflowToInf);
+        let ret = ReturnOp::new(&mut ctx);
+        cast.get_operation().insert_at_back(entry, &ctx);
+        ret.get_operation().insert_at_back(entry, &ctx);
+
+        let mut analyses = AnalysisManager::default();
+        UnrollPass::new(4).run(func.get_operation(), &mut ctx, &mut analyses)?;
+
+        let unrolled: Vec<FpCastOp> = entry
+            .deref(&ctx)
+            .iter(&ctx)
+            .filter_map(|op| op.as_op::<FpCastOp>(&ctx))
+            .collect();
+        assert_eq!(unrolled.len(), 2);
+        for op in unrolled {
+            assert_eq!(op.overflow(&ctx).0, FloatOverflowPolicy::OverflowToInf);
+            assert_eq!(op.result_type(&ctx).vector_size(&ctx), 4);
+            assert!(op.verify(&ctx).is_ok());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lower_minifloat_cast_lowers_fp_cast_even_when_native_is_all() -> Result<()> {
+        use crate::compute::KernelBuilder;
+        use cubecl_ir::{
+            AddressType, Builtin,
+            dialect::{
+                general::ReadBuiltinOp,
+                memory::{IndexOp, LoadOp, StoreOp},
+            },
+            settings::{Dim3, ExecutionMode, KernelSettings},
+            types::scalar::IndexType,
+        };
+
+        let mut b = KernelBuilder::new(KernelSettings::new(
+            Dim3::new_1d(64),
+            ExecutionMode::Unchecked,
+            AddressType::U32,
+        ));
+        let f32_ty = Float32Type::get(b.ctx()).to_handle();
+        let e5m2_ty = Float8E5M2Type::get(b.ctx()).to_handle();
+        let idx_ty = IndexType::get(b.ctx()).to_handle();
+        let in_f32 = b.buffer(f32_ty);
+        let in_e5m2 = b.buffer(e5m2_ty);
+        let out_e5m2 = b.buffer(e5m2_ty);
+        let out_f32 = b.buffer(f32_ty);
+        let out_legacy = b.buffer(e5m2_ty);
+
+        let tid =
+            b.register_with_result(&ReadBuiltinOp::new(b.ctx_mut(), idx_ty, Builtin::UnitPosX));
+        let in_f32_ptr = b.register_with_result(&IndexOp::new(b.ctx_mut(), in_f32, tid, None));
+        let in_e5m2_ptr = b.register_with_result(&IndexOp::new(b.ctx_mut(), in_e5m2, tid, None));
+        let f32_val = b.register_with_result(&LoadOp::new(b.ctx_mut(), in_f32_ptr));
+        let e5m2_val = b.register_with_result(&LoadOp::new(b.ctx_mut(), in_e5m2_ptr));
+        let enc = b.register_with_result(&FpCastOp::new(
+            b.ctx_mut(),
+            e5m2_ty,
+            f32_val,
+            FloatOverflowPolicy::OverflowToInf,
+        ));
+        let dec = b.register_with_result(&FpCastOp::new(
+            b.ctx_mut(),
+            f32_ty,
+            e5m2_val,
+            FloatOverflowPolicy::DecodePreserve,
+        ));
+        // Legacy CastOp stays untouched when native == EnumSet::all()
+        let legacy_op = CastOp::new(b.ctx_mut(), e5m2_ty, f32_val);
+        let legacy = b.register_with_result(&legacy_op);
+        let p_e5m2 = b.register_with_result(&IndexOp::new(b.ctx_mut(), out_e5m2, tid, None));
+        let p_f32 = b.register_with_result(&IndexOp::new(b.ctx_mut(), out_f32, tid, None));
+        let p_leg = b.register_with_result(&IndexOp::new(b.ctx_mut(), out_legacy, tid, None));
+        b.register(&StoreOp::new(b.ctx_mut(), p_e5m2, enc));
+        b.register(&StoreOp::new(b.ctx_mut(), p_f32, dec));
+        b.register(&StoreOp::new(b.ctx_mut(), p_leg, legacy));
+        b.register(&ReturnOp::new(b.ctx_mut()));
+
+        let def = b.build();
+        let entry_func = def.body.state().entry_func;
+        let mut ctx = def.body.into_context().expect("owned scope");
+        let entry = entry_func.get_entry_block(&ctx);
+
+        let mut analyses = AnalysisManager::default();
+        LowerMinifloatCastPass::new(LowerMinifloatCast::new(EnumSet::all(), Fp8Container::Bytes))
+            .run(entry_func.get_operation(), &mut ctx, &mut analyses)?;
+
+        let remaining_fp_casts = entry
+            .deref(&ctx)
+            .iter(&ctx)
+            .filter(|op| op.is_op::<FpCastOp>(&ctx))
+            .count();
+        assert_eq!(remaining_fp_casts, 0, "all FpCastOp must be lowered");
+        let legacy_still_present = entry
+            .deref(&ctx)
+            .iter(&ctx)
+            .any(|op| op == legacy_op.get_operation());
+        assert!(
+            legacy_still_present,
+            "legacy CastOp must remain untouched when native=all"
+        );
+        Ok(())
+    }
 }

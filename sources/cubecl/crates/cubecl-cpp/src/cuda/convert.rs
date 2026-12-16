@@ -424,4 +424,101 @@ mod tests {
             "(input.x != 0 || input.y != 0);\n"
         );
     }
+
+    #[test]
+    fn cuda_fp_cast_uses_portable_software_codec_without_cuda_fp8_conversions() {
+        use crate::shared::{CompilationOptions, CppCompiler};
+        use cubecl_core::{
+            Compiler,
+            compute::KernelBuilder,
+            ir::{
+                AddressType, Builtin, OpInserter,
+                dialect::{
+                    branch::ReturnOp,
+                    general::{FpCastOp, ReadBuiltinOp},
+                    memory::{IndexOp, LoadOp, StoreOp},
+                },
+                settings::{Dim3, ExecutionMode, KernelSettings},
+                types::{
+                    E5M2_OVERFLOW_TO_INF_THRESHOLD_BITS, FloatOverflowPolicy,
+                    scalar::{Float8E5M2Type, Float32Type, IndexType},
+                },
+            },
+        };
+
+        let mut b = KernelBuilder::new(KernelSettings::new(
+            Dim3::new_1d(64),
+            ExecutionMode::Unchecked,
+            AddressType::U32,
+        ));
+        let f32_ty = Float32Type::get(b.ctx()).to_handle();
+        let e5m2_ty = Float8E5M2Type::get(b.ctx()).to_handle();
+        let idx_ty = IndexType::get(b.ctx()).to_handle();
+
+        let in_f32 = b.buffer(f32_ty);
+        let out_sat = b.buffer(e5m2_ty);
+        let out_inf = b.buffer(e5m2_ty);
+        let out_dec = b.buffer(f32_ty);
+
+        let tid =
+            b.register_with_result(&ReadBuiltinOp::new(b.ctx_mut(), idx_ty, Builtin::UnitPosX));
+        let in_ptr = b.register_with_result(&IndexOp::new(b.ctx_mut(), in_f32, tid, None));
+        let x = b.register_with_result(&LoadOp::new(b.ctx_mut(), in_ptr));
+        let enc_sat = b.register_with_result(&FpCastOp::new(
+            b.ctx_mut(),
+            e5m2_ty,
+            x,
+            FloatOverflowPolicy::SaturateFinite,
+        ));
+        let enc_inf = b.register_with_result(&FpCastOp::new(
+            b.ctx_mut(),
+            e5m2_ty,
+            x,
+            FloatOverflowPolicy::OverflowToInf,
+        ));
+        let dec = b.register_with_result(&FpCastOp::new(
+            b.ctx_mut(),
+            f32_ty,
+            enc_inf,
+            FloatOverflowPolicy::DecodePreserve,
+        ));
+        let p_sat = b.register_with_result(&IndexOp::new(b.ctx_mut(), out_sat, tid, None));
+        let p_inf = b.register_with_result(&IndexOp::new(b.ctx_mut(), out_inf, tid, None));
+        let p_dec = b.register_with_result(&IndexOp::new(b.ctx_mut(), out_dec, tid, None));
+        b.register(&StoreOp::new(b.ctx_mut(), p_sat, enc_sat));
+        b.register(&StoreOp::new(b.ctx_mut(), p_inf, enc_inf));
+        b.register(&StoreOp::new(b.ctx_mut(), p_dec, dec));
+        b.register(&ReturnOp::new(b.ctx_mut()));
+
+        let cuda = CppCompiler::<Cuda>::default()
+            .compile(b.build(), &CompilationOptions::default())
+            .expect("FpCastOp kernel should compile to CUDA")
+            .to_string();
+        assert!(
+            !cuda.contains("__nv_cvt_"),
+            "unexpected cuda_fp8 conversion:\n{cuda}"
+        );
+        assert!(
+            !cuda.contains("double"),
+            "unexpected double/f64 usage:\n{cuda}"
+        );
+        assert!(
+            cuda.contains(&E5M2_OVERFLOW_TO_INF_THRESHOLD_BITS.to_string()),
+            "expected E5M2 OverflowToInf threshold constant in generated CUDA:\n{cuda}"
+        );
+        assert!(
+            cuda.contains("57344"),
+            "expected E5M2 SaturateFinite max_value in generated CUDA:\n{cuda}"
+        );
+
+        // Legacy CastOp on CUDA remains unchanged (__nv_cvt_float_to_fp8(..., __NV_SATFINITE, __NV_E5M2)).
+        assert_eq!(
+            cast(
+                ConstantValue::Float(1.0),
+                FloatKind::F32.into(),
+                FloatKind::E5M2.into()
+            ),
+            "__nv_cvt_float_to_fp8(input, __NV_SATFINITE, __NV_E5M2);\n"
+        );
+    }
 }

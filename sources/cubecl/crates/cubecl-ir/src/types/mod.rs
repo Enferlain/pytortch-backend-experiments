@@ -28,7 +28,7 @@ pub mod pending;
 pub mod scalar;
 pub mod spirv;
 
-pub use fp8::Fp8Format;
+pub use fp8::{E5M2_OVERFLOW_TO_INF_THRESHOLD_BITS, FloatOverflowPolicy, Fp8Format};
 pub use matrix::{
     LdMatrixForm, MatrixIdent, MatrixLayout, MatrixMoveTransposition, MatrixScope, MatrixShape,
     StMatrixForm,

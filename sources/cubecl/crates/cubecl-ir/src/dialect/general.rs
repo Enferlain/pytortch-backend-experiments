@@ -1,22 +1,26 @@
 use core::cell::Ref;
 
-use alloc::string::String;
+use alloc::string::{String, ToString};
 
 use cubecl_macros_internal::{const_eval, cube_op, simplify};
 use derive_more::From;
 use derive_new::new;
 use pliron::{
-    builtin::attributes::{StringAttr, TypeAttr},
+    attribute::AttrObj,
+    builtin::attributes::{IntegerAttr, StringAttr, TypeAttr},
     derive::pliron_attr,
+    opts::constants::ConstFoldInterface,
+    printable::Printable,
     r#type::type_cast,
+    verify_err,
 };
 use smallvec::{SmallVec, smallvec};
 use thiserror::Error;
 
 use crate::{
-    Builtin, CanMaterialize, Commutative, ConstantValue, HasSideEffects, NoMemoryEffect,
-    PropagatesUniformity, Pure,
-    attributes::{BoolAttr, IndexAttr},
+    Builtin, CanMaterialize, Commutative, ConstantValue, ElemType, FloatKind, HasSideEffects,
+    IntKind, NoMemoryEffect, PropagatesUniformity, Pure, UIntKind,
+    attributes::{BoolAttr, FloatAttr, IndexAttr, ZeroAttr},
     dialect::{
         math::{index_attr, int_attr},
         pure_binop, pure_unop,
@@ -27,7 +31,7 @@ use crate::{
         uniformity::{UniformOpInterface, Uniformity},
     },
     prelude::*,
-    types::scalar::IndexType,
+    types::{FloatOverflowPolicy, Fp8Format, scalar::IndexType},
 };
 
 #[derive(Error, Debug)]
@@ -167,6 +171,233 @@ simplify!(CastOp, {
         }
     }
 });
+
+#[pliron_attr(name = "cube.float_overflow", format = "$0", verifier = "succ")]
+#[derive(new, From, PartialEq, Eq, Clone, Debug, Hash)]
+pub struct FloatOverflowPolicyAttr(pub FloatOverflowPolicy);
+
+#[derive(Error, Debug)]
+pub enum FpCastVerifyErr {
+    #[error("cube.fp_cast vector size mismatch: input {input} lanes vs result {result} lanes")]
+    VectorSizeMismatch { input: usize, result: usize },
+    #[error("cube.fp_cast requires scalar or vector-of-scalar types, got {in_ty} -> {out_ty}")]
+    NonScalarType { in_ty: String, out_ty: String },
+    #[error("same-format cube.fp_cast ({ty} -> {ty}) is forbidden; use identity or copy")]
+    SameFormat { ty: String },
+    #[error("invalid cube.fp_cast combination: {src:?} -> {dst:?} with policy {policy:?}")]
+    InvalidCombination {
+        src: ElemType,
+        dst: ElemType,
+        policy: FloatOverflowPolicy,
+    },
+}
+
+fn fp8_e4m3_or_e5m2(elem: ElemType) -> Option<Fp8Format> {
+    match elem {
+        ElemType::Float(FloatKind::E4M3) => Some(Fp8Format::E4M3),
+        ElemType::Float(FloatKind::E5M2) => Some(Fp8Format::E5M2),
+        _ => None,
+    }
+}
+
+fn is_allowed_fp_cast_non_fp8(elem: ElemType) -> bool {
+    matches!(
+        elem,
+        ElemType::Float(FloatKind::F32 | FloatKind::F16 | FloatKind::BF16)
+            | ElemType::Int(IntKind::I8 | IntKind::I16 | IntKind::I32 | IntKind::I64)
+            | ElemType::UInt(UIntKind::U8 | UIntKind::U32 | UIntKind::U64)
+            | ElemType::Bool
+    )
+}
+
+/// Fail-closed RTNE FP8 conversion op carrying an explicit [`FloatOverflowPolicy`].
+///
+/// Separate from [`CastOp`] so existing Burn/CubeK callers remain bit-identical and no pass or
+/// target can silently drop or ignore an explicit FP8 conversion policy.
+#[cube_op(name = "cube.fp_cast", verifier = "custom")]
+#[result_ty(argument)]
+#[op_interfaces(TriviallyUnrollable)]
+#[op_traits(Pure, CanMaterialize, PropagatesUniformity)]
+pub struct FpCastOp {
+    pub input: Value,
+    pub overflow: FloatOverflowPolicyAttr,
+}
+
+impl Verify for FpCastOp {
+    fn verify(&self, ctx: &Context) -> Result<()> {
+        let operation = self.get_operation().deref(ctx);
+        let loc = operation.loc();
+        let in_ty = self.input(ctx).get_type(ctx);
+        let out_ty = self.result_type(ctx);
+        let (Some(in_scalar_ty), Some(out_scalar_ty), Some(in_lanes), Some(out_lanes)) = (
+            in_ty.try_get_scalar_ty(ctx),
+            out_ty.try_get_scalar_ty(ctx),
+            in_ty.try_get_vector_size(ctx),
+            out_ty.try_get_vector_size(ctx),
+        ) else {
+            return verify_err!(
+                loc,
+                FpCastVerifyErr::NonScalarType {
+                    in_ty: in_ty.disp(ctx).to_string(),
+                    out_ty: out_ty.disp(ctx).to_string(),
+                }
+            );
+        };
+        if in_lanes != out_lanes {
+            return verify_err!(
+                loc,
+                FpCastVerifyErr::VectorSizeMismatch {
+                    input: in_lanes,
+                    result: out_lanes,
+                }
+            );
+        }
+        let in_elem =
+            type_cast::<dyn ScalarType>(&*in_scalar_ty.deref(ctx)).map(|s| s.elem_type(ctx));
+        let out_elem =
+            type_cast::<dyn ScalarType>(&*out_scalar_ty.deref(ctx)).map(|s| s.elem_type(ctx));
+        let (Some(src), Some(dst)) = (in_elem, out_elem) else {
+            return verify_err!(
+                loc,
+                FpCastVerifyErr::NonScalarType {
+                    in_ty: in_ty.disp(ctx).to_string(),
+                    out_ty: out_ty.disp(ctx).to_string(),
+                }
+            );
+        };
+        if src == dst {
+            return verify_err!(
+                loc,
+                FpCastVerifyErr::SameFormat {
+                    ty: in_scalar_ty.disp(ctx).to_string(),
+                }
+            );
+        }
+        let policy = self.overflow(ctx).0;
+        let valid = match (fp8_e4m3_or_e5m2(src), fp8_e4m3_or_e5m2(dst), policy) {
+            (Some(Fp8Format::E5M2), Some(Fp8Format::E4M3), FloatOverflowPolicy::SaturateFinite) => {
+                true
+            }
+            (
+                Some(Fp8Format::E4M3),
+                Some(Fp8Format::E5M2),
+                FloatOverflowPolicy::SaturateFinite | FloatOverflowPolicy::OverflowToInf,
+            ) => true,
+            (None, Some(Fp8Format::E4M3), FloatOverflowPolicy::SaturateFinite)
+                if is_allowed_fp_cast_non_fp8(src) =>
+            {
+                true
+            }
+            (
+                None,
+                Some(Fp8Format::E5M2),
+                FloatOverflowPolicy::SaturateFinite | FloatOverflowPolicy::OverflowToInf,
+            ) if is_allowed_fp_cast_non_fp8(src) => true,
+            (
+                Some(Fp8Format::E4M3 | Fp8Format::E5M2),
+                None,
+                FloatOverflowPolicy::DecodePreserve,
+            ) if is_allowed_fp_cast_non_fp8(dst) => true,
+            _ => false,
+        };
+        if !valid {
+            return verify_err!(
+                loc,
+                FpCastVerifyErr::InvalidCombination { src, dst, policy }
+            );
+        }
+        Ok(())
+    }
+}
+
+#[op_interface_impl]
+impl ConstFoldInterface for FpCastOp {
+    fn check_fold(&self, ctx: &Context, operand_attrs: &[Option<AttrObj>]) -> Vec<Option<AttrObj>> {
+        vec![(|| -> Option<AttrObj> {
+            if self.verify(ctx).is_err() {
+                return None;
+            }
+            let in_ty = self.input(ctx).get_type(ctx);
+            let out_ty = self.result_type(ctx);
+            if in_ty.vector_size(ctx) != 1 || out_ty.vector_size(ctx) != 1 {
+                return None;
+            }
+            let inp = operand_attrs.first()?.as_ref()?;
+            let src = type_cast::<dyn ScalarType>(&*in_ty.deref(ctx))?.elem_type(ctx);
+            let dst = type_cast::<dyn ScalarType>(&*out_ty.deref(ctx))?.elem_type(ctx);
+            let policy = self.overflow(ctx).0;
+
+            // Decode source into f32 preserving exact bit semantics (including -0.0 and -NaN sign
+            // for f32, bf16, e4m3, e5m2) without going through float8-0.7.0's sign-stripping to_f32.
+            let val_f32: f32 = if inp.downcast_ref::<ZeroAttr>().is_some() {
+                0.0f32
+            } else if let Some(attr) = inp.downcast_ref::<FloatAttr>() {
+                match src {
+                    ElemType::Float(FloatKind::E4M3) => {
+                        Fp8Format::E4M3.decode_bits_to_f32(attr.val.to_bits() as u8)?
+                    }
+                    ElemType::Float(FloatKind::E5M2) => {
+                        Fp8Format::E5M2.decode_bits_to_f32(attr.val.to_bits() as u8)?
+                    }
+                    ElemType::Float(FloatKind::F32) => f32::from_bits(attr.val.to_bits() as u32),
+                    ElemType::Float(FloatKind::F16) => {
+                        let h = half::f16::from_bits(attr.val.to_bits() as u16);
+                        // CUDA's float(__half) canonicalizes -NaN to +qNaN (bead ddu); decline folding
+                        // F16 NaNs so constant-folded and runtime lowering cannot diverge on NaN sign.
+                        if h.is_nan() {
+                            return None;
+                        }
+                        h.to_f32()
+                    }
+                    ElemType::Float(FloatKind::BF16) => {
+                        // Exact 16-bit shift preserving sign on all 127 negative BF16 NaNs.
+                        f32::from_bits((attr.val.to_bits() as u32) << 16)
+                    }
+                    _ => return None,
+                }
+            } else if let Some(attr) = inp.downcast_ref::<BoolAttr>() {
+                if attr.0 { 1.0f32 } else { 0.0f32 }
+            } else {
+                let attr = inp.downcast_ref::<IntegerAttr>()?;
+                match src {
+                    ElemType::Int(IntKind::I8 | IntKind::I16) => attr.value().to_i128() as f32,
+                    ElemType::UInt(UIntKind::U8) => attr.value().to_u128() as f32,
+                    // Decline wider integer folding so host const-eval stays inside the exact-in-f32 domain.
+                    _ => return None,
+                }
+            };
+
+            if let Some(dst_fp8) = fp8_e4m3_or_e5m2(dst) {
+                let bits = dst_fp8.encode_f32_bits(val_f32, policy)?;
+                Some(FloatAttr::from_fp8_bits(ctx, dst_fp8, bits)?.into())
+            } else {
+                match dst {
+                    ElemType::Float(FloatKind::F32) => {
+                        Some(FloatAttr::from_f32_bits(ctx, val_f32.to_bits()).into())
+                    }
+                    ElemType::Float(FloatKind::F16 | FloatKind::BF16) => {
+                        // Decline NaN decode to F16/BF16 so CUDA __half/__nv_bfloat16 narrowing
+                        // canonicalization (bead ddu) matches runtime identically.
+                        if val_f32.is_nan() {
+                            return None;
+                        }
+                        Some(FloatAttr::from_f64(ctx, out_ty, val_f32 as f64).into())
+                    }
+                    _ => None,
+                }
+            }
+        })()]
+    }
+
+    fn fold_in_place(
+        &self,
+        ctx: &mut Context,
+        operand_attrs: &[Option<AttrObj>],
+        rewriter: &mut dyn Rewriter,
+    ) -> IRStatus {
+        self.fold_with_materialization(ctx, operand_attrs, rewriter)
+    }
+}
 
 #[cube_op(name = "cube.reinterpret_cast")]
 #[result_ty(argument)]
@@ -416,5 +647,546 @@ mod tests {
         let folded = cast.check_fold(&ctx, &[Some(zero_attr)]);
 
         assert!(folded[0].is_none());
+    }
+
+    #[test]
+    fn fp_cast_verifier_enforces_complete_fail_closed_matrix() {
+        use crate::{
+            AddressSpace,
+            types::{
+                ArrayType, BytesType, PointerType,
+                scalar::{
+                    BFloat16Type, Float8E4M3Type, Float8E5M2Type, Float8E8M0Type, Float64Type,
+                    TFloat32Type,
+                },
+            },
+        };
+        use pliron::builtin::types::{IntegerType, Signedness};
+
+        let mut ctx = Context::default();
+        let f32_ty = Float32Type::get(&ctx).to_handle();
+        let f16_ty = Float16Type::get(&ctx).to_handle();
+        let bf16_ty = BFloat16Type::get(&ctx).to_handle();
+        let f64_ty = Float64Type::get(&ctx).to_handle();
+        let tf32_ty = TFloat32Type::get(&ctx).to_handle();
+        let e4m3_ty = Float8E4M3Type::get(&ctx).to_handle();
+        let e5m2_ty = Float8E5M2Type::get(&ctx).to_handle();
+        let ue8m0_ty = Float8E8M0Type::get(&ctx).to_handle();
+        let i8_ty = IntegerType::get(&ctx, 8, Signedness::Signed).to_handle();
+        let u8_ty = IntegerType::get(&ctx, 8, Signedness::Unsigned).to_handle();
+        let i64_ty = IntegerType::get(&ctx, 64, Signedness::Signed).to_handle();
+        let vec4_f32 = VectorType::get(&ctx, f32_ty, 4).to_handle();
+        let vec4_e5m2 = VectorType::get(&ctx, e5m2_ty, 4).to_handle();
+        let vec2_e5m2 = VectorType::get(&ctx, e5m2_ty, 2).to_handle();
+
+        let check = |ctx: &mut Context, src_ty: TypeHandle, dst_ty: TypeHandle, policy| {
+            let input = ConstantOp::new(ctx, Box::new(ZeroAttr::new(src_ty))).get_result(ctx);
+            let op = FpCastOp::new(ctx, dst_ty, input, policy);
+            op.verify(ctx).is_ok()
+        };
+
+        // Valid cases
+        assert!(check(
+            &mut ctx,
+            f32_ty,
+            e4m3_ty,
+            FloatOverflowPolicy::SaturateFinite
+        ));
+        assert!(check(
+            &mut ctx,
+            f16_ty,
+            e4m3_ty,
+            FloatOverflowPolicy::SaturateFinite
+        ));
+        assert!(check(
+            &mut ctx,
+            bf16_ty,
+            e4m3_ty,
+            FloatOverflowPolicy::SaturateFinite
+        ));
+        assert!(check(
+            &mut ctx,
+            i8_ty,
+            e4m3_ty,
+            FloatOverflowPolicy::SaturateFinite
+        ));
+        assert!(check(
+            &mut ctx,
+            u8_ty,
+            e4m3_ty,
+            FloatOverflowPolicy::SaturateFinite
+        ));
+        assert!(check(
+            &mut ctx,
+            i64_ty,
+            e4m3_ty,
+            FloatOverflowPolicy::SaturateFinite
+        ));
+        assert!(check(
+            &mut ctx,
+            e5m2_ty,
+            e4m3_ty,
+            FloatOverflowPolicy::SaturateFinite
+        ));
+        assert!(check(
+            &mut ctx,
+            f32_ty,
+            e5m2_ty,
+            FloatOverflowPolicy::SaturateFinite
+        ));
+        assert!(check(
+            &mut ctx,
+            f32_ty,
+            e5m2_ty,
+            FloatOverflowPolicy::OverflowToInf
+        ));
+        assert!(check(
+            &mut ctx,
+            e4m3_ty,
+            e5m2_ty,
+            FloatOverflowPolicy::SaturateFinite
+        ));
+        assert!(check(
+            &mut ctx,
+            e4m3_ty,
+            e5m2_ty,
+            FloatOverflowPolicy::OverflowToInf
+        ));
+        assert!(check(
+            &mut ctx,
+            e4m3_ty,
+            f32_ty,
+            FloatOverflowPolicy::DecodePreserve
+        ));
+        assert!(check(
+            &mut ctx,
+            e5m2_ty,
+            f32_ty,
+            FloatOverflowPolicy::DecodePreserve
+        ));
+        assert!(check(
+            &mut ctx,
+            e5m2_ty,
+            f16_ty,
+            FloatOverflowPolicy::DecodePreserve
+        ));
+        assert!(check(
+            &mut ctx,
+            e5m2_ty,
+            bf16_ty,
+            FloatOverflowPolicy::DecodePreserve
+        ));
+        assert!(check(
+            &mut ctx,
+            e4m3_ty,
+            i8_ty,
+            FloatOverflowPolicy::DecodePreserve
+        ));
+        assert!(check(
+            &mut ctx,
+            vec4_f32,
+            vec4_e5m2,
+            FloatOverflowPolicy::OverflowToInf
+        ));
+
+        // Invalid cases (fail-closed)
+        assert!(!check(
+            &mut ctx,
+            f32_ty,
+            e4m3_ty,
+            FloatOverflowPolicy::OverflowToInf
+        ));
+        assert!(!check(
+            &mut ctx,
+            f32_ty,
+            e4m3_ty,
+            FloatOverflowPolicy::DecodePreserve
+        ));
+        assert!(!check(
+            &mut ctx,
+            f32_ty,
+            e5m2_ty,
+            FloatOverflowPolicy::DecodePreserve
+        ));
+        assert!(!check(
+            &mut ctx,
+            e5m2_ty,
+            e4m3_ty,
+            FloatOverflowPolicy::OverflowToInf
+        ));
+        assert!(!check(
+            &mut ctx,
+            e4m3_ty,
+            f32_ty,
+            FloatOverflowPolicy::SaturateFinite
+        ));
+        assert!(!check(
+            &mut ctx,
+            e5m2_ty,
+            f32_ty,
+            FloatOverflowPolicy::SaturateFinite
+        ));
+        assert!(!check(
+            &mut ctx,
+            e5m2_ty,
+            f32_ty,
+            FloatOverflowPolicy::OverflowToInf
+        ));
+        // Same-format rejected
+        assert!(!check(
+            &mut ctx,
+            e4m3_ty,
+            e4m3_ty,
+            FloatOverflowPolicy::SaturateFinite
+        ));
+        assert!(!check(
+            &mut ctx,
+            e5m2_ty,
+            e5m2_ty,
+            FloatOverflowPolicy::OverflowToInf
+        ));
+        assert!(!check(
+            &mut ctx,
+            e5m2_ty,
+            e5m2_ty,
+            FloatOverflowPolicy::DecodePreserve
+        ));
+        // F64 rejected at IR boundary
+        assert!(!check(
+            &mut ctx,
+            f64_ty,
+            e4m3_ty,
+            FloatOverflowPolicy::SaturateFinite
+        ));
+        assert!(!check(
+            &mut ctx,
+            f64_ty,
+            e5m2_ty,
+            FloatOverflowPolicy::OverflowToInf
+        ));
+        assert!(!check(
+            &mut ctx,
+            e5m2_ty,
+            f64_ty,
+            FloatOverflowPolicy::DecodePreserve
+        ));
+        // UE8M0, TF32, non-FP8 pairs, and vector width mismatch rejected
+        assert!(!check(
+            &mut ctx,
+            f32_ty,
+            ue8m0_ty,
+            FloatOverflowPolicy::SaturateFinite
+        ));
+        assert!(!check(
+            &mut ctx,
+            ue8m0_ty,
+            f32_ty,
+            FloatOverflowPolicy::DecodePreserve
+        ));
+        assert!(!check(
+            &mut ctx,
+            tf32_ty,
+            e5m2_ty,
+            FloatOverflowPolicy::OverflowToInf
+        ));
+        assert!(!check(
+            &mut ctx,
+            f32_ty,
+            f16_ty,
+            FloatOverflowPolicy::SaturateFinite
+        ));
+        assert!(!check(
+            &mut ctx,
+            vec4_f32,
+            vec2_e5m2,
+            FloatOverflowPolicy::OverflowToInf
+        ));
+        // Non-scalar wrapper and opaque types must fail verification cleanly without panicking
+        let ptr_f32 = PointerType::get(&ctx, f32_ty, AddressSpace::Global(0)).to_handle();
+        let ptr_e5m2 = PointerType::get(&ctx, e5m2_ty, AddressSpace::Global(0)).to_handle();
+        let arr_f32 = ArrayType::get(&ctx, f32_ty, 4).to_handle();
+        let arr_e5m2 = ArrayType::get(&ctx, e5m2_ty, 4).to_handle();
+        let bytes_ty = BytesType::get(&ctx).to_handle();
+        assert!(!check(
+            &mut ctx,
+            ptr_f32,
+            e5m2_ty,
+            FloatOverflowPolicy::OverflowToInf
+        ));
+        assert!(!check(
+            &mut ctx,
+            ptr_f32,
+            ptr_e5m2,
+            FloatOverflowPolicy::OverflowToInf
+        ));
+        assert!(!check(
+            &mut ctx,
+            arr_f32,
+            arr_e5m2,
+            FloatOverflowPolicy::OverflowToInf
+        ));
+        assert!(!check(
+            &mut ctx,
+            bytes_ty,
+            e5m2_ty,
+            FloatOverflowPolicy::OverflowToInf
+        ));
+    }
+
+    #[test]
+    fn fp_cast_const_eval_respects_policy_and_preserves_nan_sign() {
+        use crate::types::scalar::{BFloat16Type, Float8E4M3Type, Float8E5M2Type};
+        use pliron::builtin::types::{IntegerType, Signedness};
+        use pliron::utils::apint::{APInt, bw};
+
+        let mut ctx = Context::default();
+        let f32_ty = Float32Type::get(&ctx).to_handle();
+        let f16_ty = Float16Type::get(&ctx).to_handle();
+        let bf16_ty = BFloat16Type::get(&ctx).to_handle();
+        let e4m3_ty = Float8E4M3Type::get(&ctx).to_handle();
+        let e5m2_ty = Float8E5M2Type::get(&ctx).to_handle();
+        let i32_ty = IntegerType::get(&ctx, 32, Signedness::Signed);
+
+        let fold_bits = |ctx: &mut Context,
+                         src_attr: AttrObj,
+                         src_ty: TypeHandle,
+                         dst_ty: TypeHandle,
+                         policy: FloatOverflowPolicy|
+         -> Option<u128> {
+            let input = ConstantOp::new(ctx, Box::new(ZeroAttr::new(src_ty))).get_result(ctx);
+            let op = FpCastOp::new(ctx, dst_ty, input, policy);
+            let folded = op.check_fold(ctx, &[Some(src_attr)]);
+            folded[0]
+                .as_ref()
+                .and_then(|a| a.downcast_ref::<FloatAttr>())
+                .map(|a| a.val.to_bits())
+        };
+
+        // 61440.0 (0x4770_0000): SaturateFinite -> 0x7b, OverflowToInf -> 0x7c
+        let a_61440: AttrObj = FloatAttr::from_f32_bits(&ctx, 0x4770_0000).into();
+        assert_eq!(
+            fold_bits(
+                &mut ctx,
+                a_61440.clone(),
+                f32_ty,
+                e5m2_ty,
+                FloatOverflowPolicy::SaturateFinite
+            ),
+            Some(0x7b)
+        );
+        assert_eq!(
+            fold_bits(
+                &mut ctx,
+                a_61440,
+                f32_ty,
+                e5m2_ty,
+                FloatOverflowPolicy::OverflowToInf
+            ),
+            Some(0x7c)
+        );
+
+        // -inf: SaturateFinite -> 0xfb (e5m2) / 0xfe (e4m3), OverflowToInf -> 0xfc (e5m2)
+        let a_ninf: AttrObj = FloatAttr::from_f32_bits(&ctx, f32::NEG_INFINITY.to_bits()).into();
+        assert_eq!(
+            fold_bits(
+                &mut ctx,
+                a_ninf.clone(),
+                f32_ty,
+                e5m2_ty,
+                FloatOverflowPolicy::SaturateFinite
+            ),
+            Some(0xfb)
+        );
+        assert_eq!(
+            fold_bits(
+                &mut ctx,
+                a_ninf.clone(),
+                f32_ty,
+                e5m2_ty,
+                FloatOverflowPolicy::OverflowToInf
+            ),
+            Some(0xfc)
+        );
+        assert_eq!(
+            fold_bits(
+                &mut ctx,
+                a_ninf,
+                f32_ty,
+                e4m3_ty,
+                FloatOverflowPolicy::SaturateFinite
+            ),
+            Some(0xfe)
+        );
+
+        // -NaN encode & decode preserve sign bit:
+        // e4m3fn canonical qNaN is 0x7f/0xff; e5m2 IEEE canonical qNaN (Fp8Format::E5M2.nan_code()) is 0x7e/0xfe.
+        let a_nnan: AttrObj = FloatAttr::from_f32_bits(&ctx, 0xFFC0_0000).into();
+        assert_eq!(
+            fold_bits(
+                &mut ctx,
+                a_nnan.clone(),
+                f32_ty,
+                e4m3_ty,
+                FloatOverflowPolicy::SaturateFinite
+            ),
+            Some(0xff)
+        );
+        assert_eq!(
+            fold_bits(
+                &mut ctx,
+                a_nnan,
+                f32_ty,
+                e5m2_ty,
+                FloatOverflowPolicy::OverflowToInf
+            ),
+            Some(0xfe)
+        );
+        let e5m2_nnan: AttrObj = FloatAttr::from_fp8_bits(&ctx, Fp8Format::E5M2, 0xfe)
+            .unwrap()
+            .into();
+        assert_eq!(
+            fold_bits(
+                &mut ctx,
+                e5m2_nnan.clone(),
+                e5m2_ty,
+                f32_ty,
+                FloatOverflowPolicy::DecodePreserve
+            ),
+            Some(0xFFC0_0000)
+        );
+        // Decode of e5m2 -inf preserves -inf (never clamped)
+        let e5m2_ninf: AttrObj = FloatAttr::from_fp8_bits(&ctx, Fp8Format::E5M2, 0xfc)
+            .unwrap()
+            .into();
+        assert_eq!(
+            fold_bits(
+                &mut ctx,
+                e5m2_ninf,
+                e5m2_ty,
+                f32_ty,
+                FloatOverflowPolicy::DecodePreserve
+            ),
+            Some(f32::NEG_INFINITY.to_bits() as u128)
+        );
+        // ZeroAttr folds to +0.0
+        let z_e5m2: AttrObj = ZeroAttr::new(e5m2_ty).into();
+        assert_eq!(
+            fold_bits(
+                &mut ctx,
+                z_e5m2,
+                e5m2_ty,
+                f32_ty,
+                FloatOverflowPolicy::DecodePreserve
+            ),
+            Some(0)
+        );
+        // BF16 -NaN preserves sign; F16 NaN & decode-NaN-to-F16 decline folding (ddu safety)
+        use rustc_apfloat::Float as _;
+        let bf16_nnan: AttrObj = FloatAttr::new(
+            bf16_ty,
+            crate::apfloat::APFloat::from_ieee(rustc_apfloat::ieee::IeeeFloat::<
+                rustc_apfloat::ieee::BFloatS,
+            >::from_bits(0xFFC0)),
+        )
+        .into();
+        assert_eq!(
+            fold_bits(
+                &mut ctx,
+                bf16_nnan,
+                bf16_ty,
+                e4m3_ty,
+                FloatOverflowPolicy::SaturateFinite
+            ),
+            Some(0xff)
+        );
+        let f16_nnan: AttrObj = FloatAttr::new(
+            f16_ty,
+            crate::apfloat::APFloat::from_ieee(rustc_apfloat::ieee::IeeeFloat::<
+                rustc_apfloat::ieee::HalfS,
+            >::from_bits(0xFE00)),
+        )
+        .into();
+        assert_eq!(
+            fold_bits(
+                &mut ctx,
+                f16_nnan,
+                f16_ty,
+                e4m3_ty,
+                FloatOverflowPolicy::SaturateFinite
+            ),
+            None
+        );
+        assert_eq!(
+            fold_bits(
+                &mut ctx,
+                e5m2_nnan,
+                e5m2_ty,
+                f16_ty,
+                FloatOverflowPolicy::DecodePreserve
+            ),
+            None
+        );
+        // Wide integer (i32) declines folding
+        let i32_attr: AttrObj = IntegerAttr::new(i32_ty, APInt::from_i64(61440, bw(32))).into();
+        assert_eq!(
+            fold_bits(
+                &mut ctx,
+                i32_attr,
+                i32_ty.to_handle(),
+                e5m2_ty,
+                FloatOverflowPolicy::OverflowToInf
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn fp_cast_prints_parses_and_clones_deterministically() {
+        use crate::interfaces::MaterializableOp;
+        use crate::types::scalar::Float8E5M2Type;
+        use pliron::{
+            location::Source,
+            parsable::{Parsable, state_stream_from_iterator},
+        };
+
+        let mut ctx = Context::default();
+        let f32_ty = Float32Type::get(&ctx).to_handle();
+        let e5m2_ty = Float8E5M2Type::get(&ctx).to_handle();
+        let inp = ConstantOp::new(&mut ctx, Box::new(ZeroAttr::new(f32_ty))).get_result(&ctx);
+        let op_sat = FpCastOp::new(&mut ctx, e5m2_ty, inp, FloatOverflowPolicy::SaturateFinite);
+        let op_inf = FpCastOp::new(&mut ctx, e5m2_ty, inp, FloatOverflowPolicy::OverflowToInf);
+
+        let printed_sat = op_sat.disp(&ctx).to_string();
+        let printed_inf = op_inf.disp(&ctx).to_string();
+        assert_ne!(printed_sat, printed_inf);
+        assert!(printed_sat.contains("SaturateFinite"), "{printed_sat}");
+        assert!(printed_inf.contains("OverflowToInf"), "{printed_inf}");
+
+        // Policy attribute round-trips through Printable / Parsable
+        let src = Source::new_from_file(&ctx, "test.ir");
+        for policy in [
+            FloatOverflowPolicy::SaturateFinite,
+            FloatOverflowPolicy::OverflowToInf,
+            FloatOverflowPolicy::DecodePreserve,
+        ] {
+            let attr = FloatOverflowPolicyAttr::new(policy);
+            let text = attr.disp(&ctx).to_string();
+            let mut stream = state_stream_from_iterator(
+                text.chars(),
+                pliron::parsable::State::new(&mut ctx, src),
+            );
+            let (parsed, _) = FloatOverflowPolicyAttr::parse(&mut stream, ()).unwrap();
+            assert_eq!(parsed, attr);
+        }
+
+        // Materialization / attribute cloning (used by UnrollPass and CppUnrollPass) preserves policy
+        let attrs = op_inf.get_operation().deref(&ctx).attributes.clone();
+        let cloned = op_inf.materialize(&mut ctx, vec![e5m2_ty], vec![inp], attrs);
+        let cloned_op = cloned.as_op::<FpCastOp>(&ctx).unwrap();
+        assert_eq!(
+            cloned_op.overflow(&ctx).0,
+            FloatOverflowPolicy::OverflowToInf
+        );
+        assert!(cloned_op.verify(&ctx).is_ok());
     }
 }

@@ -201,3 +201,169 @@ fn can_eliminate(
         Ok(None)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::passes::sccp::SCCPPass;
+    use alloc::boxed::Box;
+    use cubecl_ir::{
+        attributes::FloatAttr,
+        dialect::{
+            branch::ReturnOp,
+            general::{FloatOverflowPolicyAttr, FpCastOp},
+        },
+        rewrite::SimplifyOpsPass,
+        types::{
+            FloatOverflowPolicy,
+            scalar::{Float8E5M2Type, Float32Type},
+        },
+    };
+    use pliron::{
+        builtin::{
+            ops::{ConstantOp, FuncOp},
+            types::FunctionType,
+        },
+        identifier::Identifier,
+        pass::AnalysisManager,
+        pass::Pass,
+    };
+
+    #[test]
+    fn cse_separates_distinct_fp_cast_policies_and_merges_identical_ones() -> Result<()> {
+        let mut ctx = Context::new();
+        let f32_ty = Float32Type::get(&ctx).to_handle();
+        let e5m2_ty = Float8E5M2Type::get(&ctx).to_handle();
+        let func_ty = FunctionType::get(&ctx, vec![f32_ty], vec![]);
+        let func = FuncOp::new(&mut ctx, Identifier::try_from("fp_cse").unwrap(), func_ty);
+        let entry = func.get_entry_block(&ctx);
+        let arg = entry.deref(&ctx).get_argument(0);
+
+        let sat1 = FpCastOp::new(&mut ctx, e5m2_ty, arg, FloatOverflowPolicy::SaturateFinite);
+        let inf1 = FpCastOp::new(&mut ctx, e5m2_ty, arg, FloatOverflowPolicy::OverflowToInf);
+        let sat2 = FpCastOp::new(&mut ctx, e5m2_ty, arg, FloatOverflowPolicy::SaturateFinite);
+        let inf2 = FpCastOp::new(&mut ctx, e5m2_ty, arg, FloatOverflowPolicy::OverflowToInf);
+        // Decode chains (lossy f32 -> e5m2 -> f32) must NOT be collapsed by SimplifyOpsPass.
+        let sat2_res = sat2.get_result(&ctx);
+        let dec_sat = FpCastOp::new(
+            &mut ctx,
+            f32_ty,
+            sat2_res,
+            FloatOverflowPolicy::DecodePreserve,
+        );
+        let inf2_res = inf2.get_result(&ctx);
+        let dec_inf = FpCastOp::new(
+            &mut ctx,
+            f32_ty,
+            inf2_res,
+            FloatOverflowPolicy::DecodePreserve,
+        );
+        let ret = ReturnOp::new(&mut ctx);
+
+        for op in [
+            sat1.get_operation(),
+            inf1.get_operation(),
+            sat2.get_operation(),
+            inf2.get_operation(),
+            dec_sat.get_operation(),
+            dec_inf.get_operation(),
+            ret.get_operation(),
+        ] {
+            op.insert_at_back(entry, &ctx);
+        }
+
+        let mut analyses = AnalysisManager::default();
+        SimpleCSEPass::without_memory().run(func.get_operation(), &mut ctx, &mut analyses)?;
+        SimplifyOpsPass::default().run(func.get_operation(), &mut ctx, &mut analyses)?;
+
+        let remaining_fp_casts: Vec<FpCastOp> = entry
+            .deref(&ctx)
+            .iter(&ctx)
+            .filter_map(|op| op.as_op::<FpCastOp>(&ctx))
+            .collect();
+        // Exactly 4 remain: 1 SaturateFinite encode, 1 OverflowToInf encode, and 2 distinct decodes.
+        assert_eq!(remaining_fp_casts.len(), 4);
+        assert_eq!(
+            remaining_fp_casts[0].overflow(&ctx).0,
+            FloatOverflowPolicy::SaturateFinite
+        );
+        assert_eq!(
+            remaining_fp_casts[1].overflow(&ctx).0,
+            FloatOverflowPolicy::OverflowToInf
+        );
+        assert_eq!(
+            dec_sat.input(&ctx),
+            sat1.get_result(&ctx),
+            "sat2 should have been CSE'd into sat1"
+        );
+        assert_eq!(
+            dec_inf.input(&ctx),
+            inf1.get_result(&ctx),
+            "inf2 should have been CSE'd into inf1"
+        );
+        assert_ne!(dec_sat.input(&ctx), dec_inf.input(&ctx));
+        Ok(())
+    }
+
+    #[test]
+    fn sccp_folds_distinct_fp_cast_policies_to_distinct_bytes() -> Result<()> {
+        use cubecl_ir::{AddressSpace, dialect::memory::StoreOp, types::PointerType};
+
+        let mut ctx = Context::new();
+        let e5m2_ty = Float8E5M2Type::get(&ctx).to_handle();
+        let ptr_ty = PointerType::get(&ctx, e5m2_ty, AddressSpace::Global(0)).to_handle();
+        let func_ty = FunctionType::get(&ctx, vec![ptr_ty, ptr_ty], vec![]);
+        let func = FuncOp::new(&mut ctx, Identifier::try_from("fp_sccp").unwrap(), func_ty);
+        let entry = func.get_entry_block(&ctx);
+        let ptr_sat = entry.deref(&ctx).get_argument(0);
+        let ptr_inf = entry.deref(&ctx).get_argument(1);
+
+        let c_attr = FloatAttr::from_f32_bits(&ctx, 0x4770_0000);
+        let c_61440 = ConstantOp::new(&mut ctx, Box::new(c_attr));
+        let c_val = c_61440.get_result(&ctx);
+        let sat = FpCastOp::new(
+            &mut ctx,
+            e5m2_ty,
+            c_val,
+            FloatOverflowPolicyAttr::new(FloatOverflowPolicy::SaturateFinite),
+        );
+        let sat_res = sat.get_result(&ctx);
+        let inf = FpCastOp::new(
+            &mut ctx,
+            e5m2_ty,
+            c_val,
+            FloatOverflowPolicyAttr::new(FloatOverflowPolicy::OverflowToInf),
+        );
+        let inf_res = inf.get_result(&ctx);
+        let store_sat = StoreOp::new(&mut ctx, ptr_sat, sat_res);
+        let store_inf = StoreOp::new(&mut ctx, ptr_inf, inf_res);
+        let ret = ReturnOp::new(&mut ctx);
+        for op in [
+            c_61440.get_operation(),
+            sat.get_operation(),
+            inf.get_operation(),
+            store_sat.get_operation(),
+            store_inf.get_operation(),
+            ret.get_operation(),
+        ] {
+            op.insert_at_back(entry, &ctx);
+        }
+
+        let mut analyses = AnalysisManager::default();
+        SCCPPass.run(func.get_operation(), &mut ctx, &mut analyses)?;
+
+        let stored_bits: Vec<u128> = entry
+            .deref(&ctx)
+            .iter(&ctx)
+            .filter_map(|op| op.as_op::<StoreOp>(&ctx))
+            .map(|store| {
+                let def = store.value(&ctx).defining_op().unwrap();
+                let c = def.as_op::<ConstantOp>(&ctx).expect("folded to ConstantOp");
+                let attr = c.get_attr_builtin_constant_value(&ctx).unwrap();
+                attr.downcast_ref::<FloatAttr>().unwrap().val.to_bits()
+            })
+            .collect();
+        assert_eq!(stored_bits, vec![0x7b, 0x7c]);
+        Ok(())
+    }
+}
