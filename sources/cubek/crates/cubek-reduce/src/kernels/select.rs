@@ -6,6 +6,7 @@ use crate::kernels::{
     ReduceKernel, ReduceRoutine, ReduceRoutineProblem, ReduceSplitExtents, ReduceTensors,
     UnitDirectReduceRoutine,
 };
+use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::launch::Decline;
 use cubek_microkernel::reduce::ReduceCarrier;
 use cubek_std::Hardware;
@@ -52,7 +53,7 @@ impl ReduceSelector {
         {
             return Ok(());
         }
-        if let Some(served) = filling_the_device::<PlaneShuffleReduceRoutine>(hw, &keyed)?
+        if let Some(served) = filling_plane_shuffle(hw, &keyed)?
             && plane_keeps_up(hw, &keyed, served.blueprint.lane_count)
             && try_launch::<PlaneShuffleReduceRoutine>(hw, tensors, &served.settings)?
         {
@@ -90,7 +91,7 @@ pub(crate) fn select_candidate_name(
             served.settings
         ));
     }
-    if let Some(served) = filling_the_device::<PlaneShuffleReduceRoutine>(hw, &keyed).ok()?
+    if let Some(served) = filling_plane_shuffle(hw, &keyed).ok()?
         && plane_keeps_up(hw, &keyed, served.blueprint.lane_count)
         && PlaneShuffleReduceRoutine::prepare(hw, problem, &served.settings).is_ok()
     {
@@ -145,10 +146,15 @@ fn unit_keeps_up(hw: &Hardware, problem: &ReduceRoutineProblem, lane_count: usiz
 
 /// Whether one plane reducing a row keeps up with a multi-plane cube.
 ///
-/// Along the reduced dim, one plane keeps up for short rows (at most 4 lines per lane); longer
-/// rows benefit from a multi-plane cube's wider reduction tree and higher occupancy. Across the
-/// reduced dim, a plane splits its lanes across `lines_across` columns, so only short reduced
-/// extents keep each lane's serial chain small.
+/// Along the reduced dim:
+/// - `f64` accumulators keep 53-bit precision without needing wide multi-plane trees, and on
+///   reduced-rate FP64 hardware multi-plane cubes amplify warp-shuffle and cross-plane FP64 ALU
+///   traffic, so one plane keeps up for any contiguous row whenever planes fill the device.
+/// - Other accumulators (`f32`, integers) keep up for short rows (at most 4 lines per lane);
+///   longer rows benefit from a multi-plane cube's wider reduction tree and `f32` summation accuracy.
+///
+/// Across the reduced dim, a plane splits its lanes across `lines_across` columns, so only short
+/// reduced extents keep each lane's serial chain small.
 fn plane_keeps_up(hw: &Hardware, problem: &ReduceRoutineProblem, lane_count: usize) -> bool {
     let Ok(lanes) = hw.plane_dim() else {
         return true;
@@ -156,30 +162,87 @@ fn plane_keeps_up(hw: &Hardware, problem: &ReduceRoutineProblem, lane_count: usi
     let lanes = lanes as usize;
     if problem.lines_along() == BATCH {
         problem.reduced_extent() <= lanes * 2
+    } else if problem.elements.accumulator == ElemType::Float(FloatKind::F64) {
+        true
     } else {
         problem.reduced_extent().div_ceil(lane_count) <= lanes * 4
     }
 }
 
+/// [`filling_the_device`] for [`PlaneShuffleReduceRoutine`], preferring `plane_count == 1`
+/// (one independent warp per cube) for contiguous `f64` reductions so 1/64-rate FP64 warps avoid
+/// multi-warp straggler coupling and fill more cubes at medium row counts.
+fn filling_plane_shuffle(
+    hw: &Hardware,
+    problem: &ReduceRoutineProblem,
+) -> Result<Option<ServedSetting<PlaneShuffleReduceRoutine>>, Decline> {
+    if problem.lines_along() != BATCH
+        && problem.elements.accumulator == ElemType::Float(FloatKind::F64)
+    {
+        for settings in PlaneShuffleReduceRoutine::settings(hw)
+            .into_iter()
+            .filter(|s| s.plane_count == 1)
+        {
+            match PlaneShuffleReduceRoutine::prepare(hw, problem, &settings) {
+                Ok((blueprint, grid)) => {
+                    if hw.halvings_short_of_filling(&grid.launch) == 0 {
+                        return Ok(Some(ServedSetting {
+                            settings,
+                            blueprint,
+                            grid,
+                        }));
+                    }
+                }
+                Err(broken @ Decline::Broken { .. }) => return Err(broken),
+                Err(_) => {}
+            }
+        }
+    }
+    filling_the_device::<PlaneShuffleReduceRoutine>(hw, problem)
+}
+
 /// Preferred [`CubeStagedReduceRoutine`] setting for `problem` on `hw`:
-/// - Long contiguous rows (`>= 2048` elements) prefer 16 planes (512 units on 32-lane GPUs),
-///   matching wide tree reductions and reducing per-thread unroll pressure.
-/// - Medium rows or strided column reductions (`>= 64` elements) prefer 8 planes (256 units).
-/// - Short rows prefer 4 planes (128 units).
+/// - Contiguous rows size planes by vectorized line count (`lines = ceil(extent / lane_count)`)
+///   rather than raw elements so 4-wide/8-wide vectorized rows do not launch 16-plane cubes with
+///   only 1–2 lines per unit:
+///   - `lines >= 64 * lanes` (`>= 2048` lines on 32-lane GPUs) prefer 16 planes (capped at 8 for
+///     `f64` accumulators to limit FP64 cross-plane merge cost).
+///   - `lines >= 16 * lanes` (`>= 512` lines) prefer 8 planes.
+///   - Shorter contiguous rows prefer 4 planes.
+/// - Strided column reductions (`lines_along == BATCH`) prefer 8 planes for `extent >= 64`,
+///   else 4 planes.
 ///
 /// Falls back to [`first_served`] if the preferred plane count is declined on `hw`.
 fn preferred_cube_staged(
     hw: &Hardware,
     problem: &ReduceRoutineProblem,
 ) -> Result<Option<ServedSetting<CubeStagedReduceRoutine>>, Decline> {
+    let Some(fallback) = first_served::<CubeStagedReduceRoutine>(hw, problem)? else {
+        return Ok(None);
+    };
     let extent = problem.reduced_extent();
-    let target_planes = if problem.lines_along() != BATCH && extent >= 2048 {
-        16
+    let target_planes = if problem.lines_along() != BATCH {
+        let lanes = hw.plane_dim().unwrap_or(32) as usize;
+        let lines = extent.div_ceil(fallback.blueprint.lane_count.max(1));
+        if lines >= lanes * 64 {
+            if problem.elements.accumulator == ElemType::Float(FloatKind::F64) {
+                8
+            } else {
+                16
+            }
+        } else if lines >= lanes * 16 {
+            8
+        } else {
+            4
+        }
     } else if extent >= 64 {
         8
     } else {
         4
     };
+    if fallback.settings.microkernel.plane_count == target_planes {
+        return Ok(Some(fallback));
+    }
     for settings in CubeStagedReduceRoutine::settings(hw)
         .into_iter()
         .filter(|s| s.microkernel.plane_count == target_planes)
@@ -196,7 +259,7 @@ fn preferred_cube_staged(
             Err(_) => {}
         }
     }
-    first_served::<CubeStagedReduceRoutine>(hw, problem)
+    Ok(Some(fallback))
 }
 
 /// Evaluates whether splitting `problem` with `blueprint` on `hw` fills the device.

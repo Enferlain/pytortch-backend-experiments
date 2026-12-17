@@ -383,6 +383,19 @@ macro_rules! nan_extreme {
                 format!("__h{name}_nan({}, {rhs})", lhs.name(ctx))
             } else if lhs.is_half2(ctx) {
                 format!("__h{name}2_nan({}, {rhs})", lhs.name(ctx))
+            } else if lhs.is_float64(ctx) {
+                let lhs = lhs.name(ctx);
+                // Test binary64 NaN bits on the full-rate integer pipe instead of emitting two
+                // FP64 `DSETP.NANU` compares per element on reduced-rate FP64 GPUs, preserving
+                // exact lhs-first NaN propagation and CUDA `fmin`/`fmax` signed-zero semantics.
+                format!(
+                    r#"[&] {{
+    unsigned long long __l = static_cast<unsigned long long>(__double_as_longlong({lhs})) & 0x7fffffffffffffffULL;
+    unsigned long long __r = static_cast<unsigned long long>(__double_as_longlong({rhs})) & 0x7fffffffffffffffULL;
+    double __v = f{name}({lhs}, {rhs});
+    return (__l > 0x7ff0000000000000ULL) ? {lhs} : ((__r > 0x7ff0000000000000ULL) ? {rhs} : __v);
+}}()"#
+                )
             } else {
                 let lhs = lhs.name(ctx);
                 // PTX NaN-propagating f32 min/max require SM 80.
@@ -407,7 +420,7 @@ macro_rules! nan_extreme {
             fn should_lower(&self, ctx: &Context) -> bool {
                 let ty = self.lhs(ctx).scalar_ty(ctx);
                 match ctx.target() {
-                    Target::Cuda => !(ty.is_half(ctx) || ty.is_float32(ctx)),
+                    Target::Cuda => !(ty.is_half(ctx) || ty.is_float32(ctx) || ty.is_float64(ctx)),
                     Target::Hip => !ty.is_float16(ctx),
                     Target::Metal => true,
                 }

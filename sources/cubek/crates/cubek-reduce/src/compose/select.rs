@@ -5,6 +5,7 @@ use crate::compose::candidate::{
     ComposeSetting, HALVING_GROUP_UNITS, prepare_setting, sub_plane_group_units,
 };
 use crate::compose::{ComposeCandidate, ComposeRoutineProblem};
+use cubecl::ir::{ElemType, FloatKind};
 use cubek_std::Hardware;
 
 /// Selects the opaque [`ComposeCandidate`] name for `problem` on `hw` without runtime measurement.
@@ -62,6 +63,9 @@ pub(crate) fn select_candidate_name(
     if let Ok(lanes_u32) = hw.plane_dim() {
         let lanes = lanes_u32 as usize;
         let allowed_groups = sub_plane_group_units(lanes);
+        let is_f64 = problem.accumulator == ElemType::Float(FloatKind::F64);
+        let single_pass_outer_only =
+            problem.spec.barrier_count() == 1 && !problem.spec.has_final_element_stage;
 
         // 2. Sub-plane rows where listed sub-plane CubeGroups keep every lane busy, preserve
         //    contiguous 16-sector warp coalescing (~1-2 lines/unit), and fill the GPU.
@@ -76,9 +80,30 @@ pub(crate) fn select_candidate_name(
             }
         }
 
-        // 3. Short-to-medium rows where one warp/row (0 shared mem, 0 sync_cube) fills the GPU
-        //    without pushing per-thread held registers into low-occupancy territory.
-        if lines <= lanes * 2 {
+        // 3. One warp/row (0 shared mem, 0 sync_cube) when it fills the GPU:
+        //    - Single-pass outer-only `f64` reductions (e.g. `amax`, `amin`, `welford_reduce`)
+        //      hold zero cross-barrier live values and run on reduced-rate FP64 pipes, so one
+        //      warp/row avoids multiplying warp-shuffle + cross-plane FP64 ALU ops across both
+        //      `PlaneHeld` (up to `MAX_LINES_PER_UNIT`) and single-pass `PlaneStreaming`.
+        //    - Multi-stage / final-element-stage `f64` reductions (e.g. `layer_norm`, `softmax`,
+        //      two-pass `var_mean`) admit `PlaneHeld` up to `4 * lanes` lines (<= 4 lines/unit),
+        //      while non-`f64` keeps `2 * lanes`.
+        if is_f64 && single_pass_outer_only {
+            for setting in [
+                ComposeSetting::PlaneHeld { planes_per_cube: 4 },
+                ComposeSetting::PlaneStreaming { planes_per_cube: 4 },
+            ] {
+                if let Ok(prep) = prepare_setting(hw, problem, setting)
+                    && hw.halvings_short_of_filling(prep.launch()) == 0
+                {
+                    return Some(
+                        ComposeCandidate::new(hw.clone(), setting)
+                            .name()
+                            .to_string(),
+                    );
+                }
+            }
+        } else if lines <= lanes * if is_f64 { 4 } else { 2 } {
             let held = ComposeSetting::PlaneHeld { planes_per_cube: 4 };
             if let Ok(prep) = prepare_setting(hw, problem, held)
                 && hw.halvings_short_of_filling(prep.launch()) == 0
@@ -87,12 +112,31 @@ pub(crate) fn select_candidate_name(
             }
         }
 
-        // 4. Medium-to-long rows (or narrow HeldRow declines): CubeHeld sized by 16-byte
-        //    memory-transaction equivalents (`mem_lines = ceil(extent * elem_bytes / 16)`),
-        //    targeting ~2 16-byte transactions per unit so low-precision vectorized rows
-        //    (e.g. bf16 D=1024 -> 128 mem_lines -> planes=2) avoid idle warps, while scalar
-        //    odd-extent rows with large line counts (`lines >= lanes * 16`, e.g. bf16 D=773)
-        //    keep `planes=4` so `lines_per_unit <= 8`.
+        // 4. Medium-to-long rows (or narrow HeldRow declines):
+        //    For `f64` when enough rows exist to fill the device with narrow cubes, prefer the
+        //    smallest plane count (`2, 4, 8, 16`) that fits the HeldRow register budget and fills
+        //    the GPU, minimizing FP64 warp-shuffle and cross-plane merge amplification. Few-row
+        //    launches fall through to the standard `held_order` below to keep SMs busy.
+        if is_f64 {
+            for &planes in &[2usize, 4, 8, 16] {
+                let setting = ComposeSetting::CubeHeld { planes };
+                if let Ok(prep) = prepare_setting(hw, problem, setting)
+                    && hw.halvings_short_of_filling(prep.launch()) == 0
+                {
+                    return Some(
+                        ComposeCandidate::new(hw.clone(), setting)
+                            .name()
+                            .to_string(),
+                    );
+                }
+            }
+        }
+
+        //    Standard `CubeHeld` sized by 16-byte memory-transaction equivalents
+        //    (`mem_lines = ceil(extent * elem_bytes / 16)`), targeting ~2 16-byte transactions
+        //    per unit so low-precision vectorized rows (e.g. bf16 D=1024 -> 128 mem_lines ->
+        //    planes=2) avoid idle warps, while scalar odd-extent rows with large line counts
+        //    (`lines >= lanes * 16`, e.g. bf16 D=773) keep `planes=4` so `lines_per_unit <= 8`.
         let mem_lines = problem
             .reduced_extent()
             .saturating_mul(problem.storage_elem.size())
@@ -165,6 +209,21 @@ pub(crate) fn select_candidate_name(
                 && hw.halvings_short_of_filling(prep.launch()) == 0
             {
                 return Some(ComposeCandidate::new(hw.clone(), stream).name().to_string());
+            }
+        }
+
+        if is_f64 {
+            for &planes in &[2usize, 4, 8, 16] {
+                let setting = ComposeSetting::CubeStreaming { planes };
+                if let Ok(prep) = prepare_setting(hw, problem, setting)
+                    && hw.halvings_short_of_filling(prep.launch()) == 0
+                {
+                    return Some(
+                        ComposeCandidate::new(hw.clone(), setting)
+                            .name()
+                            .to_string(),
+                    );
+                }
             }
         }
 

@@ -23,6 +23,7 @@ use cubek_reduce::compose::{
 use cubek_std::{Hardware, devices};
 
 const F32: ElemType = ElemType::Float(FloatKind::F32);
+const F64: ElemType = ElemType::Float(FloatKind::F64);
 
 // ===========================================================================
 // Test workload 1: Row-centering with dual-scope stores (K = 1, M = 1)
@@ -1694,6 +1695,195 @@ fn compose_selection_transitions_across_topologies_and_held_to_streaming() {
 }
 
 #[test]
+fn compose_selection_f64_prefers_narrow_planes_when_filling_and_wide_when_few_rows() {
+    let hw = devices::m2_pro();
+    let listed: Vec<String> = ComposeCandidate::list(&hw)
+        .into_iter()
+        .map(|c| c.name().to_string())
+        .collect();
+
+    // Single-pass outer-only f64 (`amax`): 0 held live bytes -> PlaneHeld when fitting,
+    // PlaneStreaming when exceeding MAX_LINES_PER_UNIT, and multi-plane CubeHeld when few rows
+    // do not fill the device.
+    let single_pass_spec = ComposeSpec::single_scalar(ReduceOperation::Max, 0, false);
+    let zero_held = RetentionSummary::simple(F64, 0, 8, 0);
+
+    let amax_short = ComposeRoutineProblem::dense_composed(
+        &[4096, 256],
+        1,
+        single_pass_spec.clone(),
+        F64,
+        F64,
+        zero_held.clone(),
+    );
+    let sel = ComposeCandidate::select_by_rule(&hw, &amax_short).unwrap();
+    assert!(listed.contains(&sel), "unlisted {sel}");
+    assert!(
+        sel.starts_with("plane-held"),
+        "4096x256 f64 amax: got {sel}"
+    );
+
+    let amax_med = ComposeRoutineProblem::dense_composed(
+        &[2048, 1024],
+        1,
+        single_pass_spec.clone(),
+        F64,
+        F64,
+        zero_held.clone(),
+    );
+    let sel = ComposeCandidate::select_by_rule(&hw, &amax_med).unwrap();
+    assert!(listed.contains(&sel), "unlisted {sel}");
+    assert!(
+        sel.starts_with("plane-held"),
+        "2048x1024 f64 amax: got {sel}"
+    );
+
+    let amax_long = ComposeRoutineProblem::dense_composed(
+        &[1024, 2048],
+        1,
+        single_pass_spec.clone(),
+        F64,
+        F64,
+        zero_held.clone(),
+    );
+    let sel = ComposeCandidate::select_by_rule(&hw, &amax_long).unwrap();
+    assert!(listed.contains(&sel), "unlisted {sel}");
+    assert!(
+        sel.starts_with("plane-streaming"),
+        "1024x2048 f64 amax: got {sel}"
+    );
+
+    let amax_few = ComposeRoutineProblem::dense_composed(
+        &[16, 8192],
+        1,
+        single_pass_spec,
+        F64,
+        F64,
+        zero_held,
+    );
+    let sel = ComposeCandidate::select_by_rule(&hw, &amax_few).unwrap();
+    assert!(listed.contains(&sel), "unlisted {sel}");
+    assert!(sel.starts_with("cube-held"), "16x8192 f64 amax: got {sel}");
+
+    // Multi-stage f64 (`layer_norm` / `softmax`): PlaneHeld up to 4*lanes lines, then smallest
+    // filling CubeHeld (`planes=2` on 2048x1024, `planes=4` on 256x4096), while few-row
+    // launches (`4x1024`) keep wider multi-plane cubes (`planes=8`) to fill SMs.
+    let ln_short =
+        ComposeRoutineProblem::dense(&[4096, 256], 1, ReduceOperation::Sum, F64, F64, 8, 2);
+    let sel = ComposeCandidate::select_by_rule(&hw, &ln_short).unwrap();
+    assert!(sel.starts_with("plane-held"), "4096x256 f64 ln: got {sel}");
+
+    let ln_med =
+        ComposeRoutineProblem::dense(&[2048, 1024], 1, ReduceOperation::Sum, F64, F64, 8, 2);
+    let sel = ComposeCandidate::select_by_rule(&hw, &ln_med).unwrap();
+    assert_eq!(sel, "cube-held planes=2", "2048x1024 f64 ln: got {sel}");
+
+    let ln_wide =
+        ComposeRoutineProblem::dense(&[256, 4096], 1, ReduceOperation::Sum, F64, F64, 8, 2);
+    let sel = ComposeCandidate::select_by_rule(&hw, &ln_wide).unwrap();
+    assert_eq!(sel, "cube-held planes=4", "256x4096 f64 ln: got {sel}");
+
+    let ln_few = ComposeRoutineProblem::dense(&[4, 1024], 1, ReduceOperation::Sum, F64, F64, 8, 2);
+    let sel = ComposeCandidate::select_by_rule(&hw, &ln_few).unwrap();
+    assert_eq!(sel, "cube-held planes=8", "4x1024 f64 ln: got {sel}");
+}
+
+#[test]
+fn reduce_selection_lines_based_cube_staged_and_f64_plane_shuffle() {
+    use cubek_reduce::kernels::{
+        ReduceCandidate, ReduceElements, ReduceOutputMode, ReduceRoutineProblem,
+    };
+
+    let hw = devices::m2_pro();
+
+    // f64 contiguous filling rows pick 1-plane PlaneShuffleReduceRoutine; few rows fall back
+    // to CubeStaged capped at 8 planes.
+    let f64_elems = ReduceElements {
+        input: F64,
+        accumulator: F64,
+        out: F64,
+    };
+    let f64_med = ReduceRoutineProblem::of_shape(
+        &[2048, 1024],
+        1,
+        ReduceOperation::Sum,
+        f64_elems,
+        ReduceOutputMode::Single,
+    );
+    let sel = ReduceCandidate::select_by_rule(&hw, &f64_med).unwrap();
+    assert_eq!(sel, "plane-shuffle-reduce default planes=1");
+
+    let f64_long = ReduceRoutineProblem::of_shape(
+        &[1024, 2048],
+        1,
+        ReduceOperation::Sum,
+        f64_elems,
+        ReduceOutputMode::Single,
+    );
+    let sel = ReduceCandidate::select_by_rule(&hw, &f64_long).unwrap();
+    assert_eq!(sel, "plane-shuffle-reduce default planes=1");
+
+    let f64_few = ReduceRoutineProblem::of_shape(
+        &[16, 8192],
+        1,
+        ReduceOperation::Sum,
+        f64_elems,
+        ReduceOutputMode::Single,
+    );
+    let sel = ReduceCandidate::select_by_rule(&hw, &f64_few).unwrap();
+    assert_eq!(sel, "cube-staged-reduce planes=8", "16x8192 f64 sum");
+
+    // f32 vectorized contiguous rows size CubeStaged by vectorized line count (`lines`), avoiding
+    // 16-plane over-allocation on 4096-element rows (`lines = 1024` -> planes=8) and 1024-element
+    // rows (`lines = 256` -> planes=4), while keeping planes=16 for `lines >= 2048` (e.g.
+    // vectorized 8192 and unvectorized 4099) to preserve float32 accuracy bands.
+    let f32_elems = ReduceElements {
+        input: F32,
+        accumulator: F32,
+        out: F32,
+    };
+    let f32_1024 = ReduceRoutineProblem::of_shape(
+        &[2048, 1024],
+        1,
+        ReduceOperation::Sum,
+        f32_elems,
+        ReduceOutputMode::Single,
+    );
+    let sel = ReduceCandidate::select_by_rule(&hw, &f32_1024).unwrap();
+    assert_eq!(sel, "cube-staged-reduce planes=4", "2048x1024 f32 sum");
+
+    let f32_4096 = ReduceRoutineProblem::of_shape(
+        &[1024, 4096],
+        1,
+        ReduceOperation::Sum,
+        f32_elems,
+        ReduceOutputMode::Single,
+    );
+    let sel = ReduceCandidate::select_by_rule(&hw, &f32_4096).unwrap();
+    assert_eq!(sel, "cube-staged-reduce planes=8", "1024x4096 f32 sum");
+
+    let f32_8192 = ReduceRoutineProblem::of_shape(
+        &[2048, 8192],
+        1,
+        ReduceOperation::Sum,
+        f32_elems,
+        ReduceOutputMode::Single,
+    );
+    let sel = ReduceCandidate::select_by_rule(&hw, &f32_8192).unwrap();
+    assert_eq!(sel, "cube-staged-reduce planes=16", "2048x8192 f32 sum");
+
+    let f32_4099 = ReduceRoutineProblem::of_shape(
+        &[2048, 4099],
+        1,
+        ReduceOperation::Sum,
+        f32_elems,
+        ReduceOutputMode::Single,
+    );
+    let sel = ReduceCandidate::select_by_rule(&hw, &f32_4099).unwrap();
+    assert_eq!(sel, "cube-staged-reduce planes=16", "2048x4099 f32 sum");
+}
+
+#[test]
 fn compose_prepared_group_dedup_estimates_and_declines() {
     let hw = devices::m2_pro();
     let candidates = ComposeCandidate::list(&hw);
@@ -1916,31 +2106,49 @@ fn compose_select_by_rule_always_returns_listed_candidate_across_devices() {
     for hw in &hw_list {
         let listed = ComposeCandidate::list(hw);
         let names: Vec<&str> = listed.iter().map(ComposeCandidate::name).collect();
-        for &(rows, cols, live_bytes) in shapes {
-            for spec in &specs {
-                let retention = RetentionSummary::simple(
-                    F32,
-                    live_bytes,
-                    4,
-                    if spec.has_final_element_stage { 4 } else { 0 },
-                );
-                let prob = ComposeRoutineProblem::dense_composed(
-                    &[rows, cols],
-                    1,
-                    spec.clone(),
-                    F32,
-                    F32,
-                    retention,
-                );
-                let sel = ComposeCandidate::select_by_rule(hw, &prob)
-                    .unwrap_or_else(|| panic!("no candidate selected for ({rows}, {cols})"));
-                assert!(
-                    names.contains(&sel.as_str()),
-                    "select_by_rule returned unlisted candidate {sel:?}; listed: {names:?}"
-                );
-                let cand = listed.iter().find(|c| c.name() == sel).unwrap();
-                cand.try_prepare_problem(&prob)
-                    .unwrap_or_else(|e| panic!("selected {sel} declined ({rows}, {cols}): {e}"));
+        for elem in [F32, F64] {
+            let elem_bytes = elem.size();
+            for &(rows, cols, live_bytes) in shapes {
+                let scaled_live = if elem == F64 {
+                    live_bytes.saturating_mul(2)
+                } else {
+                    live_bytes
+                };
+                for spec in &specs {
+                    let retention = RetentionSummary::simple(
+                        elem,
+                        if spec.has_final_element_stage || spec.barrier_count() > 1 {
+                            scaled_live
+                        } else {
+                            0
+                        },
+                        elem_bytes,
+                        if spec.has_final_element_stage {
+                            elem_bytes
+                        } else {
+                            0
+                        },
+                    );
+                    let prob = ComposeRoutineProblem::dense_composed(
+                        &[rows, cols],
+                        1,
+                        spec.clone(),
+                        elem,
+                        elem,
+                        retention,
+                    );
+                    let sel = ComposeCandidate::select_by_rule(hw, &prob).unwrap_or_else(|| {
+                        panic!("no candidate selected for {elem:?} ({rows}, {cols})")
+                    });
+                    assert!(
+                        names.contains(&sel.as_str()),
+                        "select_by_rule returned unlisted candidate {sel:?} for {elem:?}; listed: {names:?}"
+                    );
+                    let cand = listed.iter().find(|c| c.name() == sel).unwrap();
+                    cand.try_prepare_problem(&prob).unwrap_or_else(|e| {
+                        panic!("selected {sel} declined {elem:?} ({rows}, {cols}): {e}")
+                    });
+                }
             }
         }
     }
