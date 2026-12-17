@@ -584,10 +584,10 @@ def test_composed_qualified_in_default_admission_and_supports_rule_and_holdout(
     # Milestone-1 single float32-accumulated sum composed reduction is qualified in default admission.
     assert cubek_qualification_reason(plan, desc, ()) is None
 
-    # Out-of-scope composed descriptors (e.g. non-float32 accumulator or index reduction) stay held out.
-    non_f32 = copy.deepcopy(desc)
-    non_f32["ops"][1]["accumulator_dtype"] = "float64"
-    assert cubek_qualification_reason(plan, non_f32, ()) == COMPOSED_UNQUALIFIED_REASON
+    # Out-of-scope composed descriptors (e.g. float16 accumulator or index reduction) stay held out.
+    non_acc = copy.deepcopy(desc)
+    non_acc["ops"][1]["accumulator_dtype"] = "float16"
+    assert cubek_qualification_reason(plan, non_acc, ()) == COMPOSED_UNQUALIFIED_REASON
     index_red = copy.deepcopy(desc)
     index_red["ops"][1]["reduction_type"] = "argmax"
     assert (

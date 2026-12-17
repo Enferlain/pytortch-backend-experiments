@@ -97,9 +97,12 @@ static int launch_args(void *handle, void **args, uint64_t n,
    repeat is an offline prepared-launch timing facility. Python restricts repeats
    to pure kernels and retains all tensors/immutable metadata across the batch.
    Blocks hold at most 256 units, or exactly 512 as 512x1x1 (Triton's 16 warps
-   for long rows) or 32x16x1 (tile kernels read their plane from y). Shared scratch above 1 KiB is at most one 12-byte slot per unit:
-   three float32 accumulator components (Welford), or a sum and its
-   compensation. */
+   for long rows) or 32x16x1 (tile kernels read their plane from y). Shared
+   scratch above 1 KiB is at most 36 bytes per unit: up to three float32 and
+   three float64 accumulator components (e.g. float64 Welford at 24 bytes/unit,
+   float64 compensated sum at 16 bytes/unit, or mixed float32+float64 Welford
+   at 36 bytes/unit; max 18 KiB at 512 units, well under 48 KiB default shared
+   memory). */
 /* Up to 16 buffers (inputs and outputs together, semantic.rs MAX_BUFFERS)
    plus the metadata buffer. */
 #define STAGE5_POINTERS 17
@@ -112,7 +115,7 @@ int stage5_launch(void *handle, const uint64_t *pointers, size_t count,
         !block[0] || !block[1] || !block[2] ||
         (units > 256 && !(block[0] == 512 && block[1] == 1 && block[2] == 1) &&
          !(block[0] == 32 && block[1] == 16 && block[2] == 1)) ||
-        (shared > 1024 && shared > 12 * units)) {
+        (shared > 1024 && shared > 36 * units)) {
         snprintf(error, cap, "unsupported launch geometry"); return -1;
     }
     void *args[STAGE5_POINTERS];

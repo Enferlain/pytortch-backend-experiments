@@ -254,6 +254,7 @@ cases = [
     ("prod", lambda x: x.prod(-1), (torch.randn(3, 257, device="cuda"),), False),
     ("welford", lambda x: torch.var(x, -1), (torch.randn(3, 257, device="cuda"),), False),
     ("float64", row, (torch.randn(3, 257, device="cuda", dtype=torch.float64),), False),
+    ("fp8_sum", row, (torch.randn(3, 257, device="cuda").to(torch.float8_e4m3fn),), False),
     ("reduction_rank", lambda x: x.sum((1, 2)), (torch.randn(3, 5, 257, device="cuda"),), False),
 ]
 rejected = {}
@@ -280,11 +281,12 @@ with config.patch(numerics="strict"):
 print(json.dumps(rejected))
 """
     result = run(code, cache_dir)
-    # Welford (var) is admitted since OpenSpec welford-reductions, and int32
-    # indexing since narrow-integer-storage; they stay here as acceptance
-    # counterparts of the capabilities still rejected.
+    # Welford (var) is admitted since OpenSpec welford-reductions, int32
+    # indexing since narrow-integer-storage, and float64 since float64-storage;
+    # they stay here as acceptance counterparts of capabilities still rejected.
     assert result.pop("welford") == "accepted", result
     assert result.pop("index_int32") == "accepted", result
+    assert result.pop("float64") == "accepted", result
     assert set(result.values()) == {"rejected"}, result
 
 

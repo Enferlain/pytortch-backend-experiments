@@ -109,9 +109,7 @@ def compile_and_run(fn, *args, tuning="baseline", dynamic=False, require_launch=
 def _rtx3080_or_default_device() -> torch.device:
     for i in range(torch.cuda.device_count()):
         if "3080" in torch.cuda.get_device_name(i):
-            torch.cuda.set_device(i)
             return torch.device(f"cuda:{i}")
-    torch.cuda.set_device(0)
     return torch.device("cuda:0")
 
 
@@ -971,3 +969,746 @@ def test_float64_vector_width_2_tail_canaries_and_mixed_width(tmp_path):
             assert torch.equal(out2_full[pad + n :].view(bits_dt), expected_canary), (
                 f"{name} n={n}: trailing canary corrupted"
             )
+
+
+# ---------------------------------------------------------------------------
+# Group 2 (Task 2.3): Native cooperative & CubeK bridge float64 reductions
+# ---------------------------------------------------------------------------
+
+
+def _f64_row_reduction_descriptor(rtype: str = "sum", acc: str = "float64") -> dict:
+    rows, cols = rules.scalar(0), rules.scalar(1)
+    idx_2d = {
+        "op": "add",
+        "args": [{"op": "mul", "args": [{"op": "linear"}, cols]}, {"op": "reduction"}],
+    }
+    in_buf = {
+        "access": "read",
+        "dtype": acc,
+        "offset": rules.constant(0),
+        "size": [rows, cols],
+        "stride": [cols, rules.constant(1)],
+    }
+    out_buf = {
+        "access": "write",
+        "dtype": acc,
+        "offset": rules.constant(0),
+        "size": [rows],
+        "stride": [rules.constant(1)],
+    }
+    return {
+        "schema": 3,
+        "index_dtype": "int64",
+        "effects": {"rng": None, "mutation": False},
+        "numel": rows,
+        "outer": rows,
+        "reduction_extent": cols,
+        "scalars": [
+            {"id": 0, "dtype": "int64", "positive": True},
+            {"id": 1, "dtype": "int64", "positive": True},
+        ],
+        "buffers": [in_buf, out_buf],
+        "ops": [
+            {
+                "id": "x",
+                "op": "load",
+                "args": [],
+                "buffer": 0,
+                "index": idx_2d,
+                "dtype": acc,
+                "semantic_dtype": acc,
+            },
+            {
+                "id": "r",
+                "op": "reduction",
+                "args": ["x"],
+                "dtype": acc,
+                "semantic_dtype": acc,
+                "source_dtype": acc,
+                "accumulator_dtype": acc,
+                "reduction_type": rtype,
+            },
+            {
+                "op": "store",
+                "args": ["r"],
+                "buffer": 1,
+                "index": {"op": "linear"},
+                "dtype": acc,
+                "semantic_dtype": acc,
+                "iteration_scope": "outer",
+            },
+        ],
+    }
+
+
+def _mixed_f32_f64_reduction_descriptor() -> dict:
+    rows, cols = rules.scalar(0), rules.scalar(1)
+    idx_2d = {
+        "op": "add",
+        "args": [{"op": "mul", "args": [{"op": "linear"}, cols]}, {"op": "reduction"}],
+    }
+    return {
+        "schema": 3,
+        "index_dtype": "int64",
+        "effects": {"rng": None, "mutation": False},
+        "numel": rows,
+        "outer": rows,
+        "reduction_extent": cols,
+        "scalars": [
+            {"id": 0, "dtype": "int64", "positive": True},
+            {"id": 1, "dtype": "int64", "positive": True},
+        ],
+        "buffers": [
+            {
+                "access": "read",
+                "dtype": "float32",
+                "offset": rules.constant(0),
+                "size": [rows, cols],
+                "stride": [cols, rules.constant(1)],
+            },
+            {
+                "access": "read",
+                "dtype": "float64",
+                "offset": rules.constant(0),
+                "size": [rows, cols],
+                "stride": [cols, rules.constant(1)],
+            },
+            {
+                "access": "write",
+                "dtype": "float32",
+                "offset": rules.constant(0),
+                "size": [rows],
+                "stride": [rules.constant(1)],
+            },
+            {
+                "access": "write",
+                "dtype": "float64",
+                "offset": rules.constant(0),
+                "size": [rows],
+                "stride": [rules.constant(1)],
+            },
+        ],
+        "ops": [
+            {
+                "id": "a",
+                "op": "load",
+                "args": [],
+                "buffer": 0,
+                "index": idx_2d,
+                "dtype": "float32",
+                "semantic_dtype": "float32",
+            },
+            {
+                "id": "b",
+                "op": "load",
+                "args": [],
+                "buffer": 1,
+                "index": idx_2d,
+                "dtype": "float64",
+                "semantic_dtype": "float64",
+            },
+            {
+                "id": "ra",
+                "op": "reduction",
+                "args": ["a"],
+                "dtype": "float32",
+                "semantic_dtype": "float32",
+                "source_dtype": "float32",
+                "accumulator_dtype": "float32",
+                "reduction_type": "sum",
+            },
+            {
+                "id": "rb",
+                "op": "reduction",
+                "args": ["b"],
+                "dtype": "float64",
+                "semantic_dtype": "float64",
+                "source_dtype": "float64",
+                "accumulator_dtype": "float64",
+                "reduction_type": "sum",
+            },
+            {
+                "op": "store",
+                "args": ["ra"],
+                "buffer": 2,
+                "index": {"op": "linear"},
+                "dtype": "float32",
+                "semantic_dtype": "float32",
+                "iteration_scope": "outer",
+            },
+            {
+                "op": "store",
+                "args": ["rb"],
+                "buffer": 3,
+                "index": {"op": "linear"},
+                "dtype": "float64",
+                "semantic_dtype": "float64",
+                "iteration_scope": "outer",
+            },
+        ],
+    }
+
+
+def test_float64_reduction_domain_isolation_and_tuning_compare(tmp_path):
+    """Verify accumulator-scoped qualified_for_runtime (Review Point 4),
+    sum-only CUBEK_REDUCE/FUSED_REDUCE scope (Review Point 5), uniform-acc
+    COMPOSED_REDUCE enforcement, frozen template refusal, and tuning.compare."""
+    from cubecl_torch.compiler.plan import COMPOSED_REDUCE, CUBEK_REDUCE, FUSED_REDUCE
+    from cubecl_torch.inductor import reduction_policy, tuning
+
+    dev = _rtx3080_or_default_device()
+    sem_f32 = _f64_row_reduction_descriptor("sum", "float32")
+    sem_f64 = _f64_row_reduction_descriptor("sum", "float64")
+    sem_max64 = _f64_row_reduction_descriptor("max", "float64")
+    sem_mixed = _mixed_f32_f64_reduction_descriptor()
+
+    # 1. qualified_for_runtime stays FP32-scoped: float64 and mixed never inherit
+    #    FP32's coarse 2.0 + 0.01*magnitude corruption guard!
+    for strategy in (
+        "shared_tree_compensated",
+        CUBEK_REDUCE,
+        FUSED_REDUCE,
+        COMPOSED_REDUCE,
+    ):
+        plan = PhysicalCandidate(strategy)
+        assert reduction_policy.qualified_for_runtime(sem_f32, plan) is True
+        assert reduction_policy.qualified_for_runtime(sem_f64, plan) is False
+        assert reduction_policy.qualified_for_runtime(sem_mixed, plan) is False
+
+    # 2. tuning.compare() on float64:
+    #    - sum with a CUBEK_REDUCE plan uses tight float64 sum_guard (1e-11),
+    #      rejecting FP32-level truncation (1e-7) while accepting binary64 reassociation (1e-14).
+    expected = torch.tensor([10.0, -5.0, 2.5, 1.0], dtype=torch.float64, device=dev)
+    tuning.compare(
+        expected + 1e-14, expected, sem_f64, plan=PhysicalCandidate(CUBEK_REDUCE)
+    )
+    with pytest.raises(AssertionError, match="corruption guard"):
+        tuning.compare(
+            expected + 1e-7, expected, sem_f64, plan=PhysicalCandidate(CUBEK_REDUCE)
+        )
+
+    #    - exact max/min compares 64-bit int64 bits (rejects 1-ULP diff and -0.0 vs +0.0).
+    z_pos = torch.tensor([0.0, 1.0], dtype=torch.float64, device=dev)
+    z_neg = torch.tensor([-0.0, 1.0], dtype=torch.float64, device=dev)
+    with pytest.raises(AssertionError):
+        tuning.compare(z_pos, z_neg, sem_max64)
+    with pytest.raises(AssertionError):
+        tuning.compare(
+            torch.tensor([1.0 + 2.0**-52], dtype=torch.float64, device=dev),
+            torch.tensor([1.0], dtype=torch.float64, device=dev),
+            sem_max64,
+        )
+
+    # 3. Physical reduction scope: CUBEK_REDUCE & FUSED_REDUCE are strictly sum-only;
+    #    COMPOSED_REDUCE covers uniform float64 sum/max/min/Welford and refuses mixed f32+f64.
+    x64 = torch.zeros(4, 64, dtype=torch.float64, device=dev)
+    y64 = torch.zeros(4, dtype=torch.float64, device=dev)
+    assert legality.cubek_reason(sem_f64, (4, 64), (x64, y64)) is None
+    assert legality.cubek_reason(sem_max64, (4, 64), (x64, y64)) is not None
+    assert (
+        legality.cubek_qualification_reason(
+            PhysicalCandidate(CUBEK_REDUCE), sem_f64, (4, 64)
+        )
+        is None
+    )
+    assert (
+        legality.cubek_qualification_reason(
+            PhysicalCandidate(CUBEK_REDUCE), sem_max64, (4, 64)
+        )
+        is not None
+    )
+    assert (
+        legality.cubek_qualification_reason(
+            PhysicalCandidate(FUSED_REDUCE), sem_f64, (4, 64)
+        )
+        is None
+    )
+    assert (
+        legality.cubek_qualification_reason(
+            PhysicalCandidate(FUSED_REDUCE), sem_max64, (4, 64)
+        )
+        is not None
+    )
+    assert (
+        legality.cubek_qualification_reason(
+            PhysicalCandidate(COMPOSED_REDUCE), sem_max64, (4, 64)
+        )
+        is None
+    )
+    assert (
+        legality.cubek_qualification_reason(
+            PhysicalCandidate(COMPOSED_REDUCE), sem_mixed, (4, 64)
+        )
+        is not None
+    )
+
+    layout_2d = {
+        "outer": {"dims": [4], "strides": [64]},
+        "reduction": {"dims": [64], "strides": [1]},
+    }
+    assert (
+        legality.composed_reduce_reason(
+            sem_mixed, {"a": layout_2d, "b": layout_2d}, (4, 64)
+        )
+        is not None
+    )
+    assert legality.composed_reduce_reason(sem_max64, {"x": layout_2d}, (4, 64)) is None
+
+    # 4. Frozen f32 templates (final9, reference512) reject float64.
+    cache = ArtifactCache(tmp_path / "frozen_f64_reject")
+    ref512_plan = PhysicalCandidate(
+        "plane_shared_reference512",
+        workgroup=(512, 1, 1),
+        private_accumulators=4,
+        private_merge="adjacent",
+        plane_width=32,
+    ).to_dict()
+    with pytest.raises(RuntimeError, match="does not support"):
+        compile_descriptor(sem_f64, ref512_plan, cache=cache)
+    final9_plan = PhysicalCandidate(
+        "independent_planes_final9",
+        workgroup=(32, 4, 1),
+        outputs_per_workgroup=4,
+        plane_width=32,
+    ).to_dict()
+    with pytest.raises(ValueError, match="unsupported final physical contract"):
+        compile_descriptor(sem_f64, final9_plan, cache=cache)
+
+
+def test_float64_reductions_native_cubek_and_higher_precision_oracle(tmp_path):
+    """Qualify float64 sum, max, min, Welford (var/std/var_mean, welford_combine),
+    LayerNorm, RMSNorm, and softmax across forced native plans and CubeK bridge
+    paths (CUBEK_REDUCE, FUSED_REDUCE, COMPOSED_REDUCE, CUBEK_RULE) against an
+    independent exact Fraction oracle plus eager CUDA."""
+    code = (
+        _SUBPROCESS_HELPERS
+        + """
+from cubecl_torch.compiler.build import compile_descriptor
+from cubecl_torch.compiler.plan import (
+    COMPOSED_REDUCE,
+    CUBEK_REDUCE,
+    CUBEK_RULE,
+    FUSED_REDUCE,
+    PhysicalCandidate,
+)
+from cubecl_torch.inductor import bridged, legality
+from cubecl_torch.runtime import bridge, rules
+from cubecl_torch.runtime.cache import ArtifactCache
+from cubecl_torch.runtime.launch import LoadedKernel
+
+def exact_row_sum(rows_2d):
+    return [float(sum(Fraction(v) for v in row)) for row in rows_2d]
+
+def exact_row_mean_m2(rows_2d):
+    means, m2s = [], []
+    for row in rows_2d:
+        fracs = [Fraction(v) for v in row]
+        mu = sum(fracs) / len(fracs)
+        m2 = sum((v - mu) * (v - mu) for v in fracs)
+        means.append(float(mu))
+        m2s.append(float(m2))
+    return means, m2s
+
+# 1. Precision-proving large-offset and cancellation rows where float32 catastrophically fails!
+rows, cols = 8, 512
+gen = torch.Generator(device="cpu").manual_seed(42)
+base_small = torch.randn(rows, cols, generator=gen, dtype=torch.float64) * 1e-3
+offsets = torch.tensor([0.0, 1e6, -1e6, 1e8, -1e8, 1e4, 1e-6, 1e7], dtype=torch.float64).unsqueeze(1)
+x_cpu = base_small + offsets
+x_cpu[0, 0] = 1e10
+x_cpu[0, cols - 1] = -1e10
+x_gpu = x_cpu.to(DEV)
+
+truth_sum = exact_row_sum(x_cpu.tolist())
+row_l1 = [sum(abs(v) for v in row) for row in x_cpu.tolist()]
+truth_mean, truth_m2 = exact_row_mean_m2(x_cpu.tolist())
+
+# Verify our oracle genuinely distinguishes binary64 from float32 on offset rows (float32 loses 100% of variance!):
+f32_m2_rel = abs(x_cpu.float().var(-1, correction=0).double()[3].item() * cols - truth_m2[3]) / truth_m2[3]
+assert f32_m2_rel > 0.99, f"expected float32 catastrophic relative error on 1e8 offset row, got {f32_m2_rel}"
+
+# 2. Forced native plans (shared_tree, plane_shared w=1/2, independent_planes, coalesced_columns,
+#    shared_tree_compensated) on float64 sum via compile_descriptor + LoadedKernel!
+cache = ArtifactCache(os.environ["CUBECL_TORCH_CACHE_DIR"] + "/forced_red")
+r_sym, c_sym = rules.scalar(0), rules.scalar(1)
+idx_2d = {"op": "add", "args": [{"op": "mul", "args": [{"op": "linear"}, c_sym]}, {"op": "reduction"}]}
+sum_desc = {
+    "schema": 3, "index_dtype": "int64", "effects": {"rng": None, "mutation": False},
+    "numel": r_sym, "outer": r_sym, "reduction_extent": c_sym,
+    "scalars": [{"id": 0, "dtype": "int64", "positive": True}, {"id": 1, "dtype": "int64", "positive": True}],
+    "buffers": [
+        {"access": "read", "dtype": "float64", "offset": rules.constant(0), "size": [r_sym, c_sym], "stride": [c_sym, rules.constant(1)]},
+        {"access": "write", "dtype": "float64", "offset": rules.constant(0), "size": [r_sym], "stride": [rules.constant(1)]},
+    ],
+    "ops": [
+        {"id": "x", "op": "load", "args": [], "buffer": 0, "index": idx_2d, "dtype": "float64", "semantic_dtype": "float64"},
+        {"id": "r", "op": "reduction", "args": ["x"], "dtype": "float64", "semantic_dtype": "float64",
+         "source_dtype": "float64", "accumulator_dtype": "float64", "reduction_type": "sum"},
+        {"op": "store", "args": ["r"], "buffer": 1, "index": {"op": "linear"},
+         "dtype": "float64", "semantic_dtype": "float64", "iteration_scope": "outer"},
+    ],
+}
+
+native_plans = [
+    PhysicalCandidate("shared_tree_reduction_baseline"),
+    PhysicalCandidate("shared_tree", workgroup=(128, 1, 1)),
+    PhysicalCandidate("shared_tree_compensated", workgroup=(256, 1, 1)),
+    PhysicalCandidate("plane_shared", workgroup=(256, 1, 1), vector_width=1, plane_width=32),
+    PhysicalCandidate("plane_shared", workgroup=(256, 1, 1), vector_width=2, plane_width=32),
+    PhysicalCandidate("independent_planes", workgroup=(32, 4, 1), outputs_per_workgroup=4, plane_width=32),
+    PhysicalCandidate("coalesced_columns", workgroup=(32, 4, 1), outputs_per_workgroup=32),
+]
+
+for plan in native_plans:
+    k = LoadedKernel(compile_descriptor(sum_desc, plan.to_dict(), cache=cache).artifact, device=DEV)
+    out = torch.empty(rows, dtype=torch.float64, device=DEV)
+    k((rows, cols), x_gpu, out)
+    torch.cuda.synchronize(DEV)
+    for row_i, (got_v, exact_v) in enumerate(zip(out.tolist(), truth_sum)):
+        scale = max(1.0, row_l1[row_i])
+        rel = abs(got_v - exact_v) / scale
+        assert rel <= 1e-13, f"{plan.strategy} row {row_i}: got={got_v} exact={exact_v} rel={rel}"
+    if plan.strategy == "shared_tree_compensated":
+        # TwoSum recovers full binary64 precision even on the 1e10 + ... - 1e10 cancellation row!
+        assert abs(out[0].item() - truth_sum[0]) <= 1e-14, f"compensated row 0: {out[0].item()} vs {truth_sum[0]}"
+
+# 3. Direct CubeK bridge paths on float64:
+#    - Plain CUBEK_REDUCE (sum-only) via bridge.reduce_candidates + bridge.sum_rows
+dev_idx = DEV.index
+plain_info = bridge.reduce_candidates(
+    dev_idx, (rows, cols), (cols, 1), (rows, 1), (1, 1), 1,
+    torch.float64, "float64", torch.float64, has_epilogue=False,
+)
+plain_sel = plain_info["cubek_selected"]
+assert plain_sel is not None, f"expected CubeK candidate for float64 sum, got {plain_info}"
+y_plain = torch.empty(rows, dtype=torch.float64, device=DEV)
+bridge.sum_rows(x_gpu, y_plain, plain_sel, acc_dtype="float64")
+torch.cuda.synchronize(DEV)
+for row_i, (got_v, exact_v) in enumerate(zip(y_plain.tolist(), truth_sum)):
+    scale = max(1.0, row_l1[row_i])
+    assert abs(got_v - exact_v) / scale <= 1e-13, f"CUBEK_REDUCE row {row_i}: got={got_v} exact={exact_v}"
+
+#    - FUSED_REDUCE (sum-only) via bridge.fused_reduce_candidates + bridge.fused_reduce_launch
+fused_layout = {"outer": {"dims": [rows], "strides": [cols]}, "reduction": {"dims": [cols], "strides": [1]}}
+fused_desc = {
+    "schema": 3, "index_dtype": "int64", "effects": {"rng": None, "mutation": False},
+    "numel": {"op": "constant", "value": rows}, "outer": {"op": "constant", "value": rows},
+    "reduction_extent": {"op": "constant", "value": cols}, "scalars": [],
+    "buffers": [
+        {"access": "read", "dtype": "float64", "offset": rules.constant(0), "size": [rules.constant(rows), rules.constant(cols)], "stride": [rules.constant(cols), rules.constant(1)]},
+        {"access": "write", "dtype": "float64", "offset": rules.constant(0), "size": [rules.constant(rows)], "stride": [rules.constant(1)]},
+    ],
+    "ops": [
+        {"id": "x", "op": "load", "args": [], "buffer": 0, "index": {"op": "add", "args": [{"op": "mul", "args": [{"op": "linear"}, rules.constant(cols)]}, {"op": "reduction"}]}, "dtype": "float64", "semantic_dtype": "float64"},
+        {"id": "sq", "op": "mul", "args": ["x", "x"], "dtype": "float64", "semantic_dtype": "float64"},
+        {"id": "r", "op": "reduction", "args": ["sq"], "dtype": "float64", "semantic_dtype": "float64",
+         "source_dtype": "float64", "accumulator_dtype": "float64", "reduction_type": "sum"},
+        {"op": "store", "args": ["r"], "buffer": 1, "index": {"op": "linear"},
+         "dtype": "float64", "semantic_dtype": "float64", "iteration_scope": "outer"},
+    ],
+}
+fused_info = bridge.fused_reduce_candidates(dev_idx, fused_desc, fused_layout)
+fused_sel = fused_info["cubek_selected"]
+assert fused_sel is not None, f"expected FUSED_REDUCE candidate for float64 sum, got {fused_info}"
+y_fused = torch.empty(rows, dtype=torch.float64, device=DEV)
+bridge.fused_reduce(fused_desc, fused_layout, (x_gpu, y_fused), fused_sel)
+torch.cuda.synchronize(DEV)
+truth_sq = [float(sum(Fraction(v) * Fraction(v) for v in row)) for row in x_cpu.tolist()]
+for row_i, (got_v, exact_v) in enumerate(zip(y_fused.tolist(), truth_sq)):
+    assert abs(got_v - exact_v) / max(1.0, abs(exact_v)) <= 1e-13, f"FUSED_REDUCE row {row_i}"
+
+#    - Direct COMPOSED_REDUCE on float64 welford_combine (3-operand coupled Welford!)
+wc_rows, wc_parts = 4, 8
+part_m = torch.tensor([[1e6 + 0.1 * j + 10.0 * i for j in range(wc_parts)] for i in range(wc_rows)], dtype=torch.float64, device=DEV)
+part_q = torch.full((wc_rows, wc_parts), 2.5, dtype=torch.float64, device=DEV)
+part_w = torch.full((wc_rows, wc_parts), 16.0, dtype=torch.float64, device=DEV)
+wc_layout = {"outer": {"dims": [wc_rows], "strides": [wc_parts]}, "reduction": {"dims": [wc_parts], "strides": [1]}}
+wc_idx = {"op": "add", "args": [{"op": "mul", "args": [{"op": "linear"}, rules.constant(wc_parts)]}, {"op": "reduction"}]}
+wc_desc = {
+    "schema": 3, "index_dtype": "int64", "effects": {"rng": None, "mutation": False},
+    "numel": rules.constant(wc_rows), "outer": rules.constant(wc_rows),
+    "reduction_extent": rules.constant(wc_parts), "scalars": [],
+    "buffers": [
+        {"access": "read", "dtype": "float64", "offset": rules.constant(0), "size": [rules.constant(wc_rows), rules.constant(wc_parts)], "stride": [rules.constant(wc_parts), rules.constant(1)]},
+        {"access": "read", "dtype": "float64", "offset": rules.constant(0), "size": [rules.constant(wc_rows), rules.constant(wc_parts)], "stride": [rules.constant(wc_parts), rules.constant(1)]},
+        {"access": "read", "dtype": "float64", "offset": rules.constant(0), "size": [rules.constant(wc_rows), rules.constant(wc_parts)], "stride": [rules.constant(wc_parts), rules.constant(1)]},
+        {"access": "write", "dtype": "float64", "offset": rules.constant(0), "size": [rules.constant(wc_rows)], "stride": [rules.constant(1)]},
+        {"access": "write", "dtype": "float64", "offset": rules.constant(0), "size": [rules.constant(wc_rows)], "stride": [rules.constant(1)]},
+        {"access": "write", "dtype": "float64", "offset": rules.constant(0), "size": [rules.constant(wc_rows)], "stride": [rules.constant(1)]},
+    ],
+    "ops": [
+        {"id": "pm", "op": "load", "args": [], "buffer": 0, "index": wc_idx, "dtype": "float64", "semantic_dtype": "float64"},
+        {"id": "pq", "op": "load", "args": [], "buffer": 1, "index": wc_idx, "dtype": "float64", "semantic_dtype": "float64"},
+        {"id": "pw", "op": "load", "args": [], "buffer": 2, "index": wc_idx, "dtype": "float64", "semantic_dtype": "float64"},
+        {"id": "wc", "op": "reduction", "args": ["pm", "pq", "pw"], "dtype": "float64", "semantic_dtype": "float64",
+         "source_dtype": "float64", "accumulator_dtype": "float64", "reduction_type": "welford_combine"},
+        {"id": "om", "op": "reduction_component", "args": ["wc"], "index": 0, "dtype": "float64", "semantic_dtype": "float64"},
+        {"id": "oq", "op": "reduction_component", "args": ["wc"], "index": 1, "dtype": "float64", "semantic_dtype": "float64"},
+        {"id": "ow", "op": "reduction_component", "args": ["wc"], "index": 2, "dtype": "float64", "semantic_dtype": "float64"},
+        {"op": "store", "args": ["om"], "buffer": 3, "index": {"op": "linear"}, "dtype": "float64", "semantic_dtype": "float64", "iteration_scope": "outer"},
+        {"op": "store", "args": ["oq"], "buffer": 4, "index": {"op": "linear"}, "dtype": "float64", "semantic_dtype": "float64", "iteration_scope": "outer"},
+        {"op": "store", "args": ["ow"], "buffer": 5, "index": {"op": "linear"}, "dtype": "float64", "semantic_dtype": "float64", "iteration_scope": "outer"},
+    ],
+}
+wc_info = bridge.composed_reduce_candidates(dev_idx, wc_desc, wc_layout)
+wc_sel = wc_info["cubek_selected"]
+assert wc_sel is not None, f"expected COMPOSED_REDUCE candidate for float64 welford_combine, got {wc_info}"
+om_c, oq_c, ow_c = (torch.empty(wc_rows, dtype=torch.float64, device=DEV) for _ in range(3))
+bridge.composed_reduce_launch(wc_desc, wc_layout, (part_m, part_q, part_w, om_c, oq_c, ow_c), wc_sel)
+om_n, oq_n, ow_n = (torch.empty(wc_rows, dtype=torch.float64, device=DEV) for _ in range(3))
+k_wc = LoadedKernel(compile_descriptor(wc_desc, PhysicalCandidate("shared_tree_reduction_baseline").to_dict(), cache=cache).artifact, device=DEV)
+k_wc((), part_m, part_q, part_w, om_n, oq_n, ow_n)
+torch.cuda.synchronize(DEV)
+assert torch.equal(f64_bits(ow_c), f64_bits(torch.full((wc_rows,), 128.0, dtype=torch.float64, device=DEV)))
+assert torch.equal(f64_bits(ow_n), f64_bits(ow_c))
+for i in range(wc_rows):
+    em, eq, ew = Fraction(0), Fraction(0), Fraction(0)
+    for j in range(wc_parts):
+        mj, qj, wj = Fraction(part_m[i, j].item()), Fraction(part_q[i, j].item()), Fraction(part_w[i, j].item())
+        nw = ew + wj
+        d = mj - em
+        em = em + d * wj / nw
+        eq = eq + qj + d * d * ew * wj / nw
+        ew = nw
+    for tag, om_v, oq_v in (("COMPOSED_REDUCE", om_c[i].item(), oq_c[i].item()), ("native", om_n[i].item(), oq_n[i].item())):
+        assert abs(om_v - float(em)) <= 1e-10, f"welford_combine {tag} mean row {i}: {om_v} vs {float(em)}"
+        # Condition number for m ~ 1e6 is O(eps_f64 * m * w * d) ~ 3e-9 (vs >0.1 in float32).
+        assert abs(oq_v - float(eq)) <= 1e-8, f"welford_combine {tag} q row {i}: {oq_v} vs {float(eq)}"
+
+# 4. End-to-end torch.compile (both baseline & first_use/CubeK rule!) across:
+#    - sum, amax, amin (with -0.0 vs +0.0 and NaN propagation!), var_mean (Welford),
+#      LayerNorm, RMSNorm, softmax!
+for mode in ("baseline", "first_use"):
+    b0 = bridge.launch_count()
+    got_sum, _ = compile_and_run(lambda t: t.sum(-1), x_gpu, tuning=mode)
+    if mode == "first_use":
+        assert bridge.launch_count() > b0, "first_use float64 sum must invoke CubeK bridge"
+    for row_i, (got_v, exact_v) in enumerate(zip(got_sum.tolist(), truth_sum)):
+        scale = max(1.0, row_l1[row_i])
+        assert abs(got_v - exact_v) / scale <= 1e-13, f"sum ({mode}) row {row_i}"
+
+    # Exact-bit max / min including IEEE-754 (-0.0 < +0.0) and NaN propagation!
+    # Note: CubeCL/CubeK use IEEE-754 order-independent signed-zero extrema
+    # (amax([0.0, -0.0]) = +0.0, amin([0.0, -0.0]) = -0.0), whereas eager CUDA
+    # torch.amin uses order-dependent `<` (`0.0 < -0.0` is false -> returns first zero).
+    ex_rows = torch.tensor([
+        [0.0, -0.0, -0.0, 0.0],
+        [-0.0, -0.0, -0.0, -0.0],
+        [1.0, float("nan"), -5.0, 2.0],
+        [1.0 + 2.0**-52, 1.0, 1.0 + 2.0**-51, -1e100],
+    ], dtype=torch.float64, device=DEV)
+    expected_extrema = {
+        "amax": torch.tensor([0.0, -0.0, float("nan"), 1.0 + 2.0**-51], dtype=torch.float64, device=DEV),
+        "amin": torch.tensor([-0.0, -0.0, float("nan"), -1e100], dtype=torch.float64, device=DEV),
+    }
+    for name, fn in (("amax", lambda t: t.amax(-1)), ("amin", lambda t: t.amin(-1))):
+        got_ex, _ = compile_and_run(fn, ex_rows, tuning=mode)
+        want_ex = expected_extrema[name]
+        nm = torch.isnan(want_ex)
+        assert torch.equal(torch.isnan(got_ex), nm), f"{name} ({mode}) NaN mismatch"
+        assert torch.equal(f64_bits(got_ex)[~nm], f64_bits(want_ex)[~nm]), f"{name} ({mode}) bit mismatch"
+        eager_ex = fn(ex_rows)
+        assert torch.equal(got_ex[~nm], eager_ex[~nm]), f"{name} ({mode}) eager value mismatch"
+        # Also verify larger 8x512 row invokes CubeK bridge under first_use!
+        b_ex = bridge.launch_count()
+        got_big, _ = compile_and_run(fn, x_gpu, tuning=mode)
+        assert torch.equal(f64_bits(got_big), f64_bits(fn(x_gpu))), f"{name} 8x512 ({mode}) mismatch"
+        if mode == "first_use":
+            assert bridge.launch_count() > b_ex, f"first_use float64 {name} must invoke CubeK bridge"
+
+    # Welford var_mean on 1e8-offset rows (exact Fraction oracle proves binary64 precision!)
+    b_vm = bridge.launch_count()
+    (got_var, got_mean), _ = compile_and_run(
+        lambda t: torch.var_mean(t, dim=-1, correction=0), x_gpu, tuning=mode
+    )
+    if mode == "first_use":
+        assert bridge.launch_count() > b_vm, "first_use float64 var_mean must invoke CubeK bridge"
+    for row_i, (gv, gm, tm, tm2) in enumerate(zip(got_var.tolist(), got_mean.tolist(), truth_mean, truth_m2)):
+        mean_scale = max(1.0, row_l1[row_i] / cols)
+        assert abs(gm - tm) / mean_scale <= 1e-13, f"mean ({mode}) row {row_i}: got={gm} exact={tm}"
+        exact_var = tm2 / cols
+        assert abs(gv - exact_var) / max(1e-12, abs(exact_var)) <= 1e-6, (
+            f"var ({mode}) row {row_i}: got={gv} exact={exact_var}"
+        )
+
+    # LayerNorm, RMSNorm, softmax in float64 (composed multi-stage reductions!)
+    x_norm = (torch.randn(16, 256, generator=torch.Generator().manual_seed(7), dtype=torch.float64) + 100.0).to(DEV)
+    w_norm = torch.linspace(0.5, 1.5, 256, dtype=torch.float64, device=DEV)
+    b_norm = torch.linspace(-0.2, 0.2, 256, dtype=torch.float64, device=DEV)
+
+    b_ln = bridge.launch_count()
+    got_ln, _ = compile_and_run(lambda t, w, b: F.layer_norm(t, (256,), w, b, eps=1e-12), x_norm, w_norm, b_norm, tuning=mode)
+    if mode == "first_use":
+        assert bridge.launch_count() > b_ln, "first_use float64 LayerNorm must invoke CubeK bridge"
+    want_ln = F.layer_norm(x_norm, (256,), w_norm, b_norm, eps=1e-12)
+    assert (got_ln - want_ln).abs().max().item() <= 1e-11, f"LayerNorm ({mode}) diff={(got_ln - want_ln).abs().max().item()}"
+
+    b_rms = bridge.launch_count()
+    got_rms, _ = compile_and_run(lambda t, w: t * torch.rsqrt((t * t).mean(-1, keepdim=True) + 1e-12) * w, x_norm, w_norm, tuning=mode)
+    if mode == "first_use":
+        assert bridge.launch_count() > b_rms, "first_use float64 RMSNorm must invoke CubeK bridge"
+    want_rms = x_norm * torch.rsqrt((x_norm * x_norm).mean(-1, keepdim=True) + 1e-12) * w_norm
+    assert (got_rms - want_rms).abs().max().item() <= 1e-12, f"RMSNorm ({mode}) diff={(got_rms - want_rms).abs().max().item()}"
+
+    b_sm = bridge.launch_count()
+    got_sm, _ = compile_and_run(lambda t: torch.softmax(t, dim=-1), x_norm, tuning=mode)
+    if mode == "first_use":
+        assert bridge.launch_count() > b_sm, "first_use float64 softmax must invoke CubeK bridge"
+    want_sm = torch.softmax(x_norm, dim=-1)
+    assert (got_sm - want_sm).abs().max().item() <= 1e-12, f"softmax ({mode}) diff={(got_sm - want_sm).abs().max().item()}"
+
+# 5. Long-row (> 2048) float64 Welford (non-persistent path -> emits welford_reduce directly!)
+x_long = (torch.randn(4, 3000, generator=torch.Generator().manual_seed(99), dtype=torch.float64) * 1e-2 + 1e6).to(DEV)
+long_means, long_m2s = exact_row_mean_m2(x_long.cpu().tolist())
+for mode in ("baseline", "first_use"):
+    b_long = bridge.launch_count()
+    (lv, lm), _ = compile_and_run(lambda t: torch.var_mean(t, dim=-1, correction=0), x_long, tuning=mode)
+    for row_i, (gv, gm, tm, tm2) in enumerate(zip(lv.tolist(), lm.tolist(), long_means, long_m2s)):
+        assert abs(gm - tm) / max(1.0, abs(tm)) <= 1e-13, f"long mean ({mode}) row {row_i}"
+        exact_var = tm2 / 3000
+        assert abs(gv - exact_var) / max(1e-12, abs(exact_var)) <= 1e-8, f"long var ({mode}) row {row_i}"
+    if mode == "first_use":
+        assert bridge.launch_count() > b_long, "first_use long-row float64 Welford must invoke CubeK bridge"
+
+print(json.dumps({"ok": True}))
+"""
+    )
+    out = run_python(code, tmp_path)
+    assert out["ok"] is True
+
+
+def test_float64_mixed_f32_f64_multi_reduction_native_execution(tmp_path):
+    """Mixed float32 + float64 multi-reduction in one schema-3 kernel executes
+    natively on GPU with independent shared_f32/shared_f64 pools while preserving
+    full 53-bit precision on the float64 reduction (and refused by COMPOSED_REDUCE)."""
+    from fractions import Fraction
+
+    dev = _rtx3080_or_default_device()
+    cache = ArtifactCache(tmp_path / "mixed_red")
+    desc = _mixed_f32_f64_reduction_descriptor()
+
+    rows, cols = 6, 256
+    a_cpu = torch.linspace(-2.0, 2.0, rows * cols, dtype=torch.float32).view(rows, cols)
+    b_cpu = (
+        torch.linspace(-1e-3, 1e-3, rows * cols, dtype=torch.float64).view(rows, cols)
+        + 1e8
+    )
+    a_gpu, b_gpu = a_cpu.to(dev), b_cpu.to(dev)
+    truth_a = [float(sum(Fraction(v) for v in row)) for row in a_cpu.tolist()]
+    truth_b = [float(sum(Fraction(v) for v in row)) for row in b_cpu.tolist()]
+
+    for plan in (
+        PhysicalCandidate("shared_tree_reduction_baseline"),
+        PhysicalCandidate("plane_shared", workgroup=(256, 1, 1), plane_width=32),
+    ):
+        k = LoadedKernel(
+            compile_descriptor(desc, plan.to_dict(), cache=cache).artifact, device=dev
+        )
+        out_a = torch.empty(rows, dtype=torch.float32, device=dev)
+        out_b = torch.empty(rows, dtype=torch.float64, device=dev)
+        k((rows, cols), a_gpu, b_gpu, out_a, out_b)
+        torch.cuda.synchronize(dev)
+        for i, (ga, ta) in enumerate(zip(out_a.tolist(), truth_a, strict=True)):
+            assert abs(ga - ta) <= 1e-4, f"{plan.strategy} f32 row {i}: {ga} vs {ta}"
+        for i, (gb, tb) in enumerate(zip(out_b.tolist(), truth_b, strict=True)):
+            assert abs(gb - tb) / max(1.0, abs(tb)) <= 1e-13, (
+                f"{plan.strategy} f64 row {i}: {gb} vs {tb}"
+            )
+
+    # Also verify narrow-load (float16, vector_width=4) + float64 reduction-scope
+    # vector store (emit.rs elem_bytes 16B double2 chunking + binding.py 16B alignment).
+    r_sym, c_sym = rules.scalar(0), rules.scalar(1)
+    idx_2d = {
+        "op": "add",
+        "args": [
+            {"op": "mul", "args": [{"op": "linear"}, c_sym]},
+            {"op": "reduction"},
+        ],
+    }
+    mixed_store_desc = {
+        "schema": 3,
+        "index_dtype": "int64",
+        "effects": {"rng": None, "mutation": False},
+        "numel": r_sym,
+        "outer": r_sym,
+        "reduction_extent": c_sym,
+        "scalars": [
+            {"id": 0, "dtype": "int64", "positive": True},
+            {"id": 1, "dtype": "int64", "positive": True},
+        ],
+        "buffers": [
+            {
+                "access": "read",
+                "dtype": "float16",
+                "offset": rules.constant(0),
+                "size": [r_sym, c_sym],
+                "stride": [c_sym, rules.constant(1)],
+            },
+            {
+                "access": "write",
+                "dtype": "float64",
+                "offset": rules.constant(0),
+                "size": [r_sym, c_sym],
+                "stride": [c_sym, rules.constant(1)],
+            },
+        ],
+        "ops": [
+            {
+                "id": "x16",
+                "op": "load",
+                "args": [],
+                "buffer": 0,
+                "index": idx_2d,
+                "dtype": "float16",
+                "semantic_dtype": "float16",
+            },
+            {
+                "id": "x64",
+                "op": "cast",
+                "args": ["x16"],
+                "dtype": "float64",
+                "semantic_dtype": "float64",
+            },
+            {
+                "id": "s64",
+                "op": "reduction",
+                "args": ["x64"],
+                "dtype": "float64",
+                "semantic_dtype": "float64",
+                "source_dtype": "float64",
+                "accumulator_dtype": "float64",
+                "reduction_type": "sum",
+            },
+            {
+                "id": "centered",
+                "op": "sub",
+                "args": ["x64", "s64"],
+                "dtype": "float64",
+                "semantic_dtype": "float64",
+            },
+            {
+                "op": "store",
+                "args": ["centered"],
+                "buffer": 1,
+                "index": idx_2d,
+                "dtype": "float64",
+                "semantic_dtype": "float64",
+                "iteration_scope": "reduction",
+            },
+        ],
+    }
+    w4_plan = PhysicalCandidate(
+        "plane_shared", workgroup=(256, 1, 1), vector_width=4, plane_width=32
+    ).to_dict()
+    art_w4 = compile_descriptor(mixed_store_desc, w4_plan, cache=cache).artifact
+    # Verify binding.py enforces 16-byte alignment on the float64 vector store!
+    assert art_w4.tensors[1].alignment == 16
+    k_w4 = LoadedKernel(art_w4, device=dev)
+    x16 = torch.linspace(-2.0, 2.0, rows * cols, dtype=torch.float16, device=dev).view(
+        rows, cols
+    )
+    out64 = torch.empty(rows, cols, dtype=torch.float64, device=dev)
+    k_w4((rows, cols), x16, out64)
+    torch.cuda.synchronize(dev)
+    want64 = x16.double() - x16.double().sum(-1, keepdim=True)
+    assert (out64 - want64).abs().max().item() <= 1e-12

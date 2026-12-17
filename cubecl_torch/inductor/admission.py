@@ -30,9 +30,6 @@ FLOATS = tuple(
     dtypes.BY_NAME[name].torch_dtype
     for name in ("float32", "float64", "float16", "bfloat16")
 )
-REDUCTION_FLOATS = tuple(
-    dtypes.BY_NAME[name].torch_dtype for name in ("float32", "float16", "bfloat16")
-)
 # FP8 storage dtypes are distinct from FLOATS: pointwise storage, select,
 # masked fill, bitcast, and explicit conversions only (never arithmetic/reductions).
 FP8 = tuple(
@@ -73,7 +70,7 @@ INTEGERS = {
 VALUES = (*FLOATS, *INTEGERS)
 # Tensor storage admitted in float-accumulated reduction kernels (excludes FP8).
 REDUCTION_STORAGE = (
-    *REDUCTION_FLOATS,
+    *FLOATS,
     torch.bool,
     torch.int8,
     torch.int16,
@@ -82,16 +79,7 @@ REDUCTION_STORAGE = (
     torch.uint8,
 )
 # Tensor storage the generated kernels read and write.
-STORAGE = (
-    *FLOATS,
-    torch.bool,
-    torch.int8,
-    torch.int16,
-    torch.int32,
-    torch.int64,
-    torch.uint8,
-    *FP8,
-)
+STORAGE = (*REDUCTION_STORAGE, *FP8)
 # Complex tensors are handled by Inductor's ATen fallbacks, never generated
 # CubeCL kernels (4z8.24). Admitted at backend selection so regions whose
 # complex inputs only feed extern ops compile; pre-fusion still refuses any
@@ -564,17 +552,21 @@ def body_reasons(n, path):
                 if op.args[2] not in allowed_targets:
                     return f"dtype for {op.target} unsupported: {op.args[2]}"
             if op.target == "reduction" and (
-                op.args[1] not in REDUCTION_FLOATS
-                or op.args[2] not in REDUCTION_FLOATS
+                op.args[1] not in FLOATS
+                or op.args[2] not in FLOATS
                 or op.args[3] not in REDUCTIONS
                 or (
                     op.args[3] in WELFORD
-                    and (op.args[1], op.args[2]) != (torch.float32, torch.float32)
+                    and (op.args[1], op.args[2])
+                    not in (
+                        (torch.float32, torch.float32),
+                        (torch.float64, torch.float64),
+                    )
                 )
             ):
                 return (
                     f"unsupported reduction {op.args[3]} over {op.args[2]}: "
-                    "sum/max/min with floating accumulation, Welford over float32 only"
+                    "sum/max/min with floating accumulation, Welford over float32/float64 only"
                 )
             if (
                 op.target == "store"
@@ -679,7 +671,7 @@ def body_reasons(n, path):
                 values = operation.args[4]
                 if not isinstance(values, tuple):
                     values = (values,)
-                if any(types.get(v) not in REDUCTION_FLOATS for v in values):
+                if any(types.get(v) not in FLOATS for v in values):
                     raise UnsupportedCubeCL("unsupported reduction input dtype")
                 types[operation] = operation.args[1]
             elif target == "where":
@@ -726,8 +718,9 @@ def body_reasons(n, path):
             source, index = operation.args
             types[operation] = types.get(source) if index == 0 else torch.int32
         elif operation.op == "call_function":
-            # A Welford component (mean, m2 or weight): float32.
-            types[operation] = torch.float32
+            # A Welford component (mean, m2 or weight): inherits the Welford reduction dtype (float32 or float64).
+            source = operation.args[0] if operation.args else None
+            types[operation] = types.get(source, torch.float32)
         elif operation.op == "output":
             return types.get(operation.args[0])
         return None

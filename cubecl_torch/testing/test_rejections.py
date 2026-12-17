@@ -70,7 +70,7 @@ def test_record_mode_lists_every_reason_forward_and_backward(cache_dir):
 x = torch.randn(64, 32, device="cuda", requires_grad=True)
 with trace.scoped():
     _, errors = outcome(
-        lambda x: (forward_and_backward(x).sum(), (x * 3).to(torch.float64)),
+        lambda x: (forward_and_backward(x).sum(), (x * 3).to(torch.float8_e4m3fnuz)),
         x, rejections="all",
     )
     graphs = [e["is_backward"] for e in trace.EVENTS if e.get("event") == "capability_graph"]
@@ -84,11 +84,11 @@ print(json.dumps({"errors": [[type(e).__name__, getattr(e, "reasons", None)] for
     prefix = "CubeCL unsupported before fusion: "
     assert {
         prefix + "semantic operation digamma unsupported",
-        prefix + "dtype for to_dtype unsupported: torch.float64",
+        prefix + "dtype for to_dtype unsupported: torch.float8_e4m3fnuz",
         prefix + "one logical reduction dimension required",
-        # Only in the backward graph (the float64 output's gradient), scanned
-        # although the forward was rejected.
-        prefix + "tensor storage dtype torch.float64 unsupported",
+        # Only in the backward graph (the float8_e4m3fnuz output's gradient),
+        # scanned although the forward was rejected.
+        prefix + "tensor storage dtype torch.float8_e4m3fnuz unsupported",
     } <= set(reasons)
     assert result["graphs"] == [False, True]
 

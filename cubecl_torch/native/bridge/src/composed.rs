@@ -707,8 +707,9 @@ impl SemanticStageDag {
     }
 
     /// Validates Milestone-2A/2B admission rules on the analyzed semantic stage DAG:
-    /// `K >= 1` barriers, `M_k >= 1` float32-accumulated scalar (`sum`/`max`/`min`/`prod`/`mean`)
-    /// or coupled Welford (`welford_reduce`/`welford_combine`) reductions per barrier, and at
+    /// `K >= 1` barriers, `M_k >= 1` uniform-accumulator (`float32` or `float64`)
+    /// scalar (`sum`/`max`/`min`/`prod`/`mean`) or coupled Welford
+    /// (`welford_reduce`/`welford_combine`) reductions per barrier, and at
     /// least one output store (reduction-scope or outer-scope).
     pub fn check_milestone2a(&self) -> Result<(), Error> {
         if self.barrier_count == 0 {
@@ -717,6 +718,7 @@ impl SemanticStageDag {
         if self.reduction_stores.is_empty() && self.outer_stores.is_empty() {
             return Err("composed reduce: kernel contains no output stores".into());
         }
+        let mut expected_acc: Option<&str> = None;
         for (k, barrier) in self.barriers.iter().enumerate() {
             if barrier.is_empty() {
                 return Err(format!("composed reduce: barrier {k} contains no reductions").into());
@@ -732,12 +734,23 @@ impl SemanticStageDag {
                     )
                     .into());
                 }
-                if red.accumulator_dtype != "float32" {
+                if !matches!(red.accumulator_dtype.as_str(), "float32" | "float64") {
                     return Err(format!(
-                        "composed reduce: float32 accumulator required, found {} for {}",
+                        "composed reduce: float32 or float64 accumulator required, found {} for {}",
                         red.accumulator_dtype, red.reduction_type
                     )
                     .into());
+                }
+                if let Some(prev) = expected_acc {
+                    if prev != red.accumulator_dtype {
+                        return Err(format!(
+                            "composed reduce: uniform accumulator dtype required across reductions, found mixed {prev} and {}",
+                            red.accumulator_dtype
+                        )
+                        .into());
+                    }
+                } else {
+                    expected_acc = Some(red.accumulator_dtype.as_str());
                 }
             }
         }
@@ -6356,5 +6369,86 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn composed_float64_uniform_admitted_and_mixed_f32_f64_refused() {
+        let rows = 8usize;
+        let cols = 64usize;
+        for rtype in ["sum", "max", "min"] {
+            let desc = json!({
+                "schema": 3,
+                "index_dtype": "int64",
+                "numel": {"op": "constant", "value": rows},
+                "outer": {"op": "constant", "value": rows},
+                "reduction_extent": {"op": "constant", "value": cols},
+                "buffers": [
+                    buf_2d(rows, cols, "float64", "read"),
+                    buf_1d(rows, "float64", "write"),
+                ],
+                "scalars": [],
+                "ops": [
+                    {"id": "x", "op": "load", "args": [], "buffer": 0, "dtype": "float64", "semantic_dtype": "float64", "index": idx_2d(cols)},
+                    {"id": "r", "op": "reduction", "reduction_type": rtype, "args": ["x"], "dtype": "float64", "semantic_dtype": "float64", "source_dtype": "float64", "accumulator_dtype": "float64"},
+                    {"op": "store", "buffer": 1, "args": ["r"], "dtype": "float64", "semantic_dtype": "float64", "index": {"op": "linear"}, "iteration_scope": "outer"}
+                ]
+            });
+            let body = ComposedBody::new(&desc, &layout_2d(rows, cols)).unwrap();
+            assert_eq!(body.accumulator_elem, ElemType::Float(FloatKind::F64));
+            assert_eq!(body.storage_elem, ElemType::Float(FloatKind::F64));
+        }
+
+        // Uniform float64 Welford builds cleanly with F64 accumulator.
+        let welf = json!({
+            "schema": 3,
+            "index_dtype": "int64",
+            "numel": {"op": "constant", "value": rows},
+            "outer": {"op": "constant", "value": rows},
+            "reduction_extent": {"op": "constant", "value": cols},
+            "buffers": [
+                buf_2d(rows, cols, "float64", "read"),
+                buf_1d(rows, "float64", "write"),
+                buf_1d(rows, "float64", "write"),
+            ],
+            "scalars": [],
+            "ops": [
+                {"id": "x", "op": "load", "args": [], "buffer": 0, "dtype": "float64", "semantic_dtype": "float64", "index": idx_2d(cols)},
+                {"id": "w", "op": "reduction", "reduction_type": "welford_reduce", "args": ["x"], "dtype": "float64", "semantic_dtype": "float64", "source_dtype": "float64", "accumulator_dtype": "float64"},
+                {"id": "m", "op": "reduction_component", "args": ["w"], "index": 0, "dtype": "float64", "semantic_dtype": "float64"},
+                {"id": "q", "op": "reduction_component", "args": ["w"], "index": 1, "dtype": "float64", "semantic_dtype": "float64"},
+                {"op": "store", "buffer": 1, "args": ["m"], "dtype": "float64", "semantic_dtype": "float64", "index": {"op": "linear"}, "iteration_scope": "outer"},
+                {"op": "store", "buffer": 2, "args": ["q"], "dtype": "float64", "semantic_dtype": "float64", "index": {"op": "linear"}, "iteration_scope": "outer"}
+            ]
+        });
+        let wbody = ComposedBody::new(&welf, &layout_2d(rows, cols)).unwrap();
+        assert_eq!(wbody.accumulator_elem, ElemType::Float(FloatKind::F64));
+
+        // Mixed float32 + float64 accumulators in one composed kernel must be refused cleanly.
+        let mixed = json!({
+            "schema": 3,
+            "index_dtype": "int64",
+            "numel": {"op": "constant", "value": rows},
+            "outer": {"op": "constant", "value": rows},
+            "reduction_extent": {"op": "constant", "value": cols},
+            "buffers": [
+                buf_2d(rows, cols, "float32", "read"),
+                buf_2d(rows, cols, "float64", "read"),
+                buf_1d(rows, "float32", "write"),
+                buf_1d(rows, "float64", "write"),
+            ],
+            "scalars": [],
+            "ops": [
+                {"id": "a", "op": "load", "args": [], "buffer": 0, "dtype": "float32", "semantic_dtype": "float32", "index": idx_2d(cols)},
+                {"id": "b", "op": "load", "args": [], "buffer": 1, "dtype": "float64", "semantic_dtype": "float64", "index": idx_2d(cols)},
+                {"id": "ra", "op": "reduction", "reduction_type": "sum", "args": ["a"], "dtype": "float32", "semantic_dtype": "float32", "source_dtype": "float32", "accumulator_dtype": "float32"},
+                {"id": "rb", "op": "reduction", "reduction_type": "sum", "args": ["b"], "dtype": "float64", "semantic_dtype": "float64", "source_dtype": "float64", "accumulator_dtype": "float64"},
+                {"op": "store", "buffer": 2, "args": ["ra"], "dtype": "float32", "semantic_dtype": "float32", "index": {"op": "linear"}, "iteration_scope": "outer"},
+                {"op": "store", "buffer": 3, "args": ["rb"], "dtype": "float64", "semantic_dtype": "float64", "index": {"op": "linear"}, "iteration_scope": "outer"}
+            ]
+        });
+        let err = ComposedBody::new(&mixed, &layout_2d(rows, cols))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("uniform accumulator dtype"), "{err}");
     }
 }

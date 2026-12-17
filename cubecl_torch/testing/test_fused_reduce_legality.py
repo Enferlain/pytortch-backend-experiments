@@ -94,11 +94,23 @@ def test_indirect_index_refuses():
     assert "indirect index" in fused_reduce_reason(s, layouts(s))
 
 
-def test_float64_accumulator_refuses():
+def test_unsupported_accumulator_refuses_and_float64_accepts():
     s = row_sum()
     reduction = next(op for op in s["ops"] if op["op"] == "reduction")
-    reduction["accumulator_dtype"] = "float64"
-    assert "accumulated in float32" in fused_reduce_reason(s, layouts(s))
+    reduction["accumulator_dtype"] = "float16"
+    assert "accumulated in float32 or float64" in fused_reduce_reason(s, layouts(s))
+
+    s64 = row_sum()
+    for b in s64["buffers"]:
+        b["dtype"] = "float64"
+    for op in s64["ops"]:
+        op["dtype"] = "float64"
+        if "semantic_dtype" in op:
+            op["semantic_dtype"] = "float64"
+        if op["op"] == "reduction":
+            op["accumulator_dtype"] = "float64"
+            op["source_dtype"] = "float64"
+    assert fused_reduce_reason(s64, layouts(s64)) is None
 
 
 def test_epilogue_reading_a_row_varying_value_refuses():

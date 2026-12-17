@@ -912,7 +912,9 @@ def _workspace_args(device, info, candidate_name, workspace):
 _span_bytes = validation.tensor_span_bytes
 
 
-SUPPORTED_FLOATS = frozenset({torch.float32, torch.float16, torch.bfloat16})
+SUPPORTED_FLOATS = frozenset(
+    {torch.float32, torch.float64, torch.float16, torch.bfloat16}
+)
 
 
 def reduce_launch(
@@ -936,7 +938,7 @@ def reduce_launch(
     with a unit axis).
     """
     if input.dtype not in SUPPORTED_FLOATS or output.dtype not in SUPPORTED_FLOATS:
-        raise BridgeError("reduce_launch takes float32, float16 or bfloat16")
+        raise BridgeError("reduce_launch takes float32, float64, float16 or bfloat16")
     if input.data_ptr() % ALIGNMENT or output.data_ptr() % ALIGNMENT:
         raise BridgeError(f"reduce_launch takes {ALIGNMENT}-byte aligned tensors")
     shape = tuple(input.shape)
@@ -1093,7 +1095,7 @@ def sum_rows(
     if output.numel() != rows:
         raise BridgeError("sum_rows writes one value per row")
     if input.dtype not in SUPPORTED_FLOATS or output.dtype not in SUPPORTED_FLOATS:
-        raise BridgeError("sum_rows takes float32, float16 or bfloat16")
+        raise BridgeError("sum_rows takes float32, float64, float16 or bfloat16")
     if input.data_ptr() % ALIGNMENT or output.data_ptr() % ALIGNMENT:
         raise BridgeError(f"sum_rows takes {ALIGNMENT}-byte aligned tensors")
     sum_rows_unchecked(
@@ -1784,7 +1786,7 @@ def prepare_reduce(
     """Prepares a stored-buffer CubeK sum reduction and returns
     ``(device, handle_id, req_ws, ws_bytes)``."""
     if input.dtype not in SUPPORTED_FLOATS or output.dtype not in SUPPORTED_FLOATS:
-        raise BridgeError("prepare_reduce takes float32, float16 or bfloat16")
+        raise BridgeError("prepare_reduce takes float32, float64, float16 or bfloat16")
     if input.data_ptr() % ALIGNMENT or output.data_ptr() % ALIGNMENT:
         raise BridgeError(f"prepare_reduce takes {ALIGNMENT}-byte aligned tensors")
     device = _device(input, output)

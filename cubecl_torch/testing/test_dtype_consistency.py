@@ -157,7 +157,11 @@ def test_python_internal_dtype_tables_are_coherent():
     assert "float64" in descriptor_names
     assert "float64" in artifact_names
     assert "float64" in launch_names
+    assert "float64" in bridge_floats
+    assert "float64" in legality.REDUCTION_VECTOR_DTYPES
     assert "float64" in legality.POINTWISE_VECTOR_DTYPES
+    assert dtypes.BY_NAME["float64"].torch_dtype in bridge.SUPPORTED_FLOATS
+    assert dtypes.BY_NAME["float64"].torch_dtype in admission.REDUCTION_STORAGE
     assert set(descriptor.SCALAR_DTYPES) <= set(dtypes.BY_NAME)
     assert set(admission.EXTERN_INPUT_DTYPES).isdisjoint(admission.STORAGE)
 

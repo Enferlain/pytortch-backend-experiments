@@ -148,6 +148,7 @@ pub(crate) fn validate_description(d: &Value) -> Result<(), Error> {
             b["dtype"].as_str(),
             Some(
                 "float32"
+                    | "float64"
                     | "float16"
                     | "bfloat16"
                     | "bool"
@@ -227,27 +228,28 @@ pub(crate) fn validate_description(d: &Value) -> Result<(), Error> {
                 op["id"].as_str().ok_or("reduction id")?.to_string(),
                 combiner,
             );
-            if op["dtype"] != "float32"
+            let acc = combiner.acc.name();
+            if op["dtype"] != acc
                 || !matches!(
                     op["source_dtype"].as_str(),
-                    Some("float32" | "float16" | "bfloat16")
+                    Some("float32" | "float64" | "float16" | "bfloat16")
                 )
             {
                 return Err("unsupported reduction operator/accumulator".into());
             }
             if !matches!(
                 op["semantic_dtype"].as_str(),
-                Some("float32" | "float16" | "bfloat16")
+                Some("float32" | "float64" | "float16" | "bfloat16")
             ) {
                 return Err("reduction result semantic dtype".into());
             }
-            // Type-check the same SSA edge as a float32 identity; no IR is built
-            // until every scalar op and every reduction record is validated.
-            // Every operand is checked as an explicit float32 conversion below.
+            // Type-check the same SSA edge as an accumulator-dtype identity; no IR
+            // is built until every scalar op and every reduction record is validated.
+            // Every operand is checked as an explicit accumulator-dtype conversion below.
             op["op"] = "cast".into();
             op["args"] = json!([op["args"][0]]);
         } else if op["op"] == "reduction_component" {
-            // One component of an earlier multi-value reduction, typed float32.
+            // One component of an earlier multi-value reduction, typed by its accumulator.
             let source = op["args"]
                 .as_array()
                 .filter(|a| a.len() == 1)
@@ -264,7 +266,8 @@ pub(crate) fn validate_description(d: &Value) -> Result<(), Error> {
                 )
                 .into());
             }
-            if op["dtype"] != "float32" || op["semantic_dtype"] != "float32" {
+            let acc = combiner.acc.name();
+            if op["dtype"] != acc || op["semantic_dtype"] != acc {
                 return Err("reduction component dtype".into());
             }
             op["op"] = "cast".into();
@@ -285,10 +288,15 @@ pub(crate) fn validate_description(d: &Value) -> Result<(), Error> {
     let mut types = HashMap::new();
     for (original, checked) in ops.iter().zip(&bound) {
         if original["op"] == "reduction" {
+            let acc = original["accumulator_dtype"]
+                .as_str()
+                .ok_or("reduction accumulator dtype missing")?;
             for argument in original["args"].as_array().ok_or("operand list")? {
                 let argument = argument.as_str().ok_or("reduction operand missing")?;
-                if types.get(argument).map(String::as_str) != Some("float32") {
-                    return Err("reduction requires explicit float32 input conversion".into());
+                if types.get(argument).map(String::as_str) != Some(acc) {
+                    return Err(
+                        format!("reduction requires explicit {acc} input conversion").into(),
+                    );
                 }
             }
         }

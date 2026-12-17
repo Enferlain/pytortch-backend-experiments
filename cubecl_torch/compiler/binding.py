@@ -53,7 +53,7 @@ def _buffer_alignments(semantic, plan):
             if op["op"] == "store" and op.get("iteration_scope") != "outer"
         ]
         vec_stores = all(
-            op["dtype"] in ("float32", "float16", "bfloat16")
+            op["dtype"] in ("float32", "float64", "float16", "bfloat16")
             and validation.reduction_coefficient(op["index"]) == 1
             for op in per_elem_stores
         )

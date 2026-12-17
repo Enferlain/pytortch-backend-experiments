@@ -513,8 +513,8 @@ def test_log_rejects_non_float_operands(tmp_path):
                 ),
             )
 
-    # 1. Python admission layer: synthetic SchedulerNode body calling ops.log on int64/bool/float64.
-    for bad_dtype in (torch.int64, torch.bool, torch.float64):
+    # 1. Python admission layer: synthetic SchedulerNode body calling ops.log on int64/bool/float8_e4m3fn.
+    for bad_dtype in (torch.int64, torch.bool, torch.float8_e4m3fn):
         graph = torch.fx.Graph()
         ops_arg = graph.placeholder("ops")
         idx = graph.call_module("get_index", args=("index0",))

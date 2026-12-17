@@ -28,9 +28,14 @@ def geometry_error(block, shared):
     [
         ((512, 1, 1), 64),  # reference512
         ((512, 1, 1), 192),  # Welford: 16 planes x 12 bytes
-        ((512, 1, 1), 4096),  # a compensated sum: 8 bytes per unit
-        ((512, 1, 1), 6144),  # 12 bytes per unit
+        ((512, 1, 1), 4096),  # float32 compensated sum: 8 bytes per unit
+        ((512, 1, 1), 6144),  # float32 Welford: 12 bytes per unit
+        ((512, 1, 1), 12288),  # float64 Welford: 24 bytes per unit
+        ((512, 1, 1), 18432),  # mixed float32+float64 Welford: 36 bytes per unit
         ((256, 1, 1), 3072),
+        ((256, 1, 1), 4096),  # float64 compensated sum: 16 bytes per unit
+        ((256, 1, 1), 6144),  # float64 Welford: 24 bytes per unit
+        ((256, 1, 1), 9216),  # mixed float32+float64 Welford: 36 bytes per unit
     ],
 )
 def test_launcher_accepts_512_unit_blocks(block, shared):
@@ -43,8 +48,8 @@ def test_launcher_accepts_512_unit_blocks(block, shared):
         ((1024, 1, 1), 0),
         ((512, 2, 1), 0),
         ((256, 2, 1), 0),
-        ((512, 1, 1), 6145),
-        ((256, 1, 1), 3073),
+        ((512, 1, 1), 18433),
+        ((256, 1, 1), 9217),
     ],
 )
 def test_launcher_refuses_other_geometries(block, shared):

@@ -6,6 +6,7 @@ VERSION = "reference-or-better-v1"
 SANITY_VERSION = "qualified-reduction-corruption-guard-v1"
 TOLERANCES = {
     "torch.float32": (2e-5, 2e-5),
+    "torch.float64": (1e-11, 1e-11),
     "torch.float16": (0.002, 0.001),
     "torch.bfloat16": (0.016, 0.008),
 }
@@ -61,11 +62,18 @@ def qualify_case(actual, reference):
 
 
 def qualified_for_runtime(semantic, plan):
-    # Stage 3/4 qualified CubeK tile-stack reductions (CUBEK_REDUCE,
+    # Stage 3/4 offline-qualified FP32 reduction domain (CUBEK_REDUCE,
     # FUSED_REDUCE, COMPOSED_REDUCE) alongside the legacy compensated baseline.
-    return semantic["schema"] == 3 and plan.strategy in (
+    # Scoped by accumulator dtype so float64 and mixed-accumulator reductions
+    # never automatically inherit FP32's coarse 2.0 + 0.01*magnitude guard.
+    if semantic.get("schema") != 3 or plan.strategy not in (
         "shared_tree_compensated",
         "cubek_reduce",
         "cubek_fused_reduce",
         "cubek_composed_reduce",
+    ):
+        return False
+    reductions = [op for op in semantic.get("ops", ()) if op.get("op") == "reduction"]
+    return bool(reductions) and all(
+        r.get("accumulator_dtype") == "float32" for r in reductions
     )

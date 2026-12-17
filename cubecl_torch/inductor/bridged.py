@@ -56,6 +56,9 @@ class BridgedKernel:
         ops = semantic["ops"]
         self._input = next(op["buffer"] for op in ops if op["op"] == "load")
         self._output = next(op["buffer"] for op in ops if op["op"] == "store")
+        self._acc_dtype = next(
+            op["accumulator_dtype"] for op in ops if op["op"] == "reduction"
+        )
         self._semantic = semantic
         self._geom_slots = validation.geometry_scalar_slots(semantic)
         self._rows = {}
@@ -78,6 +81,7 @@ class BridgedKernel:
             "static_sizes": all(
                 semantic[k]["op"] == "constant" for k in ("outer", "reduction_extent")
             ),
+            "acc_dtype": self._acc_dtype,
             "contraction": numerics.fp_contract,
             "exact_division": numerics.exact_division,
         }
@@ -112,7 +116,7 @@ class BridgedKernel:
             return self._candidate, self._cand_bytes
         inp = tensors[self._input]
         out = tensors[self._output]
-        key = (self._device_index, rows, cols, inp.dtype, out.dtype)
+        key = (self._device_index, rows, cols, inp.dtype, self._acc_dtype, out.dtype)
         cached = self._resolved_snap.get(key)
         if cached is None:
             info = bridge.reduce_candidates(
@@ -123,7 +127,7 @@ class BridgedKernel:
                 (1, 1),
                 1,
                 inp.dtype,
-                "float32",
+                self._acc_dtype,
                 out.dtype,
                 has_epilogue=False,
             )
@@ -177,6 +181,7 @@ class BridgedKernel:
                 rows,
                 cols,
                 inp.dtype,
+                self._acc_dtype,
                 out.dtype,
                 cname,
                 in_bytes <= _NARROW_MAX_BYTES,

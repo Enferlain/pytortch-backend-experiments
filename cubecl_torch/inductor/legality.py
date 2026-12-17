@@ -54,7 +54,7 @@ SUM_ONLY_STRATEGIES = frozenset(
 # CubeK vectorizes by shape and strides alone (runtime/bridge.py ALIGNMENT).
 CUBEK_ALIGNMENT = 16
 BRIDGE_FLOATS = tuple(
-    dtypes.BY_NAME[name].name for name in ("float32", "float16", "bfloat16")
+    dtypes.BY_NAME[name].name for name in ("float32", "float64", "float16", "bfloat16")
 )
 REDUCTION_VECTOR_DTYPES = BRIDGE_FLOATS
 POINTWISE_VECTOR_DTYPES = (
@@ -62,7 +62,6 @@ POINTWISE_VECTOR_DTYPES = (
     *(
         dtypes.BY_NAME[name].name
         for name in (
-            "float64",
             "float8_e4m3fn",
             "float8_e5m2",
             "int8",
@@ -319,7 +318,7 @@ def vector_element_stores(semantic):
         if op["op"] == "store" and op.get("iteration_scope") != "outer"
     ]
     return all(
-        op["dtype"] in ("float32", "float16", "bfloat16")
+        op["dtype"] in ("float32", "float64", "float16", "bfloat16")
         and reduction_coefficient(op["index"]) == 1
         for op in stores
     )
@@ -353,9 +352,14 @@ def cubek_reason(semantic, scalars, tensors):
         return value, casts
 
     (load,), (store,), (reduction,) = loads, stores, reductions
+    if reduction.get("reduction_type") != "sum":
+        return "cubek_reduce reduces sums only"
+    acc = reduction.get("accumulator_dtype")
+    if acc not in ("float32", "float64") or reduction["dtype"] != acc:
+        return "cubek_reduce accumulates in float32 or float64"
     if load["buffer"] == store["buffer"]:
         return "cubek_reduce writes an output apart from its input"
-    summed, before = through_casts(by_id.get(reduction["args"][0]), ("float32",))
+    summed, before = through_casts(by_id.get(reduction["args"][0]), (acc,))
     stored, after = through_casts(by_id.get(store["args"][0]), (store["dtype"],))
     if (
         summed is not load
@@ -365,12 +369,7 @@ def cubek_reason(semantic, scalars, tensors):
     ):
         return "cubek_reduce sums a loaded input with nothing else in the body"
     if load["dtype"] not in BRIDGE_FLOATS or store["dtype"] not in BRIDGE_FLOATS:
-        return "cubek_reduce takes float32 or 16-bit storage"
-    if (
-        reduction["dtype"] != "float32"
-        or reduction.get("accumulator_dtype") != "float32"
-    ):
-        return "cubek_reduce accumulates in float32"
+        return "cubek_reduce takes float32, float64 or 16-bit storage"
     if store.get("iteration_scope") != "outer" or store["index"] != {"op": "linear"}:
         return "cubek_reduce stores one value per row, in row order"
     if not bridged_rows(semantic, scalars):
@@ -417,11 +416,11 @@ def fused_operand(semantic, layouts):
         return refused(
             f"fused reduce: a {reduction.get('reduction_type')} reduction is not covered"
         )
-    if (
-        reduction["dtype"] != "float32"
-        or reduction.get("accumulator_dtype") != "float32"
-    ):
-        return refused("fused reduce: a sum accumulated in float32 is covered")
+    acc = reduction.get("accumulator_dtype")
+    if acc not in ("float32", "float64") or reduction["dtype"] != acc:
+        return refused(
+            "fused reduce: a sum accumulated in float32 or float64 is covered"
+        )
     if any(op["op"] in ("rand", "load_seed") for op in ops):
         # The emitter replays them from the recorded indices, but no test has
         # yet shown a random stream identical under CubeK's mapping.
@@ -501,19 +500,28 @@ def composed_operand(semantic, layouts, scalars=()):
     if not reductions:
         return refused("composed reduce: kernel contains no reduction")
     reduction_by_id = {op.get("id"): op for op in reductions if "id" in op}
+    expected_acc = None
     for reduction in reductions:
         rtype = reduction.get("reduction_type")
         if rtype not in COMPOSED_REDUCTION_TYPES:
             return refused(f"composed reduce: a {rtype} reduction is not covered")
-        if reduction.get("dtype") not in BRIDGE_FLOATS:
+        red_dtype = reduction.get("dtype")
+        if red_dtype not in ("float32", "float64"):
             return refused(
-                f"composed reduce: unsupported reduction dtype "
-                f"{reduction.get('dtype')} for {rtype}"
+                f"composed reduce: unsupported reduction dtype {red_dtype} for {rtype}"
             )
-        if reduction.get("accumulator_dtype") != "float32":
+        acc = reduction.get("accumulator_dtype")
+        if acc != red_dtype:
             return refused(
-                f"composed reduce: float32 accumulator required, found "
-                f"{reduction.get('accumulator_dtype')} for {rtype}"
+                f"composed reduce: float32 or float64 accumulator matching {red_dtype} "
+                f"required, found {acc} for {rtype}"
+            )
+        if expected_acc is None:
+            expected_acc = acc
+        elif acc != expected_acc:
+            return refused(
+                f"composed reduce: uniform accumulator dtype required, found mixed "
+                f"{expected_acc} and {acc}"
             )
         expected_args = 3 if rtype == "welford_combine" else 1
         actual_args = len(reduction.get("args") or ())
@@ -536,7 +544,7 @@ def composed_operand(semantic, layouts, scalars=()):
             return refused(
                 f"composed reduce: reduction_component index {idx!r} out of range (expected 0..3)"
             )
-        if comp.get("dtype") not in BRIDGE_FLOATS:
+        if comp.get("dtype") != target.get("accumulator_dtype"):
             return refused(
                 f"composed reduce: unsupported reduction_component dtype {comp.get('dtype')}"
             )
@@ -678,24 +686,29 @@ def cubek_qualification_reason(plan, semantic, scalars):
     if plan.strategy == COMPOSED_REDUCE:
         red_ops = [op for op in reductions if op["op"] == "reduction"]
         comp_ops = [op for op in reductions if op["op"] == "reduction_component"]
+        accs = {r.get("accumulator_dtype") for r in red_ops}
+        if len(accs) != 1:
+            return COMPOSED_UNQUALIFIED_REASON
+        (acc,) = accs
         if (
-            not red_ops
+            acc not in ("float32", "float64")
             or any(
                 r.get("reduction_type") not in COMPOSED_QUALIFIED_REDUCTION_TYPES
-                or r.get("dtype") != "float32"
-                or r.get("accumulator_dtype") != "float32"
+                or r.get("dtype") != acc
+                or r.get("accumulator_dtype") != acc
                 for r in red_ops
             )
-            or any(c.get("dtype") != "float32" for c in comp_ops)
+            or any(c.get("dtype") != acc for c in comp_ops)
         ):
             return COMPOSED_UNQUALIFIED_REASON
         return None
+    if len(reductions) != 1 or reductions[0]["op"] != "reduction":
+        return unqualified
+    acc = reductions[0].get("accumulator_dtype")
     if (
-        len(reductions) != 1
-        or reductions[0]["op"] != "reduction"
-        or reductions[0].get("reduction_type") != "sum"
-        or reductions[0].get("dtype") != "float32"
-        or reductions[0].get("accumulator_dtype") != "float32"
+        reductions[0].get("reduction_type") != "sum"
+        or acc not in ("float32", "float64")
+        or reductions[0].get("dtype") != acc
     ):
         return unqualified
     return None
@@ -839,6 +852,11 @@ def cubek_candidates(
             if rows > 0:
                 load_dtype = next(memory_ops(semantic["ops"], "load"))["dtype"]
                 store_dtype = next(memory_ops(semantic["ops"], "store"))["dtype"]
+                acc_dtype = next(
+                    op["accumulator_dtype"]
+                    for op in semantic["ops"]
+                    if op["op"] == "reduction"
+                )
                 info = bridge.reduce_candidates(
                     device,
                     (rows, cols),
@@ -847,7 +865,7 @@ def cubek_candidates(
                     (1, 1),
                     1,
                     load_dtype,
-                    "float32",
+                    acc_dtype,
                     store_dtype,
                     has_epilogue=False,
                 )

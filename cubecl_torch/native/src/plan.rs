@@ -204,7 +204,7 @@ pub fn build(d: &Value) -> Result<cubecl_runtime::kernel::KernelDefinition, Erro
                 }
                 if op["op"] == "load" {
                     let ty = op["dtype"].as_str().unwrap();
-                    if !matches!(ty, "float32" | "float16" | "bfloat16")
+                    if !matches!(ty, "float32" | "float64" | "float16" | "bfloat16")
                         || width * crate::ir::elem_bytes(ty)? > 16
                     {
                         return Err("reduction vector storage width".into());

@@ -985,14 +985,19 @@ class CubeCLKernel(SIMDKernel):
     def reduction(self, dtype, src_dtype, reduction_type, value):
         if (
             reduction_type == "welford_reduce"
-            and dtype == src_dtype == torch.float32
+            and dtype == src_dtype
+            and dtype in (torch.float32, torch.float64)
             and InductorChoices.should_use_persistent_reduction(self.features, False)
         ):
             # Where Triton keeps the row in registers it computes the two-pass
             # mean and sum of squared deviations (welford_reduce_fallback),
             # clearly more accurate than Welford on short rows with an offset.
             return self.welford_two_pass(dtype, value)
-        if reduction_type in WELFORD and dtype == src_dtype == torch.float32:
+        if (
+            reduction_type in WELFORD
+            and dtype == src_dtype
+            and dtype in (torch.float32, torch.float64)
+        ):
             # (mean, m2, weight); welford_combine reduces such triples.
             values = value if reduction_type == "welford_combine" else (value,)
             _, components = self.emit_reduction(
@@ -1002,34 +1007,36 @@ class CubeCLKernel(SIMDKernel):
         if reduction_type not in ("sum", "max", "min") or dtype not in FLOATS:
             raise UnsupportedCubeCL(
                 f"unsupported reduction {reduction_type} over {dtype}: "
-                "sum/max/min of float32/16/bf16, Welford of float32 only"
+                "sum/max/min of floats, Welford of float32/float64 only"
             )
         result, _ = self.emit_reduction(dtype, src_dtype, reduction_type, (value,))
-        # A fused consumer sees the float32 result, as in Triton; a stored
+        # A fused consumer sees the compute result, as in Triton; a stored
         # result rounds at its store. Eager's rounding before reuse comes back
-        # with Triton's switch, emulate_precision_casts (multi-output-kernels
-        # group 5: the rounded bf16 row mean of a fused normalization was
-        # measurably less accurate than Triton's).
-        if dtype != torch.float32 and config.emulate_precision_casts:
+        # with Triton's switch, emulate_precision_casts (16-bit formats only;
+        # never downcast float64 to float32).
+        if dtype in (torch.float16, torch.bfloat16) and config.emulate_precision_casts:
             result = self.convert(result, dtype, semantic=dtype)
             result = self.convert(result, torch.float32, semantic=dtype)
         return result
 
     def emit_reduction(self, dtype, src_dtype, reduction_type, values, components=1):
-        """The reduction op over float32 operands, and its result components.
+        """The reduction op over compute-float operands, and its result components.
 
         A single-value reduction is its own result; a multi-value one is read
         through ``reduction_component`` ops, one per component.
         """
-        values = [self.convert(v, torch.float32, semantic=src_dtype) for v in values]
+        acc_dtype = (
+            torch.float64 if torch.float64 in (dtype, src_dtype) else torch.float32
+        )
+        values = [self.convert(v, acc_dtype, semantic=src_dtype) for v in values]
         result = self.emit(
             "reduction",
             *values,
-            dtype=torch.float32,
+            dtype=acc_dtype,
             semantic=dtype,
             reduction_type=reduction_type,
             source_dtype=str(src_dtype).removeprefix("torch."),
-            accumulator_dtype="float32",
+            accumulator_dtype=DTYPES[acc_dtype],
         )
         self.replay.append(
             {
@@ -1044,7 +1051,13 @@ class CubeCLKernel(SIMDKernel):
         if components == 1:
             return result, (result,)
         return result, tuple(
-            self.emit("reduction_component", result, dtype=torch.float32, index=k)
+            self.emit(
+                "reduction_component",
+                result,
+                dtype=acc_dtype,
+                semantic=acc_dtype,
+                index=k,
+            )
             for k in range(components)
         )
 
