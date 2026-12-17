@@ -76,16 +76,16 @@ Compile-time constant folding of transcendental operations SHALL agree with runt
 
 ### Requirement: Shared admission and replay across kernel classes
 
-All 23 transcendental operations SHALL be admitted for `float32`, `float16`, and `bfloat16` operands across pointwise, fused, reduction, RNG, and indirect kernels through shared semantic validation and replay without workload-specific special cases. Non-float and `float64` operands SHALL be rejected explicitly with a reason naming the operation and dtype.
+All 23 transcendental operations SHALL be admitted for `float64`, `float32`, `float16`, and `bfloat16` operands across pointwise, fused, reduction, RNG, and indirect kernels through shared semantic validation and replay without workload-specific special cases (`float64` executes natively per `float64-storage`). Non-float and FP8 operands SHALL be rejected explicitly with a reason naming the operation and dtype.
 
 #### Scenario: Transcendentals inside pointwise, fused, composed reduction, and indirect kernels
 
 - **WHEN** transcendental operations appear in pointwise graphs, fused reduction prologues/epilogues (e.g., `torch.tanh(x).sum(-1)`), composed multi-reduction graphs (e.g., `sigmoid` and `tanh` fused with RMSNorm/LayerNorm reductions), and indirect gather kernels (e.g., `torch.erf(x[idx])`)
 - **THEN** each compiles and executes through CubeCL via shared semantic replay without graph rejection or workload-specific code paths, and matches eager/Triton accuracy
 
-#### Scenario: Non-float or float64 operands are rejected with clear reasons
+#### Scenario: Non-float or FP8 operands are rejected with clear reasons
 
-- **WHEN** a graph or descriptor applies a transcendental operation to integer, bool, or `float64` operands
+- **WHEN** a graph or descriptor applies a transcendental operation to integer, bool, or FP8 operands
 - **THEN** admission or descriptor validation rejects it explicitly with a reason naming the operation and dtype
 
 ### Requirement: Transcendental kernel performance parity

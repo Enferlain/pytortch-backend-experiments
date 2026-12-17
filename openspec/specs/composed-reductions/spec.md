@@ -10,7 +10,7 @@ composed-reduction realizations under PyTorch's runtime contracts and Triton's a
 
 ### Requirement: Generic composed reduction offered to the ecosystem
 
-For a schema-3 kernel with 1–4 `float32`-accumulated reductions (`sum`, `max`, `min`,
+For a schema-3 kernel with 1–4 uniform `float32`- or `float64`-accumulated reductions (`sum`, `max`, `min`,
 `welford_reduce`, or `welford_combine`, matching frontend and shared descriptor validation; `mean`
 lowers to `sum / N`) across independent or dependent barrier layers, with per-element operations
 and reduction-scope or outer-only stores, the backend SHALL offer ecosystem composed-reduction
@@ -67,7 +67,7 @@ Numerical acceptance SHALL come from Triton's band against a high-precision refe
 #### Scenario: Mixed-precision casts across reduction boundary
 
 - **WHEN** a float16 or bfloat16 composed reduction casts inputs to float32 before reducing and casts consumer outputs back to low precision on store
-- **THEN** accumulation uses the recorded float32 accumulator dtype and all outputs preserve the recorded cast and storage dtypes
+- **THEN** accumulation uses the recorded uniform accumulator dtype (`float32` or `float64`) and all outputs preserve the recorded cast and storage dtypes
 
 #### Scenario: Explicit rounded division and NaN-preserving extrema across barriers
 

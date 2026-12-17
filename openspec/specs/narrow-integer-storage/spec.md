@@ -60,7 +60,7 @@ Pointwise kernels over contiguous aligned `int8`, `int16`, `int32`, and `uint8` 
 
 ### Requirement: Public int32 indexing operators and internal narrow-integer address expressions
 
-Public indexing ops (`x[idx]`, `index_select`, `F.embedding`, `gather`) SHALL admit `int32` indices preserving per-op negative-index rules (`x[idx]` wraps; `F.embedding`/`gather` trap OOB), and `uint8` advanced indexing SHALL retain PyTorch mask semantics (never misrouted as integer indices). Compiled `index_select` negative wrapping is an upstream PyTorch `torch._decomp` eager-vs-compiled discrepancy matching Triton and SHALL NOT alter backend bounds checks. Internal `indirect_indexing` SHALL widen narrow ints to `int64` before the `[0, size)` check. Direct non-atomic stores SHALL admit all storage dtypes; `atomic_add` stays `float32`.
+Public indexing ops (`x[idx]`, `index_select`, `F.embedding`, `gather`) SHALL admit `int32` indices preserving per-op negative-index rules (`x[idx]` wraps; `F.embedding`/`gather` trap OOB), and `uint8` advanced indexing SHALL retain PyTorch mask semantics (never misrouted as integer indices). Compiled `index_select` negative wrapping is an upstream PyTorch `torch._decomp` eager-vs-compiled discrepancy matching Triton and SHALL NOT alter backend bounds checks. Internal `indirect_indexing` SHALL widen narrow ints to `int64` before the `[0, size)` check. Direct non-atomic stores SHALL admit all storage dtypes; `atomic_add` admits floating-point types (`float32`, `float64`) and refuses integers.
 
 #### Scenario: Public int32 indexing preserves per-operator negative-index semantics
 

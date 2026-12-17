@@ -8,7 +8,7 @@ Defines pointwise tensor storage, exact encoded-bit identity and bitcasts, expli
 
 ### Requirement: FP8 static dtype synchronization and scoped layer policies
 
-`float8_e4m3fn` and `float8_e5m2` SHALL be declared as 1-byte signed floating-point static dtype facts synchronized identically across Python and Rust via the CPU-only static metadata check, while each layer retains independent capability policies. Conventional compute float sets (`float32`, `float16`, `bfloat16`), schema-3 reduction buffers and bodies (including nested `masked` regions), and `float32`-only `atomic_add` policies SHALL NOT be expanded by declaring FP8 static facts.
+`float8_e4m3fn` and `float8_e5m2` SHALL be declared as 1-byte signed floating-point static dtype facts synchronized identically across Python and Rust via the CPU-only static metadata check, while each layer retains independent capability policies. Conventional compute float sets (`float64`, `float32`, `float16`, `bfloat16`), schema-3 reduction buffers and bodies (including nested `masked` regions), and floating-point `atomic_add` policies (`float32`, `float64`) SHALL NOT be expanded by declaring FP8 static facts.
 
 #### Scenario: Complete-domain Python-Rust FP8 dtype parity
 
@@ -17,7 +17,7 @@ Defines pointwise tensor storage, exact encoded-bit identity and bitcasts, expli
 
 #### Scenario: Out-of-scope FP8 operations and transient reduction values are refused
 
-- **WHEN** a graph or descriptor requests FP8 arithmetic, FP8 comparisons (`eq`, `ne`, `lt`, `le`, `gt`, `ge`, `isnan`, `isinf`), FP8 reductions, direct FP8 storage or transient FP8 SSA values (such as `f32 -> fp8 -> f32`, at top level or nested inside a `masked` body) in a schema-3 reduction kernel, `atomic_add` into an FP8 buffer, mixed-dtype `where` across distinct FP8 formats or FP8/non-FP8, or a direct `float64`-scalar-to-FP8 conversion
+- **WHEN** a graph or descriptor requests FP8 arithmetic, FP8 comparisons (`eq`, `ne`, `lt`, `le`, `gt`, `ge`, `isnan`, `isinf`), FP8 reductions, direct FP8 storage or transient FP8 SSA values (such as `f32 -> fp8 -> f32`, at top level or nested inside a `masked` body) in a schema-3 reduction kernel, `atomic_add` into an FP8 buffer, mixed-dtype `where` across distinct FP8 formats or FP8/non-FP8, or a direct `float64 <-> FP8` conversion
 - **THEN** admission and descriptor validation refuse the node or descriptor with an error naming the unsupported operation, dtype, or reduction restriction rather than silently lowering or miscompiling it
 
 ### Requirement: Exact encoded-bit FP8 storage identity, selection, and bitcasts

@@ -1,10 +1,10 @@
-# Spec Delta
+# float64-storage Specification
 
 ## Purpose
 
 Defines IEEE `float64` tensor storage, native 64-bit pointwise compute and bit-level operations, `float64` reductions across native cooperative and CubeK bridge paths, `float64` `atomic_add`, runtime ABI enforcement, and dual-GPU qualification.
 
-## ADDED Requirements
+## Requirements
 
 ### Requirement: Float64 static dtype policy coherence and runtime ABI enforcement
 
@@ -45,7 +45,7 @@ Schema-3 `float64` reductions SHALL accumulate in `float64`: `CUBEK_REDUCE`/`FUS
 #### Scenario: Native and CubeK float64 reduction accuracy and zero non-float64 regression
 
 - **WHEN** `float64` `sum` (across native, `CUBEK_REDUCE`, `FUSED_REDUCE`, `COMPOSED_REDUCE`, `CUBEK_RULE`), `max`/`min`/`var`/`std`/`var_mean` and composed LayerNorm/RMSNorm/softmax (across native and `COMPOSED_REDUCE`/`CUBEK_RULE`), mixed `float32`+`float64` multi-reductions (native only; refused by `COMPOSED_REDUCE`), and the 336-case corpus manifest execute
-- **THEN** `max`/`min` and Welford weight outputs match bit for bit (`int64` bits, NaN-propagating, `-0.0 < +0.0`), `sum` and Welford `mean`/`var` are qualified against an independent higher-precision (`Fraction`/`Decimal`) oracle plus Triton's `float64` error band (including cancellation/large-offset cases proving binary64 precision), `qualified_for_runtime` stays FP32-scoped while `tuning.compare()` enforces tight `float64` `sum_guard` (`1e-11`) and exact `int64` bits, `final9`/`reference512` reject `float64`, and all 336 non-`float64` corpus cases produce zero IR/CUDA/PTX diffs
+- **THEN** `max`/`min` and Welford weight outputs match bit for bit (`int64` bits, NaN-propagating, `-0.0 < +0.0`), `sum` and Welford `mean`/`var` are qualified against an independent higher-precision (`Fraction`/`Decimal`) oracle plus Triton's `float64` error band (including cancellation/large-offset cases proving binary64 precision), `qualified_for_runtime` stays FP32-scoped while `tuning.compare()` enforces an explicitly scoped elementwise `float64` guard (`fp64-elementwise-v1`, rejecting mixed-magnitude corruption on `sum` and Welford) and exact `int64` bits, `final9`/`reference512` reject `float64`, and all 336 non-`float64` corpus cases produce zero IR/CUDA/PTX diffs
 
 ### Requirement: Dual-GPU float64 timing evidence, sanitizer verification, and inventory sync
 
