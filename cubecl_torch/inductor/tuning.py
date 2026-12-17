@@ -63,6 +63,12 @@ from cubecl_torch.runtime.validation import ALIGN_CLASS, I64_LIMIT
 # output made only of cancelling sums keeps max|baseline| near 0. Numerical
 # admissibility stays a separate, offline policy (reduction_policy, band tests).
 SUM_GUARD_VERSION = "sum-scale-v1"
+FP64_REDUCTION_GUARD_VERSION = "fp64-elementwise-v1"
+# Scoped elementwise binary64 Welford guard: preserves condition-aware
+# reassociation on ill-conditioned high-offset rows (e.g. offset/std ~ 1e11)
+# while rejecting small-output corruption hidden behind large-magnitude rows.
+FP64_WELFORD_RTOL = 1e-5
+FP64_WELFORD_ATOL = 1e-9
 # A candidate failing its comparison is excluded and the selection continues
 # with the rest; tests set CUBECL_TORCH_STRICT_CANDIDATES=1 to raise instead.
 STRICT_ENV = "CUBECL_TORCH_STRICT_CANDIDATES"
@@ -367,6 +373,42 @@ def _max_finite_diff(actual, expected, *, double=True):
     return any_finite, largest, magnitude
 
 
+def _check_f64_reduction(actual, expected, *, rtol, atol, check_finite_match, label):
+    """Per-element binary64 reduction guard so large-magnitude outputs cannot
+    mask corruption in small-magnitude outputs within the same tensor."""
+    worst_diff = 0.0
+    worst_bound = atol
+    zero = actual.new_zeros(())
+    for a, e in _iter_chunks(actual, expected):
+        finite_e = torch.isfinite(e)
+        if check_finite_match:
+            assert torch.equal(torch.isfinite(a), finite_e)
+            finite = finite_e
+        else:
+            finite = torch.isfinite(a) & finite_e
+        if not finite.any():
+            continue
+        af = torch.where(finite, a, zero)
+        ef = torch.where(finite, e, zero)
+        diff = (af - ef).abs()
+        bound = atol + rtol * ef.abs()
+        exceeded = finite & (diff > bound)
+        if exceeded.any():
+            ratio = torch.where(exceeded, diff / bound, zero)
+            idx = int(ratio.reshape(-1).argmax().item())
+            offending_diff = float(diff.reshape(-1)[idx].item())
+            offending_bound = float(bound.reshape(-1)[idx].item())
+            raise AssertionError(
+                f"float64 {label} candidate exceeded the elementwise corruption guard: "
+                f"{offending_diff:.3g} > {offending_bound:.3g}"
+            )
+        chunk_max = float(diff.max().item())
+        if chunk_max >= worst_diff:
+            worst_diff = chunk_max
+            worst_bound = float(bound.max().item())
+    return worst_diff, worst_bound
+
+
 def compare(actual, expected, semantic, plan=None):
     assert actual.dtype == expected.dtype and actual.shape == expected.shape
     dtype = actual.dtype
@@ -408,6 +450,27 @@ def compare(actual, expected, semantic, plan=None):
         return
     rtol, atol = tolerances(dtype, semantic)
     if welford_reduction(semantic):
+        if dtype == torch.float64:
+            largest, limit = _check_f64_reduction(
+                actual,
+                expected,
+                rtol=FP64_WELFORD_RTOL,
+                atol=FP64_WELFORD_ATOL,
+                check_finite_match=True,
+                label="Welford",
+            )
+            EVENTS.append(
+                {
+                    "event": "reduction_comparison",
+                    "policy": NUMERICAL_POLICY,
+                    "plan": plan.to_dict() if plan is not None else None,
+                    "finite_max_abs_difference": largest,
+                    "corruption_guard": FP64_REDUCTION_GUARD_VERSION,
+                    "sanity_limit": limit,
+                }
+            )
+            return
+        # Legacy FP32 Welford guard (preserved unchanged; not inherited by FP64).
         # Rows holding an infinity are non-finite in every plan, but whether
         # inf or NaN depends on where empty lanes meet it (as in Triton).
         # A coarse corruption guard, not an accuracy oracle: variance of rows
@@ -449,8 +512,28 @@ def compare(actual, expected, semantic, plan=None):
                 "sanity_limit": limit,
             }
         )
+    elif semantic["schema"] == 3 and dtype == torch.float64:
+        largest, guard = _check_f64_reduction(
+            actual,
+            expected,
+            rtol=rtol,
+            atol=atol,
+            check_finite_match=False,
+            label="sum",
+        )
+        EVENTS.append(
+            {
+                "event": "reduction_comparison",
+                "policy": NUMERICAL_POLICY,
+                "plan": plan.to_dict() if plan is not None else None,
+                "finite_max_abs_difference": largest,
+                "corruption_guard": FP64_REDUCTION_GUARD_VERSION,
+                "sanity_limit": guard,
+            }
+        )
     elif semantic["schema"] == 3 and dtype.is_floating_point:
-        # Integer and bool outputs stay exact below: no order changes them.
+        # Legacy FP32/FP16/BF16 reduction sum guard (preserved unchanged).
+        # Integer and bool outputs stay exact above: no order changes them.
         largest, guard = sum_guard(actual, expected, rtol, atol)
         assert largest <= guard, (
             f"sum candidate exceeded the corruption guard: {largest:.3g} > {guard:.3g}"
@@ -510,16 +593,56 @@ def sum_guard(actual, expected, rtol, atol):
     return largest, atol + rtol * magnitude
 
 
+def _f64_elementwise_worst(actual, expected, *, rtol, atol):
+    """Return ``(diff, bound)`` for the element with the largest ``diff / bound``
+    ratio across chunks (used by ``exclusion()`` so mixed-magnitude diagnostics
+    report the offending element's bound rather than a global max-scale bound)."""
+    worst_ratio = -1.0
+    worst_diff = 0.0
+    worst_bound = atol
+    zero = actual.new_zeros(())
+    for a, e in _iter_chunks(actual, expected):
+        finite = torch.isfinite(a) & torch.isfinite(e)
+        if not finite.any():
+            continue
+        af = torch.where(finite, a, zero)
+        ef = torch.where(finite, e, zero)
+        diff = (af - ef).abs()
+        bound = atol + rtol * ef.abs()
+        ratio = torch.where(finite, diff / bound, zero)
+        idx = int(ratio.reshape(-1).argmax().item())
+        r_val = float(ratio.reshape(-1)[idx].item())
+        if r_val > worst_ratio:
+            worst_ratio = r_val
+            worst_diff = float(diff.reshape(-1)[idx].item())
+            worst_bound = float(bound.reshape(-1)[idx].item())
+    return worst_diff, worst_bound
+
+
 def exclusion(actual, expected, semantic, error):
     """The selection record of a candidate that failed its comparison."""
     record = {"correctness": False, "excluded": EXCLUDED}
     if actual.dtype.is_floating_point:
         any_finite, largest, magnitude = _max_finite_diff(actual, expected, double=True)
         record["max_abs_difference"] = largest if any_finite else None
-        if semantic["schema"] == 3:
-            rtol, atol = tolerances(actual.dtype, semantic)
-            record["guard"] = atol + rtol * magnitude if any_finite else atol
-            record["guard_version"] = SUM_GUARD_VERSION
+        if semantic["schema"] == 3 and not (
+            exact_reduction(semantic) or welford_weight_output(semantic)
+        ):
+            if actual.dtype == torch.float64:
+                if welford_reduction(semantic):
+                    rtol, atol = FP64_WELFORD_RTOL, FP64_WELFORD_ATOL
+                else:
+                    rtol, atol = tolerances(actual.dtype, semantic)
+                worst_diff, worst_bound = _f64_elementwise_worst(
+                    actual, expected, rtol=rtol, atol=atol
+                )
+                record["offending_abs_difference"] = worst_diff if any_finite else None
+                record["guard"] = worst_bound if any_finite else atol
+                record["guard_version"] = FP64_REDUCTION_GUARD_VERSION
+            else:
+                rtol, atol = tolerances(actual.dtype, semantic)
+                record["guard"] = atol + rtol * magnitude if any_finite else atol
+                record["guard_version"] = SUM_GUARD_VERSION
     lines = [line for line in str(error).splitlines() if line.strip()]
     record["reason"] = lines[0] if lines else type(error).__name__
     return record

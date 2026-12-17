@@ -11,7 +11,8 @@
     "spec_revision_points_1_5": "ecdff1bb4",
     "group_1_pointwise_storage_and_abi": "d031be386",
     "group_2_native_and_cubek_reductions": "cda804564",
-    "group_3_timing_harness_clean": "01bb038d7"
+    "group_3_timing_harness_clean": "01bb038d7",
+    "group_3_timing_inventory_and_gates": "1a00aa382"
   },
   "openspec_change": "openspec/changes/float64-storage",
   "canonical_spec_target": "openspec/specs/float64-storage/spec.md",
@@ -95,24 +96,31 @@
     },
     "compute_sanitizer": {
       "status": "BLOCKED_ENV",
+      "closure_exception": "Approved external-review closure exception preserving the normative memcheck/initcheck requirement as outstanding tracked work; not counted as passed.",
+      "tracking_bead": "pytortch-backend-experiments-gii",
       "binary": "/run/current-system/sw/bin/compute-sanitizer -> /nix/store/w6malp9911srlgirr2pp1jv2rbyqf3ly-cuda13.5-cuda_sanitizer_api-13.5.25/bin/compute-sanitizer",
       "error": "E0000 descriptor_database.cc:550 Invalid file descriptor data passed to EncodedDescriptorDatabase::Add() / Check failed: GeneratedDatabase()->Add(encoded_file_descriptor, size)",
-      "note": "Installed NixOS CUDA 13.5 compute-sanitizer aborts even on `compute-sanitizer --tool memcheck --error-exitcode=1 true` before instrumenting any target API call, and the CUDA 13.4 nix store binary used during fp8-storage is no longer present in /nix/store. Memory confinement is independently exercised by leading/trailing storage canary tests on scalar/w=2 pointwise and mixed-width kernels plus runtime ABI span/alignment/alias guards, but compute-sanitizer memcheck/initcheck remains pending a working sanitizer binary."
+      "note": "Installed NixOS CUDA 13.5 compute-sanitizer aborts even on `compute-sanitizer --tool memcheck --error-exitcode=1 true` before instrumenting any target API call, and the CUDA 13.4 nix store binary used during fp8-storage is no longer present in /nix/store. Memory confinement is independently exercised by leading/trailing storage canary tests on scalar/w=2 pointwise and mixed-width kernels, runtime ABI span/alignment/alias guards, and explicit 36B/unit mixed float32+float64 Welford shared-memory execution (F02), while compute-sanitizer memcheck/initcheck remains outstanding under bead pytortch-backend-experiments-gii."
     },
     "pytest_full": {
       "command": ".venv/bin/python -m pytest -q -n 4 -rs cubecl_torch/testing",
-      "status": "PASS_WITH_ISOLATED_FLAKE_RERUN",
+      "status": "PASS_WITH_TRACKED_CONCURRENCY_FAILURE",
       "passed": 799,
       "failed": 1,
       "skipped": 16,
       "duration_seconds": 1292.79,
-      "isolated_rerun": {
+      "tracked_failure": {
+        "tracking_bead": "pytortch-backend-experiments-psp",
         "test": "cubecl_torch/testing/test_prepared_bridge.py::test_prepared_concurrent_cold_miss_same_key_free_threaded",
-        "command": ".venv/bin/python -m pytest -v cubecl_torch/testing/test_prepared_bridge.py -k test_prepared_concurrent_cold_miss_same_key_free_threaded",
+        "failure_mode": "Intermittent SIGSEGV (-11) in libtorch_python.so inside torch/_dynamo/eval_frame.py under -n 4 load (suspected upstream PyTorch 2.14.1 free-threaded involvement; root cause unestablished).",
+        "isolated_rerun_command": ".venv/bin/python -m pytest -v cubecl_torch/testing/test_prepared_bridge.py -k test_prepared_concurrent_cold_miss_same_key_free_threaded",
+        "isolated_rerun_status": "PASS",
+        "isolated_rerun_duration_seconds": 10.4
+      },
+      "external_review_followup_f01_f02": {
+        "command": ".venv/bin/python -m pytest -q -n 4 cubecl_torch/testing/test_float64_storage.py cubecl_torch/testing/test_contracts_tuning.py cubecl_torch/testing/test_wide_workgroups.py cubecl_torch/testing/test_reduction_welford.py",
         "status": "PASS",
-        "passed": 1,
-        "duration_seconds": 10.4,
-        "failure_cause_in_parallel_run": "Intermittent PyTorch 2.14.1 free-threaded libtorch_python.so SIGSEGV inside torch/_dynamo/eval_frame.py under -n 4 load (also passed earlier in the same session on unmodified production code)."
+        "notes": "Verified scoped elementwise float64 tuning.compare() policy for sum and Welford (F01: rejects mixed-magnitude [1e12, 1.0] vs [1e12, 0.0] and 0.5% Welford corruption while preserving legacy FP32 guards) and explicit mixed float32+float64 Welford 36B/unit shared-memory execution (F02: 256*36=9216B shared_tree_reduction_baseline and 16*36=576B plane_shared 512x1x1)."
       },
       "effective_non_skipped_pass_count": 800,
       "skipped_classification": [
@@ -193,6 +201,8 @@
     }
   },
   "deferred_followups": {
+    "float64_compute_sanitizer_qualification": "pytortch-backend-experiments-gii",
+    "prepared_bridge_free_threaded_sigsegv": "pytortch-backend-experiments-psp",
     "float64_cubek_reduction_perf": "pytortch-backend-experiments-4wn",
     "float64_fp8_conversions": "pytortch-backend-experiments-uaj.3",
     "float_constants_in_index_arithmetic": "pytortch-backend-experiments-4z8.8",
