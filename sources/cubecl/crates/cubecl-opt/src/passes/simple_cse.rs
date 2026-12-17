@@ -366,4 +366,100 @@ mod tests {
         assert_eq!(stored_bits, vec![0x7b, 0x7c]);
         Ok(())
     }
+
+    #[test]
+    fn sccp_declines_fp8_nan_decode_folding_including_decode_encode_chains() -> Result<()> {
+        use cubecl_ir::{
+            AddressSpace,
+            dialect::memory::StoreOp,
+            types::{Fp8Format, PointerType, scalar::Float8E4M3Type},
+        };
+
+        let mut ctx = Context::new();
+        let f32_ty = Float32Type::get(&ctx).to_handle();
+        let e4m3_ty = Float8E4M3Type::get(&ctx).to_handle();
+        let ptr_f32 = PointerType::get(&ctx, f32_ty, AddressSpace::Global(0)).to_handle();
+        let ptr_e4m3 = PointerType::get(&ctx, e4m3_ty, AddressSpace::Global(0)).to_handle();
+        let func_ty = FunctionType::get(&ctx, vec![ptr_f32, ptr_f32, ptr_e4m3, ptr_e4m3], vec![]);
+        let func = FuncOp::new(
+            &mut ctx,
+            Identifier::try_from("fp_sccp_nan_decode").unwrap(),
+            func_ty,
+        );
+        let entry = func.get_entry_block(&ctx);
+        let out_pnan_f32 = entry.deref(&ctx).get_argument(0);
+        let out_nnan_f32 = entry.deref(&ctx).get_argument(1);
+        let out_pnan_e4m3 = entry.deref(&ctx).get_argument(2);
+        let out_nnan_e4m3 = entry.deref(&ctx).get_argument(3);
+
+        let pnan_attr = FloatAttr::from_fp8_bits(&ctx, Fp8Format::E5M2, 0x7e).unwrap();
+        let nnan_attr = FloatAttr::from_fp8_bits(&ctx, Fp8Format::E5M2, 0xfe).unwrap();
+        let c_pnan = ConstantOp::new(&mut ctx, Box::new(pnan_attr));
+        let c_nnan = ConstantOp::new(&mut ctx, Box::new(nnan_attr));
+        let pnan_val = c_pnan.get_result(&ctx);
+        let nnan_val = c_nnan.get_result(&ctx);
+
+        let dec_p = FpCastOp::new(
+            &mut ctx,
+            f32_ty,
+            pnan_val,
+            FloatOverflowPolicy::DecodePreserve,
+        );
+        let dec_n = FpCastOp::new(
+            &mut ctx,
+            f32_ty,
+            nnan_val,
+            FloatOverflowPolicy::DecodePreserve,
+        );
+        let dec_p_val = dec_p.get_result(&ctx);
+        let dec_n_val = dec_n.get_result(&ctx);
+        let reenc_p = FpCastOp::new(
+            &mut ctx,
+            e4m3_ty,
+            dec_p_val,
+            FloatOverflowPolicy::SaturateFinite,
+        );
+        let reenc_n = FpCastOp::new(
+            &mut ctx,
+            e4m3_ty,
+            dec_n_val,
+            FloatOverflowPolicy::SaturateFinite,
+        );
+        let reenc_p_val = reenc_p.get_result(&ctx);
+        let reenc_n_val = reenc_n.get_result(&ctx);
+
+        let st1 = StoreOp::new(&mut ctx, out_pnan_f32, dec_p_val);
+        let st2 = StoreOp::new(&mut ctx, out_nnan_f32, dec_n_val);
+        let st3 = StoreOp::new(&mut ctx, out_pnan_e4m3, reenc_p_val);
+        let st4 = StoreOp::new(&mut ctx, out_nnan_e4m3, reenc_n_val);
+        let ret = ReturnOp::new(&mut ctx);
+        for op in [
+            c_pnan.get_operation(),
+            c_nnan.get_operation(),
+            dec_p.get_operation(),
+            dec_n.get_operation(),
+            reenc_p.get_operation(),
+            reenc_n.get_operation(),
+            st1.get_operation(),
+            st2.get_operation(),
+            st3.get_operation(),
+            st4.get_operation(),
+            ret.get_operation(),
+        ] {
+            op.insert_at_back(entry, &ctx);
+        }
+
+        let mut analyses = AnalysisManager::default();
+        SCCPPass.run(func.get_operation(), &mut ctx, &mut analyses)?;
+
+        // None of the NaN decodes or decode-encode chains may fold to an f32 NaN constant
+        // (which C++ `format_const` would emit as sign-erasing `(0.0f/0.0f)`).
+        let remaining_fp_casts = entry
+            .deref(&ctx)
+            .iter(&ctx)
+            .filter(|op| op.is_op::<FpCastOp>(&ctx))
+            .count();
+        assert_eq!(remaining_fp_casts, 4);
+        Ok(())
+    }
 }

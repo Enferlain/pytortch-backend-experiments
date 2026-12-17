@@ -24,8 +24,12 @@ pub enum FloatOverflowPolicy {
     SaturateFinite,
     /// Finite overflow and `±inf` produce `±inf`.
     OverflowToInf,
-    /// Decode from an FP8 format to a non-FP8 target where no FP8 overflow policy applies:
-    /// decoded `±inf` is preserved as `±inf` (never clamped).
+    /// Decode from an FP8 format to a non-FP8 target where no FP8 encoding overflow policy
+    /// applies: the FP8 input is first decoded to an `f32` intermediate preserving `±inf` (never
+    /// clamping decoded infinities). For `f32` destinations that value is returned directly; for
+    /// other non-FP8 destinations (`f16`, `bf16`, integers, `bool`), the `f32 -> dst` step
+    /// delegates to ordinary [`crate::dialect::general::CastOp`] semantics (framework-specific
+    /// exceptional float-to-integer/bool policies remain separate in the frontend).
     DecodePreserve,
 }
 

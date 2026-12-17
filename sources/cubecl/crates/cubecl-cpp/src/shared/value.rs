@@ -189,4 +189,107 @@ mod tests {
         );
         assert_eq!(metal_constant(0.5, FloatKind::F16), "0.5;\n");
     }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn fp8_nan_decode_and_decode_encode_chains_avoid_sign_erasing_nan_literal() {
+        use crate::{shared::CppCompiler, target::Cuda};
+        use cubecl_core::{
+            Compiler,
+            compute::KernelBuilder,
+            ir::{
+                AddressType, Builtin,
+                dialect::{
+                    branch::ReturnOp,
+                    general::{FpCastOp, ReadBuiltinOp},
+                    memory::{IndexOp, StoreOp},
+                },
+                settings::{Dim3, ExecutionMode, KernelSettings},
+                types::{
+                    FloatOverflowPolicy, Fp8Format,
+                    scalar::{Float8E4M3Type, Float32Type, IndexType},
+                },
+            },
+        };
+        use pliron::op::Op;
+
+        let mut b = KernelBuilder::new(KernelSettings::new(
+            Dim3::new_1d(32),
+            ExecutionMode::Unchecked,
+            AddressType::U32,
+        ));
+        let f32_ty = Float32Type::get(b.ctx()).to_handle();
+        let e4m3_ty = Float8E4M3Type::get(b.ctx()).to_handle();
+        let idx_ty = IndexType::get(b.ctx()).to_handle();
+        let out_pnan_f32 = b.buffer(f32_ty);
+        let out_nnan_f32 = b.buffer(f32_ty);
+        let out_pnan_e4m3 = b.buffer(e4m3_ty);
+        let out_nnan_e4m3 = b.buffer(e4m3_ty);
+
+        let tid =
+            b.register_with_result(&ReadBuiltinOp::new(b.ctx_mut(), idx_ty, Builtin::UnitPosX));
+        let pnan_attr = FloatAttr::from_fp8_bits(b.ctx(), Fp8Format::E5M2, 0x7e).unwrap();
+        let nnan_attr = FloatAttr::from_fp8_bits(b.ctx(), Fp8Format::E5M2, 0xfe).unwrap();
+        let c_pnan = b.register_with_result(&ConstantOp::new(b.ctx_mut(), Box::new(pnan_attr)));
+        let c_nnan = b.register_with_result(&ConstantOp::new(b.ctx_mut(), Box::new(nnan_attr)));
+
+        let dec_p = b.register_with_result(&FpCastOp::new(
+            b.ctx_mut(),
+            f32_ty,
+            c_pnan,
+            FloatOverflowPolicy::DecodePreserve,
+        ));
+        let dec_n = b.register_with_result(&FpCastOp::new(
+            b.ctx_mut(),
+            f32_ty,
+            c_nnan,
+            FloatOverflowPolicy::DecodePreserve,
+        ));
+        let reenc_p = b.register_with_result(&FpCastOp::new(
+            b.ctx_mut(),
+            e4m3_ty,
+            dec_p,
+            FloatOverflowPolicy::SaturateFinite,
+        ));
+        let reenc_n = b.register_with_result(&FpCastOp::new(
+            b.ctx_mut(),
+            e4m3_ty,
+            dec_n,
+            FloatOverflowPolicy::SaturateFinite,
+        ));
+
+        let p0 = b.register_with_result(&IndexOp::new(b.ctx_mut(), out_pnan_f32, tid, None));
+        let p1 = b.register_with_result(&IndexOp::new(b.ctx_mut(), out_nnan_f32, tid, None));
+        let p2 = b.register_with_result(&IndexOp::new(b.ctx_mut(), out_pnan_e4m3, tid, None));
+        let p3 = b.register_with_result(&IndexOp::new(b.ctx_mut(), out_nnan_e4m3, tid, None));
+        b.register(&StoreOp::new(b.ctx_mut(), p0, dec_p));
+        b.register(&StoreOp::new(b.ctx_mut(), p1, dec_n));
+        b.register(&StoreOp::new(b.ctx_mut(), p2, reenc_p));
+        b.register(&StoreOp::new(b.ctx_mut(), p3, reenc_n));
+        b.register(&ReturnOp::new(b.ctx_mut()));
+
+        let def = b.build();
+        let entry_func = def.body.state().entry_func;
+        // Run SCCPPass explicitly before CppCompiler to confirm NaN decodes do not fold into
+        // sign-erasing `(0.0f/0.0f)` literals even when constant propagation runs before lowering.
+        {
+            let mut analyses = pliron::pass::AnalysisManager::default();
+            pliron::pass::Pass::run(
+                &mut cubecl_opt::passes::sccp::SCCPPass,
+                entry_func.get_operation(),
+                def.body.ctx_mut(),
+                &mut analyses,
+            )
+            .expect("SCCPPass should succeed");
+        }
+
+        let compiled = CppCompiler::<Cuda>::default()
+            .compile(def, &Default::default())
+            .expect("CUDA compilation should succeed");
+        assert!(
+            !compiled.source.contains("(0.0f/0.0f)"),
+            "FP8 NaN decode / decode-encode chain must not emit sign-erasing (0.0f/0.0f):\n{}",
+            compiled.source
+        );
+    }
 }

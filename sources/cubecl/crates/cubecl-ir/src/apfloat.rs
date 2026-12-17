@@ -94,7 +94,11 @@ macro_rules! apfloat_type {
                 state: &pliron::printable::State,
                 f: &mut fmt::Formatter<'_>,
             ) -> fmt::Result {
+                use rustc_apfloat::Float as _;
                 let val = val.to_ieee::<$sem>();
+                if val.is_nan() && val.is_negative() {
+                    return write!(f, "-NaN");
+                }
                 let val = &val as &dyn pliron::utils::apfloat::DynFloat;
                 pliron::printable::Printable::fmt(val, ctx, state, f)
             }
