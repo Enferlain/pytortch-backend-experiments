@@ -198,7 +198,16 @@
       "e4m3fn_bitcast_u8 (1.045x)",
       "e5m2_bitcast_u8 (1.043x)",
       "f16_to_e4m3fn (1.035x)"
-    ]
+    ],
+    "inconclusive_high_variance_consistent_disadvantages_rtx3080": [
+      "e5m2_clone (median 1.022x, all 3 CubeCL rounds 13.66-13.89 us > all 3 Triton rounds 13.12-13.46 us; slower=false due to spread)"
+    ],
+    "inconclusive_high_variance_consistent_disadvantages_rtx3090": [
+      "e5m2_dequant_f32 (median 1.206x, all 3 CubeCL rounds 27.79-38.54 us > all 3 Triton rounds 26.90-27.40 us; slower=false due to spread)",
+      "e4m3fn_where (median 1.178x, all 3 CubeCL rounds 23.71-28.63 us > all 3 Inductor rounds 20.71-20.96 us; slower=false due to spread; bool mask forces scalar_pointwise w=1)"
+    ],
+    "input_domain_note": "Conversion cases use verified common-semantics finite inputs (including E5M2 midpoints -7.5 and 240.0 where untimed exact-bit checks confirm agreement across eager CUDA, CubeCL, and Triton).",
+    "provenance_note": "Initial dual-GPU captures ran on a dirty worktree immediately prior to committing 16a2ded32; fp8_timing.py now records benchmark_script_sha256 and future official captures should run from a clean committed worktree."
   },
   "deferred_followups": {
     "native_sm89_fp8_conversion": "pytortch-backend-experiments-uaj.3",

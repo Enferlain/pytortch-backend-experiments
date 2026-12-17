@@ -267,15 +267,17 @@ pub(crate) fn validate_ops(
                 || integer(t).is_some()
                 || scalar_value && t == "float64"
         };
-        if !value(ty) || !value(op["semantic_dtype"].as_str().unwrap_or("")) {
+        let sem_ty = op["semantic_dtype"]
+            .as_str()
+            .ok_or("semantic dtype missing")?;
+        if !value(ty) || !value(sem_ty) {
             return Err("unsupported Stage2 value dtype".into());
         }
+        if (fp8_format(ty).is_some() || fp8_format(sem_ty).is_some()) && ty != sem_ty {
+            return Err("FP8 operations require dtype == semantic_dtype".into());
+        }
         elem(ty)?;
-        elem(
-            op["semantic_dtype"]
-                .as_str()
-                .ok_or("semantic dtype missing")?,
-        )?;
+        elem(sem_ty)?;
         let args = op["args"].as_array().ok_or("operand list")?;
         let types: Vec<_> = args
             .iter()
@@ -1339,6 +1341,21 @@ mod tests {
                 constant_op("x", "float8_e4m3fn", json!(1.5)),
                 {"id": "a", "op": "add", "args": ["x", "x"], "dtype": "float8_e4m3fn",
                  "semantic_dtype": "float8_e4m3fn"},
+            ]),
+            // FP8 dtype != semantic_dtype rejected across all ops (F01).
+            json!([
+                constant_op("x", "float32", json!(1.5)),
+                {"id": "a", "op": "add", "args": ["x", "x"], "dtype": "float32",
+                 "semantic_dtype": "float8_e4m3fn"},
+            ]),
+            json!([
+                {"id": "x", "op": "constant", "args": [], "value": 1.5,
+                 "dtype": "float8_e5m2", "semantic_dtype": "float32"},
+            ]),
+            json!([
+                constant_op("x", "float32", json!(1.5)),
+                {"id": "a", "op": "cast", "args": ["x"], "dtype": "float8_e4m3fn",
+                 "semantic_dtype": "float8_e5m2", "overflow": "saturate_finite"},
             ]),
         ] {
             assert!(check(bad.clone()).is_err(), "expected rejection: {bad}");

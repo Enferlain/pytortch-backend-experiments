@@ -7,7 +7,7 @@ Separates two distinct benchmark categories (Decision 4 / F08):
    CUDA/PTX and comparing against 1-byte Inductor+Triton storage baselines.
 2. ``conversion``: ``fp8 -> f32`` dequant, ``f32 -> fp8`` quant, ``f16 -> fp8``
    quant, and fused ``f32 -> fp8 -> f32`` for ``e4m3fn`` and ``e5m2`` on
-   common-semantics finite non-tie inputs (framed as evidence-gathering and
+   verified common-semantics inputs (framed as evidence-gathering and
    material-regression tracking without requiring parity against numerically
    incompatible Triton conversions or ATen ``e4m3fn`` fallbacks on ``sm_86``).
 
@@ -24,6 +24,7 @@ untimed exact-bit correctness checks, and effective algorithmic bandwidth::
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import subprocess
@@ -54,8 +55,10 @@ CASE_META = {
 }
 
 
-def _non_tie_finite_values(torch, dtype):
-    """4M finite non-tie values where eager CUDA, CubeCL, and Triton agree bit-for-bit."""
+def _verified_common_semantics_values(torch, dtype):
+    """4M finite inputs where untimed exact-bit correctness confirms eager CUDA,
+    CubeCL, and Triton agree bit-for-bit (note: values such as -7.5 and 240.0
+    are E5M2 midpoints where all three implementations agree)."""
     base = torch.tensor(
         [
             -240.0,
@@ -128,14 +131,14 @@ def graphs(torch):
 
     def make_quant(src_dt, fp8_dt):
         def _build():
-            x = _non_tie_finite_values(torch, src_dt)
+            x = _verified_common_semantics_values(torch, src_dt)
             return lambda t: t.to(fp8_dt), (x,)
 
         return _build
 
     def make_fused(fp8_dt):
         def _build():
-            x = _non_tie_finite_values(torch, torch.float32)
+            x = _verified_common_semantics_values(torch, torch.float32)
             return lambda t: t.to(fp8_dt).to(torch.float32), (x,)
 
         return _build
@@ -250,6 +253,9 @@ def _provenance(backend, gpu, torch, device):
         "compute_capability": [props.major, props.minor],
         **_driver_info(DEVICES[gpu]),
         "git": _git_info(),
+        "benchmark_script_sha256": hashlib.sha256(
+            Path(__file__).read_bytes()
+        ).hexdigest(),
         "calls": CALLS,
         "elements": N,
     }

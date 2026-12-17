@@ -206,6 +206,48 @@ BITS = {
     torch.bfloat16: torch.int16,
 }
 _FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
+_FP8_DTYPE_NAMES = frozenset({"float8_e4m3fn", "float8_e5m2"})
+_EXACT_FP8_STORAGE_OR_CONVERSION_OPS = frozenset(
+    {
+        "load",
+        "store",
+        "cast",
+        "bitcast",
+        "where",
+        "masked",
+        "constant",
+        "index",
+        "scalar_value",
+    }
+)
+
+
+def _iter_semantic_ops(ops):
+    for op in ops:
+        yield op
+        body = op.get("body")
+        if body:
+            yield from _iter_semantic_ops(body)
+
+
+def _exact_fp8_storage_or_conversion_output(semantic):
+    """True when an output-projected schema-4 graph touches FP8 and performs
+    only exact storage/conversion operations (no subsequent approximate
+    floating-point arithmetic), so FP32/FP16/BF16 decoded outputs must be
+    compared bit-exactly rather than with loose floating-point tolerances."""
+    if not isinstance(semantic, dict) or semantic.get("schema") != 4:
+        return False
+    ops = list(_iter_semantic_ops(semantic.get("ops", ())))
+    if not ops:
+        return False
+    mentions_fp8 = any(
+        op.get("dtype") in _FP8_DTYPE_NAMES
+        or op.get("semantic_dtype") in _FP8_DTYPE_NAMES
+        for op in ops
+    )
+    if not mentions_fp8:
+        return False
+    return all(op.get("op") in _EXACT_FP8_STORAGE_OR_CONVERSION_OPS for op in ops)
 
 
 def references(node):
@@ -268,8 +310,10 @@ def output_semantic(semantic, buffer):
 _COMPARE_CHUNK_ELEMS = 4 * 1024 * 1024
 
 
-def _iter_chunks(actual, expected, max_elems=_COMPARE_CHUNK_ELEMS):
+def _iter_chunks(actual, expected, max_elems=None):
     """Yield matching zero-copy views with at most ``max_elems`` elements each."""
+    if max_elems is None:
+        max_elems = _COMPARE_CHUNK_ELEMS
     numel = actual.numel()
     if numel == 0:
         return
@@ -334,6 +378,17 @@ def compare(actual, expected, semantic, plan=None):
             a_u8 = (a if a.is_contiguous() else a.contiguous()).view(torch.uint8)
             e_u8 = (e if e.is_contiguous() else e.contiguous()).view(torch.uint8)
             assert torch.equal(a_u8, e_u8)
+        return
+    if _exact_fp8_storage_or_conversion_output(semantic) and dtype in BITS:
+        # Exact storage/conversion FP8 decode outputs (e.g. fp8 -> f32/f16/bf16,
+        # f32 -> fp8 -> f32) must match bit-for-bit across physical candidates
+        # so dropped subnormals (e.g. E5M2 2^-16 in FP16) and NaN sign flips
+        # cannot hide behind floating-point tolerances.
+        bits_dt = BITS[dtype]
+        for a, e in _iter_chunks(actual, expected):
+            a_c = a if a.is_contiguous() else a.contiguous()
+            e_c = e if e.is_contiguous() else e.contiguous()
+            assert torch.equal(a_c.view(bits_dt), e_c.view(bits_dt))
         return
     if exact_reduction(semantic) or welford_weight_output(semantic):
         # Max/min and Welford weights (element counts) are order-independent:

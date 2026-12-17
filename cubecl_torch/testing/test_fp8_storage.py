@@ -292,7 +292,9 @@ def _fp8_to_f32_descriptor(dtype_name: str) -> dict:
     }
 
 
-def _mixed_width_cast_descriptor(src_name: str, dst_name: str, overflow: str) -> dict:
+def _mixed_width_cast_descriptor(
+    src_name: str, dst_name: str, overflow: str = "saturate_finite"
+) -> dict:
     """Dynamic schema-4 descriptor casting ``src_name -> dst_name``."""
     n = rules.scalar(0)
     cast_op = {
@@ -381,10 +383,12 @@ def test_tuning_compare_and_exclusion_on_fp8_tensors(dtype_name, torch_dtype):
         with pytest.raises(AssertionError):
             tuning.compare(bad.view(16, 16).t(), grid, semantic)
 
-    # Multi-chunk path (monkeypatched chunk limit) catches mismatch in a later chunk.
+    # Multi-chunk path (monkeypatched chunk limit) actually splits into multiple chunks
+    # and catches a mismatch in a later chunk (F03).
     orig_chunk = tuning._COMPARE_CHUNK_ELEMS
     try:
         tuning._COMPARE_CHUNK_ELEMS = 64
+        assert len(list(tuning._iter_chunks(all_codes, other_same))) == 4
         tuning.compare(all_codes, other_same, semantic)
         late_u8 = torch.arange(256, dtype=torch.uint8)
         late_u8[200] ^= 0x01
@@ -392,6 +396,51 @@ def test_tuning_compare_and_exclusion_on_fp8_tensors(dtype_name, torch_dtype):
             tuning.compare(late_u8.view(torch_dtype), all_codes, semantic)
     finally:
         tuning._COMPARE_CHUNK_ELEMS = orig_chunk
+
+    # F02: Exact comparison for FP8-decoding output graphs (fp8 -> f16/bf16/f32) catches
+    # dropped subnormals and NaN sign flips while preserving normal tolerances when
+    # subsequent approximate floating-point arithmetic is present.
+    decode_f16_sem = _mixed_width_cast_descriptor(dtype_name, "float16")
+    subnormal_f16 = torch.tensor([2.0**-16, 1.0], dtype=torch.float16)
+    dropped_subnormal_f16 = torch.tensor([0.0, 1.0], dtype=torch.float16)
+    tuning.compare(subnormal_f16, subnormal_f16.clone(), decode_f16_sem)
+    with pytest.raises(AssertionError):
+        tuning.compare(dropped_subnormal_f16, subnormal_f16, decode_f16_sem)
+
+    decode_f32_sem = _mixed_width_cast_descriptor(dtype_name, "float32")
+    pnan_f32 = torch.tensor([0x7FC0_0000], dtype=torch.int32).view(torch.float32)
+    nnan_f32 = torch.tensor([-0x40_0000], dtype=torch.int32).view(torch.float32)
+    tuning.compare(pnan_f32, pnan_f32.clone(), decode_f32_sem)
+    with pytest.raises(AssertionError):
+        tuning.compare(nnan_f32, pnan_f32, decode_f32_sem)
+
+    # Subsequent approximate arithmetic (add) keeps normal float tolerances.
+    decode_then_add_sem = {
+        **decode_f32_sem,
+        "ops": [
+            *decode_f32_sem["ops"][:-1],
+            {
+                "id": "z",
+                "op": "add",
+                "args": ["y", "y"],
+                "dtype": "float32",
+                "semantic_dtype": "float32",
+            },
+            {
+                "op": "store",
+                "args": ["z"],
+                "buffer": 1,
+                "index": {"op": "linear"},
+                "dtype": "float32",
+                "semantic_dtype": "float32",
+            },
+        ],
+    }
+    approx_a = torch.tensor([1.0, 2.0], dtype=torch.float32)
+    approx_b = torch.tensor([1.0 + 1e-7, 2.0], dtype=torch.float32)
+    tuning.compare(approx_a, approx_b, decode_then_add_sem)
+    with pytest.raises(AssertionError):
+        tuning.compare(approx_a, torch.tensor([1.1, 2.0]), decode_then_add_sem)
 
     # Mismatched dtype or shape fails compare().
     other_fp8 = (
@@ -1731,3 +1780,405 @@ print(json.dumps({"ok": True, "multi_cand_count": len(multi_cand_entries)}))
                 assert "float(" not in cuda_s and "(float)" not in cuda_s, (
                     f"pure FP8 {label} kernel must not widen to float:\n{cuda_s}"
                 )
+
+
+# ---------------------------------------------------------------------------
+# Groups 2-4 External Review Follow-ups (F01, F04, F05)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_fp8_mismatched_dtype_and_semantic_dtype_descriptors_rejected(tmp_path):
+    """F01: Shared semantic::validate_ops rejects dtype != semantic_dtype whenever either is FP8."""
+    dev = _rtx3080_or_default_device()
+    cache = ArtifactCache(tmp_path)
+    plan = PhysicalCandidate("scalar_pointwise_baseline").to_dict()
+    n = rules.scalar(0)
+    base_buf_f32 = {
+        "dtype": "float32",
+        "offset": rules.constant(0),
+        "size": [n],
+        "stride": [rules.constant(1)],
+    }
+    base_buf_fp8 = {
+        "dtype": "float8_e4m3fn",
+        "offset": rules.constant(0),
+        "size": [n],
+        "stride": [rules.constant(1)],
+    }
+
+    bad_descriptors = [
+        # f32 arithmetic declaring semantic_dtype=float8_e4m3fn
+        {
+            "schema": 4,
+            "index_dtype": "int64",
+            "effects": {"rng": None, "mutation": False},
+            "numel": n,
+            "scalars": [{"id": 0, "dtype": "int64", "positive": True}],
+            "buffers": [
+                {"access": "read", **base_buf_f32},
+                {"access": "write", **base_buf_f32},
+            ],
+            "ops": [
+                {
+                    "id": "x",
+                    "op": "load",
+                    "args": [],
+                    "buffer": 0,
+                    "index": {"op": "linear"},
+                    "dtype": "float32",
+                    "semantic_dtype": "float32",
+                },
+                {
+                    "id": "y",
+                    "op": "add",
+                    "args": ["x", "x"],
+                    "dtype": "float32",
+                    "semantic_dtype": "float8_e4m3fn",
+                },
+                {
+                    "op": "store",
+                    "args": ["y"],
+                    "buffer": 1,
+                    "index": {"op": "linear"},
+                    "dtype": "float32",
+                    "semantic_dtype": "float32",
+                },
+            ],
+        },
+        # FP8 load declaring semantic_dtype=float32
+        {
+            "schema": 4,
+            "index_dtype": "int64",
+            "effects": {"rng": None, "mutation": False},
+            "numel": n,
+            "scalars": [{"id": 0, "dtype": "int64", "positive": True}],
+            "buffers": [
+                {"access": "read", **base_buf_fp8},
+                {"access": "write", **base_buf_fp8},
+            ],
+            "ops": [
+                {
+                    "id": "x",
+                    "op": "load",
+                    "args": [],
+                    "buffer": 0,
+                    "index": {"op": "linear"},
+                    "dtype": "float8_e4m3fn",
+                    "semantic_dtype": "float32",
+                },
+                {
+                    "op": "store",
+                    "args": ["x"],
+                    "buffer": 1,
+                    "index": {"op": "linear"},
+                    "dtype": "float8_e4m3fn",
+                    "semantic_dtype": "float8_e4m3fn",
+                },
+            ],
+        },
+        # Cross-FP8 mismatch between dtype and semantic_dtype on cast
+        {
+            "schema": 4,
+            "index_dtype": "int64",
+            "effects": {"rng": None, "mutation": False},
+            "numel": n,
+            "scalars": [{"id": 0, "dtype": "int64", "positive": True}],
+            "buffers": [
+                {"access": "read", **base_buf_f32},
+                {"access": "write", **base_buf_fp8},
+            ],
+            "ops": [
+                {
+                    "id": "x",
+                    "op": "load",
+                    "args": [],
+                    "buffer": 0,
+                    "index": {"op": "linear"},
+                    "dtype": "float32",
+                    "semantic_dtype": "float32",
+                },
+                {
+                    "id": "y",
+                    "op": "cast",
+                    "args": ["x"],
+                    "dtype": "float8_e4m3fn",
+                    "semantic_dtype": "float8_e5m2",
+                    "overflow": "saturate_finite",
+                },
+                {
+                    "op": "store",
+                    "args": ["y"],
+                    "buffer": 1,
+                    "index": {"op": "linear"},
+                    "dtype": "float8_e4m3fn",
+                    "semantic_dtype": "float8_e4m3fn",
+                },
+            ],
+        },
+    ]
+    expected_errors = [
+        "dtype == semantic_dtype",
+        "memory access/type mismatch",
+        "dtype == semantic_dtype",
+    ]
+    for desc, err_pat in zip(bad_descriptors, expected_errors, strict=True):
+        with pytest.raises(RuntimeError, match=err_pat):
+            compile_descriptor(desc, plan, device=dev, cache=cache)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_fp8_exhaustive_domains_across_forced_physical_plans(tmp_path):
+    """F04: Qualify forced scalar/vector plans over exhaustive/boundary FP8 domains with storage canaries."""
+    dev = _rtx3080_or_default_device()
+    cache = ArtifactCache(tmp_path)
+    plans_f32 = [
+        PhysicalCandidate("scalar_pointwise_baseline").to_dict(),
+        PhysicalCandidate("vector_pointwise", vector_width=2).to_dict(),
+        PhysicalCandidate("vector_pointwise", vector_width=4).to_dict(),
+    ]
+    plans_narrow = [
+        *plans_f32,
+        PhysicalCandidate("vector_pointwise", vector_width=8).to_dict(),
+    ]
+    pad = 16
+
+    def _u32_to_i32_tensor(vals: list[int]) -> torch.Tensor:
+        return torch.tensor(
+            [v - (1 << 32) if v >= (1 << 31) else v for v in vals],
+            dtype=torch.int32,
+        )
+
+    def _run_with_canaries(desc, plan, inp, out_dtype):
+        n = inp.numel()
+        if out_dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+            backing = torch.full((n + 2 * pad,), 0xA5, device=dev, dtype=torch.uint8)
+            out_view = backing[pad : pad + n].view(out_dtype)
+            canary_val = 0xA5
+        elif out_dtype == torch.float32:
+            backing = torch.full(
+                (n + 2 * pad,), 0x5A5A_5A5A, device=dev, dtype=torch.int32
+            )
+            out_view = backing[pad : pad + n].view(torch.float32)
+            canary_val = 0x5A5A_5A5A
+        else:
+            backing = torch.full((n + 2 * pad,), 0x5A5A, device=dev, dtype=torch.int16)
+            out_view = backing[pad : pad + n].view(out_dtype)
+            canary_val = 0x5A5A
+        compiled = compile_descriptor(desc, plan, device=dev, cache=cache)
+        LoadedKernel(compiled.artifact, device=dev)((n,), inp, out_view)
+        torch.cuda.synchronize(dev)
+        assert (backing[:pad] == canary_val).all(), f"leading canary corrupted ({plan})"
+        assert (backing[pad + n :] == canary_val).all(), (
+            f"trailing canary corrupted ({plan})"
+        )
+        return out_view
+
+    # 1. All 256 raw FP8 codes decoded to f32 (w=1,2,4) and f16/bf16 (w=1,2,4,8).
+    raw_256 = torch.arange(256, device=dev, dtype=torch.uint8)
+    for fmt_name, fp8_dt in FP8_DTYPES:
+        fmt_key = "e4m3fn" if fmt_name == "float8_e4m3fn" else "e5m2"
+        src = raw_256.view(fp8_dt)
+        want_f32_i32 = _u32_to_i32_tensor(
+            [fp8_probe.decode_fp8_to_f32_bits_ref(c, fmt_key) for c in range(256)]
+        )
+        for dst_name, dst_dt, plans in (
+            ("float32", torch.float32, plans_f32),
+            ("float16", torch.float16, plans_narrow),
+            ("bfloat16", torch.bfloat16, plans_narrow),
+        ):
+            desc = _mixed_width_cast_descriptor(fmt_name, dst_name)
+            w1_out = None
+            for p in plans:
+                got = _run_with_canaries(desc, p, src, dst_dt)
+                if dst_dt == torch.float32:
+                    assert torch.equal(got.view(torch.int32).cpu(), want_f32_i32), (
+                        f"{fmt_name}->f32 mismatch on {p}"
+                    )
+                else:
+                    if w1_out is None:
+                        w1_out = got.view(torch.int16).cpu().clone()
+                        # Check finite/inf exactness against f32 reference narrowed to dst_dt.
+                        ref = want_f32_i32.view(torch.float32).to(dst_dt)
+                        fin = ~torch.isnan(ref)
+                        assert torch.equal(torch.isnan(got.cpu()), torch.isnan(ref))
+                        assert torch.equal(
+                            got.cpu().view(torch.int16)[fin],
+                            ref.view(torch.int16)[fin],
+                        )
+                    else:
+                        assert torch.equal(got.view(torch.int16).cpu(), w1_out), (
+                            f"{fmt_name}->{dst_name} scalar vs {p} mismatch"
+                        )
+
+    # 2. Full f32 rounding-boundary + exceptional suite across w=1,2,4 for e4m3fn and both e5m2 policies.
+    for dst_name, dst_dt, fmt_key, policy in (
+        ("float8_e4m3fn", torch.float8_e4m3fn, "e4m3fn", "saturate_finite"),
+        ("float8_e5m2", torch.float8_e5m2, "e5m2", "overflow_to_inf"),
+        ("float8_e5m2", torch.float8_e5m2, "e5m2", "saturate_finite"),
+    ):
+        f32_u32 = [int(case["u32"]) for case in fp8_probe.generate_f32_cases(fmt_key)]
+        rem = (-len(f32_u32)) % 4
+        if rem:
+            f32_u32.extend([0] * rem)
+        f32_in = _u32_to_i32_tensor(f32_u32).to(dev).view(torch.float32)
+        want_u8 = torch.tensor(
+            [
+                fp8_probe.encode_f32_bits_ref(
+                    b,
+                    fmt_key,
+                    overflow=policy,
+                    preserve_nan_sign=True,
+                    nan_code=fp8_probe.CUBECL_FP8_NAN_CODE[fmt_key],
+                )
+                for b in f32_u32
+            ],
+            dtype=torch.uint8,
+        )
+        desc = _mixed_width_cast_descriptor("float32", dst_name, overflow=policy)
+        for p in plans_f32:
+            got = _run_with_canaries(desc, p, f32_in, dst_dt)
+            assert torch.equal(got.view(torch.uint8).cpu(), want_u8), (
+                f"f32->{dst_name} ({policy}) mismatch on {p}"
+            )
+
+    # 3. Exhaustive 65,536 BF16 codes encoded to e4m3fn and e5m2 across w=1,2,4,8.
+    bf16_all = (
+        torch.arange(65536, device=dev, dtype=torch.int32)
+        .to(torch.uint16)
+        .view(torch.bfloat16)
+    )
+    for dst_name, dst_dt, fmt_key, policy in (
+        ("float8_e4m3fn", torch.float8_e4m3fn, "e4m3fn", "saturate_finite"),
+        ("float8_e5m2", torch.float8_e5m2, "e5m2", "overflow_to_inf"),
+    ):
+        want_bf16 = torch.tensor(
+            [
+                fp8_probe.encode_bf16_bits_ref(
+                    c,
+                    fmt_key,
+                    overflow=policy,
+                    preserve_nan_sign=True,
+                    nan_code=fp8_probe.CUBECL_FP8_NAN_CODE[fmt_key],
+                )
+                for c in range(65536)
+            ],
+            dtype=torch.uint8,
+        )
+        desc = _mixed_width_cast_descriptor("bfloat16", dst_name, overflow=policy)
+        for p in plans_narrow:
+            got = _run_with_canaries(desc, p, bf16_all, dst_dt)
+            assert torch.equal(got.view(torch.uint8).cpu(), want_bf16), (
+                f"bf16->{dst_name} ({policy}) mismatch on {p}"
+            )
+
+    # 4. All 256 cross-FP8 conversions across w=1,2,4,8 with storage canaries.
+    for src_name, src_dt, dst_name, dst_dt, policy in (
+        (
+            "float8_e4m3fn",
+            torch.float8_e4m3fn,
+            "float8_e5m2",
+            torch.float8_e5m2,
+            "overflow_to_inf",
+        ),
+        (
+            "float8_e4m3fn",
+            torch.float8_e4m3fn,
+            "float8_e5m2",
+            torch.float8_e5m2,
+            "saturate_finite",
+        ),
+        (
+            "float8_e5m2",
+            torch.float8_e5m2,
+            "float8_e4m3fn",
+            torch.float8_e4m3fn,
+            "saturate_finite",
+        ),
+    ):
+        src_key = "e4m3fn" if src_name == "float8_e4m3fn" else "e5m2"
+        dst_key = "e4m3fn" if dst_name == "float8_e4m3fn" else "e5m2"
+        want_cross = torch.tensor(
+            [
+                fp8_probe.encode_f32_bits_ref(
+                    fp8_probe.decode_fp8_to_f32_bits_ref(c, src_key),
+                    dst_key,
+                    overflow=policy,
+                    preserve_nan_sign=True,
+                    nan_code=fp8_probe.CUBECL_FP8_NAN_CODE[dst_key],
+                )
+                for c in range(256)
+            ],
+            dtype=torch.uint8,
+        )
+        src_t = raw_256.view(src_dt)
+        desc = _mixed_width_cast_descriptor(src_name, dst_name, overflow=policy)
+        for p in plans_narrow:
+            got = _run_with_canaries(desc, p, src_t, dst_dt)
+            assert torch.equal(got.view(torch.uint8).cpu(), want_cross), (
+                f"{src_name}->{dst_name} ({policy}) mismatch on {p}"
+            )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_fp8_scalar_midpoint_literals_distinguish_single_rounding_from_eager_double_rounding(
+    tmp_path,
+):
+    """F05: Qualify double-rounding-sensitive FP64 scalar literals in torch.full_like and F.pad.
+
+    Explicitly distinguishes:
+    - Exact mathematical single rounding from binary64 (implemented by CubeCL's
+      round-to-odd `f64 -> f32 -> fp8` constant materializer in `ir.rs`).
+    - Pinned PyTorch eager CUDA's `c10::Scalar::to<Float8_*>()` materialization,
+      which double-rounds through `float` on these midpoints.
+    """
+    code = (
+        """
+import json
+from fractions import Fraction
+import torch
+import torch.nn.functional as F
+import cubecl_torch.inductor as ci
+from cubecl_torch.testing import fp8_probe
+
+ci.install()
+"""
+        + _SUBPROCESS_DEVICE_HELPER
+        + """
+cases = [
+    # Strictly above E4M3 midpoint 1.0625 (between 1.0=0x38 and 1.125=0x39):
+    # single rounding -> 0x39 (1.125); f32 double-rounding -> 1.0625 -> ties to even 0x38 (1.0).
+    (torch.float8_e4m3fn, "e4m3fn", "saturate_finite", 1.0625 + 2.0**-26, 0x39, 0x38),
+    (torch.float8_e4m3fn, "e4m3fn", "saturate_finite", 1.0625 - 2.0**-26, 0x38, 0x38),
+    # Strictly above E5M2 midpoint 1.125 (between 1.0=0x3c and 1.25=0x3d):
+    # single rounding -> 0x3d (1.25); f32 double-rounding -> 1.125 -> ties to even 0x3c (1.0).
+    (torch.float8_e5m2, "e5m2", "overflow_to_inf", 1.125 + 2.0**-26, 0x3D, 0x3C),
+    (torch.float8_e5m2, "e5m2", "overflow_to_inf", 1.125 - 2.0**-26, 0x3C, 0x3C),
+]
+for fp8_dt, fmt_key, policy, val, want_single, want_eager_double in cases:
+    exact_ref = fp8_probe.encode_exact_to_fp8(
+        0, "finite", Fraction(val), fmt_key, overflow=policy
+    )
+    assert exact_ref == want_single
+    x = torch.zeros(8, device=DEV, dtype=fp8_dt)
+
+    # Verify pinned eager CUDA's double-rounding scalar materialization contract.
+    eager_full = torch.full_like(x, val).view(torch.uint8)[0].item()
+    eager_pad = F.pad(x, (1, 1), value=val).view(torch.uint8)[0].item()
+    assert eager_full == want_eager_double
+    assert eager_pad == want_eager_double
+
+    # Verify CubeCL compiles and materializes exact single-rounded FP8 bits.
+    got_full, launches_full = compile_and_run(lambda t, v=val: torch.full_like(t, v), x)
+    assert launches_full >= 1
+    assert (got_full.view(torch.uint8) == want_single).all()
+
+    got_pad, launches_pad = compile_and_run(lambda t, v=val: F.pad(t, (1, 1), value=v), x)
+    assert launches_pad >= 1
+    assert got_pad.view(torch.uint8)[0].item() == want_single
+    assert got_pad.view(torch.uint8)[-1].item() == want_single
+print(json.dumps({"ok": True}))
+"""
+    )
+    out = run_python(code, tmp_path)
+    assert out["ok"] is True

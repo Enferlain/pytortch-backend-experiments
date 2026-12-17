@@ -7,7 +7,8 @@
   - Dual-GPU timing is an **evidence-gathering and material-regression-tracking obligation**, not a blind parity gate against numerically incompatible Triton `3.8.0` `e5m2` conversions (124 midpoint-tie bugs + NaN→`-0.0` on `sm_86`) or Inductor's ATen `e4m3fn` fallback.
   - **Pure storage kernels** (`clone`, `where`, `bitcast`) are separated from **numerical conversion kernels**, verified by automated PTX inspection (`_verify_zero_fp_conversion_artifact`) to emit **zero** `.f64` and **zero** floating-point/FP8 `cvt.*` instructions (while `test_fp8_storage.py` also verifies zero `__nv_cvt_*` calls in CUDA C++ source), and compared directly against 1-byte Inductor/Triton storage baselines.
   - **Effective algorithmic bandwidth** (`algorithmic_bytes_per_elem * N / device_us`) is reported strictly as algorithmic throughput, not measured DRAM counter bandwidth.
-  - **Honest regression classification:** Every case where the benchmark's paired overlap criterion sets `slower=true` is explicitly classified below as an observed minor regression rather than relabeled as noise.
+  - **Honest regression & variance classification (F06):** Every case where the benchmark's paired overlap criterion sets `slower=true` is explicitly classified below as an observed minor regression, and cases where `slower=false` due to high round spread despite every CubeCL round exceeding every Triton round (`min(cubecl) > max(triton)`) are explicitly classified as **inconclusive / high-variance consistent disadvantages** rather than passes.
+  - **Provenance note (F08):** The initial dual-GPU captures in [`fp8-storage.json`](fp8-storage.json) were collected on a dirty worktree immediately prior to committing `16a2ded32`; `fp8_timing.py` now also records `benchmark_script_sha256`, and future official captures should be collected from a clean committed worktree.
 
 ## Environment Provenance
 
@@ -18,7 +19,7 @@
 | Driver | `621.14` | `621.14` |
 | Primary GPU | NVIDIA GeForce RTX 3080 (`sm_86`, `cuda:1`, headless) | NVIDIA GeForce RTX 3080 (`sm_86`, `cuda:1`, headless) |
 | Confirmation GPU | NVIDIA GeForce RTX 3090 (`sm_86`, `cuda:0`, display active) | NVIDIA GeForce RTX 3090 (`sm_86`, `cuda:0`, display active) |
-| Untimed exact-bit correctness | **14/14 PASS** (all 4M elements match eager CUDA bit-for-bit on common-semantics non-tie inputs) | **14/14 PASS** |
+| Untimed exact-bit correctness | **14/14 PASS** (all 4M elements match eager CUDA bit-for-bit on verified common-semantics inputs) | **14/14 PASS** |
 | Pure-storage zero-conversion PTX audit | **6/6 PASS** (`has_f64=False`, `has_fp_cvt=False` on all 6 pure-storage kernels) | N/A |
 
 ## 1. Pure 4M-Element FP8 Storage Kernels
@@ -45,7 +46,9 @@
 | `e4m3fn_bitcast_u8` | 9.54 | 9.13 | 1.045× | `true` | 879.3 | `vector_pointwise(w=8, wg=128)` | `triton_poi_fused_clone_view_0` |
 | `e5m2_bitcast_u8` | 9.49 | 9.10 | 1.043× | `true` | 883.9 | `vector_pointwise(w=8, wg=128)` | `triton_poi_fused_clone_view_0` |
 
-## 2. Numerical FP8 Conversion Kernels (Common-Semantics Finite Non-Tie Inputs)
+## 2. Numerical FP8 Conversion Kernels (Verified Common-Semantics Inputs)
+
+> Note (F07): The 16-value conversion input table includes `-7.5` and `240.0`, which are E5M2 midpoints; untimed exact-bit correctness checks confirm bit-for-bit agreement across eager CUDA, CubeCL, and Triton on all 14 cases.
 
 ### RTX 3080 (Primary, headless)
 
@@ -79,7 +82,9 @@
    - `f32_to_e4m3fn` (`0.992×` on 3080, `1.000×` on 3090) and `f32_to_e5m2` (`1.001×` on 3080, `1.007×` on 3090) achieve **~660 GB/s** (3080) and **~800 GB/s** (3090) effective algorithmic bandwidth using our portable `LowerMinifloatCastPass` software codec (`FpCastOp`) with zero `.f64` instructions and 100% exact RTNE semantics.
    - `fused_f32_e4m3fn_f32` achieves a **1.27× speedup (~21% lower latency)** over Inductor on both GPUs (`0.788×` on 3080, `0.790×` on 3090) because CubeCL fuses encode+decode into a single kernel while Inductor splits ATen `e4m3fn` encode and Triton decode into 2 kernels.
 2. **Observed minor regressions (`slower=true`):**
-   - **Pure-storage `where` (`e4m3fn_where` `1.111×`, `e5m2_where` `1.094×` on 3080):** CubeCL's `bool` mask buffer is currently excluded from `POINTWISE_VECTOR_DTYPES`, forcing `scalar_pointwise(w=1)` on both `where` kernels (the exact same structural cause noted for narrow-integer `bool`-masked kernels).
-   - **Pure-storage `clone`/`bitcast` (`e4m3fn_clone` `1.142×` vs hardware `Memcpy DtoD` on 3080, `1.043×–1.055×` on 3090; `e4m3fn_bitcast_u8` `1.020×` on 3080):** CubeCL caps 1-byte pointwise vectorization at catalog width `8` (8 B/lane) rather than `16` (16 B/lane); `e5m2_clone` (`1.022×`, `slower=false`) and `e5m2_bitcast_u8` (`0.788×` faster) match or beat Triton on 3080.
+   - **Pure-storage `where` (`e4m3fn_where` `1.111×`, `e5m2_where` `1.094×` on 3080):** CubeCL's `bool` mask buffer is currently excluded from `POINTWISE_VECTOR_DTYPES`, forcing `scalar_pointwise(w=1)` on both `where` kernels (the exact same structural cause noted for narrow-integer `bool`-masked kernels; shared mask/vector-width optimization is tracked separately from Change B).
+   - **Pure-storage `clone`/`bitcast` (`e4m3fn_clone` `1.142×` vs hardware `Memcpy DtoD` on 3080, `1.043×–1.055×` on 3090; `e4m3fn_bitcast_u8` `1.020×` on 3080):** CubeCL caps 1-byte pointwise vectorization at catalog width `8` (8 B/lane) rather than `16` (16 B/lane); `e5m2_bitcast_u8` (`0.788×` faster) beats Triton on 3080.
    - **Conversion minor gaps (`e4m3fn_dequant_f32` `1.058×`, `e5m2_dequant_f32` `1.013×`, `f32_to_e5m2` `1.001×`, `f16_to_e4m3fn` `1.050×`, `f16_to_e5m2` `1.049×` on 3080; `f16_to_e4m3fn` `1.035×` and `f16_to_e5m2` `1.052×` on 3090):** Small 0.1–5.8% gaps, likely tied to `first_use` picking `w=2`/`w=4` vs `w=4`/`w=8` (candidate selection noise) and 8-byte vs 16-byte vector loads; kept as working hypotheses pending hardware counter profiling if wider optimization is pursued.
-   - **RTX 3090 display-GPU round spikes:** `e5m2_dequant_f32` (`min 27.79 µs` vs `26.90 µs`, `1.033×`) and `fused_f32_e5m2_f32` (`min 42.23 µs` vs `42.33 µs`, `0.998×`) had single-round desktop display preemption spikes on `cuda:0` (leaving `slower=false` due to overlapping round ranges); headless RTX 3080 (`cuda:1`) shows tight round repeatability (`< 0.6 µs` spread).
+3. **Inconclusive / high-variance consistent disadvantages (`slower=false` due to spread, but `min(cubecl) > max(triton)`):**
+   - **RTX 3080:** `e5m2_clone` (`13.66–13.89 µs` vs Triton `13.12–13.46 µs`, median `1.022×`).
+   - **RTX 3090:** `e5m2_dequant_f32` (`27.79–38.54 µs` vs Triton `26.90–27.40 µs`, median `1.206×`) and `e4m3fn_where` (`23.71–28.63 µs` vs Inductor `20.71–20.96 µs`, median `1.178×`). Every CubeCL capture was slower than every Triton/Inductor capture, masked by the spread heuristic. Desktop display preemption on `cuda:0` is a working hypothesis for the single-round spikes (as also seen in `fused_f32_e5m2_f32`, `42.23–282.17 µs` vs `42.33–48.07 µs`), not a confirmed root cause; headless RTX 3080 (`cuda:1`) shows tight round repeatability (`< 0.6 µs` spread, where `e5m2_dequant_f32` is `1.013×` and `e4m3fn_where` is `1.111×`).
