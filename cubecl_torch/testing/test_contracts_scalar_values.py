@@ -132,13 +132,17 @@ def bad_descriptors():
     positive["scalars"][1]["positive"] = True
     int_cast = add_scalar()
     int_cast["ops"][2]["dtype"] = int_cast["ops"][2]["semantic_dtype"] = "int64"
-    # A masked region must not carry the float64 value past its cast.
+    # float64 <-> fp8 remains fail-closed even for float64 runtime scalars.
+    fp8_cast = add_scalar()
+    fp8_cast["ops"][2]["dtype"] = fp8_cast["ops"][2]["semantic_dtype"] = "float8_e4m3fn"
+    fp8_cast["ops"][2]["overflow"] = "saturate_finite"
+    # A masked region must not declare float32 while returning an uncast float64 body value.
     masked = add_scalar()
     masked["ops"][1:2] = [
         op("i", "index", dtype="int64", index=LINEAR),
         op("five", "constant", dtype="int64", value=5),
         op("m", "lt", ["i", "five"], dtype="bool"),
-        op("s", "masked", ["m"], dtype="float64", result="v", other=0.0,
+        op("s", "masked", ["m"], dtype="float32", result="v", other=0.0,
            body=[op("v", "scalar_value", dtype="float64", slot=1)]),
     ]  # fmt: skip
     return {
@@ -146,8 +150,9 @@ def bad_descriptors():
         "int_slot": (int_slot, "float64 scalar slot"),
         "direct_math": (direct_math, "explicit float32"),
         "positive": (positive, "scalar schema"),
-        "int_cast": (int_cast, "floating compute"),
-        "masked": (masked, "mask result dtype float64"),
+        "int_cast": (int_cast, "requires explicit"),
+        "fp8_cast": (fp8_cast, "float64 <-> fp8"),
+        "masked": (masked, "mask result type"),
     }
 
 

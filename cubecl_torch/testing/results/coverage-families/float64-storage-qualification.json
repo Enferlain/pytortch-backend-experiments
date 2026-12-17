@@ -1,0 +1,201 @@
+{
+  "schema_version": 1,
+  "change": "float64-storage",
+  "bead": "pytortch-backend-experiments-4x9.11.3",
+  "parent_bead": "pytortch-backend-experiments-4x9.11",
+  "recorded_at": "2026-12-17",
+  "branch": "scoreboard-and-consolidation-plan",
+  "status": "pending_external_review",
+  "commits": {
+    "proposal_base": "95713ff13",
+    "spec_revision_points_1_5": "ecdff1bb4",
+    "group_1_pointwise_storage_and_abi": "d031be386",
+    "group_2_native_and_cubek_reductions": "cda804564",
+    "group_3_timing_harness_clean": "01bb038d7"
+  },
+  "openspec_change": "openspec/changes/float64-storage",
+  "canonical_spec_target": "openspec/specs/float64-storage/spec.md",
+  "environment": {
+    "cubecl_upstream": "831ada82cdb14650934fccc1e68db8edf2fe51e3",
+    "cubecl_tree": "1e58744b8d34f0c60f323dd247c3a5456f8da2e5",
+    "cubek_upstream": "c43230fd4c5c403abba0780217c51d25dfe1d21c",
+    "cubek_tree": "aa5bc646cda5453993eab420effaeff6da8e3759",
+    "python_version": "3.14.5",
+    "cubecl_gil_enabled": false,
+    "triton_gil_enabled_startup": false,
+    "triton_gil_enabled_after_compile": true,
+    "torch_version": "2.14.1+cu130",
+    "cuda_version": "13.0",
+    "triton_version": "3.8.0",
+    "driver_version": "621.14",
+    "gpus": {
+      "primary": {
+        "name": "NVIDIA GeForce RTX 3080",
+        "cuda_index": 1,
+        "uuid": "GPU-510ddc27-95ac-c62f-d49b-242cc5183c72",
+        "sm": [8, 6],
+        "display_active": false
+      },
+      "confirmation": {
+        "name": "NVIDIA GeForce RTX 3090",
+        "cuda_index": 0,
+        "uuid": "GPU-4cec666b-991c-fe31-e63f-6455bc828119",
+        "sm": [8, 6],
+        "display_active": true
+      }
+    }
+  },
+  "gates": {
+    "rust_native_tests": {
+      "command": "cargo test --release --manifest-path cubecl_torch/native/Cargo.toml --locked",
+      "status": "PASS",
+      "passed": 40,
+      "failed": 0,
+      "breakdown": {
+        "unit_tests": 27,
+        "fp_rewrites": 13
+      }
+    },
+    "rust_bridge_tests": {
+      "command": "cargo test --release --manifest-path cubecl_torch/native/bridge/Cargo.toml --locked --lib (with CUDA_PATH/LD_LIBRARY_PATH from runtime.toolkit)",
+      "status": "PASS",
+      "passed": 18,
+      "failed": 0
+    },
+    "rust_fmt": {
+      "command": "cargo fmt --manifest-path cubecl_torch/native/Cargo.toml --check && cargo fmt --manifest-path cubecl_torch/native/bridge/Cargo.toml --check",
+      "status": "PASS"
+    },
+    "rust_clippy": {
+      "command": "cargo clippy --release --manifest-path cubecl_torch/native/Cargo.toml --locked --all-targets -- -D warnings && cargo clippy --release --manifest-path cubecl_torch/native/bridge/Cargo.toml --locked --all-targets -- -D warnings",
+      "status": "PASS"
+    },
+    "python_ruff": {
+      "command": "ruff format --check cubecl_torch && ruff check cubecl_torch",
+      "status": "PASS",
+      "files_checked": 176
+    },
+    "openspec_validate_change": {
+      "command": "openspec validate float64-storage --strict",
+      "status": "PASS",
+      "warnings": 0
+    },
+    "openspec_validate_specs": {
+      "command": "openspec validate --specs",
+      "status": "PASS",
+      "passed": 20,
+      "failed": 0
+    },
+    "manifest_check": {
+      "command": ".venv/bin/python -m cubecl_torch.testing.manifest_check check",
+      "status": "PASS",
+      "corpus_cases": 336,
+      "ir_cuda_ptx_diffs": 0,
+      "duration_seconds": 650.0
+    },
+    "compute_sanitizer": {
+      "status": "BLOCKED_ENV",
+      "binary": "/run/current-system/sw/bin/compute-sanitizer -> /nix/store/w6malp9911srlgirr2pp1jv2rbyqf3ly-cuda13.5-cuda_sanitizer_api-13.5.25/bin/compute-sanitizer",
+      "error": "E0000 descriptor_database.cc:550 Invalid file descriptor data passed to EncodedDescriptorDatabase::Add() / Check failed: GeneratedDatabase()->Add(encoded_file_descriptor, size)",
+      "note": "Installed NixOS CUDA 13.5 compute-sanitizer aborts even on `compute-sanitizer --tool memcheck --error-exitcode=1 true` before instrumenting any target API call, and the CUDA 13.4 nix store binary used during fp8-storage is no longer present in /nix/store. Memory confinement is independently exercised by leading/trailing storage canary tests on scalar/w=2 pointwise and mixed-width kernels plus runtime ABI span/alignment/alias guards, but compute-sanitizer memcheck/initcheck remains pending a working sanitizer binary."
+    },
+    "pytest_full": {
+      "command": ".venv/bin/python -m pytest -q -n 4 -rs cubecl_torch/testing",
+      "status": "PASS_WITH_ISOLATED_FLAKE_RERUN",
+      "passed": 799,
+      "failed": 1,
+      "skipped": 16,
+      "duration_seconds": 1292.79,
+      "isolated_rerun": {
+        "test": "cubecl_torch/testing/test_prepared_bridge.py::test_prepared_concurrent_cold_miss_same_key_free_threaded",
+        "command": ".venv/bin/python -m pytest -v cubecl_torch/testing/test_prepared_bridge.py -k test_prepared_concurrent_cold_miss_same_key_free_threaded",
+        "status": "PASS",
+        "passed": 1,
+        "duration_seconds": 10.4,
+        "failure_cause_in_parallel_run": "Intermittent PyTorch 2.14.1 free-threaded libtorch_python.so SIGSEGV inside torch/_dynamo/eval_frame.py under -n 4 load (also passed earlier in the same session on unmodified production code)."
+      },
+      "effective_non_skipped_pass_count": 800,
+      "skipped_classification": [
+        {
+          "category": "structural_abi_na",
+          "count": 1,
+          "location": "cubecl_torch/testing/test_contracts_runtime.py:206",
+          "reason": "float32 vector8 exceeds the 16-byte transaction"
+        },
+        {
+          "category": "opt_in_gpu_traps",
+          "count": 5,
+          "location": "cubecl_torch/testing/test_contracts_effects.py:443",
+          "env": "CUBECL_TORCH_GPU_TRAPS=1",
+          "reason": "faults GPU on purpose (RequireOp trap)"
+        },
+        {
+          "category": "opt_in_slow_llvm",
+          "count": 1,
+          "location": "cubecl_torch/testing/test_contracts_fp.py:310",
+          "env": "CUBECL_TORCH_SLOW=1",
+          "reason": "builds cubecl-llvm"
+        },
+        {
+          "category": "opt_in_gpu_traps",
+          "count": 3,
+          "location": "cubecl_torch/testing/test_narrow_integer_storage.py:1456",
+          "env": "CUBECL_TORCH_GPU_TRAPS=1",
+          "reason": "internal narrow-int OOB device traps"
+        },
+        {
+          "category": "opt_in_gpu_traps",
+          "count": 6,
+          "location": "cubecl_torch/testing/test_narrow_integer_storage.py:1508",
+          "env": "CUBECL_TORCH_GPU_TRAPS=1",
+          "reason": "public indexing OOB device traps"
+        }
+      ]
+    }
+  },
+  "timing_evidence": {
+    "raw_json": "cubecl_torch/testing/results/coverage-families/float64-storage.json",
+    "report_md": "cubecl_torch/testing/results/coverage-families/float64-storage.md",
+    "capture_commit": "01bb038d7f3d83912f523f392cc20a1ad50fde34",
+    "capture_worktree_dirty": false,
+    "benchmark_script_sha256": "e302bb99dca4c0019803199f7a37d4d0c3031c3b9ef7131873ba4c9fd2e9060d",
+    "cases": 13,
+    "rounds_per_gpu": 3,
+    "pointwise_rtx3080_ratio_range": [0.9851, 1.0077],
+    "observed_minor_regressions_pointwise_rtx3080": [
+      "f64_add (1.0048x, 673.4 GB/s)",
+      "f64_to_f32 (1.0053x, 651.5 GB/s)",
+      "f32_to_f64 (1.0077x, 651.1 GB/s)",
+      "f64_bitcast_i64 (1.0035x, 659.1 GB/s)"
+    ],
+    "inconclusive_consistent_disadvantage_rtx3080": [
+      "f64_where (1.0023x, all 3 CubeCL rounds 78.07-78.19 us > all 3 Triton rounds 77.55-78.01 us; slower=false due to spread)"
+    ],
+    "observed_minor_regressions_pointwise_rtx3090": [
+      "f32_to_f64 (1.0372x, 772.7 GB/s)"
+    ],
+    "material_reduction_gaps_tracked_in_4wn": {
+      "bead": "pytortch-backend-experiments-4wn",
+      "rtx3080": {
+        "f64_sum": 1.3543,
+        "f64_amax": 1.8447,
+        "f64_var_mean": 1.2259,
+        "f64_layer_norm": 1.1073,
+        "f64_softmax": 1.1594
+      },
+      "rtx3090": {
+        "f64_sum": 1.2307,
+        "f64_amax": 1.9185,
+        "f64_var_mean": 1.1308,
+        "f64_layer_norm": 0.9875,
+        "f64_softmax": 1.1084
+      }
+    }
+  },
+  "deferred_followups": {
+    "float64_cubek_reduction_perf": "pytortch-backend-experiments-4wn",
+    "float64_fp8_conversions": "pytortch-backend-experiments-uaj.3",
+    "float_constants_in_index_arithmetic": "pytortch-backend-experiments-4z8.8",
+    "complex_storage": "pytortch-backend-experiments-uaj.9"
+  }
+}

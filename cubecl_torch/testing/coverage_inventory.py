@@ -185,22 +185,22 @@ OPS = {
     "load": (
         "core",
         "implemented",
-        "float32/16/bf16, float8_e4m3fn/e5m2 (pointwise/indirect/RNG only), bool, int8/16/32/64, uint8 storage; 0-d CPU float64 inputs as scalar values",
+        "float64/32/16/bf16, float8_e4m3fn/e5m2 (pointwise/indirect/RNG only), bool, int8/16/32/64, uint8 storage; 0-d CPU float64 inputs as scalar values",
     ),
     "store": (
         "core",
         "implemented",
-        "plain stores of float32/16/bf16, float8_e4m3fn/e5m2 (pointwise/indirect/RNG only), bool, int8/16/32/64, uint8; atomic_add float32 only (nondeterministic); no other store modes",
+        "plain stores of float64/32/16/bf16, float8_e4m3fn/e5m2 (pointwise/indirect/RNG only), bool, int8/16/32/64, uint8; atomic_add float32 and float64 (nondeterministic); no other store modes",
     ),
     "masked": (
         "core",
         "implemented",
-        "bool mask, scalar-literal fill (float, sign-preserving fp8, bool or integer, range-checked) only; not around reductions or stores",
+        "bool mask, scalar-literal fill (float64/32/16/bf16, sign-preserving fp8, bool or integer, range-checked) only; not around reductions or stores",
     ),
     "where": (
         "core",
         "implemented",
-        "bool predicate; float, integer or bool operands promoted as torch.promote_types (floats computed in float32), plus same-dtype float8_e4m3fn/e5m2 select in pointwise kernels",
+        "bool predicate; float (float64 native, float32/16/bf16 computed in float32), integer or bool operands promoted as torch.promote_types, plus same-dtype float8_e4m3fn/e5m2 select in pointwise kernels",
     ),
     "index_expr": (
         "core",
@@ -215,7 +215,7 @@ OPS = {
     "to_dtype": (
         "core",
         "implemented",
-        "between float32/16/bf16, float8_e4m3fn/e5m2 (portable software RTNE via FpCastOp: e4m3fn saturate_finite, e5m2 overflow_to_inf; pointwise only), bool and int8/16/32/64/uint8: float to integer truncates and wraps as eager (through int32, uint8 through int64; NaN and out-of-range included, where Triton saturates), narrowing wraps, to bool is != 0; float64 scalar values to float32/16/bf16 only (rejected for fp8)",
+        "between float64/32/16/bf16, float8_e4m3fn/e5m2 (portable software RTNE via FpCastOp: e4m3fn saturate_finite, e5m2 overflow_to_inf; pointwise only; float64 <-> fp8 refused), bool and int8/16/32/64/uint8: float to integer truncates and wraps as eager (through int32, uint8 through int64; NaN and out-of-range included, where Triton saturates), narrowing wraps, to bool is != 0",
     ),
     "identity": (
         "core",
@@ -268,18 +268,19 @@ OPS = {
     "to_dtype_bitcast": (
         "int",
         "implemented",
-        "same-size non-bool reinterpretation (including 1-byte float8_e4m3fn/e5m2 <-> uint8/int8/other fp8 directly without conversion); float16/bfloat16 values rounded to the source dtype first, as Triton",
+        "same-size non-bool reinterpretation (including 8-byte float64 <-> int64 and 1-byte float8_e4m3fn/e5m2 <-> uint8/int8/other fp8 directly without conversion); float16/bfloat16 values rounded to the source dtype first, as Triton",
     ),
     # reductions and kernel classes
     "reduction": (
         "reduce",
         "implemented",
         (
-            "sum, max, min: float32/16/bf16 inputs (plus direct non-indirect int8/16/32/64 "
-            "and uint8 buffers cast to float32 across native scalar and CubeK fused/composed "
-            "paths; native vectorized reduction loads stay float32/16/bf16), float32 "
-            "accumulation; Welford: float32; one reduction dimension, at most 4 per kernel; "
-            "integer combiners refused (4x9.18)"
+            "sum, max, min, Welford: float64/32/16/bf16 inputs (plus direct non-indirect "
+            "int8/16/32/64 and uint8 buffers cast to float32/float64 across native scalar "
+            "and CubeK fused/composed paths; native vectorized reduction loads cover "
+            "float64 w<=2 and float32/16/bf16), float32 and float64 accumulation "
+            "(uniform accumulator in COMPOSED_REDUCE; mixed f32+f64 native); one reduction "
+            "dimension, at most 4 per kernel; integer combiners refused (4x9.18)"
         ),
     ),
     "scan": ("scan", "missing", ""),
@@ -290,131 +291,131 @@ OPS = {
     "add": (
         "basic",
         "implemented",
-        "float32/float16/bfloat16 values computed in float32; no float64; may contract with a product (FMA) unless precision emulation; integers (int8/16/32/64, uint8) at their own width, wrapping modulo 2**width; not bool",
+        "float64 native and float32/float16/bfloat16 values computed in float32; may contract with a product (FMA) unless precision emulation; integers (int8/16/32/64, uint8) at their own width, wrapping modulo 2**width; not bool",
     ),
     "sub": (
         "basic",
         "implemented",
-        "float32/float16/bfloat16 values computed in float32; no float64; may contract with a product (FMA) unless precision emulation; integers (int8/16/32/64, uint8) at their own width, wrapping modulo 2**width; not bool",
+        "float64 native and float32/float16/bfloat16 values computed in float32; may contract with a product (FMA) unless precision emulation; integers (int8/16/32/64, uint8) at their own width, wrapping modulo 2**width; not bool",
     ),
     "mul": (
         "basic",
         "implemented",
-        "float32/float16/bfloat16 values computed in float32; no float64; may contract with an add (FMA) unless precision emulation; integers (int8/16/32/64, uint8) at their own width, wrapping modulo 2**width; not bool",
+        "float64 native and float32/float16/bfloat16 values computed in float32; may contract with an add (FMA) unless precision emulation; integers (int8/16/32/64, uint8) at their own width, wrapping modulo 2**width; not bool",
     ),
     "truediv": (
         "basic",
         "implemented",
-        "float32/float16/bfloat16 values computed in float32; no float64; div.full (up to 2 ulp) as Triton; correctly rounded under eager_numerics.division_rounding",
+        "float64 native (IEEE double division) and float32/float16/bfloat16 computed in float32 (div.full up to 2 ulp as Triton; correctly rounded under eager_numerics.division_rounding)",
     ),
     "neg": (
         "basic",
         "implemented",
-        "float32/float16/bfloat16 values computed in float32; no float64; per the numerical policy; integers (int8/16/32/64, uint8) at their own width, wrapping modulo 2**width; not bool",
+        "float64 native and float32/float16/bfloat16 computed in float32 per the numerical policy; integers (int8/16/32/64, uint8) at their own width, wrapping modulo 2**width; not bool",
     ),
     "reciprocal": (
         "basic",
         "implemented",
-        "float32/float16/bfloat16 values computed in float32; no float64; div.full (up to 2 ulp) as Triton; correctly rounded under eager_numerics.division_rounding",
+        "float64 native (1.0 / x in double) and float32/float16/bfloat16 computed in float32 (div.full up to 2 ulp as Triton; correctly rounded under eager_numerics.division_rounding)",
     ),
     "sqrt": (
         "basic",
         "implemented",
-        "float32/float16/bfloat16 values computed in float32; no float64; matched Triton bit for bit in the 4z8.17 probe",
+        "float64 native (CUDA sqrt) and float32/float16/bfloat16 computed in float32; matched Triton bit for bit in the 4z8.17 probe",
     ),
     "rsqrt": (
         "basic",
         "implemented",
-        "float32/float16/bfloat16 values computed in float32; no float64; per the numerical policy",
+        "float64 native (CUDA rsqrt) and float32/float16/bfloat16 computed in float32 per the numerical policy",
     ),
     "exp": (
         "basic",
         "implemented",
-        "float32/float16/bfloat16 values computed in float32; no float64; matched Triton bit for bit in the 4z8.17 probe",
+        "float64 native (CUDA exp) and float32/float16/bfloat16 computed in float32; matched Triton bit for bit in the 4z8.17 probe",
     ),
     "sin": (
         "basic",
         "implemented",
-        "float32/float16/bfloat16 values computed in float32; no float64; matched Triton bit for bit in the 4z8.17 probe",
+        "float64 native (CUDA sin) and float32/float16/bfloat16 computed in float32; matched Triton bit for bit in the 4z8.17 probe",
     ),
     "cos": (
         "basic",
         "implemented",
-        "float32/float16/bfloat16 values computed in float32; no float64; matched Triton bit for bit in the 4z8.17 probe",
+        "float64 native (CUDA cos) and float32/float16/bfloat16 computed in float32; matched Triton bit for bit in the 4z8.17 probe",
     ),
     "abs": (
         "basic",
         "implemented",
-        "float32/float16/bfloat16 values computed in float32: sign bit cleared (abs.f32; NaN stays NaN, payload open); integers (int8/16/32/64) wrap at the minimum as eager, uint8 unchanged; not bool",
+        "float64 native and float32/float16/bfloat16 computed in float32: sign bit cleared (NaN stays NaN, payload open); integers (int8/16/32/64) wrap at the minimum as eager, uint8 unchanged; not bool",
     ),
     "square": (
         "basic",
         "implemented",
-        "x * x as Triton (contracts with a following add like any multiply); float32/float16/bfloat16 computed in float32, integers wrapping modulo 2**width; not bool",
+        "x * x as Triton (contracts with a following add like any multiply); float64 native, float32/float16/bfloat16 computed in float32, integers wrapping modulo 2**width; not bool",
     ),
     "relu": (
         "basic",
         "implemented",
-        "maximum(x, 0) with the zero in x's dtype, as Triton: NaN propagates (payload open), -0.0 gives +0.0 (eager gives -0.0); float32/16/bf16 and integers; not bool",
+        "maximum(x, 0) with the zero in x's dtype, as Triton: NaN propagates (payload open), -0.0 gives +0.0 (eager gives -0.0); float64/32/16/bf16 and integers; not bool",
     ),
     "fma": (
         "basic",
         "implemented",
-        "float32/float16/bfloat16 values computed in float32, rounded once (CUDA fma) whatever the contraction setting; constant folding rounds once too; not integers",
+        "float64 native and float32/float16/bfloat16 computed in float32, rounded once (CUDA fma) whatever the contraction setting; constant folding rounds once too; not integers",
     ),
     "div_rn": (
         "basic",
         "implemented",
-        "float32/float16/bfloat16 values computed in float32: IEEE division (__fdiv_rn) under every division policy; not integers",
+        "float64 native and float32/float16/bfloat16 computed in float32: IEEE division (__ddiv_rn / __fdiv_rn) under every division policy; not integers",
     ),
     "mul_rn": (
         "basic",
         "implemented",
-        "float32/float16/bfloat16 values computed in float32: a product rounded on its own (__fmul_rn), never contracted into an add, subnormals kept as eager (Triton flushes them); not integers",
+        "float64 native and float32/float16/bfloat16 computed in float32: a product rounded on its own (__dmul_rn / __fmul_rn), never contracted into an add, subnormals kept as eager (Triton flushes float32 ones); not integers",
     ),
     "pow": (
         "transcendental",
         "implemented",
-        "float32/float16/bfloat16 values computed in float32 (CUDA powf); no float64 or integer ops.pow; IEEE special values and subnormal bases match eager CUDA (where Triton's FTZ corrupts subnormals)",
+        "float64 native (CUDA pow) and float32/float16/bfloat16 computed in float32 (CUDA powf); no integer ops.pow; IEEE special values and subnormal bases match eager CUDA (where Triton's FTZ corrupts float32 subnormals)",
     ),
     # comparisons and predicates
     "eq": (
         "core",
         "implemented",
-        "float32/16/bf16 (compared in float32), integer (signed or unsigned by dtype) or bool (False < True) operands; bool result",
+        "float64 (native) / float32/16/bf16 (compared in float32), integer (signed or unsigned by dtype) or bool (False < True) operands; bool result",
     ),
     "ne": (
         "core",
         "implemented",
-        "float32/16/bf16 (compared in float32), integer (signed or unsigned by dtype) or bool (False < True) operands; bool result",
+        "float64 (native) / float32/16/bf16 (compared in float32), integer (signed or unsigned by dtype) or bool (False < True) operands; bool result",
     ),
     "lt": (
         "core",
         "implemented",
-        "float32/16/bf16 (compared in float32), integer (signed or unsigned by dtype) or bool (False < True) operands; bool result",
+        "float64 (native) / float32/16/bf16 (compared in float32), integer (signed or unsigned by dtype) or bool (False < True) operands; bool result",
     ),
     "le": (
         "core",
         "implemented",
-        "float32/16/bf16 (compared in float32), integer (signed or unsigned by dtype) or bool (False < True) operands; bool result",
+        "float64 (native) / float32/16/bf16 (compared in float32), integer (signed or unsigned by dtype) or bool (False < True) operands; bool result",
     ),
     "gt": (
         "core",
         "implemented",
-        "float32/16/bf16 (compared in float32), integer (signed or unsigned by dtype) or bool (False < True) operands; bool result",
+        "float64 (native) / float32/16/bf16 (compared in float32), integer (signed or unsigned by dtype) or bool (False < True) operands; bool result",
     ),
     "ge": (
         "core",
         "implemented",
-        "float32/16/bf16 (compared in float32), integer (signed or unsigned by dtype) or bool (False < True) operands; bool result",
+        "float64 (native) / float32/16/bf16 (compared in float32), integer (signed or unsigned by dtype) or bool (False < True) operands; bool result",
     ),
-    "isinf": ("extrema", "implemented", "float32/16/bf16 operands, bool result"),
-    "isnan": ("extrema", "implemented", "float32/16/bf16 operands, bool result"),
+    "isinf": ("extrema", "implemented", "float64/32/16/bf16 operands, bool result"),
+    "isnan": ("extrema", "implemented", "float64/32/16/bf16 operands, bool result"),
     "signbit": (
         "extrema",
         "implemented",
         (
-            "float sign bit of the float32 compute value (as Triton); signed integers x < 0; float16 NaN signs open (ddu)"
+            "float sign bit of the float64/float32 compute value (as Triton); signed integers x < 0; float16 NaN signs open (ddu)"
         ),
     ),
     "logical_and": (
@@ -441,12 +442,12 @@ OPS = {
     "minimum": (
         "extrema",
         "implemented",
-        "float32/16/bf16 compute: NaN-propagating, -0 < +0 on sm_80+ (PTX min.NaN); integers signed or unsigned by dtype; bool as or/and",
+        "float64/32/16/bf16 compute: NaN-propagating, -0 < +0; integers signed or unsigned by dtype; bool as or/and",
     ),
     "maximum": (
         "extrema",
         "implemented",
-        "float32/16/bf16 compute: NaN-propagating, -0 < +0 on sm_80+ (PTX max.NaN); integers signed or unsigned by dtype; bool as or/and",
+        "float64/32/16/bf16 compute: NaN-propagating, -0 < +0; integers signed or unsigned by dtype; bool as or/and",
     ),
     "fmaximum": (
         "reduce-softmax",
@@ -457,7 +458,7 @@ OPS = {
         "extrema",
         "implemented",
         (
-            "float32/16/bf16; integer operands returned unchanged, as eager; subnormals kept (Triton flushes float32/bf16 ones); "
+            "float64/32/16/bf16; integer operands returned unchanged, as eager; subnormals kept (Triton flushes float32/bf16 ones); "
             "float floor division follows Inductor's floor(div_rn(a, b)), as Triton"
         ),
     ),
@@ -465,19 +466,19 @@ OPS = {
         "extrema",
         "implemented",
         (
-            "float32/16/bf16; integer operands returned unchanged, as eager; subnormals kept (Triton flushes float32/bf16 ones)"
+            "float64/32/16/bf16; integer operands returned unchanged, as eager; subnormals kept (Triton flushes float32/bf16 ones)"
         ),
     ),
     "trunc": (
         "extrema",
         "implemented",
-        "float32/16/bf16; integer operands returned unchanged, as eager",
+        "float64/32/16/bf16; integer operands returned unchanged, as eager",
     ),
     "round": (
         "extrema",
         "implemented",
         (
-            "float32/16/bf16 half to even (rint, folded alike), as eager and Triton's "
+            "float64/32/16/bf16 half to even (rint, folded alike), as eager and Triton's "
             "nearbyint; integer operands returned unchanged"
         ),
     ),
@@ -485,21 +486,21 @@ OPS = {
         "extrema",
         "implemented",
         (
-            "float32/16/bf16 and integers: Triton's int8(x > 0) - int8(x < 0), so NaN and -0.0 give +0; bool through identity"
+            "float64/32/16/bf16 and integers: Triton's int8(x > 0) - int8(x < 0), so NaN and -0.0 give +0; bool through identity"
         ),
     ),
     "copysign": (
         "extrema",
         "implemented",
         (
-            "x's magnitude with y's sign bit on float32 compute bits; a float16 negative-NaN sign source and half NaN result signs are open (ddu)"
+            "x's magnitude with y's sign bit on float64/float32 compute bits; a float16 negative-NaN sign source and half NaN result signs are open (ddu)"
         ),
     ),
     "fmod": (
         "extrema",
         "implemented",
         (
-            "float32/16/bf16: exact truncating remainder (CUDA fmod), subnormals kept, as eager; "
+            "float64/32/16/bf16: exact truncating remainder (CUDA fmod), subnormals kept, as eager; "
             "Triton flushes float32/bf16 subnormal operands"
         ),
     ),
@@ -515,27 +516,27 @@ OPS = {
     "mod": (
         "extrema",
         "implemented",
-        "float32/16/bf16: exact fmod; integers: C remainder, zero divisor unspecified",
+        "float64/32/16/bf16: exact fmod; integers: C remainder, zero divisor unspecified",
     ),
     "nextafter": (
         "extrema",
         "implemented",
         (
-            "as eager: steps in the operands' own format (float16/bf16 in 16 bits), subnormals kept, where Triton steps in float32 and flushes"
+            "as eager: steps in the operands' own format (float64 in 64 bits, float16/bf16 in 16 bits), subnormals kept, where Triton steps in float32 and flushes"
         ),
     ),
     "frexp": (
         "extrema",
         "implemented",
         (
-            "float32/16/bf16 as eager (musl frexpf), subnormals and -0.0 included where Triton is wrong; directly stores (mantissa, exponent_int32) in one multi-output kernel (4x9.11.1)"
+            "float64 (64-bit musl frexp) and float32/16/bf16 (musl frexpf) as eager, subnormals and -0.0 included where Triton is wrong; directly stores (mantissa, exponent_int32) in one multi-output kernel (4x9.11.1, 4x9.11.3)"
         ),
     ),
     "ldexp": (
         "extrema",
         "implemented",
         (
-            "float x, integer n wrapped to int32: musl scalbnf, one rounding, subnormals as eager where Triton is wrong; a float n lowers through pow/exp2 (4x9.3)"
+            "float x, integer n wrapped to int32: native CubeCL LdexpOp (CUDA ldexp) for float64 and musl scalbnf for float32/16/bf16, one rounding, subnormals as eager where Triton is wrong; a float n lowers through pow/exp2 (4x9.3, 4x9.11.3)"
         ),
     ),
     # integer and bitwise
@@ -613,117 +614,117 @@ OPS = {
     "exp2": (
         "transcendental",
         "implemented",
-        "float32/float16/bfloat16 values computed in float32 via precise Exp2PreciseOp (CUDA exp2f, subnormal-preserving; distinct from approximate Exp2Op); no float64; matches eager CUDA and Inductor+Triton",
+        "float64 native (CUDA exp2) and float32/float16/bfloat16 computed in float32 via precise Exp2PreciseOp (CUDA exp2f, subnormal-preserving; distinct from approximate Exp2Op); matches eager CUDA and Inductor+Triton",
     ),
     "expm1": (
         "transcendental",
         "implemented",
-        "float32/float16/bfloat16 values computed in float32 (CUDA expm1f); no float64; matches eager CUDA bit for bit including subnormals (where Triton's FTZ flushes to zero)",
+        "float64 native (CUDA expm1) and float32/float16/bfloat16 computed in float32 (CUDA expm1f); matches eager CUDA including subnormals (where Triton's FTZ flushes float32 to zero)",
     ),
     "log": (
         "transcendental",
         "implemented",
-        "float32/float16/bfloat16 values computed in float32 (CUDA logf); no float64; IEEE special values and finite accuracy match Inductor+Triton and eager bit for bit",
+        "float64 native (CUDA log) and float32/float16/bfloat16 computed in float32 (CUDA logf); IEEE special values and finite accuracy match Inductor+Triton and eager",
     ),
     "log2": (
         "transcendental",
         "implemented",
-        "float32/float16/bfloat16 values computed in float32 (CUDA log2f); no float64; IEEE special values and finite accuracy match eager CUDA and Inductor+Triton",
+        "float64 native (CUDA log2) and float32/float16/bfloat16 computed in float32 (CUDA log2f); IEEE special values and finite accuracy match eager CUDA and Inductor+Triton",
     ),
     "log10": (
         "transcendental",
         "implemented",
-        "float32/float16/bfloat16 values computed in float32 (CUDA log10f); no float64; IEEE special values and finite accuracy match eager CUDA and Inductor+Triton",
+        "float64 native (CUDA log10) and float32/float16/bfloat16 computed in float32 (CUDA log10f); IEEE special values and finite accuracy match eager CUDA and Inductor+Triton",
     ),
     "log1p": (
         "transcendental",
         "implemented",
-        "float32/float16/bfloat16 values computed in float32 (CUDA log1pf); no float64; matches eager CUDA bit for bit including subnormals (where Triton's FTZ flushes to zero)",
+        "float64 native (CUDA log1p) and float32/float16/bfloat16 computed in float32 (CUDA log1pf); matches eager CUDA including subnormals (where Triton's FTZ flushes float32 to zero)",
     ),
     "tan": (
         "transcendental",
         "implemented",
-        "float32/float16/bfloat16 values computed in float32 (CUDA tanf); no float64; matches eager CUDA bit for bit including subnormals (where Triton's FTZ flushes to zero)",
+        "float64 native (CUDA tan) and float32/float16/bfloat16 computed in float32 (CUDA tanf); matches eager CUDA including subnormals (where Triton's FTZ flushes float32 to zero)",
     ),
     "tanh": (
         "transcendental",
         "implemented",
-        "float32/float16/bfloat16 values computed in float32 (CUDA tanhf); no float64; matches eager CUDA bit for bit including subnormals (where Triton's FTZ flushes to zero)",
+        "float64 native (CUDA tanh) and float32/float16/bfloat16 computed in float32 (CUDA tanhf); matches eager CUDA including subnormals (where Triton's FTZ flushes float32 to zero)",
     ),
     "sigmoid": (
         "transcendental",
         "implemented",
-        "float32/float16/bfloat16 values computed in float32 as div_rn(1, 1 + exp(-x)) (CUDA expf + IEEE div.rn); no float64; matches eager CUDA bit for bit and strictly beats Triton's tl.sigmoid (ex2.approx + div.full)",
+        "float64 native and float32/float16/bfloat16 computed in float32 as div_rn(1, 1 + exp(-x)) (CUDA exp/expf + IEEE div.rn); matches eager CUDA and strictly beats Triton's float32 tl.sigmoid (ex2.approx + div.full)",
     ),
     "sinh": (
         "transcendental",
         "implemented",
-        "float32/float16/bfloat16 values computed in float32 (CUDA sinhf); no float64; matches eager CUDA bit for bit including subnormals (where Triton's FTZ flushes to zero)",
+        "float64 native (CUDA sinh) and float32/float16/bfloat16 computed in float32 (CUDA sinhf); matches eager CUDA including subnormals (where Triton's FTZ flushes float32 to zero)",
     ),
     "cosh": (
         "transcendental",
         "implemented",
-        "float32/float16/bfloat16 values computed in float32 (CUDA coshf); no float64; matches eager CUDA and Inductor+Triton",
+        "float64 native (CUDA cosh) and float32/float16/bfloat16 computed in float32 (CUDA coshf); matches eager CUDA and Inductor+Triton",
     ),
     "asin": (
         "transcendental",
         "implemented",
-        "float32/float16/bfloat16 values computed in float32 (CUDA asinf); no float64; matches eager CUDA bit for bit including subnormals (where Triton's FTZ flushes to zero)",
+        "float64 native (CUDA asin) and float32/float16/bfloat16 computed in float32 (CUDA asinf); matches eager CUDA including subnormals (where Triton's FTZ flushes float32 to zero)",
     ),
     "acos": (
         "transcendental",
         "implemented",
-        "float32/float16/bfloat16 values computed in float32 (CUDA acosf); no float64; matches eager CUDA bit for bit and matches or beats Inductor+Triton against float64",
+        "float64 native (CUDA acos) and float32/float16/bfloat16 computed in float32 (CUDA acosf); matches eager CUDA and matches or beats Inductor+Triton",
     ),
     "atan": (
         "transcendental",
         "implemented",
-        "float32/float16/bfloat16 values computed in float32 (CUDA atanf); no float64; matches eager CUDA and Inductor's _cuda_atanf bit for bit",
+        "float64 native (CUDA atan) and float32/float16/bfloat16 computed in float32 (CUDA atanf); matches eager CUDA and Inductor's _cuda_atanf",
     ),
     "atan2": (
         "transcendental",
         "implemented",
-        "float32/float16/bfloat16 values computed in float32 (CUDA atan2f); no float64; quadrant branch cuts and finite values match eager CUDA bit for bit and match or beat Inductor+Triton",
+        "float64 native (CUDA atan2) and float32/float16/bfloat16 computed in float32 (CUDA atan2f); quadrant branch cuts and finite values match eager CUDA and match or beat Inductor+Triton",
     ),
     "asinh": (
         "transcendental",
         "implemented",
-        "float32/float16/bfloat16 values computed in float32 (CUDA asinhf); no float64; matches eager CUDA bit for bit including subnormals (where Triton's FTZ flushes to zero)",
+        "float64 native (CUDA asinh) and float32/float16/bfloat16 computed in float32 (CUDA asinhf); matches eager CUDA including subnormals (where Triton's FTZ flushes float32 to zero)",
     ),
     "acosh": (
         "transcendental",
         "implemented",
-        "float32/float16/bfloat16 values computed in float32 (CUDA acoshf); no float64; matches eager CUDA bit for bit and matches or beats Inductor+Triton against float64",
+        "float64 native (CUDA acosh) and float32/float16/bfloat16 computed in float32 (CUDA acoshf); matches eager CUDA and matches or beats Inductor+Triton",
     ),
     "atanh": (
         "transcendental",
         "implemented",
-        "float32/float16/bfloat16 values computed in float32 (CUDA atanhf); no float64; matches eager CUDA bit for bit including subnormals (where Triton's FTZ flushes to zero)",
+        "float64 native (CUDA atanh) and float32/float16/bfloat16 computed in float32 (CUDA atanhf); matches eager CUDA including subnormals (where Triton's FTZ flushes float32 to zero)",
     ),
     "erf": (
         "transcendental",
         "implemented",
-        "float32/float16/bfloat16 values computed in float32 (CUDA erff); no float64; matches eager CUDA bit for bit including subnormals (where Triton's FTZ flushes to zero)",
+        "float64 native (CUDA erf) and float32/float16/bfloat16 computed in float32 (CUDA erff); matches eager CUDA including subnormals (where Triton's FTZ flushes float32 to zero)",
     ),
     "erfc": (
         "transcendental",
         "implemented",
-        "float32/float16/bfloat16 values computed in float32 (CUDA erfcf); no float64; preserves large-x tails without 1 - erf(x) cancellation and matches eager CUDA and Inductor+Triton",
+        "float64 native (CUDA erfc) and float32/float16/bfloat16 computed in float32 (CUDA erfcf); preserves large-x tails without 1 - erf(x) cancellation and matches eager CUDA and Inductor+Triton",
     ),
     "erfinv": (
         "transcendental",
         "implemented",
-        "float32/float16/bfloat16 values computed in float32 (CUDA erfinvf); no float64; matches eager CUDA and Inductor+Triton",
+        "float64 native (CUDA erfinv) and float32/float16/bfloat16 computed in float32 (CUDA erfinvf); matches eager CUDA and Inductor+Triton",
     ),
     "lgamma": (
         "transcendental",
         "implemented",
-        "float32/float16/bfloat16 values computed in float32 (CUDA lgammaf); no float64; matches eager CUDA bit for bit including finite subnormals (where Triton's FTZ returns +inf)",
+        "float64 native (CUDA lgamma) and float32/float16/bfloat16 computed in float32 (CUDA lgammaf); matches eager CUDA including finite subnormals (where Triton's float32 FTZ returns +inf)",
     ),
     "hypot": (
         "transcendental",
         "implemented",
-        "float32/float16/bfloat16 values computed in float32 (CUDA hypotf); no float64; overflow/underflow-safe scaling and hypot(±inf, NaN) = +inf match eager CUDA bit for bit",
+        "float64 native (CUDA hypot) and float32/float16/bfloat16 computed in float32 (CUDA hypotf); overflow/underflow-safe scaling and hypot(±inf, NaN) = +inf match eager CUDA",
     ),
     # special functions
     **dict.fromkeys(
@@ -781,7 +782,7 @@ REDUCTIONS = {
     "sum": (
         "reduce",
         "implemented",
-        "float32/16/bf16 inputs, float32 accumulation; extents above 1048576 via guarded split",
+        "float64/32/16/bf16 (and direct integer) inputs, float32 and float64 accumulation; extents above 1048576 via guarded split",
     ),
     "prod": ("reduce-other", "missing", ""),
     "any": ("reduce-other", "missing", ""),
@@ -790,16 +791,16 @@ REDUCTIONS = {
         "reduce-extrema",
         "implemented",
         (
-            "float32/16/bf16 inputs, float32 accumulation; NaN-propagating, -0 < +0 on "
-            "sm_80+; bitwise equal to Triton; every non-sum-only plan, split, dynamic"
+            "float64/32/16/bf16 (and direct integer) inputs, float32 and float64 "
+            "accumulation; NaN-propagating, -0 < +0; every non-sum-only plan, split, dynamic"
         ),
     ),
     "min": (
         "reduce-extrema",
         "implemented",
         (
-            "float32/16/bf16 inputs, float32 accumulation; NaN-propagating, -0 < +0 on "
-            "sm_80+; bitwise equal to Triton; every non-sum-only plan, split, dynamic"
+            "float64/32/16/bf16 (and direct integer) inputs, float32 and float64 "
+            "accumulation; NaN-propagating, -0 < +0; every non-sum-only plan, split, dynamic"
         ),
     ),
     "fmax": (
@@ -817,18 +818,18 @@ REDUCTIONS = {
         "reduce-welford",
         "implemented",
         (
-            "float32 (Inductor upcasts inputs); one reduction dimension, extent <= "
-            "1048576 per kernel; Triton's two-pass on persistent-size rows; every "
-            "non-sum-only plan, split, dynamic; one external output per kernel "
-            "(4z8.21); dynamic GroupNorm indexing pending (4z8.22)"
+            "float64 and float32 (Inductor upcasts half inputs to float32); one "
+            "reduction dimension, extent <= 1048576 per kernel; Triton's two-pass "
+            "on persistent-size rows; every non-sum-only plan, split, dynamic; "
+            "dynamic GroupNorm indexing pending (4z8.22)"
         ),
     ),
     "welford_combine": (
         "reduce-welford",
         "implemented",
         (
-            "float32 (mean, m2, weight) partials: split second stages and masked "
-            "first stages; every non-sum-only plan, split, dynamic"
+            "float64 and float32 (mean, m2, weight) partials: split second stages "
+            "and masked first stages; every non-sum-only plan, split, dynamic"
         ),
     ),
     "online_softmax_reduce": ("reduce-softmax", "missing", ""),
@@ -876,7 +877,11 @@ SURFACES = {
         "implemented",
         "load/store (pointwise scalar and 2-lane 16B vector, plus direct non-indirect reduction/CubeK buffers); values feed integer arithmetic and indexing",
     ),
-    "float64 storage": ("dtypes", "missing", "float64 runtime scalar values exist"),
+    "float64 storage": (
+        "dtypes",
+        "implemented",
+        "native IEEE binary64 pointwise storage/compute (w<=2 16B vectors with mandatory alignment, bitcast f64<->i64, 64-bit bit-level ops, native LdexpOp, transcendentals, masked, indirect, nondeterministic atomic_add), native cooperative and CubeK reductions (sum/max/min/Welford; uniform accumulator in COMPOSED_REDUCE; mixed f32+f64 native; domain-scoped qualification) (4x9.11.3); float64<->fp8 refused (uaj.3), float constants in index arithmetic separate (4z8.8)",
+    ),
     "fp8 storage (e4m3fn, e5m2)": (
         "dtypes",
         "implemented",

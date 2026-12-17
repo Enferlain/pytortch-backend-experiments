@@ -53,14 +53,15 @@ def test_unsupported_inputs_rejected_without_compiling(cache_dir):
     code = """
 x = lambda *shape, dtype=torch.float32: torch.randn(*shape, device="cuda", dtype=dtype)
 cases = [
-    ("float64", lambda x: x + 1, [x(257, dtype=torch.float64)]),
+    # float64 is admitted (4x9.11.3); unsupported FP8 variants like float8_e4m3fnuz are not.
+    ("float8_e4m3fnuz", lambda x: x.clone(), [x(257).to(torch.float8_e4m3fnuz)]),
     # Narrow signed ints and uint8 are admitted (4x9.11.1); wider unsigned widths are not.
     ("integer_tensor", lambda x: x + 1, [torch.ones(257, device="cuda", dtype=torch.uint16)]),
     ("rank26", lambda x: torch.sin(x) + 1, [x(*[1] * 25, 2)]),
     # tan is admitted (transcendental-float-math); digamma remains in special (4x9.4).
     ("unknown_digamma", lambda x: torch.special.digamma(x), [x(257)]),
     ("masked_unknown_digamma", lambda x: torch.cat([torch.special.digamma(x), x[:1]]) + 1, [x(257)]),
-    ("float64_cast", lambda x: x.to(torch.float64), [x(257)]),
+    ("float8_e4m3fnuz_cast", lambda x: x.to(torch.float8_e4m3fnuz), [x(257)]),
 ]
 result = {}
 for name, fn, args in cases:

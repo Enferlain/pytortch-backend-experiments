@@ -471,21 +471,17 @@ from cubecl_torch.inductor import UnsupportedCubeCL, admission
 from cubecl_torch.inductor.codegen import CubeCLOps
 
 out = {}
-# 1. float64 graph rejected at admission.
-x64 = torch.randn(32, device="cuda", dtype=torch.float64)
+# 1. float64 transcendentals are admitted (4x9.11.3), while unsupported float
+#    variants (float8_e4m3fnuz) are rejected at admission.
+x64 = torch.linspace(0.25, 0.75, 32, device="cuda", dtype=torch.float64)
 for op_name in ("tanh", "sigmoid", "erfinv", "pow"):
     torch._dynamo.reset()
     fn = (lambda a: torch.pow(a, a)) if op_name == "pow" else getattr(torch, op_name)
-    try:
-        torch.compile(fn, backend=ci.compile_backend)(x64)
-        out[f"f64_{op_name}"] = "accepted"
-    except Exception as err:
-        found = err
-        while found is not None and not isinstance(found, UnsupportedCubeCL):
-            found = getattr(found, "inner_exception", None) or found.__cause__
-        out[f"f64_{op_name}"] = str(found)
+    got = torch.compile(fn, backend=ci.compile_backend)(x64)
+    torch.testing.assert_close(got, fn(x64), rtol=1e-13, atol=1e-13)
+    out[f"f64_{op_name}"] = "accepted"
 
-# 2. Python admission.body_reasons rejects non-float & float64 operands directly.
+# 2. Python admission.body_reasons rejects non-float & FP8 operands directly.
 @dataclass(frozen=True)
 class _Dep:
     name: str
@@ -496,7 +492,7 @@ class _FakeGraph:
     def get_dtype(self, name):
         return self._dtype if name == "arg0" else torch.float32
     def is_unspec_arg(self, name):
-        return name == "arg0" and self._dtype == torch.float64
+        return False
     def get_buffer(self, name):
         return types.SimpleNamespace(
             get_dtype=lambda: self.get_dtype(name),
@@ -504,7 +500,7 @@ class _FakeGraph:
         )
 
 for op_name in ("sigmoid", "exp2"):
-    for bad_dt in (torch.int64, torch.bool, torch.float64):
+    for bad_dt in (torch.int64, torch.bool, torch.float8_e4m3fn):
         graph = torch.fx.Graph()
         ops_arg = graph.placeholder("ops")
         idx = graph.call_module("get_index", args=("index0",))
@@ -566,10 +562,12 @@ print(json.dumps(out))
 """
     result = run_python(code, tmp_path)
     for op_name in ("tanh", "sigmoid", "erfinv", "pow"):
-        msg = result[f"f64_{op_name}"]
-        assert "float64" in msg, (op_name, msg)
+        assert result[f"f64_{op_name}"] == "accepted", (
+            op_name,
+            result[f"f64_{op_name}"],
+        )
     for op_name in ("sigmoid", "exp2"):
-        for bad_dt in ("torch.int64", "torch.bool", "torch.float64"):
+        for bad_dt in ("torch.int64", "torch.bool", "torch.float8_e4m3fn"):
             reasons = result[f"adm_{op_name}_{bad_dt}"]
             assert reasons and any(op_name in r and bad_dt in r for r in reasons), (
                 op_name,

@@ -1,0 +1,4541 @@
+{
+  "schema_version": 1,
+  "change": "float64-storage",
+  "bead": "pytortch-backend-experiments-4x9.11.3",
+  "recorded_at": "2026-12-17T18:34:23Z",
+  "followup_beads": [
+    "pytortch-backend-experiments-4wn"
+  ],
+  "gpus": {
+    "rtx3080": {
+      "captures": [
+        {
+          "backend": "cubecl",
+          "device": "NVIDIA GeForce RTX 3080",
+          "provenance": {
+            "backend": "cubecl",
+            "python_executable": "/home/imi/Projects/pytortch-backend-experiments/.venv/bin/python",
+            "python_version": "3.14.5",
+            "gil_enabled": false,
+            "torch_version": "2.14.1+cu130",
+            "torch_git_version": "5c4886908584029761b579af026dcfb627c84070",
+            "cuda_version": "13.0",
+            "device_name": "NVIDIA GeForce RTX 3080",
+            "compute_capability": [
+              8,
+              6
+            ],
+            "uuid": "GPU-510ddc27-95ac-c62f-d49b-242cc5183c72",
+            "driver_version": "621.14",
+            "git": {
+              "head": "01bb038d7f3d83912f523f392cc20a1ad50fde34",
+              "dirty": false
+            },
+            "benchmark_script_sha256": "e302bb99dca4c0019803199f7a37d4d0c3031c3b9ef7131873ba4c9fd2e9060d",
+            "calls": 100,
+            "pointwise_elements": 2097152,
+            "reduction_shape": [
+              2048,
+              1024
+            ],
+            "inductor_config": {
+              "max_autotune": false,
+              "coordinate_descent_tuning": false
+            },
+            "native_source_state": {
+              "cubecl": {
+                "changes": "",
+                "tree": "1e58744b8d34f0c60f323dd247c3a5456f8da2e5",
+                "upstream": "831ada82cdb14650934fccc1e68db8edf2fe51e3"
+              },
+              "cubek": {
+                "changes": "",
+                "tree": "aa5bc646cda5453993eab420effaeff6da8e3759",
+                "upstream": "c43230fd4c5c403abba0780217c51d25dfe1d21c"
+              }
+            },
+            "gil_enabled_after_compile": false
+          },
+          "us": {
+            "f64_add": 74.83750000000018,
+            "f64_mul_add": 96.82587999999993,
+            "f64_exp": 175.48001,
+            "f64_sin": 202.34860999999998,
+            "f64_where": 78.06559999999989,
+            "f64_to_f32": 38.54648000000016,
+            "f32_to_f64": 38.63388000000009,
+            "f64_bitcast_i64": 50.9095000000001,
+            "f64_sum": 37.8825800000001,
+            "f64_amax": 85.56061,
+            "f64_var_mean": 71.96202999999988,
+            "f64_layer_norm": 97.35821999999996,
+            "f64_softmax": 368.25825999999984
+          },
+          "details": {
+            "f64_add": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_pointwise",
+              "algorithmic_bytes_total": 50331648,
+              "effective_algorithmic_gbps": 672.55,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_fc0175e15c51e992"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "vector_pointwise",
+                  "workgroup": [
+                    128,
+                    1,
+                    1
+                  ],
+                  "vector_width": 2,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f64_mul_add": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_pointwise",
+              "algorithmic_bytes_total": 67108864,
+              "effective_algorithmic_gbps": 693.09,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 1.7763568394002505e-15,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_7edf6dde562367ee"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "vector_pointwise",
+                  "workgroup": [
+                    128,
+                    1,
+                    1
+                  ],
+                  "vector_width": 2,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f64_exp": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_transcendental",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 191.22,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_8c17f28d53319d21"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "vector_pointwise",
+                  "workgroup": [
+                    64,
+                    1,
+                    1
+                  ],
+                  "vector_width": 2,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f64_sin": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_transcendental",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 165.82,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_838a216a2347afdd"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "vector_pointwise",
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vector_width": 2,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f64_where": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 52428800,
+              "effective_algorithmic_gbps": 671.6,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_9f1296f62018b3e2"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "scalar_pointwise",
+                  "workgroup": [
+                    128,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 4,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f64_to_f32": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 25165824,
+              "effective_algorithmic_gbps": 652.87,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_8a16ca804b268de5"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "scalar_pointwise",
+                  "workgroup": [
+                    128,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 4,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f32_to_f64": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 25165824,
+              "effective_algorithmic_gbps": 651.39,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_fccba98dddf04df3"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "vector_pointwise",
+                  "workgroup": [
+                    128,
+                    1,
+                    1
+                  ],
+                  "vector_width": 2,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f64_bitcast_i64": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 659.1,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_83408b95eaba6622"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "vector_pointwise",
+                  "workgroup": [
+                    128,
+                    1,
+                    1
+                  ],
+                  "vector_width": 2,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f64_sum": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 16793600,
+              "effective_algorithmic_gbps": 443.31,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 2.842170943040401e-14,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cube_staged_reduce_kernel_in_f64_acc_f64_out_f64_idx_f64_n_2_k_1_out_v_1_cbcb158d"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 1,
+              "selected_plans": [
+                {
+                  "strategy": "cubek_reduce",
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2,
+                  "candidate": "cube-staged-reduce planes=8"
+                }
+              ]
+            },
+            "f64_amax": {
+              "category": "reduction",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 16793600,
+              "effective_algorithmic_gbps": 196.28,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cube_compose_held_kernel_acc_f64_n_2_c5132a80"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 1,
+              "selected_plans": [
+                {
+                  "strategy": "cubek_composed_reduce",
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2,
+                  "candidate": "cube-held planes=8"
+                }
+              ]
+            },
+            "f64_var_mean": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 16809984,
+              "effective_algorithmic_gbps": 233.6,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 2.842170943040401e-14,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cube_compose_held_kernel_acc_f64_n_2_9e544223"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 1,
+              "selected_plans": [
+                {
+                  "strategy": "cubek_composed_reduce",
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2,
+                  "candidate": "cube-held planes=8"
+                }
+              ]
+            },
+            "f64_layer_norm": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 33570816,
+              "effective_algorithmic_gbps": 344.82,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 1.7763568394002505e-15,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cube_compose_held_kernel_acc_f64_n_2_d118227d"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 1,
+              "selected_plans": [
+                {
+                  "strategy": "cubek_composed_reduce",
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2,
+                  "candidate": "cube-held planes=8"
+                }
+              ]
+            },
+            "f64_softmax": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 91.12,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 1.3877787807814457e-17,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cube_compose_held_kernel_acc_f64_n_2_ebb01fae"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 1,
+              "selected_plans": [
+                {
+                  "strategy": "cubek_composed_reduce",
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2,
+                  "candidate": "cube-held planes=8"
+                }
+              ]
+            }
+          },
+          "round": 0,
+          "clocks_before": [
+            "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 1875 MHz, 9751 MHz, 28 %, Enabled",
+            "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 210 MHz, 405 MHz, 0 %, Disabled"
+          ],
+          "clocks_after": [
+            "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 795 MHz, 810 MHz, 39 %, Enabled",
+            "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 345 MHz, 5001 MHz, 0 %, Disabled"
+          ]
+        },
+        {
+          "backend": "triton",
+          "device": "NVIDIA GeForce RTX 3080",
+          "provenance": {
+            "backend": "triton",
+            "python_executable": "/home/imi/Projects/sd-scripts/.venv-wsl/bin/python",
+            "python_version": "3.14.5",
+            "gil_enabled": false,
+            "torch_version": "2.14.1+cu130",
+            "torch_git_version": "5c4886908584029761b579af026dcfb627c84070",
+            "cuda_version": "13.0",
+            "device_name": "NVIDIA GeForce RTX 3080",
+            "compute_capability": [
+              8,
+              6
+            ],
+            "uuid": "GPU-510ddc27-95ac-c62f-d49b-242cc5183c72",
+            "driver_version": "621.14",
+            "git": {
+              "head": "01bb038d7f3d83912f523f392cc20a1ad50fde34",
+              "dirty": false
+            },
+            "benchmark_script_sha256": "e302bb99dca4c0019803199f7a37d4d0c3031c3b9ef7131873ba4c9fd2e9060d",
+            "calls": 100,
+            "pointwise_elements": 2097152,
+            "reduction_shape": [
+              2048,
+              1024
+            ],
+            "inductor_config": {
+              "max_autotune": false,
+              "coordinate_descent_tuning": false
+            },
+            "triton_version": "3.8.0",
+            "gil_enabled_after_compile": true
+          },
+          "us": {
+            "f64_add": 74.38140000000016,
+            "f64_mul_add": 96.56689000000006,
+            "f64_exp": 178.13653000000005,
+            "f64_sin": 200.14109000000008,
+            "f64_where": 78.0100000000001,
+            "f64_to_f32": 38.36492000000008,
+            "f32_to_f64": 38.411300000000026,
+            "f64_bitcast_i64": 50.73356000000003,
+            "f64_sum": 27.85934999999998,
+            "f64_amax": 46.38073999999987,
+            "f64_var_mean": 56.89043999999987,
+            "f64_layer_norm": 88.3147899999999,
+            "f64_softmax": 322.54935
+          },
+          "details": {
+            "f64_add": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_pointwise",
+              "algorithmic_bytes_total": 50331648,
+              "effective_algorithmic_gbps": 676.67,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused_add_0"
+              ]
+            },
+            "f64_mul_add": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_pointwise",
+              "algorithmic_bytes_total": 67108864,
+              "effective_algorithmic_gbps": 694.95,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 1.7763568394002505e-15,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused_add_mul_0"
+              ]
+            },
+            "f64_exp": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_transcendental",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 188.36,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused_exp_0"
+              ]
+            },
+            "f64_sin": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_transcendental",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 167.65,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused_sin_0"
+              ]
+            },
+            "f64_where": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 52428800,
+              "effective_algorithmic_gbps": 672.08,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused_where_0"
+              ]
+            },
+            "f64_to_f32": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 25165824,
+              "effective_algorithmic_gbps": 655.96,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused__to_copy_0"
+              ]
+            },
+            "f32_to_f64": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 25165824,
+              "effective_algorithmic_gbps": 655.17,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused__to_copy_0"
+              ]
+            },
+            "f64_bitcast_i64": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 661.39,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused_clone_view_0"
+              ]
+            },
+            "f64_sum": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 16793600,
+              "effective_algorithmic_gbps": 602.8,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 2.842170943040401e-14,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_per_fused_sum_0"
+              ]
+            },
+            "f64_amax": {
+              "category": "reduction",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 16793600,
+              "effective_algorithmic_gbps": 362.08,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_per_fused_amax_0"
+              ]
+            },
+            "f64_var_mean": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 16809984,
+              "effective_algorithmic_gbps": 295.48,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 2.842170943040401e-14,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_per_fused_var_mean_0"
+              ]
+            },
+            "f64_layer_norm": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 33570816,
+              "effective_algorithmic_gbps": 380.13,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 1.7763568394002505e-15,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_per_fused_native_layer_norm_0"
+              ]
+            },
+            "f64_softmax": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 104.03,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 1.3877787807814457e-17,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_per_fused__softmax_prepare_softmax_online_0"
+              ]
+            }
+          },
+          "round": 0,
+          "clocks_before": [
+            "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 765 MHz, 810 MHz, 24 %, Enabled",
+            "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 345 MHz, 5001 MHz, 0 %, Disabled"
+          ],
+          "clocks_after": [
+            "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 720 MHz, 810 MHz, 27 %, Enabled",
+            "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 360 MHz, 5001 MHz, 0 %, Disabled"
+          ]
+        },
+        {
+          "backend": "triton",
+          "device": "NVIDIA GeForce RTX 3080",
+          "provenance": {
+            "backend": "triton",
+            "python_executable": "/home/imi/Projects/sd-scripts/.venv-wsl/bin/python",
+            "python_version": "3.14.5",
+            "gil_enabled": false,
+            "torch_version": "2.14.1+cu130",
+            "torch_git_version": "5c4886908584029761b579af026dcfb627c84070",
+            "cuda_version": "13.0",
+            "device_name": "NVIDIA GeForce RTX 3080",
+            "compute_capability": [
+              8,
+              6
+            ],
+            "uuid": "GPU-510ddc27-95ac-c62f-d49b-242cc5183c72",
+            "driver_version": "621.14",
+            "git": {
+              "head": "01bb038d7f3d83912f523f392cc20a1ad50fde34",
+              "dirty": false
+            },
+            "benchmark_script_sha256": "e302bb99dca4c0019803199f7a37d4d0c3031c3b9ef7131873ba4c9fd2e9060d",
+            "calls": 100,
+            "pointwise_elements": 2097152,
+            "reduction_shape": [
+              2048,
+              1024
+            ],
+            "inductor_config": {
+              "max_autotune": false,
+              "coordinate_descent_tuning": false
+            },
+            "triton_version": "3.8.0",
+            "gil_enabled_after_compile": true
+          },
+          "us": {
+            "f64_add": 74.40496999999993,
+            "f64_mul_add": 96.45914000000008,
+            "f64_exp": 178.13175000000007,
+            "f64_sin": 204.97642,
+            "f64_where": 77.55219000000017,
+            "f64_to_f32": 38.42502000000001,
+            "f32_to_f64": 38.357880000000044,
+            "f64_bitcast_i64": 50.66861999999979,
+            "f64_sum": 28.07208999999987,
+            "f64_amax": 45.10826999999991,
+            "f64_var_mean": 58.47996999999993,
+            "f64_layer_norm": 89.11118,
+            "f64_softmax": 314.6102900000002
+          },
+          "details": {
+            "f64_add": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_pointwise",
+              "algorithmic_bytes_total": 50331648,
+              "effective_algorithmic_gbps": 676.46,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused_add_0"
+              ]
+            },
+            "f64_mul_add": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_pointwise",
+              "algorithmic_bytes_total": 67108864,
+              "effective_algorithmic_gbps": 695.72,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 1.7763568394002505e-15,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused_add_mul_0"
+              ]
+            },
+            "f64_exp": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_transcendental",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 188.37,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused_exp_0"
+              ]
+            },
+            "f64_sin": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_transcendental",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 163.7,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused_sin_0"
+              ]
+            },
+            "f64_where": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 52428800,
+              "effective_algorithmic_gbps": 676.05,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused_where_0"
+              ]
+            },
+            "f64_to_f32": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 25165824,
+              "effective_algorithmic_gbps": 654.93,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused__to_copy_0"
+              ]
+            },
+            "f32_to_f64": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 25165824,
+              "effective_algorithmic_gbps": 656.08,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused__to_copy_0"
+              ]
+            },
+            "f64_bitcast_i64": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 662.23,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused_clone_view_0"
+              ]
+            },
+            "f64_sum": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 16793600,
+              "effective_algorithmic_gbps": 598.23,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 2.842170943040401e-14,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_per_fused_sum_0"
+              ]
+            },
+            "f64_amax": {
+              "category": "reduction",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 16793600,
+              "effective_algorithmic_gbps": 372.3,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_per_fused_amax_0"
+              ]
+            },
+            "f64_var_mean": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 16809984,
+              "effective_algorithmic_gbps": 287.45,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 2.842170943040401e-14,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_per_fused_var_mean_0"
+              ]
+            },
+            "f64_layer_norm": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 33570816,
+              "effective_algorithmic_gbps": 376.73,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 1.7763568394002505e-15,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_per_fused_native_layer_norm_0"
+              ]
+            },
+            "f64_softmax": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 106.65,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 1.3877787807814457e-17,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_per_fused__softmax_prepare_softmax_online_0"
+              ]
+            }
+          },
+          "round": 1,
+          "clocks_before": [
+            "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 675 MHz, 810 MHz, 27 %, Enabled",
+            "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 360 MHz, 5001 MHz, 0 %, Disabled"
+          ],
+          "clocks_after": [
+            "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 1020 MHz, 810 MHz, 25 %, Enabled",
+            "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 330 MHz, 5001 MHz, 0 %, Disabled"
+          ]
+        },
+        {
+          "backend": "cubecl",
+          "device": "NVIDIA GeForce RTX 3080",
+          "provenance": {
+            "backend": "cubecl",
+            "python_executable": "/home/imi/Projects/pytortch-backend-experiments/.venv/bin/python",
+            "python_version": "3.14.5",
+            "gil_enabled": false,
+            "torch_version": "2.14.1+cu130",
+            "torch_git_version": "5c4886908584029761b579af026dcfb627c84070",
+            "cuda_version": "13.0",
+            "device_name": "NVIDIA GeForce RTX 3080",
+            "compute_capability": [
+              8,
+              6
+            ],
+            "uuid": "GPU-510ddc27-95ac-c62f-d49b-242cc5183c72",
+            "driver_version": "621.14",
+            "git": {
+              "head": "01bb038d7f3d83912f523f392cc20a1ad50fde34",
+              "dirty": false
+            },
+            "benchmark_script_sha256": "e302bb99dca4c0019803199f7a37d4d0c3031c3b9ef7131873ba4c9fd2e9060d",
+            "calls": 100,
+            "pointwise_elements": 2097152,
+            "reduction_shape": [
+              2048,
+              1024
+            ],
+            "inductor_config": {
+              "max_autotune": false,
+              "coordinate_descent_tuning": false
+            },
+            "native_source_state": {
+              "cubecl": {
+                "changes": "",
+                "tree": "1e58744b8d34f0c60f323dd247c3a5456f8da2e5",
+                "upstream": "831ada82cdb14650934fccc1e68db8edf2fe51e3"
+              },
+              "cubek": {
+                "changes": "",
+                "tree": "aa5bc646cda5453993eab420effaeff6da8e3759",
+                "upstream": "c43230fd4c5c403abba0780217c51d25dfe1d21c"
+              }
+            },
+            "gil_enabled_after_compile": false
+          },
+          "us": {
+            "f64_add": 74.57160999999992,
+            "f64_mul_add": 96.73958999999999,
+            "f64_exp": 173.92845000000017,
+            "f64_sin": 204.2106900000001,
+            "f64_where": 78.19005999999992,
+            "f64_to_f32": 38.62812000000009,
+            "f32_to_f64": 38.73432000000005,
+            "f64_bitcast_i64": 50.885630000000056,
+            "f64_sum": 34.99140999999983,
+            "f64_amax": 81.46878999999983,
+            "f64_var_mean": 71.53401000000005,
+            "f64_layer_norm": 97.7889900000001,
+            "f64_softmax": 380.6670899999997
+          },
+          "details": {
+            "f64_add": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_pointwise",
+              "algorithmic_bytes_total": 50331648,
+              "effective_algorithmic_gbps": 674.94,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_fc0175e15c51e992"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "vector_pointwise",
+                  "workgroup": [
+                    128,
+                    1,
+                    1
+                  ],
+                  "vector_width": 2,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f64_mul_add": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_pointwise",
+              "algorithmic_bytes_total": 67108864,
+              "effective_algorithmic_gbps": 693.71,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 1.7763568394002505e-15,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_7edf6dde562367ee"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "vector_pointwise",
+                  "workgroup": [
+                    128,
+                    1,
+                    1
+                  ],
+                  "vector_width": 2,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f64_exp": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_transcendental",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 192.92,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_8c17f28d53319d21"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "vector_pointwise",
+                  "workgroup": [
+                    64,
+                    1,
+                    1
+                  ],
+                  "vector_width": 2,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f64_sin": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_transcendental",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 164.31,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_838a216a2347afdd"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "vector_pointwise",
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vector_width": 2,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f64_where": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 52428800,
+              "effective_algorithmic_gbps": 670.53,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_9f1296f62018b3e2"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "scalar_pointwise",
+                  "workgroup": [
+                    128,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 4,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f64_to_f32": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 25165824,
+              "effective_algorithmic_gbps": 651.49,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_8a16ca804b268de5"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "scalar_pointwise",
+                  "workgroup": [
+                    128,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 4,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f32_to_f64": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 25165824,
+              "effective_algorithmic_gbps": 649.7,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_fccba98dddf04df3"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "vector_pointwise",
+                  "workgroup": [
+                    128,
+                    1,
+                    1
+                  ],
+                  "vector_width": 2,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f64_bitcast_i64": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 659.41,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_83408b95eaba6622"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "vector_pointwise",
+                  "workgroup": [
+                    128,
+                    1,
+                    1
+                  ],
+                  "vector_width": 2,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f64_sum": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 16793600,
+              "effective_algorithmic_gbps": 479.93,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 2.842170943040401e-14,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cube_staged_reduce_kernel_in_f64_acc_f64_out_f64_idx_f64_n_2_k_1_out_v_1_cbcb158d"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 1,
+              "selected_plans": [
+                {
+                  "strategy": "cubek_reduce",
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2,
+                  "candidate": "cube-staged-reduce planes=8"
+                }
+              ]
+            },
+            "f64_amax": {
+              "category": "reduction",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 16793600,
+              "effective_algorithmic_gbps": 206.14,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cube_compose_held_kernel_acc_f64_n_2_c5132a80"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 1,
+              "selected_plans": [
+                {
+                  "strategy": "cubek_composed_reduce",
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2,
+                  "candidate": "cube-held planes=8"
+                }
+              ]
+            },
+            "f64_var_mean": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 16809984,
+              "effective_algorithmic_gbps": 234.99,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 2.842170943040401e-14,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cube_compose_held_kernel_acc_f64_n_2_9e544223"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 1,
+              "selected_plans": [
+                {
+                  "strategy": "cubek_composed_reduce",
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2,
+                  "candidate": "cube-held planes=8"
+                }
+              ]
+            },
+            "f64_layer_norm": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 33570816,
+              "effective_algorithmic_gbps": 343.3,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 1.7763568394002505e-15,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cube_compose_held_kernel_acc_f64_n_2_d118227d"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 1,
+              "selected_plans": [
+                {
+                  "strategy": "cubek_composed_reduce",
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2,
+                  "candidate": "cube-held planes=8"
+                }
+              ]
+            },
+            "f64_softmax": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 88.15,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 1.3877787807814457e-17,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cube_compose_held_kernel_acc_f64_n_2_ebb01fae"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 1,
+              "selected_plans": [
+                {
+                  "strategy": "cubek_composed_reduce",
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2,
+                  "candidate": "cube-held planes=8"
+                }
+              ]
+            }
+          },
+          "round": 1,
+          "clocks_before": [
+            "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 975 MHz, 810 MHz, 25 %, Enabled",
+            "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 330 MHz, 5001 MHz, 0 %, Disabled"
+          ],
+          "clocks_after": [
+            "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 1365 MHz, 5001 MHz, 36 %, Enabled",
+            "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 1905 MHz, 9501 MHz, 0 %, Disabled"
+          ]
+        },
+        {
+          "backend": "cubecl",
+          "device": "NVIDIA GeForce RTX 3080",
+          "provenance": {
+            "backend": "cubecl",
+            "python_executable": "/home/imi/Projects/pytortch-backend-experiments/.venv/bin/python",
+            "python_version": "3.14.5",
+            "gil_enabled": false,
+            "torch_version": "2.14.1+cu130",
+            "torch_git_version": "5c4886908584029761b579af026dcfb627c84070",
+            "cuda_version": "13.0",
+            "device_name": "NVIDIA GeForce RTX 3080",
+            "compute_capability": [
+              8,
+              6
+            ],
+            "uuid": "GPU-510ddc27-95ac-c62f-d49b-242cc5183c72",
+            "driver_version": "621.14",
+            "git": {
+              "head": "01bb038d7f3d83912f523f392cc20a1ad50fde34",
+              "dirty": false
+            },
+            "benchmark_script_sha256": "e302bb99dca4c0019803199f7a37d4d0c3031c3b9ef7131873ba4c9fd2e9060d",
+            "calls": 100,
+            "pointwise_elements": 2097152,
+            "reduction_shape": [
+              2048,
+              1024
+            ],
+            "inductor_config": {
+              "max_autotune": false,
+              "coordinate_descent_tuning": false
+            },
+            "native_source_state": {
+              "cubecl": {
+                "changes": "",
+                "tree": "1e58744b8d34f0c60f323dd247c3a5456f8da2e5",
+                "upstream": "831ada82cdb14650934fccc1e68db8edf2fe51e3"
+              },
+              "cubek": {
+                "changes": "",
+                "tree": "aa5bc646cda5453993eab420effaeff6da8e3759",
+                "upstream": "c43230fd4c5c403abba0780217c51d25dfe1d21c"
+              }
+            },
+            "gil_enabled_after_compile": false
+          },
+          "us": {
+            "f64_add": 74.73657000000011,
+            "f64_mul_add": 96.58735,
+            "f64_exp": 178.4980000000001,
+            "f64_sin": 202.90963,
+            "f64_where": 78.18558000000016,
+            "f64_to_f32": 38.649010000000196,
+            "f32_to_f64": 38.652410000000124,
+            "f64_bitcast_i64": 50.91140999999973,
+            "f64_sum": 40.541960000000046,
+            "f64_amax": 86.09296999999995,
+            "f64_var_mean": 69.25938000000008,
+            "f64_layer_norm": 99.43261999999997,
+            "f64_softmax": 373.94788000000005
+          },
+          "details": {
+            "f64_add": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_pointwise",
+              "algorithmic_bytes_total": 50331648,
+              "effective_algorithmic_gbps": 673.45,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_fc0175e15c51e992"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "vector_pointwise",
+                  "workgroup": [
+                    128,
+                    1,
+                    1
+                  ],
+                  "vector_width": 2,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f64_mul_add": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_pointwise",
+              "algorithmic_bytes_total": 67108864,
+              "effective_algorithmic_gbps": 694.8,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 1.7763568394002505e-15,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_7edf6dde562367ee"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "vector_pointwise",
+                  "workgroup": [
+                    128,
+                    1,
+                    1
+                  ],
+                  "vector_width": 2,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f64_exp": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_transcendental",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 187.98,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_8c17f28d53319d21"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "vector_pointwise",
+                  "workgroup": [
+                    64,
+                    1,
+                    1
+                  ],
+                  "vector_width": 2,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f64_sin": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_transcendental",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 165.37,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_838a216a2347afdd"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "vector_pointwise",
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vector_width": 2,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f64_where": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 52428800,
+              "effective_algorithmic_gbps": 670.57,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_9f1296f62018b3e2"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "scalar_pointwise",
+                  "workgroup": [
+                    128,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 4,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f64_to_f32": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 25165824,
+              "effective_algorithmic_gbps": 651.14,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_8a16ca804b268de5"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "scalar_pointwise",
+                  "workgroup": [
+                    128,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 4,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f32_to_f64": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 25165824,
+              "effective_algorithmic_gbps": 651.08,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_fccba98dddf04df3"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "vector_pointwise",
+                  "workgroup": [
+                    128,
+                    1,
+                    1
+                  ],
+                  "vector_width": 2,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f64_bitcast_i64": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 659.07,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_83408b95eaba6622"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "vector_pointwise",
+                  "workgroup": [
+                    128,
+                    1,
+                    1
+                  ],
+                  "vector_width": 2,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f64_sum": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 16793600,
+              "effective_algorithmic_gbps": 414.23,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 2.842170943040401e-14,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cube_staged_reduce_kernel_in_f64_acc_f64_out_f64_idx_f64_n_2_k_1_out_v_1_cbcb158d"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 1,
+              "selected_plans": [
+                {
+                  "strategy": "cubek_reduce",
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2,
+                  "candidate": "cube-staged-reduce planes=8"
+                }
+              ]
+            },
+            "f64_amax": {
+              "category": "reduction",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 16793600,
+              "effective_algorithmic_gbps": 195.06,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cube_compose_held_kernel_acc_f64_n_2_c5132a80"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 1,
+              "selected_plans": [
+                {
+                  "strategy": "cubek_composed_reduce",
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2,
+                  "candidate": "cube-held planes=8"
+                }
+              ]
+            },
+            "f64_var_mean": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 16809984,
+              "effective_algorithmic_gbps": 242.71,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 2.842170943040401e-14,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cube_compose_held_kernel_acc_f64_n_2_9e544223"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 1,
+              "selected_plans": [
+                {
+                  "strategy": "cubek_composed_reduce",
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2,
+                  "candidate": "cube-held planes=8"
+                }
+              ]
+            },
+            "f64_layer_norm": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 33570816,
+              "effective_algorithmic_gbps": 337.62,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 1.7763568394002505e-15,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cube_compose_held_kernel_acc_f64_n_2_d118227d"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 1,
+              "selected_plans": [
+                {
+                  "strategy": "cubek_composed_reduce",
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2,
+                  "candidate": "cube-held planes=8"
+                }
+              ]
+            },
+            "f64_softmax": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 89.73,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 1.3877787807814457e-17,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cube_compose_held_kernel_acc_f64_n_2_ebb01fae"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 1,
+              "selected_plans": [
+                {
+                  "strategy": "cubek_composed_reduce",
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2,
+                  "candidate": "cube-held planes=8"
+                }
+              ]
+            }
+          },
+          "round": 2,
+          "clocks_before": [
+            "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 1365 MHz, 5001 MHz, 36 %, Enabled",
+            "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 1905 MHz, 9501 MHz, 0 %, Disabled"
+          ],
+          "clocks_after": [
+            "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 1500 MHz, 5001 MHz, 20 %, Enabled",
+            "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 1905 MHz, 9251 MHz, 0 %, Disabled"
+          ]
+        },
+        {
+          "backend": "triton",
+          "device": "NVIDIA GeForce RTX 3080",
+          "provenance": {
+            "backend": "triton",
+            "python_executable": "/home/imi/Projects/sd-scripts/.venv-wsl/bin/python",
+            "python_version": "3.14.5",
+            "gil_enabled": false,
+            "torch_version": "2.14.1+cu130",
+            "torch_git_version": "5c4886908584029761b579af026dcfb627c84070",
+            "cuda_version": "13.0",
+            "device_name": "NVIDIA GeForce RTX 3080",
+            "compute_capability": [
+              8,
+              6
+            ],
+            "uuid": "GPU-510ddc27-95ac-c62f-d49b-242cc5183c72",
+            "driver_version": "621.14",
+            "git": {
+              "head": "01bb038d7f3d83912f523f392cc20a1ad50fde34",
+              "dirty": false
+            },
+            "benchmark_script_sha256": "e302bb99dca4c0019803199f7a37d4d0c3031c3b9ef7131873ba4c9fd2e9060d",
+            "calls": 100,
+            "pointwise_elements": 2097152,
+            "reduction_shape": [
+              2048,
+              1024
+            ],
+            "inductor_config": {
+              "max_autotune": false,
+              "coordinate_descent_tuning": false
+            },
+            "triton_version": "3.8.0",
+            "gil_enabled_after_compile": true
+          },
+          "us": {
+            "f64_add": 74.29672999999976,
+            "f64_mul_add": 96.60082000000011,
+            "f64_exp": 177.90495000000018,
+            "f64_sin": 202.61989999999994,
+            "f64_where": 78.0055,
+            "f64_to_f32": 38.50263000000017,
+            "f32_to_f64": 38.34599999999996,
+            "f64_bitcast_i64": 50.75506000000005,
+            "f64_sum": 27.97186999999999,
+            "f64_amax": 46.83954999999988,
+            "f64_var_mean": 58.35334999999989,
+            "f64_layer_norm": 79.71978000000017,
+            "f64_softmax": 331.4838899999998
+          },
+          "details": {
+            "f64_add": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_pointwise",
+              "algorithmic_bytes_total": 50331648,
+              "effective_algorithmic_gbps": 677.44,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused_add_0"
+              ]
+            },
+            "f64_mul_add": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_pointwise",
+              "algorithmic_bytes_total": 67108864,
+              "effective_algorithmic_gbps": 694.7,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 1.7763568394002505e-15,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused_add_mul_0"
+              ]
+            },
+            "f64_exp": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_transcendental",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 188.61,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused_exp_0"
+              ]
+            },
+            "f64_sin": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_transcendental",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 165.6,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused_sin_0"
+              ]
+            },
+            "f64_where": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 52428800,
+              "effective_algorithmic_gbps": 672.12,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused_where_0"
+              ]
+            },
+            "f64_to_f32": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 25165824,
+              "effective_algorithmic_gbps": 653.61,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused__to_copy_0"
+              ]
+            },
+            "f32_to_f64": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 25165824,
+              "effective_algorithmic_gbps": 656.28,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused__to_copy_0"
+              ]
+            },
+            "f64_bitcast_i64": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 661.11,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused_clone_view_0"
+              ]
+            },
+            "f64_sum": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 16793600,
+              "effective_algorithmic_gbps": 600.37,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 2.842170943040401e-14,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_per_fused_sum_0"
+              ]
+            },
+            "f64_amax": {
+              "category": "reduction",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 16793600,
+              "effective_algorithmic_gbps": 358.53,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_per_fused_amax_0"
+              ]
+            },
+            "f64_var_mean": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 16809984,
+              "effective_algorithmic_gbps": 288.07,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 2.842170943040401e-14,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_per_fused_var_mean_0"
+              ]
+            },
+            "f64_layer_norm": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 33570816,
+              "effective_algorithmic_gbps": 421.11,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 1.7763568394002505e-15,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_per_fused_native_layer_norm_0"
+              ]
+            },
+            "f64_softmax": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 101.22,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 1.3877787807814457e-17,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_per_fused__softmax_prepare_softmax_online_0"
+              ]
+            }
+          },
+          "round": 2,
+          "clocks_before": [
+            "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 1500 MHz, 5001 MHz, 19 %, Enabled",
+            "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 1905 MHz, 9501 MHz, 0 %, Disabled"
+          ],
+          "clocks_after": [
+            "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 1305 MHz, 5001 MHz, 30 %, Enabled",
+            "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 330 MHz, 5001 MHz, 0 %, Disabled"
+          ]
+        }
+      ],
+      "summary": {
+        "f64_add": {
+          "cubecl_us": [
+            74.84,
+            74.57,
+            74.74
+          ],
+          "triton_us": [
+            74.38,
+            74.4,
+            74.3
+          ],
+          "cubecl_median": 74.74,
+          "triton_median": 74.38,
+          "slower": true,
+          "ratio_c_over_t": 1.0048,
+          "all_cubecl_slower_than_all_triton": true,
+          "classification": "slower"
+        },
+        "f64_mul_add": {
+          "cubecl_us": [
+            96.83,
+            96.74,
+            96.59
+          ],
+          "triton_us": [
+            96.57,
+            96.46,
+            96.6
+          ],
+          "cubecl_median": 96.74,
+          "triton_median": 96.57,
+          "slower": false,
+          "ratio_c_over_t": 1.0018,
+          "all_cubecl_slower_than_all_triton": false,
+          "classification": "within_band"
+        },
+        "f64_exp": {
+          "cubecl_us": [
+            175.48,
+            173.93,
+            178.5
+          ],
+          "triton_us": [
+            178.14,
+            178.13,
+            177.9
+          ],
+          "cubecl_median": 175.48,
+          "triton_median": 178.13,
+          "slower": false,
+          "ratio_c_over_t": 0.9851,
+          "all_cubecl_slower_than_all_triton": false,
+          "classification": "within_band"
+        },
+        "f64_sin": {
+          "cubecl_us": [
+            202.35,
+            204.21,
+            202.91
+          ],
+          "triton_us": [
+            200.14,
+            204.98,
+            202.62
+          ],
+          "cubecl_median": 202.91,
+          "triton_median": 202.62,
+          "slower": false,
+          "ratio_c_over_t": 1.0014,
+          "all_cubecl_slower_than_all_triton": false,
+          "classification": "within_band"
+        },
+        "f64_where": {
+          "cubecl_us": [
+            78.07,
+            78.19,
+            78.19
+          ],
+          "triton_us": [
+            78.01,
+            77.55,
+            78.01
+          ],
+          "cubecl_median": 78.19,
+          "triton_median": 78.01,
+          "slower": false,
+          "ratio_c_over_t": 1.0023,
+          "all_cubecl_slower_than_all_triton": true,
+          "classification": "inconclusive_consistent_disadvantage"
+        },
+        "f64_to_f32": {
+          "cubecl_us": [
+            38.55,
+            38.63,
+            38.65
+          ],
+          "triton_us": [
+            38.36,
+            38.43,
+            38.5
+          ],
+          "cubecl_median": 38.63,
+          "triton_median": 38.43,
+          "slower": true,
+          "ratio_c_over_t": 1.0053,
+          "all_cubecl_slower_than_all_triton": true,
+          "classification": "slower"
+        },
+        "f32_to_f64": {
+          "cubecl_us": [
+            38.63,
+            38.73,
+            38.65
+          ],
+          "triton_us": [
+            38.41,
+            38.36,
+            38.35
+          ],
+          "cubecl_median": 38.65,
+          "triton_median": 38.36,
+          "slower": true,
+          "ratio_c_over_t": 1.0077,
+          "all_cubecl_slower_than_all_triton": true,
+          "classification": "slower"
+        },
+        "f64_bitcast_i64": {
+          "cubecl_us": [
+            50.91,
+            50.89,
+            50.91
+          ],
+          "triton_us": [
+            50.73,
+            50.67,
+            50.76
+          ],
+          "cubecl_median": 50.91,
+          "triton_median": 50.73,
+          "slower": true,
+          "ratio_c_over_t": 1.0035,
+          "all_cubecl_slower_than_all_triton": true,
+          "classification": "slower"
+        },
+        "f64_sum": {
+          "cubecl_us": [
+            37.88,
+            34.99,
+            40.54
+          ],
+          "triton_us": [
+            27.86,
+            28.07,
+            27.97
+          ],
+          "cubecl_median": 37.88,
+          "triton_median": 27.97,
+          "slower": true,
+          "ratio_c_over_t": 1.3543,
+          "all_cubecl_slower_than_all_triton": true,
+          "classification": "slower"
+        },
+        "f64_amax": {
+          "cubecl_us": [
+            85.56,
+            81.47,
+            86.09
+          ],
+          "triton_us": [
+            46.38,
+            45.11,
+            46.84
+          ],
+          "cubecl_median": 85.56,
+          "triton_median": 46.38,
+          "slower": true,
+          "ratio_c_over_t": 1.8447,
+          "all_cubecl_slower_than_all_triton": true,
+          "classification": "slower"
+        },
+        "f64_var_mean": {
+          "cubecl_us": [
+            71.96,
+            71.53,
+            69.26
+          ],
+          "triton_us": [
+            56.89,
+            58.48,
+            58.35
+          ],
+          "cubecl_median": 71.53,
+          "triton_median": 58.35,
+          "slower": true,
+          "ratio_c_over_t": 1.2259,
+          "all_cubecl_slower_than_all_triton": true,
+          "classification": "slower"
+        },
+        "f64_layer_norm": {
+          "cubecl_us": [
+            97.36,
+            97.79,
+            99.43
+          ],
+          "triton_us": [
+            88.31,
+            89.11,
+            79.72
+          ],
+          "cubecl_median": 97.79,
+          "triton_median": 88.31,
+          "slower": true,
+          "ratio_c_over_t": 1.1073,
+          "all_cubecl_slower_than_all_triton": true,
+          "classification": "slower"
+        },
+        "f64_softmax": {
+          "cubecl_us": [
+            368.26,
+            380.67,
+            373.95
+          ],
+          "triton_us": [
+            322.55,
+            314.61,
+            331.48
+          ],
+          "cubecl_median": 373.95,
+          "triton_median": 322.55,
+          "slower": true,
+          "ratio_c_over_t": 1.1594,
+          "all_cubecl_slower_than_all_triton": true,
+          "classification": "slower"
+        }
+      }
+    },
+    "rtx3090": {
+      "captures": [
+        {
+          "backend": "cubecl",
+          "device": "NVIDIA GeForce RTX 3090",
+          "provenance": {
+            "backend": "cubecl",
+            "python_executable": "/home/imi/Projects/pytortch-backend-experiments/.venv/bin/python",
+            "python_version": "3.14.5",
+            "gil_enabled": false,
+            "torch_version": "2.14.1+cu130",
+            "torch_git_version": "5c4886908584029761b579af026dcfb627c84070",
+            "cuda_version": "13.0",
+            "device_name": "NVIDIA GeForce RTX 3090",
+            "compute_capability": [
+              8,
+              6
+            ],
+            "uuid": "GPU-4cec666b-991c-fe31-e63f-6455bc828119",
+            "driver_version": "621.14",
+            "git": {
+              "head": "01bb038d7f3d83912f523f392cc20a1ad50fde34",
+              "dirty": false
+            },
+            "benchmark_script_sha256": "e302bb99dca4c0019803199f7a37d4d0c3031c3b9ef7131873ba4c9fd2e9060d",
+            "calls": 100,
+            "pointwise_elements": 2097152,
+            "reduction_shape": [
+              2048,
+              1024
+            ],
+            "inductor_config": {
+              "max_autotune": false,
+              "coordinate_descent_tuning": false
+            },
+            "native_source_state": {
+              "cubecl": {
+                "changes": "",
+                "tree": "1e58744b8d34f0c60f323dd247c3a5456f8da2e5",
+                "upstream": "831ada82cdb14650934fccc1e68db8edf2fe51e3"
+              },
+              "cubek": {
+                "changes": "",
+                "tree": "aa5bc646cda5453993eab420effaeff6da8e3759",
+                "upstream": "c43230fd4c5c403abba0780217c51d25dfe1d21c"
+              }
+            },
+            "gil_enabled_after_compile": false
+          },
+          "us": {
+            "f64_add": 71.8793399999999,
+            "f64_mul_add": 80.1865600000002,
+            "f64_exp": 385.62801999999994,
+            "f64_sin": 221.33502000000007,
+            "f64_where": 65.04470000000029,
+            "f64_to_f32": 58.769690000000224,
+            "f32_to_f64": 32.51873000000007,
+            "f64_bitcast_i64": 42.87820999999975,
+            "f64_sum": 28.543339999999898,
+            "f64_amax": 79.43427000000001,
+            "f64_var_mean": 51.88324999999978,
+            "f64_layer_norm": 87.32623000000021,
+            "f64_softmax": 413.9871900000001
+          },
+          "details": {
+            "f64_add": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_pointwise",
+              "algorithmic_bytes_total": 50331648,
+              "effective_algorithmic_gbps": 700.22,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_52566ff0a4562407"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "vector_pointwise",
+                  "workgroup": [
+                    64,
+                    1,
+                    1
+                  ],
+                  "vector_width": 2,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f64_mul_add": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_pointwise",
+              "algorithmic_bytes_total": 67108864,
+              "effective_algorithmic_gbps": 836.91,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 1.7763568394002505e-15,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_7edf6dde562367ee"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "vector_pointwise",
+                  "workgroup": [
+                    128,
+                    1,
+                    1
+                  ],
+                  "vector_width": 2,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f64_exp": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_transcendental",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 87.01,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_8c17f28d53319d21"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "vector_pointwise",
+                  "workgroup": [
+                    64,
+                    1,
+                    1
+                  ],
+                  "vector_width": 2,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f64_sin": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_transcendental",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 151.6,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_838a216a2347afdd"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "vector_pointwise",
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vector_width": 2,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f64_where": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 52428800,
+              "effective_algorithmic_gbps": 806.04,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_9f1296f62018b3e2"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "scalar_pointwise",
+                  "workgroup": [
+                    128,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 4,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f64_to_f32": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 25165824,
+              "effective_algorithmic_gbps": 428.21,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_8a16ca804b268de5"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "scalar_pointwise",
+                  "workgroup": [
+                    128,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 4,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f32_to_f64": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 25165824,
+              "effective_algorithmic_gbps": 773.89,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_c41e9fb0b4a71876"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "scalar_pointwise",
+                  "workgroup": [
+                    64,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f64_bitcast_i64": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 782.55,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_83408b95eaba6622"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "vector_pointwise",
+                  "workgroup": [
+                    128,
+                    1,
+                    1
+                  ],
+                  "vector_width": 2,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f64_sum": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 16793600,
+              "effective_algorithmic_gbps": 588.35,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 2.842170943040401e-14,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cube_staged_reduce_kernel_in_f64_acc_f64_out_f64_idx_f64_n_2_k_1_out_v_1_cbcb158d"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 1,
+              "selected_plans": [
+                {
+                  "strategy": "cubek_reduce",
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2,
+                  "candidate": "cube-staged-reduce planes=8"
+                }
+              ]
+            },
+            "f64_amax": {
+              "category": "reduction",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 16793600,
+              "effective_algorithmic_gbps": 211.42,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cube_compose_held_kernel_acc_f64_n_2_c5132a80"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 1,
+              "selected_plans": [
+                {
+                  "strategy": "cubek_composed_reduce",
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2,
+                  "candidate": "cube-held planes=8"
+                }
+              ]
+            },
+            "f64_var_mean": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 16809984,
+              "effective_algorithmic_gbps": 324.0,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 2.842170943040401e-14,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cube_compose_held_kernel_acc_f64_n_2_9e544223"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 1,
+              "selected_plans": [
+                {
+                  "strategy": "cubek_composed_reduce",
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2,
+                  "candidate": "cube-held planes=8"
+                }
+              ]
+            },
+            "f64_layer_norm": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 33570816,
+              "effective_algorithmic_gbps": 384.43,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 1.7763568394002505e-15,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cube_compose_held_kernel_acc_f64_n_2_d118227d"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 1,
+              "selected_plans": [
+                {
+                  "strategy": "cubek_composed_reduce",
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2,
+                  "candidate": "cube-held planes=8"
+                }
+              ]
+            },
+            "f64_softmax": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 81.05,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 1.3877787807814457e-17,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cube_compose_held_kernel_acc_f64_n_2_ebb01fae"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 1,
+              "selected_plans": [
+                {
+                  "strategy": "cubek_composed_reduce",
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2,
+                  "candidate": "cube-held planes=8"
+                }
+              ]
+            }
+          },
+          "round": 0,
+          "clocks_before": [
+            "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 1305 MHz, 5001 MHz, 35 %, Enabled",
+            "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 300 MHz, 5001 MHz, 0 %, Disabled"
+          ],
+          "clocks_after": [
+            "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 1170 MHz, 5001 MHz, 23 %, Enabled",
+            "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 210 MHz, 405 MHz, 0 %, Disabled"
+          ]
+        },
+        {
+          "backend": "triton",
+          "device": "NVIDIA GeForce RTX 3090",
+          "provenance": {
+            "backend": "triton",
+            "python_executable": "/home/imi/Projects/sd-scripts/.venv-wsl/bin/python",
+            "python_version": "3.14.5",
+            "gil_enabled": false,
+            "torch_version": "2.14.1+cu130",
+            "torch_git_version": "5c4886908584029761b579af026dcfb627c84070",
+            "cuda_version": "13.0",
+            "device_name": "NVIDIA GeForce RTX 3090",
+            "compute_capability": [
+              8,
+              6
+            ],
+            "uuid": "GPU-4cec666b-991c-fe31-e63f-6455bc828119",
+            "driver_version": "621.14",
+            "git": {
+              "head": "01bb038d7f3d83912f523f392cc20a1ad50fde34",
+              "dirty": false
+            },
+            "benchmark_script_sha256": "e302bb99dca4c0019803199f7a37d4d0c3031c3b9ef7131873ba4c9fd2e9060d",
+            "calls": 100,
+            "pointwise_elements": 2097152,
+            "reduction_shape": [
+              2048,
+              1024
+            ],
+            "inductor_config": {
+              "max_autotune": false,
+              "coordinate_descent_tuning": false
+            },
+            "triton_version": "3.8.0",
+            "gil_enabled_after_compile": true
+          },
+          "us": {
+            "f64_add": 61.66527000000007,
+            "f64_mul_add": 80.20732999999994,
+            "f64_exp": 358.9249500000001,
+            "f64_sin": 214.97120999999999,
+            "f64_where": 78.30912000000008,
+            "f64_to_f32": 42.892449999999805,
+            "f32_to_f64": 31.733860000000295,
+            "f64_bitcast_i64": 47.66055999999986,
+            "f64_sum": 23.26572000000016,
+            "f64_amax": 35.86957999999987,
+            "f64_var_mean": 45.88021999999987,
+            "f64_layer_norm": 79.63460000000003,
+            "f64_softmax": 382.05994000000015
+          },
+          "details": {
+            "f64_add": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_pointwise",
+              "algorithmic_bytes_total": 50331648,
+              "effective_algorithmic_gbps": 816.21,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused_add_0"
+              ]
+            },
+            "f64_mul_add": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_pointwise",
+              "algorithmic_bytes_total": 67108864,
+              "effective_algorithmic_gbps": 836.69,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 1.7763568394002505e-15,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused_add_mul_0"
+              ]
+            },
+            "f64_exp": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_transcendental",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 93.49,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused_exp_0"
+              ]
+            },
+            "f64_sin": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_transcendental",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 156.09,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused_sin_0"
+              ]
+            },
+            "f64_where": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 52428800,
+              "effective_algorithmic_gbps": 669.51,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused_where_0"
+              ]
+            },
+            "f64_to_f32": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 25165824,
+              "effective_algorithmic_gbps": 586.72,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused__to_copy_0"
+              ]
+            },
+            "f32_to_f64": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 25165824,
+              "effective_algorithmic_gbps": 793.03,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused__to_copy_0"
+              ]
+            },
+            "f64_bitcast_i64": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 704.03,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused_clone_view_0"
+              ]
+            },
+            "f64_sum": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 16793600,
+              "effective_algorithmic_gbps": 721.82,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 2.842170943040401e-14,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_per_fused_sum_0"
+              ]
+            },
+            "f64_amax": {
+              "category": "reduction",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 16793600,
+              "effective_algorithmic_gbps": 468.19,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_per_fused_amax_0"
+              ]
+            },
+            "f64_var_mean": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 16809984,
+              "effective_algorithmic_gbps": 366.39,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 2.842170943040401e-14,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_per_fused_var_mean_0"
+              ]
+            },
+            "f64_layer_norm": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 33570816,
+              "effective_algorithmic_gbps": 421.56,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 1.7763568394002505e-15,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_per_fused_native_layer_norm_0"
+              ]
+            },
+            "f64_softmax": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 87.83,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 1.3877787807814457e-17,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_per_fused__softmax_prepare_softmax_online_0"
+              ]
+            }
+          },
+          "round": 0,
+          "clocks_before": [
+            "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 1125 MHz, 5001 MHz, 28 %, Enabled",
+            "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 210 MHz, 405 MHz, 0 %, Disabled"
+          ],
+          "clocks_after": [
+            "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 1275 MHz, 5001 MHz, 25 %, Enabled",
+            "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 210 MHz, 405 MHz, 0 %, Disabled"
+          ]
+        },
+        {
+          "backend": "triton",
+          "device": "NVIDIA GeForce RTX 3090",
+          "provenance": {
+            "backend": "triton",
+            "python_executable": "/home/imi/Projects/sd-scripts/.venv-wsl/bin/python",
+            "python_version": "3.14.5",
+            "gil_enabled": false,
+            "torch_version": "2.14.1+cu130",
+            "torch_git_version": "5c4886908584029761b579af026dcfb627c84070",
+            "cuda_version": "13.0",
+            "device_name": "NVIDIA GeForce RTX 3090",
+            "compute_capability": [
+              8,
+              6
+            ],
+            "uuid": "GPU-4cec666b-991c-fe31-e63f-6455bc828119",
+            "driver_version": "621.14",
+            "git": {
+              "head": "01bb038d7f3d83912f523f392cc20a1ad50fde34",
+              "dirty": false
+            },
+            "benchmark_script_sha256": "e302bb99dca4c0019803199f7a37d4d0c3031c3b9ef7131873ba4c9fd2e9060d",
+            "calls": 100,
+            "pointwise_elements": 2097152,
+            "reduction_shape": [
+              2048,
+              1024
+            ],
+            "inductor_config": {
+              "max_autotune": false,
+              "coordinate_descent_tuning": false
+            },
+            "triton_version": "3.8.0",
+            "gil_enabled_after_compile": true
+          },
+          "us": {
+            "f64_add": 68.11470999999983,
+            "f64_mul_add": 80.86656000000015,
+            "f64_exp": 202.86299000000005,
+            "f64_sin": 169.69848999999994,
+            "f64_where": 89.27748000000001,
+            "f64_to_f32": 31.42507000000001,
+            "f32_to_f64": 31.401149999999824,
+            "f64_bitcast_i64": 42.04205000000019,
+            "f64_sum": 23.21201999999998,
+            "f64_amax": 50.023120000000034,
+            "f64_var_mean": 56.94541000000007,
+            "f64_layer_norm": 80.04627999999998,
+            "f64_softmax": 356.23368000000016
+          },
+          "details": {
+            "f64_add": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_pointwise",
+              "algorithmic_bytes_total": 50331648,
+              "effective_algorithmic_gbps": 738.92,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused_add_0"
+              ]
+            },
+            "f64_mul_add": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_pointwise",
+              "algorithmic_bytes_total": 67108864,
+              "effective_algorithmic_gbps": 829.87,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 1.7763568394002505e-15,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused_add_mul_0"
+              ]
+            },
+            "f64_exp": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_transcendental",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 165.4,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused_exp_0"
+              ]
+            },
+            "f64_sin": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_transcendental",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 197.73,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused_sin_0"
+              ]
+            },
+            "f64_where": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 52428800,
+              "effective_algorithmic_gbps": 587.26,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused_where_0"
+              ]
+            },
+            "f64_to_f32": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 25165824,
+              "effective_algorithmic_gbps": 800.82,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused__to_copy_0"
+              ]
+            },
+            "f32_to_f64": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 25165824,
+              "effective_algorithmic_gbps": 801.43,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused__to_copy_0"
+              ]
+            },
+            "f64_bitcast_i64": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 798.12,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused_clone_view_0"
+              ]
+            },
+            "f64_sum": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 16793600,
+              "effective_algorithmic_gbps": 723.49,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 2.842170943040401e-14,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_per_fused_sum_0"
+              ]
+            },
+            "f64_amax": {
+              "category": "reduction",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 16793600,
+              "effective_algorithmic_gbps": 335.72,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_per_fused_amax_0"
+              ]
+            },
+            "f64_var_mean": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 16809984,
+              "effective_algorithmic_gbps": 295.19,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 2.842170943040401e-14,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_per_fused_var_mean_0"
+              ]
+            },
+            "f64_layer_norm": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 33570816,
+              "effective_algorithmic_gbps": 419.39,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 1.7763568394002505e-15,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_per_fused_native_layer_norm_0"
+              ]
+            },
+            "f64_softmax": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 94.19,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 1.3877787807814457e-17,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_per_fused__softmax_prepare_softmax_online_0"
+              ]
+            }
+          },
+          "round": 1,
+          "clocks_before": [
+            "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 1185 MHz, 5001 MHz, 22 %, Enabled",
+            "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 210 MHz, 405 MHz, 0 %, Disabled"
+          ],
+          "clocks_after": [
+            "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 1110 MHz, 5001 MHz, 27 %, Enabled",
+            "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 210 MHz, 405 MHz, 0 %, Disabled"
+          ]
+        },
+        {
+          "backend": "cubecl",
+          "device": "NVIDIA GeForce RTX 3090",
+          "provenance": {
+            "backend": "cubecl",
+            "python_executable": "/home/imi/Projects/pytortch-backend-experiments/.venv/bin/python",
+            "python_version": "3.14.5",
+            "gil_enabled": false,
+            "torch_version": "2.14.1+cu130",
+            "torch_git_version": "5c4886908584029761b579af026dcfb627c84070",
+            "cuda_version": "13.0",
+            "device_name": "NVIDIA GeForce RTX 3090",
+            "compute_capability": [
+              8,
+              6
+            ],
+            "uuid": "GPU-4cec666b-991c-fe31-e63f-6455bc828119",
+            "driver_version": "621.14",
+            "git": {
+              "head": "01bb038d7f3d83912f523f392cc20a1ad50fde34",
+              "dirty": false
+            },
+            "benchmark_script_sha256": "e302bb99dca4c0019803199f7a37d4d0c3031c3b9ef7131873ba4c9fd2e9060d",
+            "calls": 100,
+            "pointwise_elements": 2097152,
+            "reduction_shape": [
+              2048,
+              1024
+            ],
+            "inductor_config": {
+              "max_autotune": false,
+              "coordinate_descent_tuning": false
+            },
+            "native_source_state": {
+              "cubecl": {
+                "changes": "",
+                "tree": "1e58744b8d34f0c60f323dd247c3a5456f8da2e5",
+                "upstream": "831ada82cdb14650934fccc1e68db8edf2fe51e3"
+              },
+              "cubek": {
+                "changes": "",
+                "tree": "aa5bc646cda5453993eab420effaeff6da8e3759",
+                "upstream": "c43230fd4c5c403abba0780217c51d25dfe1d21c"
+              }
+            },
+            "gil_enabled_after_compile": false
+          },
+          "us": {
+            "f64_add": 62.00250000000009,
+            "f64_mul_add": 80.35483999999987,
+            "f64_exp": 178.57196000000005,
+            "f64_sin": 427.1830499999998,
+            "f64_where": 65.25970000000014,
+            "f64_to_f32": 31.924589999999945,
+            "f32_to_f64": 32.63979,
+            "f64_bitcast_i64": 42.063780000000094,
+            "f64_sum": 30.15007000000007,
+            "f64_amax": 71.12690000000002,
+            "f64_var_mean": 50.31181000000008,
+            "f64_layer_norm": 72.82620000000007,
+            "f64_softmax": 398.52034000000015
+          },
+          "details": {
+            "f64_add": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_pointwise",
+              "algorithmic_bytes_total": 50331648,
+              "effective_algorithmic_gbps": 811.77,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_52566ff0a4562407"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "vector_pointwise",
+                  "workgroup": [
+                    64,
+                    1,
+                    1
+                  ],
+                  "vector_width": 2,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f64_mul_add": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_pointwise",
+              "algorithmic_bytes_total": 67108864,
+              "effective_algorithmic_gbps": 835.16,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 1.7763568394002505e-15,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_7edf6dde562367ee"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "vector_pointwise",
+                  "workgroup": [
+                    128,
+                    1,
+                    1
+                  ],
+                  "vector_width": 2,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f64_exp": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_transcendental",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 187.9,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_8c17f28d53319d21"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "vector_pointwise",
+                  "workgroup": [
+                    64,
+                    1,
+                    1
+                  ],
+                  "vector_width": 2,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f64_sin": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_transcendental",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 78.55,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_838a216a2347afdd"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "vector_pointwise",
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vector_width": 2,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f64_where": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 52428800,
+              "effective_algorithmic_gbps": 803.39,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_9f1296f62018b3e2"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "scalar_pointwise",
+                  "workgroup": [
+                    128,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 4,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f64_to_f32": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 25165824,
+              "effective_algorithmic_gbps": 788.29,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_8a16ca804b268de5"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "scalar_pointwise",
+                  "workgroup": [
+                    128,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 4,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f32_to_f64": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 25165824,
+              "effective_algorithmic_gbps": 771.02,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_c41e9fb0b4a71876"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "scalar_pointwise",
+                  "workgroup": [
+                    64,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f64_bitcast_i64": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 797.7,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_83408b95eaba6622"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "vector_pointwise",
+                  "workgroup": [
+                    128,
+                    1,
+                    1
+                  ],
+                  "vector_width": 2,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f64_sum": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 16793600,
+              "effective_algorithmic_gbps": 557.0,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 2.842170943040401e-14,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cube_staged_reduce_kernel_in_f64_acc_f64_out_f64_idx_f64_n_2_k_1_out_v_1_cbcb158d"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 1,
+              "selected_plans": [
+                {
+                  "strategy": "cubek_reduce",
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2,
+                  "candidate": "cube-staged-reduce planes=8"
+                }
+              ]
+            },
+            "f64_amax": {
+              "category": "reduction",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 16793600,
+              "effective_algorithmic_gbps": 236.11,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cube_compose_held_kernel_acc_f64_n_2_c5132a80"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 1,
+              "selected_plans": [
+                {
+                  "strategy": "cubek_composed_reduce",
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2,
+                  "candidate": "cube-held planes=8"
+                }
+              ]
+            },
+            "f64_var_mean": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 16809984,
+              "effective_algorithmic_gbps": 334.12,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 2.842170943040401e-14,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cube_compose_held_kernel_acc_f64_n_2_9e544223"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 1,
+              "selected_plans": [
+                {
+                  "strategy": "cubek_composed_reduce",
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2,
+                  "candidate": "cube-held planes=8"
+                }
+              ]
+            },
+            "f64_layer_norm": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 33570816,
+              "effective_algorithmic_gbps": 460.97,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 1.7763568394002505e-15,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cube_compose_held_kernel_acc_f64_n_2_d118227d"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 1,
+              "selected_plans": [
+                {
+                  "strategy": "cubek_composed_reduce",
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2,
+                  "candidate": "cube-held planes=8"
+                }
+              ]
+            },
+            "f64_softmax": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 84.2,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 1.3877787807814457e-17,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cube_compose_held_kernel_acc_f64_n_2_ebb01fae"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 1,
+              "selected_plans": [
+                {
+                  "strategy": "cubek_composed_reduce",
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2,
+                  "candidate": "cube-held planes=8"
+                }
+              ]
+            }
+          },
+          "round": 1,
+          "clocks_before": [
+            "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 1080 MHz, 5001 MHz, 27 %, Enabled",
+            "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 210 MHz, 405 MHz, 0 %, Disabled"
+          ],
+          "clocks_after": [
+            "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 1905 MHz, 9501 MHz, 18 %, Enabled",
+            "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 210 MHz, 405 MHz, 0 %, Disabled"
+          ]
+        },
+        {
+          "backend": "cubecl",
+          "device": "NVIDIA GeForce RTX 3090",
+          "provenance": {
+            "backend": "cubecl",
+            "python_executable": "/home/imi/Projects/pytortch-backend-experiments/.venv/bin/python",
+            "python_version": "3.14.5",
+            "gil_enabled": false,
+            "torch_version": "2.14.1+cu130",
+            "torch_git_version": "5c4886908584029761b579af026dcfb627c84070",
+            "cuda_version": "13.0",
+            "device_name": "NVIDIA GeForce RTX 3090",
+            "compute_capability": [
+              8,
+              6
+            ],
+            "uuid": "GPU-4cec666b-991c-fe31-e63f-6455bc828119",
+            "driver_version": "621.14",
+            "git": {
+              "head": "01bb038d7f3d83912f523f392cc20a1ad50fde34",
+              "dirty": false
+            },
+            "benchmark_script_sha256": "e302bb99dca4c0019803199f7a37d4d0c3031c3b9ef7131873ba4c9fd2e9060d",
+            "calls": 100,
+            "pointwise_elements": 2097152,
+            "reduction_shape": [
+              2048,
+              1024
+            ],
+            "inductor_config": {
+              "max_autotune": false,
+              "coordinate_descent_tuning": false
+            },
+            "native_source_state": {
+              "cubecl": {
+                "changes": "",
+                "tree": "1e58744b8d34f0c60f323dd247c3a5456f8da2e5",
+                "upstream": "831ada82cdb14650934fccc1e68db8edf2fe51e3"
+              },
+              "cubek": {
+                "changes": "",
+                "tree": "aa5bc646cda5453993eab420effaeff6da8e3759",
+                "upstream": "c43230fd4c5c403abba0780217c51d25dfe1d21c"
+              }
+            },
+            "gil_enabled_after_compile": false
+          },
+          "us": {
+            "f64_add": 62.423799999999886,
+            "f64_mul_add": 88.33235999999987,
+            "f64_exp": 154.45897000000008,
+            "f64_sin": 179.2981199999999,
+            "f64_where": 108.86569999999996,
+            "f64_to_f32": 32.04405999999994,
+            "f32_to_f64": 32.56881999999989,
+            "f64_bitcast_i64": 50.28571000000018,
+            "f64_sum": 28.63284000000001,
+            "f64_amax": 62.816269999999925,
+            "f64_var_mean": 54.31101000000015,
+            "f64_layer_norm": 79.04249999999988,
+            "f64_softmax": 403.47457
+          },
+          "details": {
+            "f64_add": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_pointwise",
+              "algorithmic_bytes_total": 50331648,
+              "effective_algorithmic_gbps": 806.29,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_52566ff0a4562407"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "vector_pointwise",
+                  "workgroup": [
+                    64,
+                    1,
+                    1
+                  ],
+                  "vector_width": 2,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f64_mul_add": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_pointwise",
+              "algorithmic_bytes_total": 67108864,
+              "effective_algorithmic_gbps": 759.73,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 1.7763568394002505e-15,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_7edf6dde562367ee"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "vector_pointwise",
+                  "workgroup": [
+                    128,
+                    1,
+                    1
+                  ],
+                  "vector_width": 2,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f64_exp": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_transcendental",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 217.24,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_8c17f28d53319d21"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "vector_pointwise",
+                  "workgroup": [
+                    64,
+                    1,
+                    1
+                  ],
+                  "vector_width": 2,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f64_sin": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_transcendental",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 187.14,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_838a216a2347afdd"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "vector_pointwise",
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vector_width": 2,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f64_where": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 52428800,
+              "effective_algorithmic_gbps": 481.59,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_9f1296f62018b3e2"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "scalar_pointwise",
+                  "workgroup": [
+                    128,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 4,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f64_to_f32": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 25165824,
+              "effective_algorithmic_gbps": 785.35,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_8a16ca804b268de5"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "scalar_pointwise",
+                  "workgroup": [
+                    128,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 4,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f32_to_f64": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 25165824,
+              "effective_algorithmic_gbps": 772.7,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_c41e9fb0b4a71876"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "scalar_pointwise",
+                  "workgroup": [
+                    64,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f64_bitcast_i64": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 667.28,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cubecl5_83408b95eaba6622"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 0,
+              "selected_plans": [
+                {
+                  "strategy": "vector_pointwise",
+                  "workgroup": [
+                    128,
+                    1,
+                    1
+                  ],
+                  "vector_width": 2,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2
+                }
+              ]
+            },
+            "f64_sum": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 16793600,
+              "effective_algorithmic_gbps": 586.52,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 2.842170943040401e-14,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cube_staged_reduce_kernel_in_f64_acc_f64_out_f64_idx_f64_n_2_k_1_out_v_1_cbcb158d"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 1,
+              "selected_plans": [
+                {
+                  "strategy": "cubek_reduce",
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2,
+                  "candidate": "cube-staged-reduce planes=8"
+                }
+              ]
+            },
+            "f64_amax": {
+              "category": "reduction",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 16793600,
+              "effective_algorithmic_gbps": 267.34,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cube_compose_held_kernel_acc_f64_n_2_c5132a80"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 1,
+              "selected_plans": [
+                {
+                  "strategy": "cubek_composed_reduce",
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2,
+                  "candidate": "cube-held planes=8"
+                }
+              ]
+            },
+            "f64_var_mean": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 16809984,
+              "effective_algorithmic_gbps": 309.51,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 2.842170943040401e-14,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cube_compose_held_kernel_acc_f64_n_2_9e544223"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 1,
+              "selected_plans": [
+                {
+                  "strategy": "cubek_composed_reduce",
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2,
+                  "candidate": "cube-held planes=8"
+                }
+              ]
+            },
+            "f64_layer_norm": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 33570816,
+              "effective_algorithmic_gbps": 424.72,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 1.7763568394002505e-15,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cube_compose_held_kernel_acc_f64_n_2_d118227d"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 1,
+              "selected_plans": [
+                {
+                  "strategy": "cubek_composed_reduce",
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2,
+                  "candidate": "cube-held planes=8"
+                }
+              ]
+            },
+            "f64_softmax": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 83.16,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 1.3877787807814457e-17,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "cube_compose_held_kernel_acc_f64_n_2_ebb01fae"
+              ],
+              "cubecl_native_launches_per_call": 1,
+              "cubecl_bridge_launches_per_call": 1,
+              "selected_plans": [
+                {
+                  "strategy": "cubek_composed_reduce",
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vector_width": 1,
+                  "elements_per_unit": 1,
+                  "outputs_per_workgroup": 1,
+                  "plane_width": 0,
+                  "version": 2,
+                  "candidate": "cube-held planes=8"
+                }
+              ]
+            }
+          },
+          "round": 2,
+          "clocks_before": [
+            "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 1905 MHz, 9751 MHz, 18 %, Enabled",
+            "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 210 MHz, 405 MHz, 0 %, Disabled"
+          ],
+          "clocks_after": [
+            "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 1905 MHz, 9501 MHz, 23 %, Enabled",
+            "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 210 MHz, 405 MHz, 0 %, Disabled"
+          ]
+        },
+        {
+          "backend": "triton",
+          "device": "NVIDIA GeForce RTX 3090",
+          "provenance": {
+            "backend": "triton",
+            "python_executable": "/home/imi/Projects/sd-scripts/.venv-wsl/bin/python",
+            "python_version": "3.14.5",
+            "gil_enabled": false,
+            "torch_version": "2.14.1+cu130",
+            "torch_git_version": "5c4886908584029761b579af026dcfb627c84070",
+            "cuda_version": "13.0",
+            "device_name": "NVIDIA GeForce RTX 3090",
+            "compute_capability": [
+              8,
+              6
+            ],
+            "uuid": "GPU-4cec666b-991c-fe31-e63f-6455bc828119",
+            "driver_version": "621.14",
+            "git": {
+              "head": "01bb038d7f3d83912f523f392cc20a1ad50fde34",
+              "dirty": false
+            },
+            "benchmark_script_sha256": "e302bb99dca4c0019803199f7a37d4d0c3031c3b9ef7131873ba4c9fd2e9060d",
+            "calls": 100,
+            "pointwise_elements": 2097152,
+            "reduction_shape": [
+              2048,
+              1024
+            ],
+            "inductor_config": {
+              "max_autotune": false,
+              "coordinate_descent_tuning": false
+            },
+            "triton_version": "3.8.0",
+            "gil_enabled_after_compile": true
+          },
+          "us": {
+            "f64_add": 61.51986000000007,
+            "f64_mul_add": 92.59123999999987,
+            "f64_exp": 248.92020999999997,
+            "f64_sin": 168.33847999999983,
+            "f64_where": 64.68622999999997,
+            "f64_to_f32": 31.64817000000004,
+            "f32_to_f64": 31.13070999999999,
+            "f64_bitcast_i64": 54.563110000000194,
+            "f64_sum": 23.901690000000027,
+            "f64_amax": 37.07464999999991,
+            "f64_var_mean": 43.170290000000115,
+            "f64_layer_norm": 102.20404000000006,
+            "f64_softmax": 364.01910999999996
+          },
+          "details": {
+            "f64_add": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_pointwise",
+              "algorithmic_bytes_total": 50331648,
+              "effective_algorithmic_gbps": 818.14,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused_add_0"
+              ]
+            },
+            "f64_mul_add": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_pointwise",
+              "algorithmic_bytes_total": 67108864,
+              "effective_algorithmic_gbps": 724.79,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 1.7763568394002505e-15,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused_add_mul_0"
+              ]
+            },
+            "f64_exp": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_transcendental",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 134.8,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused_exp_0"
+              ]
+            },
+            "f64_sin": {
+              "category": "pointwise",
+              "accuracy_mode": "f64_transcendental",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 199.33,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused_sin_0"
+              ]
+            },
+            "f64_where": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 52428800,
+              "effective_algorithmic_gbps": 810.51,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused_where_0"
+              ]
+            },
+            "f64_to_f32": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 25165824,
+              "effective_algorithmic_gbps": 795.17,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused__to_copy_0"
+              ]
+            },
+            "f32_to_f64": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 25165824,
+              "effective_algorithmic_gbps": 808.39,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused__to_copy_0"
+              ]
+            },
+            "f64_bitcast_i64": {
+              "category": "pointwise",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 614.97,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_poi_fused_clone_view_0"
+              ]
+            },
+            "f64_sum": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 16793600,
+              "effective_algorithmic_gbps": 702.61,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 2.842170943040401e-14,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_per_fused_sum_0"
+              ]
+            },
+            "f64_amax": {
+              "category": "reduction",
+              "accuracy_mode": "exact_bits",
+              "algorithmic_bytes_total": 16793600,
+              "effective_algorithmic_gbps": 452.97,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 0.0,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_per_fused_amax_0"
+              ]
+            },
+            "f64_var_mean": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 16809984,
+              "effective_algorithmic_gbps": 389.39,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 2.842170943040401e-14,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_per_fused_var_mean_0"
+              ]
+            },
+            "f64_layer_norm": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 33570816,
+              "effective_algorithmic_gbps": 328.47,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 1.7763568394002505e-15,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_per_fused_native_layer_norm_0"
+              ]
+            },
+            "f64_softmax": {
+              "category": "reduction",
+              "accuracy_mode": "f64_reduction",
+              "algorithmic_bytes_total": 33554432,
+              "effective_algorithmic_gbps": 92.18,
+              "correctness_ok": true,
+              "max_abs_err_vs_eager": 1.3877787807814457e-17,
+              "kernels_per_call": 1.0,
+              "kernel_names": [
+                "triton_per_fused__softmax_prepare_softmax_online_0"
+              ]
+            }
+          },
+          "round": 2,
+          "clocks_before": [
+            "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 1905 MHz, 9751 MHz, 23 %, Enabled",
+            "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 210 MHz, 405 MHz, 0 %, Disabled"
+          ],
+          "clocks_after": [
+            "NVIDIA GeForce RTX 3090, GPU-4cec666b-991c-fe31-e63f-6455bc828119, 1305 MHz, 5001 MHz, 30 %, Enabled",
+            "NVIDIA GeForce RTX 3080, GPU-510ddc27-95ac-c62f-d49b-242cc5183c72, 210 MHz, 405 MHz, 0 %, Disabled"
+          ]
+        }
+      ],
+      "summary": {
+        "f64_add": {
+          "cubecl_us": [
+            71.88,
+            62.0,
+            62.42
+          ],
+          "triton_us": [
+            61.67,
+            68.11,
+            61.52
+          ],
+          "cubecl_median": 62.42,
+          "triton_median": 61.67,
+          "slower": false,
+          "ratio_c_over_t": 1.0123,
+          "all_cubecl_slower_than_all_triton": false,
+          "classification": "within_band"
+        },
+        "f64_mul_add": {
+          "cubecl_us": [
+            80.19,
+            80.35,
+            88.33
+          ],
+          "triton_us": [
+            80.21,
+            80.87,
+            92.59
+          ],
+          "cubecl_median": 80.35,
+          "triton_median": 80.87,
+          "slower": false,
+          "ratio_c_over_t": 0.9937,
+          "all_cubecl_slower_than_all_triton": false,
+          "classification": "within_band"
+        },
+        "f64_exp": {
+          "cubecl_us": [
+            385.63,
+            178.57,
+            154.46
+          ],
+          "triton_us": [
+            358.92,
+            202.86,
+            248.92
+          ],
+          "cubecl_median": 178.57,
+          "triton_median": 248.92,
+          "slower": false,
+          "ratio_c_over_t": 0.7174,
+          "all_cubecl_slower_than_all_triton": false,
+          "classification": "within_band"
+        },
+        "f64_sin": {
+          "cubecl_us": [
+            221.34,
+            427.18,
+            179.3
+          ],
+          "triton_us": [
+            214.97,
+            169.7,
+            168.34
+          ],
+          "cubecl_median": 221.34,
+          "triton_median": 169.7,
+          "slower": false,
+          "ratio_c_over_t": 1.3043,
+          "all_cubecl_slower_than_all_triton": false,
+          "classification": "within_band"
+        },
+        "f64_where": {
+          "cubecl_us": [
+            65.04,
+            65.26,
+            108.87
+          ],
+          "triton_us": [
+            78.31,
+            89.28,
+            64.69
+          ],
+          "cubecl_median": 65.26,
+          "triton_median": 78.31,
+          "slower": false,
+          "ratio_c_over_t": 0.8334,
+          "all_cubecl_slower_than_all_triton": false,
+          "classification": "within_band"
+        },
+        "f64_to_f32": {
+          "cubecl_us": [
+            58.77,
+            31.92,
+            32.04
+          ],
+          "triton_us": [
+            42.89,
+            31.43,
+            31.65
+          ],
+          "cubecl_median": 32.04,
+          "triton_median": 31.65,
+          "slower": false,
+          "ratio_c_over_t": 1.0125,
+          "all_cubecl_slower_than_all_triton": false,
+          "classification": "within_band"
+        },
+        "f32_to_f64": {
+          "cubecl_us": [
+            32.52,
+            32.64,
+            32.57
+          ],
+          "triton_us": [
+            31.73,
+            31.4,
+            31.13
+          ],
+          "cubecl_median": 32.57,
+          "triton_median": 31.4,
+          "slower": true,
+          "ratio_c_over_t": 1.0372,
+          "all_cubecl_slower_than_all_triton": true,
+          "classification": "slower"
+        },
+        "f64_bitcast_i64": {
+          "cubecl_us": [
+            42.88,
+            42.06,
+            50.29
+          ],
+          "triton_us": [
+            47.66,
+            42.04,
+            54.56
+          ],
+          "cubecl_median": 42.88,
+          "triton_median": 47.66,
+          "slower": false,
+          "ratio_c_over_t": 0.8997,
+          "all_cubecl_slower_than_all_triton": false,
+          "classification": "within_band"
+        },
+        "f64_sum": {
+          "cubecl_us": [
+            28.54,
+            30.15,
+            28.63
+          ],
+          "triton_us": [
+            23.27,
+            23.21,
+            23.9
+          ],
+          "cubecl_median": 28.63,
+          "triton_median": 23.27,
+          "slower": true,
+          "ratio_c_over_t": 1.2307,
+          "all_cubecl_slower_than_all_triton": true,
+          "classification": "slower"
+        },
+        "f64_amax": {
+          "cubecl_us": [
+            79.43,
+            71.13,
+            62.82
+          ],
+          "triton_us": [
+            35.87,
+            50.02,
+            37.07
+          ],
+          "cubecl_median": 71.13,
+          "triton_median": 37.07,
+          "slower": true,
+          "ratio_c_over_t": 1.9185,
+          "all_cubecl_slower_than_all_triton": true,
+          "classification": "slower"
+        },
+        "f64_var_mean": {
+          "cubecl_us": [
+            51.88,
+            50.31,
+            54.31
+          ],
+          "triton_us": [
+            45.88,
+            56.95,
+            43.17
+          ],
+          "cubecl_median": 51.88,
+          "triton_median": 45.88,
+          "slower": false,
+          "ratio_c_over_t": 1.1308,
+          "all_cubecl_slower_than_all_triton": false,
+          "classification": "within_band"
+        },
+        "f64_layer_norm": {
+          "cubecl_us": [
+            87.33,
+            72.83,
+            79.04
+          ],
+          "triton_us": [
+            79.63,
+            80.05,
+            102.2
+          ],
+          "cubecl_median": 79.04,
+          "triton_median": 80.05,
+          "slower": false,
+          "ratio_c_over_t": 0.9875,
+          "all_cubecl_slower_than_all_triton": false,
+          "classification": "within_band"
+        },
+        "f64_softmax": {
+          "cubecl_us": [
+            413.99,
+            398.52,
+            403.47
+          ],
+          "triton_us": [
+            382.06,
+            356.23,
+            364.02
+          ],
+          "cubecl_median": 403.47,
+          "triton_median": 364.02,
+          "slower": true,
+          "ratio_c_over_t": 1.1084,
+          "all_cubecl_slower_than_all_triton": true,
+          "classification": "slower"
+        }
+      }
+    }
+  }
+}
