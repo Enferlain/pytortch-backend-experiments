@@ -26,6 +26,7 @@ from cubecl_torch.runtime.rules import RuleDomainError, evaluate
 
 _STORAGE_DTYPE_NAMES = (
     "float32",
+    "float64",
     "float16",
     "bfloat16",
     "float8_e4m3fn",

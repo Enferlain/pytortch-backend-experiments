@@ -202,6 +202,7 @@ def welford_fallback(semantic, plans):
 
 BITS = {
     torch.float32: torch.int32,
+    torch.float64: torch.int64,
     torch.float16: torch.int16,
     torch.bfloat16: torch.int16,
 }
@@ -495,6 +496,8 @@ def tolerances(dtype, semantic):
         return 0.016, 0.008
     if dtype == torch.float16:
         return 0.002, 0.001
+    if dtype == torch.float64:
+        return (1e-11, 1e-11) if semantic["schema"] == 3 else (1e-12, 1e-12)
     return (2e-5, 2e-5) if semantic["schema"] == 3 else (2e-6, 2e-6)
 
 

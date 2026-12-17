@@ -76,7 +76,7 @@ pub const DTYPE_FACTS: &[DtypeFact] = &[
         signed: true,
         bits: 8,
     },
-    // Runtime float scalar values only; never storage or arithmetic.
+    // IEEE binary64 float storage, compute, and lifted scalar values.
     DtypeFact {
         name: "float64",
         elem: ElemType::Float(FloatKind::F64),

@@ -52,8 +52,7 @@ FP8_OVERFLOW_POLICY = {
     torch.float8_e4m3fn: "saturate_finite",
     torch.float8_e5m2: "overflow_to_inf",
 }
-# float64 names runtime scalar values only; it is never storage or arithmetic.
-DTYPES = {d: dtypes.BY_TORCH[d].name for d in (*FLOATS, *FP8, *INTEGERS, torch.float64)}
+DTYPES = {d: dtypes.BY_TORCH[d].name for d in (*FLOATS, *FP8, *INTEGERS)}
 
 
 class CubeCLValue(CSEVariable):
@@ -101,12 +100,12 @@ def float_bits(x):
 
 
 def compute_bits(x):
-    """The bits of x's float32 compute value. Its sign is x's: rounding to a
-    16-bit format never changes a sign, but CUDA's conversion makes every NaN
-    the positive canonical one, so sign tests skip the round trip, as Triton."""
-    return CubeCLOps.to_dtype_bitcast(
-        V.kernel.convert(x, torch.float32), torch.int32, torch.float32
-    )
+    """The bits of x's compute value (float64 -> int64, float32/16-bit -> int32).
+    Its sign is x's: rounding to a 16-bit format never changes a sign, but CUDA's
+    conversion makes every NaN the positive canonical one, so sign tests skip the
+    round trip, as Triton."""
+    comp = torch.float64 if x.dtype == torch.float64 else torch.float32
+    return CubeCLOps.to_dtype_bitcast(V.kernel.convert(x, comp), FLOAT_BITS[comp], comp)
 
 
 def from_bits(bits, dtype):
@@ -257,16 +256,18 @@ class CubeCLOps(DefaultHandler):
     @staticmethod
     def copysign(x, y):
         # x's magnitude bits with y's sign bit, as libdevice copysign, on the
-        # float32 compute values (float16/bfloat16 round at the store).
+        # compute values (float64 in 64 bits; float32/16-bit in float32, rounding at store).
         x, y = promoted(x, y)
         dtype = x.semantic_dtype
-        width = torch.iinfo(torch.int32)
+        comp = x.dtype
+        bits_dt = FLOAT_BITS[comp]
+        width = torch.iinfo(bits_dt)
         bits = V.kernel.operation(
             "bitwise_or",
             V.kernel.operation("bitwise_and", compute_bits(x), width.max),
             V.kernel.operation("bitwise_and", compute_bits(y), width.min),
         )
-        result = CubeCLOps.to_dtype_bitcast(bits, torch.float32, torch.int32)
+        result = CubeCLOps.to_dtype_bitcast(bits, comp, bits_dt)
         return V.kernel.convert(result, get_computation_dtype(dtype), semantic=dtype)
 
     @staticmethod
@@ -309,10 +310,16 @@ class CubeCLOps(DefaultHandler):
 
     @staticmethod
     def ldexp(x, n):
-        # musl's scalbnf in float32, selects for its branches: x * 2**n with
-        # one rounding, n wrapped to int32 as eager and Triton. Factors of
-        # 2**127 and 2**-102 bring n into the normal exponent range first.
+        # For float64, emit native CubeCL LdexpOp (CUDA libdevice ldexp(double, int))
+        # with n wrapped to int32 as eager does. For float32/16-bit, keep musl's
+        # scalbnf in float32 unchanged (0-diff on existing non-float64 kernels).
         dtype = x.semantic_dtype
+        if dtype == torch.float64:
+            y = V.kernel.convert(x, torch.float64)
+            n = CubeCLOps.to_dtype(n, torch.int32)
+            return V.kernel.emit(
+                "ldexp", y, n, dtype=torch.float64, semantic=torch.float64
+            )
         y = V.kernel.convert(x, torch.float32)
         n = CubeCLOps.to_dtype(n, torch.int32)
         for factor, bound, op, shift in (
@@ -336,40 +343,60 @@ class CubeCLOps(DefaultHandler):
 
     @staticmethod
     def frexp(x):
-        # musl's frexpf on the float32 bits (float16/bfloat16 values are exact
-        # there): mantissa in [0.5, 1) with x's sign, int32 exponent; a
-        # subnormal is scaled by 2**64 first; zeros, inf and NaN give (x, 0).
+        # musl's frexp on IEEE bits (float64 in 64 bits; float32/16-bit in 32 bits):
+        # mantissa in [0.5, 1) with x's sign, int32 exponent; subnormals scaled by
+        # 2**64 first; zeros, inf and NaN give (x, 0).
         dtype = x.semantic_dtype
+        if dtype == torch.float64:
+            work_dt = torch.float64
+            bits_dt = torch.int64
+            shift = 52
+            exp_mask = 0x7FF
+            bias_minus_1 = 1022
+            mantissa_mask = -0x7FF0_0000_0000_0001
+            half_exp_bits = 0x3FE0_0000_0000_0000
+        else:
+            work_dt = torch.float32
+            bits_dt = torch.int32
+            shift = 23
+            exp_mask = 0xFF
+            bias_minus_1 = 126
+            mantissa_mask = -0x7F800001
+            half_exp_bits = 0x3F000000
         # A float16/bfloat16 value computed in the kernel is rounded to its
         # format first, as eager stores it (a float32 0.99999994 is 1.0 there).
-        x = V.kernel.convert(from_bits(float_bits(x), dtype), torch.float32)
+        x = V.kernel.convert(from_bits(float_bits(x), dtype), work_dt)
         subnormal = V.kernel.operation(
             "bitwise_and",
             V.kernel.operation(
-                "lt", V.kernel.operation("abs", x), torch.finfo(torch.float32).tiny
+                "lt", V.kernel.operation("abs", x), torch.finfo(work_dt).tiny
             ),
             V.kernel.operation("ne", x, 0.0),
         )
         scaled = V.kernel.operation(
             "where", subnormal, V.kernel.operation("mul", x, 2.0**64), x
         )
-        bits = CubeCLOps.to_dtype_bitcast(scaled, torch.int32, torch.float32)
+        bits = CubeCLOps.to_dtype_bitcast(scaled, bits_dt, work_dt)
         biased = V.kernel.operation(
-            "bitwise_and", V.kernel.operation("bitwise_right_shift", bits, 23), 0xFF
+            "bitwise_and",
+            V.kernel.operation("bitwise_right_shift", bits, shift),
+            exp_mask,
         )
-        exponent = V.kernel.operation("sub", biased, 126)
+        exponent = V.kernel.operation("sub", biased, bias_minus_1)
         exponent = V.kernel.operation(
             "where", subnormal, V.kernel.operation("sub", exponent, 64), exponent
         )
-        # Keep the sign and fraction (0x807FFFFF), set the exponent of 0.5.
+        if bits_dt != torch.int32:
+            exponent = CubeCLOps.to_dtype(exponent, torch.int32)
+        # Keep the sign and fraction, set the exponent of 0.5.
         mantissa = CubeCLOps.to_dtype_bitcast(
             V.kernel.operation(
                 "bitwise_or",
-                V.kernel.operation("bitwise_and", bits, -0x7F800001),
-                0x3F000000,
+                V.kernel.operation("bitwise_and", bits, mantissa_mask),
+                half_exp_bits,
             ),
-            torch.float32,
-            torch.int32,
+            work_dt,
+            bits_dt,
         )
         special = V.kernel.operation(
             "bitwise_or",
@@ -449,6 +476,12 @@ class CubeCLOps(DefaultHandler):
     def to_dtype(x, dtype, src_dtype=None, use_compute_types=True):
         if dtype not in (*VALUES, *FP8):
             raise UnsupportedCubeCL(f"cast dtype {dtype}")
+        if (x.dtype == torch.float64 and dtype in FP8) or (
+            x.dtype in FP8 and dtype == torch.float64
+        ):
+            raise UnsupportedCubeCL(
+                f"conversion between float64 and {dtype if x.dtype == torch.float64 else x.dtype} is unsupported"
+            )
         if dtype == torch.bool:
             if x.dtype == torch.bool:
                 return x
@@ -558,6 +591,8 @@ class CubeCLKernel(SIMDKernel):
             return "index"
         if dtype == torch.float32:
             return "float32"
+        if dtype == torch.float64:
+            return "float64"
         raise UnsupportedCubeCL(f"dtype {dtype}")
 
     def record_op_trace(self, name, args, kwargs, result=None):
@@ -588,7 +623,7 @@ class CubeCLKernel(SIMDKernel):
         )
 
     def create_cse_var(self, name, bounds, dtype=None, shape=None):
-        if dtype not in (*VALUES, *FP8, torch.float64) or shape not in (None, ()):
+        if dtype not in (*VALUES, *FP8) or shape not in (None, ()):
             raise UnsupportedCubeCL(f"CSE dtype/shape {dtype}/{shape}")
         return CubeCLValue(name, bounds, dtype, ())
 
@@ -620,6 +655,12 @@ class CubeCLKernel(SIMDKernel):
         semantic = semantic or dtype
         if dtype == x.dtype and semantic == x.semantic_dtype:
             return x
+        if (x.dtype == torch.float64 and dtype in FP8) or (
+            x.dtype in FP8 and dtype == torch.float64
+        ):
+            raise UnsupportedCubeCL(
+                f"conversion between float64 and {dtype if x.dtype == torch.float64 else x.dtype} is unsupported"
+            )
         if dtype in FP8:
             # Never emit a same-format FP8 cast (forbidden at IR boundary).
             if x.dtype == dtype:
@@ -856,22 +897,23 @@ class CubeCLKernel(SIMDKernel):
         return None
 
     def atomic_store(self, name, index, value, mode):
+        dtype = self.check_buffer(name)
         if (
             mode != "atomic_add"
             or self.reduction_kernel
-            or self.check_buffer(name) != torch.float32
+            or dtype not in (torch.float32, torch.float64)
         ):
             raise UnsupportedCubeCL(
                 "unsupported atomic operation/dtype/physical topology"
             )
         self.args.output(name)
-        value = self.convert(value, torch.float32, semantic=torch.float32)
+        value = self.convert(value, dtype, semantic=dtype)
         self.operations.append(
             {
                 "op": "atomic_add",
                 "args": [value.ssa],
-                "dtype": "float32",
-                "semantic_dtype": "float32",
+                "dtype": DTYPES[dtype],
+                "semantic_dtype": DTYPES[dtype],
                 "buffer_name": name,
                 "index": self.check_index(index),
                 "effect": "atomic_rmw",

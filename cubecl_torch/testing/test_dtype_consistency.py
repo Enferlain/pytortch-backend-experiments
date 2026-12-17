@@ -145,7 +145,7 @@ def test_python_internal_dtype_tables_are_coherent():
 
     # Legality vectorization and bridge subsets must lie within descriptor storage,
     # while preserving intentional policy differences (e.g. scalar-only bool,
-    # scalar/codegen-only float64, extern-only complex inputs, pointwise-only FP8).
+    # extern-only complex inputs, pointwise-only FP8).
     bridge_floats = set(legality.BRIDGE_FLOATS)
     assert bridge_floats <= descriptor_names
     assert all(dtypes.BY_NAME[name].kind == "float" for name in bridge_floats)
@@ -154,6 +154,10 @@ def test_python_internal_dtype_tables_are_coherent():
     )
     assert set(legality.POINTWISE_VECTOR_DTYPES) <= descriptor_names
     assert "bool" not in legality.POINTWISE_VECTOR_DTYPES
+    assert "float64" in descriptor_names
+    assert "float64" in artifact_names
+    assert "float64" in launch_names
+    assert "float64" in legality.POINTWISE_VECTOR_DTYPES
     assert set(descriptor.SCALAR_DTYPES) <= set(dtypes.BY_NAME)
     assert set(admission.EXTERN_INPUT_DTYPES).isdisjoint(admission.STORAGE)
 

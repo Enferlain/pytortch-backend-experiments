@@ -17,6 +17,7 @@ DTYPES = tuple(
     dtypes.BY_NAME[name].name
     for name in (
         "float32",
+        "float64",
         "float16",
         "bfloat16",
         "float8_e4m3fn",

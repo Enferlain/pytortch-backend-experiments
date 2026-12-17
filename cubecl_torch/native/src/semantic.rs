@@ -150,6 +150,7 @@ pub(crate) fn check_index(v: &Value, scalars: &[Value], linear: bool) -> Result<
 /// A value dtype's size in bytes.
 fn size(ty: &str) -> Result<u32, Error> {
     Ok(match (ty, integer(ty)) {
+        ("float64", _) => 8,
         ("float32", _) => 4,
         ("float16" | "bfloat16", _) => 2,
         ("float8_e4m3fn" | "float8_e5m2", _) => 1,
@@ -157,12 +158,14 @@ fn size(ty: &str) -> Result<u32, Error> {
         _ => return Err(format!("no size for {ty}").into()),
     })
 }
-const FLOAT: &[&str] = &["float32"];
+const FLOAT: &[&str] = &["float32", "float64"];
 // Numbers exclude bool; INT also excludes floats; ANY is every value dtype.
 const INT: &[&str] = &["int8", "int16", "int32", "int64", "uint8"];
-const NUMBER: &[&str] = &["float32", "int8", "int16", "int32", "int64", "uint8"];
+const NUMBER: &[&str] = &[
+    "float32", "float64", "int8", "int16", "int32", "int64", "uint8",
+];
 const ANY: &[&str] = &[
-    "float32", "bool", "int8", "int16", "int32", "int64", "uint8",
+    "float32", "float64", "bool", "int8", "int16", "int32", "int64", "uint8",
 ];
 // Integers with bool: the bitwise ops.
 const INTEGER: &[&str] = &["bool", "int8", "int16", "int32", "int64", "uint8"];
@@ -259,13 +262,10 @@ pub(crate) fn validate_ops(
     }
     for op in ops {
         let ty = dtype(op)?;
-        // A float64 value exists only as a runtime scalar read, before its cast.
-        let scalar_value = op["op"] == "scalar_value";
         let value = |t: &str| {
-            matches!(t, "float32" | "float16" | "bfloat16")
+            matches!(t, "float32" | "float64" | "float16" | "bfloat16")
                 || (allow_fp8 && fp8_format(t).is_some())
                 || integer(t).is_some()
-                || scalar_value && t == "float64"
         };
         let sem_ty = op["semantic_dtype"]
             .as_str()
@@ -294,6 +294,7 @@ pub(crate) fn validate_ops(
             (_, Some((_, arity, ..))) => *arity,
             ("load" | "constant" | "index" | "scalar_value", _) => 0,
             ("store" | "cast" | "bitcast" | "masked", _) => 1,
+            ("ldexp", _) => 2,
             ("where", _) => 3,
             _ => return Err(format!("unsupported semantic op {name}").into()),
         };
@@ -359,17 +360,15 @@ pub(crate) fn validate_ops(
             }
             "bitcast" => {
                 // Never to or from bool: a reinterpreted byte need not be 0 or 1.
-                if types[0] == "float64"
-                    || types[0] == "bool"
-                    || ty == "bool"
-                    || size(types[0])? != size(ty)?
-                {
+                if types[0] == "bool" || ty == "bool" || size(types[0])? != size(ty)? {
                     return Err("bitcast requires equal sizes".into());
                 }
             }
             "cast" => {
-                if types[0] == "float64" && !matches!(ty, "float32" | "float16" | "bfloat16") {
-                    return Err("float64 scalar values cast only to floating compute".into());
+                if (types[0] == "float64" && fp8_format(ty).is_some())
+                    || (fp8_format(types[0]).is_some() && ty == "float64")
+                {
+                    return Err("float64 <-> fp8 cast is unsupported".into());
                 }
                 if let Some(dst_fp8) = fp8_format(ty) {
                     if types[0] == ty {
@@ -390,6 +389,11 @@ pub(crate) fn validate_ops(
                     }
                 } else if op.get("overflow").is_some() {
                     return Err("cast overflow policy is only valid for fp8 target dtypes".into());
+                }
+            }
+            "ldexp" => {
+                if !FLOAT.contains(&types[0]) || types[1] != "int32" || ty != types[0] {
+                    return Err("ldexp requires float operand and int32 exponent".into());
                 }
             }
             _ => {
@@ -521,7 +525,7 @@ fn wrapping(
 fn value_kind(s: &Scope, v: IrValue) -> Result<Kind, Error> {
     let ty = v.get_type(s.ctx());
     for name in [
-        "float32", "bool", "int8", "int16", "int32", "int64", "uint8",
+        "float32", "float64", "bool", "int8", "int16", "int32", "int64", "uint8",
     ] {
         if elem(name)?.to_type(s.ctx()) == ty {
             return Ok(kind(name));
@@ -787,10 +791,11 @@ pub(crate) fn emit_with(
             "lgamma" => unary!(LgammaOp),
             "pow" => binary!(PowfOp),
             "hypot" => binary!(HypotOp),
+            "ldexp" => binary!(LdexpOp),
             "sqrt" => unary!(SqrtOp),
             "rsqrt" => unary!(RsqrtOp),
             "reciprocal" => {
-                let one = constant(s, &serde_json::json!(1.0), "float32")?;
+                let one = constant(s, &serde_json::json!(1.0), ty)?;
                 s.register_with_result(&FDivOp::new(s.ctx_mut(), one, args[0]))
             }
             "add" if int => wrapping!(IAddOp, args[0], args[1]),
@@ -947,7 +952,8 @@ pub(crate) fn validate_description(
             || schema == 4
                 && matches!(
                     dtype(b)?,
-                    "int8"
+                    "float64"
+                        | "int8"
                         | "int16"
                         | "int32"
                         | "int64"
@@ -1403,5 +1409,74 @@ mod tests {
         ]);
         check(masked_transient_fp8.clone()).unwrap();
         assert!(check_no_fp8(masked_transient_fp8).is_err());
+    }
+
+    #[test]
+    fn float64_ops_bitcast_ldexp_casts_and_fp8_refusal() {
+        check(json!([
+            constant_op("x", "float64", json!(1.5)),
+            constant_op("y", "float64", json!(2.25)),
+            constant_op("e", "int32", json!(-3)),
+            {"id": "sum", "op": "add", "args": ["x", "y"], "dtype": "float64", "semantic_dtype": "float64"},
+            {"id": "rec", "op": "reciprocal", "args": ["sum"], "dtype": "float64", "semantic_dtype": "float64"},
+            {"id": "fma", "op": "fma", "args": ["x", "y", "rec"], "dtype": "float64", "semantic_dtype": "float64"},
+            {"id": "exp", "op": "exp2", "args": ["fma"], "dtype": "float64", "semantic_dtype": "float64"},
+            {"id": "ld", "op": "ldexp", "args": ["exp", "e"], "dtype": "float64", "semantic_dtype": "float64"},
+            {"id": "bits", "op": "bitcast", "args": ["ld"], "dtype": "int64", "semantic_dtype": "int64"},
+            {"id": "back", "op": "bitcast", "args": ["bits"], "dtype": "float64", "semantic_dtype": "float64"},
+            {"id": "cmp", "op": "lt", "args": ["back", "y"], "dtype": "bool", "semantic_dtype": "bool"},
+            {"id": "i32v", "op": "cast", "args": ["back"], "dtype": "int32", "semantic_dtype": "int32"},
+            {"id": "f64_from_i32", "op": "cast", "args": ["i32v"], "dtype": "float64", "semantic_dtype": "float64"},
+            {"id": "bf16v", "op": "cast", "args": ["f64_from_i32"], "dtype": "bfloat16", "semantic_dtype": "bfloat16"},
+        ]))
+        .unwrap();
+
+        // float64 bitcast to mismatched width rejected.
+        assert!(
+            check(json!([
+                constant_op("x", "float64", json!(1.5)),
+                {"id": "b", "op": "bitcast", "args": ["x"], "dtype": "int32", "semantic_dtype": "int32"},
+            ]))
+            .is_err()
+        );
+
+        // ldexp requires float + int32 -> same float.
+        for bad in [
+            json!([
+                constant_op("x", "float64", json!(1.5)),
+                constant_op("e", "int64", json!(2)),
+                {"id": "r", "op": "ldexp", "args": ["x", "e"], "dtype": "float64", "semantic_dtype": "float64"},
+            ]),
+            json!([
+                constant_op("x", "int32", json!(1)),
+                constant_op("e", "int32", json!(2)),
+                {"id": "r", "op": "ldexp", "args": ["x", "e"], "dtype": "int32", "semantic_dtype": "int32"},
+            ]),
+            json!([
+                constant_op("x", "float64", json!(1.5)),
+                constant_op("e", "int32", json!(2)),
+                {"id": "r", "op": "ldexp", "args": ["x", "e"], "dtype": "float32", "semantic_dtype": "float32"},
+            ]),
+        ] {
+            assert!(check(bad.clone()).is_err(), "expected rejection: {bad}");
+        }
+
+        // float64 <-> fp8 remains rejected in both directions.
+        for fp8 in ["float8_e4m3fn", "float8_e5m2"] {
+            assert!(
+                check(json!([
+                    constant_op("x", "float64", json!(1.5)),
+                    {"id": "c", "op": "cast", "args": ["x"], "dtype": fp8, "semantic_dtype": fp8, "overflow": "saturate_finite"},
+                ]))
+                .is_err()
+            );
+            assert!(
+                check(json!([
+                    constant_op("x", fp8, json!(1.5)),
+                    {"id": "c", "op": "cast", "args": ["x"], "dtype": "float64", "semantic_dtype": "float64"},
+                ]))
+                .is_err()
+            );
+        }
     }
 }

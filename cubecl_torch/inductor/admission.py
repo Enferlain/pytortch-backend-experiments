@@ -27,6 +27,10 @@ from cubecl_torch.runtime import dtypes
 
 TRACE = TraceLog()
 FLOATS = tuple(
+    dtypes.BY_NAME[name].torch_dtype
+    for name in ("float32", "float64", "float16", "bfloat16")
+)
+REDUCTION_FLOATS = tuple(
     dtypes.BY_NAME[name].torch_dtype for name in ("float32", "float16", "bfloat16")
 )
 # FP8 storage dtypes are distinct from FLOATS: pointwise storage, select,
@@ -69,7 +73,7 @@ INTEGERS = {
 VALUES = (*FLOATS, *INTEGERS)
 # Tensor storage admitted in float-accumulated reduction kernels (excludes FP8).
 REDUCTION_STORAGE = (
-    *FLOATS,
+    *REDUCTION_FLOATS,
     torch.bool,
     torch.int8,
     torch.int16,
@@ -78,7 +82,16 @@ REDUCTION_STORAGE = (
     torch.uint8,
 )
 # Tensor storage the generated kernels read and write.
-STORAGE = (*REDUCTION_STORAGE, *FP8)
+STORAGE = (
+    *FLOATS,
+    torch.bool,
+    torch.int8,
+    torch.int16,
+    torch.int32,
+    torch.int64,
+    torch.uint8,
+    *FP8,
+)
 # Complex tensors are handled by Inductor's ATen fallbacks, never generated
 # CubeCL kernels (4z8.24). Admitted at backend selection so regions whose
 # complex inputs only feed extern ops compile; pre-fusion still refuses any
@@ -468,10 +481,9 @@ def indirect_reasons(node):
         writes = list(node.read_writes.writes)
         if len(writes) != 1 or not hasattr(writes[0], "name"):
             yield "unsupported atomic destination dependency"
-        elif (
-            torch.are_deterministic_algorithms_enabled()
-            or V.graph.get_dtype(writes[0].name) != torch.float32
-        ):
+        elif torch.are_deterministic_algorithms_enabled() or V.graph.get_dtype(
+            writes[0].name
+        ) not in (torch.float32, torch.float64):
             yield "unsupported atomic dtype or deterministic-mode incompatibility"
     yield from body_reasons(node, PATHS["indirect"])
 
@@ -552,8 +564,8 @@ def body_reasons(n, path):
                 if op.args[2] not in allowed_targets:
                     return f"dtype for {op.target} unsupported: {op.args[2]}"
             if op.target == "reduction" and (
-                op.args[1] not in FLOATS
-                or op.args[2] not in FLOATS
+                op.args[1] not in REDUCTION_FLOATS
+                or op.args[2] not in REDUCTION_FLOATS
                 or op.args[3] not in REDUCTIONS
                 or (
                     op.args[3] in WELFORD
@@ -644,11 +656,14 @@ def body_reasons(n, path):
                     )
                 if target == "to_dtype":
                     src_ty = types.get(operation.args[1])
-                    if src_ty == torch.float64 and operation.args[2] not in FLOATS:
+                    dst_ty = operation.args[2]
+                    if (src_ty == torch.float64 and dst_ty in FP8) or (
+                        src_ty in FP8 and dst_ty == torch.float64
+                    ):
                         raise UnsupportedCubeCL(
-                            "float64 scalar values cast only to floating compute"
+                            f"conversion between float64 and {dst_ty if src_ty == torch.float64 else src_ty} is unsupported"
                         )
-                    if src_ty not in (*allowed_fp8_values, torch.float64):
+                    if src_ty not in allowed_fp8_values:
                         raise UnsupportedCubeCL(
                             f"source dtype for to_dtype unsupported: {src_ty}"
                         )
@@ -664,7 +679,7 @@ def body_reasons(n, path):
                 values = operation.args[4]
                 if not isinstance(values, tuple):
                     values = (values,)
-                if any(types.get(v) not in FLOATS for v in values):
+                if any(types.get(v) not in REDUCTION_FLOATS for v in values):
                     raise UnsupportedCubeCL("unsupported reduction input dtype")
                 types[operation] = operation.args[1]
             elif target == "where":
@@ -672,10 +687,6 @@ def body_reasons(n, path):
                     raise UnsupportedCubeCL("where requires bool predicate")
                 lhs_ty = types.get(operation.args[2])
                 rhs_ty = types.get(operation.args[3])
-                if torch.float64 in (lhs_ty, rhs_ty):
-                    raise UnsupportedCubeCL(
-                        "float64 scalar values require an explicit cast to floating compute"
-                    )
                 if lhs_ty in FP8 or rhs_ty in FP8:
                     if not path.allow_fp8:
                         raise UnsupportedCubeCL(
@@ -702,10 +713,6 @@ def body_reasons(n, path):
             elif target not in ("store", "store_reduction", "check_bounds"):
                 allowed, result, reason = OP_RULES.get(target, ARITHMETIC)
                 operands = [types.get(a) for a in operation.args[1:]]
-                if result == "same" and torch.float64 in operands:
-                    raise UnsupportedCubeCL(
-                        f"float64 scalar values require an explicit cast to floating compute ({target} over torch.float64)"
-                    )
                 if bad := [t for t in operands if t not in allowed]:
                     raise UnsupportedCubeCL(
                         f"{reason} ({target} over {', '.join(str(t) for t in bad)})"

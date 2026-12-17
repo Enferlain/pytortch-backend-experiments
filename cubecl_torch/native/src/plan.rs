@@ -286,11 +286,12 @@ pub fn build(d: &Value) -> Result<cubecl_runtime::kernel::KernelDefinition, Erro
                     return Err("vector addressing requires proven direct linear access".into());
                 }
                 // 16-byte transactions at most over catalog widths (2, 4, 8):
-                // int64 up to 2 lanes, int32/float32 up to 4, 16-bit and 8-bit up to 8.
+                // int64/float64 up to 2 lanes, int32/float32 up to 4, 16-bit and 8-bit up to 8.
                 let ty = op["dtype"].as_str().unwrap();
                 if !matches!(
                     ty,
                     "float32"
+                        | "float64"
                         | "float16"
                         | "bfloat16"
                         | "float8_e4m3fn"
@@ -544,5 +545,84 @@ mod tests {
             });
             build(&copy_w8).unwrap_or_else(|e| panic!("{ty} copy width 8: {e}"));
         }
+    }
+
+    #[test]
+    fn pointwise_float64_vector_masked_and_atomic_rules() {
+        for width in [1u64, 2, 4, 8] {
+            let strategy = if width == 1 {
+                "scalar_pointwise_baseline"
+            } else {
+                "vector_pointwise"
+            };
+            let desc = json!({
+                "schema": 5, "semantic_schema": 4, "index_dtype": "int64",
+                "entrypoint": "cubecl5_f64_vec_test",
+                "physical_plan": {
+                    "version": 2, "strategy": strategy, "workgroup": [256, 1, 1],
+                    "vector_width": width, "elements_per_unit": 1,
+                    "outputs_per_workgroup": 1, "plane_width": 0
+                },
+                "effects": {"rng": null, "mutation": false},
+                "buffers": [
+                    {"access": "read", "dtype": "float64", "offset": {"op": "constant", "value": 0},
+                     "size": [{"op": "scalar", "slot": 0}], "stride": [{"op": "constant", "value": 1}]},
+                    {"access": "write", "dtype": "float64", "offset": {"op": "constant", "value": 0},
+                     "size": [{"op": "scalar", "slot": 0}], "stride": [{"op": "constant", "value": 1}]}
+                ],
+                "numel": {"op": "scalar", "slot": 0},
+                "scalars": [{"dtype": "int64", "id": 0, "positive": true}],
+                "ops": [
+                    {"op": "load", "id": "x", "args": [], "buffer": 0, "dtype": "float64",
+                     "semantic_dtype": "float64", "index": {"op": "linear"}},
+                    {"op": "constant", "id": "e", "args": [], "dtype": "int32",
+                     "semantic_dtype": "int32", "value": -3},
+                    {"op": "ldexp", "id": "s", "args": ["x", "e"], "dtype": "float64",
+                     "semantic_dtype": "float64"},
+                    {"op": "reciprocal", "id": "r", "args": ["s"], "dtype": "float64",
+                     "semantic_dtype": "float64"},
+                    {"op": "store", "args": ["r"], "buffer": 1, "dtype": "float64",
+                     "semantic_dtype": "float64", "index": {"op": "linear"}}
+                ]
+            });
+            let result = build(&desc);
+            if width > 2 {
+                assert!(result.is_err(), "float64 width {width} must exceed 16B");
+            } else {
+                result.unwrap_or_else(|e| panic!("float64 width {width}: {e}"));
+            }
+        }
+
+        // float64 masked region + atomic_add build cleanly under scalar plan.
+        let masked_atomic = json!({
+            "schema": 5, "semantic_schema": 4, "index_dtype": "int64",
+            "entrypoint": "cubecl5_f64_masked_atomic",
+            "physical_plan": {
+                "version": 2, "strategy": "scalar_pointwise_baseline", "workgroup": [256, 1, 1],
+                "vector_width": 1, "elements_per_unit": 1,
+                "outputs_per_workgroup": 1, "plane_width": 0
+            },
+            "effects": {"rng": null, "mutation": true},
+            "buffers": [
+                {"access": "read", "dtype": "float64", "offset": {"op": "constant", "value": 0},
+                 "size": [{"op": "scalar", "slot": 0}], "stride": [{"op": "constant", "value": 1}]},
+                {"access": "write", "dtype": "float64", "offset": {"op": "constant", "value": 0},
+                 "size": [{"op": "scalar", "slot": 0}], "stride": [{"op": "constant", "value": 1}]}
+            ],
+            "numel": {"op": "scalar", "slot": 0},
+            "scalars": [{"dtype": "int64", "id": 0, "positive": true}],
+            "ops": [
+                {"op": "constant", "id": "pred", "args": [], "dtype": "bool",
+                 "semantic_dtype": "bool", "value": true},
+                {"op": "masked", "id": "mv", "args": ["pred"], "dtype": "float64",
+                 "semantic_dtype": "float64", "other": -0.0, "result": "x", "body": [
+                    {"op": "load", "id": "x", "args": [], "buffer": 0, "dtype": "float64",
+                     "semantic_dtype": "float64", "index": {"op": "linear"}}
+                 ]},
+                {"op": "atomic_add", "args": ["mv"], "buffer": 1, "dtype": "float64",
+                 "semantic_dtype": "float64", "index": {"op": "linear"}, "effect": "atomic_rmw"}
+            ]
+        });
+        build(&masked_atomic).unwrap();
     }
 }

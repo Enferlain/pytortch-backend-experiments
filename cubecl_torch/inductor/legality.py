@@ -62,6 +62,7 @@ POINTWISE_VECTOR_DTYPES = (
     *(
         dtypes.BY_NAME[name].name
         for name in (
+            "float64",
             "float8_e4m3fn",
             "float8_e5m2",
             "int8",

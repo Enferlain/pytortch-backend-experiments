@@ -135,7 +135,9 @@ fn validate_region(
                 {
                     return Err("store conversion/arity".into());
                 }
-                if name == "atomic_add" && (ty != "float32" || op["effect"] != "atomic_rmw") {
+                if name == "atomic_add"
+                    && (!matches!(ty, "float32" | "float64") || op["effect"] != "atomic_rmw")
+                {
                     return Err("unsupported atomic dtype/effect".into());
                 }
             }
@@ -182,10 +184,6 @@ fn validate_region(
             let sem_ty = op["semantic_dtype"].as_str().ok_or("mask semantic dtype")?;
             elem(ty)?;
             elem(sem_ty)?;
-            if ty == "float64" || sem_ty == "float64" {
-                // float64 exists only as a scalar_value read before its cast.
-                return Err("mask result dtype float64".into());
-            }
             if (fp8_format(ty).is_some() || fp8_format(sem_ty).is_some()) && ty != sem_ty {
                 return Err("mask fp8 semantic dtype mismatch".into());
             }
