@@ -1,5 +1,5 @@
-//! Reduction combiners (sum, prod, max/min, any, xor_sum, Welford): identity,
-//! combine, plane collectives, and the compensated sum.
+//! Reduction combiners (sum, prod, max/min, any, xor_sum, Welford, argmax/argmin):
+//! identity, combine, plane collectives, and the compensated sum.
 use crate::ir::constant;
 use crate::semantic;
 use cubecl_core::ir::{
@@ -7,14 +7,18 @@ use cubecl_core::ir::{
     dialect::{
         bitwise::{BitwiseAndOp, BitwiseOrOp, BitwiseXorOp},
         cmp::{
-            BoolNotEqualOp, FEqualOp, FLessThanOrEqualOp, FMaxNanOp, FMinNanOp, SMaxOp, SMinOp,
-            UMaxOp, UMinOp,
+            BoolEqualOp, BoolNotEqualOp, FEqualOp, FGreaterThanOp, FLessThanOp, FLessThanOrEqualOp,
+            FMaxNanOp, FMinNanOp, IEqualOp, INotEqualOp, SGreaterThanOp, SLessThanOp, SMaxOp,
+            SMinOp, UGreaterThanOp, ULessThanOp, UMaxOp, UMinOp,
         },
-        general::{CastOp, SelectOp},
-        math::{FAbsOp, FAddOp, FDivOp, FMulOp, FSubOp, IAddOp, IMulOp},
+        general::{BoolNotOp, CastOp, SelectOp},
+        math::{FAbsOp, FAddOp, FDivOp, FMulOp, FSubOp, IAddOp, IMulOp, IsNanOp},
         memory::StoreOp,
     },
-    pliron::{r#type::Typed, value::Value as IrValue},
+    pliron::{
+        r#type::{TypeHandle, Typed},
+        value::Value as IrValue,
+    },
     types::scalar::BoolType,
 };
 use serde_json::{Value, json};
@@ -214,12 +218,21 @@ pub(crate) enum CombinerKind {
     /// Welford of (mean, m2, weight) partials: split second stages, and
     /// masked first stages over (x, 0, 1).
     WelfordCombine,
+    /// Value+index extrema: heterogeneous `(val_acc, i64)` accumulator.
+    /// `ArgMax`/`ArgMin` return index (component 1); `*Value` return value
+    /// (component 0); `*WithValue` expose component 0 (value) and 1 (index).
+    ArgMax,
+    ArgMin,
+    ArgMaxValue,
+    ArgMinValue,
+    ArgMaxWithValue,
+    ArgMinWithValue,
 }
 
-/// A reduction type paired with its accumulator dtype, after CubeK's
-/// `ReduceInstruction`. Values are slices of `arity()` components; every site
-/// that once emitted a sum asks the combiner, in the same order, so the
-/// float32 sum's IR is unchanged.
+/// A reduction type paired with its value accumulator dtype, after CubeK's
+/// `ReduceInstruction`. Values are slices of `arity()` components whose types
+/// are given by `component_types()`. Every site that once emitted a sum asks
+/// the combiner, in the same order, so the float32 sum's IR is unchanged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Combiner {
     pub(crate) kind: CombinerKind,
@@ -248,10 +261,25 @@ impl Combiner {
             "xor_sum" => CombinerKind::XorSum,
             "welford_reduce" => CombinerKind::WelfordReduce,
             "welford_combine" => CombinerKind::WelfordCombine,
+            "argmax" => CombinerKind::ArgMax,
+            "argmin" => CombinerKind::ArgMin,
+            "argmax_value" => CombinerKind::ArgMaxValue,
+            "argmin_value" => CombinerKind::ArgMinValue,
+            "argmax_with_value" => CombinerKind::ArgMaxWithValue,
+            "argmin_with_value" => CombinerKind::ArgMinWithValue,
             _ => return err(),
         };
         let supported = match kind {
-            CombinerKind::Sum | CombinerKind::Prod | CombinerKind::Max | CombinerKind::Min => true,
+            CombinerKind::Sum
+            | CombinerKind::Prod
+            | CombinerKind::Max
+            | CombinerKind::Min
+            | CombinerKind::ArgMax
+            | CombinerKind::ArgMin
+            | CombinerKind::ArgMaxValue
+            | CombinerKind::ArgMinValue
+            | CombinerKind::ArgMaxWithValue
+            | CombinerKind::ArgMinWithValue => true,
             CombinerKind::Any => acc == AccType::Bool,
             CombinerKind::XorSum => !acc.is_float(),
             CombinerKind::WelfordReduce | CombinerKind::WelfordCombine => acc.is_float(),
@@ -262,6 +290,32 @@ impl Combiner {
         Ok(Combiner { kind, acc })
     }
 
+    pub(crate) fn is_welford(self) -> bool {
+        matches!(
+            self.kind,
+            CombinerKind::WelfordReduce | CombinerKind::WelfordCombine
+        )
+    }
+
+    pub(crate) fn is_arg(self) -> bool {
+        matches!(
+            self.kind,
+            CombinerKind::ArgMax
+                | CombinerKind::ArgMin
+                | CombinerKind::ArgMaxValue
+                | CombinerKind::ArgMinValue
+                | CombinerKind::ArgMaxWithValue
+                | CombinerKind::ArgMinWithValue
+        )
+    }
+
+    fn is_argmax(self) -> bool {
+        matches!(
+            self.kind,
+            CombinerKind::ArgMax | CombinerKind::ArgMaxValue | CombinerKind::ArgMaxWithValue
+        )
+    }
+
     pub(crate) fn arity(self) -> usize {
         match self.kind {
             CombinerKind::Sum
@@ -270,7 +324,51 @@ impl Combiner {
             | CombinerKind::Min
             | CombinerKind::Any
             | CombinerKind::XorSum => 1,
+            CombinerKind::ArgMax
+            | CombinerKind::ArgMin
+            | CombinerKind::ArgMaxValue
+            | CombinerKind::ArgMinValue
+            | CombinerKind::ArgMaxWithValue
+            | CombinerKind::ArgMinWithValue => 2,
             CombinerKind::WelfordReduce | CombinerKind::WelfordCombine => 3,
+        }
+    }
+
+    /// Accumulator component types in component order.
+    pub(crate) fn component_types(self) -> Vec<AccType> {
+        match self.kind {
+            CombinerKind::ArgMax
+            | CombinerKind::ArgMin
+            | CombinerKind::ArgMaxValue
+            | CombinerKind::ArgMinValue
+            | CombinerKind::ArgMaxWithValue
+            | CombinerKind::ArgMinWithValue => vec![self.acc, AccType::I64],
+            CombinerKind::WelfordReduce | CombinerKind::WelfordCombine => vec![self.acc; 3],
+            _ => vec![self.acc],
+        }
+    }
+
+    /// Primary SSA result type of the reduction op itself (`op["dtype"]`).
+    pub(crate) fn result_type(self) -> AccType {
+        match self.kind {
+            CombinerKind::ArgMax | CombinerKind::ArgMin => AccType::I64,
+            _ => self.acc,
+        }
+    }
+
+    /// Projected component type for `reduction_component(op, index)`, or `None`
+    /// if this combiner exposes no `reduction_component` projections.
+    pub(crate) fn component_type(self, index: usize) -> Option<AccType> {
+        match self.kind {
+            CombinerKind::WelfordReduce | CombinerKind::WelfordCombine if index < 3 => {
+                Some(self.acc)
+            }
+            CombinerKind::ArgMaxWithValue | CombinerKind::ArgMinWithValue => match index {
+                0 => Some(self.acc),
+                1 => Some(AccType::I64),
+                _ => None,
+            },
+            _ => None,
         }
     }
 
@@ -292,6 +390,12 @@ impl Combiner {
             CombinerKind::XorSum => "xor_sum",
             CombinerKind::WelfordReduce => "welford_reduce",
             CombinerKind::WelfordCombine => "welford_combine",
+            CombinerKind::ArgMax => "argmax",
+            CombinerKind::ArgMin => "argmin",
+            CombinerKind::ArgMaxValue => "argmax_value",
+            CombinerKind::ArgMinValue => "argmin_value",
+            CombinerKind::ArgMaxWithValue => "argmax_with_value",
+            CombinerKind::ArgMinWithValue => "argmin_with_value",
         }
     }
 
@@ -322,22 +426,35 @@ impl Combiner {
                 let zero = constant(s, &json!(0.0), ty)?;
                 Ok(vec![zero; 3])
             }
+            CombinerKind::ArgMax | CombinerKind::ArgMaxValue | CombinerKind::ArgMaxWithValue => {
+                // Full (val_identity, i64::MAX) initialization per F02.
+                Ok(vec![
+                    constant(s, &self.acc.min_value_json(), ty)?,
+                    constant(s, &json!(i64::MAX), "int64")?,
+                ])
+            }
+            CombinerKind::ArgMin | CombinerKind::ArgMinValue | CombinerKind::ArgMinWithValue => {
+                Ok(vec![
+                    constant(s, &self.acc.max_value_json(), ty)?,
+                    constant(s, &json!(i64::MAX), "int64")?,
+                ])
+            }
         }
     }
 
-    /// Fresh locals, each initialised to its identity component; also returns
-    /// the identity values for later neutral stores.
+    /// Fresh locals, each initialised to its identity component with its own
+    /// component type; also returns the identity values for later neutral stores.
     pub(crate) fn identity_locals(
         self,
         s: &Scope,
-        ty: cubecl_core::ir::pliron::r#type::TypeHandle,
+        acc_types: &[TypeHandle; 8],
     ) -> Result<(Vec<IrValue>, Vec<IrValue>), Error> {
         // Identity constants are created once, after the first local, which
         // is where the sum emitted its single constant.
         let mut locals = Vec::new();
         let mut identity = Vec::new();
-        for i in 0..self.arity() {
-            let local = s.create_local_mut(ty, None);
+        for (i, comp_ty) in self.component_types().into_iter().enumerate() {
+            let local = s.create_local_mut(acc_types[comp_ty.index()], None);
             if identity.is_empty() {
                 identity = self.identity(s)?;
             }
@@ -347,9 +464,14 @@ impl Combiner {
         Ok((locals, identity))
     }
 
-    /// One reduced element, given as its `operands()` values, as
-    /// accumulator components.
-    pub(crate) fn lift(self, s: &Scope, values: &[IrValue]) -> Result<Vec<IrValue>, Error> {
+    /// One reduced element, given as its `operands()` values (and `coordinate`
+    /// for `arg*` reductions), as accumulator components.
+    pub(crate) fn lift(
+        self,
+        s: &Scope,
+        values: &[IrValue],
+        coordinate: Option<IrValue>,
+    ) -> Result<Vec<IrValue>, Error> {
         let ty = self.acc.name();
         Ok(match self.kind {
             CombinerKind::Sum
@@ -364,14 +486,27 @@ impl Combiner {
                 constant(s, &json!(1.0), ty)?,
             ],
             CombinerKind::WelfordCombine => values.to_vec(),
+            CombinerKind::ArgMax
+            | CombinerKind::ArgMin
+            | CombinerKind::ArgMaxValue
+            | CombinerKind::ArgMinValue
+            | CombinerKind::ArgMaxWithValue
+            | CombinerKind::ArgMinWithValue => {
+                let idx = coordinate.ok_or("arg reduction requires a reduction coordinate")?;
+                vec![values[0], idx]
+            }
         })
     }
 
     /// The logical reduction result of a final accumulator.
-    /// Multi-value results are read through their components; the
-    /// reduction's own id names the first one.
+    /// `argmax`/`argmin` return component 1 (the `int64` index); all other
+    /// combiners return component 0 (multi-value results also expose components
+    /// via `reduction_component`).
     pub(crate) fn output(self, value: &[IrValue]) -> IrValue {
-        value[0]
+        match self.kind {
+            CombinerKind::ArgMax | CombinerKind::ArgMin => value[1],
+            _ => value[0],
+        }
     }
 
     /// Add one element (its operand values) to a private accumulator.
@@ -383,9 +518,10 @@ impl Combiner {
         s: &Scope,
         old: &[IrValue],
         operands: &[IrValue],
+        coordinate: Option<IrValue>,
     ) -> Result<Vec<IrValue>, Error> {
         if self.kind != CombinerKind::WelfordReduce {
-            let lifted = self.lift(s, operands)?;
+            let lifted = self.lift(s, operands, coordinate)?;
             return Ok(self.combine(s, old, &lifted));
         }
         let (mean, m2, weight, x) = (old[0], old[1], old[2], operands[0]);
@@ -453,6 +589,15 @@ impl Combiner {
             (CombinerKind::WelfordReduce | CombinerKind::WelfordCombine, acc) => {
                 welford_combine(s, acc, lhs, rhs)
             }
+            (
+                CombinerKind::ArgMax
+                | CombinerKind::ArgMin
+                | CombinerKind::ArgMaxValue
+                | CombinerKind::ArgMinValue
+                | CombinerKind::ArgMaxWithValue
+                | CombinerKind::ArgMinWithValue,
+                acc,
+            ) => arg_combine(s, self.is_argmax(), acc, lhs, rhs),
             _ => unreachable!("validated combiner/accumulator pair"),
         }
     }
@@ -465,9 +610,9 @@ impl Combiner {
     /// - Signed integer `sum`/`prod` use the explicit butterfly so every plane
     ///   combine goes through UB-free modular `semantic::wrapping` instead of
     ///   signed C++ `+`/`*` in `plane_reduce`.
-    /// - Float `max`/`min` (NaN-propagating) and `prod`, integer `max`/`min`/
-    ///   `xor_sum`, and bool `xor_sum` use the explicit descending butterfly.
-    /// - Welford is not bitwise commutative, so butterfly lane 0 is broadcast.
+    /// - Welford and `arg*` use descending butterfly XOR + leader `broadcast` so
+    ///   every lane observes lane 0's exact winning value/index (preserving
+    ///   `(-0.0, 0)` on `[-0.0, +0.0]` and exact NaN tie-breaking).
     pub(crate) fn plane(self, s: &Scope, value: &[IrValue]) -> Result<Vec<IrValue>, Error> {
         match (self.kind, self.acc) {
             (CombinerKind::Sum, acc) if acc.is_float() => Ok(vec![s.register_with_result(
@@ -483,7 +628,17 @@ impl Combiner {
                     &cubecl_core::ir::dialect::plane::AllOp::new(s.ctx_mut(), value[0]),
                 )])
             }
-            (CombinerKind::WelfordReduce | CombinerKind::WelfordCombine, _) => {
+            (
+                CombinerKind::WelfordReduce
+                | CombinerKind::WelfordCombine
+                | CombinerKind::ArgMax
+                | CombinerKind::ArgMin
+                | CombinerKind::ArgMaxValue
+                | CombinerKind::ArgMinValue
+                | CombinerKind::ArgMaxWithValue
+                | CombinerKind::ArgMinWithValue,
+                _,
+            ) => {
                 let value = self.butterfly(s, value.to_vec(), &[16, 8, 4, 2, 1])?;
                 Ok(broadcast(s, &value))
             }
@@ -509,6 +664,105 @@ impl Combiner {
         }
         Ok(value)
     }
+}
+
+/// Validity-aware `(value, index)` extrema combination (F02).
+///
+/// Invalid lanes carry `index == i64::MAX`; validity ALWAYS takes precedence
+/// over value comparison so an invalid lane can never beat a valid lane
+/// regardless of payload. Among two valid lanes:
+/// - Floats: NaN beats non-NaN; ties (including two NaNs and `-0.0 == +0.0`)
+///   pick the lower `index`, preserving the winning element's exact value bits.
+/// - Signed / unsigned integers & `bool`: strict order (`False < True`), ties
+///   pick the lower `index`.
+fn arg_combine(
+    s: &Scope,
+    is_argmax: bool,
+    acc: AccType,
+    lhs: &[IrValue],
+    rhs: &[IrValue],
+) -> Vec<IrValue> {
+    let (a_val, a_idx) = (lhs[0], lhs[1]);
+    let (b_val, b_idx) = (rhs[0], rhs[1]);
+    let sentinel = constant(s, &json!(i64::MAX), "int64").expect("i64::MAX constant");
+    let a_valid = s.register_with_result(&INotEqualOp::new(s.ctx_mut(), a_idx, sentinel));
+    let b_valid = s.register_with_result(&INotEqualOp::new(s.ctx_mut(), b_idx, sentinel));
+    let b_lower_idx = s.register_with_result(&SLessThanOp::new(s.ctx_mut(), b_idx, a_idx));
+
+    let value_b_wins = match acc {
+        AccType::F32 | AccType::F64 => {
+            let a_nan = s.register_with_result(&IsNanOp::new(s.ctx_mut(), a_val));
+            let b_nan = s.register_with_result(&IsNanOp::new(s.ctx_mut(), b_val));
+            let not_a_nan = s.register_with_result(&BoolNotOp::new(s.ctx_mut(), a_nan));
+            let not_b_nan = s.register_with_result(&BoolNotOp::new(s.ctx_mut(), b_nan));
+            let both_nan = s.register_with_result(&BitwiseAndOp::new(s.ctx_mut(), a_nan, b_nan));
+            let b_only_nan =
+                s.register_with_result(&BitwiseAndOp::new(s.ctx_mut(), b_nan, not_a_nan));
+            let a_only_nan =
+                s.register_with_result(&BitwiseAndOp::new(s.ctx_mut(), a_nan, not_b_nan));
+            let not_a_only_nan = s.register_with_result(&BoolNotOp::new(s.ctx_mut(), a_only_nan));
+            let better = if is_argmax {
+                s.register_with_result(&FGreaterThanOp::new(s.ctx_mut(), b_val, a_val))
+            } else {
+                s.register_with_result(&FLessThanOp::new(s.ctx_mut(), b_val, a_val))
+            };
+            let eq_val = s.register_with_result(&FEqualOp::new(s.ctx_mut(), b_val, a_val));
+            let equal = s.register_with_result(&BitwiseOrOp::new(s.ctx_mut(), eq_val, both_nan));
+            let tie = s.register_with_result(&BitwiseAndOp::new(s.ctx_mut(), equal, b_lower_idx));
+            let better_or_tie = s.register_with_result(&BitwiseOrOp::new(s.ctx_mut(), better, tie));
+            let candidate =
+                s.register_with_result(&BitwiseOrOp::new(s.ctx_mut(), b_only_nan, better_or_tie));
+            s.register_with_result(&BitwiseAndOp::new(s.ctx_mut(), not_a_only_nan, candidate))
+        }
+        AccType::I8 | AccType::I16 | AccType::I32 | AccType::I64 => {
+            let better = if is_argmax {
+                s.register_with_result(&SGreaterThanOp::new(s.ctx_mut(), b_val, a_val))
+            } else {
+                s.register_with_result(&SLessThanOp::new(s.ctx_mut(), b_val, a_val))
+            };
+            let equal = s.register_with_result(&IEqualOp::new(s.ctx_mut(), b_val, a_val));
+            let tie = s.register_with_result(&BitwiseAndOp::new(s.ctx_mut(), equal, b_lower_idx));
+            s.register_with_result(&BitwiseOrOp::new(s.ctx_mut(), better, tie))
+        }
+        AccType::U8 => {
+            let better = if is_argmax {
+                s.register_with_result(&UGreaterThanOp::new(s.ctx_mut(), b_val, a_val))
+            } else {
+                s.register_with_result(&ULessThanOp::new(s.ctx_mut(), b_val, a_val))
+            };
+            let equal = s.register_with_result(&IEqualOp::new(s.ctx_mut(), b_val, a_val));
+            let tie = s.register_with_result(&BitwiseAndOp::new(s.ctx_mut(), equal, b_lower_idx));
+            s.register_with_result(&BitwiseOrOp::new(s.ctx_mut(), better, tie))
+        }
+        AccType::Bool => {
+            let not_a = s.register_with_result(&BoolNotOp::new(s.ctx_mut(), a_val));
+            let not_b = s.register_with_result(&BoolNotOp::new(s.ctx_mut(), b_val));
+            let better = if is_argmax {
+                s.register_with_result(&BitwiseAndOp::new(s.ctx_mut(), b_val, not_a))
+            } else {
+                s.register_with_result(&BitwiseAndOp::new(s.ctx_mut(), a_val, not_b))
+            };
+            let equal = s.register_with_result(&BoolEqualOp::new(s.ctx_mut(), b_val, a_val));
+            let tie = s.register_with_result(&BitwiseAndOp::new(s.ctx_mut(), equal, b_lower_idx));
+            s.register_with_result(&BitwiseOrOp::new(s.ctx_mut(), better, tie))
+        }
+    };
+
+    let not_a_valid = s.register_with_result(&BoolNotOp::new(s.ctx_mut(), a_valid));
+    let only_b_valid =
+        s.register_with_result(&BitwiseAndOp::new(s.ctx_mut(), b_valid, not_a_valid));
+    let both_valid = s.register_with_result(&BitwiseAndOp::new(s.ctx_mut(), a_valid, b_valid));
+    let both_and_b_wins =
+        s.register_with_result(&BitwiseAndOp::new(s.ctx_mut(), both_valid, value_b_wins));
+    let take_b = s.register_with_result(&BitwiseOrOp::new(
+        s.ctx_mut(),
+        only_b_valid,
+        both_and_b_wins,
+    ));
+
+    let out_val = s.register_with_result(&SelectOp::new(s.ctx_mut(), take_b, b_val, a_val));
+    let out_idx = s.register_with_result(&SelectOp::new(s.ctx_mut(), take_b, b_idx, a_idx));
+    vec![out_val, out_idx]
 }
 
 /// CUDA `__shfl_xor_sync` has no `bool` overload (implicit promotion is
@@ -561,14 +815,7 @@ pub(crate) fn broadcast(s: &Scope, value: &[IrValue]) -> Vec<IrValue> {
 }
 
 /// Chan's parallel Welford update in Triton's guarded form
-/// (`triton_helpers.welford_combine`): equal means give delta 0 (equal
-/// infinities, no inf - inf) and an empty pair gives ratio 0, so a finite
-/// accumulator combined with the (0, 0, 0) identity is unchanged. An empty
-/// lhs gives ratio exactly 1 (not Triton's w_b / w), so the identity on the
-/// left is neutral too under approximate division. The m2 term keeps
-/// Triton's left-to-right product, so non-power-of-two ratios round as
-/// Triton's do, but its delta is 0 when either side is empty: that contributes
-/// exactly 0 even when delta * delta would overflow (Triton's inf * 0 = NaN).
+/// (`triton_helpers.welford_combine`).
 fn welford_combine(s: &Scope, acc: AccType, a: &[IrValue], b: &[IrValue]) -> Vec<IrValue> {
     let ty = acc.name();
     let f = |v: f64| constant(s, &json!(v), ty).unwrap();
@@ -584,8 +831,6 @@ fn welford_combine(s: &Scope, acc: AccType, a: &[IrValue], b: &[IrValue]) -> Vec
     let empty = s.register_with_result(&FEqualOp::new(s.ctx_mut(), weight, f(0.0)));
     let ratio = s.register_with_result(&FDivOp::new(s.ctx_mut(), w_b, weight));
     let ratio = select(empty, f(0.0), ratio);
-    // An empty lhs takes the rhs exactly: w_b / w_b under approximate
-    // division can be 1 - ulp, which would drift the mean of constant rows.
     let lhs_empty = s.register_with_result(&FEqualOp::new(s.ctx_mut(), w_a, f(0.0)));
     let ratio = select(lhs_empty, f(1.0), ratio);
     let mean = add(mean_a, mul(delta, ratio));
@@ -624,6 +869,50 @@ mod tests {
                 assert_eq!(combiner.name(), kind);
                 assert_eq!(combiner.arity(), 1);
                 assert_eq!(combiner.operands(), 1);
+                assert_eq!(combiner.component_types(), vec![acc]);
+                assert_eq!(combiner.result_type(), acc);
+                assert_eq!(combiner.component_type(0), None);
+            }
+            for (kind, expected_kind, expected_res, has_components) in [
+                ("argmax", CombinerKind::ArgMax, AccType::I64, false),
+                ("argmin", CombinerKind::ArgMin, AccType::I64, false),
+                ("argmax_value", CombinerKind::ArgMaxValue, acc, false),
+                ("argmin_value", CombinerKind::ArgMinValue, acc, false),
+                (
+                    "argmax_with_value",
+                    CombinerKind::ArgMaxWithValue,
+                    acc,
+                    true,
+                ),
+                (
+                    "argmin_with_value",
+                    CombinerKind::ArgMinWithValue,
+                    acc,
+                    true,
+                ),
+            ] {
+                let op = json!({"reduction_type": kind, "accumulator_dtype": acc.name()});
+                let combiner = Combiner::from_descriptor(&op).unwrap();
+                assert_eq!(
+                    combiner,
+                    Combiner {
+                        kind: expected_kind,
+                        acc
+                    }
+                );
+                assert!(combiner.is_arg());
+                assert_eq!(combiner.arity(), 2);
+                assert_eq!(combiner.operands(), 1);
+                assert_eq!(combiner.component_types(), vec![acc, AccType::I64]);
+                assert_eq!(combiner.result_type(), expected_res);
+                if has_components {
+                    assert_eq!(combiner.component_type(0), Some(acc));
+                    assert_eq!(combiner.component_type(1), Some(AccType::I64));
+                    assert_eq!(combiner.component_type(2), None);
+                } else {
+                    assert_eq!(combiner.component_type(0), None);
+                    assert_eq!(combiner.component_type(1), None);
+                }
             }
         }
         // any is bool-only.
@@ -686,6 +975,7 @@ mod tests {
             json!({"reduction_type": "any", "accumulator_dtype": "float32"}),
             json!({"reduction_type": "welford_reduce", "accumulator_dtype": "int64"}),
             json!({"reduction_type": "welford_combine", "accumulator_dtype": "bool"}),
+            json!({"reduction_type": "argmax", "accumulator_dtype": "float16"}),
             json!({"reduction_type": "max", "accumulator_dtype": "float16"}),
             json!({"reduction_type": "welford_reduce", "accumulator_dtype": "bfloat16"}),
             json!({"accumulator_dtype": "float32"}),
@@ -728,7 +1018,6 @@ mod tests {
                 strategy,
                 "shared_tree_compensated" | "plane_shared_reference512"
             );
-            // Integer and bool sums must reject float-sum-only strategies too.
             for acc in [
                 AccType::I8,
                 AccType::I16,
@@ -755,6 +1044,12 @@ mod tests {
                     CombinerKind::Min,
                     CombinerKind::WelfordReduce,
                     CombinerKind::WelfordCombine,
+                    CombinerKind::ArgMax,
+                    CombinerKind::ArgMin,
+                    CombinerKind::ArgMaxValue,
+                    CombinerKind::ArgMinValue,
+                    CombinerKind::ArgMaxWithValue,
+                    CombinerKind::ArgMinWithValue,
                 ] {
                     let other = Combiner {
                         kind: other_kind,
@@ -784,6 +1079,14 @@ mod tests {
                 Combiner {
                     kind: CombinerKind::Prod,
                     acc: AccType::I64,
+                },
+                Combiner {
+                    kind: CombinerKind::ArgMax,
+                    acc: AccType::I64,
+                },
+                Combiner {
+                    kind: CombinerKind::ArgMinWithValue,
+                    acc: AccType::I8,
                 },
             ] {
                 assert_eq!(

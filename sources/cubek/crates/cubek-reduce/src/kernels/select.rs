@@ -209,8 +209,10 @@ fn filling_plane_shuffle(
 ///     `f64` accumulators to limit FP64 cross-plane merge cost).
 ///   - `lines >= 16 * lanes` (`>= 512` lines) prefer 8 planes.
 ///   - Shorter contiguous rows prefer 4 planes.
-/// - Strided column reductions (`lines_along == BATCH`) prefer 8 planes for `extent >= 64`,
-///   else 4 planes.
+/// - Strided column reductions (`lines_along == BATCH`) prefer 16 planes when `extent >= 256` and
+///   each lane loads fewer than 16 bytes (`lane_count * input.size() < 16`, e.g. `f32`/`bf16`/`i32`
+///   `ArgMax`/`ArgMin` capped to `lane_count == 2` by `i64` index output, where 8 warps/cube cannot
+///   saturate DRAM), 8 planes for `extent >= 64`, else 4 planes.
 ///
 /// Falls back to [`first_served`] if the preferred plane count is declined on `hw`.
 fn preferred_cube_staged(
@@ -235,6 +237,8 @@ fn preferred_cube_staged(
         } else {
             4
         }
+    } else if extent >= 256 && fallback.blueprint.lane_count * problem.elements.input.size() < 16 {
+        16
     } else if extent >= 64 {
         8
     } else {
@@ -652,6 +656,27 @@ mod tests {
             ReduceSelector::select(hw, &given_too_little_scratch(tensors))
         })
         .check([sum_of_one_long_row()]);
+    }
+
+    #[test]
+    fn strided_sub16b_column_argmax_prefers_16_planes() {
+        let hw = devices::m2_pro();
+        let mut f32_argmax = ReduceRoutineProblem::dense(&[1024, 2048], 0, ReduceOperation::ArgMax);
+        f32_argmax.elements.out = ElemType::Int(cubecl::ir::IntKind::I64);
+        let picked = preferred_cube_staged(&hw, &f32_argmax).unwrap().unwrap();
+        assert_eq!(picked.settings.microkernel.plane_count, 16);
+
+        let mut i64_argmax = ReduceRoutineProblem::dense(&[1024, 2048], 0, ReduceOperation::ArgMax);
+        i64_argmax.elements.input = ElemType::Int(cubecl::ir::IntKind::I64);
+        i64_argmax.elements.accumulator = ElemType::Int(cubecl::ir::IntKind::I64);
+        i64_argmax.elements.out = ElemType::Int(cubecl::ir::IntKind::I64);
+        let picked_i64 = preferred_cube_staged(&hw, &i64_argmax).unwrap().unwrap();
+        assert_eq!(picked_i64.settings.microkernel.plane_count, 8);
+
+        let mut short_argmax = ReduceRoutineProblem::dense(&[64, 2048], 0, ReduceOperation::ArgMax);
+        short_argmax.elements.out = ElemType::Int(cubecl::ir::IntKind::I64);
+        let picked_short = preferred_cube_staged(&hw, &short_argmax).unwrap().unwrap();
+        assert_eq!(picked_short.settings.microkernel.plane_count, 8);
     }
 
     mod launched {

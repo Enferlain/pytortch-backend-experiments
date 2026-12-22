@@ -24,6 +24,14 @@ LONG_REDUCTION_THRESHOLD = 4096
 # signature's ``extent >= WIDE_MIN_EXTENT`` fact covers it (same value).
 LEGACY_FLOAT32_SUM_MIN = 2048
 
+ARG_INDEX_REDUCTION_TYPES = frozenset({"argmax", "argmin"})
+ARG_VALUE_REDUCTION_TYPES = frozenset({"argmax_value", "argmin_value"})
+ARG_WITH_VALUE_REDUCTION_TYPES = frozenset({"argmax_with_value", "argmin_with_value"})
+ARG_REDUCTION_TYPES = (
+    ARG_INDEX_REDUCTION_TYPES
+    | ARG_VALUE_REDUCTION_TYPES
+    | ARG_WITH_VALUE_REDUCTION_TYPES
+)
 # Reduction types the compiler has a combiner for, and the plans whose
 # arithmetic is specific to float sum. Mirrors Combiner in native/src/reduction/combiner.rs.
 REDUCTION_TYPES = frozenset(
@@ -36,6 +44,7 @@ REDUCTION_TYPES = frozenset(
         "xor_sum",
         "welford_reduce",
         "welford_combine",
+        *ARG_REDUCTION_TYPES,
     }
 )
 # Reduction ops structurally supported by `COMPOSED_REDUCE` (Inductor frontend
@@ -50,7 +59,9 @@ EXACT_ACCUMULATOR_DTYPES = frozenset(
     {"int8", "int16", "int32", "int64", "uint8", "bool"}
 )
 FLOAT_DTYPES = frozenset({"float32", "float64", "float16", "bfloat16"})
-EXACT_REDUCTION_TYPES = frozenset({"max", "min", "any", "xor_sum"})
+EXACT_REDUCTION_TYPES = frozenset(
+    {"max", "min", "any", "xor_sum", *ARG_REDUCTION_TYPES}
+)
 SUM_ONLY_STRATEGIES = frozenset(
     {
         "shared_tree_compensated",
@@ -59,7 +70,9 @@ SUM_ONLY_STRATEGIES = frozenset(
         CUBEK_REDUCE,
     }
 )
-FUSED_REDUCTION_TYPES = frozenset({"sum", "prod", "max", "min", "any", "xor_sum"})
+FUSED_REDUCTION_TYPES = frozenset(
+    {"sum", "prod", "max", "min", "any", "xor_sum", "argmax", "argmin"}
+)
 # CubeK vectorizes by shape and strides alone (runtime/bridge.py ALIGNMENT).
 CUBEK_ALIGNMENT = 16
 BRIDGE_FLOATS = tuple(
@@ -153,11 +166,16 @@ def stored_components(semantic):
         value = ops.get(store["args"][0])
         while value is not None and value["op"] == "cast":
             value = ops.get(value["args"][0])
-        found.append(
-            value["index"]
-            if value is not None and value["op"] == "reduction_component"
-            else None
-        )
+        if value is not None and value["op"] == "reduction_component":
+            source = ops.get(value["args"][0]) if value.get("args") else None
+            found.append(
+                value["index"]
+                if source is not None
+                and source.get("reduction_type") in WELFORD_REDUCTION_TYPES
+                else None
+            )
+        else:
+            found.append(None)
     return found
 
 
@@ -461,7 +479,11 @@ def fused_operand(semantic, layouts):
     if rtype not in FUSED_REDUCTION_TYPES:
         return refused(f"fused reduce: a {rtype} reduction is not covered")
     acc = reduction.get("accumulator_dtype")
-    if acc not in COMPOSED_ACCUMULATOR_DTYPES or reduction["dtype"] != acc:
+    expected_red_dtype = "int64" if rtype in ARG_INDEX_REDUCTION_TYPES else acc
+    if (
+        acc not in COMPOSED_ACCUMULATOR_DTYPES
+        or reduction["dtype"] != expected_red_dtype
+    ):
         return refused(f"fused reduce: unsupported accumulator dtype {acc} for {rtype}")
     if rtype == "any" and acc != "bool":
         return refused(f"fused reduce: any requires bool accumulator, got {acc}")
@@ -567,16 +589,17 @@ def composed_operand(semantic, layouts, scalars=()):
         rtype = reduction.get("reduction_type")
         if rtype not in COMPOSED_REDUCTION_TYPES:
             return refused(f"composed reduce: a {rtype} reduction is not covered")
-        red_dtype = reduction.get("dtype")
-        if red_dtype not in COMPOSED_ACCUMULATOR_DTYPES:
-            return refused(
-                f"composed reduce: unsupported reduction dtype {red_dtype} for {rtype}"
-            )
         acc = reduction.get("accumulator_dtype")
-        if acc != red_dtype:
+        if acc not in COMPOSED_ACCUMULATOR_DTYPES:
             return refused(
-                f"composed reduce: accumulator matching {red_dtype} "
-                f"required, found {acc} for {rtype}"
+                f"composed reduce: unsupported accumulator dtype {acc} for {rtype}"
+            )
+        red_dtype = reduction.get("dtype")
+        expected_red_dtype = "int64" if rtype in ARG_INDEX_REDUCTION_TYPES else acc
+        if red_dtype != expected_red_dtype:
+            return refused(
+                f"composed reduce: reduction dtype {expected_red_dtype} "
+                f"required, found {red_dtype} for {rtype}"
             )
         if rtype == "any" and acc != "bool":
             return refused(f"composed reduce: any requires bool accumulator, got {acc}")
@@ -604,21 +627,33 @@ def composed_operand(semantic, layouts, scalars=()):
     for comp in components:
         args = comp.get("args") or ()
         target = reduction_by_id.get(args[0]) if len(args) == 1 else None
-        if (
-            target is None
-            or target.get("reduction_type") not in WELFORD_REDUCTION_TYPES
-        ):
-            return refused(
-                "composed reduce: reduction_component requires a Welford reduction"
+        target_rtype = target.get("reduction_type") if target is not None else None
+        if target_rtype in WELFORD_REDUCTION_TYPES:
+            idx = comp.get("index")
+            if type(idx) is not int or idx not in (0, 1, 2):
+                return refused(
+                    f"composed reduce: reduction_component index {idx!r} out of range (expected 0..3)"
+                )
+            if comp.get("dtype") != target.get("accumulator_dtype"):
+                return refused(
+                    f"composed reduce: unsupported reduction_component dtype {comp.get('dtype')}"
+                )
+        elif target_rtype in ARG_WITH_VALUE_REDUCTION_TYPES:
+            idx = comp.get("index")
+            if type(idx) is not int or idx not in (0, 1):
+                return refused(
+                    f"composed reduce: reduction_component index {idx!r} out of range (expected 0..2)"
+                )
+            expected_comp_dtype = (
+                target.get("accumulator_dtype") if idx == 0 else "int64"
             )
-        idx = comp.get("index")
-        if type(idx) is not int or idx not in (0, 1, 2):
+            if comp.get("dtype") != expected_comp_dtype:
+                return refused(
+                    f"composed reduce: unsupported reduction_component dtype {comp.get('dtype')}"
+                )
+        else:
             return refused(
-                f"composed reduce: reduction_component index {idx!r} out of range (expected 0..3)"
-            )
-        if comp.get("dtype") != target.get("accumulator_dtype"):
-            return refused(
-                f"composed reduce: unsupported reduction_component dtype {comp.get('dtype')}"
+                "composed reduce: reduction_component requires a Welford or arg*_with_value reduction"
             )
 
     def _index_uses_reduction(node):
@@ -762,27 +797,43 @@ def cubek_qualification_reason(plan, semantic, scalars):
         if len(accs) != 1:
             return COMPOSED_UNQUALIFIED_REASON
         (acc,) = accs
-        if (
-            acc not in COMPOSED_ACCUMULATOR_DTYPES
-            or any(
-                r.get("reduction_type") not in COMPOSED_QUALIFIED_REDUCTION_TYPES
-                or r.get("dtype") != acc
-                or r.get("accumulator_dtype") != acc
-                for r in red_ops
-            )
-            or any(c.get("dtype") != acc for c in comp_ops)
-        ):
+        if acc not in COMPOSED_ACCUMULATOR_DTYPES:
             return COMPOSED_UNQUALIFIED_REASON
+        red_by_id = {r.get("id"): r for r in red_ops if "id" in r}
+        for r in red_ops:
+            rtype = r.get("reduction_type")
+            expected_dtype = "int64" if rtype in ARG_INDEX_REDUCTION_TYPES else acc
+            if (
+                rtype not in COMPOSED_QUALIFIED_REDUCTION_TYPES
+                or r.get("dtype") != expected_dtype
+                or r.get("accumulator_dtype") != acc
+            ):
+                return COMPOSED_UNQUALIFIED_REASON
+        for c in comp_ops:
+            c_args = c.get("args") or ()
+            target = red_by_id.get(c_args[0]) if len(c_args) == 1 else None
+            if target is None:
+                return COMPOSED_UNQUALIFIED_REASON
+            target_rtype = target.get("reduction_type")
+            expected_c_dtype = (
+                "int64"
+                if target_rtype in ARG_WITH_VALUE_REDUCTION_TYPES
+                and c.get("index") == 1
+                else acc
+            )
+            if c.get("dtype") != expected_c_dtype:
+                return COMPOSED_UNQUALIFIED_REASON
         return None
     if len(reductions) != 1 or reductions[0]["op"] != "reduction":
         return unqualified
     acc = reductions[0].get("accumulator_dtype")
     rtype = reductions[0].get("reduction_type")
     if plan.strategy == FUSED_REDUCE:
+        expected_red_dtype = "int64" if rtype in ARG_INDEX_REDUCTION_TYPES else acc
         if (
             rtype not in FUSED_REDUCTION_TYPES
             or acc not in COMPOSED_ACCUMULATOR_DTYPES
-            or reductions[0].get("dtype") != acc
+            or reductions[0].get("dtype") != expected_red_dtype
             or (rtype == "any" and acc != "bool")
             or (rtype == "xor_sum" and acc in FLOAT_DTYPES)
         ):

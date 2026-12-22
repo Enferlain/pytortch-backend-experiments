@@ -191,8 +191,13 @@ pub(crate) struct SharedArities([usize; 8]);
 
 impl SharedArities {
     pub(crate) fn record(&mut self, combiner: Combiner) {
-        let slot = &mut self.0[combiner.acc.index()];
-        *slot = (*slot).max(combiner.arity());
+        let mut counts = [0usize; 8];
+        for comp_ty in combiner.component_types() {
+            counts[comp_ty.index()] += 1;
+        }
+        for (slot, &count) in self.0.iter_mut().zip(counts.iter()) {
+            *slot = (*slot).max(count);
+        }
     }
 
     pub(crate) fn get(&self, acc: AccType) -> usize {
@@ -605,8 +610,18 @@ impl Kernel<'_> {
         self.acc_types[acc.index()]
     }
 
-    fn shared_for(&self, acc: AccType) -> &[IrValue] {
-        &self.shared_pools[acc.index()]
+    fn shared_slots(&self, combiner: Combiner) -> Vec<(AccType, IrValue)> {
+        let mut used = [0usize; 8];
+        combiner
+            .component_types()
+            .into_iter()
+            .map(|ty| {
+                let idx = ty.index();
+                let array = self.shared_pools[idx][used[idx]];
+                used[idx] += 1;
+                (ty, array)
+            })
+            .collect()
     }
 
     fn shared_store(&self, s: &Scope, acc: AccType, ptr: IrValue, value: IrValue) {
@@ -677,9 +692,12 @@ impl Kernel<'_> {
             ref arrays,
             ..
         } = self;
-        let fty = self.acc_ty(combiner.acc);
         let accumulators = (0..private_accumulators)
-            .map(|_| combiner.identity_locals(s, fty).map(|(locals, _)| locals))
+            .map(|_| {
+                combiner
+                    .identity_locals(s, &self.acc_types)
+                    .map(|(locals, _)| locals)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let count = constant(s, &json!(private_accumulators), "int64")?;
         let advance = s.register_with_result(&IMulOp::new(s.ctx_mut(), step, count));
@@ -740,7 +758,7 @@ impl Kernel<'_> {
             let pending = batched_loads
                 .then(|| {
                     combiner
-                        .identity_locals(&child, fty)
+                        .identity_locals(&child, &self.acc_types)
                         .map(|(locals, _)| locals)
                 })
                 .transpose()?;
@@ -751,14 +769,14 @@ impl Kernel<'_> {
                 emit(c, &body, arrays, outer, &args, &mut values)?;
                 let operands: Vec<_> = value_ids.iter().map(|id| values[*id]).collect();
                 if let Some(ptr) = &pending {
-                    let lifted = combiner.lift(c, &operands)?;
+                    let lifted = combiner.lift(c, &operands, Some(coordinate))?;
                     for (p, v) in ptr.iter().zip(&lifted) {
                         c.register(&StoreOp::new(c.ctx_mut(), *p, *v));
                     }
                     return Ok(());
                 }
                 let old = load_all(c, accumulator);
-                let new = combiner.accumulate(c, &old, &operands)?;
+                let new = combiner.accumulate(c, &old, &operands, Some(coordinate))?;
                 store_all(c, accumulator, &new);
                 Ok(())
             })?;
@@ -839,7 +857,7 @@ impl Kernel<'_> {
             ..
         } = self;
         let fty = self.acc_ty(combiner.acc);
-        let (accumulator, neutral) = combiner.identity_locals(s, fty)?;
+        let (accumulator, neutral) = combiner.identity_locals(s, &self.acc_types)?;
         // Welford "lanes": one accumulator per vector lane across the loop,
         // merged in lane order after it (Triton's R0_BLOCK accumulators;
         // CubeK keeps one per vector lane too).
@@ -847,12 +865,12 @@ impl Kernel<'_> {
         if private_merge == "lanes" {
             lane_accumulators.push(accumulator.clone());
             for _ in 1..vector_width {
-                lane_accumulators.push(combiner.identity_locals(s, fty)?.0);
+                lane_accumulators.push(combiner.identity_locals(s, &self.acc_types)?.0);
             }
         }
         let mut chains = vec![accumulator.clone()];
         for _ in 1..private_accumulators {
-            chains.push(combiner.identity_locals(s, fty)?.0);
+            chains.push(combiner.identity_locals(s, &self.acc_types)?.0);
         }
         let width = constant(s, &json!(vector_width), "int64")?;
         let begin = s.register_with_result(&IMulOp::new(s.ctx_mut(), unit, width));
@@ -885,7 +903,7 @@ impl Kernel<'_> {
                 (&value_ids, vector_width),
             )?;
             for (value, accumulator) in lanes.into_iter().zip(&lane_accumulators) {
-                store_all(s, accumulator, &combiner.lift(s, &value)?);
+                store_all(s, accumulator, &combiner.lift(s, &value, None)?);
             }
             s.register_with_result(&IAddOp::new(s.ctx_mut(), begin, chunk))
         } else if final_load_batch {
@@ -911,21 +929,24 @@ impl Kernel<'_> {
         // `value` holds one element's operand values; the final-load
         // probe (sum only) passes its lifted pending value, the same
         // single component.
-        let accumulate =
-            |c: &Scope, accumulator: &[IrValue], value: Vec<IrValue>| -> Result<(), Error> {
-                let old = load_all(c, accumulator);
-                let new = if let Some(ptr) = correction {
-                    // Compensation is sum-only (one component).
-                    let low = c.register_with_result(&LoadOp::new(c.ctx_mut(), ptr));
-                    let (sum, low) = compensated_add(c, combiner.acc, old[0], low, value[0])?;
-                    c.register(&StoreOp::new(c.ctx_mut(), ptr, low));
-                    vec![sum]
-                } else {
-                    combiner.accumulate(c, &old, &value)?
-                };
-                store_all(c, accumulator, &new);
-                Ok(())
+        let accumulate = |c: &Scope,
+                          accumulator: &[IrValue],
+                          value: Vec<IrValue>,
+                          coord: Option<IrValue>|
+         -> Result<(), Error> {
+            let old = load_all(c, accumulator);
+            let new = if let Some(ptr) = correction {
+                // Compensation is sum-only (one component).
+                let low = c.register_with_result(&LoadOp::new(c.ctx_mut(), ptr));
+                let (sum, low) = compensated_add(c, combiner.acc, old[0], low, value[0])?;
+                c.register(&StoreOp::new(c.ctx_mut(), ptr, low));
+                vec![sum]
+            } else {
+                combiner.accumulate(c, &old, &value, coord)?
             };
+            store_all(c, accumulator, &new);
+            Ok(())
+        };
         if final_load_batch {
             // The already-established uniform-loop/grouped-load
             // expression, isolated to this one-chain final probe.
@@ -944,21 +965,21 @@ impl Kernel<'_> {
             ));
             branch(&child, live, |c| {
                 emit(c, &body, arrays, outer, &args, &mut local)?;
-                let lifted = combiner.lift(c, &operands(&local))?;
+                let lifted = combiner.lift(c, &operands(&local), None)?;
                 store_all(c, &pending, &lifted);
                 Ok(())
             })?;
             let value = load_all(&child, &pending);
-            accumulate(&child, &accumulator, value)?;
+            accumulate(&child, &accumulator, value, None)?;
         } else if column {
             branch(&child, valid, |c| {
                 emit(c, &body, arrays, outer, &args, &mut local)?;
-                accumulate(c, &accumulator, operands(&local))?;
+                accumulate(c, &accumulator, operands(&local), Some(coordinate))?;
                 Ok(())
             })?;
         } else if vector_width == 1 {
             emit(&child, &body, arrays, outer, &args, &mut local)?;
-            accumulate(&child, &accumulator, operands(&local))?;
+            accumulate(&child, &accumulator, operands(&local), Some(coordinate))?;
         } else if !lane_accumulators.is_empty() {
             self.lane_step(
                 &child,
@@ -1036,7 +1057,7 @@ impl Kernel<'_> {
         (body, value_ids, ready): (&[Value], &[&str], &HashMap<String, IrValue>),
         accumulators: &[Vec<IrValue>],
         coordinate: IrValue,
-        accumulate: &impl Fn(&Scope, &[IrValue], Vec<IrValue>) -> Result<(), Error>,
+        accumulate: &impl Fn(&Scope, &[IrValue], Vec<IrValue>, Option<IrValue>) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let &Kernel {
             vector_width,
@@ -1062,7 +1083,7 @@ impl Kernel<'_> {
             (value_ids, vector_width),
         )?;
         for (value, accumulator) in lanes.into_iter().zip(accumulators) {
-            accumulate(&vector, accumulator, value)?;
+            accumulate(&vector, accumulator, value, None)?;
         }
         vector.terminate_yield();
         let tail = child.branch_child(OpInserter::new_at_block_end(
@@ -1082,6 +1103,7 @@ impl Kernel<'_> {
                     c,
                     accumulator,
                     value_ids.iter().map(|id| values[*id]).collect(),
+                    Some(r),
                 )
             })?;
         }
@@ -1100,7 +1122,7 @@ impl Kernel<'_> {
         (body, value_ids, ready): (&[Value], &[&str], &HashMap<String, IrValue>),
         accumulator: &[IrValue],
         coordinate: IrValue,
-        accumulate: &impl Fn(&Scope, &[IrValue], Vec<IrValue>) -> Result<(), Error>,
+        accumulate: &impl Fn(&Scope, &[IrValue], Vec<IrValue>, Option<IrValue>) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let &Kernel {
             vector_width,
@@ -1125,9 +1147,23 @@ impl Kernel<'_> {
             ready,
             (value_ids, vector_width),
         )?;
-        if combiner.arity() == 1 {
-            for value in lanes {
-                accumulate(&vector, accumulator, value)?;
+        if !combiner.is_welford() {
+            for (lane, value) in lanes.into_iter().enumerate() {
+                let coord = if combiner.is_arg() {
+                    if lane == 0 {
+                        Some(coordinate)
+                    } else {
+                        let off = constant(&vector, &json!(lane), "int64")?;
+                        Some(vector.register_with_result(&IAddOp::new(
+                            vector.ctx_mut(),
+                            coordinate,
+                            off,
+                        )))
+                    }
+                } else {
+                    None
+                };
+                accumulate(&vector, accumulator, value, coord)?;
             }
         } else {
             // Welford: the contiguous lanes combine as a balanced
@@ -1136,7 +1172,7 @@ impl Kernel<'_> {
             // combine into the accumulator.
             let mut level = lanes
                 .iter()
-                .map(|v| combiner.lift(&vector, v))
+                .map(|v| combiner.lift(&vector, v, None))
                 .collect::<Result<Vec<_>, _>>()?;
             while level.len() > 1 {
                 level = level
@@ -1170,6 +1206,7 @@ impl Kernel<'_> {
                     c,
                     accumulator,
                     value_ids.iter().map(|id| values[*id]).collect(),
+                    Some(r),
                 )?;
                 Ok(())
             })?;
@@ -1222,10 +1259,13 @@ impl Kernel<'_> {
             zero,
             ..
         } = self;
-        let fty = self.acc_ty(combiner.acc);
-        let shared = self.shared_for(combiner.acc);
+        let shared = self.shared_slots(combiner);
         let owner_value = owner_result
-            .then(|| combiner.identity_locals(s, fty).map(|(locals, _)| locals))
+            .then(|| {
+                combiner
+                    .identity_locals(s, &self.acc_types)
+                    .map(|(locals, _)| locals)
+            })
             .transpose()?;
         // The reference-derived plan fixes the complete butterfly
         // order as well as private work assignment. Existing plans
@@ -1240,8 +1280,8 @@ impl Kernel<'_> {
         let plane_lane = s.register_with_result(&SRemOp::new(s.ctx_mut(), unit, divisor));
         let leader = s.register_with_result(&IEqualOp::new(s.ctx_mut(), plane_lane, zero));
         branch(s, leader, |c| {
-            for (array, value) in shared.iter().zip(&plane_value) {
-                self.shared_store(c, combiner.acc, pointer(c, *array, plane_id), *value);
+            for (&(comp_ty, array), value) in shared.iter().zip(&plane_value) {
+                self.shared_store(c, comp_ty, pointer(c, array, plane_id), *value);
             }
             Ok(())
         })?;
@@ -1249,12 +1289,12 @@ impl Kernel<'_> {
         let first_plane = s.register_with_result(&IEqualOp::new(s.ctx_mut(), plane_id, zero));
         branch(s, first_plane, |c| {
             // Lanes beyond the plane count keep the identity.
-            let (local, _) = combiner.identity_locals(c, fty)?;
+            let (local, _) = combiner.identity_locals(c, &self.acc_types)?;
             let count = constant(c, &json!(shared_size), "int64")?;
             let live = c.register_with_result(&SLessThanOp::new(c.ctx_mut(), plane_lane, count));
             branch(c, live, |a| {
-                for (array, l) in shared.iter().zip(&local) {
-                    let value = self.shared_load(a, combiner.acc, pointer(a, *array, plane_lane));
+                for (&(comp_ty, array), l) in shared.iter().zip(&local) {
+                    let value = self.shared_load(a, comp_ty, pointer(a, array, plane_lane));
                     a.register(&StoreOp::new(a.ctx_mut(), *l, value));
                 }
                 Ok(())
@@ -1273,8 +1313,8 @@ impl Kernel<'_> {
                 store_all(c, local, &final_value);
             } else {
                 branch(c, leader, |a| {
-                    for (array, value) in shared.iter().zip(&final_value) {
-                        self.shared_store(a, combiner.acc, pointer(a, *array, zero), *value);
+                    for (&(comp_ty, array), value) in shared.iter().zip(&final_value) {
+                        self.shared_store(a, comp_ty, pointer(a, array, zero), *value);
                     }
                     Ok(())
                 })?;
@@ -1287,8 +1327,7 @@ impl Kernel<'_> {
             sync(s);
             shared
                 .iter()
-                .take(combiner.arity())
-                .map(|array| self.shared_load(s, combiner.acc, pointer(s, *array, zero)))
+                .map(|&(comp_ty, array)| self.shared_load(s, comp_ty, pointer(s, array, zero)))
                 .collect()
         })
     }
@@ -1310,17 +1349,17 @@ impl Kernel<'_> {
             zero,
             ..
         } = self;
-        let shared = self.shared_for(combiner.acc);
-        for (array, value) in shared.iter().zip(&partial) {
-            let target = pointer(s, *array, self.shared_index(s, unit));
-            self.shared_store(s, combiner.acc, target, *value);
+        let shared = self.shared_slots(combiner);
+        for (&(comp_ty, array), value) in shared.iter().zip(&partial) {
+            let target = pointer(s, array, self.shared_index(s, unit));
+            self.shared_store(s, comp_ty, target, *value);
         }
         // Compensation is sum-only: its residuals share component 0's
         // array, offset by the cooperation width.
         let correction_ptr = |c: &Scope, r: IrValue| {
             let delta = constant(c, &json!(cooperation), "int64").unwrap();
             let index = c.register_with_result(&IAddOp::new(c.ctx_mut(), r, delta));
-            pointer(c, shared[0], index)
+            pointer(c, shared[0].1, index)
         };
         if let Some(c) = correction {
             let low = s.register_with_result(&LoadOp::new(s.ctx_mut(), c));
@@ -1334,20 +1373,25 @@ impl Kernel<'_> {
             branch(s, active, |child| {
                 let rhs_unit =
                     child.register_with_result(&IAddOp::new(child.ctx_mut(), unit, width));
-                let arrays = &shared[..combiner.arity()];
                 let mut lhs_ptr = Vec::new();
                 let mut rhs_ptr = Vec::new();
-                for array in arrays {
-                    lhs_ptr.push(pointer(child, *array, self.shared_index(child, unit)));
-                    rhs_ptr.push(pointer(child, *array, self.shared_index(child, rhs_unit)));
+                for &(comp_ty, array) in &shared {
+                    lhs_ptr.push((
+                        comp_ty,
+                        pointer(child, array, self.shared_index(child, unit)),
+                    ));
+                    rhs_ptr.push((
+                        comp_ty,
+                        pointer(child, array, self.shared_index(child, rhs_unit)),
+                    ));
                 }
                 let lhs: Vec<_> = lhs_ptr
                     .iter()
-                    .map(|p| self.shared_load(child, combiner.acc, *p))
+                    .map(|&(comp_ty, p)| self.shared_load(child, comp_ty, p))
                     .collect();
                 let rhs: Vec<_> = rhs_ptr
                     .iter()
-                    .map(|p| self.shared_load(child, combiner.acc, *p))
+                    .map(|&(comp_ty, p)| self.shared_load(child, comp_ty, p))
                     .collect();
                 let new = if compensated {
                     let lhs_low_ptr = correction_ptr(child, unit);
@@ -1365,18 +1409,18 @@ impl Kernel<'_> {
                 } else {
                     combiner.combine(child, &lhs, &rhs)
                 };
-                for (p, v) in lhs_ptr.iter().zip(&new) {
-                    self.shared_store(child, combiner.acc, *p, *v);
+                for (&(comp_ty, p), v) in lhs_ptr.iter().zip(&new) {
+                    self.shared_store(child, comp_ty, p, *v);
                 }
                 Ok(())
             })?;
             sync(s);
         }
-        let high: Vec<_> = shared[..combiner.arity()]
+        let high: Vec<_> = shared
             .iter()
-            .map(|array| {
-                let root = pointer(s, *array, lane_outer);
-                self.shared_load(s, combiner.acc, root)
+            .map(|&(comp_ty, array)| {
+                let root = pointer(s, array, lane_outer);
+                self.shared_load(s, comp_ty, root)
             })
             .collect();
         Ok(if compensated {
@@ -1881,5 +1925,130 @@ mod tests {
         assert_eq!(worst_case.total_bytes(512), 48 * 512);
         assert!(worst_case.total_bytes(512) + 8 * 512 <= 56 * 512);
         assert!(worst_case.total_bytes(512) + 8 * 512 <= 49152);
+    }
+
+    #[test]
+    fn arg_reductions_compile_to_cuda_and_verify_worst_case_56b_shared_accounting() {
+        use cubecl_cpp::{
+            shared::{CompilationOptions, CppCompiler},
+            target::Cuda,
+        };
+        use cubecl_runtime::compiler::Compiler;
+
+        let mut compiler = CppCompiler::<Cuda>::default();
+        let opts = CompilationOptions::default();
+
+        for (rtype, val_ty) in [
+            ("argmax", "float32"),
+            ("argmin", "float64"),
+            ("argmax", "int8"),
+            ("argmin", "int64"),
+            ("argmax", "uint8"),
+            ("argmin", "bool"),
+            ("argmax_value", "float32"),
+            ("argmin_value", "int32"),
+            ("argmax_with_value", "float32"),
+            ("argmin_with_value", "int64"),
+        ] {
+            let is_with_val = matches!(rtype, "argmax_with_value" | "argmin_with_value");
+            let out_ty = if matches!(rtype, "argmax" | "argmin") {
+                "int64"
+            } else {
+                val_ty
+            };
+            let mut buffers = vec![
+                json!({"access": "read", "dtype": val_ty, "offset": {"op": "constant", "value": 0},
+                       "size": [{"op": "scalar", "slot": 0}, {"op": "scalar", "slot": 1}],
+                       "stride": [{"op": "scalar", "slot": 1}, {"op": "constant", "value": 1}]}),
+                json!({"access": "write", "dtype": out_ty, "offset": {"op": "constant", "value": 0},
+                       "size": [{"op": "scalar", "slot": 0}], "stride": [{"op": "constant", "value": 1}]}),
+            ];
+            let mut ops = vec![
+                json!({"op": "load", "id": "x", "args": [], "buffer": 0, "dtype": val_ty,
+                       "semantic_dtype": val_ty,
+                       "index": {"op": "add", "args": [{"op": "mul", "args": [{"op": "linear"}, {"op": "scalar", "slot": 1}]}, {"op": "reduction"}]}}),
+                json!({"op": "reduction", "id": "r", "args": ["x"], "dtype": out_ty,
+                       "semantic_dtype": out_ty, "source_dtype": val_ty,
+                       "accumulator_dtype": val_ty, "reduction_type": rtype}),
+            ];
+            if is_with_val {
+                buffers.push(json!({"access": "write", "dtype": "int64", "offset": {"op": "constant", "value": 0},
+                       "size": [{"op": "scalar", "slot": 0}], "stride": [{"op": "constant", "value": 1}]}));
+                ops.push(
+                    json!({"op": "reduction_component", "id": "v", "args": ["r"], "index": 0,
+                       "dtype": val_ty, "semantic_dtype": val_ty}),
+                );
+                ops.push(
+                    json!({"op": "reduction_component", "id": "idx", "args": ["r"], "index": 1,
+                       "dtype": "int64", "semantic_dtype": "int64"}),
+                );
+                ops.push(json!({"op": "store", "args": ["v"], "buffer": 1, "dtype": val_ty,
+                       "semantic_dtype": val_ty, "index": {"op": "linear"}, "iteration_scope": "outer"}));
+                ops.push(json!({"op": "store", "args": ["idx"], "buffer": 2, "dtype": "int64",
+                       "semantic_dtype": "int64", "index": {"op": "linear"}, "iteration_scope": "outer"}));
+            } else {
+                ops.push(json!({"op": "store", "args": ["r"], "buffer": 1, "dtype": out_ty,
+                       "semantic_dtype": out_ty, "index": {"op": "linear"}, "iteration_scope": "outer"}));
+            }
+            let d = json!({
+                "schema": 3, "index_dtype": "int64",
+                "entrypoint": format!("cubecl5_{rtype}_{val_ty}_test"),
+                "buffers": buffers,
+                "numel": {"op": "scalar", "slot": 0},
+                "outer": {"op": "scalar", "slot": 0},
+                "reduction_extent": {"op": "scalar", "slot": 1},
+                "scalars": [
+                    {"dtype": "int64", "id": 0, "positive": true},
+                    {"dtype": "int64", "id": 1, "positive": true}
+                ],
+                "ops": ops
+            });
+            for (wg, strat, vw) in [
+                ([256, 1, 1], "shared_tree", 1),
+                ([256, 1, 1], "plane_shared", 1),
+                ([32, 4, 1], "independent_planes", 1),
+                ([32, 4, 1], "coalesced_columns", 1),
+            ] {
+                let def = build_physical(&d, wg, strat, vw, 1, "halving")
+                    .unwrap_or_else(|e| panic!("build {rtype}/{val_ty} {strat}: {e}"));
+                let compiled = compiler
+                    .compile(def, &opts)
+                    .unwrap_or_else(|e| panic!("compile {rtype}/{val_ty} {strat}: {e}"));
+                if strat == "independent_planes" {
+                    assert_eq!(compiled.shared_memory_size, 0);
+                }
+            }
+            if val_ty == "float32" {
+                let def = build_physical(&d, [256, 1, 1], "plane_shared", 4, 1, "halving")
+                    .unwrap_or_else(|e| panic!("vec4 {rtype}/{val_ty}: {e}"));
+                compiler.compile(def, &opts).unwrap();
+            }
+            assert!(
+                build_physical(&d, [256, 1, 1], "shared_tree_compensated", 1, 1, "halving")
+                    .is_err()
+            );
+        }
+
+        // Exact worst-case 4-reduction shared-memory accounting against launcher.c (56 B/unit <= 49152 B).
+        let mut worst = SharedArities::default();
+        worst.record(Combiner {
+            kind: CombinerKind::WelfordReduce,
+            acc: AccType::F64,
+        });
+        worst.record(Combiner {
+            kind: CombinerKind::ArgMaxWithValue,
+            acc: AccType::I64,
+        });
+        worst.record(Combiner {
+            kind: CombinerKind::WelfordReduce,
+            acc: AccType::F32,
+        });
+        worst.record(Combiner {
+            kind: CombinerKind::Sum,
+            acc: AccType::I32,
+        });
+        assert_eq!(worst.total_bytes(1), 56);
+        assert_eq!(worst.total_bytes(512), 56 * 512);
+        assert!(worst.total_bytes(512) <= 49152);
     }
 }

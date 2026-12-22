@@ -32,6 +32,9 @@ from cubecl_torch.compiler.plan import PhysicalKernelPlan, ReductionPlan
 from cubecl_torch.inductor import diagnostics
 from cubecl_torch.inductor.admission import (
     ALIASES,
+    ARG_INDEX_REDUCTIONS,
+    ARG_REDUCTIONS,
+    ARG_WITH_VALUE,
     ARITHMETIC,
     FLOATS,
     FP8,
@@ -1007,6 +1010,16 @@ class CubeCLKernel(SIMDKernel):
                 dtype, src_dtype, reduction_type, values, components=3
             )
             return components
+        if reduction_type in ARG_REDUCTIONS:
+            if isinstance(value, tuple):
+                raise UnsupportedCubeCL(
+                    f"unsupported 2-tuple logical-index {reduction_type} reduction"
+                )
+            if not reduction_supported(dtype, src_dtype, reduction_type):
+                raise UnsupportedCubeCL(
+                    f"unsupported reduction {reduction_type} over {src_dtype} -> {dtype}"
+                )
+            return self.emit_arg_reduction(src_dtype, reduction_type, value)
         if reduction_type not in (
             "sum",
             "prod",
@@ -1026,6 +1039,76 @@ class CubeCLKernel(SIMDKernel):
         if dtype in (torch.float16, torch.bfloat16) and config.emulate_precision_casts:
             result = self.convert(result, dtype, semantic=dtype)
             result = self.convert(result, torch.float32, semantic=dtype)
+        return result
+
+    def emit_arg_reduction(self, src_dtype, reduction_type, value):
+        """Emit one canonical ``arg*`` reduction keyed by ``(src_dtype, reduction_type, value)``.
+
+        Inductor's ``MultiOutputReduction`` calls ``reduction`` once with
+        ``dtype=src_dtype`` (output 0: value) and once with ``dtype=int64``
+        (output 1: index) for ``argmax_with_value``/``argmin_with_value``.
+        Ignoring the caller's ``dtype`` ensures both calls deduplicate to one
+        descriptor reduction op via ``self.semantic_cache``.
+        """
+        if src_dtype in FLOATS:
+            acc_dtype = torch.float64 if src_dtype == torch.float64 else torch.float32
+        else:
+            acc_dtype = src_dtype
+        converted = self.convert(value, acc_dtype, semantic=src_dtype)
+        if reduction_type in ARG_INDEX_REDUCTIONS:
+            out_dtype = torch.int64
+            out_semantic = torch.int64
+        else:
+            out_dtype = acc_dtype
+            out_semantic = src_dtype
+        result = self.emit(
+            "reduction",
+            converted,
+            dtype=out_dtype,
+            semantic=out_semantic,
+            reduction_type=reduction_type,
+            source_dtype=DTYPES[src_dtype],
+            accumulator_dtype=DTYPES[acc_dtype],
+        )
+        self.replay.append(
+            {
+                "op": "reduction",
+                "dtype": str(out_semantic),
+                "src_dtype": str(src_dtype),
+                "reduction_type": reduction_type,
+                "input": converted.ssa,
+                "result": result.ssa,
+            }
+        )
+        if reduction_type in ARG_WITH_VALUE:
+            val_comp = self.emit(
+                "reduction_component",
+                result,
+                dtype=acc_dtype,
+                semantic=src_dtype,
+                index=0,
+            )
+            if (
+                src_dtype in (torch.float16, torch.bfloat16)
+                and config.emulate_precision_casts
+            ):
+                val_comp = self.convert(val_comp, src_dtype, semantic=src_dtype)
+                val_comp = self.convert(val_comp, torch.float32, semantic=src_dtype)
+            idx_comp = self.emit(
+                "reduction_component",
+                result,
+                dtype=torch.int64,
+                semantic=torch.int64,
+                index=1,
+            )
+            return (val_comp, idx_comp)
+        if (
+            reduction_type not in ARG_INDEX_REDUCTIONS
+            and src_dtype in (torch.float16, torch.bfloat16)
+            and config.emulate_precision_casts
+        ):
+            result = self.convert(result, src_dtype, semantic=src_dtype)
+            result = self.convert(result, torch.float32, semantic=src_dtype)
         return result
 
     def emit_reduction(self, dtype, src_dtype, reduction_type, values, components=1):

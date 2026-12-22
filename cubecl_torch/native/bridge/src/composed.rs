@@ -294,12 +294,17 @@ impl SemanticStageDag {
                     let acc = parent["accumulator_dtype"]
                         .as_str()
                         .ok_or("accumulator_dtype missing")?;
-                    let item_spec = parse_reduce_item(rt, acc)?;
+                    let _ = parse_reduce_item(rt, acc)?;
                     let comp_idx = op["index"]
                         .as_u64()
                         .ok_or("reduction_component index missing")?
                         as usize;
-                    if comp_idx >= item_spec.result_arity {
+                    let exposed = match rt {
+                        "welford_reduce" | "welford_combine" => 3,
+                        "argmax_with_value" | "argmin_with_value" => 2,
+                        _ => 0,
+                    };
+                    if comp_idx >= exposed {
                         return Err(
                             format!("reduction type {rt} has no component {comp_idx}").into()
                         );
@@ -784,6 +789,8 @@ fn parse_reduce_item(
         }
         ("welford_reduce", "float32" | "float64") => Ok(ReduceItemSpec::welford_reduce()),
         ("welford_combine", "float32" | "float64") => Ok(ReduceItemSpec::welford_combine()),
+        ("argmax" | "argmax_value" | "argmax_with_value", _) => Ok(ReduceItemSpec::arg_max()),
+        ("argmin" | "argmin_value" | "argmin_with_value", _) => Ok(ReduceItemSpec::arg_min()),
         _ => Err(format!(
             "composed reduce: unsupported reduction {reduction_type}/{accumulator_dtype}"
         )
@@ -1797,6 +1804,10 @@ pub struct BarrierOperandMeta {
     pub reduction_elem: ElemType,
     pub result_offset: usize,
     pub result_arity: usize,
+    /// Offset into `reduced_indices: &Sequence<u32>` for `ArgMax`/`ArgMin` items.
+    pub index_offset: Option<usize>,
+    /// True for `argmax`/`argmin` whose primary SSA result is the `int64` index.
+    pub returns_index: bool,
     pub components: Vec<(usize, String, ElemType)>,
 }
 
@@ -2065,6 +2076,7 @@ impl ComposedSemantic {
             let mut metas = Vec::with_capacity(barrier.len());
             let mut items = Vec::with_capacity(barrier.len());
             let mut res_offset = 0usize;
+            let mut idx_offset = 0usize;
             for red in barrier {
                 let item_spec = parse_reduce_item(&red.reduction_type, &red.accumulator_dtype)?;
                 let mut operand_elems = Vec::with_capacity(red.operand_ids.len());
@@ -2082,6 +2094,14 @@ impl ComposedSemantic {
                     .iter()
                     .map(|(idx, cid, cdtype)| Ok((*idx, cid.clone(), replay::elem(cdtype)?)))
                     .collect::<Result<Vec<_>, Error>>()?;
+                let index_offset = if item_spec.is_indexed() {
+                    let off = idx_offset;
+                    idx_offset += 1;
+                    Some(off)
+                } else {
+                    None
+                };
+                let returns_index = matches!(red.reduction_type.as_str(), "argmax" | "argmin");
                 metas.push(BarrierOperandMeta {
                     operand_ids: red.operand_ids.clone(),
                     operand_elems,
@@ -2089,6 +2109,8 @@ impl ComposedSemantic {
                     reduction_elem,
                     result_offset: res_offset,
                     result_arity: item_spec.result_arity,
+                    index_offset,
+                    returns_index,
                     components,
                 });
                 res_offset += item_spec.result_arity;
@@ -2792,7 +2814,7 @@ impl ComposeProgram for RecordedComposeProgram {
         arg: &mut Self::Arg,
         row: usize,
         reduced_results: &Sequence<Acc>,
-        _reduced_indices: &Sequence<u32>,
+        reduced_indices: &Sequence<u32>,
         outer_words: &mut Sequence<u32>,
         #[comptime] barrier: usize,
     ) {
@@ -2801,6 +2823,7 @@ impl ComposeProgram for RecordedComposeProgram {
             &arg.runtime_scalars,
             row,
             reduced_results,
+            reduced_indices,
             outer_words,
             comptime!(Arc::clone(&arg.spec)),
             barrier,
@@ -3067,6 +3090,7 @@ fn recorded_eval_outer<Acc: Numeric>(
     _runtime_scalars: &Sequence<i64>,
     _row: usize,
     _reduced_results: &Sequence<Acc>,
+    _reduced_indices: &Sequence<u32>,
     _outer_words: &mut Sequence<u32>,
     _spec: Arc<ProgramSpec>,
     _barrier: usize,
@@ -3084,6 +3108,7 @@ mod recorded_eval_outer {
         runtime_scalars: &SequenceExpand<i64>,
         row: NativeExpand<usize>,
         reduced_results: &SequenceExpand<Acc>,
+        reduced_indices: &SequenceExpand<u32>,
         outer_words: &mut SequenceExpand<u32>,
         spec: Arc<ProgramSpec>,
         barrier: usize,
@@ -3098,20 +3123,55 @@ mod recorded_eval_outer {
 
         let mut seeds = unpack_outer_seeds(scope, outer_words, &b_spec.outer_reads_before);
         for item in &b_spec.items {
-            let primary_val = reduced_results
-                .__expand_index_method(scope, item.result_offset.into_expand(scope))
-                .read_value(scope);
-            let red_val = cast_if_needed(scope, primary_val, acc_elem, item.reduction_elem);
-            seeds.insert(item.reduction_id.clone(), red_val);
-            for (comp_idx, comp_id, comp_elem) in &item.components {
-                let comp_acc = reduced_results
-                    .__expand_index_method(
-                        scope,
-                        (item.result_offset + *comp_idx).into_expand(scope),
-                    )
+            if let Some(idx_off) = item.index_offset {
+                let idx_u32 = reduced_indices
+                    .__expand_index_method(scope, idx_off.into_expand(scope))
                     .read_value(scope);
-                let comp_val = cast_if_needed(scope, comp_acc, acc_elem, *comp_elem);
-                seeds.insert(comp_id.clone(), comp_val);
+                let idx_i64 = cast_if_needed(
+                    scope,
+                    idx_u32,
+                    ElemType::UInt(UIntKind::U32),
+                    ElemType::Int(IntKind::I64),
+                );
+                if item.returns_index {
+                    let red_val = cast_if_needed(
+                        scope,
+                        idx_i64,
+                        ElemType::Int(IntKind::I64),
+                        item.reduction_elem,
+                    );
+                    seeds.insert(item.reduction_id.clone(), red_val);
+                } else {
+                    let primary_val = reduced_results
+                        .__expand_index_method(scope, item.result_offset.into_expand(scope))
+                        .read_value(scope);
+                    let red_val = cast_if_needed(scope, primary_val, acc_elem, item.reduction_elem);
+                    seeds.insert(item.reduction_id.clone(), red_val);
+                    for (comp_idx, comp_id, comp_elem) in &item.components {
+                        let comp_val = if *comp_idx == 0 {
+                            cast_if_needed(scope, primary_val, acc_elem, *comp_elem)
+                        } else {
+                            cast_if_needed(scope, idx_i64, ElemType::Int(IntKind::I64), *comp_elem)
+                        };
+                        seeds.insert(comp_id.clone(), comp_val);
+                    }
+                }
+            } else {
+                let primary_val = reduced_results
+                    .__expand_index_method(scope, item.result_offset.into_expand(scope))
+                    .read_value(scope);
+                let red_val = cast_if_needed(scope, primary_val, acc_elem, item.reduction_elem);
+                seeds.insert(item.reduction_id.clone(), red_val);
+                for (comp_idx, comp_id, comp_elem) in &item.components {
+                    let comp_acc = reduced_results
+                        .__expand_index_method(
+                            scope,
+                            (item.result_offset + *comp_idx).into_expand(scope),
+                        )
+                        .read_value(scope);
+                    let comp_val = cast_if_needed(scope, comp_acc, acc_elem, *comp_elem);
+                    seeds.insert(comp_id.clone(), comp_val);
+                }
             }
         }
         let requested: Vec<String> = b_spec.outer_writes.iter().map(|s| s.id.clone()).collect();
@@ -4391,20 +4451,24 @@ mod tests {
             "unexpected strided error: {strided_err}"
         );
 
-        // Coupled welford_reduce is admitted in Milestone 2B, while argmax and malformed
-        // Welford descriptors are refused with named errors.
+        // Coupled welford_reduce and argmax are admitted, while unsupported reduction types
+        // and malformed Welford/arg descriptors are refused with named errors.
         let mut welford = row_center_desc(8, 64);
         welford["ops"][1]["reduction_type"] = json!("welford_reduce");
         assert!(ComposedBody::new(&welford, &layout_2d(8, 64)).is_ok());
 
-        let mut argmax = row_center_desc(8, 64);
-        argmax["ops"][1]["reduction_type"] = json!("argmax");
-        let argmax_err = ComposedBody::new(&argmax, &layout_2d(8, 64))
+        let mut argmax_bad = row_center_desc(8, 64);
+        argmax_bad["ops"][1]["reduction_type"] = json!("argmax");
+        assert!(ComposedBody::new(&argmax_bad, &layout_2d(8, 64)).is_err());
+
+        let mut bad_rt = row_center_desc(8, 64);
+        bad_rt["ops"][1]["reduction_type"] = json!("online_softmax_reduce");
+        let bad_rt_err = ComposedBody::new(&bad_rt, &layout_2d(8, 64))
             .unwrap_err()
             .to_string();
         assert!(
-            argmax_err.contains("argmax"),
-            "unexpected argmax error: {argmax_err}"
+            bad_rt_err.contains("unsupported reduction"),
+            "unexpected unsupported reduction error: {bad_rt_err}"
         );
 
         let mut bad_combine = row_center_desc(8, 64);
@@ -6786,6 +6850,199 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("uniform accumulator dtype"), "{err}");
+        }
+    }
+
+    #[test]
+    fn composed_arg_reductions_gpu_ragged_signed_zero_nan_and_mixed_barrier() {
+        let client = test_cuda_client();
+        let hw = cubek_std::Hardware::from_client(&client);
+        let candidates = ComposeCandidate::list(&hw);
+
+        // 1. Float32 argmax_with_value & argmin_with_value on ragged extent (D = 37):
+        //    - row 0: all-negative values (tests ragged padding never wins!)
+        //    - row 1: all-positive values (tests argmin ragged padding never wins!)
+        //    - row 2: [-0.0, +0.0, -5.0, ...] -> argmax must pick (-0.0, 0) with exact sign bit!
+        //    - row 3: [+0.0, -0.0, -5.0, ...] -> argmax must pick (+0.0, 0) with exact sign bit!
+        //    - row 4: multiple NaNs at indices 5 and 29 -> both argmax & argmin pick index 5!
+        //    - row 5: ties at indices 7 and 36 -> lowest index 7 wins!
+        let (rows, cols) = (6usize, 37usize);
+        let mut x = vec![0.0f32; rows * cols];
+        for c in 0..cols {
+            x[c] = -100.0 - (c as f32); // max at 0 (-100.0), min at 36 (-136.0)
+            x[cols + c] = 100.0 + (c as f32); // max at 36 (136.0), min at 0 (100.0)
+            x[2 * cols + c] = -5.0;
+            x[3 * cols + c] = -5.0;
+            x[4 * cols + c] = (c as f32) - 10.0;
+            x[5 * cols + c] = 1.0;
+        }
+        x[2 * cols] = -0.0f32;
+        x[2 * cols + 1] = 0.0f32;
+        x[3 * cols] = 0.0f32;
+        x[3 * cols + 1] = -0.0f32;
+        x[4 * cols + 5] = f32::NAN;
+        x[4 * cols + 29] = f32::NAN;
+        x[5 * cols + 7] = 42.0;
+        x[5 * cols + 36] = 42.0;
+        x[5 * cols + 11] = -42.0;
+        x[5 * cols + 35] = -42.0;
+
+        for (rtype, expected_idx, expected_bits) in [
+            (
+                "argmax_with_value",
+                [0i64, 36, 0, 0, 5, 7],
+                [
+                    (-100.0f32).to_bits(),
+                    (136.0f32).to_bits(),
+                    (-0.0f32).to_bits(),
+                    (0.0f32).to_bits(),
+                    0, // NaN
+                    (42.0f32).to_bits(),
+                ],
+            ),
+            (
+                "argmin_with_value",
+                [36i64, 0, 2, 2, 5, 11],
+                [
+                    (-136.0f32).to_bits(),
+                    (100.0f32).to_bits(),
+                    (-5.0f32).to_bits(),
+                    (-5.0f32).to_bits(),
+                    0, // NaN
+                    (-42.0f32).to_bits(),
+                ],
+            ),
+        ] {
+            let desc = json!({
+                "schema": 3, "index_dtype": "int64",
+                "numel": {"op": "constant", "value": rows},
+                "outer": {"op": "constant", "value": rows},
+                "reduction_extent": {"op": "constant", "value": cols},
+                "buffers": [
+                    buf_2d(rows, cols, "float32", "read"),
+                    buf_1d(rows, "float32", "write"),
+                    buf_1d(rows, "int64", "write"),
+                ],
+                "scalars": [],
+                "ops": [
+                    {"id": "x", "op": "load", "args": [], "buffer": 0, "dtype": "float32", "semantic_dtype": "float32", "index": idx_2d(cols)},
+                    {"id": "r", "op": "reduction", "reduction_type": rtype, "args": ["x"], "dtype": "float32", "semantic_dtype": "float32", "source_dtype": "float32", "accumulator_dtype": "float32"},
+                    {"id": "v", "op": "reduction_component", "args": ["r"], "index": 0, "dtype": "float32", "semantic_dtype": "float32"},
+                    {"id": "idx", "op": "reduction_component", "args": ["r"], "index": 1, "dtype": "int64", "semantic_dtype": "int64"},
+                    {"op": "store", "buffer": 1, "args": ["v"], "dtype": "float32", "semantic_dtype": "float32", "index": {"op": "linear"}, "iteration_scope": "outer"},
+                    {"op": "store", "buffer": 2, "args": ["idx"], "dtype": "int64", "semantic_dtype": "int64", "index": {"op": "linear"}, "iteration_scope": "outer"}
+                ]
+            });
+            let body = ComposedBody::new(&desc, &layout_2d(rows, cols)).unwrap();
+            let prob = body.problem();
+            let sel_name = ComposeCandidate::select_by_rule(&hw, &prob).unwrap();
+            let sel = candidates.iter().find(|c| c.name() == sel_name).unwrap();
+            let x_h = client.create_from_slice(f32::as_bytes(&x));
+            let v_h = client.empty(rows * 4);
+            let i_h = client.empty(rows * 8);
+            let bufs = vec![
+                (x_h, ElemType::Float(FloatKind::F32), rows * cols),
+                (v_h.clone(), ElemType::Float(FloatKind::F32), rows),
+                (i_h.clone(), ElemType::Int(IntKind::I64), rows),
+            ];
+            launch(&client, sel, &body, &bufs, &[]).unwrap();
+            let got_v = f32::from_bytes(&client.read_one(v_h).unwrap()).to_vec();
+            let got_i = i64::from_bytes(&client.read_one(i_h).unwrap()).to_vec();
+            for r in 0..rows {
+                assert_eq!(
+                    got_i[r], expected_idx[r],
+                    "{rtype} row {r} idx ({sel_name})"
+                );
+                if r == 4 {
+                    assert!(got_v[r].is_nan(), "{rtype} row 4 must be NaN");
+                } else {
+                    assert_eq!(
+                        got_v[r].to_bits(),
+                        expected_bits[r],
+                        "{rtype} row {r} bits ({sel_name})"
+                    );
+                }
+            }
+        }
+
+        // 2. Type-bound i8 argmax (all i8::MIN!) & argmin (all i8::MAX!) on ragged D = 37.
+        {
+            let mut xi8 = vec![i8::MIN; 2 * cols];
+            for c in 0..cols {
+                xi8[cols + c] = i8::MAX;
+            }
+            for (rtype, expected_idx) in [("argmax", [0i64, 0]), ("argmin", [0i64, 0])] {
+                let desc = json!({
+                    "schema": 3, "index_dtype": "int64",
+                    "numel": {"op": "constant", "value": 2},
+                    "outer": {"op": "constant", "value": 2},
+                    "reduction_extent": {"op": "constant", "value": cols},
+                    "buffers": [
+                        buf_2d(2, cols, "int8", "read"),
+                        buf_1d(2, "int64", "write"),
+                    ],
+                    "scalars": [],
+                    "ops": [
+                        {"id": "x", "op": "load", "args": [], "buffer": 0, "dtype": "int8", "semantic_dtype": "int8", "index": idx_2d(cols)},
+                        {"id": "r", "op": "reduction", "reduction_type": rtype, "args": ["x"], "dtype": "int64", "semantic_dtype": "int64", "source_dtype": "int8", "accumulator_dtype": "int8"},
+                        {"op": "store", "buffer": 1, "args": ["r"], "dtype": "int64", "semantic_dtype": "int64", "index": {"op": "linear"}, "iteration_scope": "outer"}
+                    ]
+                });
+                let body = ComposedBody::new(&desc, &layout_2d(2, cols)).unwrap();
+                let prob = body.problem();
+                let sel_name = ComposeCandidate::select_by_rule(&hw, &prob).unwrap();
+                let sel = candidates.iter().find(|c| c.name() == sel_name).unwrap();
+                let x_h = client.create_from_slice(i8::as_bytes(&xi8));
+                let i_h = client.empty(2 * 8);
+                let bufs = vec![
+                    (x_h, ElemType::Int(IntKind::I8), 2 * cols),
+                    (i_h.clone(), ElemType::Int(IntKind::I64), 2),
+                ];
+                launch(&client, sel, &body, &bufs, &[]).unwrap();
+                let got_i = i64::from_bytes(&client.read_one(i_h).unwrap()).to_vec();
+                assert_eq!(got_i, expected_idx, "i8 {rtype} ({sel_name})");
+            }
+        }
+
+        // 3. Mixed uniform-value barrier: sum(f32) + argmax(f32) in one composed kernel.
+        {
+            let desc = json!({
+                "schema": 3, "index_dtype": "int64",
+                "numel": {"op": "constant", "value": rows},
+                "outer": {"op": "constant", "value": rows},
+                "reduction_extent": {"op": "constant", "value": cols},
+                "buffers": [
+                    buf_2d(rows, cols, "float32", "read"),
+                    buf_1d(rows, "float32", "write"),
+                    buf_1d(rows, "int64", "write"),
+                ],
+                "scalars": [],
+                "ops": [
+                    {"id": "x", "op": "load", "args": [], "buffer": 0, "dtype": "float32", "semantic_dtype": "float32", "index": idx_2d(cols)},
+                    {"id": "s", "op": "reduction", "reduction_type": "sum", "args": ["x"], "dtype": "float32", "semantic_dtype": "float32", "source_dtype": "float32", "accumulator_dtype": "float32"},
+                    {"id": "a", "op": "reduction", "reduction_type": "argmax", "args": ["x"], "dtype": "int64", "semantic_dtype": "int64", "source_dtype": "float32", "accumulator_dtype": "float32"},
+                    {"op": "store", "buffer": 1, "args": ["s"], "dtype": "float32", "semantic_dtype": "float32", "index": {"op": "linear"}, "iteration_scope": "outer"},
+                    {"op": "store", "buffer": 2, "args": ["a"], "dtype": "int64", "semantic_dtype": "int64", "index": {"op": "linear"}, "iteration_scope": "outer"}
+                ]
+            });
+            let body = ComposedBody::new(&desc, &layout_2d(rows, cols)).unwrap();
+            let prob = body.problem();
+            let sel_name = ComposeCandidate::select_by_rule(&hw, &prob).unwrap();
+            let sel = candidates.iter().find(|c| c.name() == sel_name).unwrap();
+            let x_h = client.create_from_slice(f32::as_bytes(&x));
+            let s_h = client.empty(rows * 4);
+            let a_h = client.empty(rows * 8);
+            let bufs = vec![
+                (x_h, ElemType::Float(FloatKind::F32), rows * cols),
+                (s_h.clone(), ElemType::Float(FloatKind::F32), rows),
+                (a_h.clone(), ElemType::Int(IntKind::I64), rows),
+            ];
+            launch(&client, sel, &body, &bufs, &[]).unwrap();
+            let got_s = f32::from_bytes(&client.read_one(s_h).unwrap()).to_vec();
+            let got_a = i64::from_bytes(&client.read_one(a_h).unwrap()).to_vec();
+            assert_eq!(got_a, [0, 36, 0, 0, 5, 7], "mixed sum+argmax ({sel_name})");
+            assert!((got_s[0] - x[..cols].iter().sum::<f32>()).abs() < 1e-2);
+            assert!(got_s[4].is_nan());
         }
     }
 }

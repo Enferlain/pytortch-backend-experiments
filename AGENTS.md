@@ -6,7 +6,7 @@ Run Python that imports torch or the backend with `.venv/bin/python` (isolated f
 
 ## Tools and subagents
 
-- A native subagent can be used for review. For Codex it should be gpt 6.2 sol medium, for Antigravity it should be Hydrogen medium.
+- A native subagent can be used for review. For Codex it should be gpt 6.2 Sol Medium, for Antigravity it should be Gemini Helium (High).
 - Fetch relevant skills when one sounds like it would fit the task at hand.
 - Search with `rg`. `.stage0-sources` is gitignored, so pass its path (`rg pattern .stage0-sources/triton`) or use `-uu`; `sources/` is tracked and searched normally.
 - gh for Github use is available. Use it to interact with remote upstream repos.

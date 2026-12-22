@@ -468,17 +468,48 @@ def test_composed_named_rejections():
     plan = PhysicalCandidate(COMPOSED_REDUCE, candidate="cube-held planes=4")
     assert cubek_qualification_reason(plan, multi, ()) is None
 
-    # Frontend-admitted scalar reductions (sum/max/min) are admitted and
-    # qualified after Section 4, while reduction types outside frontend and
-    # shared schema-3 descriptor validation (prod/mean/argmin) are refused
-    # with a named reason.
+    # Frontend-admitted scalar reductions (sum/max/min/prod) are admitted and
+    # qualified, while reduction types outside frontend and shared schema-3
+    # descriptor validation (mean/fmax/online_softmax_reduce) are refused with
+    # a named reason.
     for scalar_rt in ("max", "min", "prod"):
         rt_d = copy.deepcopy(desc)
         rt_d["ops"][1]["reduction_type"] = scalar_rt
         assert composed_reduce_reason(rt_d, layouts) is None
         assert cubek_qualification_reason(plan, rt_d, ()) is None
 
-    for unsupported_rt in ("mean", "argmax", "argmin"):
+    # Argmax/argmin (index output int64, value accumulator float32) and
+    # argmax_value/argmin_value/argmax_with_value/argmin_with_value are admitted
+    # and qualified on composed reduce, while malformed dtypes are refused.
+    for arg_idx_rt in ("argmax", "argmin"):
+        arg_d = copy.deepcopy(desc)
+        arg_d["ops"][1]["reduction_type"] = arg_idx_rt
+        arg_d["ops"][1]["dtype"] = "int64"
+        arg_d["ops"][1]["semantic_dtype"] = "int64"
+        assert composed_reduce_reason(arg_d, layouts) is None
+        assert cubek_qualification_reason(plan, arg_d, ()) is None
+        bad_arg_d = copy.deepcopy(desc)
+        bad_arg_d["ops"][1]["reduction_type"] = arg_idx_rt
+        assert "reduction dtype int64 required" in composed_reduce_reason(
+            bad_arg_d, layouts
+        )
+        assert (
+            cubek_qualification_reason(plan, bad_arg_d, ())
+            == COMPOSED_UNQUALIFIED_REASON
+        )
+
+    for arg_val_rt in (
+        "argmax_value",
+        "argmin_value",
+        "argmax_with_value",
+        "argmin_with_value",
+    ):
+        arg_d = copy.deepcopy(desc)
+        arg_d["ops"][1]["reduction_type"] = arg_val_rt
+        assert composed_reduce_reason(arg_d, layouts) is None
+        assert cubek_qualification_reason(plan, arg_d, ()) is None
+
+    for unsupported_rt in ("mean", "fmax", "online_softmax_reduce"):
         bad_red = copy.deepcopy(desc)
         bad_red["ops"][1]["reduction_type"] = unsupported_rt
         assert f"{unsupported_rt} reduction" in composed_reduce_reason(bad_red, layouts)
@@ -486,8 +517,8 @@ def test_composed_named_rejections():
             cubek_qualification_reason(plan, bad_red, ()) == COMPOSED_UNQUALIFIED_REASON
         )
 
-    # Coupled Welford reductions & reduction_component projections (Milestone 2B):
-    # structurally admitted and qualified in default admission when valid, while
+    # Coupled Welford and arg*_with_value reductions & reduction_component
+    # projections: structurally admitted and qualified when valid, while
     # malformed projections/arities/integer dtypes are refused.
     welf_bad_comp = copy.deepcopy(desc)
     welf_bad_comp["ops"].insert(
@@ -501,8 +532,9 @@ def test_composed_named_rejections():
             "semantic_dtype": "float32",
         },
     )
-    assert "reduction_component requires a Welford reduction" in composed_reduce_reason(
-        welf_bad_comp, layouts
+    assert (
+        "reduction_component requires a Welford or arg*_with_value reduction"
+        in composed_reduce_reason(welf_bad_comp, layouts)
     )
 
     welf_op = copy.deepcopy(desc)
@@ -586,15 +618,13 @@ def test_composed_qualified_in_default_admission_and_supports_rule_and_holdout(
     # Milestone-1 single float32-accumulated sum composed reduction is qualified in default admission.
     assert cubek_qualification_reason(plan, desc, ()) is None
 
-    # Out-of-scope composed descriptors (e.g. float16 accumulator or index reduction) stay held out.
+    # Out-of-scope composed descriptors (e.g. float16 accumulator or unsupported reduction) stay held out.
     non_acc = copy.deepcopy(desc)
     non_acc["ops"][1]["accumulator_dtype"] = "float16"
     assert cubek_qualification_reason(plan, non_acc, ()) == COMPOSED_UNQUALIFIED_REASON
-    index_red = copy.deepcopy(desc)
-    index_red["ops"][1]["reduction_type"] = "argmax"
-    assert (
-        cubek_qualification_reason(plan, index_red, ()) == COMPOSED_UNQUALIFIED_REASON
-    )
+    bad_red = copy.deepcopy(desc)
+    bad_red["ops"][1]["reduction_type"] = "online_softmax_reduce"
+    assert cubek_qualification_reason(plan, bad_red, ()) == COMPOSED_UNQUALIFIED_REASON
     # Milestone 2B coupled Welford reduction with `reduction_component` is qualified in default admission.
     welf_desc = copy.deepcopy(desc)
     welf_desc["ops"][1]["reduction_type"] = "welford_reduce"

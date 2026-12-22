@@ -211,7 +211,7 @@ pub(crate) fn validate_description(d: &Value) -> Result<(), Error> {
         if op["op"] == "reduction" {
             reductions += 1;
             let combiner = Combiner::from_descriptor(op)?;
-            if !matches!(combiner.arity(), 1 | 3) {
+            if !matches!(combiner.arity(), 1..=3) {
                 return Err("multi-value reduction accumulators unsupported".into());
             }
             let operands = op["args"].as_array().ok_or("operand list")?.len();
@@ -228,7 +228,7 @@ pub(crate) fn validate_description(d: &Value) -> Result<(), Error> {
                 op["id"].as_str().ok_or("reduction id")?.to_string(),
                 combiner,
             );
-            let acc = combiner.acc.name();
+            let expected_result_dtype = combiner.result_type().name();
             let valid_storage = |name: Option<&str>| {
                 matches!(
                     name,
@@ -251,7 +251,7 @@ pub(crate) fn validate_description(d: &Value) -> Result<(), Error> {
             };
             let source_dtype = op["source_dtype"].as_str();
             let semantic_dtype = op["semantic_dtype"].as_str();
-            if op["dtype"] != acc || !valid_storage(source_dtype) {
+            if op["dtype"] != expected_result_dtype || !valid_storage(source_dtype) {
                 return Err("unsupported reduction operator/accumulator".into());
             }
             if !valid_storage(semantic_dtype) {
@@ -265,6 +265,17 @@ pub(crate) fn validate_description(d: &Value) -> Result<(), Error> {
                 CombinerKind::XorSum => {
                     !is_float_name(source_dtype) && !is_float_name(semantic_dtype)
                 }
+                CombinerKind::ArgMax | CombinerKind::ArgMin => {
+                    semantic_dtype == Some("int64")
+                        && (combiner.acc.is_float() == is_float_name(source_dtype))
+                }
+                CombinerKind::ArgMaxValue
+                | CombinerKind::ArgMinValue
+                | CombinerKind::ArgMaxWithValue
+                | CombinerKind::ArgMinWithValue => {
+                    combiner.acc.is_float() == is_float_name(source_dtype)
+                        && combiner.acc.is_float() == is_float_name(semantic_dtype)
+                }
                 CombinerKind::Sum | CombinerKind::Prod | CombinerKind::Max | CombinerKind::Min => {
                     if combiner.acc.is_float() {
                         is_float_name(semantic_dtype)
@@ -276,13 +287,16 @@ pub(crate) fn validate_description(d: &Value) -> Result<(), Error> {
             if !domain_ok {
                 return Err("unsupported reduction operator/accumulator".into());
             }
-            // Type-check the same SSA edge as an accumulator-dtype identity; no IR
-            // is built until every scalar op and every reduction record is validated.
-            // Every operand is checked as an explicit accumulator-dtype conversion below.
+            // Type-check the same SSA edge as a cast to the reduction's output
+            // dtype; no IR is built until every scalar op and reduction record
+            // is validated. Every operand is checked as an explicit
+            // accumulator-dtype conversion below.
             op["op"] = "cast".into();
             op["args"] = json!([op["args"][0]]);
         } else if op["op"] == "reduction_component" {
-            // One component of an earlier multi-value reduction, typed by its accumulator.
+            // One component of an earlier multi-value reduction, typed by that
+            // component's exact type (e.g. value_acc for component 0, int64 for
+            // component 1 of argmax_with_value/argmin_with_value).
             let source = op["args"]
                 .as_array()
                 .filter(|a| a.len() == 1)
@@ -292,15 +306,42 @@ pub(crate) fn validate_description(d: &Value) -> Result<(), Error> {
                 .get(source)
                 .ok_or("reduction component of an unknown or later reduction")?;
             let index = op["index"].as_u64().ok_or("reduction component index")?;
-            if combiner.arity() == 1 || index >= combiner.arity() as u64 {
+            let Some(comp_ty) = combiner.component_type(index as usize) else {
                 return Err(format!(
                     "reduction type {} has no component {index}",
                     combiner.name()
                 )
                 .into());
-            }
-            let acc = combiner.acc.name();
-            if op["dtype"] != acc || op["semantic_dtype"] != acc {
+            };
+            let comp_name = comp_ty.name();
+            let sem_dtype = op["semantic_dtype"].as_str();
+            let sem_ok = if combiner.is_arg() && index == 0 {
+                // Value component may carry a 16-bit semantic_dtype (e.g. f16/bf16
+                // computed in f32) matching the value accumulator's domain.
+                let is_float = matches!(
+                    sem_dtype,
+                    Some("float32" | "float64" | "float16" | "bfloat16")
+                );
+                let valid = matches!(
+                    sem_dtype,
+                    Some(
+                        "float32"
+                            | "float64"
+                            | "float16"
+                            | "bfloat16"
+                            | "bool"
+                            | "int8"
+                            | "int16"
+                            | "int32"
+                            | "int64"
+                            | "uint8"
+                    )
+                );
+                valid && (comp_ty.is_float() == is_float)
+            } else {
+                sem_dtype == Some(comp_name)
+            };
+            if op["dtype"] != comp_name || !sem_ok {
                 return Err("reduction component dtype".into());
             }
             op["op"] = "cast".into();
@@ -577,5 +618,112 @@ mod tests {
                 "expected rejection for {rtype}/{src}/{acc}/{sem}"
             );
         }
+    }
+
+    #[test]
+    fn arg_reductions_and_heterogeneous_components_validate_and_reject_malformed() {
+        let make_arg = |rtype: &str, src: &str, acc: &str, out_dtype: &str, sem: &str| {
+            let mut d = sum_descriptor();
+            d["buffers"][0]["dtype"] = json!(src);
+            d["buffers"][1]["dtype"] = json!(out_dtype);
+            let mut ops = vec![json!({
+                "op": "load", "id": "tmp0", "args": [], "buffer": 0, "dtype": src,
+                "semantic_dtype": src,
+                "index": {"op": "add", "args": [{"op": "linear"}, {"op": "mul",
+                    "args": [{"op": "reduction"}, {"op": "scalar", "slot": 0}]}]}
+            })];
+            let red_in = if src != acc {
+                ops.push(json!({
+                    "op": "cast", "id": "tmp1", "args": ["tmp0"], "dtype": acc,
+                    "semantic_dtype": src
+                }));
+                "tmp1"
+            } else {
+                "tmp0"
+            };
+            ops.push(json!({
+                "op": "reduction", "id": "tmp2", "args": [red_in], "dtype": out_dtype,
+                "semantic_dtype": sem, "source_dtype": src,
+                "accumulator_dtype": acc, "reduction_type": rtype
+            }));
+            ops.push(json!({
+                "op": "store", "args": ["tmp2"], "buffer": 1, "dtype": out_dtype,
+                "semantic_dtype": sem, "index": {"op": "linear"},
+                "iteration_scope": "outer"
+            }));
+            d["ops"] = Value::Array(ops);
+            d
+        };
+
+        for (rtype, src, acc, out_dt, sem) in [
+            ("argmax", "float32", "float32", "int64", "int64"),
+            ("argmin", "bfloat16", "float32", "int64", "int64"),
+            ("argmax", "float64", "float64", "int64", "int64"),
+            ("argmin", "int8", "int8", "int64", "int64"),
+            ("argmax", "uint8", "uint8", "int64", "int64"),
+            ("argmin", "bool", "bool", "int64", "int64"),
+            ("argmax_value", "float32", "float32", "float32", "float32"),
+            ("argmin_value", "int32", "int32", "int32", "int32"),
+        ] {
+            validate_description(&make_arg(rtype, src, acc, out_dt, sem))
+                .unwrap_or_else(|e| panic!("expected valid {rtype}/{src}/{acc}: {e}"));
+        }
+
+        // argmax_with_value heterogeneous components: 0 -> acc (float32, semantic bfloat16), 1 -> int64.
+        let mut with_val = sum_descriptor();
+        with_val["buffers"].as_array_mut().unwrap().push(json!({
+            "access": "write", "dtype": "int64", "offset": {"op": "constant", "value": 0},
+            "size": [{"op": "scalar", "slot": 0}], "stride": [{"op": "constant", "value": 1}]
+        }));
+        with_val["ops"] = json!([
+            {"op": "load", "id": "x0", "args": [], "buffer": 0, "dtype": "bfloat16",
+             "semantic_dtype": "bfloat16",
+             "index": {"op": "add", "args": [{"op": "linear"}, {"op": "mul",
+                 "args": [{"op": "reduction"}, {"op": "scalar", "slot": 0}]}]}},
+            {"op": "cast", "id": "x1", "args": ["x0"], "dtype": "float32",
+             "semantic_dtype": "bfloat16"},
+            {"op": "reduction", "id": "r", "args": ["x1"], "dtype": "float32",
+             "semantic_dtype": "bfloat16", "source_dtype": "bfloat16",
+             "accumulator_dtype": "float32", "reduction_type": "argmax_with_value"},
+            {"op": "reduction_component", "id": "v", "args": ["r"], "index": 0,
+             "dtype": "float32", "semantic_dtype": "bfloat16"},
+            {"op": "reduction_component", "id": "idx", "args": ["r"], "index": 1,
+             "dtype": "int64", "semantic_dtype": "int64"},
+            {"op": "cast", "id": "v_bf16", "args": ["v"], "dtype": "bfloat16",
+             "semantic_dtype": "bfloat16"},
+            {"op": "store", "args": ["v_bf16"], "buffer": 1, "dtype": "bfloat16",
+             "semantic_dtype": "bfloat16", "index": {"op": "linear"}, "iteration_scope": "outer"},
+            {"op": "store", "args": ["idx"], "buffer": 2, "dtype": "int64",
+             "semantic_dtype": "int64", "index": {"op": "linear"}, "iteration_scope": "outer"}
+        ]);
+        validate_description(&with_val).unwrap();
+
+        // Wrong component dtype for index 1 (float32 instead of int64) must fail.
+        let mut bad_comp = with_val.clone();
+        bad_comp["ops"][4]["dtype"] = json!("float32");
+        bad_comp["ops"][4]["semantic_dtype"] = json!("float32");
+        assert!(validate_description(&bad_comp).is_err());
+
+        // Component index 2 on argmax_with_value must fail.
+        let mut bad_idx = with_val.clone();
+        bad_idx["ops"][4]["index"] = json!(2);
+        assert!(validate_description(&bad_idx).is_err());
+
+        // argmax cannot have reduction_component projections.
+        let mut bad_argmax_comp = make_arg("argmax", "float32", "float32", "int64", "int64");
+        bad_argmax_comp["ops"].as_array_mut().unwrap().insert(
+            2,
+            json!({"op": "reduction_component", "id": "c", "args": ["tmp2"], "index": 0,
+                   "dtype": "float32", "semantic_dtype": "float32"}),
+        );
+        assert!(validate_description(&bad_argmax_comp).is_err());
+
+        // argmax with non-int64 output dtype must fail.
+        assert!(
+            validate_description(&make_arg(
+                "argmax", "float32", "float32", "float32", "float32"
+            ))
+            .is_err()
+        );
     }
 }

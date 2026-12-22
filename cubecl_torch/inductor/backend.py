@@ -21,6 +21,8 @@ _register_lock = threading.Lock()
 _schedulers = {}
 # Set while Inductor's two-step variance rule runs (_install_two_step_variance).
 _two_step_rule = contextvars.ContextVar("cubecl_two_step_rule", default=False)
+# Set while Inductor's reduce_max / reduce_min lowering runs (_install_arg_with_value).
+_arg_reduce_rule = contextvars.ContextVar("cubecl_arg_reduce_rule", default=False)
 
 
 def compile_backend(
@@ -113,7 +115,7 @@ def _install_two_step_variance():
 
     def is_triton_or_cubecl(x):
         if (
-            _two_step_rule.get()
+            (_two_step_rule.get() or _arg_reduce_rule.get())
             and config.cuda_backend in _schedulers
             and get_device_type(x) == "cuda"
         ):
@@ -122,6 +124,43 @@ def _install_two_step_variance():
 
     lowering.use_two_step_variance = use_two_step_variance
     lowering.is_triton = is_triton_or_cubecl
+
+
+def _install_arg_with_value():
+    """Lower non-bool ``max(dim)``/``min(dim)`` as Inductor does for Triton.
+
+    ``lowering.reduce_max`` and ``lowering.reduce_min`` emit single-pass
+    ``argmax_with_value`` / ``argmin_with_value`` (or ``argmax_value`` /
+    ``argmin_value``) only under ``is_triton(x) and x.get_dtype() != torch.bool``.
+    Wrapping those registered lowering functions with ``_arg_reduce_rule``
+    enables the same single-pass lowering for CUDA nodes under a CubeCL backend
+    while keeping ``bool`` on ``(amax/amin, argmax/argmin)`` and leaving all
+    other backends and callers unchanged.
+    """
+    from torch._inductor import lowering
+
+    orig_max = lowering.reduce_max
+    orig_min = lowering.reduce_min
+
+    def _wrap(fn):
+        def wrapped(*args, **kwargs):
+            token = _arg_reduce_rule.set(True)
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                _arg_reduce_rule.reset(token)
+
+        return wrapped
+
+    wrapped_max = _wrap(orig_max)
+    wrapped_min = _wrap(orig_min)
+    lowering.reduce_max = wrapped_max
+    lowering.reduce_min = wrapped_min
+    for key, handler in list(lowering.lowerings.items()):
+        if handler is orig_max:
+            lowering.lowerings[key] = wrapped_max
+        elif handler is orig_min:
+            lowering.lowerings[key] = wrapped_min
 
 
 def _compile(gm, inputs, *, tuning, rng_policy, split_policy):
@@ -154,6 +193,7 @@ def _compile(gm, inputs, *, tuning, rng_policy, split_policy):
                 previous.fx_wrapper_codegen,
             )
             _install_two_step_variance()
+            _install_arg_with_value()
             _registered = True
     if diagnostics.tracing():
         TRACE.append({"event": "graph", "graph": str(gm.graph)})

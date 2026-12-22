@@ -129,6 +129,8 @@ impl FusedBody {
             ("prod", acc) if acc != "bool" => ReduceOperation::Prod,
             ("max", acc) if acc != "bool" => ReduceOperation::Max,
             ("min", acc) if acc != "bool" => ReduceOperation::Min,
+            ("argmax", _) => ReduceOperation::ArgMax,
+            ("argmin", _) => ReduceOperation::ArgMin,
             ("xor_sum", "int8" | "int16" | "int32" | "int64" | "uint8") => ReduceOperation::BitXor,
             _ => {
                 return Err(

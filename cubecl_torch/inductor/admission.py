@@ -37,7 +37,20 @@ FP8 = tuple(
 )
 # Inductor upcasts Welford inputs to float32 before reducing.
 WELFORD = ("welford_reduce", "welford_combine")
-REDUCTIONS = ("sum", "prod", "max", "min", "any", "xor_sum", *WELFORD)
+ARG_INDEX_REDUCTIONS = ("argmax", "argmin")
+ARG_VALUE_REDUCTIONS = ("argmax_value", "argmin_value")
+ARG_WITH_VALUE = ("argmax_with_value", "argmin_with_value")
+ARG_REDUCTIONS = (*ARG_INDEX_REDUCTIONS, *ARG_VALUE_REDUCTIONS, *ARG_WITH_VALUE)
+REDUCTIONS = (
+    "sum",
+    "prod",
+    "max",
+    "min",
+    "any",
+    "xor_sum",
+    *WELFORD,
+    *ARG_REDUCTIONS,
+)
 
 
 def reduction_supported(dtype, src_dtype, reduction_type, value_dtypes=None):
@@ -51,6 +64,21 @@ def reduction_supported(dtype, src_dtype, reduction_type, value_dtypes=None):
         ):
             return False
         return value_dtypes is None or all(t in FLOATS for t in value_dtypes)
+    if reduction_type in ARG_REDUCTIONS:
+        if src_dtype not in VALUES:
+            return False
+        if reduction_type in ARG_INDEX_REDUCTIONS:
+            if dtype != torch.int64:
+                return False
+        elif reduction_type in ARG_VALUE_REDUCTIONS:
+            if dtype != src_dtype:
+                return False
+        elif dtype not in (src_dtype, torch.int64):
+            # MultiOutputReduction passes src_dtype for output 0 and int64 for output 1.
+            return False
+        if value_dtypes is not None:
+            return len(value_dtypes) == 1 and value_dtypes[0] in VALUES
+        return True
     if reduction_type == "any":
         if dtype != torch.bool or src_dtype != torch.bool:
             return False
@@ -80,6 +108,18 @@ def welford_component(node):
         and source.target == "reduction"
         and source.args[3] in WELFORD
         and node.args[1] in (0, 1, 2)
+    )
+
+
+def arg_component(node):
+    """``getitem(reduction(...), k)``: value (0) or int64 index (1) of arg*_with_value."""
+    source = node.args[0] if node.args else None
+    return (
+        node.target is operator.getitem
+        and getattr(source, "op", None) == "call_method"
+        and source.target == "reduction"
+        and source.args[3] in ARG_WITH_VALUE
+        and node.args[1] in (0, 1)
     )
 
 
@@ -600,7 +640,7 @@ def body_reasons(n, path):
             ):
                 return f"operation subblock {op.target} unsupported"
         elif op.op == "call_function" and (
-            welford_component(op) or frexp_component(op)
+            welford_component(op) or arg_component(op) or frexp_component(op)
         ):
             pass
         elif op.op not in ("placeholder", "output", "get_attr"):
@@ -686,17 +726,28 @@ def body_reasons(n, path):
                     )
                 types[operation] = operation.args[2]
             elif target == "reduction":
-                values = operation.args[4]
-                if not isinstance(values, tuple):
-                    values = (values,)
+                reduction_type = operation.args[3]
+                raw_values = operation.args[4]
+                if reduction_type in ARG_REDUCTIONS and isinstance(raw_values, tuple):
+                    raise UnsupportedCubeCL(
+                        f"unsupported 2-tuple logical-index {reduction_type} reduction"
+                    )
+                values = raw_values if isinstance(raw_values, tuple) else (raw_values,)
                 if not reduction_supported(
                     operation.args[1],
                     operation.args[2],
-                    operation.args[3],
+                    reduction_type,
                     [types.get(v) for v in values],
                 ):
                     raise UnsupportedCubeCL("unsupported reduction input dtype")
-                types[operation] = operation.args[1]
+                # arg*_with_value stores its value dtype (src_dtype) on the
+                # reduction node so arg_component(0) reads value dtype while
+                # arg_component(1) always types as int64.
+                types[operation] = (
+                    operation.args[2]
+                    if reduction_type in ARG_WITH_VALUE
+                    else operation.args[1]
+                )
             elif target == "where":
                 if types.get(operation.args[1]) != torch.bool:
                     raise UnsupportedCubeCL("where requires bool predicate")
@@ -740,6 +791,9 @@ def body_reasons(n, path):
         elif operation.op == "call_function" and frexp_component(operation):
             source, index = operation.args
             types[operation] = types.get(source) if index == 0 else torch.int32
+        elif operation.op == "call_function" and arg_component(operation):
+            source, index = operation.args
+            types[operation] = types.get(source) if index == 0 else torch.int64
         elif operation.op == "call_function":
             # A Welford component (mean, m2 or weight): inherits the Welford reduction dtype (float32 or float64).
             source = operation.args[0] if operation.args else None

@@ -125,19 +125,12 @@ cases = {
 out = {}
 for name, (f, arg) in cases.items():
     torch._dynamo.reset()
-    try:
-        torch.compile(f, backend=ci.compile_backend)(arg)
-        out[name] = "accepted"
-    except Exception as error:
-        found = error
-        while found is not None and not isinstance(found, UnsupportedCubeCL):
-            found = getattr(found, "inner_exception", None) or found.__cause__
-        out[name] = str(found)
+    y = torch.compile(f, backend=ci.compile_backend)(arg)
+    out[name] = torch.equal(y, f(arg))
 print(json.dumps(out))
 """
     result = run_python(code, tmp_path)
-    for name, message in result.items():
-        assert name in message, (name, message)
+    assert result == {"argmax": True, "argmin": True}, result
 
 
 def test_softmax_compiles_with_dependent_max_and_sum(tmp_path):
