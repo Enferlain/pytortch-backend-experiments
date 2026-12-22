@@ -8,7 +8,7 @@ The backend SHALL compile single-dimension reductions in the admitted set: `sum`
 and `prod` over floats, integers, and `bool`; `any` over `bool`; `xor_sum` over integers and
 `bool`; single-operand `argmax`, `argmin`, `argmax_value`, `argmin_value`, `argmax_with_value`,
 and `argmin_with_value` over floats and integers; and `welford_reduce`/`welford_combine` over
-`float32`/`float64`. Any other reduction SHALL be rejected before fusion naming type and dtype.
+`float32`/`float64`. Empty `max`/`min`/`arg*`/`welford_*` and other reductions SHALL be rejected.
 
 #### Scenario: Admitted max reduction
 
@@ -39,6 +39,11 @@ and `argmin_with_value` over floats and integers; and `welford_reduce`/`welford_
 
 - **WHEN** a graph requests an `arg*` reduction carrying a 2-tuple `(value, logical_index)` operand or more than one reduction dimension
 - **THEN** compilation fails before fusion with an unsupported-capability error naming the unsupported construct
+
+#### Scenario: Empty reduction boundary enforced at static and dynamic runtime
+
+- **WHEN** a dynamic or hand-authored reduction with `reduction_extent == 0` is launched for `max`, `min`, `argmax*`, `argmin*`, or `welford_*`
+- **THEN** launch validation refuses the empty reduction with a range error rather than silently writing identity values or sentinel indices, whereas empty `sum`/`prod`/`any`/`xor_sum` produce their exact monoid identities (`0`/`1`/`False`/`0`)
 
 ### Requirement: Plan coverage for every admitted type
 
@@ -79,11 +84,12 @@ by a second kernel. Static and dynamic shapes are both covered.
 
 ### Requirement: Strategy eligibility per reduction type
 
-A physical plan strategy SHALL be eligible for a reduction only if it supports that reduction
-type and accumulator dtype. Float-sum-only strategies (`shared_tree_compensated`,
+A physical plan strategy SHALL be eligible only when it supports the reduction type, accumulator
+dtype, and typed scratch-memory budget. Float-sum-only strategies (`shared_tree_compensated`,
 `plane_shared_reference512`, `independent_planes_final9`, `CUBEK_REDUCE`, `FUSED_REDUCE`) SHALL
-be ineligible for integer/boolean sums and all other types. All integer, boolean, extrema, and
-`arg*` combiners SHALL be treated as exact; floating-point `prod` SHALL be treated as non-exact.
+be ineligible for integer/boolean sums and all other types. Exact combiner classification SHALL
+stay distinct from per-output exactness, and floating-point `prod` SHALL NOT inherit relaxed FP32
+sum runtime guards.
 
 #### Scenario: Max under first-use tuning
 
@@ -94,6 +100,11 @@ be ineligible for integer/boolean sums and all other types. All integer, boolean
 
 - **WHEN** an integer `sum`, `prod`, `any`, `xor_sum`, or `argmax` reduction is compiled under the `first_use` policy
 - **THEN** the recorded candidate set excludes float-sum-only strategies (`shared_tree_compensated`, `plane_shared_reference512`, `independent_planes_final9`, `CUBEK_REDUCE`, `FUSED_REDUCE`) and selects only an eligible candidate
+
+#### Scenario: Per-output exactness in mixed or fused kernels
+
+- **WHEN** a multi-output kernel combines an exact combiner (such as `argmax` or `int64` `sum`) with a non-exact floating-point reduction (such as `float32` `sum`) or a fused floating-point epilogue
+- **THEN** integer and boolean outputs are verified bit-for-bit independently of co-resident non-exact floating-point outputs, and floating-point `prod` is never routed through FP32 `sum`'s relaxed runtime guard
 
 #### Scenario: Baseline policy
 
@@ -167,15 +178,15 @@ selection that meets the accuracy floor.
 ### Requirement: Integer, boolean, and bitwise reduction semantics
 
 Integer, boolean, and bitwise reductions (`sum`, `max`, `min`, `any`, `xor_sum`) SHALL match
-PyTorch eager CUDA (and Inductor+Triton for `xor_sum`) bit for bit across `int8`, `int16`,
-`int32`, `int64`, `uint8`, and `bool`: wrapping modulo `2^width` for integer `sum`, signed or
-unsigned order at type bounds for integer `max`/`min`, logical OR for `bool` `any`/`sum`/`max`,
-logical AND for `bool` `min`, and bitwise XOR for `xor_sum`.
+eager CUDA (and Inductor+Triton for `xor_sum`) bit for bit across `int8`, `int16`, `int32`,
+`int64`, `uint8`, and `bool`. Signed integer `sum` SHALL use explicit modular arithmetic without
+C++ signed-overflow UB across every reduction stage, and physical padding SHALL use each
+operation's exact edge identity (`All` pads with `1`, `Any` with `0`, `BitXor` with `0`).
 
-#### Scenario: Narrow-integer wrapping and default int64 promotion
+#### Scenario: Narrow-integer wrapping without signed UB and default int64 promotion
 
-- **WHEN** `x.sum(-1)` (default `int64`) and `x.sum(-1, dtype=T)` for `T in {int8, int16, int32, int64, uint8}` run on inputs whose sums overflow `T`
-- **THEN** default `sum` matches eager `int64` bit for bit and explicit narrow `dtype=T` wraps modulo `2^width` identically to eager CUDA
+- **WHEN** `x.sum(-1)` (default `int64`) and `x.sum(-1, dtype=T)` for `T in {int8, int16, int32, int64, uint8}` run on inputs whose private, vector, plane, shared-tree, or split sub-sums overflow signed `T` (including `iN::MAX + 1` and `iN::MIN + iN::MIN`)
+- **THEN** default `sum` matches eager `int64` bit for bit and explicit narrow `dtype=T` wraps modulo `2^width` identically to eager CUDA without undefined signed C++ overflow
 
 #### Scenario: Signed vs unsigned integer extrema at type bounds
 
@@ -184,39 +195,44 @@ logical AND for `bool` `min`, and bitwise XOR for `xor_sum`.
 
 #### Scenario: Boolean any, all, sum, prod, max, min, and xor_sum
 
-- **WHEN** `x.any(-1)` (including `isfinite` / `GradScaler` predicates over floats and integers), `x.all(-1)`, `b.amax(-1)`, `b.amin(-1)`, `b.max(-1)`, `b.min(-1)`, `x.sum(-1, dtype=torch.bool)` (including rows with 256+ `True` elements), `x.prod(-1, dtype=torch.bool)`, and `torch._prims.xor_sum(x, [1])` (`bool` and integers) run on all-zero, all-one, single-bit, and mixed rows
+- **WHEN** `x.any(-1)` (including `isfinite` / `GradScaler` predicates over floats and integers), `x.all(-1)`, `b.amax(-1)`, `b.amin(-1)`, `b.max(-1)`, `b.min(-1)`, `x.sum(-1, dtype=torch.bool)` (including rows with 256+ `True` elements), `x.prod(-1, dtype=torch.bool)` (including ragged tails where padding must be `1` rather than `0`), and `torch._prims.xor_sum(x, [1])` (`bool` and integers) run on all-zero, all-one, single-bit, and mixed rows
 - **THEN** every output matches eager CUDA bit for bit (and Inductor+Triton / exact bitwise XOR for `xor_sum`)
 
 ### Requirement: Product reduction semantics
 
-Product reductions (`prod`) SHALL match PyTorch eager CUDA bit for bit on integers (wrapping
-modulo `2^width` with identity `1`, preserving default `int64` promotion) and `bool` (logical
-AND with identity `True`), and on floating-point inputs SHALL accumulate `float16`/`bfloat16` in
-`float32`, `float32` in `float32`, and `float64` in `float64`, preserving IEEE special values,
-`emulate_precision_casts`, and the paired accuracy band against Inductor+Triton.
+Product reductions (`prod`) SHALL use explicit UB-free modular integer multiplication on integers
+(preserving default `int64` promotion) and logical AND on `bool`. Floating-point `prod` SHALL
+accumulate `float16`/`bfloat16` in `float32`, `float32` in `float32`, and `float64` in `float64`
+under an independent numerical qualification domain (without scaled/log products and separate
+from FP32 `sum`'s relaxed guard) across native, composed, and split plans.
 
-#### Scenario: Floating-point prod special values and accuracy band
+#### Scenario: Floating-point prod bounded finite relative error and exceptional classifications
 
-- **WHEN** `x.prod(-1)` runs on `float32`, `float64`, `float16`, and `bfloat16` tensors containing finite values near `1.0`, negative numbers, `-0.0`, `±inf`, `0.0 * inf`, and `NaN`
-- **THEN** special values match eager CUDA and Inductor+Triton, and finite random rows pass the paired accuracy band test against Inductor+Triton
+- **WHEN** `x.prod(-1)` runs on `float32`, `float64`, `float16`, and `bfloat16` tensors across native, composed, and split plans for (a) bounded well-conditioned finite inputs checked by relative error against an independent high-precision reference and Inductor+Triton and (b) explicit exceptional inputs (`0.0 * inf = NaN`, `NaN` propagation, signed zero `-0.0`, genuine overflow to `±inf`, genuine underflow to `±0.0`, and documented reassociation-sensitive near-overflow/underflow cases)
+- **THEN** bounded finite rows meet the relative-error and Triton-parity contract, `emulate_precision_casts` rounding holds on 16-bit formats, and exceptional classifications match IEEE/eager semantics
 
-#### Scenario: Integer prod wrapping and zero absorption
+#### Scenario: Integer prod wrapping without signed UB and zero absorption
 
-- **WHEN** `x.prod(-1)` (default `int64`) and `x.prod(-1, dtype=T)` for `T in {int8, int16, int32, int64, uint8}` run on rows with wrapping overflow and rows containing `0`
+- **WHEN** `x.prod(-1)` (default `int64`) and `x.prod(-1, dtype=T)` for `T in {int8, int16, int32, int64, uint8}` run on rows with signed wrapping overflow across private, vector, plane, shared, and split stages and rows containing `0`
 - **THEN** every output matches eager CUDA bit for bit across unfused, fused, and split plans
 
 ### Requirement: Argmax and argmin reduction semantics
 
 All six `arg*` reduction types (`argmax`, `argmin`, `argmax_value`, `argmin_value`,
 `argmax_with_value`, `argmin_with_value`) SHALL match eager CUDA and `triton_helpers` for
-single-dimension reductions up to `1_048_576` elements: `NaN` ranks first, ties (including
-`-0.0 == +0.0` and `NaN`) pick the lowest `int64` index and preserve the winning element's exact
-value bits, and non-`bool` `max(dim)`/`min(dim)` SHALL lower to single-pass fused `arg*` kernels.
+single-dimension non-empty reductions up to `1_048_576` elements: `NaN` ranks first, ties
+(including `-0.0 == +0.0` and `NaN`) pick the lowest `int64` index, padding/inactive lanes NEVER
+win regardless of payload, and non-`bool` `max(dim)`/`min(dim)` lower to single-pass `arg*`.
 
-#### Scenario: NaN-first and lowest-index tie-breaking including signed zero
+#### Scenario: NaN-first, lowest-index tie-breaking, signed zeros, and half-NaN reconciliation
 
 - **WHEN** `argmax`, `argmin`, `max(dim=-1)`, and `min(dim=-1)` run on `float32`, `float64`, `float16`, and `bfloat16` rows containing multiple `NaN`s, equal finite values, `[-0.0, +0.0]`, `[+0.0, -0.0]`, and `±inf` across short, medium, long, ragged-tail, and strided-column shapes
-- **THEN** indices match eager CUDA exactly (first `NaN` or lowest tied index wins) and returned values preserve the winning element's exact sign bit (including `-0.0` vs `+0.0`)
+- **THEN** indices match eager CUDA exactly (first `NaN` or lowest tied index wins), finite/infinite values and signed zeros (`-0.0` vs `+0.0`) match bit for bit on all dtypes, `float32`/`float64` NaN bits are preserved, and `float16`/`bfloat16` NaN sign/payload canonicalization through half↔float conversion is recorded under existing open bead `ddu`
+
+#### Scenario: Validity-aware padding on ragged negative-only, positive-only, and type-bound rows
+
+- **WHEN** `argmax`, `argmin`, `max(dim=-1)`, and `min(dim=-1)` run on ragged non-multiple shapes (including `lines_per_unit == 1`, `== 2`, `> 2`, and inactive plane/cube lanes) with all-negative rows (`argmax`), all-positive rows (`argmin`), all-`iN::MIN` rows (`argmax`), all-`iN::MAX` rows (`argmin`), and all-`±inf` rows
+- **THEN** padding/inactive lanes never win regardless of unused value payload, and both returned values and `int64` indices match eager CUDA bit for bit
 
 #### Scenario: Integer argmax and argmin across signed and unsigned bounds
 

@@ -53,10 +53,10 @@ the backend SHALL offer generic ecosystem composed-reduction candidates without 
 ### Requirement: Semantic equivalence across producer and consumer regions
 
 A composed reduction SHALL preserve exact semantics of all recorded ops, casts, rounding ops,
-nonfinite propagation, coupled Welford updates/combines, integer wrapping, signed/unsigned
-extrema, boolean/bitwise algebra, and `arg*` tie-breaking (NaN-first, lowest index, exact
-`-0.0`/`+0.0` bits) across retention and recomputation. Non-exact float reductions (`sum`,
-`prod`, Welford) SHALL pass Triton's band; exact reductions SHALL match eager/Triton bit for bit.
+nonfinite propagation, Welford updates/combines, UB-free modular integer wrapping, `edge_monoid`
+physical padding, boolean/bitwise algebra, and validity-aware `arg*` tie-breaking across
+retention and recomputation. Floating `sum`/Welford SHALL pass Triton's band, floating `prod`
+its own qualification domain, and exact reductions eager/Triton bit-for-bit (half NaNs per `ddu`).
 
 #### Scenario: Exact evaluation of shared intermediates and broadcasts
 
@@ -83,15 +83,20 @@ extrema, boolean/bitwise algebra, and `arg*` tie-breaking (NaN-first, lowest ind
 - **WHEN** a split Welford workload runs either with both stages on the ecosystem path (such as unmasked `GroupNorm 1x320x64x64`) or with a native masked producer handing `(mean, m2, weight)` partials to an ecosystem `welford_combine` stage (such as `GroupNorm 1x640x32x32`, `var_mean 8x300000`, or `var_mean 2x1048579`)
 - **THEN** each split stage satisfies the numerical, exact-weight, and special-value contracts both independently and end-to-end, while masked producer stages preserve their explicit named refusal on the composed path
 
-#### Scenario: Coupled argmax/argmin tie-breaking, signed zero, and narrow integer values
+#### Scenario: Coupled argmax/argmin validity-aware padding, tie-breaking, signed zero, and integers
 
-- **WHEN** a composed `argmax`, `argmin`, `argmax_value`, `argmin_value`, `argmax_with_value`, or `argmin_with_value` kernel runs across all four topologies (`Unit`, `CubeGroups`, `Plane`, `Cube`) in both `HeldRow` and `Streaming` modes over `float32`, `float64`, `float16`, `bfloat16`, `int8`, `int16`, `int32`, `int64`, and `uint8` rows with ties, `NaN`s, and `[-0.0, +0.0]`
-- **THEN** every index (`int64`, carried losslessly via `u32` for `reduced_extent < u32::MAX`) and every value (including `-0.0` vs `+0.0` sign bit) matches eager CUDA bit for bit
+- **WHEN** a composed `argmax`, `argmin`, `argmax_value`, `argmin_value`, `argmax_with_value`, or `argmin_with_value` kernel runs across all four topologies (`Unit`, `CubeGroups`, `Plane`, `Cube`) in both `HeldRow` and `Streaming` modes over `float32`, `float64`, `float16`, `bfloat16`, `int8`, `int16`, `int32`, `int64`, and `uint8` rows with ties, `NaN`s, `[-0.0, +0.0]`, ragged negative-only/positive-only/type-bound rows, first-line initialization, and inactive lanes
+- **THEN** padding/inactive lanes never win regardless of payload, every `int64` index (carried losslessly via `u32` for `reduced_extent < u32::MAX`), finite/infinite value, and signed zero matches eager CUDA bit for bit (with `float16`/`bfloat16` NaN canonicalization recorded under `ddu`)
+
+#### Scenario: UB-free modular integer wrapping and edge-monoid physical padding
+
+- **WHEN** composed integer `sum`/`prod`/`max`/`min`/`xor_sum` and boolean `any`/`all`/`sum`/`prod`/`max`/`min`/`xor_sum` run on signed-overflowing inputs and ragged tail geometries across all four topologies in `HeldRow` and `Streaming` modes
+- **THEN** signed integer `sum`/`prod` wrap modulo `2^width` without C++ signed-overflow UB, `All`/`prod(bool)`/`min(bool)` pad inactive slots with `1` while `Any`/`sum(bool)`/`max(bool)` pad with `0`, and every output matches eager CUDA (or Inductor+Triton for `xor_sum`) bit for bit
 
 #### Scenario: Numerical acceptance against Triton band
 
-- **WHEN** qualified composed-reduction candidates run single-, multi-, Welford-, and floating-point `prod`-reduction qualification workloads on random and offset inputs
-- **THEN** their numerical verdict is taken from the paired band test against Inductor+Triton on both GPUs rather than agreement with a native plan
+- **WHEN** qualified composed-reduction candidates run single-, multi-, Welford-, and floating-point `prod`-reduction qualification workloads on random, bounded, and exceptional inputs
+- **THEN** `sum` and Welford workloads pass the paired band test against Inductor+Triton on both GPUs, and floating-point `prod` passes its independent bounded relative-error, Triton-parity, and exceptional-classification qualification domain
 
 ### Requirement: Ecosystem-owned physical realization and selection
 
@@ -135,7 +140,7 @@ retention/recomputation choices without backend routine catalogs or per-shape ha
 
 A reduction kernel outside composed-reduction coverage SHALL receive no composed-reduction
 candidate, and the rejection record SHALL name the unsupported reduction operation, mixed
-value-accumulator dtype, effect, control-flow construct, or layout conflict.
+value-accumulator dtype, empty extent, effect, control-flow construct, or layout conflict.
 
 #### Scenario: Multiple reductions or non-sum reduction
 
