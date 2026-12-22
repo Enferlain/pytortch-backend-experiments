@@ -22,7 +22,10 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUD
 
 
 def test_prod_excluded_from_fp32_sum_qualified_for_runtime_and_uses_dedicated_guard():
-    """F04: Floating-point prod must NEVER inherit FP32 sum's coarse 2.0 + 0.01*mag guard."""
+    """F04 + Review 2/5 F01: Floating-point prod must NEVER inherit FP32 sum's
+    coarse 2.0 + 0.01*mag guard OR ordinary additive atol (2e-5 in FP32, larger
+    in FP16/BF16); small normal nonzero products vs +0.0 must fail while
+    permitted subnormal/underflow rounding passes."""
     prod_sem = {
         "schema": 3,
         "ops": [
@@ -35,7 +38,16 @@ def test_prod_excluded_from_fp32_sum_qualified_for_runtime_and_uses_dedicated_gu
                 "dtype": "float32",
                 "source_dtype": "float32",
                 "semantic_dtype": "float32",
-            }
+            },
+            {
+                "op": "store",
+                "args": ["r"],
+                "buffer": 1,
+                "dtype": "float32",
+                "semantic_dtype": "float32",
+                "index": {"op": "linear"},
+                "iteration_scope": "outer",
+            },
         ],
     }
     for strat in (
@@ -47,6 +59,7 @@ def test_prod_excluded_from_fp32_sum_qualified_for_runtime_and_uses_dedicated_gu
         plan = PhysicalCandidate(strat)
         assert not reduction_policy.qualified_for_runtime(prod_sem, plan)
     assert legality.prod_reduction(prod_sem)
+    assert legality.direct_fp_prod_output(prod_sem)
     assert not legality.exact_reduction(prod_sem)
 
     a = torch.tensor([1.0, 1e-4, -0.0, float("inf"), float("nan")], device="cuda")
@@ -71,6 +84,172 @@ def test_prod_excluded_from_fp32_sum_qualified_for_runtime_and_uses_dedicated_gu
 
     rec = tuning.exclusion(bad_val, b, prod_sem, AssertionError("prod failed"))
     assert rec["guard_version"] == tuning.FP_PROD_GUARD_VERSION
+
+    # Review 2/5 F01: Small normal nonzero products vs incorrect +0.0 MUST fail
+    # across every floating dtype (100% relative error cannot hide under sum atol).
+    for dt, small_normal in (
+        (torch.float32, 1e-8),
+        (torch.float32, 1e-35),
+        (torch.float64, 1e-100),
+        (torch.float16, 1e-4),
+        (torch.bfloat16, 1e-8),
+    ):
+        exp = torch.tensor([small_normal], device="cuda", dtype=dt)
+        wrong_zero = torch.tensor([0.0], device="cuda", dtype=dt)
+        with pytest.raises(AssertionError, match="prod candidate exceeded") as exc:
+            tuning.compare(wrong_zero, exp, prod_sem)
+        ex = tuning.exclusion(wrong_zero, exp, prod_sem, exc.value)
+        assert ex["guard_version"] == tuning.FP_PROD_GUARD_VERSION
+        assert ex["offending_abs_difference"] > ex["guard"]
+
+    # Permitted underflow/subnormal rounding with matching sign still passes.
+    f32_sub = torch.tensor([1e-44, -0.0, 0.0], device="cuda", dtype=torch.float32)
+    f32_zero = torch.tensor([0.0, -0.0, 0.0], device="cuda", dtype=torch.float32)
+    tuning.compare(f32_zero, f32_sub, prod_sem)
+    f16_sub_step = torch.finfo(torch.float16).tiny * torch.finfo(torch.float16).eps
+    tuning.compare(
+        torch.tensor([f16_sub_step], device="cuda", dtype=torch.float16),
+        torch.tensor([2.0 * f16_sub_step], device="cuda", dtype=torch.float16),
+        prod_sem,
+    )
+
+
+def test_tuning_output_semantics_distinguishes_direct_consumers_and_mixed_domains():
+    """Review 2/5 F02: Distinguish direct reduction results from computed
+    consumers (prod(x) - 1, exp(amax(x))) and mixed domains (welford + prod)."""
+    # 1. Computed consumer of FP prod: prod(x) - 1.0 must NOT enforce signbit
+    #    near zero where legitimate rounding flips sign (+1e-7 vs -1e-7), yet
+    #    must reject gross corruption (1.0) without inheriting sum's 2.0 guard.
+    prod_sub_sem = {
+        "schema": 3,
+        "ops": [
+            {
+                "op": "reduction",
+                "id": "r",
+                "args": ["x"],
+                "reduction_type": "prod",
+                "accumulator_dtype": "float32",
+                "dtype": "float32",
+            },
+            {"op": "constant", "id": "c1", "value": 1.0, "dtype": "float32"},
+            {"op": "sub", "id": "d", "args": ["r", "c1"], "dtype": "float32"},
+            {"op": "store", "args": ["d"], "buffer": 1, "dtype": "float32"},
+        ],
+    }
+    assert legality.prod_reduction(prod_sub_sem)
+    assert not legality.direct_fp_prod_output(prod_sub_sem)
+    pos_tiny = torch.tensor([1e-7, 2.0], device="cuda", dtype=torch.float32)
+    neg_tiny = torch.tensor([-1e-7, 2.0], device="cuda", dtype=torch.float32)
+    with diagnostics.detailed_trace():
+        tuning.compare(
+            pos_tiny,
+            neg_tiny,
+            prod_sub_sem,
+            plan=PhysicalCandidate("cubek_composed_reduce"),
+        )
+        events = [e for e in tuning.EVENTS if e.get("event") == "reduction_comparison"]
+    assert events[-1]["corruption_guard"] == tuning.FP_PROD_CONSUMER_GUARD_VERSION
+    bad_sub = torch.tensor([1.0, 2.0], device="cuda", dtype=torch.float32)
+    with pytest.raises(AssertionError, match="prod consumer candidate exceeded") as exc:
+        tuning.compare(
+            bad_sub,
+            neg_tiny,
+            prod_sub_sem,
+            plan=PhysicalCandidate("cubek_composed_reduce"),
+        )
+    rec_sub = tuning.exclusion(bad_sub, neg_tiny, prod_sub_sem, exc.value)
+    assert rec_sub["guard_version"] == tuning.FP_PROD_CONSUMER_GUARD_VERSION
+
+    # 2. Mixed Welford + FP prod output must NOT enter Welford's loose 1%
+    #    global-scale branch and bypass product guards.
+    welford_plus_prod_sem = {
+        "schema": 3,
+        "ops": [
+            {
+                "op": "reduction",
+                "id": "w",
+                "args": ["x"],
+                "reduction_type": "welford_reduce",
+                "accumulator_dtype": "float32",
+                "dtype": "float32",
+            },
+            {
+                "op": "reduction_component",
+                "id": "wm",
+                "args": ["w"],
+                "index": 0,
+                "dtype": "float32",
+            },
+            {
+                "op": "reduction",
+                "id": "p",
+                "args": ["x"],
+                "reduction_type": "prod",
+                "accumulator_dtype": "float32",
+                "dtype": "float32",
+            },
+            {"op": "add", "id": "y", "args": ["wm", "p"], "dtype": "float32"},
+            {"op": "store", "args": ["y"], "buffer": 1, "dtype": "float32"},
+        ],
+    }
+    assert legality.welford_reduction(welford_plus_prod_sem)
+    assert legality.prod_reduction(welford_plus_prod_sem)
+    assert not legality.direct_fp_prod_output(welford_plus_prod_sem)
+    mixed_exp = torch.tensor([100.0, 1.0], device="cuda", dtype=torch.float32)
+    # 0.5 error on 1.0 would have passed Welford's 0.01 * 100 = 1.0 guard!
+    mixed_bad = torch.tensor([100.0, 1.5], device="cuda", dtype=torch.float32)
+    with pytest.raises(AssertionError, match="prod consumer candidate exceeded") as exc:
+        tuning.compare(mixed_bad, mixed_exp, welford_plus_prod_sem)
+    rec_mix = tuning.exclusion(mixed_bad, mixed_exp, welford_plus_prod_sem, exc.value)
+    assert rec_mix["guard_version"] == tuning.FP_PROD_CONSUMER_GUARD_VERSION
+    tuning.compare(
+        torch.tensor([100.0 + 1e-4, 1.0 + 1e-6], device="cuda", dtype=torch.float32),
+        mixed_exp,
+        welford_plus_prod_sem,
+    )
+
+    # 3. Computed floating consumer of an exact combiner (exp(amax(x))) must NOT
+    #    require bit-exactness AND must NOT inherit qualified_for_runtime's 2.0.
+    exact_consumer_sem = {
+        "schema": 3,
+        "ops": [
+            {
+                "op": "reduction",
+                "id": "m",
+                "args": ["x"],
+                "reduction_type": "max",
+                "accumulator_dtype": "float32",
+                "dtype": "float32",
+            },
+            {"op": "exp", "id": "e", "args": ["m"], "dtype": "float32"},
+            {"op": "store", "args": ["e"], "buffer": 1, "dtype": "float32"},
+        ],
+    }
+    assert legality.exact_reduction(exact_consumer_sem)
+    assert not legality.direct_exact_reduction_output(exact_consumer_sem)
+    base_e = torch.tensor([1.0, 2.0], device="cuda", dtype=torch.float32)
+    ulp_e = torch.tensor([1.0 + 1e-6, 2.0], device="cuda", dtype=torch.float32)
+    with diagnostics.detailed_trace():
+        tuning.compare(
+            ulp_e,
+            base_e,
+            exact_consumer_sem,
+            plan=PhysicalCandidate("cubek_composed_reduce"),
+        )
+        events = [e for e in tuning.EVENTS if e.get("event") == "reduction_comparison"]
+    assert events[-1]["corruption_guard"] == tuning.EXACT_CONSUMER_GUARD_VERSION
+    bad_e = torch.tensor([2.0, 2.0], device="cuda", dtype=torch.float32)
+    with pytest.raises(
+        AssertionError, match="exact-combiner consumer candidate exceeded"
+    ) as exc:
+        tuning.compare(
+            bad_e,
+            base_e,
+            exact_consumer_sem,
+            plan=PhysicalCandidate("cubek_composed_reduce"),
+        )
+    rec_ex = tuning.exclusion(bad_e, base_e, exact_consumer_sem, exc.value)
+    assert rec_ex["guard_version"] == tuning.EXACT_CONSUMER_GUARD_VERSION
 
 
 def test_empty_reduction_binding_boundary_for_max_min_vs_identity_combiners(tmp_path):
@@ -593,7 +772,33 @@ for device in devices:
                 )
             checked += 1
 
-# 2. Explicit exceptional classifications across composed, native strided, and split.
+# 2. Explicit exceptional classifications across composed, fused strided, native,
+#    and split plans, capturing and asserting selected physical realizations.
+from cubecl_torch.inductor import diagnostics
+
+NATIVE_STRATEGIES = {
+    "shared_tree_reduction_baseline",
+    "plane_shared",
+    "independent_planes",
+    "coalesced_columns",
+}
+selected_row = set()
+selected_col = set()
+selected_split_stages = []
+selected_native = set()
+
+def capture_plans(fn, *args):
+    torch._dynamo.reset()
+    tuning.CACHE.clear()
+    with diagnostics.detailed_trace():
+        out = torch.compile(fn, backend=ci.compile_backend)(*args)
+        ev = [
+            e["winner"]["strategy"]
+            for e in tuning.EVENTS
+            if e.get("event") in ("tune", "tuning_cache_hit", "tuning_bypass")
+        ]
+    return out, ev
+
 for dtype in (torch.float32, torch.float64, torch.float16, torch.bfloat16):
     cols = 65
     x = torch.ones((8, cols), device="cuda", dtype=dtype)
@@ -622,12 +827,14 @@ for dtype in (torch.float32, torch.float64, torch.float16, torch.bfloat16):
         assert got[6].item() == 0.0 and torch.signbit(got[6]).item() is False
         assert got[7].item() == 0.0 and torch.signbit(got[7]).item() is True
 
-    torch._dynamo.reset(); tuning.CACHE.clear()
-    check_rows(torch.compile(lambda t: t.prod(-1), backend=ci.compile_backend)(x))
+    got_row, ev_row = capture_plans(lambda t: t.prod(-1), x)
+    check_rows(got_row)
+    selected_row.update(ev_row)
     checked += 1
 
-    torch._dynamo.reset(); tuning.CACHE.clear()
-    check_rows(torch.compile(lambda t: t.prod(0), backend=ci.compile_backend)(x.transpose(0, 1).contiguous()))
+    got_col, ev_col = capture_plans(lambda t: t.prod(0), x.transpose(0, 1).contiguous())
+    check_rows(got_col)
+    selected_col.update(ev_col)
     checked += 1
 
     if dtype in (torch.float32, torch.float64):
@@ -638,18 +845,103 @@ for dtype in (torch.float32, torch.float64, torch.float16, torch.bfloat16):
         x_big[2, 35000] = -0.0
         x_big[2, 69999] = -1.0
         x_big[3, 12345] = float("nan")
-        torch._dynamo.reset(); tuning.CACHE.clear()
-        got_big = torch.compile(lambda t: t.prod(-1), backend=ci.compile_backend)(x_big)
+        got_big, ev_big = capture_plans(lambda t: t.prod(-1), x_big)
         assert torch.isnan(got_big[0]).item()
         assert got_big[1].item() == 0.0 and torch.signbit(got_big[1]).item() is True
         assert got_big[2].item() == 0.0 and torch.signbit(got_big[2]).item() is False
         assert torch.isnan(got_big[3]).item()
+        selected_split_stages.append(ev_big)
+        selected_native.update(s for s in ev_big if s in NATIVE_STRATEGIES)
         checked += 1
 
-print(json.dumps({"checked": checked, "devices": devices}))
+# Explicit native-only fused mixed-accumulator prod + f64 sum realization:
+x_mix = torch.ones((8, 65), device="cuda", dtype=torch.float32)
+x_mix[0, 3] = 0.0
+x_mix[0, 50] = float("inf")
+x_mix[1, 31] = float("nan")
+x_mix[2, 5] = -0.0
+x_mix[3, 5] = -0.0
+x_mix[3, 40] = -1.0
+x_mix[4, :] = 1e10
+x_mix[5, :] = 1e10
+x_mix[5, 0] = -1e10
+x_mix[6, :] = 1e-10
+x_mix[7, :] = 1e-10
+x_mix[7, 0] = -1e-10
+(got_mix_prod, _), ev_mix = capture_plans(lambda t: (t.prod(-1), t.double().sum(-1)), x_mix)
+assert torch.isnan(got_mix_prod[0]).item()
+assert torch.isnan(got_mix_prod[1]).item()
+assert got_mix_prod[2].item() == 0.0 and torch.signbit(got_mix_prod[2]).item() is True
+assert got_mix_prod[3].item() == 0.0 and torch.signbit(got_mix_prod[3]).item() is False
+assert torch.isinf(got_mix_prod[4]).item() and torch.signbit(got_mix_prod[4]).item() is False
+assert torch.isinf(got_mix_prod[5]).item() and torch.signbit(got_mix_prod[5]).item() is True
+assert got_mix_prod[6].item() == 0.0 and torch.signbit(got_mix_prod[6]).item() is False
+assert got_mix_prod[7].item() == 0.0 and torch.signbit(got_mix_prod[7]).item() is True
+selected_native.update(s for s in ev_mix if s in NATIVE_STRATEGIES)
+checked += 1
+
+assert "cubek_composed_reduce" in selected_row, selected_row
+assert "cubek_fused_reduce" in selected_col, selected_col
+assert any(len(ev) >= 2 for ev in selected_split_stages), selected_split_stages
+assert selected_native, (selected_split_stages, ev_mix)
+
+# 3. Review 2/5 F03: Reassociation-sensitive intermediate overflow/underflow
+#    (2^100, 2^100, 2^-100, 2^-100 in FP32 vs exact 1.0 in FP64).
+#    Each row has total positive exponent <= 800 (< 1024), so EVERY possible
+#    binary64 parenthesization is exact 1.0, while binary32 (max ~2^128)
+#    overflows/underflows whenever two 2^100 or two 2^-100 factors pair first.
+reassoc_rows = [
+    [2.0**100] * 4 + [2.0**-100] * 4 + [1.0] * 56,
+    [2.0**100, 2.0**-100] * 4 + [1.0] * 56,
+    [2.0**100, 2.0**100, 2.0**-100, 2.0**-100] * 2 + [1.0] * 56,
+]
+x_r64 = torch.tensor(reassoc_rows, device="cuda", dtype=torch.float64)
+got_r64_row, ev_r64_row = capture_plans(lambda t: t.prod(-1), x_r64)
+got_r64_col, ev_r64_col = capture_plans(lambda t: t.prod(0), x_r64.transpose(0, 1).contiguous())
+assert "cubek_composed_reduce" in ev_r64_row, ev_r64_row
+assert "cubek_fused_reduce" in ev_r64_col, ev_r64_col
+assert torch.equal(got_r64_row, torch.ones(3, device="cuda", dtype=torch.float64))
+assert torch.equal(got_r64_col, torch.ones(3, device="cuda", dtype=torch.float64))
+
+x_r32 = x_r64.float()
+got_r32_row, ev_r32_row = capture_plans(lambda t: t.prod(-1), x_r32)
+got_r32_col, ev_r32_col = capture_plans(lambda t: t.prod(0), x_r32.transpose(0, 1).contiguous())
+assert "cubek_composed_reduce" in ev_r32_row, ev_r32_row
+assert "cubek_fused_reduce" in ev_r32_col, ev_r32_col
+# All inputs are positive powers of two; reassociation may yield 1.0, +inf, +0.0,
+# or NaN (from +inf * +0.0), but never a negative value or arbitrary finite number.
+for label, vals in (("row", got_r32_row), ("col", got_r32_col)):
+    for r in range(3):
+        v = vals[r]
+        if not torch.isnan(v).item():
+            assert torch.signbit(v).item() is False, (label, r, v.item())
+            assert v.item() in (0.0, 1.0, float("inf")), (label, r, v.item())
+# Interleaved [2^100, 2^-100]*32 pairs cleanly to 1.0 under vectorized row reduction:
+assert got_r32_row[1].item() == 1.0
+# Classic 4-element [2^100, 2^100, 2^-100, 2^-100] also runs without crashing and
+# yields a valid positive/NaN reassociation class.
+x_r4 = torch.tensor([[2.0**100, 2.0**100, 2.0**-100, 2.0**-100]], device="cuda", dtype=torch.float32)
+got_r4, _ = capture_plans(lambda t: t.prod(-1), x_r4)
+if not torch.isnan(got_r4[0]).item():
+    assert torch.signbit(got_r4[0]).item() is False
+    assert got_r4[0].item() in (0.0, 1.0, float("inf"))
+checked += 1
+
+print(json.dumps({
+    "checked": checked,
+    "devices": devices,
+    "selected_row": sorted(selected_row),
+    "selected_col": sorted(selected_col),
+    "selected_split_stages": selected_split_stages,
+    "selected_native": sorted(selected_native),
+}))
 """
     res = run_python(code, tmp_path)
-    assert res["checked"] >= 22
+    assert res["checked"] >= 24
+    assert "cubek_composed_reduce" in res["selected_row"]
+    assert "cubek_fused_reduce" in res["selected_col"]
+    assert any(len(ev) >= 2 for ev in res["selected_split_stages"])
+    assert res["selected_native"]
 
 
 def test_dynamic_shape_integer_bool_and_prod_transitions(tmp_path):

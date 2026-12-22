@@ -112,6 +112,43 @@ COMPOSED_UNQUALIFIED_REASON = (
 )
 
 
+def _iter_ops(ops):
+    for op in ops:
+        yield op
+        body = op.get("body")
+        if body:
+            yield from _iter_ops(body)
+
+
+def _direct_stored_reductions(semantic):
+    """Return the reduction op written directly by each store in ``semantic``
+    (allowing only ``cast`` and ``reduction_component`` pass-throughs between
+    the reduction and the store), or ``None`` if there are no stores or any
+    store writes a computed consumer expression."""
+    if semantic.get("schema") != 3:
+        return None
+    all_ops = list(_iter_ops(semantic.get("ops", ())))
+    defined = {op["id"]: op for op in all_ops if "id" in op}
+    stores = [op for op in all_ops if op.get("op") == "store"]
+    if not stores:
+        return None
+    direct = []
+    for store in stores:
+        args = store.get("args") or ()
+        if not args or not isinstance(args[0], str):
+            return None
+        node = defined.get(args[0])
+        while node is not None and node.get("op") in ("cast", "reduction_component"):
+            nargs = node.get("args") or ()
+            node = (
+                defined.get(nargs[0]) if nargs and isinstance(nargs[0], str) else None
+            )
+        if node is None or node.get("op") != "reduction":
+            return None
+        direct.append(node)
+    return direct
+
+
 def combiner_is_exact(op):
     """True when one reduction combiner produces the exact same value
     regardless of reduction evaluation order (modulo NaN payload on floats)."""
@@ -133,6 +170,13 @@ def exact_reduction(semantic):
     )
 
 
+def direct_exact_reduction_output(semantic):
+    """An output-projected reduction descriptor whose stored output is a direct
+    result of exact reduction combiners (no approximate consumer ops after the
+    reduction and no upstream non-exact reductions)."""
+    return exact_reduction(semantic) and bool(_direct_stored_reductions(semantic))
+
+
 def prod_reduction(semantic):
     """A reduction kernel with a floating-point product reduction."""
     return semantic["schema"] == 3 and any(
@@ -140,6 +184,20 @@ def prod_reduction(semantic):
         and op["reduction_type"] == "prod"
         and op.get("accumulator_dtype") in FLOAT_DTYPES
         for op in semantic["ops"]
+    )
+
+
+def direct_fp_prod_output(semantic):
+    """An output-projected reduction descriptor whose stored output is a direct
+    floating-point ``prod`` reduction result (no consumer arithmetic such as
+    ``prod(x) - 1`` and no mixed non-prod reductions in its dependency slice)."""
+    direct = _direct_stored_reductions(semantic)
+    if not direct:
+        return False
+    reds = [op for op in semantic["ops"] if op["op"] == "reduction"]
+    return bool(reds) and all(
+        op["reduction_type"] == "prod" and op.get("accumulator_dtype") in FLOAT_DTYPES
+        for op in reds
     )
 
 
@@ -160,9 +218,10 @@ def welford_only(semantic):
 
 def stored_components(semantic):
     """The Welford component each store writes (None for any other value)."""
-    ops = {op.get("id"): op for op in semantic["ops"]}
+    all_ops = list(_iter_ops(semantic.get("ops", ())))
+    ops = {op.get("id"): op for op in all_ops if "id" in op}
     found = []
-    for store in (op for op in semantic["ops"] if op["op"] == "store"):
+    for store in (op for op in all_ops if op.get("op") == "store"):
         value = ops.get(store["args"][0])
         while value is not None and value["op"] == "cast":
             value = ops.get(value["args"][0])
@@ -181,7 +240,8 @@ def stored_components(semantic):
 
 def welford_weight_output(semantic):
     """A Welford kernel storing its weight: an element count, exact in any order."""
-    return 2 in stored_components(semantic)
+    comps = stored_components(semantic)
+    return bool(comps) and all(c == 2 for c in comps)
 
 
 def combiner_reason(plan, semantic):
