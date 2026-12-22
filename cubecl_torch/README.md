@@ -28,7 +28,7 @@ versions; `main.rs` dispatches on them.
 | `semantic.rs` | the semantic op layer every schema shares: index expressions, op validation, scalar replay into IR |
 | `ir.rs` | IR helpers: storage dtypes, constants, guarded branches, indexed and vector pointers |
 | `pointwise/` | `physical` (schema-5 scalar/vector plans), `column` (bounded column plan), `scalar` (frozen scalar256, schemas 2 and 4), `minimal` (schema 1) |
-| `reduction/` | `combiner` (sum, max/min, Welford algebra), `analysis` (schema-3 validation, dependency closures), `emit` (the cooperative emitter for every strategy, `CodegenOptions` probes), `vector` (vector loads, unit-stride proof) |
+| `reduction/` | `combiner` (`sum`, `prod`, `max`/`min`, `any`, `xor_sum`, Welford, and 6 `arg*` variants across floats, integers, and `bool`), `analysis` (schema-3 validation, dependency closures), `emit` (the cooperative emitter for every strategy, `CodegenOptions` probes), `vector` (vector loads, unit-stride proof) |
 | `effects.rs` | schema 4: Philox RNG, checked indirect addressing, atomics |
 | `require.rs` | the device-trap precondition op used by indirect addressing |
 | `lib.rs` | C ABI metadata serialization used by the launcher |
@@ -199,9 +199,8 @@ Triton runs only in the reference environment, `/home/imi/Projects/sd-scripts/.v
   `self.launchers[i].config`. It differs between static and dynamic shapes (LayerNorm
   4096×1280: `R0_BLOCK` 2048 static, 1024 dynamic), and that changes the arithmetic.
 
-Compare at matched settings and kernel to kernel: CubeCL computes each reduction output in its
-own kernel, so compare a one-statistic graph against Triton's one-statistic kernel, not graph
-totals. The reference generators (`welford_reference.py`, `extrema_reference.py`) store
+Compare at matched settings and kernel to kernel (comparing each fused CubeCL kernel against
+Triton's corresponding kernel, as well as whole-graph totals). The reference generators (`welford_reference.py`, `extrema_reference.py`) store
 Triton's results, so accuracy runs need only this venv. `welford_band.py` decides accuracy per
 reduced row (sign test plus paired mean difference, p < 0.01, no tolerance margin);
 `welford_timing.py` alternates backends in separate processes and records per-kernel times.
