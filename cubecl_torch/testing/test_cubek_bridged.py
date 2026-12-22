@@ -332,7 +332,7 @@ bridge._launch_prepared_raw = spy_launch
 kernel = tuning.compile_kernel(captured("row_sum-float32"), 0)
 shapes = [
     (64, 31),
-    (64, 64),
+    (64, 2048),
     (2048, 8192),
     (4096, 128),
     (131072, 32),
@@ -390,7 +390,7 @@ def test_dynamic_shape_cubek_rule_resolves_per_shape_without_cache_aliasing(tmp_
     assert len(launched) == 7, launched
     by_shape = {(r, c): name for r, c, name in launched}
     assert "cube-staged-reduce planes=4" in by_shape[(64, 31)], by_shape
-    assert "cube-staged-reduce planes=8" in by_shape[(64, 64)], by_shape
+    assert "cube-staged-reduce planes=8" in by_shape[(64, 2048)], by_shape
     assert "cube-staged-reduce planes=16" in by_shape[(2048, 8192)], by_shape
     assert "plane-shuffle-reduce" in by_shape[(4096, 128)], by_shape
     assert "unit-direct-reduce" in by_shape[(131072, 32)], by_shape

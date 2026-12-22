@@ -724,7 +724,7 @@ fn query_reduce_candidates(
     let mut entries: Vec<Value> = Vec::with_capacity(bridged.candidates.len());
     for candidate in &bridged.candidates {
         let is_atomic = candidate.is_atomic();
-        let requires_workspace = candidate.requires_workspace();
+        let requires_workspace = candidate.takes_workspace();
         if has_epilogue && is_atomic {
             entries.push(json!({
                 "name": candidate.name(),
@@ -933,7 +933,7 @@ pub unsafe extern "C" fn bridge_fused_reduce_candidates(
 /// `candidate_name` over arbitrary `(shape, strides)` -> `(out_shape, out_strides)`
 /// along `axis`.
 ///
-/// When `candidate.requires_workspace()` is true, `ws_*` provide the caller's
+/// When `candidate.takes_workspace()` is true, `ws_*` provide the caller's
 /// stream-ordered `ReduceWorkspace` buffers (`partials`, `partial_indices`,
 /// `arrivals`); otherwise pass zeros.
 ///
@@ -1003,8 +1003,7 @@ pub unsafe extern "C" fn bridge_reduce_launch(
         let cname = unsafe { read_cstr(candidate_name, "candidate_name")? };
         let bridged = device(device_index)?;
         let candidate = bridged.candidate(cname)?;
-        let has_ws =
-            candidate.requires_workspace() || ws_partials_bytes > 0 || ws_arrivals_bytes > 0;
+        let has_ws = candidate.takes_workspace() || ws_partials_bytes > 0 || ws_arrivals_bytes > 0;
         if has_ws
             && (ws_partials_ptr == 0
                 || ws_partials_bytes == 0
@@ -1150,8 +1149,7 @@ pub unsafe extern "C" fn bridge_fused_reduce(
         }
         let bridged = device(device_index)?;
         let candidate = bridged.candidate(cname)?;
-        let has_ws =
-            candidate.requires_workspace() || ws_partials_bytes > 0 || ws_arrivals_bytes > 0;
+        let has_ws = candidate.takes_workspace() || ws_partials_bytes > 0 || ws_arrivals_bytes > 0;
         if has_ws
             && (ws_partials_ptr == 0
                 || ws_partials_bytes == 0
@@ -1650,8 +1648,7 @@ pub unsafe extern "C" fn bridge_prepare_reduce(
         let cname = unsafe { read_cstr(candidate_name, "candidate_name")? };
         let bridged = device(device_index)?;
         let candidate = bridged.candidate(cname)?;
-        let has_ws =
-            candidate.requires_workspace() || ws_partials_bytes > 0 || ws_arrivals_bytes > 0;
+        let has_ws = candidate.takes_workspace() || ws_partials_bytes > 0 || ws_arrivals_bytes > 0;
         if has_ws
             && (ws_partials_ptr == 0
                 || ws_partials_bytes == 0
@@ -1767,8 +1764,7 @@ pub unsafe extern "C" fn bridge_prepare_fused_reduce(
         }
         let bridged = device(device_index)?;
         let candidate = bridged.candidate(cname)?;
-        let has_ws =
-            candidate.requires_workspace() || ws_partials_bytes > 0 || ws_arrivals_bytes > 0;
+        let has_ws = candidate.takes_workspace() || ws_partials_bytes > 0 || ws_arrivals_bytes > 0;
         if has_ws
             && (ws_partials_ptr == 0
                 || ws_partials_bytes == 0

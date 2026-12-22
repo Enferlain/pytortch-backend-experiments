@@ -140,6 +140,20 @@ impl DeviceHandleSpec for SelectedDeviceHandle {
         }
     }
 
+    fn try_get<S: DeviceService>(device_id: DeviceId) -> Option<Self> {
+        let chosen = with_transports(|map| map.get(&device_id).copied())?;
+        match chosen {
+            Transport::Channel => {
+                <ChannelDeviceHandle as DeviceHandleSpec>::try_get::<S>(device_id)
+                    .map(Self::Channel)
+            }
+            Transport::CallingThread => {
+                <ReentrantMutexDeviceHandle as DeviceHandleSpec>::try_get::<S>(device_id)
+                    .map(Self::CallingThread)
+            }
+        }
+    }
+
     fn device_id(&self) -> DeviceId {
         dispatch!(self, handle => handle.device_id())
     }

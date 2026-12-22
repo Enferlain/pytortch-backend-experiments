@@ -240,6 +240,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
             let options = PlironOptions {
                 sm_arch: Some(SmArch::new(86, true)),
                 grid_constants: false,
+                keep_ir: true,
                 ..Default::default()
             };
             let PlironArtifact::NvptxCode(repr) = c.compile(kernel, &options)? else {
@@ -250,7 +251,11 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
                 out.join("kernel.ptx"),
                 bytemuck::cast_slice::<i8, u8>(&repr.ptx),
             )?;
-            (repr.ir, repr.shared_memory_size, format!("{:?}", repr.io))
+            (
+                repr.ir.unwrap_or_default(),
+                repr.shared_memory_size,
+                format!("{:?}", repr.io),
+            )
         }
         #[cfg(not(feature = "llvm"))]
         return Err("build with --features llvm for route llvm".into());

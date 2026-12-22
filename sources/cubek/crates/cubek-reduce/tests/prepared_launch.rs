@@ -86,7 +86,14 @@ fn alloc_workspace(
     operation: ReduceOperation,
     elements: ReduceElements,
 ) -> ReduceWorkspace {
-    let bytes = ReduceWorkspace::bytes_for(client, shape, axis, operation, elements, false);
+    let bytes = ReduceWorkspace::bytes_for(
+        client,
+        shape,
+        axis,
+        operation,
+        elements,
+        cubek_reduce::ReduceOutputMode::Single,
+    );
     let partials = client.empty(bytes.partials_bytes.max(4) as usize);
     let partial_indices = client.empty(bytes.partial_indices_bytes.max(4) as usize);
     let arrivals = client.create_from_slice(&vec![0u8; bytes.arrivals_bytes.max(4) as usize]);
@@ -132,7 +139,8 @@ fn check_prepared_reduce_prefix(prefix: &str, shape: &[usize], axis: usize, stat
         axis,
         ReduceOperation::Sum,
         elements,
-    );
+    )
+    .expect("base_tensors");
     let prep_ws = alloc_workspace(&client, shape, axis, ReduceOperation::Sum, elements);
     base_tensors = base_tensors.with_workspace(prep_ws);
 
@@ -151,10 +159,7 @@ fn check_prepared_reduce_prefix(prefix: &str, shape: &[usize], axis: usize, stat
     .unwrap_or_else(|e| panic!("prepare_launch failed for {}: {e}", candidate.name()));
 
     assert_eq!(prepared.is_static_sizes(), static_sizes);
-    assert_eq!(
-        prepared.requires_workspace(),
-        candidate.requires_workspace()
-    );
+    assert_eq!(prepared.requires_workspace(), candidate.takes_workspace());
     assert_eq!(prepared.is_atomic(), candidate.is_atomic());
     assert_eq!(prepared.zero_kernel().is_some(), candidate.is_atomic());
 
@@ -179,8 +184,9 @@ fn check_prepared_reduce_prefix(prefix: &str, shape: &[usize], axis: usize, stat
             axis,
             ReduceOperation::Sum,
             elements,
-        );
-        if candidate.requires_workspace() {
+        )
+        .expect("ref_tensors");
+        if candidate.takes_workspace() {
             ref_tensors = ref_tensors.with_workspace(alloc_workspace(
                 &client,
                 shape,
@@ -199,7 +205,7 @@ fn check_prepared_reduce_prefix(prefix: &str, shape: &[usize], axis: usize, stat
         let in_prep = client.create_from_slice(f32::as_bytes(&data));
         let out_prep = client.empty(out_len * 4);
         let ws = candidate
-            .requires_workspace()
+            .takes_workspace()
             .then(|| alloc_workspace(&client, shape, axis, ReduceOperation::Sum, elements));
         prepared
             .launch(&client, in_prep, out_prep.clone(), None, ws.as_ref())
@@ -472,7 +478,7 @@ fn prepared_reduce_unbound_launch_scales_and_matches_unprepared() {
                         in_u.geometry.shape().into(),
                     )
                 };
-                TileTensorLaunch::new(b.into_tensor_arg(), F32, in_u.vector_size, in_u.spec)
+                TileTensorLaunch::new(b.into_tensor_arg(), F32, in_u.vector_value_count, in_u.spec)
             },
             |out_u: Unbound| {
                 let b = unsafe {
@@ -511,7 +517,8 @@ fn prepared_reduce_unbound_launch_scales_and_matches_unprepared() {
             1,
             ReduceOperation::Sum,
             elements,
-        );
+        )
+        .expect("ref_tensors");
         candidate.launch(&ref_tensors).expect("reference launch");
         let expected: Vec<f32> = read_f32(&client, out_ref)
             .into_iter()
@@ -531,7 +538,7 @@ fn prepared_reduce_unbound_launch_scales_and_matches_unprepared() {
             TileTensorLaunch::new_shared(
                 b.into_tensor_arg(),
                 F32,
-                in_u.vector_size,
+                in_u.vector_value_count,
                 Arc::clone(in_spec),
             )
         };
@@ -1002,6 +1009,7 @@ fn prepared_reduce_indexed_carrier_rebinds_indices_and_workspace() {
         elements,
         index_elem,
     )
+    .expect("indexed tensors")
     .with_workspace(alloc_workspace(
         &client,
         &shape,
@@ -1048,6 +1056,7 @@ fn prepared_reduce_indexed_carrier_rebinds_indices_and_workspace() {
         elements,
         index_elem,
     )
+    .expect("indexed tensors")
     .with_workspace(alloc_workspace(
         &client,
         &shape,

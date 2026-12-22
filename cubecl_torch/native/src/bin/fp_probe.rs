@@ -185,12 +185,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let options = PlironOptions {
                 sm_arch: Some(SmArch::new(86, true)),
                 grid_constants: false,
+                keep_ir: true,
                 ..Default::default()
             };
             let PlironArtifact::NvptxCode(source) = compiler.compile(kernel, &options)? else {
                 unreachable!()
             };
-            std::fs::write(out.join("kernel.ll"), source.ir)?;
+            std::fs::write(out.join("kernel.ll"), source.ir.unwrap_or_default())?;
             std::fs::write(
                 out.join("kernel.ptx"),
                 bytemuck::cast_slice::<i8, u8>(&source.ptx),

@@ -1415,14 +1415,8 @@ fn estimate_prepared(
         demand: Some(problem.demand()),
         staging: Some(CubeStaging {
             operations: (rows_per_cube * row_elems * ops_per_elem) as f64,
-            reads: vec![GlobalStream {
-                bytes: read_bytes,
-                run_bytes,
-            }],
-            writes: vec![GlobalStream {
-                bytes: write_bytes,
-                run_bytes,
-            }],
+            reads: vec![GlobalStream::new(read_bytes, run_bytes)],
+            writes: vec![GlobalStream::new(write_bytes, run_bytes)],
             stages,
             slot_count: 1,
             drain_atomics: 0,

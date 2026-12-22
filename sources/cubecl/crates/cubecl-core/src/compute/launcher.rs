@@ -613,6 +613,7 @@ impl KernelLauncher {
             settings,
             resources: Vec::new(),
             declared_io: Vec::new(),
+            shared_readonly_tensors: Vec::new(),
             declaring: BufferIOAttr::ReadWrite,
             argument: "",
             overflow: None,

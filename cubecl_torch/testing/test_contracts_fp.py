@@ -77,7 +77,7 @@ def reference(case, x, y):
         return torch.fmod(torch.full_like(x, zero), y)
     if case.startswith("floor_"):
         z = torch.full_like(x, zero)
-        return z - torch.floor(z / y) * y
+        return torch.remainder(z, y)
     return {
         "sub_self": lambda: x - x,
         "rem_by_one": lambda: torch.fmod(x, 1),
@@ -85,7 +85,7 @@ def reference(case, x, y):
         "loaded_mul": lambda: x * y,
         "loaded_div": lambda: x / y,
         "loaded_rem": lambda: torch.fmod(x, y),
-        "loaded_floor": lambda: x - torch.floor(x / y) * y,
+        "loaded_floor": lambda: torch.remainder(x, y),
         "contract_add": lambda: x * y - 1,
         "contract_sub": lambda: x * y - 1,
         "contract_rsub": lambda: 1 - x * y,
@@ -168,11 +168,13 @@ def test_fp_audit_cases_cpp_route(tmp_path, dtype):
             if dtype == "float32":
                 assert torch.count_nonzero(out) == 0
         if case == "loaded_floor" and dtype == "float32":
+            # CubeCL #2523 lowered f32 FModFloorOp via exact fmod + opposite-sign
+            # adjust, matching torch.remainder even on large quotients (1e10 % 3 = 1).
             a, b = torch.full_like(x, 1e10), torch.full_like(y, 3.0)
             z = torch.empty_like(a)
             kernel((a.numel(),), a, b, z)
             check(z, reference(case, a, b))
-            assert z[0].item() == 0 and torch.remainder(a, b)[0].item() == 1
+            assert z[0].item() == 1 and torch.remainder(a, b)[0].item() == 1
         if case == "rem_by_one" and dtype == "float32":
             for n in (0, 1, 255, 256, 257):
                 a, b = inputs(td, case, n)

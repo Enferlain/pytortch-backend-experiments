@@ -11,11 +11,10 @@ use crate::PrepareLaunchError;
 use crate::kernels::routines::{ReduceSplitExtents, ReduceSplitExtentsLaunch};
 use crate::kernels::{
     CubeStagedReduceBlueprint, HypercubeAtomicReduceBlueprint, HypercubeAtomicReduceRoutine,
-    HypercubeLastArrivalReduceBlueprint, PARTIALS, PlaneShuffleReduceBlueprint, ReduceBlueprint,
-    ReduceBinder, ReduceRoutineProblem, ReduceTensors, ReduceWorkspace, ReduceWorkspaceCapacity,
+    HypercubeLastArrivalReduceBlueprint, PARTIALS, PlaneShuffleReduceBlueprint, ReduceBinder,
+    ReduceBlueprint, ReduceRoutineProblem, ReduceTensors, ReduceWorkspace, ReduceWorkspaceCapacity,
     StoredTileDestination, UnitDirectReduceBlueprint, UnitDirectZeroReduceRoutine,
-    WORKSPACE_CHECKED_BY_PREPARE,
-    cube_staged_reduce_kernel, hypercube_atomic_reduce_kernel,
+    WORKSPACE_CHECKED_BY_PREPARE, cube_staged_reduce_kernel, hypercube_atomic_reduce_kernel,
     hypercube_last_arrival_reduce_kernel, plane_shuffle_reduce_kernel, unit_direct_reduce_kernel,
     unit_direct_zero_reduce_kernel,
 };
@@ -954,6 +953,7 @@ fn prepare_last_arrival_carrier<I: TileOperand, O: DestinationLaunch>(
         arrival_count: row_boxes,
         partials_start_bytes: 0,
         partial_indices_start_bytes: 0,
+        arrivals_start_bytes: 0,
     };
 
     Ok((

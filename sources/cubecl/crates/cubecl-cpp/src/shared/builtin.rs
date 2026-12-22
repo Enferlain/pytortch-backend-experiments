@@ -10,9 +10,9 @@ use cubecl_core::{
 #[cfg(any(feature = "cuda", feature = "hip"))]
 use pliron::value::Value;
 
+use crate::shared::shared_op_with_out;
 #[cfg(any(feature = "cuda", feature = "hip"))]
 use crate::shared::{CompilationOptions, CompilationState};
-use crate::shared::shared_op_with_out;
 
 shared_op_with_out!(ReadBuiltinOp, |op, ctx| {
     op.builtin(ctx).0.display().into()

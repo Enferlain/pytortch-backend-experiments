@@ -269,7 +269,9 @@ impl ArtifactCompiler for CudaArtifactCompiler {
             // The option is part of what NVRTC compiles, so it is recorded in
             // the text (appended so any leading pragma stays on line 1): PTX
             // kept by source is then never reused across settings.
-            lowered.source.push_str(&format!("\n// --prec-div={precise}\n"));
+            lowered
+                .source
+                .push_str(&format!("\n// --prec-div={precise}\n"));
         }
 
         if logger.compilation_source_activated() {
@@ -345,7 +347,7 @@ impl ArtifactCompiler for CudaArtifactCompiler {
         // SAFETY: `c_char` and `u8` have the same size and alignment.
         let binary = unsafe { core::slice::from_raw_parts(ptx.as_ptr() as *const u8, ptx.len()) };
         self.observer
-            .report(&id.kernel, &lowered.source, binary);
+            .report(&id.kernel, Self::reusable_source(&lowered), binary);
         Ok(CudaArtifact {
             entrypoint_name: lowered.entrypoint_name,
             shared_mem_bytes,

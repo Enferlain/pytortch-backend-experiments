@@ -251,23 +251,61 @@ impl ReduceCandidateLauncher {
         }
     }
 
-    fn try_prepare_problem(&self, problem: &ReduceRoutineProblem) -> Result<ReducePrepared, Decline> {
+    fn try_prepare_problem(
+        &self,
+        problem: &ReduceRoutineProblem,
+    ) -> Result<ReducePrepared, Decline> {
         match &self.dispatch {
-            ReduceCandidateLauncherDispatch::UnitDirect(c) => c
-                .try_plan_problem(problem)
-                .map(|p| ReducePrepared::new(ReduceRoutineBlueprint::UnitDirect, p.blueprint, p.grid, p.estimate)),
-            ReduceCandidateLauncherDispatch::PlaneShuffle(c) => c
-                .try_plan_problem(problem)
-                .map(|p| ReducePrepared::new(ReduceRoutineBlueprint::PlaneShuffle, p.blueprint, p.grid, p.estimate)),
-            ReduceCandidateLauncherDispatch::CubeStaged(c) => c
-                .try_plan_problem(problem)
-                .map(|p| ReducePrepared::new(ReduceRoutineBlueprint::CubeStaged, p.blueprint, p.grid, p.estimate)),
-            ReduceCandidateLauncherDispatch::HypercubeLastArrival(c) => c
-                .try_plan_problem(problem)
-                .map(|p| ReducePrepared::new(ReduceRoutineBlueprint::HypercubeLastArrival, p.blueprint, p.grid, p.estimate)),
-            ReduceCandidateLauncherDispatch::HypercubeAtomic(c) => c
-                .try_plan_zeroed_problem(problem)
-                .map(|p| ReducePrepared::new(ReduceRoutineBlueprint::HypercubeAtomic, p.blueprint, p.grid, p.estimate)),
+            ReduceCandidateLauncherDispatch::UnitDirect(c) => {
+                c.try_plan_problem(problem).map(|p| {
+                    ReducePrepared::new(
+                        ReduceRoutineBlueprint::UnitDirect,
+                        p.blueprint,
+                        p.grid,
+                        p.estimate,
+                    )
+                })
+            }
+            ReduceCandidateLauncherDispatch::PlaneShuffle(c) => {
+                c.try_plan_problem(problem).map(|p| {
+                    ReducePrepared::new(
+                        ReduceRoutineBlueprint::PlaneShuffle,
+                        p.blueprint,
+                        p.grid,
+                        p.estimate,
+                    )
+                })
+            }
+            ReduceCandidateLauncherDispatch::CubeStaged(c) => {
+                c.try_plan_problem(problem).map(|p| {
+                    ReducePrepared::new(
+                        ReduceRoutineBlueprint::CubeStaged,
+                        p.blueprint,
+                        p.grid,
+                        p.estimate,
+                    )
+                })
+            }
+            ReduceCandidateLauncherDispatch::HypercubeLastArrival(c) => {
+                c.try_plan_problem(problem).map(|p| {
+                    ReducePrepared::new(
+                        ReduceRoutineBlueprint::HypercubeLastArrival,
+                        p.blueprint,
+                        p.grid,
+                        p.estimate,
+                    )
+                })
+            }
+            ReduceCandidateLauncherDispatch::HypercubeAtomic(c) => {
+                c.try_plan_zeroed_problem(problem).map(|p| {
+                    ReducePrepared::new(
+                        ReduceRoutineBlueprint::HypercubeAtomic,
+                        p.blueprint,
+                        p.grid,
+                        p.estimate,
+                    )
+                })
+            }
         }
     }
 

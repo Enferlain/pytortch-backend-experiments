@@ -29,6 +29,8 @@ use cubecl_server::command::{
 use cubecl_server::compiler::{ArtifactId, KernelLoader, SharedKernel};
 use cubecl_server::deferral::{DeferredRunner, DeferredServer};
 use cubecl_server::device::CudaDevice;
+use cubecl_server::info_memory::StagedInfo;
+use cubecl_server::server::IoError;
 use cubecl_server::{
     config::{CubeClRuntimeConfig, RuntimeConfig},
     execution::LaunchMode,
@@ -47,8 +49,6 @@ use cudarc::driver::sys::{
     CUstream, CUtensorMap, CUtensorMapDataType, CUtensorMapFloatOOBfill, CUtensorMapInterleave,
     CUtensorMapL2promotion, CUtensorMapSwizzle, cuTensorMapEncodeIm2col, cuTensorMapEncodeTiled,
 };
-use cubecl_server::info_memory::StagedInfo;
-use cubecl_server::server::IoError;
 use std::collections::HashMap;
 use std::{ffi::c_void, sync::Arc};
 
@@ -391,7 +391,7 @@ impl Server for CudaComputeServer {
         size: u64,
         stream_id: StreamId,
     ) -> Result<(), ServerError> {
-        let mut command = self.command_no_inputs(stream_id)?;
+        let mut command = self.issue_command(stream_id)?;
         let stream = command.stream();
         let storage = stream
             .memory_management_gpu
@@ -416,7 +416,7 @@ impl Server for CudaComputeServer {
         memory: ManagedMemoryHandle,
         stream_id: StreamId,
     ) -> Result<(), ServerError> {
-        let mut command = self.command_no_inputs(stream_id)?;
+        let mut command = self.issue_command(stream_id)?;
         let (stream, failures) = command.stream_and_failures();
         if let Some(storage) = stream
             .memory_management_gpu
