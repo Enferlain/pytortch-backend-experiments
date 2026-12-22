@@ -33,6 +33,7 @@ Details and commands are in [`cubecl_torch/README.md`](cubecl_torch/README.md) (
 - **GPUs:** `cuda:0` is the display RTX 3090 and `cuda:1` the RTX 3080 (the reverse of `nvidia-smi`). Pin devices by name. Time on the 3080 and confirm important results on the 3090 too. Ad-hoc timing needs a clock warm-up.
 - **One GPU job at a time.** Never rebuild the native pieces while a GPU job or test run is in flight. Run long jobs in the background and wait for their completion notification; don't poll with `pgrep -f` loops, which match themselves.
 - **Style before commits:** ruff format, ruff check, `cargo fmt` and clippy (`-D warnings`) are clean before every commit (commands in Running the checks).
+- **Documentation:** when closing a major change, coverage milestone, or source upgrade, check and update the live docs (`docs/architecture.md`, `cubecl_torch/README.md`, `sources/NOTES.md`, `cubecl_torch/testing/coverage_inventory.{py,md}`, and affected canonical specs in `openspec/specs/`), not just the archived change record.
 - **Suite:** run with `-n 4`. Clean `/tmp/pytest-of-$USER` and scratch caches after heavy runs.
 - **Memories:** lessons and standing decisions live in bd memories. If the `bd prime` output at session start is truncated, read the persisted file it names. Before recommending what to work on next, and after compaction, run `bd memories` and check `work-direction-*`.
 
