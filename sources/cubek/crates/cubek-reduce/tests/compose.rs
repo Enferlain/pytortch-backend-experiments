@@ -3731,11 +3731,53 @@ fn representative_candidates(hw: &Hardware) -> Vec<ComposeCandidate> {
         .collect()
 }
 
+fn topology_family_key(name: &str) -> &'static str {
+    for key in [
+        "unit-held",
+        "unit-streaming",
+        "cube-groups-held",
+        "cube-groups-streaming",
+        "plane-held",
+        "plane-streaming",
+        "cube-held",
+        "cube-streaming",
+    ] {
+        if name.starts_with(key) {
+            return key;
+        }
+    }
+    panic!("unexpected compose candidate name: {name}");
+}
+
+fn assert_full_topology_coverage(
+    executed: &std::collections::BTreeSet<&'static str>,
+    context: &str,
+) {
+    for key in [
+        "unit-held",
+        "unit-streaming",
+        "cube-groups-held",
+        "cube-groups-streaming",
+        "plane-held",
+        "plane-streaming",
+        "cube-held",
+        "cube-streaming",
+    ] {
+        assert!(
+            executed.contains(key),
+            "{context}: topology {key} never executed across corpus; executed={executed:?}"
+        );
+    }
+}
+
 #[test]
 fn composed_integer_wrapping_bitxor_and_edge_monoid_all_any_across_all_topologies() {
     let client = cubecl::test_device().client();
     let hw = Hardware::from_client(&client);
     let cands = representative_candidates(&hw);
+    let mut executed_integer = std::collections::BTreeSet::new();
+    let mut executed_odd_prod = std::collections::BTreeSet::new();
+    let mut executed_edge = std::collections::BTreeSet::new();
 
     const I8: ElemType = ElemType::Int(cubecl::ir::IntKind::I8);
     const I16: ElemType = ElemType::Int(cubecl::ir::IntKind::I16);
@@ -3800,6 +3842,7 @@ fn composed_integer_wrapping_bitxor_and_edge_monoid_all_any_across_all_topologie
                 .unwrap();
                 let got = i8::from_bytes(&client.read_one_unchecked(out_h)).to_vec();
                 assert_eq!(got, want, "i8 {op:?} ({rows}x{cols}) {}", cand.name());
+                executed_integer.insert(topology_family_key(cand.name()));
                 ran += 1;
             }
             assert!(
@@ -3850,6 +3893,7 @@ fn composed_integer_wrapping_bitxor_and_edge_monoid_all_any_across_all_topologie
                     }
                 })
                 .collect();
+            let mut ran = 0usize;
             for cand in &cands {
                 if cand.try_prepare_problem(&prob).is_err() {
                     continue;
@@ -3865,7 +3909,13 @@ fn composed_integer_wrapping_bitxor_and_edge_monoid_all_any_across_all_topologie
                 .unwrap();
                 let got = i16::from_bytes(&client.read_one_unchecked(out_h)).to_vec();
                 assert_eq!(got, want, "i16 {op:?} {}", cand.name());
+                executed_integer.insert(topology_family_key(cand.name()));
+                ran += 1;
             }
+            assert!(
+                ran >= 4,
+                "expected >=4 topologies for i16 {op:?} {rows}x{cols}, ran {ran}"
+            );
         }
 
         // i32
@@ -3902,6 +3952,7 @@ fn composed_integer_wrapping_bitxor_and_edge_monoid_all_any_across_all_topologie
                     }
                 })
                 .collect();
+            let mut ran = 0usize;
             for cand in &cands {
                 if cand.try_prepare_problem(&prob).is_err() {
                     continue;
@@ -3917,7 +3968,13 @@ fn composed_integer_wrapping_bitxor_and_edge_monoid_all_any_across_all_topologie
                 .unwrap();
                 let got = i32::from_bytes(&client.read_one_unchecked(out_h)).to_vec();
                 assert_eq!(got, want, "i32 {op:?} {}", cand.name());
+                executed_integer.insert(topology_family_key(cand.name()));
+                ran += 1;
             }
+            assert!(
+                ran >= 4,
+                "expected >=4 topologies for i32 {op:?} {rows}x{cols}, ran {ran}"
+            );
         }
 
         // i64 (also verify non-f64 selection on large 2048x1024 shape)
@@ -3958,6 +4015,7 @@ fn composed_integer_wrapping_bitxor_and_edge_monoid_all_any_across_all_topologie
                     }
                 })
                 .collect();
+            let mut ran = 0usize;
             for cand in &cands {
                 if cand.try_prepare_problem(&prob).is_err() {
                     continue;
@@ -3973,7 +4031,13 @@ fn composed_integer_wrapping_bitxor_and_edge_monoid_all_any_across_all_topologie
                 .unwrap();
                 let got = i64::from_bytes(&client.read_one_unchecked(out_h)).to_vec();
                 assert_eq!(got, want, "i64 {op:?} {}", cand.name());
+                executed_integer.insert(topology_family_key(cand.name()));
+                ran += 1;
             }
+            assert!(
+                ran >= 4,
+                "expected >=4 topologies for i64 {op:?} {rows}x{cols}, ran {ran}"
+            );
         }
 
         // u8 unsigned bounds (0, 127, 128, 255)
@@ -4014,6 +4078,7 @@ fn composed_integer_wrapping_bitxor_and_edge_monoid_all_any_across_all_topologie
                     }
                 })
                 .collect();
+            let mut ran = 0usize;
             for cand in &cands {
                 if cand.try_prepare_problem(&prob).is_err() {
                     continue;
@@ -4029,9 +4094,281 @@ fn composed_integer_wrapping_bitxor_and_edge_monoid_all_any_across_all_topologie
                 .unwrap();
                 let got = u8::from_bytes(&client.read_one_unchecked(out_h)).to_vec();
                 assert_eq!(got, want, "u8 {op:?} {}", cand.name());
+                executed_integer.insert(topology_family_key(cand.name()));
+                ran += 1;
             }
+            assert!(
+                ran >= 4,
+                "expected >=4 topologies for u8 {op:?} {rows}x{cols}, ran {ran}"
+            );
         }
     }
+    assert_full_topology_coverage(&executed_integer, "composed integer wrapping/BitXor corpus");
+
+    // 2b. Odd-only, nonzero overflowing modular products across all 5 integer widths and both
+    //     short vectorized (4x16) and ragged (4x73) shapes so every topology family exercises
+    //     non-absorbing modular multiplication.
+    for &(rows, cols) in &[(4usize, 16usize), (4usize, 73usize)] {
+        // i8 odd nonzero Prod
+        {
+            let data: Vec<i8> = (0..rows * cols)
+                .map(|i| {
+                    let v = (((i * 37 + 13) & 0xff) as u8 | 1) as i8;
+                    if i % 3 == 0 { v.wrapping_neg() } else { v }
+                })
+                .collect();
+            let want: Vec<i8> = (0..rows)
+                .map(|r| {
+                    data[r * cols..(r + 1) * cols]
+                        .iter()
+                        .copied()
+                        .fold(1i8, i8::wrapping_mul)
+                })
+                .collect();
+            assert!(want.iter().all(|&v| v != 0), "odd i8 prod must be nonzero");
+            let x_h = client.create_from_slice(i8::as_bytes(&data));
+            let prob = ComposeRoutineProblem::dense_composed(
+                &[rows, cols],
+                1,
+                ComposeSpec::single_scalar(ReduceOperation::Prod, 0, false),
+                I8,
+                I8,
+                RetentionSummary::simple(I8, 0, 1, 0),
+            );
+            let mut ran = 0usize;
+            for cand in &cands {
+                if cand.try_prepare_problem(&prob).is_err() {
+                    continue;
+                }
+                let out_h = client.empty(rows);
+                cand.launch::<ScalarOuterProgram<i8>>(&client, &prob, |prep| {
+                    ScalarOuterArgLaunch::new(
+                        unsafe { BufferArg::from_raw_parts(x_h.clone(), rows * cols) },
+                        unsafe { BufferArg::from_raw_parts(out_h.clone(), rows) },
+                        prob.lines_per_row(prep.lane_count()),
+                    )
+                })
+                .unwrap();
+                let got = i8::from_bytes(&client.read_one_unchecked(out_h)).to_vec();
+                assert_eq!(got, want, "i8 odd Prod ({rows}x{cols}) {}", cand.name());
+                executed_odd_prod.insert(topology_family_key(cand.name()));
+                ran += 1;
+            }
+            assert!(
+                ran >= 4,
+                "expected >=4 topologies for i8 odd Prod {rows}x{cols}"
+            );
+        }
+
+        // i16 odd nonzero Prod
+        {
+            let data: Vec<i16> = (0..rows * cols)
+                .map(|i| {
+                    let v = (((i * 19_123 + 7_331) & 0xffff) as u16 | 1) as i16;
+                    if i % 3 == 1 { v.wrapping_neg() } else { v }
+                })
+                .collect();
+            let want: Vec<i16> = (0..rows)
+                .map(|r| {
+                    data[r * cols..(r + 1) * cols]
+                        .iter()
+                        .copied()
+                        .fold(1i16, i16::wrapping_mul)
+                })
+                .collect();
+            assert!(want.iter().all(|&v| v != 0), "odd i16 prod must be nonzero");
+            let x_h = client.create_from_slice(i16::as_bytes(&data));
+            let prob = ComposeRoutineProblem::dense_composed(
+                &[rows, cols],
+                1,
+                ComposeSpec::single_scalar(ReduceOperation::Prod, 0, false),
+                I16,
+                I16,
+                RetentionSummary::simple(I16, 0, 2, 0),
+            );
+            let mut ran = 0usize;
+            for cand in &cands {
+                if cand.try_prepare_problem(&prob).is_err() {
+                    continue;
+                }
+                let out_h = client.empty(rows * 2);
+                cand.launch::<ScalarOuterProgram<i16>>(&client, &prob, |prep| {
+                    ScalarOuterArgLaunch::new(
+                        unsafe { BufferArg::from_raw_parts(x_h.clone(), rows * cols) },
+                        unsafe { BufferArg::from_raw_parts(out_h.clone(), rows) },
+                        prob.lines_per_row(prep.lane_count()),
+                    )
+                })
+                .unwrap();
+                let got = i16::from_bytes(&client.read_one_unchecked(out_h)).to_vec();
+                assert_eq!(got, want, "i16 odd Prod ({rows}x{cols}) {}", cand.name());
+                executed_odd_prod.insert(topology_family_key(cand.name()));
+                ran += 1;
+            }
+            assert!(
+                ran >= 4,
+                "expected >=4 topologies for i16 odd Prod {rows}x{cols}"
+            );
+        }
+
+        // i32 odd nonzero Prod
+        {
+            let data: Vec<i32> = (0..rows * cols)
+                .map(|i| {
+                    let v =
+                        (((i as u32).wrapping_mul(1_000_000_007).wrapping_add(777_777)) | 1) as i32;
+                    if i % 2 == 1 { v.wrapping_neg() } else { v }
+                })
+                .collect();
+            let want: Vec<i32> = (0..rows)
+                .map(|r| {
+                    data[r * cols..(r + 1) * cols]
+                        .iter()
+                        .copied()
+                        .fold(1i32, i32::wrapping_mul)
+                })
+                .collect();
+            assert!(want.iter().all(|&v| v != 0), "odd i32 prod must be nonzero");
+            let x_h = client.create_from_slice(i32::as_bytes(&data));
+            let prob = ComposeRoutineProblem::dense_composed(
+                &[rows, cols],
+                1,
+                ComposeSpec::single_scalar(ReduceOperation::Prod, 0, false),
+                I32,
+                I32,
+                RetentionSummary::simple(I32, 0, 4, 0),
+            );
+            let mut ran = 0usize;
+            for cand in &cands {
+                if cand.try_prepare_problem(&prob).is_err() {
+                    continue;
+                }
+                let out_h = client.empty(rows * 4);
+                cand.launch::<ScalarOuterProgram<i32>>(&client, &prob, |prep| {
+                    ScalarOuterArgLaunch::new(
+                        unsafe { BufferArg::from_raw_parts(x_h.clone(), rows * cols) },
+                        unsafe { BufferArg::from_raw_parts(out_h.clone(), rows) },
+                        prob.lines_per_row(prep.lane_count()),
+                    )
+                })
+                .unwrap();
+                let got = i32::from_bytes(&client.read_one_unchecked(out_h)).to_vec();
+                assert_eq!(got, want, "i32 odd Prod ({rows}x{cols}) {}", cand.name());
+                executed_odd_prod.insert(topology_family_key(cand.name()));
+                ran += 1;
+            }
+            assert!(
+                ran >= 4,
+                "expected >=4 topologies for i32 odd Prod {rows}x{cols}"
+            );
+        }
+
+        // i64 odd nonzero Prod
+        {
+            let data: Vec<i64> = (0..rows * cols)
+                .map(|i| {
+                    let v = (((i as u64)
+                        .wrapping_mul(3_000_000_000_000_000_019)
+                        .wrapping_add(5_000_000_000_000_000_023))
+                        | 1) as i64;
+                    if i % 2 == 0 { v.wrapping_neg() } else { v }
+                })
+                .collect();
+            let want: Vec<i64> = (0..rows)
+                .map(|r| {
+                    data[r * cols..(r + 1) * cols]
+                        .iter()
+                        .copied()
+                        .fold(1i64, i64::wrapping_mul)
+                })
+                .collect();
+            assert!(want.iter().all(|&v| v != 0), "odd i64 prod must be nonzero");
+            let x_h = client.create_from_slice(i64::as_bytes(&data));
+            let prob = ComposeRoutineProblem::dense_composed(
+                &[rows, cols],
+                1,
+                ComposeSpec::single_scalar(ReduceOperation::Prod, 0, false),
+                I64,
+                I64,
+                RetentionSummary::simple(I64, 0, 8, 0),
+            );
+            let mut ran = 0usize;
+            for cand in &cands {
+                if cand.try_prepare_problem(&prob).is_err() {
+                    continue;
+                }
+                let out_h = client.empty(rows * 8);
+                cand.launch::<ScalarOuterProgram<i64>>(&client, &prob, |prep| {
+                    ScalarOuterArgLaunch::new(
+                        unsafe { BufferArg::from_raw_parts(x_h.clone(), rows * cols) },
+                        unsafe { BufferArg::from_raw_parts(out_h.clone(), rows) },
+                        prob.lines_per_row(prep.lane_count()),
+                    )
+                })
+                .unwrap();
+                let got = i64::from_bytes(&client.read_one_unchecked(out_h)).to_vec();
+                assert_eq!(got, want, "i64 odd Prod ({rows}x{cols}) {}", cand.name());
+                executed_odd_prod.insert(topology_family_key(cand.name()));
+                ran += 1;
+            }
+            assert!(
+                ran >= 4,
+                "expected >=4 topologies for i64 odd Prod {rows}x{cols}"
+            );
+        }
+
+        // u8 odd nonzero Prod
+        {
+            let data: Vec<u8> = (0..rows * cols)
+                .map(|i| (((i * 53 + 17) & 0xff) as u8) | 1)
+                .collect();
+            let want: Vec<u8> = (0..rows)
+                .map(|r| {
+                    data[r * cols..(r + 1) * cols]
+                        .iter()
+                        .copied()
+                        .fold(1u8, u8::wrapping_mul)
+                })
+                .collect();
+            assert!(want.iter().all(|&v| v != 0), "odd u8 prod must be nonzero");
+            let x_h = client.create_from_slice(u8::as_bytes(&data));
+            let prob = ComposeRoutineProblem::dense_composed(
+                &[rows, cols],
+                1,
+                ComposeSpec::single_scalar(ReduceOperation::Prod, 0, false),
+                U8,
+                U8,
+                RetentionSummary::simple(U8, 0, 1, 0),
+            );
+            let mut ran = 0usize;
+            for cand in &cands {
+                if cand.try_prepare_problem(&prob).is_err() {
+                    continue;
+                }
+                let out_h = client.empty(rows);
+                cand.launch::<ScalarOuterProgram<u8>>(&client, &prob, |prep| {
+                    ScalarOuterArgLaunch::new(
+                        unsafe { BufferArg::from_raw_parts(x_h.clone(), rows * cols) },
+                        unsafe { BufferArg::from_raw_parts(out_h.clone(), rows) },
+                        prob.lines_per_row(prep.lane_count()),
+                    )
+                })
+                .unwrap();
+                let got = u8::from_bytes(&client.read_one_unchecked(out_h)).to_vec();
+                assert_eq!(got, want, "u8 odd Prod ({rows}x{cols}) {}", cand.name());
+                executed_odd_prod.insert(topology_family_key(cand.name()));
+                ran += 1;
+            }
+            assert!(
+                ran >= 4,
+                "expected >=4 topologies for u8 odd Prod {rows}x{cols}"
+            );
+        }
+    }
+    assert_full_topology_coverage(
+        &executed_odd_prod,
+        "composed odd-only nonzero wrapping Prod corpus",
+    );
 
     // 3. Ragged All (must pad inactive units with 1) vs Any (must pad with 0) on u32 0/1 flags
     {
@@ -4074,6 +4411,7 @@ fn composed_integer_wrapping_bitxor_and_edge_monoid_all_any_across_all_topologie
                 .unwrap();
                 let got = u32::from_bytes(&client.read_one_unchecked(out_h)).to_vec();
                 assert_eq!(got, want, "ragged u32 {op:?} {}", cand.name());
+                executed_edge.insert(topology_family_key(cand.name()));
                 ran += 1;
             }
             assert_eq!(
@@ -4083,6 +4421,7 @@ fn composed_integer_wrapping_bitxor_and_edge_monoid_all_any_across_all_topologie
             );
         }
     }
+    assert_full_topology_coverage(&executed_edge, "composed ragged All/Any corpus");
 
     // 4. Selection check: i64 single-pass outer-only must NOT inherit f64's 1-warp throttling
     //    on long rows (2048x1024 -> 512 lines -> CubeHeld for i64 vs PlaneStreaming/PlaneHeld for f64).
@@ -4121,6 +4460,9 @@ fn composed_indexed_argmax_argmin_and_mixed_sum_across_all_topologies() {
     let client = cubecl::test_device().client();
     let hw = Hardware::from_client(&client);
     let cands = representative_candidates(&hw);
+    let mut executed_f32_indexed = std::collections::BTreeSet::new();
+    let mut executed_int_indexed = std::collections::BTreeSet::new();
+    let mut executed_mixed = std::collections::BTreeSet::new();
 
     const F32: ElemType = ElemType::Float(cubecl::ir::FloatKind::F32);
     const I8: ElemType = ElemType::Int(cubecl::ir::IntKind::I8);
@@ -4282,6 +4624,7 @@ fn composed_indexed_argmax_argmin_and_mixed_sum_across_all_topologies() {
                         );
                     }
                 }
+                executed_f32_indexed.insert(topology_family_key(cand.name()));
                 ran += 1;
             }
             assert!(
@@ -4290,10 +4633,14 @@ fn composed_indexed_argmax_argmin_and_mixed_sum_across_all_topologies() {
             );
         }
     }
+    assert_full_topology_coverage(
+        &executed_f32_indexed,
+        "composed f32 indexed ArgMax/ArgMin corpus",
+    );
 
     // 2. Integer type-bound ragged rows: i8 (all i8::MIN / i8::MAX), u8 (all 0 / 255), i64
-    {
-        let (rows, cols) = (3usize, 19usize);
+    //    Run across both short ragged (3x13, fits UnitHeld) and wider ragged (3x19).
+    for &(rows, cols) in &[(3usize, 13usize), (3usize, 19usize)] {
         // i8
         let mut iv = vec![0i8; rows * cols];
         iv[0..cols].fill(i8::MIN);
@@ -4318,6 +4665,7 @@ fn composed_indexed_argmax_argmin_and_mixed_sum_across_all_topologies() {
                 I8,
                 RetentionSummary::simple(I8, 0, 1, 0),
             );
+            let mut ran = 0usize;
             for cand in &cands {
                 if cand.try_prepare_problem(&prob).is_err() {
                     continue;
@@ -4346,7 +4694,13 @@ fn composed_indexed_argmax_argmin_and_mixed_sum_across_all_topologies() {
                         if wins { (v, c as u32) } else { best }
                     });
                 assert_eq!((ov[2], oi[2]), (wv, wi), "i8 row2 {}", cand.name());
+                executed_int_indexed.insert(topology_family_key(cand.name()));
+                ran += 1;
             }
+            assert!(
+                ran >= 4,
+                "expected >=4 topologies for i8 indexed ({rows}x{cols}) is_max={is_max}, ran {ran}"
+            );
         }
 
         // u8 (all 0 and all 255)
@@ -4373,6 +4727,7 @@ fn composed_indexed_argmax_argmin_and_mixed_sum_across_all_topologies() {
                 U8,
                 RetentionSummary::simple(U8, 0, 1, 0),
             );
+            let mut ran = 0usize;
             for cand in &cands {
                 if cand.try_prepare_problem(&prob).is_err() {
                     continue;
@@ -4392,15 +4747,22 @@ fn composed_indexed_argmax_argmin_and_mixed_sum_across_all_topologies() {
                 let oi = u32::from_bytes(&client.read_one_unchecked(oi_h)).to_vec();
                 assert_eq!(ov, want_v, "u8 val {}", cand.name());
                 assert_eq!(oi, want_i, "u8 idx {}", cand.name());
+                executed_int_indexed.insert(topology_family_key(cand.name()));
+                ran += 1;
             }
+            assert!(
+                ran >= 4,
+                "expected >=4 topologies for u8 indexed ({rows}x{cols}), ran {ran}"
+            );
         }
 
         // i64 (64-bit value + lossless u32 index)
         let mut i64v = vec![0i64; rows * cols];
         i64v[0..cols].fill(i64::MIN);
         i64v[cols..2 * cols].fill(i64::MAX);
+        let peak_col = cols - 3;
         for c in 0..cols {
-            i64v[2 * cols + c] = if c == 14 {
+            i64v[2 * cols + c] = if c == peak_col {
                 i64::MAX - 1
             } else {
                 -(c as i64) * 1_000_000_000_000
@@ -4419,6 +4781,7 @@ fn composed_indexed_argmax_argmin_and_mixed_sum_across_all_topologies() {
             I64,
             RetentionSummary::simple(I64, 0, 8, 0),
         );
+        let mut ran = 0usize;
         for cand in &cands {
             if cand.try_prepare_problem(&prob).is_err() {
                 continue;
@@ -4442,13 +4805,22 @@ fn composed_indexed_argmax_argmin_and_mixed_sum_across_all_topologies() {
                 "i64 val {}",
                 cand.name()
             );
-            assert_eq!(oi, [0u32, 0, 14], "i64 idx {}", cand.name());
+            assert_eq!(oi, [0u32, 0, peak_col as u32], "i64 idx {}", cand.name());
+            executed_int_indexed.insert(topology_family_key(cand.name()));
+            ran += 1;
         }
+        assert!(
+            ran >= 4,
+            "expected >=4 topologies for i64 indexed ({rows}x{cols}), ran {ran}"
+        );
     }
+    assert_full_topology_coverage(
+        &executed_int_indexed,
+        "composed integer indexed ArgMax/ArgMin corpus",
+    );
 
     // 3. Mixed barrier: Scalar(Sum) + ArgMax in one barrier across all topologies
-    {
-        let (rows, cols) = (4usize, 73usize);
+    for &(rows, cols) in &[(4usize, 16usize), (4usize, 73usize)] {
         let x: Vec<f32> = (0..rows * cols)
             .map(|i| ((i * 11 + 3) % 23) as f32 - 25.0)
             .collect();
@@ -4510,8 +4882,13 @@ fn composed_indexed_argmax_argmin_and_mixed_sum_across_all_topologies() {
                 );
                 assert_eq!(oi[r], want_idx, "mixed idx {}", cand.name());
             }
+            executed_mixed.insert(topology_family_key(cand.name()));
             ran += 1;
         }
-        assert!(ran >= 6, "expected >=6 topologies for mixed Sum+ArgMax");
+        assert!(
+            ran >= 6,
+            "expected >=6 topologies for mixed Sum+ArgMax ({rows}x{cols}), ran {ran}"
+        );
     }
+    assert_full_topology_coverage(&executed_mixed, "composed mixed Sum+ArgMax corpus");
 }

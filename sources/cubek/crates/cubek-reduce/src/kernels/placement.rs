@@ -9,7 +9,7 @@ use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::space::UnitCube;
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Dimension, Level, Levels, Partitioning, Space};
-use cubek_microkernel::reduce::{ReduceOperand, ReduceWorkItem, ReduceWrites};
+use cubek_microkernel::reduce::{ReduceOperand, ReduceOperation, ReduceWorkItem, ReduceWrites};
 use cubek_microkernel::zero::ZeroOperand;
 use cubek_std::Hardware;
 use cubek_std::microkernel::{CubePlanes, CubeStaging, GlobalStream};
@@ -79,9 +79,10 @@ pub struct ReducePlanner;
 
 impl ReducePlanner {
     /// Checks that `hw` and the reduce kernel family can legally compile and run `problem`:
-    /// plain (non-tiled) operands, numeric dtypes supported by `hw`, indices written only beside
-    /// an operation whose carrier keeps them, 32-bit index range and index output capacity for
-    /// indexed carriers, and integer `Mean` divisor range.
+    /// plain (non-tiled) operands, numeric dtypes supported by `hw`, operation-specific
+    /// accumulator requirements (e.g., integer accumulators for `BitXor`), indices written only
+    /// beside an operation whose carrier keeps them, 32-bit index range and index output capacity
+    /// for indexed carriers, and integer `Mean` divisor range.
     ///
     /// # Errors
     ///
@@ -92,10 +93,31 @@ impl ReducePlanner {
         }
         Self::check_numeric_buffer(hw, problem.elements.input)?;
         check_numeric_arithmetic(hw, problem.elements.accumulator)?;
+        Self::check_operation_accumulator(problem.operation, problem.elements.accumulator)?;
         Self::check_numeric_buffer(hw, problem.elements.out)?;
         check_indices(hw, problem)?;
         check_mean_division(hw, problem)?;
         check_indexed_range(hw, problem)
+    }
+
+    /// Checks that `operation` can legally combine values in `accumulator`.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::Unserved`] when `operation` requires an integer accumulator (such as
+    /// [`ReduceOperation::BitXor`]) and `accumulator` is not an integer element.
+    pub fn check_operation_accumulator(
+        operation: ReduceOperation,
+        accumulator: ElemType,
+    ) -> Result<(), Decline> {
+        if matches!(operation, ReduceOperation::BitXor)
+            && !matches!(accumulator, ElemType::Int(_) | ElemType::UInt(_))
+        {
+            return Err(Decline::Unserved {
+                why: "BitXor reduction requires an integer accumulator",
+            });
+        }
+        Ok(())
     }
 
     /// Checks that `elem` is a numeric element supported in buffers on `hw`.
@@ -828,6 +850,35 @@ mod tests {
             ReducePlanner::plan_admission(&hw, &problem),
             Err(Decline::Unserved { .. })
         ));
+    }
+
+    #[test]
+    fn admission_declines_bitxor_with_float_accumulator() {
+        use crate::kernels::{
+            CubeStagedReduceRoutine, HypercubeAtomicReduceRoutine,
+            HypercubeLastArrivalReduceRoutine, PlaneShuffleReduceRoutine, UnitDirectReduceRoutine,
+        };
+        use cubek_std::routine::Routine;
+
+        let hw = devices::m2_pro();
+        let float_problem = ReduceRoutineProblem::dense(&[4, 64], 1, ReduceOperation::BitXor);
+        assert!(matches!(
+            ReducePlanner::plan_admission(&hw, &float_problem),
+            Err(Decline::Unserved { .. })
+        ));
+        for declined in [
+            UnitDirectReduceRoutine::prepare_first_served(&hw, &float_problem).err(),
+            PlaneShuffleReduceRoutine::prepare_first_served(&hw, &float_problem).err(),
+            CubeStagedReduceRoutine::prepare_first_served(&hw, &float_problem).err(),
+            HypercubeAtomicReduceRoutine::prepare_first_served(&hw, &float_problem).err(),
+            HypercubeLastArrivalReduceRoutine::prepare_first_served(&hw, &float_problem).err(),
+        ] {
+            assert!(matches!(declined, Some(Decline::Unserved { .. })));
+        }
+
+        let mut int_problem = float_problem;
+        int_problem.elements = ReduceElements::for_operation(ReduceOperation::BitXor, I32, None);
+        assert_eq!(ReducePlanner::plan_admission(&hw, &int_problem), Ok(()));
     }
 
     #[test]

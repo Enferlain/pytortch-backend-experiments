@@ -549,5 +549,133 @@ mod tests {
             let got = u8::from_bytes(&client.read_one_unchecked(out_h)).to_vec();
             assert_eq!(got, vec![want; plane], "u8 {monoid:?}");
         }
+
+        // Odd-only overflowing modular products (guaranteed nonzero mod 2^N, non-periodic across
+        // lanes so omitted or prematurely zeroed factors cannot be masked by absorbing zero).
+        {
+            let i8_odd: Vec<i8> = (0..n)
+                .map(|i| {
+                    let v = (((i * 37 + 13) & 0xff) as u8 | 1) as i8;
+                    if i % 3 == 0 { v.wrapping_neg() } else { v }
+                })
+                .collect();
+            let want_i8 = i8_odd.iter().copied().fold(1i8, i8::wrapping_mul);
+            assert_ne!(want_i8, 0, "odd i8 product must be nonzero");
+            let in_h = client.create_from_slice(i8::as_bytes(&i8_odd));
+            let out_h = client.empty(plane);
+            unsafe {
+                plane_monoid_kernel::launch_unchecked(
+                    &client,
+                    CubeCount::new_1d(1),
+                    CubeDim::new_1d(plane as u32),
+                    4,
+                    BufferArg::from_raw_parts(in_h, n),
+                    BufferArg::from_raw_parts(out_h.clone(), plane),
+                    Monoid::Prod,
+                    ElemType::Int(IntKind::I8),
+                );
+            }
+            let got = i8::from_bytes(&client.read_one_unchecked(out_h)).to_vec();
+            assert_eq!(got, vec![want_i8; plane], "i8 odd nonzero wrapping Prod");
+
+            let i16_odd: Vec<i16> = (0..n)
+                .map(|i| {
+                    let v = (((i * 19_123 + 7_331) & 0xffff) as u16 | 1) as i16;
+                    if i % 3 == 1 { v.wrapping_neg() } else { v }
+                })
+                .collect();
+            let want_i16 = i16_odd.iter().copied().fold(1i16, i16::wrapping_mul);
+            assert_ne!(want_i16, 0, "odd i16 product must be nonzero");
+            let in_h = client.create_from_slice(i16::as_bytes(&i16_odd));
+            let out_h = client.empty(plane * 2);
+            unsafe {
+                plane_monoid_kernel::launch_unchecked(
+                    &client,
+                    CubeCount::new_1d(1),
+                    CubeDim::new_1d(plane as u32),
+                    4,
+                    BufferArg::from_raw_parts(in_h, n),
+                    BufferArg::from_raw_parts(out_h.clone(), plane),
+                    Monoid::Prod,
+                    ElemType::Int(IntKind::I16),
+                );
+            }
+            let got = i16::from_bytes(&client.read_one_unchecked(out_h)).to_vec();
+            assert_eq!(got, vec![want_i16; plane], "i16 odd nonzero wrapping Prod");
+
+            let i32_odd: Vec<i32> = (0..n)
+                .map(|i| {
+                    let v =
+                        (((i as u32).wrapping_mul(1_000_000_007).wrapping_add(777_777)) | 1) as i32;
+                    if i % 2 == 1 { v.wrapping_neg() } else { v }
+                })
+                .collect();
+            let want_i32 = i32_odd.iter().copied().fold(1i32, i32::wrapping_mul);
+            assert_ne!(want_i32, 0, "odd i32 product must be nonzero");
+            let in_h = client.create_from_slice(i32::as_bytes(&i32_odd));
+            let out_h = client.empty(plane * 4);
+            unsafe {
+                plane_monoid_kernel::launch_unchecked(
+                    &client,
+                    CubeCount::new_1d(1),
+                    CubeDim::new_1d(plane as u32),
+                    4,
+                    BufferArg::from_raw_parts(in_h, n),
+                    BufferArg::from_raw_parts(out_h.clone(), plane),
+                    Monoid::Prod,
+                    ElemType::Int(IntKind::I32),
+                );
+            }
+            let got = i32::from_bytes(&client.read_one_unchecked(out_h)).to_vec();
+            assert_eq!(got, vec![want_i32; plane], "i32 odd nonzero wrapping Prod");
+
+            let i64_odd: Vec<i64> = (0..n64)
+                .map(|i| {
+                    let v = (((i as u64)
+                        .wrapping_mul(3_000_000_000_000_000_019)
+                        .wrapping_add(5_000_000_000_000_000_023))
+                        | 1) as i64;
+                    if i % 2 == 0 { v.wrapping_neg() } else { v }
+                })
+                .collect();
+            let want_i64 = i64_odd.iter().copied().fold(1i64, i64::wrapping_mul);
+            assert_ne!(want_i64, 0, "odd i64 product must be nonzero");
+            let in_h = client.create_from_slice(i64::as_bytes(&i64_odd));
+            let out_h = client.empty(plane * 8);
+            unsafe {
+                plane_monoid_kernel::launch_unchecked(
+                    &client,
+                    CubeCount::new_1d(1),
+                    CubeDim::new_1d(plane as u32),
+                    2,
+                    BufferArg::from_raw_parts(in_h, n64),
+                    BufferArg::from_raw_parts(out_h.clone(), plane),
+                    Monoid::Prod,
+                    ElemType::Int(IntKind::I64),
+                );
+            }
+            let got = i64::from_bytes(&client.read_one_unchecked(out_h)).to_vec();
+            assert_eq!(got, vec![want_i64; plane], "i64 odd nonzero wrapping Prod");
+
+            let u8_odd: Vec<u8> = (0..n).map(|i| (((i * 53 + 17) & 0xff) as u8) | 1).collect();
+            let want_u8 = u8_odd.iter().copied().fold(1u8, u8::wrapping_mul);
+            assert_ne!(want_u8, 0, "odd u8 product must be nonzero");
+            let in_h = client.create_from_slice(u8::as_bytes(&u8_odd));
+            let out_h = client.empty(plane);
+            unsafe {
+                plane_monoid_kernel::launch_unchecked(
+                    &client,
+                    CubeCount::new_1d(1),
+                    CubeDim::new_1d(plane as u32),
+                    4,
+                    BufferArg::from_raw_parts(in_h, n),
+                    BufferArg::from_raw_parts(out_h.clone(), plane),
+                    Monoid::Prod,
+                    ElemType::UInt(UIntKind::U8),
+                );
+            }
+            let got = u8::from_bytes(&client.read_one_unchecked(out_h)).to_vec();
+            assert_eq!(got, vec![want_u8; plane], "u8 odd nonzero wrapping Prod");
+        }
     }
 }
