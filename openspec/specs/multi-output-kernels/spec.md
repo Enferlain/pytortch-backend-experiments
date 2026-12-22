@@ -143,7 +143,7 @@ launch.
 #### Scenario: Comparison per output
 
 - **WHEN** a candidate's outputs are checked
-- **THEN** an output that depends only on exact reductions (max, min, the Welford weight) is compared bit for bit, one depending on a Welford mean or m2 under the Welford corruption guard, any other reduction output under the sum guard, and a pointwise output under the pointwise tolerance
+- **THEN** non-floating outputs are compared bit for bit; directly stored exact reduction outputs (`max`, `min`, `arg*` values, Welford weight) are compared bit for bit (requiring exact encoded NaN bits on directly stored `float32`/`float64` indexed winning values, while masking NaN payloads on `max`/`min` and retaining `ddu` for `float16`/`bfloat16`); computed floating consumers of exact combiners use elementwise tolerances; directly stored floating-point `prod` outputs use product-specific relative/subnormal tolerances with exact NaN/inf/sign-bit checks; pure Welford mean/m2 outputs (not mixed with `prod`) use the Welford corruption guard; computed or mixed `prod` outputs (such as `prod(x) - 1` or `welford + prod`) use elementwise tolerances without sign-bit enforcement near zero or Welford's loose scale guard; any other reduction output uses its scoped `float64`/sum guard; and a pointwise output uses pointwise tolerances
 
 #### Scenario: Weight beside mean and m2
 

@@ -10,9 +10,11 @@ ecosystem path is offered for, what it must compute, and the Triton floor it is 
 
 ### Requirement: Fused body offered to the ecosystem reduce
 
-For a sum reduction kernel whose body is loads and per-element ops feeding one reduction, followed
-by per-output ops and stores, the backend SHALL offer a candidate that runs that body inside the
-ecosystem reduce. It runs as one kernel launch and moves no intermediate tensor through memory.
+For a single-reduction unmasked kernel whose reduction type is in `FUSED_REDUCTION_TYPES` (`sum`,
+`prod`, `max`, `min`, `any`, `xor_sum`, `argmax`, `argmin`) and whose body feeds that reduction
+followed by per-output ops and stores under per-operation applicability rules, the backend SHALL
+offer an ecosystem reduce candidate running in one kernel launch without intermediate memory.
+(`CUBEK_REDUCE` remains float-storage `sum`-only.)
 
 #### Scenario: Split weight gradient
 
@@ -24,13 +26,18 @@ ecosystem reduce. It runs as one kernel launch and moves no intermediate tensor 
 - **WHEN** RMSNorm's backward is compiled for a 64×1024 input and Inductor emits the weight gradient as one column reduction of `g·x·rstd`
 - **THEN** the candidate set for that kernel includes the fused ecosystem reduce
 
+#### Scenario: Non-sum, integer, and indexed strided column reductions
+
+- **WHEN** a single-reduction unmasked strided column kernel (`dim=0`) computes `sum`, `prod`, `max`, `min`, `any`, `xor_sum`, `argmax`, or `argmin` over admitted float, integer, or `bool` dtypes
+- **THEN** the candidate set includes the fused ecosystem reduce subject to per-operation and planner applicability rules (including `Decline::Unserved` for invalid operation/accumulator combinations such as floating-point `xor_sum`)
+
 ### Requirement: Same result as the recorded body
 
-The fused ecosystem reduce SHALL compute every output from the recorded body with the same
-loads, per-element ops, casts and dtypes, under the backend's numerics policy. It SHALL also
-reproduce the recorded store indices, including indices built from integer division and
-remainder. Numerical acceptance comes from Triton's band against a high-precision reference,
-never from agreement with a native plan.
+The fused ecosystem reduce SHALL compute every output from the recorded body with the same loads,
+per-element ops, casts, dtypes, and store indices (including integer division/remainder) under the
+backend's numerics policy. Floating-point `sum` SHALL meet Triton's band, floating-point `prod`
+its independent qualification domain, and exact integer/boolean/extrema/indexed reductions eager
+CUDA (or Inductor+Triton for `xor_sum`) bit for bit.
 
 #### Scenario: Non-affine store and load indices
 
@@ -67,8 +74,9 @@ the actual memory order. The backend SHALL NOT impose a blueprint of its own on 
 
 A kernel the fused ecosystem reduce cannot run exactly SHALL get no such candidate, and the
 rejection SHALL name the part of the body or index that is not covered. Examples are per-element
-stores in the reduction scope, several reductions, non-sum reductions and indices that cannot be
-decoded.
+stores in the reduction scope, several reductions, reduction types outside `FUSED_REDUCTION_TYPES`
+(such as `welford_*`, `argmax_value`, `argmin_value`, `argmax_with_value`, `argmin_with_value`, or
+unsupported operations), masked regions, and indices that cannot be decoded.
 
 #### Scenario: Per-element pass over the row
 

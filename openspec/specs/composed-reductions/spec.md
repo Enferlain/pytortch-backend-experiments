@@ -92,7 +92,7 @@ its own qualification domain, and exact reductions eager/Triton bit-for-bit (hal
 #### Scenario: Coupled argmax/argmin validity-aware padding, tie-breaking, signed zero, and integers
 
 - **WHEN** a composed `argmax`, `argmin`, `argmax_value`, `argmin_value`, `argmax_with_value`, or `argmin_with_value` kernel runs across all four topologies (`Unit`, `CubeGroups`, `Plane`, `Cube`) in both `HeldRow` and `Streaming` modes over `float32`, `float64`, `float16`, `bfloat16`, `int8`, `int16`, `int32`, `int64`, and `uint8` rows with ties, `NaN`s, `[-0.0, +0.0]`, ragged negative-only/positive-only/type-bound rows, first-line initialization, and inactive lanes
-- **THEN** padding/inactive lanes never win regardless of payload, every `int64` index (carried losslessly via `u32` for `reduced_extent < u32::MAX`), finite/infinite value, and signed zero matches eager CUDA bit for bit (with `float16`/`bfloat16` NaN canonicalization recorded under `ddu`)
+- **THEN** padding/inactive lanes never win regardless of payload, every `int64` index (carried losslessly via `u32` for `reduced_extent < u32::MAX`), finite/infinite value, and signed zero matches eager CUDA bit for bit, directly stored `float32`/`float64` winning values preserve exact encoded NaN bits, and `float16`/`bfloat16` NaN canonicalization remains recorded under `ddu`
 
 #### Scenario: UB-free modular integer wrapping and edge-monoid physical padding
 
@@ -101,8 +101,8 @@ its own qualification domain, and exact reductions eager/Triton bit-for-bit (hal
 
 #### Scenario: Numerical acceptance against Triton band
 
-- **WHEN** qualified composed-reduction candidates run single-, multi-, Welford-, and floating-point `prod`-reduction qualification workloads on random, bounded, and exceptional inputs
-- **THEN** `sum` and Welford workloads pass the paired band test against Inductor+Triton on both GPUs, and floating-point `prod` passes its independent bounded relative-error, Triton-parity, and exceptional-classification qualification domain
+- **WHEN** qualified composed-reduction candidates run single-, multi-, Welford-, and floating-point `prod`-reduction qualification workloads on random, bounded, and exceptional inputs (including reassociation-sensitive intermediate overflow/underflow `prod` inputs)
+- **THEN** `sum` and Welford workloads pass the paired band test against Inductor+Triton on both GPUs, and floating-point `prod` passes its independent bounded relative-error (`decimal.Decimal` oracle), Triton-parity, and exceptional-classification qualification domain (preserving exact `1.0` in `float64` and valid non-negative/NaN reassociation classes in `float32` on `[2^100, 2^100, 2^-100, 2^-100]`)
 
 ### Requirement: Ecosystem-owned physical realization and selection
 

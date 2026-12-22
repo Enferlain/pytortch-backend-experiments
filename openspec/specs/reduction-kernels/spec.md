@@ -107,25 +107,25 @@ by a second kernel. Static and dynamic shapes are both covered.
 
 A physical plan strategy SHALL be eligible only when it supports the reduction type, accumulator
 dtype, and typed scratch-memory budget. Float-sum-only strategies (`shared_tree_compensated`,
-`plane_shared_reference512`, `independent_planes_final9`, `CUBEK_REDUCE`, `FUSED_REDUCE`) SHALL
-be ineligible for integer/boolean sums and all other types. Exact combiner classification SHALL
-stay distinct from per-output exactness, and floating-point `prod` SHALL NOT inherit relaxed FP32
-sum runtime guards.
+`plane_shared_reference512`, `independent_planes_final9`, `CUBEK_REDUCE`) SHALL be ineligible for
+other types; `FUSED_REDUCE` SHALL cover single-reduction unmasked kernels in `FUSED_REDUCTION_TYPES`.
+Per-output comparison SHALL separate direct exact outputs, direct FP `prod`, and computed/mixed
+consumers.
 
 #### Scenario: Max under first-use tuning
 
 - **WHEN** a max reduction is compiled under the `first_use` policy
-- **THEN** the recorded candidate set contains no compensated or sum-only qualified strategy, and the selected strategy is one of the eligible candidates
+- **THEN** the recorded candidate set contains no compensated or float-sum-only qualified strategy (`shared_tree_compensated`, `plane_shared_reference512`, `independent_planes_final9`, `CUBEK_REDUCE`), and the selected strategy is one of the eligible candidates
 
 #### Scenario: Integer sum and prod under first-use tuning
 
 - **WHEN** an integer `sum`, `prod`, `any`, `xor_sum`, or `argmax` reduction is compiled under the `first_use` policy
-- **THEN** the recorded candidate set excludes float-sum-only strategies (`shared_tree_compensated`, `plane_shared_reference512`, `independent_planes_final9`, `CUBEK_REDUCE`, `FUSED_REDUCE`) and selects only an eligible candidate
+- **THEN** the recorded candidate set excludes float-sum-only strategies (`shared_tree_compensated`, `plane_shared_reference512`, `independent_planes_final9`, `CUBEK_REDUCE`), admits `FUSED_REDUCE` only when the operation is in `FUSED_REDUCTION_TYPES` and satisfies its layout and applicability constraints, and selects only an eligible candidate
 
-#### Scenario: Per-output exactness in mixed or fused kernels
+#### Scenario: Per-output exactness and domain isolation in mixed or fused kernels
 
-- **WHEN** a multi-output kernel combines an exact combiner (such as `argmax` or `int64` `sum`) with a non-exact floating-point reduction (such as `float32` `sum`) or a fused floating-point epilogue
-- **THEN** integer and boolean outputs are verified bit-for-bit independently of co-resident non-exact floating-point outputs, and floating-point `prod` is never routed through FP32 `sum`'s relaxed runtime guard
+- **WHEN** a reduction kernel produces (a) a direct exact output (such as `argmax`, `int64` `sum`, or `float32`/`float64` `argmax_with_value[0]`) beside a non-exact reduction, (b) a computed floating consumer of an exact combiner (such as `exp(amax(x))`), (c) a direct floating-point `prod` output versus a computed or mixed `prod` output (such as `prod(x) - 1` or `welford_mean(x) + prod(x)`)
+- **THEN** integer and boolean outputs are verified bit for bit, direct `float32`/`float64` indexed winning values enforce exact encoded NaN bits (`float16`/`bfloat16` retain `ddu`), computed consumers of exact combiners use elementwise tolerances rather than bit-exactness or FP32 `sum`'s coarse guard, direct floating-point `prod` enforces product-specific relative/subnormal tolerances (rejecting zeroing of small normal products such as `1e-8 -> +0.0`) plus exact sign bits, and computed/mixed `prod` outputs use elementwise tolerances without sign-bit enforcement near zero or leakage into Welford's loose scale guard or FP32 `sum`'s relaxed runtime guard
 
 #### Scenario: Baseline policy
 
@@ -150,10 +150,10 @@ without producing an artifact.
 - **WHEN** a hand-authored descriptor gives `welford_combine` one operand, gives `welford_reduce` three, or selects component 3 of a Welford reduction or any component of a single-output reduction (`sum`, `max`, `min`, `prod`, `any`, `xor_sum`, `argmax`, `argmin`, `argmax_value`, `argmin_value`)
 - **THEN** compilation fails with an error naming the reduction type and the mismatch, and nothing is written to the cache
 
-#### Scenario: Arg-with-value operand and component mismatch
+#### Scenario: Arg-with-value operand, accumulator mapping, and component mismatch
 
-- **WHEN** a hand-authored descriptor gives `argmax_with_value` or `argmin_with_value` two operands, selects component 2, or requests a non-`int64` dtype for component 1
-- **THEN** compilation fails with an error naming the reduction type and the mismatch, and nothing is written to the cache
+- **WHEN** a hand-authored descriptor gives `argmax_with_value` or `argmin_with_value` two operands, selects component 2, requests a non-`int64` dtype for component 1, uses a lossy or mismatched source-to-value-accumulator mapping (such as `float64` source with `float32` accumulator or `int64` source with `int32` accumulator), or gives component 0 a `semantic_dtype` that differs from the source reduction's `source_dtype`
+- **THEN** compilation fails with an error naming the reduction type or mismatch, and nothing is written to the cache
 
 #### Scenario: Incompatible reduction type and accumulator dtype
 
@@ -308,8 +308,8 @@ from FP32 `sum`'s relaxed guard) across native, composed, and split plans.
 
 #### Scenario: Floating-point prod bounded finite relative error and exceptional classifications
 
-- **WHEN** `x.prod(-1)` runs on `float32`, `float64`, `float16`, and `bfloat16` tensors across native, composed, and split plans for (a) bounded well-conditioned finite inputs checked by relative error against an independent high-precision reference and Inductor+Triton and (b) explicit exceptional inputs (`0.0 * inf = NaN`, `NaN` propagation, signed zero `-0.0`, genuine overflow to `±inf`, genuine underflow to `±0.0`, and documented reassociation-sensitive near-overflow/underflow cases)
-- **THEN** bounded finite rows meet the relative-error and Triton-parity contract, `emulate_precision_casts` rounding holds on 16-bit formats, and exceptional classifications match IEEE/eager semantics
+- **WHEN** `x.prod(-1)` and `x.prod(0)` run on `float32`, `float64`, `float16`, and `bfloat16` tensors across composed, fused strided, native, and split plans for (a) bounded well-conditioned finite inputs checked by relative error against an independent high-precision (`decimal.Decimal`) reference and Inductor+Triton and (b) explicit exceptional inputs (`0.0 * inf = NaN`, `NaN` propagation, signed zero `-0.0`, genuine overflow to `±inf`, genuine underflow to `±0.0`, and reassociation-sensitive intermediate overflow/underflow inputs such as `[2^100, 2^100, 2^-100, 2^-100]`)
+- **THEN** bounded finite rows meet the relative-error and Triton-parity contract, `emulate_precision_casts` rounding holds on 16-bit formats, definite exceptional classifications match IEEE/eager semantics, and reassociation-sensitive near-overflow/underflow inputs remain exact `1.0` in `float64` while permitting valid IEEE reassociation outcomes (`{1.0, +inf, +0.0, NaN}`) in `float32` without sign corruption
 
 #### Scenario: Integer prod wrapping without signed UB and zero absorption
 

@@ -79,22 +79,27 @@ Public indexing ops (`x[idx]`, `index_select`, `F.embedding`, `gather`) SHALL ad
 
 ### Requirement: Direct non-indirect integer buffers in reduction kernels
 
-Float-accumulated reduction kernels SHALL admit direct `int8`, `int16`, `int32`, `uint8`, and `int64` buffer storage dtypes when the reduction operand's semantic dtype is floating-point (accumulated in `float32`). Physical candidate applicability remains per-strategy (native scalar and CubeK fused/composed paths admit direct integer storage; native vectorized reduction loads and plain single-tensor `cubek_reduce` stay restricted to float storage). Float reduction outputs SHALL satisfy the float32 reduction band; non-reduced integer outputs SHALL match eager bit for bit. Indirect reductions (`4z8.25`) and integer combiners (`4x9.18`) SHALL stay refused by name.
+Reduction kernels SHALL admit direct `int8`, `int16`, `int32`, `uint8`, and `int64` buffers for
+both float-accumulated reductions and admitted integer combiners (`reduction-kernels`,
+`composed-reductions`), including native vectorized reduction loads and CubeK fused/composed
+paths (`cubek_reduce` stays float-storage `sum`-only). Float outputs SHALL meet their reduction
+contracts; integer outputs SHALL match eager bit for bit. Indirect reductions (`4z8.25`) SHALL
+stay refused by name.
 
 #### Scenario: Integer storage cast to float and reduced
 
 - **WHEN** `x.float().sum(-1)` and `(x.float() * scale).sum(-1)` are compiled for `int8`, `int16`, `int32`, `uint8`, and `int64` tensors (standalone or composed reductions, across ordinary values, dtype limits, and FP32 `2^24` conversion boundaries)
-- **THEN** they compile and execute on an applicable physical candidate (native scalar or CubeK fused/composed), exact single-entry conversion rows match eager bit for bit independently of reduction rounding, and general reductions satisfy the float32 reduction accuracy band across realizations (with Triton compared where contracts agree)
+- **THEN** they compile and execute on an applicable physical candidate (native or CubeK fused/composed), exact single-entry conversion rows match eager bit for bit independently of reduction rounding, and general reductions satisfy the float32 reduction accuracy band across realizations (with Triton compared where contracts agree)
 
 #### Scenario: Non-reduced integer outputs are checked bit for bit
 
 - **WHEN** a reduction kernel produces a non-reduced `int8`, `int16`, `int32`, `uint8`, or `int64` output alongside a floating-point reduction
 - **THEN** the integer output matches eager CUDA bit for bit (never evaluated with floating-point tolerances)
 
-#### Scenario: Out-of-scope reduction constructs stay refused
+#### Scenario: Indirect reductions stay refused
 
-- **WHEN** a reduction kernel uses indirect indexing (`4z8.25`) or requests an integer reduction combiner such as `x_int32.sum(-1)` (`4x9.18`)
-- **THEN** compilation refuses it with the unsupported-capability error naming indirect reduction or the unsupported integer reduction
+- **WHEN** a reduction kernel uses indirect indexing (`4z8.25`)
+- **THEN** compilation refuses it with the unsupported-capability error naming indirect reduction
 
 ### Requirement: Narrow integer kernels meet the Triton performance floor
 

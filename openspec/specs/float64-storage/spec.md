@@ -40,7 +40,12 @@ Contiguous aligned `float64` pointwise and reduction kernels SHALL admit `vector
 
 ### Requirement: Float64 reductions across native cooperative and CubeK bridge paths
 
-Schema-3 `float64` reductions SHALL accumulate in `float64`: `CUBEK_REDUCE`/`FUSED_REDUCE` generalize their `sum`-only domain, while uniform-accumulator `COMPOSED_REDUCE` and native plans cover `sum`, `max`, `min`, and Welford (mixed `f32`+`f64` runs natively and is refused by `COMPOSED_REDUCE`). Runtime qualification SHALL stay accumulator-scoped (never inheriting FP32's coarse guard for `float64`), `final9`/`reference512` stay `float32`-only, and non-`float64` codegen stays bit-identical.
+Schema-3 `float64` reductions SHALL accumulate in `float64`: `CUBEK_REDUCE` covers `sum`,
+`FUSED_REDUCE` covers single-reduction unmasked kernels in `FUSED_REDUCTION_TYPES`, and uniform
+`COMPOSED_REDUCE` plus native plans cover all admitted `float64` reduction types (mixed `f32`+`f64`
+runs natively and is refused by `COMPOSED_REDUCE`). Runtime qualification SHALL stay
+accumulator-scoped, `final9`/`reference512` stay `float32`-only, and non-`float64` codegen stays
+bit-identical.
 
 #### Scenario: Native and CubeK float64 reduction accuracy and zero non-float64 regression
 
