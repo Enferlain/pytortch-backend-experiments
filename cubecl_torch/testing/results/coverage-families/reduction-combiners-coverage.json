@@ -8,7 +8,7 @@
   ],
   "recorded_at": "2026-12-22",
   "branch": "scoreboard-and-consolidation-plan",
-  "status": "post_review_followup_in_progress",
+  "status": "closed",
   "openspec_change": "openspec/changes/archive/2026-12-22-reduction-combiners-coverage",
   "canonical_specs": [
     "openspec/specs/composed-reductions/spec.md",
@@ -22,16 +22,17 @@
     "openspec_sync_and_archive": "190ba7206",
     "external_review_1_5_bitxor_odd_prod_topology": "b4351fdae",
     "external_review_2_5_fp_prod_tol_output_semantics_realizations": "ad9ef5bd5",
-    "external_review_3_5_arg_acc_validation_nan_bits_forced_native": "28524eed2"
+    "external_review_3_5_arg_acc_validation_nan_bits_forced_native": "28524eed2",
+    "external_review_4_5_qualification_record_and_sub16b_audit": "a760a0d38",
+    "external_review_5_5_canonical_openspec_reconciliation": "0388a4277"
   },
   "environment": {
     "cubecl_upstream": "77de845e04296b99bc6f560c10af8095b5bdd02e",
     "cubecl_tree": "ac9ff306bdb0c26ac2f16edb8fd910b1e82a5e93",
-    "cubecl_fork_main_at_cp4": "db71236ee1557ad267a43c8d074d903ae8a0d257",
+    "cubecl_fork_main": "c60f17d510813db1596c37b8a87d6409d2c59d07",
     "cubek_upstream": "c11c732d5b85884b8183196c86f70532f8a06df0",
     "cubek_tree": "1efcb9d497c30b23d75cfababf6228458b0247c8",
-    "cubek_fork_main_at_cp4": "b19cb33bf812fb4919f0b6fc64f3779f3070efd9",
-    "fork_sync_note": "Subtrees updated in b4351fdae (external review 1/5); fork subtree push pending final post-review closure.",
+    "cubek_fork_main": "f69d1ce086fe41839982e91e3e50261bbf7efffb",
     "python_version": "3.14.5",
     "cubecl_gil_enabled": false,
     "triton_gil_enabled_startup": false,
@@ -151,6 +152,28 @@
         "cubecl_stage0_tests": "44/44 passed",
         "clippy": "clean",
         "pytest_3_suites": "32 passed, 0 failed"
+      }
+    },
+    "post_review_5_5_final_closure": {
+      "at_commit": "0388a4277",
+      "commands": [
+        "ruff format --check cubecl_torch",
+        "ruff check cubecl_torch",
+        "cargo fmt --manifest-path cubecl_torch/native/Cargo.toml --check",
+        "cargo fmt --manifest-path cubecl_torch/native/bridge/Cargo.toml --check",
+        "cargo clippy --manifest-path cubecl_torch/native/Cargo.toml --release --all-targets --locked -- -D warnings",
+        "cargo clippy --manifest-path cubecl_torch/native/bridge/Cargo.toml --release --all-targets --locked -- -D warnings",
+        "cargo test --manifest-path cubecl_torch/native/bridge/Cargo.toml --release --locked --lib",
+        "openspec validate --specs"
+      ],
+      "status": "PASS",
+      "results": {
+        "ruff_format": "180 files formatted",
+        "ruff_check": "clean",
+        "rust_fmt": "clean",
+        "rust_clippy": "clean (native + bridge)",
+        "rust_bridge_tests": "20/20 passed",
+        "openspec_validate_specs": "21/21 passed, 0 failed"
       }
     }
   },

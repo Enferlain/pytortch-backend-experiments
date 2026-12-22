@@ -8,8 +8,8 @@
 - **Structured qualification record:** [`reduction-combiners-coverage.json`](reduction-combiners-coverage.json)
   - Contains exact environment/revisions, gate records, known exceptions (`ddu`, `gii`, `psp`), **raw 5-round paired CUPTI captures** for the post-review sub-16B strided column selector audit, and **summary-only medians** for the historical CP2/CP3 26-case campaign (the original scratch scripts wrote per-case medians without individual round arrays or variability spreads).
 - **Subtree & fork revisions (pinned on CubeCL `77de845e0` / CubeK `c11c732d5`):**
-  - Fork `main` at CP4: `Enferlain/cubecl` @ `db71236ee1557ad267a43c8d074d903ae8a0d257`, `Enferlain/cubek` @ `b19cb33bf812fb4919f0b6fc64f3779f3070efd9`
-  - Post-review 1/5 subtree trees (`b4351fdae`, pending final post-review fork push): `sources/cubecl` tree `ac9ff306bdb0c26ac2f16edb8fd910b1e82a5e93`, `sources/cubek` tree `1efcb9d497c30b23d75cfababf6228458b0247c8`
+  - `Enferlain/cubecl` `main` @ `c60f17d510813db1596c37b8a87d6409d2c59d07` (tree `ac9ff306bdb0c26ac2f16edb8fd910b1e82a5e93`)
+  - `Enferlain/cubek` `main` @ `f69d1ce086fe41839982e91e3e50261bbf7efffb` (tree `1efcb9d497c30b23d75cfababf6228458b0247c8`)
 
 ## Architectural & Semantic Contracts Verified
 
