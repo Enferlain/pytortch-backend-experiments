@@ -352,6 +352,8 @@ pub struct ComputeShader {
     /// kernel's, not the shader's.
     pub io: Vec<BufferIOAttr>,
     pub shared_memory_size: usize,
+    /// The emitted WGSL source, rendered once during compilation so the IR context is dropped
+    /// before sharing the representation across threads.
     pub source: String,
 }
 

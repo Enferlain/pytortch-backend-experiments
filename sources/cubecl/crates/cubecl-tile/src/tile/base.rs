@@ -159,7 +159,7 @@ impl Tile {
     /// The factor of `lhs · rhs` on `side`, loaded into the fragments this accumulator's
     /// [`mma`](Tile::mma) of them loads it into: what a kernel loads ahead of the contraction,
     /// handing `mma` both factors' fragments after. The factor as it is where the contraction
-    /// loads no grid of its own.
+    /// loads neither a fragment grid nor a single manual-MMA fragment of its own.
     ///
     /// # Assumptions
     ///
@@ -199,6 +199,10 @@ impl Tile {
     /// - An operand packed under scales is the one this sum was opened over, a window of it, a
     ///   stage of it filled for this sum, or fragments [`factor_fragments`](Tile::factor_fragments)
     ///   loaded of it for this sum.
+    /// - Into a [register sum](Tile::register_accumulator), a gathered or computed operand is
+    ///   unscaled, such an `lhs` is a buffer or a recipe evaluated whole at each coordinate, and
+    ///   the walk fills the block the sum was opened with: the same rows, columns, line width and
+    ///   contracted values a step, and one matrix.
     ///
     /// # Guarantees
     ///
@@ -210,6 +214,9 @@ impl Tile {
     ///
     /// - Expansion panics when an operand is decoded under another split than the one this sum
     ///   decided for it, which breaks the Assumption.
+    /// - Expansion panics where a register sum is handed a gathered or computed operand that is
+    ///   scaled, a factorized `lhs`, or operands whose walk does not fill its block: its rows,
+    ///   columns, line width, contracted values a step and one matrix.
     pub fn mma(&mut self, lhs: &Tile, rhs: &Tile) {
         matmul::mma(self, lhs, rhs, FragmentLoads::Whole)
     }
@@ -296,6 +303,14 @@ impl Tile {
     ///
     /// - Every operand contracted into the sum is `lhs` or `rhs`, a window of one, a stage of
     ///   one, or fragments of one loaded for this sum ([`mma`](Tile::mma)).
+    /// - `semiring` is [`Semiring::SumProd`] and the device supports the product.
+    /// - If the tile layer must walk the leaf in steps along the contraction, exactly one
+    ///   contracted dimension has extent greater than one.
+    /// - If the tile layer must subdivide the output leaf into instruction cells, its rows
+    ///   and columns each span one dimension. For other layouts, specify the steps or cells
+    ///   explicitly as a level below the leaf.
+    /// - With plane group MMA, each group owns a distinct output box. Plane groups split
+    ///   only dimensions present in the output.
     ///
     /// # Guarantees
     ///
@@ -303,15 +318,44 @@ impl Tile {
     ///
     /// # Panics
     ///
-    /// - Expansion panics in [`mma`](Tile::mma) when the Assumption is broken by a read under
-    ///   another split.
+    /// - Opening the sum panics during expansion if no instruction matches, the semiring
+    ///   differs from [`Semiring::SumProd`], or the placement violates the restrictions on
+    ///   implicit steps, cell subdivision or plane group ownership.
+    /// - [`mma`](Tile::mma) panics during expansion if a read uses a different scale split.
     pub fn accumulator<EA: Numeric>(
         &self,
         lhs: &Tile,
         rhs: &Tile,
         #[comptime] semiring: Semiring,
     ) -> Tile {
-        accumulator::accumulator::<EA>(self, lhs, rhs, semiring)
+        self.accumulator_with_decoded::<EA>(lhs, rhs, semiring, comptime!(None))
+    }
+
+    /// Open an [`accumulator`](Self::accumulator) before staging, declaring the element
+    /// the fill decodes operands into. A plain operand can also be decoded when the
+    /// fill applies its scales.
+    ///
+    /// # Assumptions
+    ///
+    /// - The assumptions of [`accumulator`](Self::accumulator) apply. Each decoded stage
+    ///   holds the declared element when one is supplied.
+    ///
+    /// # Guarantees
+    ///
+    /// - Instruction selection and scale splitting use `decoded` only for operands decoded
+    ///   by the fill. With `None`, this is equivalent to [`accumulator`](Self::accumulator).
+    ///
+    /// # Panics
+    ///
+    /// - As for [`accumulator`](Self::accumulator).
+    pub fn accumulator_with_decoded<EA: Numeric>(
+        &self,
+        lhs: &Tile,
+        rhs: &Tile,
+        #[comptime] semiring: Semiring,
+        #[comptime] decoded: Option<ElemType>,
+    ) -> Tile {
+        accumulator::accumulator::<EA>(self, lhs, rhs, semiring, decoded)
     }
 
     /// [`accumulator`](Tile::accumulator) for a sum whose rows are scaled between its products, as
@@ -345,7 +389,14 @@ impl Tile {
 
     /// What this output sums `lhs · rhs` into under `semiring`, at the element `EA`, opened at
     /// the semiring's identity: a register block run under `config`, each unit holding its own
-    /// cells. Asks nothing of the hardware.
+    /// cells. Asks nothing of the hardware. An operand gathered through its projection or computed
+    /// from its coordinates is read a cell at a time. A sum opened against one, whose step
+    /// contracts more than one value, holds partials of each cell, so it can only be drained.
+    ///
+    /// # Guarantees
+    ///
+    /// - The block holds the sum, at `EA`, of every [`mma`](Tile::mma) since it was opened, and
+    ///   nothing is written before it drains.
     pub fn register_accumulator<EA: Numeric>(
         &self,
         lhs: &Tile,
@@ -459,7 +510,33 @@ impl Tile {
         &self,
         #[comptime] writers: usize,
     ) -> SmemSlotsAccumulation<A> {
-        smem_slots::smem_slots_accumulation::<A>(self, writers)
+        smem_slots::smem_slots_accumulation::<A>(self, writers, true)
+    }
+
+    /// [`smem_slots_accumulation`](Tile::smem_slots_accumulation), eliding the entry cube barrier
+    /// when `reused` is `false`.
+    ///
+    /// # Assumptions
+    ///
+    /// - `writers >= 1`.
+    /// - When `reused` is `false`, this accumulator is opened at most once per cube and no shared
+    ///   memory was allocated and freed earlier in the same cube.
+    ///
+    /// # Guarantees
+    ///
+    /// - When `reused` is `true`, synchronizes the cube before declaring the slot buffer so prior
+    ///   iterations and freed shared allocations finish before reuse.
+    /// - When `reused` is `false`, issues no entry cube barrier.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, when `writers == 0` or when `self` has a dynamic extent.
+    pub fn smem_slots_accumulation_reused<A: Numeric>(
+        &self,
+        #[comptime] writers: usize,
+        #[comptime] reused: bool,
+    ) -> SmemSlotsAccumulation<A> {
+        smem_slots::smem_slots_accumulation::<A>(self, writers, reused)
     }
 
     /// This tile's own box at this depth.
@@ -506,6 +583,12 @@ impl Tile {
     /// Whether this tile is backed by shared memory, the only space a `sync_cube()` orders.
     pub fn is_shared(&self) -> comptime_type!(bool) {
         queries::is_shared(self)
+    }
+
+    /// Whether reads of this tile must mask an overhanging window, underflowing signed origin, or
+    /// clamping boundary.
+    pub fn overhangs(&self) -> comptime_type!(bool) {
+        queries::overhangs(self)
     }
 
     /// This operand's window at `from` on `dimension`, reading zero past `until` (both in
@@ -632,6 +715,12 @@ impl Tile {
         navigation::widening_parts(self)
     }
 
+    /// The page table entry this already-cut tile's window was pinned with, or
+    /// [`PageEntry::unlisted`] if it is not read through a page table.
+    pub(crate) fn pinned_page_entry(&self) -> PageEntry {
+        navigation::pinned_page_entry(self)
+    }
+
     /// Cuts `region` and returns the page table entry that window was cut with, loaded from the
     /// table unless an entry handed to this tile already named it. It is [`PageEntry::unlisted`]
     /// for a tile not read through a page table.
@@ -639,11 +728,10 @@ impl Tile {
         navigation::read_page_entry(self, region)
     }
 
-    /// This tile, its cuts taking their page from `entry` where they name its sequence and column,
-    /// and from the table otherwise. `entry` must come from a tile reading the same table, keys
-    /// handing theirs to values included: it is neither checked nor clamped to the pool, so an
-    /// entry from another table reads the page that table lists. A tile not read through a page
-    /// table is unchanged.
+    /// This tile, its cuts taking their page from `entry` (clamped to this pool) where they name
+    /// its sequence and column, and from the table otherwise. `entry` should come from a tile
+    /// reading the same table, keys handing theirs to values included. A tile not read through a
+    /// page table is unchanged.
     pub fn with_page_entry(&self, entry: &PageEntry) -> Tile {
         navigation::with_page_entry(self, entry)
     }
@@ -1512,6 +1600,17 @@ impl Tile {
         scales::scale_in_word::<S>(self, word, coords)
     }
 
+    /// Where the packed field at `coords` sits within its `u32` word (in fields).
+    pub(crate) fn position_in_word(&self, coords: &Coords<u32>) -> u32 {
+        scales::position_in_word(self, coords)
+    }
+
+    /// The raw 8-bit scale field at `coords` out of `word`, in its low byte (`0..=255`).
+    #[allow(dead_code)] // Reached through its expand, from `scaled.rs`.
+    pub(crate) fn scale_byte_in_word(&self, word: u32, coords: &Coords<u32>) -> u32 {
+        scales::scale_byte_in_word(self, word, coords)
+    }
+
     /// The load of these scales holding the one covering the value at `coords` of a tile spanning
     /// `values` written as `scales`, the mirror of [`scale_for`](Tile::scale_for)
     /// ([`Factor::write_at`]).
@@ -1586,6 +1685,16 @@ impl Tile {
         i: usize,
     ) -> MatrixView<'_, Vector<T, W>> {
         matrix::matrix_packed::<T, W>(self, dimensions, i)
+    }
+
+    /// The `i`-th batch matrix of a packed tile as its raw stored `u32` words (`WP` words a load),
+    /// unmasked where the tile does not overhang its buffer.
+    pub(crate) fn matrix_words<WP: Size>(
+        &self,
+        #[comptime] dimensions: MatrixDimensions,
+        i: usize,
+    ) -> MatrixView<'_, Vector<u32, WP>> {
+        matrix::matrix_words::<WP>(self, dimensions, i)
     }
 
     /// The fragment's grouped matrix, unpacked if packed; `cols` is in scalars.
@@ -1783,6 +1892,15 @@ impl Tile {
         scales::fragment_source(self)
     }
 
+    /// What fragments will load after staging. A memory operand decoded by the fill
+    /// takes the declared element. With no declaration, keep the usual inference.
+    pub(crate) fn staged_fragment_source(
+        &self,
+        #[comptime] decoded: Option<ElemType>,
+    ) -> comptime_type!(FragmentSource) {
+        scales::staged_fragment_source(self, decoded)
+    }
+
     /// This stage of `operand` with `operand`'s scales staged beside it as `spec` shapes it,
     /// where a stage keeps them beside it ([`decodes`](Tile::decodes)); itself otherwise.
     pub(crate) fn with_scales_staged(&self, operand: &Tile, #[comptime] spec: StageSpec) -> Tile {
@@ -1793,8 +1911,14 @@ impl Tile {
     /// Split of each operand, decided here and recorded on the sum, which every read of the
     /// operand into it and its drain follow ([`ScaleSplit`]). The drain applies what it takes
     /// once a cell.
-    pub(crate) fn with_operand_scales(&self, lhs: &Tile, rhs: &Tile) -> Tile {
-        scales::with_operand_scales(self, lhs, rhs)
+    pub(crate) fn with_operand_scales(
+        &self,
+        lhs: &Tile,
+        rhs: &Tile,
+        #[comptime] lhs_source: FragmentSource,
+        #[comptime] rhs_source: FragmentSource,
+    ) -> Tile {
+        scales::with_operand_scales(self, lhs, rhs, lhs_source, rhs_source)
     }
 
     /// `operand` as a contraction into this sum reads it, marked with the split its decode
