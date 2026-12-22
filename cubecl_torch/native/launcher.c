@@ -98,11 +98,11 @@ static int launch_args(void *handle, void **args, uint64_t n,
    to pure kernels and retains all tensors/immutable metadata across the batch.
    Blocks hold at most 256 units, or exactly 512 as 512x1x1 (Triton's 16 warps
    for long rows) or 32x16x1 (tile kernels read their plane from y). Shared
-   scratch above 1 KiB is at most 36 bytes per unit: up to three float32 and
-   three float64 accumulator components (e.g. float64 Welford at 24 bytes/unit,
-   float64 compensated sum at 16 bytes/unit, or mixed float32+float64 Welford
-   at 36 bytes/unit; max 18 KiB at 512 units, well under 48 KiB default shared
-   memory). */
+   scratch above 1 KiB is at most 56 bytes per unit and 48 KiB total: the
+   worst-case 4-reduction descriptor combines float64 Welford (3 x 8 = 24 B),
+   int64 argmax/argmin (2 x 8 = 16 B), float32 Welford (3 x 4 = 12 B), and
+   int32 reduction (1 x 4 = 4 B) = 56 bytes/unit (28 KiB at 512 units, well
+   under the 48 KiB default static shared-memory ceiling). */
 /* Up to 16 buffers (inputs and outputs together, semantic.rs MAX_BUFFERS)
    plus the metadata buffer. */
 #define STAGE5_POINTERS 17
@@ -115,7 +115,7 @@ int stage5_launch(void *handle, const uint64_t *pointers, size_t count,
         !block[0] || !block[1] || !block[2] ||
         (units > 256 && !(block[0] == 512 && block[1] == 1 && block[2] == 1) &&
          !(block[0] == 32 && block[1] == 16 && block[2] == 1)) ||
-        (shared > 1024 && shared > 36 * units)) {
+        (shared > 1024 && shared > 56 * units) || shared > 49152) {
         snprintf(error, cap, "unsupported launch geometry"); return -1;
     }
     void *args[STAGE5_POINTERS];

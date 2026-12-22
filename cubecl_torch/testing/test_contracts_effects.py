@@ -282,11 +282,13 @@ print(json.dumps(rejected))
 """
     result = run(code, cache_dir)
     # Welford (var) is admitted since OpenSpec welford-reductions, int32
-    # indexing since narrow-integer-storage, and float64 since float64-storage;
-    # they stay here as acceptance counterparts of capabilities still rejected.
+    # indexing since narrow-integer-storage, float64 since float64-storage,
+    # and prod since reduction-combiners-coverage; they stay here as
+    # acceptance counterparts of capabilities still rejected.
     assert result.pop("welford") == "accepted", result
     assert result.pop("index_int32") == "accepted", result
     assert result.pop("float64") == "accepted", result
+    assert result.pop("prod") == "accepted", result
     assert set(result.values()) == {"rejected"}, result
 
 

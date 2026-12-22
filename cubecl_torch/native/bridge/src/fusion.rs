@@ -16,12 +16,13 @@ use cubecl::ir::{
     ElemType, ExpandValue, Scope, UIntKind, VectorSize,
     attributes::BufferIOAttr,
     dialect::{
+        cmp::INotEqualOp,
         general::CastOp,
         math::{IAddOp, IMulOp, SDivOp, SRemOp, UDivOp, URemOp},
         vector::{CompositeConstructOp, CompositeExtractOp},
     },
-    pliron::value::Value as IrValue,
-    types::VectorType,
+    pliron::{r#type::Typed, value::Value as IrValue},
+    types::{VectorType, scalar::BoolType},
 };
 use cubecl::prelude::*;
 use cubecl::std::tensor::{
@@ -585,7 +586,14 @@ impl<E: Numeric> ErasedTensorOperationsExpand<E> for RecordedSourceBacking<E> {
             let mut values = HashMap::new();
             replay::emit(scope, &self.ops, &self.arrays, linear, scalars, &mut values)
                 .expect("recorded read ops replay");
-            values[&self.replay.result_id]
+            let mut v = values[&self.replay.result_id];
+            if v.get_type(scope.ctx()) == BoolType::get(scope.ctx()).to_handle()
+                && elem != ElemType::Bool
+            {
+                let ty = elem.to_type(scope.ctx());
+                v = scope.register_with_result(&CastOp::new(scope.ctx_mut(), ty, v));
+            }
+            v
         });
         ExpandValue::from(gathered)
     }
@@ -608,6 +616,7 @@ pub struct ReplayWriteSpec {
     pub mapping: CoordMapping,
     pub vector_size: usize,
     pub spec: TileSpec,
+    pub bool_output: bool,
 }
 
 /// Launch argument for [`RecordedWriteDestination`].
@@ -633,6 +642,7 @@ pub enum RecordedWriteOperand {
         buffer_slots: Vec<usize>,
         total_buffers: usize,
         mapping: CoordMapping,
+        bool_output: bool,
     },
     Prepared {
         buffers: SequenceArg<RecordedBuffer>,
@@ -684,6 +694,7 @@ impl DestinationLaunch for RecordedWriteDestination {
                 buffer_slots,
                 total_buffers,
                 mapping,
+                bool_output,
             } => {
                 let Unbound {
                     spec,
@@ -709,6 +720,7 @@ impl DestinationLaunch for RecordedWriteDestination {
                     mapping,
                     vector_size,
                     spec,
+                    bool_output,
                 });
                 RecordedWriteArgLaunch::new(buffers, shape, strides, rank, replay)
             }
@@ -783,11 +795,16 @@ impl<E: Numeric> ErasedTensorOperationsExpand<E> for RecordedSinkBacking<E> {
                 .mapping
                 .decode_line_lanes(scope, index, self.replay.vector_size);
         for (lane, (linear, scalars)) in lane_coords.into_iter().enumerate() {
-            let lane_val = if self.replay.vector_size == 1 {
+            let mut lane_val = if self.replay.vector_size == 1 {
                 value
             } else {
                 scope.register_with_result(&CompositeExtractOp::new(scope.ctx_mut(), value, lane))
             };
+            if self.replay.bool_output {
+                let zero = (0u32).into_expand(scope).read_value(scope);
+                lane_val =
+                    scope.register_with_result(&INotEqualOp::new(scope.ctx_mut(), lane_val, zero));
+            }
             let mut values = HashMap::from([(self.replay.input_id.clone(), lane_val)]);
             replay::emit(
                 scope,

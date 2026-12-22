@@ -10,7 +10,7 @@ use crate::fusion::{
     CoordMapping, RecordedBuffer, RecordedReadOperand, RecordedWriteDestination,
     RecordedWriteOperand, ReplayReadSpec, ReplayWriteSpec,
 };
-use cubecl::ir::ElemType;
+use cubecl::ir::{ElemType, UIntKind};
 use cubecl::prelude::*;
 use cubecl::tile::Geometry;
 use cubecl_stage0::replay;
@@ -36,6 +36,11 @@ pub struct FusedBody {
     /// binds it).
     operand: String,
     reduction: String,
+    /// CubeK reduction operation for this fused reduction.
+    operation: ReduceOperation,
+    /// True when the reduction result in the descriptor is `bool` (backed by
+    /// `u32` at the CubeK boundary).
+    bool_output: bool,
     /// Total descriptor buffers declared.
     total_buffers: usize,
     /// Unique descriptor buffer indices referenced by `prologue` (all read-only).
@@ -110,9 +115,28 @@ impl FusedBody {
         let [reduction] = reductions[..] else {
             return Err("fused reduce: exactly one reduction".into());
         };
-        if reduction["reduction_type"] != "sum" {
-            return Err("fused reduce: a sum".into());
-        }
+        let rtype = reduction["reduction_type"]
+            .as_str()
+            .ok_or("fused reduce: reduction_type missing")?;
+        let acc_dtype = reduction["accumulator_dtype"]
+            .as_str()
+            .ok_or("fused reduce: accumulator_dtype missing")?;
+        let operation = match (rtype, acc_dtype) {
+            ("any" | "sum" | "max", "bool") => ReduceOperation::Any,
+            ("prod" | "min", "bool") => ReduceOperation::All,
+            ("xor_sum", "bool") => ReduceOperation::BitXor,
+            ("sum", acc) if acc != "bool" => ReduceOperation::Sum,
+            ("prod", acc) if acc != "bool" => ReduceOperation::Prod,
+            ("max", acc) if acc != "bool" => ReduceOperation::Max,
+            ("min", acc) if acc != "bool" => ReduceOperation::Min,
+            ("xor_sum", "int8" | "int16" | "int32" | "int64" | "uint8") => ReduceOperation::BitXor,
+            _ => {
+                return Err(
+                    format!("fused reduce: unsupported reduction {rtype}/{acc_dtype}").into(),
+                );
+            }
+        };
+        let bool_output = reduction["dtype"].as_str() == Some("bool");
         let id = |op: &Value| op["id"].as_str().map(String::from);
         let by_id: HashMap<String, &Value> =
             ops.iter().filter_map(|op| Some((id(op)?, op))).collect();
@@ -231,6 +255,8 @@ impl FusedBody {
             epilogue: Value::Array(replay::bind_reduction(&epilogue, 0)).to_string(),
             operand: operand.into(),
             reduction: reduction_id,
+            operation,
+            bool_output,
             total_buffers,
             prologue_buffers,
             epilogue_buffers,
@@ -273,6 +299,10 @@ impl FusedBody {
         self.reduce_axis
     }
 
+    pub fn operation(&self) -> ReduceOperation {
+        self.operation
+    }
+
     fn read_mapping(&self) -> CoordMapping {
         CoordMapping {
             shape: self.input_shape.clone(),
@@ -304,7 +334,14 @@ pub fn elements(descriptor: &Value, body: &FusedBody) -> Result<ReduceElements, 
     };
     let operand = find(&body.operand)?;
     let reduction = find(&body.reduction)?;
-    let elem = |v: &Value| replay::elem(v.as_str().ok_or("dtype missing")?);
+    let elem = |v: &Value| -> Result<ElemType, Error> {
+        let name = v.as_str().ok_or("dtype missing")?;
+        if name == "bool" {
+            Ok(ElemType::UInt(UIntKind::U32))
+        } else {
+            replay::elem(name)
+        }
+    };
     Ok(ReduceElements {
         input: elem(&operand["dtype"])?,
         accumulator: elem(&reduction["accumulator_dtype"])?,
@@ -335,7 +372,7 @@ pub fn launch(
         body.input_geometry(),
         body.output_geometry(),
         body.axis(),
-        ReduceOperation::Sum,
+        body.operation,
         elements,
     );
     if let Some(ws) = workspace {
@@ -385,6 +422,7 @@ pub fn launch(
     let operand_id = body.operand;
     let reduction_id = body.reduction;
     let prologue_slots = body.prologue_buffers;
+    let bool_output = body.bool_output;
 
     candidate
         .launch_unbound_to::<RecordedReadOperand, RecordedWriteDestination>(
@@ -408,6 +446,7 @@ pub fn launch(
                 buffer_slots: epilogue_slots,
                 total_buffers,
                 mapping: write_mapping,
+                bool_output,
             },
         )
         .map_err(|e| format!("{e}"))
@@ -529,7 +568,7 @@ pub fn prepare(
         body.input_geometry(),
         body.output_geometry(),
         body.axis(),
-        ReduceOperation::Sum,
+        body.operation,
         elements,
     );
     if let Some(ws) = workspace {
@@ -629,6 +668,7 @@ pub fn prepare(
                     mapping: write_mapping,
                     vector_size: unbound.vector_value_count,
                     spec: unbound.spec,
+                    bool_output: body.bool_output,
                 });
                 let operand = RecordedWriteOperand::Prepared {
                     buffers: epilogue_args,

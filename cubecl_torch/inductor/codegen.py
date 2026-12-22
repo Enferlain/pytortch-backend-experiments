@@ -41,6 +41,7 @@ from cubecl_torch.inductor.admission import (
     VALUES,
     WELFORD,
     fusion_allowed,
+    reduction_supported,
     scalar_input,
 )
 from cubecl_torch.inductor.diagnostics import TraceLog
@@ -735,6 +736,8 @@ class CubeCLKernel(SIMDKernel):
             raise UnsupportedCubeCL(f"{name} over {semantic}: {reason}")
         dtype = get_computation_dtype(semantic)
         args = [self.convert(x, dtype, semantic=semantic) for x in args]
+        if semantic == torch.bool and name in ("add", "mul"):
+            name = "bitwise_or" if name == "add" else "bitwise_and"
         if result != "same":
             return self.emit(name, *args, dtype=result, semantic=result)
         return self.emit(name, *args, dtype=dtype, semantic=semantic)
@@ -1004,30 +1007,39 @@ class CubeCLKernel(SIMDKernel):
                 dtype, src_dtype, reduction_type, values, components=3
             )
             return components
-        if reduction_type not in ("sum", "max", "min") or dtype not in FLOATS:
+        if reduction_type not in (
+            "sum",
+            "prod",
+            "max",
+            "min",
+            "any",
+            "xor_sum",
+        ) or not reduction_supported(dtype, src_dtype, reduction_type):
             raise UnsupportedCubeCL(
-                f"unsupported reduction {reduction_type} over {dtype}: "
-                "sum/max/min of floats, Welford of float32/float64 only"
+                f"unsupported reduction {reduction_type} over {src_dtype} -> {dtype}"
             )
         result, _ = self.emit_reduction(dtype, src_dtype, reduction_type, (value,))
         # A fused consumer sees the compute result, as in Triton; a stored
         # result rounds at its store. Eager's rounding before reuse comes back
         # with Triton's switch, emulate_precision_casts (16-bit formats only;
-        # never downcast float64 to float32).
+        # never downcast float64 to float32 or alter integer/bool results).
         if dtype in (torch.float16, torch.bfloat16) and config.emulate_precision_casts:
             result = self.convert(result, dtype, semantic=dtype)
             result = self.convert(result, torch.float32, semantic=dtype)
         return result
 
     def emit_reduction(self, dtype, src_dtype, reduction_type, values, components=1):
-        """The reduction op over compute-float operands, and its result components.
+        """The reduction op over accumulator-dtype operands, and its result components.
 
         A single-value reduction is its own result; a multi-value one is read
         through ``reduction_component`` ops, one per component.
         """
-        acc_dtype = (
-            torch.float64 if torch.float64 in (dtype, src_dtype) else torch.float32
-        )
+        if dtype in FLOATS or src_dtype in FLOATS:
+            acc_dtype = (
+                torch.float64 if torch.float64 in (dtype, src_dtype) else torch.float32
+            )
+        else:
+            acc_dtype = dtype
         values = [self.convert(v, acc_dtype, semantic=src_dtype) for v in values]
         result = self.emit(
             "reduction",

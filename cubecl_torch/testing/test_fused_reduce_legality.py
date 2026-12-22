@@ -51,7 +51,21 @@ def test_several_reductions_refuse():
 
 def test_non_sum_refuses():
     s = row_sum(kind="max")
-    assert "a max reduction is not covered" in fused_reduce_reason(s, layouts(s))
+    # Contiguous non-float-sum routes to COMPOSED_REDUCE; strided non-float-sum
+    # is admitted on FUSED_REDUCE, while Welford remains refused.
+    assert "routed to composed reduce" in fused_reduce_reason(s, layouts(s))
+    strided = {
+        "x": {
+            "outer": {"dims": [64], "strides": [1]},
+            "reduction": {"dims": [1024], "strides": [64]},
+            "offset": 0,
+        }
+    }
+    assert fused_reduce_reason(s, strided) is None
+    welf = row_sum(kind="welford_reduce")
+    assert "welford_reduce reduction is not covered" in fused_reduce_reason(
+        welf, strided
+    )
 
 
 def test_welford_component_refuses():
@@ -98,7 +112,7 @@ def test_unsupported_accumulator_refuses_and_float64_accepts():
     s = row_sum()
     reduction = next(op for op in s["ops"] if op["op"] == "reduction")
     reduction["accumulator_dtype"] = "float16"
-    assert "accumulated in float32 or float64" in fused_reduce_reason(s, layouts(s))
+    assert "unsupported accumulator dtype float16" in fused_reduce_reason(s, layouts(s))
 
     s64 = row_sum()
     for b in s64["buffers"]:

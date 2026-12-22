@@ -75,5 +75,8 @@ def qualified_for_runtime(semantic, plan):
         return False
     reductions = [op for op in semantic.get("ops", ()) if op.get("op") == "reduction"]
     return bool(reductions) and all(
-        r.get("accumulator_dtype") == "float32" for r in reductions
+        r.get("accumulator_dtype") == "float32"
+        and r.get("reduction_type")
+        in ("sum", "max", "min", "welford_reduce", "welford_combine")
+        for r in reductions
     )

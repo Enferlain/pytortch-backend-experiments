@@ -36,6 +36,7 @@ from cubecl_torch.inductor.legality import (
     LONG_REDUCTION_THRESHOLD,
     candidates,
     exact_reduction,
+    prod_reduction,
     signature,
     welford_only,
     welford_reduction,
@@ -64,6 +65,7 @@ from cubecl_torch.runtime.validation import ALIGN_CLASS, I64_LIMIT
 # admissibility stays a separate, offline policy (reduction_policy, band tests).
 SUM_GUARD_VERSION = "sum-scale-v1"
 FP64_REDUCTION_GUARD_VERSION = "fp64-elementwise-v1"
+FP_PROD_GUARD_VERSION = "fp-prod-elementwise-v1"
 # Scoped elementwise binary64 Welford guard: preserves condition-aware
 # reassociation on ill-conditioned high-offset rows (e.g. offset/std ~ 1e11)
 # while rejecting small-output corruption hidden behind large-magnitude rows.
@@ -409,6 +411,53 @@ def _check_f64_reduction(actual, expected, *, rtol, atol, check_finite_match, la
     return worst_diff, worst_bound
 
 
+def _check_fp_prod_reduction(actual, expected, *, rtol, atol):
+    """Independent per-element runtime comparison for floating-point ``prod``.
+
+    Never inherits FP32 sum's coarse ``2.0 + 0.01 * magnitude`` guard:
+    checks NaN equality, infinity + sign equality, non-NaN sign-bit equality
+    (product sign is order-independent), and elementwise relative tolerance on
+    finite values.
+    """
+    worst_diff = 0.0
+    worst_bound = atol
+    zero = actual.new_zeros(())
+    for a, e in _iter_chunks(actual, expected):
+        a_nan = torch.isnan(a)
+        e_nan = torch.isnan(e)
+        assert torch.equal(a_nan, e_nan), "prod candidate NaN class mismatch"
+        a_inf = torch.isinf(a)
+        e_inf = torch.isinf(e)
+        assert torch.equal(a_inf, e_inf), "prod candidate infinity class mismatch"
+        non_nan = ~e_nan
+        if non_nan.any():
+            assert (
+                not (non_nan & (torch.signbit(a) != torch.signbit(e))).any().item()
+            ), "prod candidate signbit mismatch"
+        finite = torch.isfinite(e)
+        if not finite.any():
+            continue
+        af = torch.where(finite, a, zero).double()
+        ef = torch.where(finite, e, zero).double()
+        diff = (af - ef).abs()
+        bound = atol + rtol * ef.abs()
+        exceeded = finite & (diff > bound)
+        if exceeded.any():
+            ratio = torch.where(exceeded, diff / bound, zero.double())
+            idx = int(ratio.reshape(-1).argmax().item())
+            offending_diff = float(diff.reshape(-1)[idx].item())
+            offending_bound = float(bound.reshape(-1)[idx].item())
+            raise AssertionError(
+                f"prod candidate exceeded the elementwise relative guard: "
+                f"{offending_diff:.3g} > {offending_bound:.3g}"
+            )
+        chunk_max = float(diff.max().item())
+        if chunk_max >= worst_diff:
+            worst_diff = chunk_max
+            worst_bound = float(bound.max().item())
+    return worst_diff, worst_bound
+
+
 def compare(actual, expected, semantic, plan=None):
     assert actual.dtype == expected.dtype and actual.shape == expected.shape
     dtype = actual.dtype
@@ -495,6 +544,21 @@ def compare(actual, expected, semantic, plan=None):
             assert largest <= 0.01 * scale + atol, (
                 "Welford candidate exceeded the corruption guard"
             )
+        return
+    if semantic["schema"] == 3 and prod_reduction(semantic):
+        largest, guard = _check_fp_prod_reduction(
+            actual, expected, rtol=rtol, atol=atol
+        )
+        EVENTS.append(
+            {
+                "event": "reduction_comparison",
+                "policy": NUMERICAL_POLICY,
+                "plan": plan.to_dict() if plan is not None else None,
+                "finite_max_abs_difference": largest,
+                "corruption_guard": FP_PROD_GUARD_VERSION,
+                "sanity_limit": guard,
+            }
+        )
         return
     if plan is not None and qualified_for_runtime(semantic, plan):
         # Offline-qualified reassociation is not vetoed by the old tree's finite
@@ -628,7 +692,15 @@ def exclusion(actual, expected, semantic, error):
         if semantic["schema"] == 3 and not (
             exact_reduction(semantic) or welford_weight_output(semantic)
         ):
-            if actual.dtype == torch.float64:
+            if prod_reduction(semantic):
+                rtol, atol = tolerances(actual.dtype, semantic)
+                worst_diff, worst_bound = _f64_elementwise_worst(
+                    actual, expected, rtol=rtol, atol=atol
+                )
+                record["offending_abs_difference"] = worst_diff if any_finite else None
+                record["guard"] = worst_bound if any_finite else atol
+                record["guard_version"] = FP_PROD_GUARD_VERSION
+            elif actual.dtype == torch.float64:
                 if welford_reduction(semantic):
                     rtol, atol = FP64_WELFORD_RTOL, FP64_WELFORD_ATOL
                 else:

@@ -37,7 +37,38 @@ FP8 = tuple(
 )
 # Inductor upcasts Welford inputs to float32 before reducing.
 WELFORD = ("welford_reduce", "welford_combine")
-REDUCTIONS = ("sum", "max", "min", *WELFORD)
+REDUCTIONS = ("sum", "prod", "max", "min", "any", "xor_sum", *WELFORD)
+
+
+def reduction_supported(dtype, src_dtype, reduction_type, value_dtypes=None):
+    """Whether ``ops.reduction(dtype, src_dtype, reduction_type, value)`` is admitted."""
+    if reduction_type not in REDUCTIONS:
+        return False
+    if reduction_type in WELFORD:
+        if (dtype, src_dtype) not in (
+            (torch.float32, torch.float32),
+            (torch.float64, torch.float64),
+        ):
+            return False
+        return value_dtypes is None or all(t in FLOATS for t in value_dtypes)
+    if reduction_type == "any":
+        if dtype != torch.bool or src_dtype != torch.bool:
+            return False
+        return value_dtypes is None or all(t == torch.bool for t in value_dtypes)
+    if reduction_type == "xor_sum":
+        if dtype not in INTEGERS or src_dtype not in INTEGERS:
+            return False
+        return value_dtypes is None or all(t in INTEGERS for t in value_dtypes)
+    # sum, prod, max, min over floats, integers, or bool.
+    if dtype not in VALUES or src_dtype not in VALUES:
+        return False
+    if dtype in FLOATS:
+        if src_dtype not in FLOATS:
+            return False
+        return value_dtypes is None or all(t in FLOATS for t in value_dtypes)
+    if src_dtype not in INTEGERS:
+        return False
+    return value_dtypes is None or all(t in INTEGERS for t in value_dtypes)
 
 
 def welford_component(node):
@@ -130,10 +161,10 @@ OP_RULES = {
         ARITHMETIC,
     ),
     # Integers wrap modulo 2**width, as eager CUDA and Triton.
-    **dict.fromkeys(
-        ("neg", "add", "sub", "mul"),
-        (NUMBERS, "same", "bool add/sub/mul/neg unsupported"),
-    ),
+    # Inductor's small-reduction unroller also emits add/mul on bool (OR/AND),
+    # which codegen lowers to bitwise_or / bitwise_and.
+    **dict.fromkeys(("add", "mul"), (VALUES, "same", "unsupported add/mul operand")),
+    **dict.fromkeys(("neg", "sub"), (NUMBERS, "same", "bool sub/neg unsupported")),
     # Float abs clears the sign bit; signed integer abs wraps at the minimum.
     "abs": (NUMBERS, "same", "bool abs unsupported"),
     # Explicit rounding, whatever the contraction and division policy: fma
@@ -551,23 +582,10 @@ def body_reasons(n, path):
                 )
                 if op.args[2] not in allowed_targets:
                     return f"dtype for {op.target} unsupported: {op.args[2]}"
-            if op.target == "reduction" and (
-                op.args[1] not in FLOATS
-                or op.args[2] not in FLOATS
-                or op.args[3] not in REDUCTIONS
-                or (
-                    op.args[3] in WELFORD
-                    and (op.args[1], op.args[2])
-                    not in (
-                        (torch.float32, torch.float32),
-                        (torch.float64, torch.float64),
-                    )
-                )
+            if op.target == "reduction" and not reduction_supported(
+                op.args[1], op.args[2], op.args[3]
             ):
-                return (
-                    f"unsupported reduction {op.args[3]} over {op.args[2]}: "
-                    "sum/max/min with floating accumulation, Welford over float32/float64 only"
-                )
+                return f"unsupported reduction {op.args[3]} over {op.args[2]} -> {op.args[1]}"
             if (
                 op.target == "store"
                 and op.args[-1] is not None
@@ -671,7 +689,12 @@ def body_reasons(n, path):
                 values = operation.args[4]
                 if not isinstance(values, tuple):
                     values = (values,)
-                if any(types.get(v) not in FLOATS for v in values):
+                if not reduction_supported(
+                    operation.args[1],
+                    operation.args[2],
+                    operation.args[3],
+                    [types.get(v) for v in values],
+                ):
                     raise UnsupportedCubeCL("unsupported reduction input dtype")
                 types[operation] = operation.args[1]
             elif target == "where":

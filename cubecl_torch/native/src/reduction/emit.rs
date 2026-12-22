@@ -1,7 +1,7 @@
 //! The cooperative reduction emitter: one builder for every reduction
 //! strategy, plus the offline codegen probes selected by `CodegenOptions`.
 use super::analysis::{bind_coordinate, closure, dependencies, operand_ids, validate_description};
-use super::combiner::{AccFloat, Combiner, CombinerKind, broadcast, compensated_add};
+use super::combiner::{AccType, Combiner, CombinerKind, broadcast, compensated_add};
 use super::vector::{reduction_coefficient, reduction_vector_values, validate_line};
 use crate::ir::{branch, constant, elem, pointer, vector_pointer, vector_type};
 use crate::semantic::{emit, index};
@@ -48,13 +48,24 @@ fn store_all(s: &Scope, locals: &[IrValue], values: &[IrValue]) {
 }
 
 /// The per-element pass of a vector plan stores vectors when each of its
-/// stores is a float store along the row; otherwise it runs scalar (a mask or
-/// a permuted output), as Python legality's `vector_element_stores`.
+/// stores is a vector-eligible dtype along the row; otherwise it runs scalar
+/// (a mask, bool, or a permuted output), as Python legality's
+/// `vector_element_stores`.
 fn vector_stores(body: &[Value], slot: usize) -> bool {
     body.iter().filter(|op| op["op"] == "store").all(|op| {
         matches!(
             op["dtype"].as_str(),
-            Some("float32" | "float64" | "float16" | "bfloat16")
+            Some(
+                "float32"
+                    | "float64"
+                    | "float16"
+                    | "bfloat16"
+                    | "int8"
+                    | "int16"
+                    | "int32"
+                    | "int64"
+                    | "uint8"
+            )
         ) && reduction_coefficient(&op["index"], Some(slot)) == Some(1)
     })
 }
@@ -173,9 +184,35 @@ pub(crate) struct CodegenOptions {
     pub final_load_batch: bool,
 }
 
+/// Per-accumulator-dtype shared scratch arities (0 when unused, keeping
+/// single-type kernels free of extra shared arrays).
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct SharedArities([usize; 8]);
+
+impl SharedArities {
+    pub(crate) fn record(&mut self, combiner: Combiner) {
+        let slot = &mut self.0[combiner.acc.index()];
+        *slot = (*slot).max(combiner.arity());
+    }
+
+    pub(crate) fn get(&self, acc: AccType) -> usize {
+        self.0[acc.index()]
+    }
+
+    /// Total dynamic shared memory bytes for `shared_size` elements per scratch
+    /// array (already accounting for `compensated` doubling `shared_size`).
+    #[cfg(test)]
+    pub(crate) fn total_bytes(&self, shared_size: usize) -> usize {
+        AccType::ALL
+            .iter()
+            .map(|&acc| self.get(acc) * acc.bytes() * shared_size)
+            .sum()
+    }
+}
+
 /// The plan's legality for this emitter, checked before any IR is built.
-/// Returns `(shared_arity_f32, shared_arity_f64)` (0 when no reduction uses
-/// that accumulator precision, keeping float32-only kernels bit-identical).
+/// Returns per-accumulator-dtype shared arities (0 when unused, keeping
+/// float32-only and float32+float64 kernels bit-identical).
 fn check_plan(
     d: &Value,
     workgroup: [u32; 3],
@@ -184,7 +221,7 @@ fn check_plan(
     private_accumulators: usize,
     private_merge: &str,
     codegen: CodegenOptions,
-) -> Result<(usize, usize), Error> {
+) -> Result<SharedArities, Error> {
     let CodegenOptions {
         uniform_loop,
         owner_result,
@@ -238,8 +275,7 @@ fn check_plan(
     }
     validate_description(d)?;
     let ops = d["ops"].as_array().unwrap();
-    let mut shared_arity_f32 = 0usize;
-    let mut shared_arity_f64 = 0usize;
+    let mut shared_arities = SharedArities::default();
     for op in ops.iter().filter(|op| op["op"] == "reduction") {
         let combiner = Combiner::from_descriptor(op)?;
         if !combiner.supports(strategy, final_plane) {
@@ -255,10 +291,7 @@ fn check_plan(
             )
             .into());
         }
-        match combiner.acc {
-            AccFloat::F32 => shared_arity_f32 = shared_arity_f32.max(combiner.arity()),
-            AccFloat::F64 => shared_arity_f64 = shared_arity_f64.max(combiner.arity()),
-        }
+        shared_arities.record(combiner);
     }
     if owner_result
         && (ops.iter().filter(|op| op["op"] == "reduction").count() != 1
@@ -286,7 +319,7 @@ fn check_plan(
             );
         }
     }
-    Ok((shared_arity_f32, shared_arity_f64))
+    Ok(shared_arities)
 }
 
 /// The qualified reference512 path translates CubeK's uniform chunk loop.
@@ -301,7 +334,7 @@ pub(crate) fn build_physical_codegen(
     private_merge: &str,
     codegen: CodegenOptions,
 ) -> Result<cubecl_runtime::kernel::KernelDefinition, Error> {
-    let (shared_arity_f32, shared_arity_f64) = check_plan(
+    let shared_arities = check_plan(
         d,
         workgroup,
         strategy,
@@ -328,8 +361,8 @@ pub(crate) fn build_physical_codegen(
         .map(|v| b.buffer(elem(v["dtype"].as_str().unwrap()).unwrap().to_type(b.ctx())))
         .collect();
     let ity = elem("int64")?.to_type(b.ctx());
-    let f32_ty = elem("float32")?.to_type(b.ctx());
-    let f64_ty = elem("float64")?.to_type(b.ctx());
+    let acc_types: [TypeHandle; 8] =
+        AccType::ALL.map(|acc| elem(acc.name()).unwrap().to_type(b.ctx()));
     let scalars: Vec<_> = (0..=defs.len())
         .map(|_| {
             let id = b.scalar(elem("int64").unwrap());
@@ -387,23 +420,27 @@ pub(crate) fn build_physical_codegen(
     } else {
         workgroup[0] * workgroup[1] * if compensated { 2 } else { 1 }
     };
-    // One scratch array per accumulator component per present accumulator precision.
-    // Keeping separate f32/f64 pools ensures float32-only kernels emit zero extra
-    // shared arrays (bit-identical IR) while mixed f32+f64 kernels work natively.
-    let shared_f32: Vec<_> = if planes {
-        Vec::new()
-    } else {
-        (0..shared_arity_f32)
-            .map(|_| b.create_shared(ArrayType::get(b.ctx(), f32_ty, shared_size as usize), None))
-            .collect()
-    };
-    let shared_f64: Vec<_> = if planes {
-        Vec::new()
-    } else {
-        (0..shared_arity_f64)
-            .map(|_| b.create_shared(ArrayType::get(b.ctx(), f64_ty, shared_size as usize), None))
-            .collect()
-    };
+    // One scratch array per accumulator component per present accumulator type.
+    // Allocating in `AccType::ALL` order (`F32`, `F64`, then descending
+    // alignment `I64`, `I32`, `I16`, `I8`, `U8`, `Bool`) keeps existing
+    // float32/float64 kernels bit-identical and avoids inter-array padding.
+    let shared_pools: [Vec<IrValue>; 8] = AccType::ALL.map(|acc| {
+        if planes {
+            Vec::new()
+        } else {
+            // CubeCL's shared-memory allocator requires a sized element type
+            // (`BoolType` has no fixed byte size in IR), so `Bool` scratch uses
+            // `uint8` storage with `bool <-> uint8` casts at shared load/store.
+            let ty = if acc == AccType::Bool {
+                acc_types[AccType::U8.index()]
+            } else {
+                acc_types[acc.index()]
+            };
+            (0..shared_arities.get(acc))
+                .map(|_| b.create_shared(ArrayType::get(b.ctx(), ty, shared_size as usize), None))
+                .collect()
+        }
+    });
     let valid = b.register_with_result(&SLessThanOp::new(b.ctx_mut(), outer, outer_extent));
     // CubePosX and runtime extents are workgroup-uniform; no unit predicate
     // encloses a barrier. Reduction loops and masked bodies contain no barriers.
@@ -454,10 +491,8 @@ pub(crate) fn build_physical_codegen(
         slot: defs.len(),
         arrays,
         scalars,
-        shared_f32,
-        shared_f64,
-        f32_ty,
-        f64_ty,
+        shared_pools,
+        acc_types,
         ity,
         unit,
         lane_outer,
@@ -552,11 +587,9 @@ struct Kernel<'a> {
     arrays: Vec<IrValue>,
     /// Slot 0 (launch units), then the runtime symbols.
     scalars: Vec<IrValue>,
-    /// Scratch arrays per accumulator component, partitioned by precision.
-    shared_f32: Vec<IrValue>,
-    shared_f64: Vec<IrValue>,
-    f32_ty: TypeHandle,
-    f64_ty: TypeHandle,
+    /// Scratch arrays per accumulator component, partitioned by accumulator type.
+    shared_pools: [Vec<IrValue>; 8],
+    acc_types: [TypeHandle; 8],
     ity: TypeHandle,
     unit: IrValue,
     lane_outer: IrValue,
@@ -568,17 +601,37 @@ struct Kernel<'a> {
 }
 
 impl Kernel<'_> {
-    fn acc_ty(&self, acc: AccFloat) -> TypeHandle {
-        match acc {
-            AccFloat::F32 => self.f32_ty,
-            AccFloat::F64 => self.f64_ty,
-        }
+    fn acc_ty(&self, acc: AccType) -> TypeHandle {
+        self.acc_types[acc.index()]
     }
 
-    fn shared_for(&self, acc: AccFloat) -> &[IrValue] {
-        match acc {
-            AccFloat::F32 => &self.shared_f32,
-            AccFloat::F64 => &self.shared_f64,
+    fn shared_for(&self, acc: AccType) -> &[IrValue] {
+        &self.shared_pools[acc.index()]
+    }
+
+    fn shared_store(&self, s: &Scope, acc: AccType, ptr: IrValue, value: IrValue) {
+        let value = if acc == AccType::Bool {
+            s.register_with_result(&CastOp::new(
+                s.ctx_mut(),
+                self.acc_types[AccType::U8.index()],
+                value,
+            ))
+        } else {
+            value
+        };
+        s.register(&StoreOp::new(s.ctx_mut(), ptr, value));
+    }
+
+    fn shared_load(&self, s: &Scope, acc: AccType, ptr: IrValue) -> IrValue {
+        let value = s.register_with_result(&LoadOp::new(s.ctx_mut(), ptr));
+        if acc == AccType::Bool {
+            s.register_with_result(&CastOp::new(
+                s.ctx_mut(),
+                self.acc_types[AccType::Bool.index()],
+                value,
+            ))
+        } else {
+            value
         }
     }
     /// The emitter's scalars: the runtime symbols, then the reduction coordinate.
@@ -1188,11 +1241,7 @@ impl Kernel<'_> {
         let leader = s.register_with_result(&IEqualOp::new(s.ctx_mut(), plane_lane, zero));
         branch(s, leader, |c| {
             for (array, value) in shared.iter().zip(&plane_value) {
-                c.register(&StoreOp::new(
-                    c.ctx_mut(),
-                    pointer(c, *array, plane_id),
-                    *value,
-                ));
+                self.shared_store(c, combiner.acc, pointer(c, *array, plane_id), *value);
             }
             Ok(())
         })?;
@@ -1205,10 +1254,7 @@ impl Kernel<'_> {
             let live = c.register_with_result(&SLessThanOp::new(c.ctx_mut(), plane_lane, count));
             branch(c, live, |a| {
                 for (array, l) in shared.iter().zip(&local) {
-                    let value = a.register_with_result(&LoadOp::new(
-                        a.ctx_mut(),
-                        pointer(a, *array, plane_lane),
-                    ));
+                    let value = self.shared_load(a, combiner.acc, pointer(a, *array, plane_lane));
                     a.register(&StoreOp::new(a.ctx_mut(), *l, value));
                 }
                 Ok(())
@@ -1228,7 +1274,7 @@ impl Kernel<'_> {
             } else {
                 branch(c, leader, |a| {
                     for (array, value) in shared.iter().zip(&final_value) {
-                        a.register(&StoreOp::new(a.ctx_mut(), pointer(a, *array, zero), *value));
+                        self.shared_store(a, combiner.acc, pointer(a, *array, zero), *value);
                     }
                     Ok(())
                 })?;
@@ -1242,9 +1288,7 @@ impl Kernel<'_> {
             shared
                 .iter()
                 .take(combiner.arity())
-                .map(|array| {
-                    s.register_with_result(&LoadOp::new(s.ctx_mut(), pointer(s, *array, zero)))
-                })
+                .map(|array| self.shared_load(s, combiner.acc, pointer(s, *array, zero)))
                 .collect()
         })
     }
@@ -1269,7 +1313,7 @@ impl Kernel<'_> {
         let shared = self.shared_for(combiner.acc);
         for (array, value) in shared.iter().zip(&partial) {
             let target = pointer(s, *array, self.shared_index(s, unit));
-            s.register(&StoreOp::new(s.ctx_mut(), target, *value));
+            self.shared_store(s, combiner.acc, target, *value);
         }
         // Compensation is sum-only: its residuals share component 0's
         // array, offset by the cooperation width.
@@ -1299,11 +1343,11 @@ impl Kernel<'_> {
                 }
                 let lhs: Vec<_> = lhs_ptr
                     .iter()
-                    .map(|p| child.register_with_result(&LoadOp::new(child.ctx_mut(), *p)))
+                    .map(|p| self.shared_load(child, combiner.acc, *p))
                     .collect();
                 let rhs: Vec<_> = rhs_ptr
                     .iter()
-                    .map(|p| child.register_with_result(&LoadOp::new(child.ctx_mut(), *p)))
+                    .map(|p| self.shared_load(child, combiner.acc, *p))
                     .collect();
                 let new = if compensated {
                     let lhs_low_ptr = correction_ptr(child, unit);
@@ -1322,7 +1366,7 @@ impl Kernel<'_> {
                     combiner.combine(child, &lhs, &rhs)
                 };
                 for (p, v) in lhs_ptr.iter().zip(&new) {
-                    child.register(&StoreOp::new(child.ctx_mut(), *p, *v));
+                    self.shared_store(child, combiner.acc, *p, *v);
                 }
                 Ok(())
             })?;
@@ -1332,7 +1376,7 @@ impl Kernel<'_> {
             .iter()
             .map(|array| {
                 let root = pointer(s, *array, lane_outer);
-                s.register_with_result(&LoadOp::new(s.ctx_mut(), root))
+                self.shared_load(s, combiner.acc, root)
             })
             .collect();
         Ok(if compensated {
@@ -1704,5 +1748,138 @@ mod tests {
         });
         build_physical(&mixed, [256, 1, 1], "shared_tree", 1, 1, "halving").unwrap();
         build_physical(&mixed, [256, 1, 1], "plane_shared", 1, 1, "halving").unwrap();
+    }
+
+    #[test]
+    fn integer_bool_prod_any_xor_build_and_compile_to_cuda_and_check_shared_accounting() {
+        use cubecl_cpp::{
+            shared::{CompilationOptions, CppCompiler},
+            target::Cuda,
+        };
+        use cubecl_runtime::compiler::Compiler;
+
+        let make = |rtype: &str, ty: &str| {
+            json!({
+                "schema": 3, "index_dtype": "int64",
+                "entrypoint": format!("cubecl5_{rtype}_{ty}_test"),
+                "buffers": [
+                    {"access": "read", "dtype": ty, "offset": {"op": "constant", "value": 0},
+                     "size": [{"op": "scalar", "slot": 0}, {"op": "scalar", "slot": 1}],
+                     "stride": [{"op": "scalar", "slot": 1}, {"op": "constant", "value": 1}]},
+                    {"access": "write", "dtype": ty, "offset": {"op": "constant", "value": 0},
+                     "size": [{"op": "scalar", "slot": 0}], "stride": [{"op": "constant", "value": 1}]}
+                ],
+                "numel": {"op": "scalar", "slot": 0},
+                "outer": {"op": "scalar", "slot": 0},
+                "reduction_extent": {"op": "scalar", "slot": 1},
+                "scalars": [
+                    {"dtype": "int64", "id": 0, "positive": true},
+                    {"dtype": "int64", "id": 1, "positive": true}
+                ],
+                "ops": [
+                    {"op": "load", "id": "x", "args": [], "buffer": 0, "dtype": ty,
+                     "semantic_dtype": ty,
+                     "index": {"op": "add", "args": [{"op": "mul", "args": [{"op": "linear"}, {"op": "scalar", "slot": 1}]}, {"op": "reduction"}]}},
+                    {"op": "reduction", "id": "r", "args": ["x"], "dtype": ty,
+                     "semantic_dtype": ty, "source_dtype": ty,
+                     "accumulator_dtype": ty, "reduction_type": rtype},
+                    {"op": "store", "args": ["r"], "buffer": 1, "dtype": ty,
+                     "semantic_dtype": ty, "index": {"op": "linear"},
+                     "iteration_scope": "outer"}
+                ]
+            })
+        };
+
+        let mut compiler = CppCompiler::<Cuda>::default();
+        let opts = CompilationOptions::default();
+
+        for (rtype, ty) in [
+            ("sum", "int8"),
+            ("sum", "int16"),
+            ("sum", "int32"),
+            ("sum", "int64"),
+            ("sum", "uint8"),
+            ("sum", "bool"),
+            ("prod", "float32"),
+            ("prod", "float64"),
+            ("prod", "int8"),
+            ("prod", "int32"),
+            ("prod", "int64"),
+            ("prod", "uint8"),
+            ("prod", "bool"),
+            ("max", "int8"),
+            ("max", "int64"),
+            ("max", "uint8"),
+            ("max", "bool"),
+            ("min", "int16"),
+            ("min", "int32"),
+            ("min", "uint8"),
+            ("min", "bool"),
+            ("any", "bool"),
+            ("xor_sum", "int8"),
+            ("xor_sum", "int32"),
+            ("xor_sum", "int64"),
+            ("xor_sum", "uint8"),
+            ("xor_sum", "bool"),
+        ] {
+            let d = make(rtype, ty);
+            for (wg, strat) in [
+                ([256, 1, 1], "shared_tree"),
+                ([256, 1, 1], "plane_shared"),
+                ([32, 4, 1], "independent_planes"),
+                ([32, 4, 1], "coalesced_columns"),
+            ] {
+                let def = build_physical(&d, wg, strat, 1, 1, "halving")
+                    .unwrap_or_else(|e| panic!("build {rtype}/{ty} {strat}: {e}"));
+                let compiled = compiler
+                    .compile(def, &opts)
+                    .unwrap_or_else(|e| panic!("compile {rtype}/{ty} {strat}: {e}"));
+                // Signed integer sum/prod must never emit UB-prone signed add/mul
+                // directly on the signed accumulator type without unsigned wrap.
+                if matches!(rtype, "sum" | "prod")
+                    && matches!(ty, "int8" | "int16" | "int32" | "int64")
+                {
+                    assert!(
+                        compiled.source.contains("uint"),
+                        "expected unsigned wrapping reinterpretation in {rtype}/{ty} {strat}:\n{}",
+                        compiled.source
+                    );
+                }
+                if strat == "independent_planes" {
+                    assert_eq!(compiled.shared_memory_size, 0);
+                }
+            }
+            // Float-sum-only compensated plan must reject integer/bool sum and all non-sum combiners.
+            assert!(
+                build_physical(&d, [256, 1, 1], "shared_tree_compensated", 1, 1, "halving")
+                    .is_err(),
+                "shared_tree_compensated must reject {rtype}/{ty}"
+            );
+        }
+
+        // Verify shared-memory byte accounting against launcher.c's 56 B/unit guard.
+        let mut worst_case = SharedArities::default();
+        worst_case.record(Combiner {
+            kind: CombinerKind::WelfordReduce,
+            acc: AccType::F64,
+        });
+        worst_case.record(Combiner {
+            kind: CombinerKind::WelfordReduce,
+            acc: AccType::F32,
+        });
+        worst_case.record(Combiner {
+            kind: CombinerKind::Sum,
+            acc: AccType::I64,
+        });
+        worst_case.record(Combiner {
+            kind: CombinerKind::Sum,
+            acc: AccType::I32,
+        });
+        // 3*8 (f64) + 3*4 (f32) + 1*8 (i64) + 1*4 (i32) = 48 B/unit (plus 1 more i64 slot for
+        // argmax(i64) in Checkpoint 3 -> 56 B/unit <= launcher.c 56 * units, 28672 <= 49152).
+        assert_eq!(worst_case.total_bytes(1), 48);
+        assert_eq!(worst_case.total_bytes(512), 48 * 512);
+        assert!(worst_case.total_bytes(512) + 8 * 512 <= 56 * 512);
+        assert!(worst_case.total_bytes(512) + 8 * 512 <= 49152);
     }
 }

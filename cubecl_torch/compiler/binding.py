@@ -13,6 +13,23 @@ from cubecl_torch.runtime.artifact import Guard, LaunchShape, ScalarParam, Tenso
 REDUCTION_EXTENT = (
     "unsupported physical reduction extent (outer grid or reduction > 1048576)"
 )
+EMPTY_REDUCTION_EXTENT = (
+    "unsupported empty reduction (reduction_extent == 0) for non-identity reduction"
+)
+NON_EMPTY_REDUCTION_TYPES = frozenset(
+    {
+        "max",
+        "min",
+        "welford_reduce",
+        "welford_combine",
+        "argmax",
+        "argmin",
+        "argmax_value",
+        "argmin_value",
+        "argmax_with_value",
+        "argmin_with_value",
+    }
+)
 REDUCTION_DOMAIN = "reduction output logical domain mismatch"
 POINTWISE_EXTENT = "pointwise output extent mismatch"
 RNG_EXTENT = "unsupported RNG physical extent: signed-i32 logical counter domain"
@@ -53,7 +70,18 @@ def _buffer_alignments(semantic, plan):
             if op["op"] == "store" and op.get("iteration_scope") != "outer"
         ]
         vec_stores = all(
-            op["dtype"] in ("float32", "float64", "float16", "bfloat16")
+            op["dtype"]
+            in (
+                "float32",
+                "float64",
+                "float16",
+                "bfloat16",
+                "int8",
+                "int16",
+                "int32",
+                "int64",
+                "uint8",
+            )
             and validation.reduction_coefficient(op["index"]) == 1
             for op in per_elem_stores
         )
@@ -96,6 +124,12 @@ def bind(semantic, plan, manifest):
             Guard("range", (outer,), REDUCTION_EXTENT, 0, 2147483647),
             Guard("range", (extent,), REDUCTION_EXTENT, 0, 1048576),
         ]
+        if any(
+            op.get("op") == "reduction"
+            and op.get("reduction_type") in NON_EMPTY_REDUCTION_TYPES
+            for op in semantic["ops"]
+        ):
+            guards.append(Guard("range", (extent,), EMPTY_REDUCTION_EXTENT, 1, None))
         # One guard per output, by the domain its one store covers: per row
         # (outer) or per element (reduction). The last output's guard keeps
         # the form single-output artifacts have always had.

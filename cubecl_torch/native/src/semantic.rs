@@ -504,7 +504,7 @@ fn wrapping_type(ty: &str) -> Option<ElemType> {
 }
 /// `op(a, b)` for integers of `ty`, computed in its wrapping type when it has
 /// one. The reinterpretations are free on the GPU.
-fn wrapping(
+pub(crate) fn wrapping(
     s: &Scope,
     ty: &str,
     a: IrValue,

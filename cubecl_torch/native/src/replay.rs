@@ -15,6 +15,8 @@ use crate::semantic;
 use cubecl_core::ir::{
     Scope,
     dialect::{
+        cmp::INotEqualOp,
+        general::CastOp,
         math::IAddOp,
         memory::{LoadOp, StoreOp},
         vector::{CompositeConstructOp, CompositeExtractOp},
@@ -172,6 +174,8 @@ pub fn emit_vector_line(
         let per = buf_vec_widths.get(buf).copied().unwrap_or(1);
         if coeff == Some(1) && per > 1 && lanes.is_multiple_of(per) {
             let base_idx = semantic::index(scope, &op["index"], linear, &base_with_r)?;
+            let is_bool = dtype == "bool";
+            let vec_dtype = if is_bool { "uint8" } else { dtype };
             let mut lane_vals = Vec::with_capacity(lanes);
             for chunk in 0..(lanes / per) {
                 let coord = if chunk == 0 {
@@ -180,7 +184,8 @@ pub fn emit_vector_line(
                     let off = crate::ir::constant(scope, &json!(chunk * per), "int64")?;
                     scope.register_with_result(&IAddOp::new(scope.ctx_mut(), base_idx, off))
                 };
-                let ptr = vector_pointer(scope, pointer(scope, arrays[buf], coord), dtype, per)?;
+                let ptr =
+                    vector_pointer(scope, pointer(scope, arrays[buf], coord), vec_dtype, per)?;
                 let load = LoadOp::new(scope.ctx_mut(), ptr);
                 if op["streaming"] == true {
                     load.set_streaming(scope.ctx());
@@ -189,11 +194,16 @@ pub fn emit_vector_line(
                 }
                 let vec_val = scope.register_with_result(&load);
                 for k in 0..per {
-                    lane_vals.push(scope.register_with_result(&CompositeExtractOp::new(
+                    let mut v = scope.register_with_result(&CompositeExtractOp::new(
                         scope.ctx_mut(),
                         vec_val,
                         k,
-                    )));
+                    ));
+                    if is_bool {
+                        let zero = crate::ir::constant(scope, &json!(0), "uint8")?;
+                        v = scope.register_with_result(&INotEqualOp::new(scope.ctx_mut(), v, zero));
+                    }
+                    lane_vals.push(v);
                 }
             }
             preloaded.insert(id, lane_vals);
@@ -289,6 +299,9 @@ pub fn emit_vector_line(
         let buf = op["buffer"].as_u64().ok_or("store buffer")? as usize;
         let dtype = op["dtype"].as_str().ok_or("store dtype")?;
         let base_idx = semantic::index(scope, &op["index"], linear, &base_with_r)?;
+        let is_bool = dtype == "bool";
+        let vec_dtype = if is_bool { "uint8" } else { dtype };
+        let u8_ty = is_bool.then(|| crate::ir::elem("uint8").unwrap().to_type(scope.ctx()));
         for chunk in 0..(lanes / per) {
             let coord = if chunk == 0 {
                 base_idx
@@ -296,11 +309,19 @@ pub fn emit_vector_line(
                 let off = crate::ir::constant(scope, &json!(chunk * per), "int64")?;
                 scope.register_with_result(&IAddOp::new(scope.ctx_mut(), base_idx, off))
             };
-            let ptr = vector_pointer(scope, pointer(scope, arrays[buf], coord), dtype, per)?;
+            let ptr = vector_pointer(scope, pointer(scope, arrays[buf], coord), vec_dtype, per)?;
+            let chunk_vals: Vec<IrValue> = if let Some(u8_ty) = u8_ty {
+                store_lanes[spos][chunk * per..(chunk + 1) * per]
+                    .iter()
+                    .map(|&v| scope.register_with_result(&CastOp::new(scope.ctx_mut(), u8_ty, v)))
+                    .collect()
+            } else {
+                store_lanes[spos][chunk * per..(chunk + 1) * per].to_vec()
+            };
             let vec_val = scope.register_with_result(&CompositeConstructOp::new(
                 scope.ctx_mut(),
-                vector_type(scope, dtype, per)?,
-                store_lanes[spos][chunk * per..(chunk + 1) * per].to_vec(),
+                vector_type(scope, vec_dtype, per)?,
+                chunk_vals,
             ));
             scope.register(&StoreOp::new(scope.ctx_mut(), ptr, vec_val));
         }

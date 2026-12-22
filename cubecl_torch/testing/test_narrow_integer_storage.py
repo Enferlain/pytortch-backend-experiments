@@ -2685,7 +2685,7 @@ def test_integer_reduction_forced_execution_paths(tmp_path):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_out_of_scope_integer_reductions_and_indirect_reductions_refused(tmp_path):
-    """Group 3.3(c): Integer reduction combiners (4x9.18) and indirect reductions (4z8.25) stay refused."""
+    """Group 3.3(c): Integer reduction combiners (4x9.18) now execute bit-exactly; indirect reductions (4z8.25) stay refused."""
     code = """
 from cubecl_torch.inductor import kernels
 
@@ -2694,17 +2694,24 @@ x_f32 = torch.randn(rows, cols, device="cuda", dtype=torch.float32)
 idx_i32 = torch.arange(rows, device="cuda", dtype=torch.int32)
 idx_i64 = torch.arange(rows, device="cuda", dtype=torch.int64)
 
-cases = {
+admitted = {
     "int32_sum": (lambda t: t.sum(-1), (torch.arange(rows * cols, device="cuda", dtype=torch.int32).view(rows, cols),)),
     "int8_sum": (lambda t: t.sum(-1), (torch.arange(rows * cols, device="cuda", dtype=torch.int64).to(torch.int8).view(rows, cols),)),
     "uint8_sum": (lambda t: t.sum(-1), (torch.arange(rows * cols, device="cuda", dtype=torch.int64).to(torch.uint8).view(rows, cols),)),
     "int64_sum": (lambda t: t.sum(-1), (torch.arange(rows * cols, device="cuda", dtype=torch.int64).view(rows, cols),)),
     "int32_amax": (lambda t: t.amax(-1), (torch.arange(rows * cols, device="cuda", dtype=torch.int32).view(rows, cols),)),
+}
+refused = {
     "indirect_reduce_i32": (lambda x, i: x[i].sum(-1), (x_f32, idx_i32)),
     "indirect_reduce_i64": (lambda x, i: x[i].sum(-1), (x_f32, idx_i64)),
 }
 out = {}
-for name, (fn, args) in cases.items():
+for name, (fn, args) in admitted.items():
+    torch._dynamo.reset()
+    got = torch.compile(fn, backend=ci.compile_backend)(*args)
+    ref = fn(*args)
+    out[name] = ["ok" if torch.equal(got, ref) else f"mismatch", True]
+for name, (fn, args) in refused.items():
     torch._dynamo.reset()
     before = kernels.COMPILER_INVOCATIONS
     try:
@@ -2716,9 +2723,7 @@ print(json.dumps(out))
 """
     result = run_python(code, tmp_path)
     for name in ("int32_sum", "int8_sum", "uint8_sum", "int64_sum", "int32_amax"):
-        msg, no_compile = result[name]
-        assert no_compile, (name, msg)
-        assert "unsupported reduction" in msg.lower(), (name, msg)
+        assert result[name] == ["ok", True], (name, result[name])
     for name in ("indirect_reduce_i32", "indirect_reduce_i64"):
         msg, no_compile = result[name]
         assert no_compile, (name, msg)

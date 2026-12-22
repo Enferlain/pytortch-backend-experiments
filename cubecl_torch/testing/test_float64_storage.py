@@ -1267,9 +1267,18 @@ def test_float64_reduction_domain_isolation_and_tuning_compare(tmp_path):
         )
         is None
     )
+    # FUSED_REDUCE now qualifies single-reduction scalar combiners (for strided
+    # column reductions where COMPOSED_REDUCE cannot run), while still rejecting
+    # multi-reduction/Welford kernels.
     assert (
         legality.cubek_qualification_reason(
             PhysicalCandidate(FUSED_REDUCE), sem_max64, (4, 64)
+        )
+        is None
+    )
+    assert (
+        legality.cubek_qualification_reason(
+            PhysicalCandidate(FUSED_REDUCE), sem_mixed, (4, 64)
         )
         is not None
     )

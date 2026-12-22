@@ -472,13 +472,13 @@ def test_composed_named_rejections():
     # qualified after Section 4, while reduction types outside frontend and
     # shared schema-3 descriptor validation (prod/mean/argmin) are refused
     # with a named reason.
-    for scalar_rt in ("max", "min"):
+    for scalar_rt in ("max", "min", "prod"):
         rt_d = copy.deepcopy(desc)
         rt_d["ops"][1]["reduction_type"] = scalar_rt
         assert composed_reduce_reason(rt_d, layouts) is None
         assert cubek_qualification_reason(plan, rt_d, ()) is None
 
-    for unsupported_rt in ("prod", "mean", "argmax", "argmin"):
+    for unsupported_rt in ("mean", "argmax", "argmin"):
         bad_red = copy.deepcopy(desc)
         bad_red["ops"][1]["reduction_type"] = unsupported_rt
         assert f"{unsupported_rt} reduction" in composed_reduce_reason(bad_red, layouts)
@@ -533,7 +533,9 @@ def test_composed_named_rejections():
     welf_int = copy.deepcopy(welf_op)
     welf_int["ops"][1]["dtype"] = "int32"
     welf_int["ops"][1]["accumulator_dtype"] = "int32"
-    assert "unsupported reduction dtype" in composed_reduce_reason(welf_int, layouts)
+    assert "requires float32/float64 accumulator" in composed_reduce_reason(
+        welf_int, layouts
+    )
 
     # Masked / indirect / RNG / mutation
     for op_name in ("masked", "indirect", "rand", "load_seed", "atomic_add"):

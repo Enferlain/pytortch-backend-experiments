@@ -378,7 +378,7 @@ def test_out_of_scope_integer_work_is_rejected_by_name(tmp_path):
 from cubecl_torch.inductor import kernels
 x = torch.randn(64, 33, device="cuda")
 cases = {
-    "integer sum": (lambda x: x.to(torch.int64).sum(-1), (x,)),
+    "multi-dim integer sum": (lambda t: t.sum((0, 2)), (torch.arange(64, device="cuda", dtype=torch.int64).view(4, 4, 4),)),
     "uint16 storage": (lambda i: i + 1, (torch.arange(10, device="cuda").to(torch.uint16),)),
 }
 out = {}
@@ -396,7 +396,9 @@ print(json.dumps(out))
     result = run_python(code, tmp_path)
     reasons = {name: row[0] for name, row in result.items()}
     assert all(row[1:] == [True] for row in result.values()), result
-    assert "unsupported reduction sum over torch.int64" in reasons["integer sum"]
+    assert (
+        "one logical reduction dimension required" in reasons["multi-dim integer sum"]
+    )
     assert "storage dtype torch.uint16 unsupported" in reasons["uint16 storage"]
     # Op-level bool add (never emitted by Inductor) is refused by the
     # validator: semantic.rs integer_ops_require_one_operand_dtype.
@@ -407,6 +409,6 @@ print(json.dumps(out))
         for name, text in reasons.items()
     }
     assert {name: families.family(text)[0] for name, text in reason_text.items()} == {
-        "integer sum": "reduce",
+        "multi-dim integer sum": "index",
         "uint16 storage": "dtypes",
     }

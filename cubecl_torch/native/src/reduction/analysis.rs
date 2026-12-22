@@ -1,6 +1,6 @@
 //! Schema 3 validation and dataflow: binding the reduction coordinate,
 //! dependency closures and coordinate/effect queries.
-use super::combiner::Combiner;
+use super::combiner::{Combiner, CombinerKind};
 use crate::semantic::{MAX_RANK, check_buffers, check_index, validate_ops};
 use cubecl_core::ir::pliron::value::Value as IrValue;
 use serde_json::{Value, json};
@@ -229,19 +229,52 @@ pub(crate) fn validate_description(d: &Value) -> Result<(), Error> {
                 combiner,
             );
             let acc = combiner.acc.name();
-            if op["dtype"] != acc
-                || !matches!(
-                    op["source_dtype"].as_str(),
-                    Some("float32" | "float64" | "float16" | "bfloat16")
+            let valid_storage = |name: Option<&str>| {
+                matches!(
+                    name,
+                    Some(
+                        "float32"
+                            | "float64"
+                            | "float16"
+                            | "bfloat16"
+                            | "bool"
+                            | "int8"
+                            | "int16"
+                            | "int32"
+                            | "int64"
+                            | "uint8"
+                    )
                 )
-            {
+            };
+            let is_float_name = |name: Option<&str>| {
+                matches!(name, Some("float32" | "float64" | "float16" | "bfloat16"))
+            };
+            let source_dtype = op["source_dtype"].as_str();
+            let semantic_dtype = op["semantic_dtype"].as_str();
+            if op["dtype"] != acc || !valid_storage(source_dtype) {
                 return Err("unsupported reduction operator/accumulator".into());
             }
-            if !matches!(
-                op["semantic_dtype"].as_str(),
-                Some("float32" | "float64" | "float16" | "bfloat16")
-            ) {
+            if !valid_storage(semantic_dtype) {
                 return Err("reduction result semantic dtype".into());
+            }
+            let domain_ok = match combiner.kind {
+                CombinerKind::WelfordReduce | CombinerKind::WelfordCombine => {
+                    is_float_name(source_dtype) && is_float_name(semantic_dtype)
+                }
+                CombinerKind::Any => source_dtype == Some("bool") && semantic_dtype == Some("bool"),
+                CombinerKind::XorSum => {
+                    !is_float_name(source_dtype) && !is_float_name(semantic_dtype)
+                }
+                CombinerKind::Sum | CombinerKind::Prod | CombinerKind::Max | CombinerKind::Min => {
+                    if combiner.acc.is_float() {
+                        is_float_name(semantic_dtype)
+                    } else {
+                        !is_float_name(semantic_dtype)
+                    }
+                }
+            };
+            if !domain_ok {
+                return Err("unsupported reduction operator/accumulator".into());
             }
             // Type-check the same SSA edge as an accumulator-dtype identity; no IR
             // is built until every scalar op and every reduction record is validated.
@@ -457,5 +490,92 @@ mod tests {
         );
         ops[4]["args"] = json!(["masked_out"]);
         assert!(validate_description(&masked_transient).is_err());
+    }
+
+    #[test]
+    fn integer_bool_prod_any_xor_validation_and_malformed_rejection() {
+        let make = |rtype: &str, src: &str, acc: &str, sem: &str| {
+            let mut d = sum_descriptor();
+            d["buffers"][0]["dtype"] = json!(src);
+            d["buffers"][1]["dtype"] = json!(sem);
+            let mut ops = vec![json!({
+                "op": "load", "id": "tmp0", "args": [], "buffer": 0, "dtype": src,
+                "semantic_dtype": src,
+                "index": {"op": "add", "args": [{"op": "linear"}, {"op": "mul",
+                    "args": [{"op": "reduction"}, {"op": "scalar", "slot": 0}]}]}
+            })];
+            let red_in = if src != acc {
+                ops.push(json!({
+                    "op": "cast", "id": "tmp1", "args": ["tmp0"], "dtype": acc,
+                    "semantic_dtype": src
+                }));
+                "tmp1"
+            } else {
+                "tmp0"
+            };
+            ops.push(json!({
+                "op": "reduction", "id": "tmp2", "args": [red_in], "dtype": acc,
+                "semantic_dtype": sem, "source_dtype": src,
+                "accumulator_dtype": acc, "reduction_type": rtype
+            }));
+            let store_in = if acc != sem {
+                ops.push(json!({
+                    "op": "cast", "id": "tmp3", "args": ["tmp2"], "dtype": sem,
+                    "semantic_dtype": sem
+                }));
+                "tmp3"
+            } else {
+                "tmp2"
+            };
+            ops.push(json!({
+                "op": "store", "args": [store_in], "buffer": 1, "dtype": sem,
+                "semantic_dtype": sem, "index": {"op": "linear"},
+                "iteration_scope": "outer"
+            }));
+            d["ops"] = Value::Array(ops);
+            d
+        };
+
+        for (rtype, src, acc, sem) in [
+            ("sum", "int8", "int8", "int8"),
+            ("sum", "int8", "int64", "int64"),
+            ("sum", "bool", "int64", "int64"),
+            ("sum", "bool", "bool", "bool"),
+            ("max", "int16", "int16", "int16"),
+            ("min", "uint8", "uint8", "uint8"),
+            ("max", "bool", "bool", "bool"),
+            ("min", "bool", "bool", "bool"),
+            ("prod", "float32", "float32", "float32"),
+            ("prod", "float64", "float64", "float64"),
+            ("prod", "bfloat16", "float32", "bfloat16"),
+            ("prod", "int32", "int32", "int32"),
+            ("prod", "int64", "int64", "int64"),
+            ("prod", "bool", "bool", "bool"),
+            ("any", "bool", "bool", "bool"),
+            ("xor_sum", "int8", "int8", "int8"),
+            ("xor_sum", "int64", "int64", "int64"),
+            ("xor_sum", "uint8", "uint8", "uint8"),
+            ("xor_sum", "bool", "bool", "bool"),
+        ] {
+            validate_description(&make(rtype, src, acc, sem))
+                .unwrap_or_else(|e| panic!("expected valid {rtype}/{src}/{acc}/{sem}: {e}"));
+        }
+
+        // Malformed combinations must be rejected.
+        for (rtype, src, acc, sem) in [
+            ("xor_sum", "float32", "float32", "float32"),
+            ("xor_sum", "float32", "int32", "int32"),
+            ("any", "int32", "int32", "int32"),
+            ("any", "int32", "bool", "bool"),
+            ("welford_reduce", "int32", "int32", "int32"),
+            ("welford_reduce", "int32", "float32", "float32"),
+            ("sum", "float32", "int64", "float32"),
+            ("prod", "int32", "float32", "int32"),
+        ] {
+            assert!(
+                validate_description(&make(rtype, src, acc, sem)).is_err(),
+                "expected rejection for {rtype}/{src}/{acc}/{sem}"
+            );
+        }
     }
 }

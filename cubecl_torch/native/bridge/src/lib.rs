@@ -705,17 +705,17 @@ fn query_reduce_candidates(
     input_geom: &Geometry,
     out_geom: &Geometry,
     axis: usize,
+    operation: ReduceOperation,
     elements: ReduceElements,
     has_epilogue: bool,
 ) -> Result<Value, String> {
-    let problem =
-        ReduceRoutineProblem::stated(input_geom, out_geom, axis, ReduceOperation::Sum, elements)
-            .with_unbounded_scratch();
+    let problem = ReduceRoutineProblem::stated(input_geom, out_geom, axis, operation, elements)
+        .with_unbounded_scratch();
     let ws_bytes = ReduceWorkspace::bytes_for(
         &bridged.client,
         input_geom.shape(),
         axis,
-        ReduceOperation::Sum,
+        operation,
         elements,
         cubek_reduce::ReduceOutputMode::Single,
     );
@@ -876,6 +876,7 @@ pub unsafe extern "C" fn bridge_reduce_candidates(
             &input_geom,
             &out_geom,
             axis,
+            ReduceOperation::Sum,
             elements,
             has_epilogue != 0,
         )?;
@@ -919,6 +920,7 @@ pub unsafe extern "C" fn bridge_fused_reduce_candidates(
             &body.input_geometry(),
             &body.output_geometry(),
             body.axis(),
+            body.operation(),
             elements,
             true,
         )?;

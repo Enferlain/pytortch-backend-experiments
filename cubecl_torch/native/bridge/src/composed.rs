@@ -28,6 +28,7 @@ use cubecl::ir::{
     ElemType, ExpandValue, FloatKind, IntKind, Scope, UIntKind,
     dialect::{
         bitwise::{BitwiseOrOp, ShiftLeftOp, ShiftRightOp},
+        cmp::INotEqualOp,
         general::{CastOp, ReinterpretCastOp},
         math::IMulOp,
         vector::{CompositeConstructOp, CompositeExtractOp},
@@ -290,7 +291,10 @@ impl SemanticStageDag {
                     let rt = parent["reduction_type"]
                         .as_str()
                         .ok_or("reduction_type missing")?;
-                    let item_spec = parse_reduce_item(rt)?;
+                    let acc = parent["accumulator_dtype"]
+                        .as_str()
+                        .ok_or("accumulator_dtype missing")?;
+                    let item_spec = parse_reduce_item(rt, acc)?;
                     let comp_idx = op["index"]
                         .as_u64()
                         .ok_or("reduction_component index missing")?
@@ -707,8 +711,9 @@ impl SemanticStageDag {
     }
 
     /// Validates Milestone-2A/2B admission rules on the analyzed semantic stage DAG:
-    /// `K >= 1` barriers, `M_k >= 1` uniform-accumulator (`float32` or `float64`)
-    /// scalar (`sum`/`max`/`min`/`prod`/`mean`) or coupled Welford
+    /// `K >= 1` barriers, `M_k >= 1` uniform-accumulator (`float32`, `float64`,
+    /// `int8`, `int16`, `int32`, `int64`, `uint8`, or `bool`) scalar
+    /// (`sum`/`max`/`min`/`prod`/`mean`/`any`/`xor_sum`) or coupled Welford
     /// (`welford_reduce`/`welford_combine`) reductions per barrier, and at
     /// least one output store (reduction-scope or outer-scope).
     pub fn check_milestone2a(&self) -> Result<(), Error> {
@@ -724,20 +729,23 @@ impl SemanticStageDag {
                 return Err(format!("composed reduce: barrier {k} contains no reductions").into());
             }
             for red in barrier {
-                let item = parse_reduce_item(&red.reduction_type)?;
+                if !matches!(
+                    red.accumulator_dtype.as_str(),
+                    "float32" | "float64" | "int8" | "int16" | "int32" | "int64" | "uint8" | "bool"
+                ) {
+                    return Err(format!(
+                        "composed reduce: unsupported accumulator dtype {} for {}",
+                        red.accumulator_dtype, red.reduction_type
+                    )
+                    .into());
+                }
+                let item = parse_reduce_item(&red.reduction_type, &red.accumulator_dtype)?;
                 if red.operand_ids.len() != item.input_arity {
                     return Err(format!(
                         "reduction type {} takes {} operand(s), got {}",
                         red.reduction_type,
                         item.input_arity,
                         red.operand_ids.len()
-                    )
-                    .into());
-                }
-                if !matches!(red.accumulator_dtype.as_str(), "float32" | "float64") {
-                    return Err(format!(
-                        "composed reduce: float32 or float64 accumulator required, found {} for {}",
-                        red.accumulator_dtype, red.reduction_type
                     )
                     .into());
                 }
@@ -758,16 +766,28 @@ impl SemanticStageDag {
     }
 }
 
-fn parse_reduce_item(reduction_type: &str) -> Result<ReduceItemSpec, Error> {
-    match reduction_type {
-        "sum" => Ok(ReduceItemSpec::scalar(ReduceOperation::Sum)),
-        "max" => Ok(ReduceItemSpec::scalar(ReduceOperation::Max)),
-        "min" => Ok(ReduceItemSpec::scalar(ReduceOperation::Min)),
-        "prod" => Ok(ReduceItemSpec::scalar(ReduceOperation::Prod)),
-        "mean" => Ok(ReduceItemSpec::scalar(ReduceOperation::Mean)),
-        "welford_reduce" => Ok(ReduceItemSpec::welford_reduce()),
-        "welford_combine" => Ok(ReduceItemSpec::welford_combine()),
-        other => Err(format!("composed reduce: unsupported reduction {other}").into()),
+fn parse_reduce_item(
+    reduction_type: &str,
+    accumulator_dtype: &str,
+) -> Result<ReduceItemSpec, Error> {
+    match (reduction_type, accumulator_dtype) {
+        ("any" | "sum" | "max", "bool") => Ok(ReduceItemSpec::scalar(ReduceOperation::Any)),
+        ("prod" | "min", "bool") => Ok(ReduceItemSpec::scalar(ReduceOperation::All)),
+        ("xor_sum", "bool") => Ok(ReduceItemSpec::scalar(ReduceOperation::BitXor)),
+        ("sum", acc) if acc != "bool" => Ok(ReduceItemSpec::scalar(ReduceOperation::Sum)),
+        ("max", acc) if acc != "bool" => Ok(ReduceItemSpec::scalar(ReduceOperation::Max)),
+        ("min", acc) if acc != "bool" => Ok(ReduceItemSpec::scalar(ReduceOperation::Min)),
+        ("prod", acc) if acc != "bool" => Ok(ReduceItemSpec::scalar(ReduceOperation::Prod)),
+        ("mean", "float32" | "float64") => Ok(ReduceItemSpec::scalar(ReduceOperation::Mean)),
+        ("xor_sum", "int8" | "int16" | "int32" | "int64" | "uint8") => {
+            Ok(ReduceItemSpec::scalar(ReduceOperation::BitXor))
+        }
+        ("welford_reduce", "float32" | "float64") => Ok(ReduceItemSpec::welford_reduce()),
+        ("welford_combine", "float32" | "float64") => Ok(ReduceItemSpec::welford_combine()),
+        _ => Err(format!(
+            "composed reduce: unsupported reduction {reduction_type}/{accumulator_dtype}"
+        )
+        .into()),
     }
 }
 
@@ -1405,7 +1425,9 @@ impl RetentionPlan {
             .collect();
         let physical_held_slots: Vec<HeldSlotSpec> = physical_slots
             .iter()
-            .map(|&(elem, _)| HeldSlotSpec { elem })
+            .map(|&(elem, _)| HeldSlotSpec {
+                elem: held_storage_elem(elem),
+            })
             .collect();
         let live_bytes_per_elem: usize = physical_held_slots.iter().map(|s| s.elem.size()).sum();
 
@@ -2044,7 +2066,7 @@ impl ComposedSemantic {
             let mut items = Vec::with_capacity(barrier.len());
             let mut res_offset = 0usize;
             for red in barrier {
-                let item_spec = parse_reduce_item(&red.reduction_type)?;
+                let item_spec = parse_reduce_item(&red.reduction_type, &red.accumulator_dtype)?;
                 let mut operand_elems = Vec::with_capacity(red.operand_ids.len());
                 for op_id in &red.operand_ids {
                     let operand_op = &ops[*index_by_id
@@ -2085,7 +2107,14 @@ impl ComposedSemantic {
             total_outer_live_words: retention.outer_live_words,
             has_final_element_stage: retention.has_final_element_stage,
         };
-        let accumulator_elem = replay::elem(&dag.barriers[0][0].accumulator_dtype)?;
+        // CubeK's `Acc: Numeric` does not include `bool`; back uniform `bool`
+        // accumulators with `u32` (`0`/`1`) at the CubeK boundary.
+        let acc_name = dag.barriers[0][0].accumulator_dtype.as_str();
+        let accumulator_elem = if acc_name == "bool" {
+            ElemType::UInt(UIntKind::U32)
+        } else {
+            replay::elem(acc_name)?
+        };
         let first_operand_elem = barrier_items[0][0].operand_elems[0];
 
         // Inspect all Element-domain loads (`uses_reduction`) and reduction-scope stores to pick
@@ -2119,11 +2148,17 @@ impl ComposedSemantic {
                 }
             }
         }
-        let storage_elem = element_domain_elems
+        let storage_elem = match element_domain_elems
             .iter()
             .copied()
             .max_by_key(|e| e.size())
-            .unwrap_or(first_operand_elem);
+            .unwrap_or(first_operand_elem)
+        {
+            // PyTorch stores `bool` as 1-byte unsigned bytes; expose `u8` to CubeK
+            // so `vector_ceiling` and byte-size accounting see a sized 8-bit type.
+            ElemType::Bool => ElemType::UInt(UIntKind::U8),
+            other => other,
+        };
         let read_bytes_per_elem: usize = full_read_bufs
             .iter()
             .map(|&b| declared_elems.get(b).map_or(4, |e| e.size()))
@@ -2483,6 +2518,16 @@ impl HeldLineFamily for RecordedHeldFamily {
 // Scalar/vector IR helpers for heterogeneous held slots and 32-bit outer words
 // ---------------------------------------------------------------------------
 
+/// Held vector storage type for a retained slot (`bool` values are held in
+/// `Vector<u8, N>` because CUDA has no `bool` vector type).
+fn held_storage_elem(elem: ElemType) -> ElemType {
+    if elem == ElemType::Bool {
+        ElemType::UInt(UIntKind::U8)
+    } else {
+        elem
+    }
+}
+
 fn zero_scalar(scope: &Scope, elem: ElemType) -> IrValue {
     let name = replay::elem_name(elem).expect("supported elem dtype for held slot");
     replay::zero(scope, name).expect("zero constant for held slot")
@@ -2491,6 +2536,14 @@ fn zero_scalar(scope: &Scope, elem: ElemType) -> IrValue {
 fn cast_if_needed(scope: &Scope, val: IrValue, from: ElemType, to: ElemType) -> IrValue {
     if from == to {
         return val;
+    }
+    if to == ElemType::Bool {
+        let zero = match from {
+            ElemType::UInt(UIntKind::U32) => (0u32).into_expand(scope).read_value(scope),
+            ElemType::UInt(UIntKind::U8) => (0u8).into_expand(scope).read_value(scope),
+            _ => zero_scalar(scope, from),
+        };
+        return scope.register_with_result(&INotEqualOp::new(scope.ctx_mut(), val, zero));
     }
     let ty = to.to_type(scope.ctx());
     scope.register_with_result(&CastOp::new(scope.ctx_mut(), ty, val))
@@ -2854,16 +2907,23 @@ mod recorded_eval_barrier_held {
 
         // Read all prior retained slots BEFORE overwriting any dead slots in `held_writes`.
         let outer_seeds = unpack_outer_seeds(scope, outer_words, &b_spec.outer_reads_before);
-        let read_vecs: Vec<(String, IrValue)> = b_spec
+        let read_vecs: Vec<(String, ElemType, IrValue)> = b_spec
             .held_reads
             .iter()
-            .map(|slot| (slot.id.clone(), held.slots[slot.slot_idx].read_value(scope)))
+            .map(|slot| {
+                (
+                    slot.id.clone(),
+                    slot.elem,
+                    held.slots[slot.slot_idx].read_value(scope),
+                )
+            })
             .collect();
         let per_lane_seeds: Vec<HashMap<String, IrValue>> = (0..lanes)
             .map(|lane| {
                 let mut seeds = outer_seeds.clone();
-                for (id, vec_val) in &read_vecs {
-                    let scalar = extract_lane(scope, *vec_val, lanes, lane);
+                for (id, elem, vec_val) in &read_vecs {
+                    let raw = extract_lane(scope, *vec_val, lanes, lane);
+                    let scalar = cast_if_needed(scope, raw, held_storage_elem(*elem), *elem);
                     seeds.insert(id.clone(), scalar);
                 }
                 seeds
@@ -2915,7 +2975,12 @@ mod recorded_eval_barrier_held {
             .iter()
             .zip(collected.into_iter().skip(total_inputs))
         {
-            let new_vec = construct_vec(scope, lanes, slot.elem, vals);
+            let storage = held_storage_elem(slot.elem);
+            let stored: Vec<IrValue> = vals
+                .into_iter()
+                .map(|v| cast_if_needed(scope, v, slot.elem, storage))
+                .collect();
+            let new_vec = construct_vec(scope, lanes, storage, stored);
             assign::expand_element(scope, ExpandValue::from(new_vec), held.slots[slot.slot_idx]);
         }
     }
@@ -3104,16 +3169,23 @@ mod recorded_eval_final_held {
         let base_scalars = runtime_scalar_values(scope, runtime_scalars);
 
         let outer_seeds = unpack_outer_seeds(scope, outer_words, &f_spec.outer_reads);
-        let read_vecs: Vec<(String, IrValue)> = f_spec
+        let read_vecs: Vec<(String, ElemType, IrValue)> = f_spec
             .held_reads
             .iter()
-            .map(|slot| (slot.id.clone(), held.slots[slot.slot_idx].read_value(scope)))
+            .map(|slot| {
+                (
+                    slot.id.clone(),
+                    slot.elem,
+                    held.slots[slot.slot_idx].read_value(scope),
+                )
+            })
             .collect();
         let per_lane_seeds: Vec<HashMap<String, IrValue>> = (0..lanes)
             .map(|lane| {
                 let mut seeds = outer_seeds.clone();
-                for (id, vec_val) in &read_vecs {
-                    let scalar = extract_lane(scope, *vec_val, lanes, lane);
+                for (id, elem, vec_val) in &read_vecs {
+                    let raw = extract_lane(scope, *vec_val, lanes, lane);
+                    let scalar = cast_if_needed(scope, raw, held_storage_elem(*elem), *elem);
                     seeds.insert(id.clone(), scalar);
                 }
                 seeds
@@ -6451,5 +6523,269 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("uniform accumulator dtype"), "{err}");
+    }
+
+    #[test]
+    fn composed_integer_bool_prod_any_xor_gpu_and_mixed_refusals() {
+        let client = test_cuda_client();
+        let hw = cubek_std::Hardware::from_client(&client);
+        let candidates = ComposeCandidate::list(&hw);
+
+        let make_simple = |rows: usize, cols: usize, rtype: &str, ty: &str| {
+            json!({
+                "schema": 3,
+                "index_dtype": "int64",
+                "numel": {"op": "constant", "value": rows},
+                "outer": {"op": "constant", "value": rows},
+                "reduction_extent": {"op": "constant", "value": cols},
+                "buffers": [
+                    buf_2d(rows, cols, ty, "read"),
+                    buf_1d(rows, ty, "write"),
+                ],
+                "scalars": [],
+                "ops": [
+                    {"id": "x", "op": "load", "args": [], "buffer": 0, "dtype": ty, "semantic_dtype": ty, "index": idx_2d(cols)},
+                    {"id": "r", "op": "reduction", "reduction_type": rtype, "args": ["x"], "dtype": ty, "semantic_dtype": ty, "source_dtype": ty, "accumulator_dtype": ty},
+                    {"op": "store", "buffer": 1, "args": ["r"], "dtype": ty, "semantic_dtype": ty, "index": {"op": "linear"}, "iteration_scope": "outer"}
+                ]
+            })
+        };
+
+        // 1. Signed overflowing int8 sum & prod on ragged extent (D = 37) and aligned (D = 128).
+        for cols in [37usize, 128] {
+            let rows = 6usize;
+            let x: Vec<i8> = (0..rows * cols)
+                .map(|i| match i % 5 {
+                    0 => 100i8,
+                    1 => -110i8,
+                    2 => 73i8,
+                    3 => -3i8,
+                    _ => 5i8,
+                })
+                .collect();
+            for rtype in ["sum", "prod", "max", "min", "xor_sum"] {
+                let desc = make_simple(rows, cols, rtype, "int8");
+                let body = ComposedBody::new(&desc, &layout_2d(rows, cols)).unwrap();
+                let prob = body.problem();
+                let sel_name = ComposeCandidate::select_by_rule(&hw, &prob).unwrap();
+                let sel = candidates.iter().find(|c| c.name() == sel_name).unwrap();
+                let x_h = client.create_from_slice(i8::as_bytes(&x));
+                let y_h = client.empty(rows);
+                let bufs = vec![
+                    (x_h, ElemType::Int(IntKind::I8), rows * cols),
+                    (y_h.clone(), ElemType::Int(IntKind::I8), rows),
+                ];
+                launch(&client, sel, &body, &bufs, &[]).unwrap();
+                let got = i8::from_bytes(&client.read_one(y_h).unwrap()).to_vec();
+                for r in 0..rows {
+                    let row = &x[r * cols..(r + 1) * cols];
+                    let expected = match rtype {
+                        "sum" => row.iter().copied().fold(0i8, i8::wrapping_add),
+                        "prod" => row.iter().copied().fold(1i8, i8::wrapping_mul),
+                        "max" => row.iter().copied().max().unwrap(),
+                        "min" => row.iter().copied().min().unwrap(),
+                        "xor_sum" => row.iter().copied().fold(0i8, |a, b| a ^ b),
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(got[r], expected, "i8 {rtype} D={cols} row {r} ({sel_name})");
+                }
+            }
+        }
+
+        // 2. Signed overflowing int64 sum & prod on ragged extent (D = 67).
+        {
+            let (rows, cols) = (4usize, 67usize);
+            let x: Vec<i64> = (0..rows * cols)
+                .map(|i| {
+                    if i % 3 == 0 {
+                        i64::MAX - (i as i64 % 7)
+                    } else if i % 3 == 1 {
+                        i64::MIN + (i as i64 % 5)
+                    } else {
+                        (i as i64 * 17) | 1
+                    }
+                })
+                .collect();
+            for rtype in ["sum", "prod", "max", "min", "xor_sum"] {
+                let desc = make_simple(rows, cols, rtype, "int64");
+                let body = ComposedBody::new(&desc, &layout_2d(rows, cols)).unwrap();
+                let prob = body.problem();
+                let sel_name = ComposeCandidate::select_by_rule(&hw, &prob).unwrap();
+                let sel = candidates.iter().find(|c| c.name() == sel_name).unwrap();
+                let x_h = client.create_from_slice(i64::as_bytes(&x));
+                let y_h = client.empty(rows * 8);
+                let bufs = vec![
+                    (x_h, ElemType::Int(IntKind::I64), rows * cols),
+                    (y_h.clone(), ElemType::Int(IntKind::I64), rows),
+                ];
+                launch(&client, sel, &body, &bufs, &[]).unwrap();
+                let got = i64::from_bytes(&client.read_one(y_h).unwrap()).to_vec();
+                for r in 0..rows {
+                    let row = &x[r * cols..(r + 1) * cols];
+                    let expected = match rtype {
+                        "sum" => row.iter().copied().fold(0i64, i64::wrapping_add),
+                        "prod" => row.iter().copied().fold(1i64, i64::wrapping_mul),
+                        "max" => row.iter().copied().max().unwrap(),
+                        "min" => row.iter().copied().min().unwrap(),
+                        "xor_sum" => row.iter().copied().fold(0i64, |a, b| a ^ b),
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(got[r], expected, "i64 {rtype} row {r} ({sel_name})");
+                }
+            }
+        }
+
+        // 3. Ragged bool any / prod (All padding with 1!) / min / max / xor_sum + fused HeldRow bool slot.
+        {
+            let (rows, cols) = (6usize, 37usize);
+            let mut x = vec![0u8; rows * cols];
+            // row 0: all false
+            // row 1: all true (tests ragged All padding == 1!)
+            for c in 0..cols {
+                x[cols + c] = 1;
+            }
+            // row 2: single true at last element
+            x[2 * cols + cols - 1] = 1;
+            // row 3: all true except one false in middle
+            for c in 0..cols {
+                x[3 * cols + c] = 1;
+            }
+            x[3 * cols + 19] = 0;
+            // row 4: even number of trues (2) -> xor_sum == false
+            x[4 * cols + 1] = 1;
+            x[4 * cols + 33] = 1;
+            // row 5: odd number of trues (3) -> xor_sum == true
+            x[5 * cols] = 1;
+            x[5 * cols + 11] = 1;
+            x[5 * cols + 36] = 1;
+
+            for rtype in ["any", "prod", "max", "min", "xor_sum"] {
+                let desc = make_simple(rows, cols, rtype, "bool");
+                let body = ComposedBody::new(&desc, &layout_2d(rows, cols)).unwrap();
+                assert_eq!(body.accumulator_elem, ElemType::UInt(UIntKind::U32));
+                let prob = body.problem();
+                let sel_name = ComposeCandidate::select_by_rule(&hw, &prob).unwrap();
+                let sel = candidates.iter().find(|c| c.name() == sel_name).unwrap();
+                let x_h = client.create_from_slice(&x);
+                let y_h = client.empty(rows);
+                let bufs = vec![
+                    (x_h, ElemType::Bool, rows * cols),
+                    (y_h.clone(), ElemType::Bool, rows),
+                ];
+                launch(&client, sel, &body, &bufs, &[]).unwrap();
+                let got = client.read_one(y_h).unwrap();
+                for r in 0..rows {
+                    let row = &x[r * cols..(r + 1) * cols];
+                    let expected: u8 = match rtype {
+                        "any" | "max" => u8::from(row.iter().any(|&v| v != 0)),
+                        "prod" | "min" => u8::from(row.iter().all(|&v| v != 0)),
+                        "xor_sum" => row.iter().fold(0u8, |a, &b| a ^ b),
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(got[r], expected, "bool {rtype} row {r} ({sel_name})");
+                }
+            }
+
+            // Fused bool reduction + elementwise output retaining a bool slot in HeldRow.
+            let fused_bool = json!({
+                "schema": 3,
+                "index_dtype": "int64",
+                "numel": {"op": "constant", "value": rows},
+                "outer": {"op": "constant", "value": rows},
+                "reduction_extent": {"op": "constant", "value": cols},
+                "buffers": [
+                    buf_2d(rows, cols, "bool", "read"),
+                    buf_2d(rows, cols, "bool", "write"),
+                ],
+                "scalars": [],
+                "ops": [
+                    {"id": "x", "op": "load", "args": [], "buffer": 0, "dtype": "bool", "semantic_dtype": "bool", "index": idx_2d(cols)},
+                    {"id": "a", "op": "reduction", "reduction_type": "any", "args": ["x"], "dtype": "bool", "semantic_dtype": "bool", "source_dtype": "bool", "accumulator_dtype": "bool"},
+                    {"id": "y", "op": "bitwise_xor", "args": ["x", "a"], "dtype": "bool", "semantic_dtype": "bool"},
+                    {"op": "store", "buffer": 1, "args": ["y"], "dtype": "bool", "semantic_dtype": "bool", "index": idx_2d(cols), "iteration_scope": "reduction"}
+                ]
+            });
+            let body = ComposedBody::new(&fused_bool, &layout_2d(rows, cols)).unwrap();
+            let held_cand = candidates
+                .iter()
+                .find(|c| c.name().starts_with("plane-held"))
+                .unwrap();
+            let x_h = client.create_from_slice(&x);
+            let y_h = client.empty(rows * cols);
+            let bufs = vec![
+                (x_h, ElemType::Bool, rows * cols),
+                (y_h.clone(), ElemType::Bool, rows * cols),
+            ];
+            launch(&client, held_cand, &body, &bufs, &[]).unwrap();
+            let got = client.read_one(y_h).unwrap();
+            for r in 0..rows {
+                let row_any = u8::from(x[r * cols..(r + 1) * cols].iter().any(|&v| v != 0));
+                for c in 0..cols {
+                    assert_eq!(got[r * cols + c], x[r * cols + c] ^ row_any);
+                }
+            }
+        }
+
+        // 4. Floating prod (f32 and f64).
+        {
+            let (rows, cols) = (4usize, 17usize);
+            let x: Vec<f32> = (0..rows * cols)
+                .map(|i| 1.0 + ((i % 7) as f32 - 3.0) * 0.05)
+                .collect();
+            let desc = make_simple(rows, cols, "prod", "float32");
+            let body = ComposedBody::new(&desc, &layout_2d(rows, cols)).unwrap();
+            let prob = body.problem();
+            let sel_name = ComposeCandidate::select_by_rule(&hw, &prob).unwrap();
+            let sel = candidates.iter().find(|c| c.name() == sel_name).unwrap();
+            let x_h = client.create_from_slice(f32::as_bytes(&x));
+            let y_h = client.empty(rows * 4);
+            let bufs = vec![
+                (x_h, ElemType::Float(FloatKind::F32), rows * cols),
+                (y_h.clone(), ElemType::Float(FloatKind::F32), rows),
+            ];
+            launch(&client, sel, &body, &bufs, &[]).unwrap();
+            let got = f32::from_bytes(&client.read_one(y_h).unwrap()).to_vec();
+            for r in 0..rows {
+                let ref_prod: f64 = x[r * cols..(r + 1) * cols]
+                    .iter()
+                    .map(|&v| v as f64)
+                    .product();
+                assert!(((got[r] as f64) - ref_prod).abs() / ref_prod.abs().max(1e-12) < 1e-5);
+            }
+        }
+
+        // 5. Mixed-accumulator refusals (`int64 + float32`, `bool + int32`).
+        for (ty_a, r_a, ty_b, r_b) in [
+            ("int64", "sum", "float32", "sum"),
+            ("bool", "any", "int32", "sum"),
+            ("int8", "sum", "int64", "sum"),
+        ] {
+            let mixed = json!({
+                "schema": 3,
+                "index_dtype": "int64",
+                "numel": {"op": "constant", "value": 8},
+                "outer": {"op": "constant", "value": 8},
+                "reduction_extent": {"op": "constant", "value": 32},
+                "buffers": [
+                    buf_2d(8, 32, ty_a, "read"),
+                    buf_2d(8, 32, ty_b, "read"),
+                    buf_1d(8, ty_a, "write"),
+                    buf_1d(8, ty_b, "write"),
+                ],
+                "scalars": [],
+                "ops": [
+                    {"id": "a", "op": "load", "args": [], "buffer": 0, "dtype": ty_a, "semantic_dtype": ty_a, "index": idx_2d(32)},
+                    {"id": "b", "op": "load", "args": [], "buffer": 1, "dtype": ty_b, "semantic_dtype": ty_b, "index": idx_2d(32)},
+                    {"id": "ra", "op": "reduction", "reduction_type": r_a, "args": ["a"], "dtype": ty_a, "semantic_dtype": ty_a, "source_dtype": ty_a, "accumulator_dtype": ty_a},
+                    {"id": "rb", "op": "reduction", "reduction_type": r_b, "args": ["b"], "dtype": ty_b, "semantic_dtype": ty_b, "source_dtype": ty_b, "accumulator_dtype": ty_b},
+                    {"op": "store", "buffer": 2, "args": ["ra"], "dtype": ty_a, "semantic_dtype": ty_a, "index": {"op": "linear"}, "iteration_scope": "outer"},
+                    {"op": "store", "buffer": 3, "args": ["rb"], "dtype": ty_b, "semantic_dtype": ty_b, "index": {"op": "linear"}, "iteration_scope": "outer"}
+                ]
+            });
+            let err = ComposedBody::new(&mixed, &layout_2d(8, 32))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("uniform accumulator dtype"), "{err}");
+        }
     }
 }

@@ -25,38 +25,53 @@ LONG_REDUCTION_THRESHOLD = 4096
 LEGACY_FLOAT32_SUM_MIN = 2048
 
 # Reduction types the compiler has a combiner for, and the plans whose
-# arithmetic is specific to sum. Mirrors Combiner in native/src/reduction/combiner.rs.
-REDUCTION_TYPES = frozenset({"sum", "max", "min", "welford_reduce", "welford_combine"})
+# arithmetic is specific to float sum. Mirrors Combiner in native/src/reduction/combiner.rs.
+REDUCTION_TYPES = frozenset(
+    {
+        "sum",
+        "prod",
+        "max",
+        "min",
+        "any",
+        "xor_sum",
+        "welford_reduce",
+        "welford_combine",
+    }
+)
 # Reduction ops structurally supported by `COMPOSED_REDUCE` (Inductor frontend
 # `admission.py` + shared schema-3 descriptor validator + CubeK compose).
-# (`sources/cubek` and `composed.rs` also wire `Prod`/`Mean` at the ecosystem/
-# bridge contract level for future frontend admission; Inductor lowers `mean`
-# to `sum / N`.)
-# Note: `admission.py` and `native/src/reduction/analysis.rs` currently enforce
-# a 1-to-4 reduction limit per schema-3 cooperative kernel.
-COMPOSED_REDUCTION_TYPES = frozenset(
-    {"sum", "max", "min", "welford_reduce", "welford_combine"}
-)
-# Reduction ops qualified for default `COMPOSED_REDUCE` admission
-# (Milestone 1 sum, Milestone 2A sum/max/min, Milestone 2B welford_reduce/welford_combine).
+COMPOSED_REDUCTION_TYPES = REDUCTION_TYPES
 COMPOSED_QUALIFIED_REDUCTION_TYPES = COMPOSED_REDUCTION_TYPES
 WELFORD_REDUCTION_TYPES = frozenset({"welford_reduce", "welford_combine"})
-EXACT_REDUCTION_TYPES = frozenset({"max", "min"})
+COMPOSED_ACCUMULATOR_DTYPES = frozenset(
+    {"float32", "float64", "int8", "int16", "int32", "int64", "uint8", "bool"}
+)
+EXACT_ACCUMULATOR_DTYPES = frozenset(
+    {"int8", "int16", "int32", "int64", "uint8", "bool"}
+)
+FLOAT_DTYPES = frozenset({"float32", "float64", "float16", "bfloat16"})
+EXACT_REDUCTION_TYPES = frozenset({"max", "min", "any", "xor_sum"})
 SUM_ONLY_STRATEGIES = frozenset(
     {
         "shared_tree_compensated",
         "plane_shared_reference512",
         FINAL9,
         CUBEK_REDUCE,
-        FUSED_REDUCE,
     }
 )
+FUSED_REDUCTION_TYPES = frozenset({"sum", "prod", "max", "min", "any", "xor_sum"})
 # CubeK vectorizes by shape and strides alone (runtime/bridge.py ALIGNMENT).
 CUBEK_ALIGNMENT = 16
 BRIDGE_FLOATS = tuple(
     dtypes.BY_NAME[name].name for name in ("float32", "float64", "float16", "bfloat16")
 )
-REDUCTION_VECTOR_DTYPES = BRIDGE_FLOATS
+REDUCTION_VECTOR_DTYPES = (
+    *BRIDGE_FLOATS,
+    *(
+        dtypes.BY_NAME[name].name
+        for name in ("int8", "int16", "int32", "int64", "uint8")
+    ),
+)
 POINTWISE_VECTOR_DTYPES = (
     *BRIDGE_FLOATS,
     *(
@@ -84,13 +99,34 @@ COMPOSED_UNQUALIFIED_REASON = (
 )
 
 
+def combiner_is_exact(op):
+    """True when one reduction combiner produces the exact same value
+    regardless of reduction evaluation order (modulo NaN payload on floats)."""
+    kind = op.get("reduction_type")
+    if kind in EXACT_REDUCTION_TYPES:
+        return True
+    if kind in ("sum", "prod"):
+        return op.get("accumulator_dtype") in EXACT_ACCUMULATOR_DTYPES
+    return False
+
+
 def exact_reduction(semantic):
-    """A reduction kernel whose every reduction is exact under any order."""
-    kinds = [op["reduction_type"] for op in semantic["ops"] if op["op"] == "reduction"]
+    """A reduction kernel whose every reduction combiner is exact under any order."""
+    reds = [op for op in semantic["ops"] if op["op"] == "reduction"]
     return (
         semantic["schema"] == 3
-        and bool(kinds)
-        and all(kind in EXACT_REDUCTION_TYPES for kind in kinds)
+        and bool(reds)
+        and all(combiner_is_exact(op) for op in reds)
+    )
+
+
+def prod_reduction(semantic):
+    """A reduction kernel with a floating-point product reduction."""
+    return semantic["schema"] == 3 and any(
+        op["op"] == "reduction"
+        and op["reduction_type"] == "prod"
+        and op.get("accumulator_dtype") in FLOAT_DTYPES
+        for op in semantic["ops"]
     )
 
 
@@ -137,15 +173,24 @@ def combiner_reason(plan, semantic):
         if op["op"] != "reduction":
             continue
         kind = op["reduction_type"]
+        acc = op.get("accumulator_dtype")
         if plan.strategy == COMPOSED_REDUCE:
             if kind not in COMPOSED_REDUCTION_TYPES:
                 return (
                     f"strategy {plan.strategy} does not support reduction type {kind}"
                 )
             continue
+        if plan.strategy == FUSED_REDUCE:
+            if kind not in FUSED_REDUCTION_TYPES:
+                return (
+                    f"strategy {plan.strategy} does not support reduction type {kind}"
+                )
+            continue
         if kind not in REDUCTION_TYPES:
             return f"reduction type {kind} unsupported"
-        if kind != "sum" and plan.strategy in SUM_ONLY_STRATEGIES:
+        if plan.strategy in SUM_ONLY_STRATEGIES and (
+            kind != "sum" or (acc is not None and acc not in ("float32", "float64"))
+        ):
             return f"strategy {plan.strategy} does not support reduction type {kind}"
     return None
 
@@ -311,14 +356,14 @@ def sixteen_bit_rows(semantic):
 
 def vector_element_stores(semantic):
     """A vector plan's per-element pass stores vectors: every per-element
-    store is a float store along the row (native `vector_stores`)."""
+    store is a vector-eligible dtype along the row (native `vector_stores`)."""
     stores = [
         op
         for op in semantic["ops"]
         if op["op"] == "store" and op.get("iteration_scope") != "outer"
     ]
     return all(
-        op["dtype"] in ("float32", "float64", "float16", "bfloat16")
+        op["dtype"] in REDUCTION_VECTOR_DTYPES
         and reduction_coefficient(op["index"]) == 1
         for op in stores
     )
@@ -412,14 +457,17 @@ def fused_operand(semantic, layouts):
     if len(reductions) != 1 or reductions[0]["op"] != "reduction":
         return refused("fused reduce: exactly one reduction is covered")
     (reduction,) = reductions
-    if reduction.get("reduction_type") != "sum":
-        return refused(
-            f"fused reduce: a {reduction.get('reduction_type')} reduction is not covered"
-        )
+    rtype = reduction.get("reduction_type")
+    if rtype not in FUSED_REDUCTION_TYPES:
+        return refused(f"fused reduce: a {rtype} reduction is not covered")
     acc = reduction.get("accumulator_dtype")
-    if acc not in ("float32", "float64") or reduction["dtype"] != acc:
+    if acc not in COMPOSED_ACCUMULATOR_DTYPES or reduction["dtype"] != acc:
+        return refused(f"fused reduce: unsupported accumulator dtype {acc} for {rtype}")
+    if rtype == "any" and acc != "bool":
+        return refused(f"fused reduce: any requires bool accumulator, got {acc}")
+    if rtype == "xor_sum" and acc in FLOAT_DTYPES:
         return refused(
-            "fused reduce: a sum accumulated in float32 or float64 is covered"
+            f"fused reduce: xor_sum requires integer/bool accumulator, got {acc}"
         )
     if any(op["op"] in ("rand", "load_seed") for op in ops):
         # The emitter replays them from the recorded indices, but no test has
@@ -457,7 +505,21 @@ def fused_operand(semantic, layouts):
     if not loads:
         return refused("fused reduce: the reduction reads no load")
     agreed, reason = operand_layout([(layouts or {}).get(op["id"]) for op in loads])
-    return (agreed, None) if reason is None else refused("fused reduce: " + reason)
+    if reason is not None:
+        return refused("fused reduce: " + reason)
+    # Contiguous non-float-sum reductions (int/bool/prod/max/min/any/xor_sum)
+    # stay on COMPOSED_REDUCE (vectorized replay::emit_vector_line); FUSED_REDUCE
+    # takes strided column reductions where COMPOSED_REDUCE cannot run, plus
+    # existing float32/float64 sum reductions unchanged.
+    is_float_sum = rtype == "sum" and acc in ("float32", "float64")
+    is_strided = agreed["reduction"]["strides"] != [1] and agreed["reduction"][
+        "dims"
+    ] != [1]
+    if not is_float_sum and not is_strided:
+        return refused(
+            "fused reduce: contiguous non-float-sum routed to composed reduce"
+        )
+    return agreed, None
 
 
 def composed_reduce_reason(semantic, layouts, scalars=()):
@@ -506,15 +568,25 @@ def composed_operand(semantic, layouts, scalars=()):
         if rtype not in COMPOSED_REDUCTION_TYPES:
             return refused(f"composed reduce: a {rtype} reduction is not covered")
         red_dtype = reduction.get("dtype")
-        if red_dtype not in ("float32", "float64"):
+        if red_dtype not in COMPOSED_ACCUMULATOR_DTYPES:
             return refused(
                 f"composed reduce: unsupported reduction dtype {red_dtype} for {rtype}"
             )
         acc = reduction.get("accumulator_dtype")
         if acc != red_dtype:
             return refused(
-                f"composed reduce: float32 or float64 accumulator matching {red_dtype} "
+                f"composed reduce: accumulator matching {red_dtype} "
                 f"required, found {acc} for {rtype}"
+            )
+        if rtype == "any" and acc != "bool":
+            return refused(f"composed reduce: any requires bool accumulator, got {acc}")
+        if rtype == "xor_sum" and acc in FLOAT_DTYPES:
+            return refused(
+                f"composed reduce: xor_sum requires integer/bool accumulator, got {acc}"
+            )
+        if rtype in WELFORD_REDUCTION_TYPES and acc not in ("float32", "float64"):
+            return refused(
+                f"composed reduce: {rtype} requires float32/float64 accumulator, got {acc}"
             )
         if expected_acc is None:
             expected_acc = acc
@@ -691,7 +763,7 @@ def cubek_qualification_reason(plan, semantic, scalars):
             return COMPOSED_UNQUALIFIED_REASON
         (acc,) = accs
         if (
-            acc not in ("float32", "float64")
+            acc not in COMPOSED_ACCUMULATOR_DTYPES
             or any(
                 r.get("reduction_type") not in COMPOSED_QUALIFIED_REDUCTION_TYPES
                 or r.get("dtype") != acc
@@ -705,8 +777,19 @@ def cubek_qualification_reason(plan, semantic, scalars):
     if len(reductions) != 1 or reductions[0]["op"] != "reduction":
         return unqualified
     acc = reductions[0].get("accumulator_dtype")
+    rtype = reductions[0].get("reduction_type")
+    if plan.strategy == FUSED_REDUCE:
+        if (
+            rtype not in FUSED_REDUCTION_TYPES
+            or acc not in COMPOSED_ACCUMULATOR_DTYPES
+            or reductions[0].get("dtype") != acc
+            or (rtype == "any" and acc != "bool")
+            or (rtype == "xor_sum" and acc in FLOAT_DTYPES)
+        ):
+            return unqualified
+        return None
     if (
-        reductions[0].get("reduction_type") != "sum"
+        rtype != "sum"
         or acc not in ("float32", "float64")
         or reductions[0].get("dtype") != acc
     ):
