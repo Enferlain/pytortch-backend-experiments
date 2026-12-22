@@ -2739,6 +2739,7 @@ impl ComposeProgram for RecordedComposeProgram {
         arg: &mut Self::Arg,
         row: usize,
         reduced_results: &Sequence<Acc>,
+        _reduced_indices: &Sequence<u32>,
         outer_words: &mut Sequence<u32>,
         #[comptime] barrier: usize,
     ) {

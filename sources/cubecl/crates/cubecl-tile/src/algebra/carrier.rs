@@ -1,7 +1,16 @@
 //! What a [`Monoid`] combines: numbers, and the carriers built over them.
 
+use cubecl::ir::dialect::bitwise::BitwiseXorOp;
 use cubecl::ir::dialect::cmp::{FMaxNanOp, FMinNanOp};
+use cubecl::ir::dialect::general::ReinterpretCastOp;
+use cubecl::ir::dialect::math::{IAddOp, IMulOp};
+use cubecl::ir::interfaces::TypedExt;
+use cubecl::ir::types::VectorType;
+use cubecl::ir::{ElemType, IntKind};
 use cubecl::prelude::*;
+use pliron::builtin::types::{IntegerType, Signedness};
+use pliron::context::Context;
+use pliron::r#type::{TypeHandle, Typed};
 
 use super::monoid::Monoid;
 use super::unit_share::UnitShare;
@@ -11,9 +20,9 @@ use super::unit_share::UnitShare;
 ///
 /// # Assumptions
 ///
-/// Every monoid passed is one the carrier combines under: all four for numbers and their
-/// vectors, `Max` and `Min` for [`Indexed`](crate::Indexed), [`TopK`](crate::TopK) and
-/// [`TopValues`](crate::TopValues).
+/// Every monoid passed is one the carrier combines under: all five for integer numbers and their
+/// vectors (all four non-bitwise monoids for floats), `Max` and `Min` for
+/// [`Indexed`](crate::Indexed), [`TopK`](crate::TopK) and [`TopValues`](crate::TopValues).
 ///
 /// # Panics
 ///
@@ -32,7 +41,8 @@ pub trait Carrier: CubeType + Sized {
 }
 
 /// Numbers and their vectors, pointwise. On floats, `Max` and `Min` keep NaN, from `-inf` and
-/// `+inf` ([`Monoid`]).
+/// `+inf` ([`Monoid`]). On signed integers, `Sum` and `Prod` wrap modulo `2^width` through
+/// same-width unsigned reinterpretation so no reduction stage relies on signed C++ overflow UB.
 #[cube]
 impl<T> Carrier for T
 where
@@ -46,10 +56,11 @@ where
 {
     fn combine(lhs: T, rhs: T, #[comptime] monoid: Monoid) -> T {
         match monoid {
-            Monoid::Sum => lhs + rhs,
-            Monoid::Prod => lhs * rhs,
+            Monoid::Sum => wrapping_add::<T>(lhs, rhs),
+            Monoid::Prod => wrapping_mul::<T>(lhs, rhs),
             Monoid::Max => larger::<T>(lhs, rhs),
             Monoid::Min => smaller::<T>(lhs, rhs),
+            Monoid::BitXor => bitwise_xor::<T>(lhs, rhs),
         }
     }
 
@@ -61,13 +72,152 @@ where
         match share {
             UnitShare::Repeated | UnitShare::Whole => value,
             UnitShare::Plane => match monoid {
-                Monoid::Sum => plane_sum(value),
-                Monoid::Prod => plane_prod(value),
+                Monoid::Sum => {
+                    let elem = elem_type_of::<T>();
+                    if comptime!(matches!(elem, ElemType::Int(_))) {
+                        across_plane_butterfly::<T>(value, Monoid::Sum)
+                    } else {
+                        plane_sum(value)
+                    }
+                }
+                Monoid::Prod => {
+                    let elem = elem_type_of::<T>();
+                    if comptime!(matches!(elem, ElemType::Int(_))) {
+                        across_plane_butterfly::<T>(value, Monoid::Prod)
+                    } else {
+                        plane_prod(value)
+                    }
+                }
                 Monoid::Max => plane_keeping_nan::<T>(value, plane_max(value), monoid),
                 Monoid::Min => plane_keeping_nan::<T>(value, plane_min(value), monoid),
+                Monoid::BitXor => across_plane_butterfly::<T>(value, Monoid::BitXor),
             },
             UnitShare::Group { unit_bits } => across_group::<T>(value, unit_bits, monoid),
         }
+    }
+}
+
+/// Same-width unsigned scalar or vector IR type matching signed integer `elem` and vector shape
+/// of `ty`.
+fn same_width_unsigned_type(ctx: &Context, ty: TypeHandle, elem: ElemType) -> TypeHandle {
+    let width = match elem {
+        ElemType::Int(IntKind::I8) => 8,
+        ElemType::Int(IntKind::I16) => 16,
+        ElemType::Int(IntKind::I32) => 32,
+        ElemType::Int(IntKind::I64) => 64,
+        other => panic!("same_width_unsigned_type expects signed integer, got {other:?}"),
+    };
+    let unsigned_scalar: TypeHandle = IntegerType::get(ctx, width, Signedness::Unsigned).into();
+    if ty.is_vector(ctx) {
+        VectorType::get(ctx, unsigned_scalar, ty.vector_size(ctx)).into()
+    } else {
+        unsigned_scalar
+    }
+}
+
+/// Modular two's-complement addition for signed integers (reinterpreting through the same-width
+/// unsigned type so C++/CUDA codegen never relies on signed overflow UB), and standard `+` for
+/// unsigned integers and floats.
+#[cube]
+pub fn wrapping_add<T: CubePrimitive + CubeAdd + core::ops::Add<T, Output = T>>(
+    lhs: T,
+    rhs: T,
+) -> T {
+    let elem = elem_type_of::<T>();
+    if comptime!(matches!(elem, ElemType::Int(_))) {
+        intrinsic!(|scope| {
+            let (lhs, rhs) = (lhs.read_value(scope), rhs.read_value(scope));
+            let ty = lhs.get_type(scope.ctx());
+            let unsigned_ty = same_width_unsigned_type(scope.ctx(), ty, elem);
+            let u_lhs = scope.register_with_result(&ReinterpretCastOp::new(
+                scope.ctx_mut(),
+                unsigned_ty,
+                lhs,
+            ));
+            let u_rhs = scope.register_with_result(&ReinterpretCastOp::new(
+                scope.ctx_mut(),
+                unsigned_ty,
+                rhs,
+            ));
+            let u_sum = scope.register_with_result(&IAddOp::new(scope.ctx_mut(), u_lhs, u_rhs));
+            let out =
+                scope.register_with_result(&ReinterpretCastOp::new(scope.ctx_mut(), ty, u_sum));
+            out.into()
+        })
+    } else {
+        lhs + rhs
+    }
+}
+
+/// Modular two's-complement multiplication for signed integers (reinterpreting through the
+/// same-width unsigned type so C++/CUDA codegen never relies on signed overflow UB), and standard
+/// `*` for unsigned integers and floats.
+#[cube]
+pub fn wrapping_mul<T: CubePrimitive + CubeMul + core::ops::Mul<T, Output = T>>(
+    lhs: T,
+    rhs: T,
+) -> T {
+    let elem = elem_type_of::<T>();
+    if comptime!(matches!(elem, ElemType::Int(_))) {
+        intrinsic!(|scope| {
+            let (lhs, rhs) = (lhs.read_value(scope), rhs.read_value(scope));
+            let ty = lhs.get_type(scope.ctx());
+            let unsigned_ty = same_width_unsigned_type(scope.ctx(), ty, elem);
+            let u_lhs = scope.register_with_result(&ReinterpretCastOp::new(
+                scope.ctx_mut(),
+                unsigned_ty,
+                lhs,
+            ));
+            let u_rhs = scope.register_with_result(&ReinterpretCastOp::new(
+                scope.ctx_mut(),
+                unsigned_ty,
+                rhs,
+            ));
+            let u_prod = scope.register_with_result(&IMulOp::new(scope.ctx_mut(), u_lhs, u_rhs));
+            let out =
+                scope.register_with_result(&ReinterpretCastOp::new(scope.ctx_mut(), ty, u_prod));
+            out.into()
+        })
+    } else {
+        lhs * rhs
+    }
+}
+
+/// Pointwise bitwise XOR for integer carriers. Refuses floating-point types at kernel expansion.
+#[cube]
+pub fn bitwise_xor<T: CubePrimitive>(lhs: T, rhs: T) -> T {
+    let elem = elem_type_of::<T>();
+    comptime!(assert!(
+        !elem.is_float(),
+        "Monoid::BitXor requires an integer element type, got {elem:?}"
+    ));
+    intrinsic!(|scope| {
+        let (lhs, rhs) = (lhs.read_value(scope), rhs.read_value(scope));
+        let op = BitwiseXorOp::new(scope.ctx_mut(), lhs, rhs);
+        scope.register_with_result(&op).into()
+    })
+}
+
+/// Full-plane descending butterfly XOR reduction via [`Monoid::combine`], used for signed integer
+/// modular `Sum`/`Prod` (avoiding signed C++ `+`/`*` in `plane_sum`/`plane_prod` polyfills) and
+/// for `Monoid::BitXor`.
+#[cube]
+fn across_plane_butterfly<T: Carrier + CubePrimitive>(value: T, #[comptime] monoid: Monoid) -> T {
+    let hardware = comptime::hardware_properties().comptime();
+    if comptime!(
+        hardware.plane_size_min == hardware.plane_size_max
+            && hardware.plane_size_min.is_power_of_two()
+    ) {
+        let unit_bits = comptime!((hardware.plane_size_min as usize) - 1);
+        across_group::<T>(value, unit_bits, monoid)
+    } else {
+        let mut total = value;
+        let mut offset = PLANE_DIM / 2u32;
+        while offset > 0u32 {
+            total = monoid.combine::<T>(total, plane_shuffle_xor(total, offset));
+            offset /= 2u32;
+        }
+        total
     }
 }
 
@@ -176,4 +326,228 @@ pub fn min_keeping_nan<T: CubePrimitive>(lhs: T, rhs: T) -> T {
         let op = FMinNanOp::new(scope.ctx_mut(), lhs, rhs);
         scope.register_with_result(&op).into()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate cubecl as cubecl_dev;
+    use cubecl::ir::{ElemType, IntKind, UIntKind};
+
+    #[cube(launch_unchecked)]
+    fn plane_monoid_kernel<E: Numeric, N: Size>(
+        input: &[E],
+        out: &mut [E],
+        #[comptime] monoid: Monoid,
+        #[define(E)] _e: ElemType,
+    ) {
+        let i = ABSOLUTE_POS;
+        let v = input.as_vectorized().with_vector_size::<N>()[i];
+        let lane_folded = Monoid::reduce::<E, N>(v, N::value(), monoid);
+        let plane_total = E::across(lane_folded, UnitShare::Plane, monoid);
+        out[i] = plane_total;
+    }
+
+    #[test]
+    fn signed_wrapping_sum_prod_and_bitxor_across_all_int_widths() {
+        let client = cubecl_dev::test_device().client();
+        let plane = client.properties().hardware.plane_size_max as usize;
+        if plane < 4 {
+            return;
+        }
+        let n = plane * 4;
+
+        // i8: overflowing signed sum, prod, and bitxor across vector fold + plane butterfly
+        let i8_vals: Vec<i8> = (0..n)
+            .map(|i| match i % 4 {
+                0 => i8::MAX,
+                1 => i8::MIN,
+                2 => 97,
+                _ => -73,
+            })
+            .collect();
+        let want_i8_sum = i8_vals.iter().copied().fold(0i8, i8::wrapping_add);
+        let want_i8_prod = i8_vals.iter().copied().fold(1i8, i8::wrapping_mul);
+        let want_i8_xor = i8_vals.iter().copied().fold(0i8, |a, b| a ^ b);
+        for (monoid, want) in [
+            (Monoid::Sum, want_i8_sum),
+            (Monoid::Prod, want_i8_prod),
+            (Monoid::BitXor, want_i8_xor),
+        ] {
+            let in_h = client.create_from_slice(i8::as_bytes(&i8_vals));
+            let out_h = client.empty(plane);
+            unsafe {
+                plane_monoid_kernel::launch_unchecked(
+                    &client,
+                    CubeCount::new_1d(1),
+                    CubeDim::new_1d(plane as u32),
+                    4,
+                    BufferArg::from_raw_parts(in_h, n),
+                    BufferArg::from_raw_parts(out_h.clone(), plane),
+                    monoid,
+                    ElemType::Int(IntKind::I8),
+                );
+            }
+            let got = i8::from_bytes(&client.read_one_unchecked(out_h)).to_vec();
+            assert_eq!(got, vec![want; plane], "i8 {monoid:?}");
+        }
+
+        // i16: overflowing signed sum, prod, and bitxor
+        let i16_vals: Vec<i16> = (0..n)
+            .map(|i| match i % 4 {
+                0 => i16::MAX,
+                1 => i16::MIN,
+                2 => 23_451,
+                _ => -19_123,
+            })
+            .collect();
+        for (monoid, want) in [
+            (
+                Monoid::Sum,
+                i16_vals.iter().copied().fold(0i16, i16::wrapping_add),
+            ),
+            (
+                Monoid::Prod,
+                i16_vals.iter().copied().fold(1i16, i16::wrapping_mul),
+            ),
+            (
+                Monoid::BitXor,
+                i16_vals.iter().copied().fold(0i16, |a, b| a ^ b),
+            ),
+        ] {
+            let in_h = client.create_from_slice(i16::as_bytes(&i16_vals));
+            let out_h = client.empty(plane * 2);
+            unsafe {
+                plane_monoid_kernel::launch_unchecked(
+                    &client,
+                    CubeCount::new_1d(1),
+                    CubeDim::new_1d(plane as u32),
+                    4,
+                    BufferArg::from_raw_parts(in_h, n),
+                    BufferArg::from_raw_parts(out_h.clone(), plane),
+                    monoid,
+                    ElemType::Int(IntKind::I16),
+                );
+            }
+            let got = i16::from_bytes(&client.read_one_unchecked(out_h)).to_vec();
+            assert_eq!(got, vec![want; plane], "i16 {monoid:?}");
+        }
+
+        // i32: overflowing signed sum, prod, and bitxor
+        let i32_vals: Vec<i32> = (0..n)
+            .map(|i| match i % 4 {
+                0 => i32::MAX,
+                1 => i32::MIN,
+                2 => 1_000_000_007,
+                _ => -777_777_777,
+            })
+            .collect();
+        for (monoid, want) in [
+            (
+                Monoid::Sum,
+                i32_vals.iter().copied().fold(0i32, i32::wrapping_add),
+            ),
+            (
+                Monoid::Prod,
+                i32_vals.iter().copied().fold(1i32, i32::wrapping_mul),
+            ),
+            (
+                Monoid::BitXor,
+                i32_vals.iter().copied().fold(0i32, |a, b| a ^ b),
+            ),
+        ] {
+            let in_h = client.create_from_slice(i32::as_bytes(&i32_vals));
+            let out_h = client.empty(plane * 4);
+            unsafe {
+                plane_monoid_kernel::launch_unchecked(
+                    &client,
+                    CubeCount::new_1d(1),
+                    CubeDim::new_1d(plane as u32),
+                    4,
+                    BufferArg::from_raw_parts(in_h, n),
+                    BufferArg::from_raw_parts(out_h.clone(), plane),
+                    monoid,
+                    ElemType::Int(IntKind::I32),
+                );
+            }
+            let got = i32::from_bytes(&client.read_one_unchecked(out_h)).to_vec();
+            assert_eq!(got, vec![want; plane], "i32 {monoid:?}");
+        }
+
+        // i64: overflowing signed sum, prod, and bitxor (N = 2 = 16 bytes)
+        let n64 = plane * 2;
+        let i64_vals: Vec<i64> = (0..n64)
+            .map(|i| match i % 4 {
+                0 => i64::MAX,
+                1 => i64::MIN,
+                2 => 3_000_000_000_000_000_019,
+                _ => -5_000_000_000_000_000_023,
+            })
+            .collect();
+        for (monoid, want) in [
+            (
+                Monoid::Sum,
+                i64_vals.iter().copied().fold(0i64, i64::wrapping_add),
+            ),
+            (
+                Monoid::Prod,
+                i64_vals.iter().copied().fold(1i64, i64::wrapping_mul),
+            ),
+            (
+                Monoid::BitXor,
+                i64_vals.iter().copied().fold(0i64, |a, b| a ^ b),
+            ),
+        ] {
+            let in_h = client.create_from_slice(i64::as_bytes(&i64_vals));
+            let out_h = client.empty(plane * 8);
+            unsafe {
+                plane_monoid_kernel::launch_unchecked(
+                    &client,
+                    CubeCount::new_1d(1),
+                    CubeDim::new_1d(plane as u32),
+                    2,
+                    BufferArg::from_raw_parts(in_h, n64),
+                    BufferArg::from_raw_parts(out_h.clone(), plane),
+                    monoid,
+                    ElemType::Int(IntKind::I64),
+                );
+            }
+            let got = i64::from_bytes(&client.read_one_unchecked(out_h)).to_vec();
+            assert_eq!(got, vec![want; plane], "i64 {monoid:?}");
+        }
+
+        // u8: wrapping sum, prod, and bitxor
+        let u8_vals: Vec<u8> = (0..n).map(|i| ((i * 53 + 17) & 0xff) as u8).collect();
+        for (monoid, want) in [
+            (
+                Monoid::Sum,
+                u8_vals.iter().copied().fold(0u8, u8::wrapping_add),
+            ),
+            (
+                Monoid::Prod,
+                u8_vals.iter().copied().fold(1u8, u8::wrapping_mul),
+            ),
+            (
+                Monoid::BitXor,
+                u8_vals.iter().copied().fold(0u8, |a, b| a ^ b),
+            ),
+        ] {
+            let in_h = client.create_from_slice(u8::as_bytes(&u8_vals));
+            let out_h = client.empty(plane);
+            unsafe {
+                plane_monoid_kernel::launch_unchecked(
+                    &client,
+                    CubeCount::new_1d(1),
+                    CubeDim::new_1d(plane as u32),
+                    4,
+                    BufferArg::from_raw_parts(in_h, n),
+                    BufferArg::from_raw_parts(out_h.clone(), plane),
+                    monoid,
+                    ElemType::UInt(UIntKind::U8),
+                );
+            }
+            let got = u8::from_bytes(&client.read_one_unchecked(out_h)).to_vec();
+            assert_eq!(got, vec![want; plane], "u8 {monoid:?}");
+        }
+    }
 }

@@ -27,30 +27,89 @@ pub struct Indexed<E: Numeric, N: Size> {
 
 #[cube]
 impl<E: Numeric, N: Size> Indexed<E, N> {
+    /// Constructs an [`Indexed`] pair from value and index vectors.
+    pub fn new(value: Vector<E, N>, index: Vector<u32, N>) -> Self {
+        Indexed::<E, N> { value, index }
+    }
+
     /// [`combine`](Carrier::combine) where `later` was read at a higher index than any value
-    /// `earlier` holds, as a unit's reads along a row are: a tie then keeps `earlier`, unless it
-    /// holds no read yet (the identity, at index `u32::MAX`), so `later` wins where it is ahead
-    /// by value, NaN where `earlier` is not, or `earlier` is the identity.
+    /// `earlier` holds (or is invalid with index `u32::MAX`): an invalid `later` never overwrites
+    /// `earlier`, any valid `later` overwrites an invalid `earlier`, and between two valid reads
+    /// a tie keeps `earlier` so `later` wins only when ahead by value or NaN while `earlier` is
+    /// not NaN.
     pub fn combine_later(earlier: Self, later: Self, #[comptime] monoid: Monoid) -> Self {
         ordered_only(monoid);
-        let takes = later_takes::<E, N>(earlier.value, earlier.index, later.value, monoid);
+        let takes = later_takes::<E, N>(
+            earlier.value,
+            earlier.index,
+            later.value,
+            later.index,
+            monoid,
+        );
         Indexed::<E, N> {
             value: select_many(takes, later.value, earlier.value),
             index: select_many(takes, later.index, earlier.index),
         }
     }
+
+    /// Folds the `N` vector lanes into a single scalar `Indexed<E, Const<1>>` using a balanced
+    /// pairwise binary tree under `monoid`.
+    pub fn reduce_lanes(self, #[comptime] monoid: Monoid) -> Indexed<E, Const<1>> {
+        ordered_only(monoid);
+        reduce_indexed_tree::<E, N>(self, 0usize, N::value(), monoid)
+    }
 }
 
-/// Where `later`, read at a higher index than `held` was read at (`held_index`), beats it: past
-/// it in the monoid's order or NaN, while `held` is no NaN; or anywhere `held` is no read yet
-/// (the identity, at index `u32::MAX`).
+#[cube]
+impl<E: Numeric> Indexed<E, Const<1>> {
+    /// Wraps a scalar `(value, index)` pair as a 1-lane [`Indexed`].
+    pub fn from_scalars(value: E, index: u32) -> Self {
+        Indexed::<E, Const<1>>::new(Vector::new(value), Vector::new(index))
+    }
+
+    /// Scalar winning value.
+    pub fn scalar_value(self) -> E {
+        self.value.extract(0usize)
+    }
+
+    /// Scalar winning index (`u32::MAX` if empty/invalid).
+    pub fn scalar_index(self) -> u32 {
+        self.index.extract(0usize)
+    }
+}
+
+/// Balanced pairwise binary-tree fold over lanes `lo..hi` (`lo < hi`).
+#[cube]
+fn reduce_indexed_tree<E: Numeric, N: Size>(
+    x: Indexed<E, N>,
+    #[comptime] lo: usize,
+    #[comptime] hi: usize,
+    #[comptime] monoid: Monoid,
+) -> Indexed<E, Const<1>> {
+    if comptime!(hi - lo == 1) {
+        Indexed::<E, Const<1>>::from_scalars(x.value.extract(lo), x.index.extract(lo))
+    } else {
+        let mid = comptime!(lo + (hi - lo) / 2);
+        let left = reduce_indexed_tree::<E, N>(x, lo, mid, monoid);
+        let right = reduce_indexed_tree::<E, N>(x, mid, hi, monoid);
+        Indexed::<E, Const<1>>::combine(left, right, monoid)
+    }
+}
+
+/// Where `later`, read at `later_index` (higher than `held_index`, or `u32::MAX` when invalid),
+/// beats `held`: invalid `later` never takes over; any valid `later` beats an invalid `held`
+/// (`held_index == u32::MAX`) regardless of payload; otherwise `later` wins when ahead in the
+/// monoid's order or NaN while `held` is not NaN.
 #[cube(harness)]
 fn later_takes<E: Numeric, N: Size>(
     held: Vector<E, N>,
     held_index: Vector<u32, N>,
     later: Vector<E, N>,
+    later_index: Vector<u32, N>,
     #[comptime] monoid: Monoid,
 ) -> Vector<bool, N> {
+    let sentinel = Vector::<u32, N>::new(u32::MAX);
+    let later_valid = !later_index.equal(&sentinel);
     let takes = ahead::<E, N>(later, held, monoid);
     let elem = elem_type_of::<E>();
     let takes = if comptime!(elem.is_float()) {
@@ -59,8 +118,8 @@ fn later_takes<E: Numeric, N: Size>(
     } else {
         takes
     };
-    let holds_no_read = held_index.equal(&Vector::new(u32::MAX));
-    takes.or(holds_no_read)
+    let holds_no_read = held_index.equal(&sentinel);
+    later_valid.vec_and(takes.or(holds_no_read))
 }
 
 #[cube]
@@ -84,9 +143,14 @@ impl<E: Numeric, N: Size> Carrier for Indexed<E, N> {
 
     fn across(value: Self, #[comptime] share: UnitShare, #[comptime] monoid: Monoid) -> Self {
         ordered_only(monoid);
+        let hardware = comptime::hardware_properties().comptime();
+        let share = comptime!(if hardware.plane_size_max <= 1 {
+            UnitShare::Whole
+        } else {
+            share
+        });
         match share {
             UnitShare::Repeated | UnitShare::Whole => value,
-            // The winning value, then the lowest index among the units that hold it.
             UnitShare::Plane => Indexed::<E, N>::across_plane(value, monoid),
             UnitShare::Group { unit_bits } => {
                 Indexed::<E, N>::across_group(value, unit_bits, monoid)
@@ -97,36 +161,63 @@ impl<E: Numeric, N: Size> Carrier for Indexed<E, N> {
 
 #[cube]
 impl<E: Numeric, N: Size> Indexed<E, N> {
-    /// The plane's winning value, then the lowest index among the units that hold it.
+    /// Descending butterfly XOR across the full plane using [`Indexed::combine`], followed by
+    /// leader `plane_broadcast` from lane `0` so ties (including `-0.0` vs `+0.0` and NaNs) keep
+    /// the exact winning value bits of the lowest index across every lane.
     fn across_plane(value: Self, #[comptime] monoid: Monoid) -> Self {
-        let best = Vector::<E, N>::across(value.value, UnitShare::Plane, monoid);
-        let holder = select_many(
-            same_value::<E, N>(value.value, best),
-            value.index,
-            Vector::new(u32::MAX),
-        );
-        Indexed::<E, N> {
-            value: best,
-            index: plane_min(holder),
-        }
-    }
-
-    /// The pairs of the units whose index differs only in `unit_bits`, swapped and combined one
-    /// bit at a time.
-    fn across_group(value: Self, #[comptime] unit_bits: usize, #[comptime] monoid: Monoid) -> Self {
+        let hardware = comptime::hardware_properties().comptime();
         let mut total = value;
-        #[unroll]
-        for bit in 0..comptime!(usize::BITS - unit_bits.leading_zeros()) {
-            if unit_bits & (1 << bit) != 0 {
-                total = Indexed::<E, N>::combined_across_bit(total, bit, monoid);
+        if comptime!(
+            hardware.plane_size_min == hardware.plane_size_max
+                && hardware.plane_size_min.is_power_of_two()
+        ) {
+            let unit_bits = comptime!((hardware.plane_size_min as usize) - 1);
+            let width = comptime!(usize::BITS - unit_bits.leading_zeros());
+            #[unroll]
+            for step in 0..width {
+                let bit = comptime!(width - 1 - step);
+                if unit_bits & (1 << bit) != 0 {
+                    total = Indexed::<E, N>::combined_across_mask(total, 1u32 << bit, monoid);
+                }
+            }
+        } else {
+            let mut offset = PLANE_DIM / 2u32;
+            while offset > 0u32 {
+                total = Indexed::<E, N>::combined_across_mask(total, offset, monoid);
+                offset /= 2u32;
             }
         }
-        total
+        Indexed::<E, N> {
+            value: plane_broadcast(total.value, 0u32),
+            index: plane_broadcast(total.index, 0u32),
+        }
     }
 
-    /// `total` combined with the pair of the unit whose index differs in bit `bit`.
-    fn combined_across_bit(total: Self, #[comptime] bit: u32, #[comptime] monoid: Monoid) -> Self {
-        let mask = 1u32 << bit;
+    /// Descending butterfly XOR across the group defined by `unit_bits`, followed by broadcast
+    /// from the group's lowest-index leader lane (`UNIT_POS_PLANE & !unit_bits`).
+    fn across_group(value: Self, #[comptime] unit_bits: usize, #[comptime] monoid: Monoid) -> Self {
+        if comptime!(unit_bits == 0) {
+            value
+        } else {
+            let mut total = value;
+            let width = comptime!(usize::BITS - unit_bits.leading_zeros());
+            #[unroll]
+            for step in 0..width {
+                let bit = comptime!(width - 1 - step);
+                if unit_bits & (1 << bit) != 0 {
+                    total = Indexed::<E, N>::combined_across_mask(total, 1u32 << bit, monoid);
+                }
+            }
+            let leader_lane = UNIT_POS_PLANE & comptime!(!(unit_bits as u32));
+            Indexed::<E, N> {
+                value: plane_shuffle(total.value, leader_lane),
+                index: plane_shuffle(total.index, leader_lane),
+            }
+        }
+    }
+
+    /// `total` combined with the pair of the unit whose index differs by `mask`.
+    fn combined_across_mask(total: Self, mask: u32, #[comptime] monoid: Monoid) -> Self {
         let other = Indexed::<E, N> {
             value: plane_shuffle_xor(total.value, mask),
             index: plane_shuffle_xor(total.index, mask),
@@ -135,18 +226,23 @@ impl<E: Numeric, N: Size> Indexed<E, N> {
     }
 }
 
-/// Where `lhs` wins over `rhs` under `monoid`: by value, then by the lower index.
+/// Where `lhs` wins over `rhs` under `monoid`: validity first (`index != u32::MAX` beats invalid
+/// regardless of unused value payload), then by value, then by the lower index.
 #[cube]
 pub fn wins<E: Numeric, N: Size>(
     lhs: Indexed<E, N>,
     rhs: Indexed<E, N>,
     #[comptime] monoid: Monoid,
 ) -> Vector<bool, N> {
-    select_many(
+    let sentinel = Vector::<u32, N>::new(u32::MAX);
+    let lhs_invalid = lhs.index.equal(&sentinel);
+    let rhs_invalid = rhs.index.equal(&sentinel);
+    let by_value_or_index = select_many(
         same_value::<E, N>(lhs.value, rhs.value),
         lhs.index.less_than(&rhs.index),
         ahead::<E, N>(lhs.value, rhs.value, monoid),
-    )
+    );
+    rhs_invalid.or((!lhs_invalid).vec_and(by_value_or_index))
 }
 
 /// Refuses `Sum` and `Prod`, which an index has no meaning under.
@@ -211,6 +307,7 @@ pub fn nan_lanes<E: Numeric, N: Size>(value: Vector<E, N>) -> Vector<bool, N> {
 mod tests {
     use super::*;
     extern crate cubecl as cubecl_runtime;
+    use cubecl::ir::{ElemType, FloatKind, IntKind, UIntKind};
     use cubecl_runtime::TestRuntime;
 
     /// Larger, smaller, a NaN against a number, and equal: under `Max` the larger and the NaN win.
@@ -243,6 +340,7 @@ mod tests {
             &[1.0, 2.0, 2.0, f32::NAN],
             &[0, 0, 0, 0],
             &[2.0, 2.0, f32::NAN, 3.0],
+            &[1, 1, 1, 1],
             Monoid::Max,
         );
         assert_eq!(takes, [true, false, true, false]);
@@ -256,22 +354,24 @@ mod tests {
             &[2.0, 2.0, 2.0, f32::NAN],
             &[0, 0, 0, 0],
             &[1.0, 2.0, f32::NAN, 0.0],
+            &[1, 1, 1, 1],
             Monoid::Min,
         );
         assert_eq!(takes, [true, false, true, false]);
     }
 
-    /// The identity, which holds no read, is taken over by any read: one level with it, one
-    /// behind it in the monoid's order, and a NaN.
+    /// The identity, which holds no read, is taken over by any valid read (even if the invalid
+    /// slot carries a dirty payload), while an invalid later read never takes over.
     #[test]
-    fn any_read_takes_over_the_identity() {
-        let takes = later_takes::harness::<TestRuntime, f32, Const<3>>(
-            &[f32::NEG_INFINITY; 3],
-            &[u32::MAX; 3],
-            &[f32::NEG_INFINITY, 0.0, f32::NAN],
+    fn validity_beats_payload_in_later_takes() {
+        let takes = later_takes::harness::<TestRuntime, f32, Const<4>>(
+            &[f32::NEG_INFINITY, f32::NAN, -5.0, -5.0],
+            &[u32::MAX, u32::MAX, 0, 0],
+            &[f32::NEG_INFINITY, -5.0, f32::NAN, 100.0],
+            &[0, 2, u32::MAX, u32::MAX],
             Monoid::Max,
         );
-        assert_eq!(takes, [true, true, true]);
+        assert_eq!(takes, [true, true, false, false]);
     }
 
     /// Equal numbers, two NaNs, a NaN against a number, and different numbers.
@@ -282,5 +382,231 @@ mod tests {
             &[1.0, f32::NAN, 0.0, 3.0],
         );
         assert_eq!(same, [true, true, false, false]);
+    }
+
+    #[cube(launch_unchecked)]
+    fn combine_indexed_kernel<E: Numeric, N: Size>(
+        a_val: &[E],
+        a_idx: &[u32],
+        b_val: &[E],
+        b_idx: &[u32],
+        out_val: &mut [E],
+        out_idx: &mut [u32],
+        #[comptime] monoid: Monoid,
+        #[define(E)] _e: ElemType,
+    ) {
+        let i = ABSOLUTE_POS;
+        let lhs = Indexed::<E, N> {
+            value: a_val.as_vectorized().with_vector_size::<N>()[i],
+            index: a_idx.as_vectorized().with_vector_size::<N>()[i],
+        };
+        let rhs = Indexed::<E, N> {
+            value: b_val.as_vectorized().with_vector_size::<N>()[i],
+            index: b_idx.as_vectorized().with_vector_size::<N>()[i],
+        };
+        let c = Indexed::<E, N>::combine(lhs, rhs, monoid);
+        out_val.as_vectorized_mut().with_vector_size_mut::<N>()[i] = c.value;
+        out_idx.as_vectorized_mut().with_vector_size_mut::<N>()[i] = c.index;
+    }
+
+    #[cube(launch_unchecked)]
+    fn across_plane_indexed_kernel<E: Numeric>(
+        in_val: &[E],
+        in_idx: &[u32],
+        out_val: &mut [E],
+        out_idx: &mut [u32],
+        #[comptime] monoid: Monoid,
+        #[define(E)] _e: ElemType,
+    ) {
+        let i = ABSOLUTE_POS;
+        let item = Indexed::<E, Const<1>>::from_scalars(in_val[i], in_idx[i]);
+        let total = Indexed::<E, Const<1>>::across(item, UnitShare::Plane, monoid);
+        out_val[i] = total.scalar_value();
+        out_idx[i] = total.scalar_index();
+    }
+
+    #[test]
+    fn wins_is_validity_aware_regardless_of_dirty_invalid_payload() {
+        let client = cubecl_runtime::test_device().client();
+        // Negative-only valid vs dirty 0.0/+inf/NaN invalid (Max), and positive-only valid vs
+        // dirty -inf/NaN invalid (Min), plus signed zero tie-break.
+        let a_val = [
+            -5.0f32,
+            0.0,
+            f32::NAN,
+            -0.0,
+            5.0,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            0.0,
+        ];
+        let a_idx = [3u32, u32::MAX, u32::MAX, 0, 4, u32::MAX, u32::MAX, 0];
+        let b_val = [0.0f32, -5.0, -5.0, 0.0, 0.0, 5.0, 5.0, -0.0];
+        let b_idx = [u32::MAX, 3, 3, 1, u32::MAX, 4, 4, 1];
+
+        for (monoid, want_val_bits, want_idx) in [
+            (
+                Monoid::Max,
+                [
+                    (-5.0f32).to_bits(),
+                    (-5.0f32).to_bits(),
+                    (-5.0f32).to_bits(),
+                    (-0.0f32).to_bits(),
+                    5.0f32.to_bits(),
+                    5.0f32.to_bits(),
+                    5.0f32.to_bits(),
+                    0.0f32.to_bits(),
+                ],
+                [3u32, 3, 3, 0, 4, 4, 4, 0],
+            ),
+            (
+                Monoid::Min,
+                [
+                    (-5.0f32).to_bits(),
+                    (-5.0f32).to_bits(),
+                    (-5.0f32).to_bits(),
+                    (-0.0f32).to_bits(),
+                    5.0f32.to_bits(),
+                    5.0f32.to_bits(),
+                    5.0f32.to_bits(),
+                    0.0f32.to_bits(),
+                ],
+                [3u32, 3, 3, 0, 4, 4, 4, 0],
+            ),
+        ] {
+            let av_h = client.create_from_slice(f32::as_bytes(&a_val));
+            let ai_h = client.create_from_slice(u32::as_bytes(&a_idx));
+            let bv_h = client.create_from_slice(f32::as_bytes(&b_val));
+            let bi_h = client.create_from_slice(u32::as_bytes(&b_idx));
+            let ov_h = client.empty(a_val.len() * 4);
+            let oi_h = client.empty(a_idx.len() * 4);
+            unsafe {
+                combine_indexed_kernel::launch_unchecked(
+                    &client,
+                    CubeCount::new_1d(1),
+                    CubeDim::new_1d(2),
+                    4,
+                    BufferArg::from_raw_parts(av_h, a_val.len()),
+                    BufferArg::from_raw_parts(ai_h, a_idx.len()),
+                    BufferArg::from_raw_parts(bv_h, b_val.len()),
+                    BufferArg::from_raw_parts(bi_h, b_idx.len()),
+                    BufferArg::from_raw_parts(ov_h.clone(), a_val.len()),
+                    BufferArg::from_raw_parts(oi_h.clone(), a_idx.len()),
+                    monoid,
+                    ElemType::Float(FloatKind::F32),
+                );
+            }
+            let ov = f32::from_bytes(&client.read_one_unchecked(ov_h)).to_vec();
+            let oi = u32::from_bytes(&client.read_one_unchecked(oi_h)).to_vec();
+            for k in 0..a_val.len() {
+                assert_eq!(ov[k].to_bits(), want_val_bits[k], "{monoid:?} lane {k}");
+                assert_eq!(oi[k], want_idx[k], "{monoid:?} lane {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn across_plane_preserves_signed_zero_bits_and_ignores_dirty_inactive_lanes() {
+        let client = cubecl_runtime::test_device().client();
+        let plane = client.properties().hardware.plane_size_max as usize;
+        if plane < 4 {
+            return;
+        }
+        // [-0.0 (idx 0), +0.0 (idx 1), inactive dirty NaN / +inf / 0.0 on rest]
+        let mut vals = vec![f32::NAN; plane];
+        let mut idxs = vec![u32::MAX; plane];
+        vals[0] = -0.0;
+        idxs[0] = 0;
+        vals[1] = 0.0;
+        idxs[1] = 1;
+        vals[2] = -0.0;
+        idxs[2] = 2;
+
+        for monoid in [Monoid::Max, Monoid::Min] {
+            let iv_h = client.create_from_slice(f32::as_bytes(&vals));
+            let ii_h = client.create_from_slice(u32::as_bytes(&idxs));
+            let ov_h = client.empty(plane * 4);
+            let oi_h = client.empty(plane * 4);
+            unsafe {
+                across_plane_indexed_kernel::launch_unchecked(
+                    &client,
+                    CubeCount::new_1d(1),
+                    CubeDim::new_1d(plane as u32),
+                    BufferArg::from_raw_parts(iv_h, plane),
+                    BufferArg::from_raw_parts(ii_h, plane),
+                    BufferArg::from_raw_parts(ov_h.clone(), plane),
+                    BufferArg::from_raw_parts(oi_h.clone(), plane),
+                    monoid,
+                    ElemType::Float(FloatKind::F32),
+                );
+            }
+            let ov = f32::from_bytes(&client.read_one_unchecked(ov_h)).to_vec();
+            let oi = u32::from_bytes(&client.read_one_unchecked(oi_h)).to_vec();
+            for lane in 0..plane {
+                assert_eq!(
+                    ov[lane].to_bits(),
+                    (-0.0f32).to_bits(),
+                    "{monoid:?} lane {lane}: expected -0.0"
+                );
+                assert_eq!(oi[lane], 0, "{monoid:?} lane {lane}");
+            }
+        }
+
+        // Integer type-bound ragged row (all i8::MIN valid lanes + dirty i8::MAX invalid lanes)
+        let mut iv = vec![i8::MAX; plane];
+        let mut ii = vec![u32::MAX; plane];
+        iv[0] = i8::MIN;
+        ii[0] = 0;
+        iv[1] = i8::MIN;
+        ii[1] = 1;
+        let iv_h = client.create_from_slice(i8::as_bytes(&iv));
+        let ii_h = client.create_from_slice(u32::as_bytes(&ii));
+        let ov_h = client.empty(plane);
+        let oi_h = client.empty(plane * 4);
+        unsafe {
+            across_plane_indexed_kernel::launch_unchecked(
+                &client,
+                CubeCount::new_1d(1),
+                CubeDim::new_1d(plane as u32),
+                BufferArg::from_raw_parts(iv_h, plane),
+                BufferArg::from_raw_parts(ii_h, plane),
+                BufferArg::from_raw_parts(ov_h.clone(), plane),
+                BufferArg::from_raw_parts(oi_h.clone(), plane),
+                Monoid::Max,
+                ElemType::Int(IntKind::I8),
+            );
+        }
+        let ov = i8::from_bytes(&client.read_one_unchecked(ov_h)).to_vec();
+        let oi = u32::from_bytes(&client.read_one_unchecked(oi_h)).to_vec();
+        assert_eq!(ov, vec![i8::MIN; plane]);
+        assert_eq!(oi, vec![0u32; plane]);
+
+        // Unsigned u8 ragged row (all 0 valid + dirty 255 invalid under Max, and all 255 valid +
+        // dirty 0 invalid under Min)
+        let mut uv = vec![255u8; plane];
+        let mut ui = vec![u32::MAX; plane];
+        uv[0] = 0;
+        ui[0] = 5;
+        let uv_h = client.create_from_slice(u8::as_bytes(&uv));
+        let ui_h = client.create_from_slice(u32::as_bytes(&ui));
+        let ov_h = client.empty(plane);
+        let oi_h = client.empty(plane * 4);
+        unsafe {
+            across_plane_indexed_kernel::launch_unchecked(
+                &client,
+                CubeCount::new_1d(1),
+                CubeDim::new_1d(plane as u32),
+                BufferArg::from_raw_parts(uv_h, plane),
+                BufferArg::from_raw_parts(ui_h, plane),
+                BufferArg::from_raw_parts(ov_h.clone(), plane),
+                BufferArg::from_raw_parts(oi_h.clone(), plane),
+                Monoid::Max,
+                ElemType::UInt(UIntKind::U8),
+            );
+        }
+        let ov = u8::from_bytes(&client.read_one_unchecked(ov_h)).to_vec();
+        let oi = u32::from_bytes(&client.read_one_unchecked(oi_h)).to_vec();
+        assert_eq!(ov, vec![0u8; plane]);
+        assert_eq!(oi, vec![5u32; plane]);
     }
 }

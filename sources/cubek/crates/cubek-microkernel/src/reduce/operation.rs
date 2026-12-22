@@ -10,6 +10,7 @@ use cubecl::tile::{Monoid, TOP_K_UNROLL_BUDGET};
 /// | `MaxAbs` | `abs` | `Max` | the values | – |
 /// | `Any` | `x != 0` | `Max` | the values | – |
 /// | `All` | `x != 0` | `Min` | the values | – |
+/// | `BitXor` | – | `BitXor` | the values | – |
 /// | `ArgMax`, `ArgMin` | – | `Max`, `Min` | [`Indexed`](cubecl::tile::Indexed) | its index |
 /// | `TopK` | – | `Max` | [`TopValues`](cubecl::tile::TopValues) | its values |
 /// | `ArgTopK` | – | `Max` | [`TopK`](cubecl::tile::TopK) | its indices |
@@ -23,6 +24,7 @@ pub enum ReduceOperation {
     MaxAbs,
     Any,
     All,
+    BitXor,
     ArgMax,
     ArgMin,
     /// The `k` largest values, largest first.
@@ -146,6 +148,7 @@ impl ReduceOperation {
             Self::Max | Self::MaxAbs | Self::Any | Self::ArgMax => Monoid::Max,
             Self::TopK { .. } | Self::ArgTopK { .. } => Monoid::Max,
             Self::Min | Self::All | Self::ArgMin => Monoid::Min,
+            Self::BitXor => Monoid::BitXor,
         }
     }
 
@@ -158,6 +161,7 @@ impl ReduceOperation {
             Self::Prod | Self::All => Monoid::Prod,
             Self::Max | Self::ArgMax | Self::TopK { .. } | Self::ArgTopK { .. } => Monoid::Max,
             Self::Min | Self::ArgMin => Monoid::Min,
+            Self::BitXor => Monoid::BitXor,
         }
     }
 
@@ -240,6 +244,7 @@ impl ReduceOperation {
             Self::MaxAbs => vec![ranked(&magnitudes(row), Rank::Largest)[0].0],
             Self::Any => vec![flag_of_holds(row.iter().any(|value| *value != 0.0))],
             Self::All => vec![flag_of_holds(row.iter().all(|value| *value != 0.0))],
+            Self::BitXor => vec![row.iter().fold(0i64, |acc, &v| acc ^ (v as i64)) as f32],
             Self::ArgMax => vec![ranked(row, Rank::Largest)[0].1 as f32],
             Self::ArgMin => vec![ranked(row, Rank::Smallest)[0].1 as f32],
             Self::TopK { k } => best_k(row, k, |(value, _)| value, f32::NEG_INFINITY),
@@ -374,6 +379,7 @@ mod tests {
     table_row!(max_abs: ReduceOperation::MaxAbs => Monoid::Max, ReadMap::Abs, ReduceCarrier::Values);
     table_row!(any: ReduceOperation::Any => Monoid::Max, ReadMap::NonZero, ReduceCarrier::Values);
     table_row!(all: ReduceOperation::All => Monoid::Min, ReadMap::NonZero, ReduceCarrier::Values);
+    table_row!(bit_xor: ReduceOperation::BitXor => Monoid::BitXor, ReadMap::AsRead, ReduceCarrier::Values);
     table_row!(arg_max: ReduceOperation::ArgMax => Monoid::Max, ReadMap::AsRead, ReduceCarrier::Indexed);
     table_row!(arg_min: ReduceOperation::ArgMin => Monoid::Min, ReadMap::AsRead, ReduceCarrier::Indexed);
     table_row!(top_5: ReduceOperation::TopK { k: 5 } => Monoid::Max, ReadMap::AsRead, ReduceCarrier::TopValues { k: 5 });
@@ -398,6 +404,7 @@ mod tests {
     writes!(a_max_writes_values: ReduceOperation::Max => ReduceWrites::Values);
     writes!(a_top_k_writes_values: ReduceOperation::TopK { k: 2 } => ReduceWrites::Values);
     writes!(an_any_writes_values: ReduceOperation::Any => ReduceWrites::Values);
+    writes!(a_bit_xor_writes_values: ReduceOperation::BitXor => ReduceWrites::Values);
 
     #[test]
     fn a_top_k_writes_k_cells() {
@@ -446,6 +453,7 @@ mod tests {
     edge_reads!(an_arg_top_k_edge_reads_its_identity: ReduceOperation::ArgTopK { k: 3 } => Monoid::Max);
     edge_reads!(a_min_edge_reads_its_identity: ReduceOperation::Min => Monoid::Min);
     edge_reads!(an_arg_min_edge_reads_its_identity: ReduceOperation::ArgMin => Monoid::Min);
+    edge_reads!(a_bit_xor_edge_reads_zero: ReduceOperation::BitXor => Monoid::BitXor);
 
     /// Lines `LINE_LANE_COUNT` wide of f32 values.
     const LINE_LANE_COUNT: usize = 2;

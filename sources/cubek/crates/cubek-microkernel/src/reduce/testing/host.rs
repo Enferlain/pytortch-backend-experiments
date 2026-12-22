@@ -178,7 +178,7 @@ fn side_by_side(rows: &[Vec<f32>], value_count: usize) -> Vec<f32> {
 /// The identity of what `operation` combines a row's edge with, as an f32.
 fn edge_identity(operation: ReduceOperation) -> f32 {
     match operation.edge_monoid() {
-        Monoid::Sum => 0.0,
+        Monoid::Sum | Monoid::BitXor => 0.0,
         Monoid::Prod => 1.0,
         Monoid::Max => f32::NEG_INFINITY,
         Monoid::Min => f32::INFINITY,

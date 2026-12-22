@@ -629,6 +629,7 @@ impl ComposeProgram for AffineCenterProgram {
         arg: &mut Self::Arg,
         _row: usize,
         reduced_results: &Sequence<Acc>,
+        _reduced_indices: &Sequence<u32>,
         outer_words: &mut Sequence<u32>,
         #[comptime] _barrier: usize,
     ) {

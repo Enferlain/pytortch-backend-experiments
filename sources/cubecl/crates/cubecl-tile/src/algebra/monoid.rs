@@ -21,6 +21,8 @@ pub enum Monoid {
     Max,
     /// `min(acc, val)`, NaN kept; identity `+inf` on floats, the highest value on integers.
     Min,
+    /// `acc ^ val` on integers, identity `0`.
+    BitXor,
 }
 
 #[cube]
@@ -32,6 +34,14 @@ impl Monoid {
             Monoid::Prod => E::from_int(1),
             Monoid::Max => lowest::<E>(),
             Monoid::Min => highest::<E>(),
+            Monoid::BitXor => {
+                let elem = elem_type_of::<E>();
+                comptime!(assert!(
+                    !elem.is_float(),
+                    "Monoid::BitXor requires an integer element type, got {elem:?}"
+                ));
+                E::from_int(0)
+            }
         }
     }
 

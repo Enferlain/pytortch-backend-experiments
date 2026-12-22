@@ -121,7 +121,7 @@ fn cases(n: usize) -> Vec<(&'static str, Vec<f32>)> {
 }
 
 fn check(got: (f32, u32), want: (f32, u32), what: &str) {
-    let same_value = (got.0.is_nan() && want.0.is_nan()) || got.0 == want.0;
+    let same_value = (got.0.is_nan() && want.0.is_nan()) || got.0.to_bits() == want.0.to_bits();
     assert!(
         same_value && got.1 == want.1,
         "{what}: got {got:?}, want {want:?}"

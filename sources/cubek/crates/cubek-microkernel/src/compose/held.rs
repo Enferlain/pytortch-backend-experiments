@@ -113,7 +113,7 @@ impl ComposeHeldShape {
         acc_regs_per_lane: u32,
         spec: &ComposeSpec,
     ) -> bool {
-        if !spec.has_welford() {
+        if !spec.has_welford() && !spec.has_indexed() {
             return true;
         }
         let acc_and_temp = spec.max_streaming_acc_and_temp_regs(vector_width, acc_regs_per_lane);

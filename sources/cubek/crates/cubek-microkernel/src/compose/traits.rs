@@ -4,6 +4,7 @@
 use crate::reduce::ReduceOperation;
 use core::marker::PhantomData;
 use cubecl::ir::ElemType;
+use cubecl::tile::Monoid;
 use cubecl::{self as cubecl, CubeType, CubeTypeMut, cube, prelude::*};
 
 /// Family of per-line register-held live values parameterized by vector line width `N`.
@@ -71,6 +72,14 @@ pub enum ReduceItemKind {
     /// Coupled Welford combine over `(mean, m2, weight)` partials (`input_arity = 3`,
     /// `accumulator_state_arity = 3`, `result_arity = 3`: `[mean, m2, weight]`).
     WelfordCombine,
+    /// Coupled argmax over scalar values (`input_arity = 1`,
+    /// `accumulator_state_arity = 2` `[value: Acc, index: u32]`, `result_arity = 1`,
+    /// `index_arity = 1`).
+    ArgMax,
+    /// Coupled argmin over scalar values (`input_arity = 1`,
+    /// `accumulator_state_arity = 2` `[value: Acc, index: u32]`, `result_arity = 1`,
+    /// `index_arity = 1`).
+    ArgMin,
 }
 
 /// Comptime specification of one reduction item inside a [`BarrierSpec`].
@@ -126,11 +135,36 @@ impl ReduceItemSpec {
         }
     }
 
+    /// Constructs a coupled `ArgMax` item (`input_arity = 1`, `accumulator_state_arity = 2`,
+    /// `result_arity = 1` value + `1` `u32` index).
+    pub const fn arg_max() -> Self {
+        Self {
+            kind: ReduceItemKind::ArgMax,
+            input_arity: 1,
+            accumulator_state_arity: 2,
+            result_arity: 1,
+        }
+    }
+
+    /// Constructs a coupled `ArgMin` item (`input_arity = 1`, `accumulator_state_arity = 2`,
+    /// `result_arity = 1` value + `1` `u32` index).
+    pub const fn arg_min() -> Self {
+        Self {
+            kind: ReduceItemKind::ArgMin,
+            input_arity: 1,
+            accumulator_state_arity: 2,
+            result_arity: 1,
+        }
+    }
+
     /// Returns the scalar [`ReduceOperation`] if this item is [`ReduceItemKind::Scalar`].
     pub const fn scalar_operation(&self) -> Option<ReduceOperation> {
         match self.kind {
             ReduceItemKind::Scalar(op) => Some(op),
-            ReduceItemKind::WelfordReduce | ReduceItemKind::WelfordCombine => None,
+            ReduceItemKind::WelfordReduce
+            | ReduceItemKind::WelfordCombine
+            | ReduceItemKind::ArgMax
+            | ReduceItemKind::ArgMin => None,
         }
     }
 
@@ -142,10 +176,32 @@ impl ReduceItemSpec {
         )
     }
 
+    /// Whether this item uses the coupled [`Indexed`](cubecl::tile::Indexed) `(value, index)`
+    /// accumulator (`ArgMax` or `ArgMin`).
+    pub const fn is_indexed(&self) -> bool {
+        matches!(self.kind, ReduceItemKind::ArgMax | ReduceItemKind::ArgMin)
+    }
+
+    /// Number of `u32` winning indices delivered to `eval_outer` for this item (`1` for
+    /// `ArgMax`/`ArgMin`, `0` otherwise).
+    pub const fn index_arity(&self) -> usize {
+        if self.is_indexed() { 1 } else { 0 }
+    }
+
+    /// Combining [`Monoid`] for an indexed item (`Monoid::Max` for `ArgMax`, `Monoid::Min` for
+    /// `ArgMin`).
+    pub const fn indexed_monoid(&self) -> Option<Monoid> {
+        match self.kind {
+            ReduceItemKind::ArgMax => Some(Monoid::Max),
+            ReduceItemKind::ArgMin => Some(Monoid::Min),
+            _ => None,
+        }
+    }
+
     /// Per-unit 32-bit accumulator-state registers kept live across the unit loop in `Streaming`
     /// mode for `vector_width` lanes, `barrier_item_count` items in the barrier, and
-    /// `acc_regs_per_lane` 32-bit registers per accumulator scalar (`1` for `f32`/`f16`/`bf16`,
-    /// `2` for `f64`).
+    /// `acc_regs_per_lane` 32-bit registers per accumulator scalar (`1` for `<= 32`-bit types,
+    /// `2` for `64`-bit types).
     pub const fn streaming_accumulator_regs(
         &self,
         vector_width: usize,
@@ -178,6 +234,11 @@ impl ReduceItemSpec {
                 arity
                     .saturating_mul(lanes)
                     .saturating_mul(acc_regs_per_lane)
+            }
+            ReduceItemKind::ArgMax | ReduceItemKind::ArgMin => {
+                let lanes = if vw > 1 { vw } else { 4 };
+                // Each lane keeps `Acc` (`acc_regs_per_lane`) + `u32` index (`1` reg).
+                lanes.saturating_mul(acc_regs_per_lane.saturating_add(1))
             }
         }
     }
@@ -238,12 +299,28 @@ impl BarrierSpec {
         self.items.iter().any(ReduceItemSpec::is_welford)
     }
 
+    /// Whether this barrier contains any coupled `ArgMax`/`ArgMin` item.
+    pub fn has_indexed(&self) -> bool {
+        self.items.iter().any(ReduceItemSpec::is_indexed)
+    }
+
+    /// Sum of `index_arity` across all items in this barrier.
+    pub fn total_index_arity(&self) -> usize {
+        self.items.iter().map(ReduceItemSpec::index_arity).sum()
+    }
+
     /// Whether every coupled Welford item in this barrier is `WelfordReduce` (uniform per-lane
     /// weight carried in a single scalar register instead of `N` vector lanes).
     pub fn all_welford_are_reduce(&self) -> bool {
         self.items
             .iter()
             .all(|it| !it.is_welford() || matches!(it.kind, ReduceItemKind::WelfordReduce))
+    }
+
+    /// Whether this barrier has Welford items that are all `WelfordReduce` and no indexed items
+    /// (eligible for the scalar-weight `WelfordReduce` streaming fast path).
+    pub fn has_welford_reduce_only(&self) -> bool {
+        self.has_welford() && self.all_welford_are_reduce() && !self.has_indexed()
     }
 
     /// Starting offset into `reduced_inputs` for item `item_idx`.
@@ -282,6 +359,16 @@ impl BarrierSpec {
             .count()
     }
 
+    /// Index among coupled `ArgMax`/`ArgMin` items in `0..item_idx` (also the offset into
+    /// `reduced_indices` / `lane_indices`).
+    pub fn indexed_slot(&self, item_idx: usize) -> usize {
+        self.items
+            .iter()
+            .take(item_idx)
+            .filter(|it| it.is_indexed())
+            .count()
+    }
+
     /// Per-unit working temporary registers live simultaneously with accumulators inside a
     /// coupled barrier's evaluation step (`total_input_arity` operand vectors + 1 scratch vector
     /// for `delta`/`ratio`, scaled by `acc_regs_per_lane`). Scalar-only barriers return `0`
@@ -303,8 +390,8 @@ impl BarrierSpec {
     /// `HeldRow` mode. Preserves the exact Milestone 2A formula for scalar-only barriers.
     ///
     /// When `lines_per_unit == 1`, a coupled barrier performs only a single peeled load and folds
-    /// `reduce_lanes()` immediately with zero loop-carried `Welford<Acc, N>` state (only the
-    /// projected scalar results plus any extra `WelfordCombine` inputs beyond the held slot).
+    /// `reduce_lanes()` immediately with zero loop-carried vector state (only the projected scalar
+    /// results/indices plus any extra `WelfordCombine` inputs beyond the held slot).
     pub fn held_extra_acc_and_temp_regs(
         &self,
         vector_width: usize,
@@ -318,11 +405,11 @@ impl BarrierSpec {
                 .unwrap_or(u32::MAX)
                 .saturating_mul(scalar_chains)
         } else if lines_per_unit <= 1 {
-            // Single-line peel: `Welford::single(x)` / `from_partial(...)` folds `reduce_lanes()`
-            // immediately without carrying `Welford<Acc, N>` across a loop.
+            // Single-line peel: folds `reduce_lanes()` immediately without carrying vector state.
             let extra_results = u32::try_from(self.total_result_arity().saturating_sub(1))
                 .unwrap_or(u32::MAX)
-                .saturating_mul(acc_scale);
+                .saturating_mul(acc_scale)
+                .saturating_add(u32::try_from(self.total_index_arity()).unwrap_or(u32::MAX));
             let combine_extra_inputs = if self.all_welford_are_reduce() {
                 0u32
             } else {
@@ -335,7 +422,7 @@ impl BarrierSpec {
                 .saturating_mul(acc_scale)
             };
             extra_results.saturating_add(combine_extra_inputs)
-        } else if lines_per_unit == 2 && self.all_welford_are_reduce() {
+        } else if lines_per_unit == 2 && self.has_welford_reduce_only() {
             // Two-line pairwise `Welford::combine(single(v0), single(v1))`: line 0 and line 1 are
             // already in `held`, weights are compile-time constants (`1`/`2`), and `reduce_lanes()`
             // runs immediately after the single combine with no loop-carried state or reload temp.
@@ -367,8 +454,12 @@ impl BarrierSpec {
                 .items
                 .iter()
                 .map(|it| {
-                    let item_regs =
-                        if vector_width > 1 && matches!(it.kind, ReduceItemKind::WelfordReduce) {
+                    if it.is_indexed() {
+                        lanes.saturating_mul(acc_scale.saturating_add(1))
+                    } else {
+                        let item_regs = if vector_width > 1
+                            && matches!(it.kind, ReduceItemKind::WelfordReduce)
+                        {
                             // Uniform-weight `WelfordReduce` folds/CSEs per-lane weights across
                             // vector lanes (`mean` + `m2` vectors + 1 shared weight scalar).
                             lanes.saturating_mul(2).saturating_add(1)
@@ -377,7 +468,8 @@ impl BarrierSpec {
                                 .unwrap_or(u32::MAX)
                                 .saturating_mul(lanes)
                         };
-                    item_regs.saturating_mul(acc_scale)
+                        item_regs.saturating_mul(acc_scale)
+                    }
                 })
                 .fold(0u32, u32::saturating_add);
             let temp_regs = self.coupled_working_temp_regs(vector_width, acc_scale);
@@ -402,24 +494,28 @@ impl BarrierSpec {
             } else {
                 4
             };
-            let all_reduce = self.all_welford_are_reduce();
+            let welford_reduce_only = self.has_welford_reduce_only();
             let acc_regs: u32 = self
                 .items
                 .iter()
                 .map(|it| {
-                    let item_regs = if vector_width > 1
-                        && all_reduce
-                        && matches!(it.kind, ReduceItemKind::WelfordReduce)
-                    {
-                        // Scalar-weight WelfordReduce streaming path (matches `ownership.rs`:
-                        // only used when `all_welford_are_reduce()`).
-                        lanes.saturating_mul(2).saturating_add(1)
+                    if it.is_indexed() {
+                        lanes.saturating_mul(acc_scale.saturating_add(1))
                     } else {
-                        u32::try_from(it.accumulator_state_arity)
-                            .unwrap_or(u32::MAX)
-                            .saturating_mul(lanes)
-                    };
-                    item_regs.saturating_mul(acc_scale)
+                        let item_regs = if vector_width > 1
+                            && welford_reduce_only
+                            && matches!(it.kind, ReduceItemKind::WelfordReduce)
+                        {
+                            // Scalar-weight WelfordReduce streaming path (matches `ownership.rs`:
+                            // only used when `has_welford_reduce_only()`).
+                            lanes.saturating_mul(2).saturating_add(1)
+                        } else {
+                            u32::try_from(it.accumulator_state_arity)
+                                .unwrap_or(u32::MAX)
+                                .saturating_mul(lanes)
+                        };
+                        item_regs.saturating_mul(acc_scale)
+                    }
                 })
                 .fold(0u32, u32::saturating_add);
             acc_regs.saturating_add(self.coupled_working_temp_regs(vector_width, acc_scale))
@@ -556,6 +652,20 @@ impl ComposeSpec {
         self.barriers.iter().any(BarrierSpec::has_welford)
     }
 
+    /// Whether any barrier in this spec contains a coupled `ArgMax`/`ArgMin` item.
+    pub fn has_indexed(&self) -> bool {
+        self.barriers.iter().any(BarrierSpec::has_indexed)
+    }
+
+    /// Maximum total projected `u32` winning indices in any single barrier.
+    pub fn max_index_arity(&self) -> usize {
+        self.barriers
+            .iter()
+            .map(BarrierSpec::total_index_arity)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Peak extra accumulator + temporary registers above a single scalar item across all barriers
     /// in `HeldRow` mode.
     pub fn max_held_extra_acc_and_temp_regs(
@@ -652,12 +762,15 @@ pub trait ComposeProgram: Send + core::marker::Sync + 'static {
     /// Runs once on the row leader after `Barrier(barrier)` completes.
     ///
     /// `reduced_results` is a flat `Sequence<Acc>` ordered by each item's `result_arity`
-    /// (`1` scalar per scalar item; `3` projected components for future coupled Welford items).
+    /// (`1` scalar per scalar/indexed item; `3` projected components per coupled Welford item).
+    /// `reduced_indices` is a flat `Sequence<u32>` ordered by indexed items (`1` `u32` index per
+    /// `ArgMax`/`ArgMin` item; empty when the barrier has no indexed items).
     /// `outer_words` has length `spec.total_outer_live_words` and persists across barriers.
     fn eval_outer<Acc: Numeric>(
         arg: &mut Self::Arg,
         row: usize,
         reduced_results: &Sequence<Acc>,
+        reduced_indices: &Sequence<u32>,
         outer_words: &mut Sequence<u32>,
         #[comptime] barrier: usize,
     );

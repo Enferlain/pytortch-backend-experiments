@@ -16,7 +16,7 @@ use cubecl::tile::launch::Decline;
 use cubecl::{CubeCount, CubeDim};
 use cubek_microkernel::compose::{
     ComposeHeldShape, ComposeProgram, GroupReduce, ReduceItemKind,
-    cube_compose_shared_bytes_for_items,
+    cube_compose_shared_bytes_for_spec,
 };
 use cubek_std::Hardware;
 use cubek_std::microkernel::{
@@ -746,6 +746,11 @@ impl<P: ComposeProgram> PreparedComposeLaunch<P> {
             });
         }
         let bp = self.prepared.blueprint();
+        if bp.spec.has_indexed() && reduced_extent >= u32::MAX as usize {
+            return Err(Decline::Unserved {
+                why: "indexed composed reduction requires reduced_extent < u32::MAX",
+            });
+        }
         let lane_count = bp.lane_count.max(1);
         let lines_per_row = if reduced_extent == self.initial_reduced_extent {
             self.initial_lines_per_row
@@ -975,6 +980,11 @@ pub(crate) fn prepare_setting(
             why: "composed reduction requires at least one reduction barrier",
         });
     }
+    if spec.has_indexed() && reduced_extent >= u32::MAX as usize {
+        return Err(Decline::Unserved {
+            why: "indexed composed reduction requires reduced_extent < u32::MAX",
+        });
+    }
     for barrier in &spec.barriers {
         if barrier.items.is_empty() {
             return Err(Decline::Unserved {
@@ -1003,7 +1013,14 @@ pub(crate) fn prepare_setting(
                     }
                     if op.carrier().carries_indices() || op.written_per_row() != 1 {
                         return Err(Decline::Unserved {
-                            why: "composed reduction currently supports single-value scalar carriers only",
+                            why: "composed reduction scalar items support single-value carriers only (use ArgMax/ArgMin item kinds for indexed reductions)",
+                        });
+                    }
+                    if matches!(op, cubek_microkernel::reduce::ReduceOperation::BitXor)
+                        && problem.accumulator.is_float()
+                    {
+                        return Err(Decline::Unserved {
+                            why: "BitXor composed reduction requires an integer accumulator",
                         });
                     }
                 }
@@ -1037,6 +1054,16 @@ pub(crate) fn prepare_setting(
                         });
                     }
                 }
+                ReduceItemKind::ArgMax | ReduceItemKind::ArgMin => {
+                    if item.input_arity != 1
+                        || item.accumulator_state_arity != 2
+                        || item.result_arity != 1
+                    {
+                        return Err(Decline::Unserved {
+                            why: "ArgMax/ArgMin requires input_arity == 1, accumulator_state_arity == 2, and result_arity == 1",
+                        });
+                    }
+                }
             }
         }
     }
@@ -1045,6 +1072,7 @@ pub(crate) fn prepare_setting(
     let lines_per_row = problem.lines_per_row(lane_count);
     let max_units = hw.properties.hardware.max_units_per_cube as usize;
     let max_results = spec.max_result_arity();
+    let max_indices = spec.max_index_arity();
     let max_bcast = spec.max_broadcast_words();
     let held_regs_per_elem = problem
         .retention
@@ -1152,10 +1180,11 @@ pub(crate) fn prepare_setting(
                 _ => (128usize.min(max_units) / units).max(1),
             };
             let shared_memory = groups
-                * group_reduce.shared_bytes_per_group_for_items(
+                * group_reduce.shared_bytes_per_group_for_spec(
                     units,
                     max_results,
                     problem.accumulator.size(),
+                    max_indices,
                     max_bcast,
                 );
             if shared_memory > hw.shared_memory_budget() {
@@ -1275,10 +1304,11 @@ pub(crate) fn prepare_setting(
                     why: "cube plane count exceeds device limits or plane-0 shuffle width",
                 });
             }
-            let shared_memory = cube_compose_shared_bytes_for_items(
+            let shared_memory = cube_compose_shared_bytes_for_spec(
                 planes,
                 max_results,
                 problem.accumulator.size(),
+                max_indices,
                 max_bcast,
             );
             if shared_memory > hw.shared_memory_budget() {

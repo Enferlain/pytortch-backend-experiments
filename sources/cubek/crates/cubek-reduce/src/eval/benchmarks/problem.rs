@@ -108,7 +108,8 @@ impl ReduceProblem {
             | ReduceOperation::TopK { .. }
             | ReduceOperation::ArgTopK { .. }
             | ReduceOperation::Any
-            | ReduceOperation::All => 0.0,
+            | ReduceOperation::All
+            | ReduceOperation::BitXor => 0.0,
         }
     }
 }

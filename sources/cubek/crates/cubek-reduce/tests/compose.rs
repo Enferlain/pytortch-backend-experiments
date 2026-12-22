@@ -17,8 +17,8 @@ use cubecl::{self as cubecl, CubeLaunch, CubeType, cube};
 use cubek_reduce::ReduceOperation;
 use cubek_reduce::compose::{
     BarrierSpec, ComposeCandidate, ComposePrepared, ComposeProgram, ComposeRoutineProblem,
-    ComposeSpec, HeldPair, HeldSlotSpec, ReduceItemSpec, RetentionSummary, VectorHeldFamily,
-    VectorPairHeldFamily,
+    ComposeSpec, HeldPair, HeldSlotSpec, NoHeldFamily, ReduceItemSpec, RetentionSummary,
+    VectorHeldFamily, VectorPairHeldFamily,
 };
 use cubek_std::{Hardware, devices};
 
@@ -81,6 +81,7 @@ impl ComposeProgram for RowCenterProgram {
         arg: &mut Self::Arg,
         row: usize,
         reduced_results: &Sequence<Acc>,
+        _reduced_indices: &Sequence<u32>,
         outer_words: &mut Sequence<u32>,
         #[comptime] _barrier: usize,
     ) {
@@ -179,6 +180,7 @@ impl ComposeProgram for RmsDxProgram {
         arg: &mut Self::Arg,
         row: usize,
         reduced_results: &Sequence<Acc>,
+        _reduced_indices: &Sequence<u32>,
         outer_words: &mut Sequence<u32>,
         #[comptime] _barrier: usize,
     ) {
@@ -293,6 +295,7 @@ impl ComposeProgram for SoftmaxProgram {
         _arg: &mut Self::Arg,
         _row: usize,
         reduced_results: &Sequence<Acc>,
+        _reduced_indices: &Sequence<u32>,
         outer_words: &mut Sequence<u32>,
         #[comptime] barrier: usize,
     ) {
@@ -406,6 +409,7 @@ impl ComposeProgram for TwoPassVarProgram {
         arg: &mut Self::Arg,
         row: usize,
         reduced_results: &Sequence<Acc>,
+        _reduced_indices: &Sequence<u32>,
         outer_words: &mut Sequence<u32>,
         #[comptime] barrier: usize,
     ) {
@@ -507,6 +511,7 @@ impl ComposeProgram for MinMaxProgram {
         arg: &mut Self::Arg,
         row: usize,
         reduced_results: &Sequence<Acc>,
+        _reduced_indices: &Sequence<u32>,
         outer_words: &mut Sequence<u32>,
         #[comptime] _barrier: usize,
     ) {
@@ -615,6 +620,7 @@ impl ComposeProgram for LogSumExpProgram {
         arg: &mut Self::Arg,
         row: usize,
         reduced_results: &Sequence<Acc>,
+        _reduced_indices: &Sequence<u32>,
         outer_words: &mut Sequence<u32>,
         #[comptime] barrier: usize,
     ) {
@@ -1397,6 +1403,7 @@ impl ComposeProgram for MeanProdProgram {
         arg: &mut Self::Arg,
         row: usize,
         reduced_results: &Sequence<Acc>,
+        _reduced_indices: &Sequence<u32>,
         outer_words: &mut Sequence<u32>,
         #[comptime] barrier: usize,
     ) {
@@ -2297,6 +2304,7 @@ impl ComposeProgram for WelfordNormProgram {
         arg: &mut Self::Arg,
         row: usize,
         reduced_results: &Sequence<Acc>,
+        _reduced_indices: &Sequence<u32>,
         outer_words: &mut Sequence<u32>,
         #[comptime] _barrier: usize,
     ) {
@@ -2401,6 +2409,7 @@ impl ComposeProgram for WelfordCombineProgram {
         arg: &mut Self::Arg,
         row: usize,
         reduced_results: &Sequence<Acc>,
+        _reduced_indices: &Sequence<u32>,
         _outer_words: &mut Sequence<u32>,
         #[comptime] _barrier: usize,
     ) {
@@ -2483,6 +2492,7 @@ impl ComposeProgram for WelfordPlusSumProgram {
         arg: &mut Self::Arg,
         row: usize,
         reduced_results: &Sequence<Acc>,
+        _reduced_indices: &Sequence<u32>,
         _outer_words: &mut Sequence<u32>,
         #[comptime] _barrier: usize,
     ) {
@@ -2575,6 +2585,7 @@ impl ComposeProgram for WelfordTwoBarrierProgram {
         arg: &mut Self::Arg,
         row: usize,
         reduced_results: &Sequence<Acc>,
+        _reduced_indices: &Sequence<u32>,
         outer_words: &mut Sequence<u32>,
         #[comptime] barrier: usize,
     ) {
@@ -3463,5 +3474,1044 @@ fn welford_all_topologies_halving_d1_and_short_rows() {
                 );
             }
         }
+    }
+}
+
+// ===========================================================================
+// Integer/Bool/BitXor/All/Any and Coupled ArgMax/ArgMin Composed GPU Tests
+// ===========================================================================
+
+#[derive(CubeLaunch, CubeType)]
+struct ScalarOuterArg<T: Numeric> {
+    x: &'static [T],
+    out: &'static mut [T],
+    lines_per_row: usize,
+}
+
+struct ScalarOuterProgram<T: Numeric>(core::marker::PhantomData<T>);
+
+#[cube]
+impl<T: Numeric> ComposeProgram for ScalarOuterProgram<T> {
+    type Arg = ScalarOuterArg<T>;
+    type Held = NoHeldFamily;
+
+    fn empty_held<N: Size>(_arg: &Self::Arg) -> u32 {
+        0u32
+    }
+
+    fn eval_barrier_held<Acc: Numeric, N: Size>(
+        arg: &Self::Arg,
+        row: usize,
+        line: usize,
+        _held: &mut u32,
+        _outer_words: &Sequence<u32>,
+        reduced_inputs: &mut Sequence<Vector<Acc, N>>,
+        #[comptime] _barrier: usize,
+    ) {
+        let idx = row * arg.lines_per_row + line;
+        let x = arg.x.as_vectorized().with_vector_size::<N>()[idx];
+        reduced_inputs.push(Vector::<Acc, N>::cast_from(x));
+    }
+
+    fn eval_barrier_streaming<Acc: Numeric, N: Size>(
+        arg: &Self::Arg,
+        row: usize,
+        line: usize,
+        _outer_words: &Sequence<u32>,
+        reduced_inputs: &mut Sequence<Vector<Acc, N>>,
+        #[comptime] _barrier: usize,
+    ) {
+        let idx = row * arg.lines_per_row + line;
+        let x = arg.x.as_vectorized().with_vector_size::<N>()[idx];
+        reduced_inputs.push(Vector::<Acc, N>::cast_from(x));
+    }
+
+    fn eval_outer<Acc: Numeric>(
+        arg: &mut Self::Arg,
+        row: usize,
+        reduced_results: &Sequence<Acc>,
+        _reduced_indices: &Sequence<u32>,
+        _outer_words: &mut Sequence<u32>,
+        #[comptime] _barrier: usize,
+    ) {
+        arg.out[row] = T::cast_from(*reduced_results.index(0usize));
+    }
+
+    fn eval_final_held<N: Size>(
+        _arg: &mut Self::Arg,
+        _row: usize,
+        _line: usize,
+        _held: &u32,
+        _outer_words: &Sequence<u32>,
+    ) {
+    }
+
+    fn eval_final_streaming<N: Size>(
+        _arg: &mut Self::Arg,
+        _row: usize,
+        _line: usize,
+        _outer_words: &Sequence<u32>,
+    ) {
+    }
+}
+
+#[derive(CubeLaunch, CubeType)]
+struct IndexedOuterArg<T: Numeric> {
+    x: &'static [T],
+    out_val: &'static mut [T],
+    out_idx: &'static mut [u32],
+    lines_per_row: usize,
+}
+
+struct IndexedOuterProgram<T: Numeric>(core::marker::PhantomData<T>);
+
+#[cube]
+impl<T: Numeric> ComposeProgram for IndexedOuterProgram<T> {
+    type Arg = IndexedOuterArg<T>;
+    type Held = NoHeldFamily;
+
+    fn empty_held<N: Size>(_arg: &Self::Arg) -> u32 {
+        0u32
+    }
+
+    fn eval_barrier_held<Acc: Numeric, N: Size>(
+        arg: &Self::Arg,
+        row: usize,
+        line: usize,
+        _held: &mut u32,
+        _outer_words: &Sequence<u32>,
+        reduced_inputs: &mut Sequence<Vector<Acc, N>>,
+        #[comptime] _barrier: usize,
+    ) {
+        let idx = row * arg.lines_per_row + line;
+        let x = arg.x.as_vectorized().with_vector_size::<N>()[idx];
+        reduced_inputs.push(Vector::<Acc, N>::cast_from(x));
+    }
+
+    fn eval_barrier_streaming<Acc: Numeric, N: Size>(
+        arg: &Self::Arg,
+        row: usize,
+        line: usize,
+        _outer_words: &Sequence<u32>,
+        reduced_inputs: &mut Sequence<Vector<Acc, N>>,
+        #[comptime] _barrier: usize,
+    ) {
+        let idx = row * arg.lines_per_row + line;
+        let x = arg.x.as_vectorized().with_vector_size::<N>()[idx];
+        reduced_inputs.push(Vector::<Acc, N>::cast_from(x));
+    }
+
+    fn eval_outer<Acc: Numeric>(
+        arg: &mut Self::Arg,
+        row: usize,
+        reduced_results: &Sequence<Acc>,
+        reduced_indices: &Sequence<u32>,
+        _outer_words: &mut Sequence<u32>,
+        #[comptime] _barrier: usize,
+    ) {
+        arg.out_val[row] = T::cast_from(*reduced_results.index(0usize));
+        arg.out_idx[row] = *reduced_indices.index(0usize);
+    }
+
+    fn eval_final_held<N: Size>(
+        _arg: &mut Self::Arg,
+        _row: usize,
+        _line: usize,
+        _held: &u32,
+        _outer_words: &Sequence<u32>,
+    ) {
+    }
+
+    fn eval_final_streaming<N: Size>(
+        _arg: &mut Self::Arg,
+        _row: usize,
+        _line: usize,
+        _outer_words: &Sequence<u32>,
+    ) {
+    }
+}
+
+#[derive(CubeLaunch, CubeType)]
+struct SumPlusArgMaxArg {
+    x: &'static [f32],
+    out_sum: &'static mut [f32],
+    out_val: &'static mut [f32],
+    out_idx: &'static mut [u32],
+    lines_per_row: usize,
+}
+
+struct SumPlusArgMaxProgram;
+
+#[cube]
+impl ComposeProgram for SumPlusArgMaxProgram {
+    type Arg = SumPlusArgMaxArg;
+    type Held = NoHeldFamily;
+
+    fn empty_held<N: Size>(_arg: &Self::Arg) -> u32 {
+        0u32
+    }
+
+    fn eval_barrier_held<Acc: Numeric, N: Size>(
+        arg: &Self::Arg,
+        row: usize,
+        line: usize,
+        _held: &mut u32,
+        _outer_words: &Sequence<u32>,
+        reduced_inputs: &mut Sequence<Vector<Acc, N>>,
+        #[comptime] _barrier: usize,
+    ) {
+        let idx = row * arg.lines_per_row + line;
+        let x = arg.x.as_vectorized().with_vector_size::<N>()[idx];
+        let v = Vector::<Acc, N>::cast_from(x);
+        reduced_inputs.push(v);
+        reduced_inputs.push(v);
+    }
+
+    fn eval_barrier_streaming<Acc: Numeric, N: Size>(
+        arg: &Self::Arg,
+        row: usize,
+        line: usize,
+        _outer_words: &Sequence<u32>,
+        reduced_inputs: &mut Sequence<Vector<Acc, N>>,
+        #[comptime] _barrier: usize,
+    ) {
+        let idx = row * arg.lines_per_row + line;
+        let x = arg.x.as_vectorized().with_vector_size::<N>()[idx];
+        let v = Vector::<Acc, N>::cast_from(x);
+        reduced_inputs.push(v);
+        reduced_inputs.push(v);
+    }
+
+    fn eval_outer<Acc: Numeric>(
+        arg: &mut Self::Arg,
+        row: usize,
+        reduced_results: &Sequence<Acc>,
+        reduced_indices: &Sequence<u32>,
+        _outer_words: &mut Sequence<u32>,
+        #[comptime] _barrier: usize,
+    ) {
+        arg.out_sum[row] = f32::cast_from(*reduced_results.index(0usize));
+        arg.out_val[row] = f32::cast_from(*reduced_results.index(1usize));
+        arg.out_idx[row] = *reduced_indices.index(0usize);
+    }
+
+    fn eval_final_held<N: Size>(
+        _arg: &mut Self::Arg,
+        _row: usize,
+        _line: usize,
+        _held: &u32,
+        _outer_words: &Sequence<u32>,
+    ) {
+    }
+
+    fn eval_final_streaming<N: Size>(
+        _arg: &mut Self::Arg,
+        _row: usize,
+        _line: usize,
+        _outer_words: &Sequence<u32>,
+    ) {
+    }
+}
+
+fn representative_candidates(hw: &Hardware) -> Vec<ComposeCandidate> {
+    let all = ComposeCandidate::list(hw);
+    let prefixes = [
+        "unit-held",
+        "unit-streaming",
+        "cube-groups-held units=4",
+        "cube-groups-streaming units=4",
+        "plane-held planes_per_cube=4",
+        "plane-streaming planes_per_cube=4",
+        "cube-held planes=4",
+        "cube-streaming planes=4",
+    ];
+    prefixes
+        .into_iter()
+        .filter_map(|p| all.iter().find(|c| c.name().starts_with(p)).cloned())
+        .collect()
+}
+
+#[test]
+fn composed_integer_wrapping_bitxor_and_edge_monoid_all_any_across_all_topologies() {
+    let client = cubecl::test_device().client();
+    let hw = Hardware::from_client(&client);
+    let cands = representative_candidates(&hw);
+
+    const I8: ElemType = ElemType::Int(cubecl::ir::IntKind::I8);
+    const I16: ElemType = ElemType::Int(cubecl::ir::IntKind::I16);
+    const I32: ElemType = ElemType::Int(cubecl::ir::IntKind::I32);
+    const I64: ElemType = ElemType::Int(cubecl::ir::IntKind::I64);
+    const U8: ElemType = ElemType::UInt(cubecl::ir::UIntKind::U8);
+    const U32: ElemType = ElemType::UInt(cubecl::ir::UIntKind::U32);
+
+    // 1. Signed i8 overflowing Sum, Prod, Max, Min, BitXor on ragged (5x73) and vectorized (4x64)
+    for &(rows, cols) in &[(5usize, 73usize), (4usize, 64usize)] {
+        let data: Vec<i8> = (0..rows * cols)
+            .map(|i| match i % 5 {
+                0 => i8::MAX,
+                1 => i8::MIN,
+                2 => 97,
+                3 => -73,
+                _ => ((i as i32 * 31) as i8).wrapping_add(5),
+            })
+            .collect();
+        let x_h = client.create_from_slice(i8::as_bytes(&data));
+        for op in [
+            ReduceOperation::Sum,
+            ReduceOperation::Prod,
+            ReduceOperation::Max,
+            ReduceOperation::Min,
+            ReduceOperation::BitXor,
+        ] {
+            let prob = ComposeRoutineProblem::dense_composed(
+                &[rows, cols],
+                1,
+                ComposeSpec::single_scalar(op, 0, false),
+                I8,
+                I8,
+                RetentionSummary::simple(I8, 0, 1, 0),
+            );
+            let want: Vec<i8> = (0..rows)
+                .map(|r| {
+                    let row = &data[r * cols..(r + 1) * cols];
+                    match op {
+                        ReduceOperation::Sum => row.iter().copied().fold(0i8, i8::wrapping_add),
+                        ReduceOperation::Prod => row.iter().copied().fold(1i8, i8::wrapping_mul),
+                        ReduceOperation::Max => *row.iter().max().unwrap(),
+                        ReduceOperation::Min => *row.iter().min().unwrap(),
+                        ReduceOperation::BitXor => row.iter().copied().fold(0i8, |a, b| a ^ b),
+                        _ => unreachable!(),
+                    }
+                })
+                .collect();
+            let mut ran = 0usize;
+            for cand in &cands {
+                if cand.try_prepare_problem(&prob).is_err() {
+                    continue;
+                }
+                let out_h = client.empty(rows);
+                cand.launch::<ScalarOuterProgram<i8>>(&client, &prob, |prep| {
+                    ScalarOuterArgLaunch::new(
+                        unsafe { BufferArg::from_raw_parts(x_h.clone(), rows * cols) },
+                        unsafe { BufferArg::from_raw_parts(out_h.clone(), rows) },
+                        prob.lines_per_row(prep.lane_count()),
+                    )
+                })
+                .unwrap();
+                let got = i8::from_bytes(&client.read_one_unchecked(out_h)).to_vec();
+                assert_eq!(got, want, "i8 {op:?} ({rows}x{cols}) {}", cand.name());
+                ran += 1;
+            }
+            assert!(
+                ran >= 4,
+                "expected >=4 topologies for i8 {op:?} {rows}x{cols}"
+            );
+        }
+    }
+
+    // 2. Signed i16, i32, i64 and unsigned u8 overflowing Sum/Prod/Max/Min/BitXor on ragged 4x73
+    {
+        let (rows, cols) = (4usize, 73usize);
+        // i16
+        let i16_data: Vec<i16> = (0..rows * cols)
+            .map(|i| match i % 4 {
+                0 => i16::MAX,
+                1 => i16::MIN,
+                2 => 23_451,
+                _ => -19_123,
+            })
+            .collect();
+        let x_h = client.create_from_slice(i16::as_bytes(&i16_data));
+        for op in [
+            ReduceOperation::Sum,
+            ReduceOperation::Prod,
+            ReduceOperation::Max,
+            ReduceOperation::Min,
+            ReduceOperation::BitXor,
+        ] {
+            let prob = ComposeRoutineProblem::dense_composed(
+                &[rows, cols],
+                1,
+                ComposeSpec::single_scalar(op, 0, false),
+                I16,
+                I16,
+                RetentionSummary::simple(I16, 0, 2, 0),
+            );
+            let want: Vec<i16> = (0..rows)
+                .map(|r| {
+                    let row = &i16_data[r * cols..(r + 1) * cols];
+                    match op {
+                        ReduceOperation::Sum => row.iter().copied().fold(0i16, i16::wrapping_add),
+                        ReduceOperation::Prod => row.iter().copied().fold(1i16, i16::wrapping_mul),
+                        ReduceOperation::Max => *row.iter().max().unwrap(),
+                        ReduceOperation::Min => *row.iter().min().unwrap(),
+                        ReduceOperation::BitXor => row.iter().copied().fold(0i16, |a, b| a ^ b),
+                        _ => unreachable!(),
+                    }
+                })
+                .collect();
+            for cand in &cands {
+                if cand.try_prepare_problem(&prob).is_err() {
+                    continue;
+                }
+                let out_h = client.empty(rows * 2);
+                cand.launch::<ScalarOuterProgram<i16>>(&client, &prob, |prep| {
+                    ScalarOuterArgLaunch::new(
+                        unsafe { BufferArg::from_raw_parts(x_h.clone(), rows * cols) },
+                        unsafe { BufferArg::from_raw_parts(out_h.clone(), rows) },
+                        prob.lines_per_row(prep.lane_count()),
+                    )
+                })
+                .unwrap();
+                let got = i16::from_bytes(&client.read_one_unchecked(out_h)).to_vec();
+                assert_eq!(got, want, "i16 {op:?} {}", cand.name());
+            }
+        }
+
+        // i32
+        let i32_data: Vec<i32> = (0..rows * cols)
+            .map(|i| match i % 4 {
+                0 => i32::MAX,
+                1 => i32::MIN,
+                2 => 1_000_000_007,
+                _ => -777_777_777,
+            })
+            .collect();
+        let x_h = client.create_from_slice(i32::as_bytes(&i32_data));
+        for op in [
+            ReduceOperation::Sum,
+            ReduceOperation::Prod,
+            ReduceOperation::BitXor,
+        ] {
+            let prob = ComposeRoutineProblem::dense_composed(
+                &[rows, cols],
+                1,
+                ComposeSpec::single_scalar(op, 0, false),
+                I32,
+                I32,
+                RetentionSummary::simple(I32, 0, 4, 0),
+            );
+            let want: Vec<i32> = (0..rows)
+                .map(|r| {
+                    let row = &i32_data[r * cols..(r + 1) * cols];
+                    match op {
+                        ReduceOperation::Sum => row.iter().copied().fold(0i32, i32::wrapping_add),
+                        ReduceOperation::Prod => row.iter().copied().fold(1i32, i32::wrapping_mul),
+                        ReduceOperation::BitXor => row.iter().copied().fold(0i32, |a, b| a ^ b),
+                        _ => unreachable!(),
+                    }
+                })
+                .collect();
+            for cand in &cands {
+                if cand.try_prepare_problem(&prob).is_err() {
+                    continue;
+                }
+                let out_h = client.empty(rows * 4);
+                cand.launch::<ScalarOuterProgram<i32>>(&client, &prob, |prep| {
+                    ScalarOuterArgLaunch::new(
+                        unsafe { BufferArg::from_raw_parts(x_h.clone(), rows * cols) },
+                        unsafe { BufferArg::from_raw_parts(out_h.clone(), rows) },
+                        prob.lines_per_row(prep.lane_count()),
+                    )
+                })
+                .unwrap();
+                let got = i32::from_bytes(&client.read_one_unchecked(out_h)).to_vec();
+                assert_eq!(got, want, "i32 {op:?} {}", cand.name());
+            }
+        }
+
+        // i64 (also verify non-f64 selection on large 2048x1024 shape)
+        let i64_data: Vec<i64> = (0..rows * cols)
+            .map(|i| match i % 4 {
+                0 => i64::MAX,
+                1 => i64::MIN,
+                2 => 3_000_000_000_000_000_019,
+                _ => -5_000_000_000_000_000_023,
+            })
+            .collect();
+        let x_h = client.create_from_slice(i64::as_bytes(&i64_data));
+        for op in [
+            ReduceOperation::Sum,
+            ReduceOperation::Prod,
+            ReduceOperation::Max,
+            ReduceOperation::Min,
+            ReduceOperation::BitXor,
+        ] {
+            let prob = ComposeRoutineProblem::dense_composed(
+                &[rows, cols],
+                1,
+                ComposeSpec::single_scalar(op, 0, false),
+                I64,
+                I64,
+                RetentionSummary::simple(I64, 0, 8, 0),
+            );
+            let want: Vec<i64> = (0..rows)
+                .map(|r| {
+                    let row = &i64_data[r * cols..(r + 1) * cols];
+                    match op {
+                        ReduceOperation::Sum => row.iter().copied().fold(0i64, i64::wrapping_add),
+                        ReduceOperation::Prod => row.iter().copied().fold(1i64, i64::wrapping_mul),
+                        ReduceOperation::Max => *row.iter().max().unwrap(),
+                        ReduceOperation::Min => *row.iter().min().unwrap(),
+                        ReduceOperation::BitXor => row.iter().copied().fold(0i64, |a, b| a ^ b),
+                        _ => unreachable!(),
+                    }
+                })
+                .collect();
+            for cand in &cands {
+                if cand.try_prepare_problem(&prob).is_err() {
+                    continue;
+                }
+                let out_h = client.empty(rows * 8);
+                cand.launch::<ScalarOuterProgram<i64>>(&client, &prob, |prep| {
+                    ScalarOuterArgLaunch::new(
+                        unsafe { BufferArg::from_raw_parts(x_h.clone(), rows * cols) },
+                        unsafe { BufferArg::from_raw_parts(out_h.clone(), rows) },
+                        prob.lines_per_row(prep.lane_count()),
+                    )
+                })
+                .unwrap();
+                let got = i64::from_bytes(&client.read_one_unchecked(out_h)).to_vec();
+                assert_eq!(got, want, "i64 {op:?} {}", cand.name());
+            }
+        }
+
+        // u8 unsigned bounds (0, 127, 128, 255)
+        let u8_data: Vec<u8> = (0..rows * cols)
+            .map(|i| match i % 4 {
+                0 => 0u8,
+                1 => 127,
+                2 => 128,
+                _ => 255,
+            })
+            .collect();
+        let x_h = client.create_from_slice(u8::as_bytes(&u8_data));
+        for op in [
+            ReduceOperation::Sum,
+            ReduceOperation::Prod,
+            ReduceOperation::Max,
+            ReduceOperation::Min,
+            ReduceOperation::BitXor,
+        ] {
+            let prob = ComposeRoutineProblem::dense_composed(
+                &[rows, cols],
+                1,
+                ComposeSpec::single_scalar(op, 0, false),
+                U8,
+                U8,
+                RetentionSummary::simple(U8, 0, 1, 0),
+            );
+            let want: Vec<u8> = (0..rows)
+                .map(|r| {
+                    let row = &u8_data[r * cols..(r + 1) * cols];
+                    match op {
+                        ReduceOperation::Sum => row.iter().copied().fold(0u8, u8::wrapping_add),
+                        ReduceOperation::Prod => row.iter().copied().fold(1u8, u8::wrapping_mul),
+                        ReduceOperation::Max => *row.iter().max().unwrap(),
+                        ReduceOperation::Min => *row.iter().min().unwrap(),
+                        ReduceOperation::BitXor => row.iter().copied().fold(0u8, |a, b| a ^ b),
+                        _ => unreachable!(),
+                    }
+                })
+                .collect();
+            for cand in &cands {
+                if cand.try_prepare_problem(&prob).is_err() {
+                    continue;
+                }
+                let out_h = client.empty(rows);
+                cand.launch::<ScalarOuterProgram<u8>>(&client, &prob, |prep| {
+                    ScalarOuterArgLaunch::new(
+                        unsafe { BufferArg::from_raw_parts(x_h.clone(), rows * cols) },
+                        unsafe { BufferArg::from_raw_parts(out_h.clone(), rows) },
+                        prob.lines_per_row(prep.lane_count()),
+                    )
+                })
+                .unwrap();
+                let got = u8::from_bytes(&client.read_one_unchecked(out_h)).to_vec();
+                assert_eq!(got, want, "u8 {op:?} {}", cand.name());
+            }
+        }
+    }
+
+    // 3. Ragged All (must pad inactive units with 1) vs Any (must pad with 0) on u32 0/1 flags
+    {
+        let (rows, cols) = (4usize, 13usize); // < 32 lanes AND < 128 threads -> inactive lanes/planes!
+        let mut flags = vec![0u32; rows * cols];
+        // Row 0: all ones -> All=1, Any=1
+        flags[0..cols].fill(1);
+        // Row 1: all zeros -> All=0, Any=0
+        // Row 2: single one at last index -> All=0, Any=1
+        flags[2 * cols + cols - 1] = 1;
+        // Row 3: all ones except single zero at last index -> All=0, Any=1
+        flags[3 * cols..(3 * cols + cols - 1)].fill(1);
+        let x_h = client.create_from_slice(u32::as_bytes(&flags));
+
+        for (op, want) in [
+            (ReduceOperation::All, vec![1u32, 0, 0, 0]),
+            (ReduceOperation::Any, vec![1u32, 0, 1, 1]),
+        ] {
+            let prob = ComposeRoutineProblem::dense_composed(
+                &[rows, cols],
+                1,
+                ComposeSpec::single_scalar(op, 0, false),
+                U32,
+                U32,
+                RetentionSummary::simple(U32, 0, 4, 0),
+            );
+            let mut ran = 0usize;
+            for cand in &cands {
+                if cand.try_prepare_problem(&prob).is_err() {
+                    continue;
+                }
+                let out_h = client.empty(rows * 4);
+                cand.launch::<ScalarOuterProgram<u32>>(&client, &prob, |prep| {
+                    ScalarOuterArgLaunch::new(
+                        unsafe { BufferArg::from_raw_parts(x_h.clone(), rows * cols) },
+                        unsafe { BufferArg::from_raw_parts(out_h.clone(), rows) },
+                        prob.lines_per_row(prep.lane_count()),
+                    )
+                })
+                .unwrap();
+                let got = u32::from_bytes(&client.read_one_unchecked(out_h)).to_vec();
+                assert_eq!(got, want, "ragged u32 {op:?} {}", cand.name());
+                ran += 1;
+            }
+            assert_eq!(
+                ran,
+                cands.len(),
+                "all 8 representative topologies must run for ragged {op:?}"
+            );
+        }
+    }
+
+    // 4. Selection check: i64 single-pass outer-only must NOT inherit f64's 1-warp throttling
+    //    on long rows (2048x1024 -> 512 lines -> CubeHeld for i64 vs PlaneStreaming/PlaneHeld for f64).
+    {
+        let i64_prob = ComposeRoutineProblem::dense_composed(
+            &[2048, 1024],
+            1,
+            ComposeSpec::single_scalar(ReduceOperation::Sum, 0, false),
+            I64,
+            I64,
+            RetentionSummary::simple(I64, 0, 8, 0),
+        );
+        let f64_prob = ComposeRoutineProblem::dense_composed(
+            &[2048, 1024],
+            1,
+            ComposeSpec::single_scalar(ReduceOperation::Sum, 0, false),
+            ElemType::Float(cubecl::ir::FloatKind::F64),
+            ElemType::Float(cubecl::ir::FloatKind::F64),
+            RetentionSummary::simple(ElemType::Float(cubecl::ir::FloatKind::F64), 0, 8, 0),
+        );
+        let i64_sel = ComposeCandidate::select_by_rule(&hw, &i64_prob).unwrap();
+        let f64_sel = ComposeCandidate::select_by_rule(&hw, &f64_prob).unwrap();
+        assert!(
+            i64_sel.starts_with("cube-"),
+            "i64 2048x1024 should pick multi-plane cube, got {i64_sel}"
+        );
+        assert!(
+            f64_sel.starts_with("plane-"),
+            "f64 2048x1024 should keep 1-warp plane throttling, got {f64_sel}"
+        );
+    }
+}
+
+#[test]
+fn composed_indexed_argmax_argmin_and_mixed_sum_across_all_topologies() {
+    let client = cubecl::test_device().client();
+    let hw = Hardware::from_client(&client);
+    let cands = representative_candidates(&hw);
+
+    const F32: ElemType = ElemType::Float(cubecl::ir::FloatKind::F32);
+    const I8: ElemType = ElemType::Int(cubecl::ir::IntKind::I8);
+    const I64: ElemType = ElemType::Int(cubecl::ir::IntKind::I64);
+    const U8: ElemType = ElemType::UInt(cubecl::ir::UIntKind::U8);
+
+    // 0. Guard check: reduced_extent >= u32::MAX must decline for indexed items.
+    {
+        let huge = ComposeRoutineProblem::dense_composed(
+            &[1, u32::MAX as usize],
+            1,
+            ComposeSpec {
+                barriers: vec![BarrierSpec::new(vec![ReduceItemSpec::arg_max()], 0)],
+                total_outer_live_words: 0,
+                has_final_element_stage: false,
+            },
+            F32,
+            F32,
+            RetentionSummary::simple(F32, 0, 4, 0),
+        );
+        for cand in &cands {
+            assert!(
+                cand.try_prepare_problem(&huge).is_err(),
+                "{} must refuse reduced_extent == u32::MAX",
+                cand.name()
+            );
+        }
+    }
+
+    // 1. Float32 ragged (cols=37, cols=1 singleton, cols=2) & aligned (cols=64) across all 8
+    //    topologies (plus portable Halving!) covering: negative-only, positive-only, [-0.0, +0.0],
+    //    [+0.0, -0.0], multiple NaNs, all -inf, all +inf, ties.
+    for &cols in &[1usize, 2, 13, 37, 64] {
+        let rows = 8usize;
+        let mut x = vec![0.0f32; rows * cols];
+        // Row 0: negative-only (argmax padding must NEVER win)
+        for (c, slot) in x[..cols].iter_mut().enumerate() {
+            *slot = -100.0 + (c % 7) as f32 * 0.5;
+        }
+        // Row 1: positive-only (argmin padding must NEVER win)
+        for c in 0..cols {
+            x[cols + c] = 100.0 - (c % 7) as f32 * 0.5;
+        }
+        // Row 2: [-0.0, +0.0, ...] -> winner must be (-0.0, 0) for both ArgMax & ArgMin!
+        for c in 0..cols {
+            x[2 * cols + c] = if c % 2 == 0 { -0.0 } else { 0.0 };
+        }
+        // Row 3: [+0.0, -0.0, ...] -> winner must be (+0.0, 0) for both ArgMax & ArgMin!
+        for c in 0..cols {
+            x[3 * cols + c] = if c % 2 == 0 { 0.0 } else { -0.0 };
+        }
+        // Row 4: multiple NaNs -> first NaN index wins
+        for c in 0..cols {
+            x[4 * cols + c] = c as f32;
+        }
+        if cols >= 2 {
+            x[4 * cols + cols / 2] = f32::NAN;
+            x[4 * cols + cols - 1] = f32::NAN;
+        } else {
+            x[4 * cols] = f32::NAN;
+        }
+        // Row 5: all -inf
+        x[5 * cols..6 * cols].fill(f32::NEG_INFINITY);
+        // Row 6: all +inf
+        x[6 * cols..7 * cols].fill(f32::INFINITY);
+        // Row 7: ties at interior indices
+        for c in 0..cols {
+            x[7 * cols + c] = ((c * 5) % 9) as f32 - 4.0;
+        }
+
+        let x_h = client.create_from_slice(f32::as_bytes(&x));
+        for (item_spec, is_max) in [
+            (ReduceItemSpec::arg_max(), true),
+            (ReduceItemSpec::arg_min(), false),
+        ] {
+            let prob = ComposeRoutineProblem::dense_composed(
+                &[rows, cols],
+                1,
+                ComposeSpec {
+                    barriers: vec![BarrierSpec::new(vec![item_spec], 0)],
+                    total_outer_live_words: 0,
+                    has_final_element_stage: false,
+                },
+                F32,
+                F32,
+                RetentionSummary::simple(F32, 0, 4, 0),
+            );
+            let expected: Vec<(f32, u32)> = (0..rows)
+                .map(|r| {
+                    let row = &x[r * cols..(r + 1) * cols];
+                    if let Some(pos) = row.iter().position(|v| v.is_nan()) {
+                        return (row[pos], pos as u32);
+                    }
+                    let mut best = (row[0], 0u32);
+                    for (c, &v) in row.iter().enumerate().skip(1) {
+                        let wins = if is_max { v > best.0 } else { v < best.0 };
+                        if wins {
+                            best = (v, c as u32);
+                        }
+                    }
+                    best
+                })
+                .collect();
+
+            // Also test portable Halving device alongside live device candidates!
+            let mut test_cands = cands.clone();
+            if cols == 13 || cols == 37 {
+                let halving_hw = devices::lacking_every_feature(hw.clone());
+                for c in ComposeCandidate::list(&halving_hw) {
+                    if c.name() == "cube-groups-held units=16"
+                        || c.name() == "cube-groups-streaming units=16"
+                    {
+                        test_cands.push(c);
+                    }
+                }
+            }
+
+            let mut ran = 0usize;
+            for cand in &test_cands {
+                if cand.try_prepare_problem(&prob).is_err() {
+                    continue;
+                }
+                let ov_h = client.empty(rows * 4);
+                let oi_h = client.empty(rows * 4);
+                cand.launch::<IndexedOuterProgram<f32>>(&client, &prob, |prep| {
+                    IndexedOuterArgLaunch::new(
+                        unsafe { BufferArg::from_raw_parts(x_h.clone(), rows * cols) },
+                        unsafe { BufferArg::from_raw_parts(ov_h.clone(), rows) },
+                        unsafe { BufferArg::from_raw_parts(oi_h.clone(), rows) },
+                        prob.lines_per_row(prep.lane_count()),
+                    )
+                })
+                .unwrap();
+                let ov = f32::from_bytes(&client.read_one_unchecked(ov_h)).to_vec();
+                let oi = u32::from_bytes(&client.read_one_unchecked(oi_h)).to_vec();
+                for r in 0..rows {
+                    let (wv, wi) = expected[r];
+                    assert_eq!(
+                        oi[r],
+                        wi,
+                        "f32 cols={cols} is_max={is_max} row={r} {} idx",
+                        cand.name()
+                    );
+                    if wv.is_nan() {
+                        assert!(
+                            ov[r].is_nan(),
+                            "f32 cols={cols} is_max={is_max} row={r} {} expected NaN, got {}",
+                            cand.name(),
+                            ov[r]
+                        );
+                    } else {
+                        assert_eq!(
+                            ov[r].to_bits(),
+                            wv.to_bits(),
+                            "f32 cols={cols} is_max={is_max} row={r} {} val bits (got {}, want {})",
+                            cand.name(),
+                            ov[r],
+                            wv
+                        );
+                    }
+                }
+                ran += 1;
+            }
+            assert!(
+                ran >= 6,
+                "expected >=6 topologies for f32 indexed cols={cols} is_max={is_max}, ran {ran}"
+            );
+        }
+    }
+
+    // 2. Integer type-bound ragged rows: i8 (all i8::MIN / i8::MAX), u8 (all 0 / 255), i64
+    {
+        let (rows, cols) = (3usize, 19usize);
+        // i8
+        let mut iv = vec![0i8; rows * cols];
+        iv[0..cols].fill(i8::MIN);
+        iv[cols..2 * cols].fill(i8::MAX);
+        for c in 0..cols {
+            iv[2 * cols + c] = ((c as i32 * 19) % 41 - 20) as i8;
+        }
+        let x_h = client.create_from_slice(i8::as_bytes(&iv));
+        for (item_spec, is_max) in [
+            (ReduceItemSpec::arg_max(), true),
+            (ReduceItemSpec::arg_min(), false),
+        ] {
+            let prob = ComposeRoutineProblem::dense_composed(
+                &[rows, cols],
+                1,
+                ComposeSpec {
+                    barriers: vec![BarrierSpec::new(vec![item_spec], 0)],
+                    total_outer_live_words: 0,
+                    has_final_element_stage: false,
+                },
+                I8,
+                I8,
+                RetentionSummary::simple(I8, 0, 1, 0),
+            );
+            for cand in &cands {
+                if cand.try_prepare_problem(&prob).is_err() {
+                    continue;
+                }
+                let ov_h = client.empty(rows);
+                let oi_h = client.empty(rows * 4);
+                cand.launch::<IndexedOuterProgram<i8>>(&client, &prob, |prep| {
+                    IndexedOuterArgLaunch::new(
+                        unsafe { BufferArg::from_raw_parts(x_h.clone(), rows * cols) },
+                        unsafe { BufferArg::from_raw_parts(ov_h.clone(), rows) },
+                        unsafe { BufferArg::from_raw_parts(oi_h.clone(), rows) },
+                        prob.lines_per_row(prep.lane_count()),
+                    )
+                })
+                .unwrap();
+                let ov = i8::from_bytes(&client.read_one_unchecked(ov_h)).to_vec();
+                let oi = u32::from_bytes(&client.read_one_unchecked(oi_h)).to_vec();
+                assert_eq!((ov[0], oi[0]), (i8::MIN, 0), "i8 all-MIN {}", cand.name());
+                assert_eq!((ov[1], oi[1]), (i8::MAX, 0), "i8 all-MAX {}", cand.name());
+                let row2 = &iv[2 * cols..3 * cols];
+                let (wv, wi) = row2
+                    .iter()
+                    .enumerate()
+                    .fold((row2[0], 0u32), |best, (c, &v)| {
+                        let wins = if is_max { v > best.0 } else { v < best.0 };
+                        if wins { (v, c as u32) } else { best }
+                    });
+                assert_eq!((ov[2], oi[2]), (wv, wi), "i8 row2 {}", cand.name());
+            }
+        }
+
+        // u8 (all 0 and all 255)
+        let mut uv = vec![0u8; rows * cols];
+        uv[0..cols].fill(0);
+        uv[cols..2 * cols].fill(255);
+        for c in 0..cols {
+            uv[2 * cols + c] = if c == 11 { 200 } else { 100 };
+        }
+        let x_h = client.create_from_slice(u8::as_bytes(&uv));
+        for (item_spec, want_v, want_i) in [
+            (ReduceItemSpec::arg_max(), [0u8, 255, 200], [0u32, 0, 11]),
+            (ReduceItemSpec::arg_min(), [0u8, 255, 100], [0u32, 0, 0]),
+        ] {
+            let prob = ComposeRoutineProblem::dense_composed(
+                &[rows, cols],
+                1,
+                ComposeSpec {
+                    barriers: vec![BarrierSpec::new(vec![item_spec], 0)],
+                    total_outer_live_words: 0,
+                    has_final_element_stage: false,
+                },
+                U8,
+                U8,
+                RetentionSummary::simple(U8, 0, 1, 0),
+            );
+            for cand in &cands {
+                if cand.try_prepare_problem(&prob).is_err() {
+                    continue;
+                }
+                let ov_h = client.empty(rows);
+                let oi_h = client.empty(rows * 4);
+                cand.launch::<IndexedOuterProgram<u8>>(&client, &prob, |prep| {
+                    IndexedOuterArgLaunch::new(
+                        unsafe { BufferArg::from_raw_parts(x_h.clone(), rows * cols) },
+                        unsafe { BufferArg::from_raw_parts(ov_h.clone(), rows) },
+                        unsafe { BufferArg::from_raw_parts(oi_h.clone(), rows) },
+                        prob.lines_per_row(prep.lane_count()),
+                    )
+                })
+                .unwrap();
+                let ov = u8::from_bytes(&client.read_one_unchecked(ov_h)).to_vec();
+                let oi = u32::from_bytes(&client.read_one_unchecked(oi_h)).to_vec();
+                assert_eq!(ov, want_v, "u8 val {}", cand.name());
+                assert_eq!(oi, want_i, "u8 idx {}", cand.name());
+            }
+        }
+
+        // i64 (64-bit value + lossless u32 index)
+        let mut i64v = vec![0i64; rows * cols];
+        i64v[0..cols].fill(i64::MIN);
+        i64v[cols..2 * cols].fill(i64::MAX);
+        for c in 0..cols {
+            i64v[2 * cols + c] = if c == 14 {
+                i64::MAX - 1
+            } else {
+                -(c as i64) * 1_000_000_000_000
+            };
+        }
+        let x_h = client.create_from_slice(i64::as_bytes(&i64v));
+        let prob = ComposeRoutineProblem::dense_composed(
+            &[rows, cols],
+            1,
+            ComposeSpec {
+                barriers: vec![BarrierSpec::new(vec![ReduceItemSpec::arg_max()], 0)],
+                total_outer_live_words: 0,
+                has_final_element_stage: false,
+            },
+            I64,
+            I64,
+            RetentionSummary::simple(I64, 0, 8, 0),
+        );
+        for cand in &cands {
+            if cand.try_prepare_problem(&prob).is_err() {
+                continue;
+            }
+            let ov_h = client.empty(rows * 8);
+            let oi_h = client.empty(rows * 4);
+            cand.launch::<IndexedOuterProgram<i64>>(&client, &prob, |prep| {
+                IndexedOuterArgLaunch::new(
+                    unsafe { BufferArg::from_raw_parts(x_h.clone(), rows * cols) },
+                    unsafe { BufferArg::from_raw_parts(ov_h.clone(), rows) },
+                    unsafe { BufferArg::from_raw_parts(oi_h.clone(), rows) },
+                    prob.lines_per_row(prep.lane_count()),
+                )
+            })
+            .unwrap();
+            let ov = i64::from_bytes(&client.read_one_unchecked(ov_h)).to_vec();
+            let oi = u32::from_bytes(&client.read_one_unchecked(oi_h)).to_vec();
+            assert_eq!(
+                ov,
+                [i64::MIN, i64::MAX, i64::MAX - 1],
+                "i64 val {}",
+                cand.name()
+            );
+            assert_eq!(oi, [0u32, 0, 14], "i64 idx {}", cand.name());
+        }
+    }
+
+    // 3. Mixed barrier: Scalar(Sum) + ArgMax in one barrier across all topologies
+    {
+        let (rows, cols) = (4usize, 73usize);
+        let x: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i * 11 + 3) % 23) as f32 - 25.0)
+            .collect();
+        let x_h = client.create_from_slice(f32::as_bytes(&x));
+        let prob = ComposeRoutineProblem::dense_composed(
+            &[rows, cols],
+            1,
+            ComposeSpec {
+                barriers: vec![BarrierSpec::new(
+                    vec![
+                        ReduceItemSpec::scalar(ReduceOperation::Sum),
+                        ReduceItemSpec::arg_max(),
+                    ],
+                    0,
+                )],
+                total_outer_live_words: 0,
+                has_final_element_stage: false,
+            },
+            F32,
+            F32,
+            RetentionSummary::simple(F32, 0, 4, 0),
+        );
+        let mut ran = 0usize;
+        for cand in &cands {
+            if cand.try_prepare_problem(&prob).is_err() {
+                continue;
+            }
+            let os_h = client.empty(rows * 4);
+            let ov_h = client.empty(rows * 4);
+            let oi_h = client.empty(rows * 4);
+            cand.launch::<SumPlusArgMaxProgram>(&client, &prob, |prep| {
+                SumPlusArgMaxArgLaunch::new(
+                    unsafe { BufferArg::from_raw_parts(x_h.clone(), rows * cols) },
+                    unsafe { BufferArg::from_raw_parts(os_h.clone(), rows) },
+                    unsafe { BufferArg::from_raw_parts(ov_h.clone(), rows) },
+                    unsafe { BufferArg::from_raw_parts(oi_h.clone(), rows) },
+                    prob.lines_per_row(prep.lane_count()),
+                )
+            })
+            .unwrap();
+            let os = f32::from_bytes(&client.read_one_unchecked(os_h)).to_vec();
+            let ov = f32::from_bytes(&client.read_one_unchecked(ov_h)).to_vec();
+            let oi = u32::from_bytes(&client.read_one_unchecked(oi_h)).to_vec();
+            for r in 0..rows {
+                let row = &x[r * cols..(r + 1) * cols];
+                let want_sum: f32 = row.iter().sum();
+                let (want_val, want_idx) =
+                    row.iter()
+                        .enumerate()
+                        .fold((row[0], 0u32), |best, (c, &v)| {
+                            if v > best.0 { (v, c as u32) } else { best }
+                        });
+                assert!((os[r] - want_sum).abs() < 1e-3, "mixed sum {}", cand.name());
+                assert_eq!(
+                    ov[r].to_bits(),
+                    want_val.to_bits(),
+                    "mixed val {}",
+                    cand.name()
+                );
+                assert_eq!(oi[r], want_idx, "mixed idx {}", cand.name());
+            }
+            ran += 1;
+        }
+        assert!(ran >= 6, "expected >=6 topologies for mixed Sum+ArgMax");
     }
 }

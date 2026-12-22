@@ -1346,6 +1346,7 @@ fn map_algebra(
             true => ReduceOperation::ArgMin,
             false => ReduceOperation::Min,
         },
+        Algebra::Monoid(Monoid::BitXor) => ReduceOperation::BitXor,
         Algebra::MaxAbs => ReduceOperation::MaxAbs,
         Algebra::Or => ReduceOperation::Any,
         Algebra::And => ReduceOperation::All,

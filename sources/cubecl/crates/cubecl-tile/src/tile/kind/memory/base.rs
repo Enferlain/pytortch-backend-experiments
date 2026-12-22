@@ -1669,7 +1669,10 @@ impl AccumulationDrain {
     pub fn assert_admitted(&self, site: &str) {
         let (write, split, monoid) = (self.write, self.split, self.monoid);
         match (write, monoid) {
-            (Write::Accumulate | Write::Exclusive(_), Monoid::Prod | Monoid::Max | Monoid::Min) => {
+            (
+                Write::Accumulate | Write::Exclusive(_),
+                Monoid::Prod | Monoid::Max | Monoid::Min | Monoid::BitXor,
+            ) => {
                 panic!(
                     "{site}: this destination adds ({write:?}), atomically or relayed, so a \
                  {monoid:?} accumulation into it would come out summed. Drain it into a \
