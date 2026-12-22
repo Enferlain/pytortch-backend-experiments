@@ -275,12 +275,17 @@ OPS = {
         "reduce",
         "implemented",
         (
-            "sum, max, min, Welford: float64/32/16/bf16 inputs (plus direct non-indirect "
-            "int8/16/32/64 and uint8 buffers cast to float32/float64 across native scalar "
-            "and CubeK fused/composed paths; native vectorized reduction loads cover "
-            "float64 w<=2 and float32/16/bf16), float32 and float64 accumulation "
-            "(uniform accumulator in COMPOSED_REDUCE; mixed f32+f64 native); one reduction "
-            "dimension, at most 4 per kernel; integer combiners refused (4x9.18)"
+            "sum, prod, max, min, any, xor_sum, argmax/argmin (all 6 variants), "
+            "and Welford across float64/32/16/bf16, int8/16/32/64, uint8, and bool "
+            "(integer/bool sum/prod wrap modulo 2^width UB-free; float prod uses "
+            "independent elementwise relative/exceptional qualification; arg* "
+            "guarantees exact int64 indices, finite/inf values, and signed zeros, "
+            "with f16/bf16 NaN canonicalization tracked under ddu; empty-reduction "
+            "extent == 0 refused at runtime for max/min/Welford/arg*); uniform "
+            "accumulator in COMPOSED_REDUCE, strided columns on FUSED_REDUCE, mixed "
+            "accumulators on native cooperative emitter; one reduction dimension, "
+            "at most 4 per kernel, unsplit extent <= 1048576 (split for sum/prod/"
+            "max/min/any/xor_sum/Welford; 2-tuple logical-index arg* out of scope, 4z8.7)"
         ),
     ),
     "scan": ("scan", "missing", ""),
@@ -782,25 +787,56 @@ REDUCTIONS = {
     "sum": (
         "reduce",
         "implemented",
-        "float64/32/16/bf16 (and direct integer) inputs, float32 and float64 accumulation; extents above 1048576 via guarded split",
+        (
+            "float64/32/16/bf16 (float32/float64 accumulation), int8/16/32/64 and "
+            "uint8 (UB-free two's-complement modular wrapping across all stages), "
+            "and bool (boolean OR; default torch.sum(bool) promotes to int64); "
+            "extents above 1048576 via guarded split; empty extent == 0 returns 0/False"
+        ),
     ),
-    "prod": ("reduce-other", "missing", ""),
-    "any": ("reduce-other", "missing", ""),
-    "xor_sum": ("reduce-other", "missing", ""),
+    "prod": (
+        "reduce-other",
+        "implemented",
+        (
+            "float64/32/16/bf16 (independent elementwise relative/exceptional "
+            "qualification, excluded from FP32 sum's coarse guard), int8/16/32/64 "
+            "and uint8 (UB-free modular wrapping), and bool (boolean AND, ragged "
+            "padding with 1); split and dynamic; empty extent == 0 returns 1/True"
+        ),
+    ),
+    "any": (
+        "reduce-other",
+        "implemented",
+        (
+            "bool inputs and output (covers torch.any, torch.all via ~any(~x), "
+            "GradScaler/isfinite); ragged padding with 0; split and dynamic; "
+            "empty extent == 0 returns False"
+        ),
+    ),
+    "xor_sum": (
+        "reduce-other",
+        "implemented",
+        (
+            "int8/16/32/64, uint8, and bool (bitwise XOR); split and dynamic; "
+            "empty extent == 0 returns 0/False"
+        ),
+    ),
     "max": (
         "reduce-extrema",
         "implemented",
         (
-            "float64/32/16/bf16 (and direct integer) inputs, float32 and float64 "
-            "accumulation; NaN-propagating, -0 < +0; every non-sum-only plan, split, dynamic"
+            "float64/32/16/bf16 (NaN-propagating, -0 < +0), int8/16/32/64, uint8, "
+            "and bool; every non-sum-only plan, split, dynamic; empty extent == 0 "
+            "refused at runtime"
         ),
     ),
     "min": (
         "reduce-extrema",
         "implemented",
         (
-            "float64/32/16/bf16 (and direct integer) inputs, float32 and float64 "
-            "accumulation; NaN-propagating, -0 < +0; every non-sum-only plan, split, dynamic"
+            "float64/32/16/bf16 (NaN-propagating, -0 < +0), int8/16/32/64, uint8, "
+            "and bool (ragged padding with 1); every non-sum-only plan, split, "
+            "dynamic; empty extent == 0 refused at runtime"
         ),
     ),
     "fmax": (
@@ -808,12 +844,62 @@ REDUCTIONS = {
         "missing",
         "only producer is Inductor's two-pass softmax fallback",
     ),
-    "argmax": ("reduce-arg", "missing", ""),
-    "argmin": ("reduce-arg", "missing", ""),
-    "argmax_value": ("reduce-arg", "missing", ""),
-    "argmin_value": ("reduce-arg", "missing", ""),
-    "argmax_with_value": ("reduce-arg", "missing", ""),
-    "argmin_with_value": ("reduce-arg", "missing", ""),
+    "argmax": (
+        "reduce-arg",
+        "implemented",
+        (
+            "float64/32/16/bf16, int8/16/32/64, uint8, and bool -> int64 index; "
+            "validity-aware padding, NaN-first, lowest-index ties; unsplit extent "
+            "<= 1048576; empty extent == 0 refused; 2-tuple logical-index refused (4z8.7)"
+        ),
+    ),
+    "argmin": (
+        "reduce-arg",
+        "implemented",
+        (
+            "float64/32/16/bf16, int8/16/32/64, uint8, and bool -> int64 index; "
+            "validity-aware padding, NaN-first, lowest-index ties; unsplit extent "
+            "<= 1048576; empty extent == 0 refused; 2-tuple logical-index refused (4z8.7)"
+        ),
+    ),
+    "argmax_value": (
+        "reduce-arg",
+        "implemented",
+        (
+            "float64/32/16/bf16, int8/16/32/64, uint8, and bool value output; "
+            "exact finite/inf/signed-zero bits (f16/bf16 NaN canonicalization under "
+            "ddu); unsplit extent <= 1048576; empty extent == 0 refused"
+        ),
+    ),
+    "argmin_value": (
+        "reduce-arg",
+        "implemented",
+        (
+            "float64/32/16/bf16, int8/16/32/64, uint8, and bool value output; "
+            "exact finite/inf/signed-zero bits (f16/bf16 NaN canonicalization under "
+            "ddu); unsplit extent <= 1048576; empty extent == 0 refused"
+        ),
+    ),
+    "argmax_with_value": (
+        "reduce-arg",
+        "implemented",
+        (
+            "single-pass (value, int64 index) for non-bool max(dim) across "
+            "float64/32/16/bf16, int8/16/32/64, uint8; exact index and finite/inf/"
+            "signed-zero bits (f16/bf16 NaN canonicalization under ddu); unsplit "
+            "extent <= 1048576; empty extent == 0 refused"
+        ),
+    ),
+    "argmin_with_value": (
+        "reduce-arg",
+        "implemented",
+        (
+            "single-pass (value, int64 index) for non-bool min(dim) across "
+            "float64/32/16/bf16, int8/16/32/64, uint8; exact index and finite/inf/"
+            "signed-zero bits (f16/bf16 NaN canonicalization under ddu); unsplit "
+            "extent <= 1048576; empty extent == 0 refused"
+        ),
+    ),
     "welford_reduce": (
         "reduce-welford",
         "implemented",

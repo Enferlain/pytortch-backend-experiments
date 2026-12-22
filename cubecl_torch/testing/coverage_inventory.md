@@ -26,8 +26,8 @@ Statuses:
 | `reduce` | Reduction framework. Reduction types as combiners, multi-value accumulators, combine functions for split plans. | `policy` | 4x9.6, 4z8.21, 4x9.18 | 4 | 0 | 0 |
 | `reduce-welford` | Welford mean/variance reductions. var, std, var_mean, every normalization. | `reduce` | 4z8.15 | 2 | 0 | 0 |
 | `reduce-extrema` | Max/min reductions. softmax, cross-entropy, amax scaling. | `reduce`, `extrema` | 4x9.7 | 2 | 0 | 0 |
-| `reduce-arg` | Argmax/argmin reductions. Value plus index accumulators. | `reduce`, `reduce-extrema`, `int` | 4x9.8 | 0 | 0 | 6 |
-| `reduce-other` | any, prod and xor_sum reductions. any covers GradScaler/isfinite checks. | `reduce`, `int` | 4x9.9 | 0 | 0 | 3 |
+| `reduce-arg` | Argmax/argmin reductions. Value plus index accumulators. | `reduce`, `reduce-extrema`, `int` | 4x9.8 | 6 | 0 | 0 |
+| `reduce-other` | any, prod and xor_sum reductions. any covers GradScaler/isfinite checks. | `reduce`, `int` | 4x9.9 | 3 | 0 | 0 |
 | `reduce-softmax` | Online softmax reductions. Inductor's fused max+sum softmax lowering. | `reduce`, `reduce-extrema`, `transcendental` | 4x9.10 | 0 | 0 | 3 |
 | `index` | Index-expression and reduction-shape completeness. Max/Min and Abs in layouts and indices, provable divisor positivity, float constants in index math, multi-dim reductions. | - | 4z8.18, 4z8.8, 4z8.7, 4z8.22, 4z8.26 | 0 | 0 | 4 |
 | `dtypes` | Storage dtypes beyond float32/16/bf16, bool and int64. float64, fp8, int8/16/32, uint8 storage. | `int`, `policy` | 4x9.11 | 3 | 0 | 0 |
@@ -66,7 +66,7 @@ Statuses:
 | `floor_to_int` | `extrema` | implemented | floor, then the cast to the requested dtype (Inductor's generic form) |
 | `round_to_int` | `extrema` | implemented | round, then the cast to the requested dtype (Inductor's generic form) |
 | `to_dtype_bitcast` | `int` | implemented | same-size non-bool reinterpretation (including 8-byte float64 <-> int64 and 1-byte float8_e4m3fn/e5m2 <-> uint8/int8/other fp8 directly without conversion); float16/bfloat16 values rounded to the source dtype first, as Triton |
-| `reduction` | `reduce` | implemented | sum, max, min, Welford: float64/32/16/bf16 inputs (plus direct non-indirect int8/16/32/64 and uint8 buffers cast to float32/float64 across native scalar and CubeK fused/composed paths; native vectorized reduction loads cover float64 w<=2 and float32/16/bf16), float32 and float64 accumulation (uniform accumulator in COMPOSED_REDUCE; mixed f32+f64 native); one reduction dimension, at most 4 per kernel; integer combiners refused (4x9.18) |
+| `reduction` | `reduce` | implemented | sum, prod, max, min, any, xor_sum, argmax/argmin (all 6 variants), and Welford across float64/32/16/bf16, int8/16/32/64, uint8, and bool (integer/bool sum/prod wrap modulo 2^width UB-free; float prod uses independent elementwise relative/exceptional qualification; arg* guarantees exact int64 indices, finite/inf values, and signed zeros, with f16/bf16 NaN canonicalization tracked under ddu; empty-reduction extent == 0 refused at runtime for max/min/Welford/arg*); uniform accumulator in COMPOSED_REDUCE, strided columns on FUSED_REDUCE, mixed accumulators on native cooperative emitter; one reduction dimension, at most 4 per kernel, unsplit extent <= 1048576 (split for sum/prod/max/min/any/xor_sum/Welford; 2-tuple logical-index arg* out of scope, 4z8.7) |
 | `scan` | `scan` | missing |  |
 | `sort` | `scan` | missing |  |
 | `bucketize` | `scan` | missing |  |
@@ -202,19 +202,19 @@ Statuses:
 
 | Item | Family | Status | Note |
 |---|---|---|---|
-| `sum` | `reduce` | implemented | float64/32/16/bf16 (and direct integer) inputs, float32 and float64 accumulation; extents above 1048576 via guarded split |
-| `prod` | `reduce-other` | missing |  |
-| `any` | `reduce-other` | missing |  |
-| `xor_sum` | `reduce-other` | missing |  |
-| `max` | `reduce-extrema` | implemented | float64/32/16/bf16 (and direct integer) inputs, float32 and float64 accumulation; NaN-propagating, -0 < +0; every non-sum-only plan, split, dynamic |
-| `min` | `reduce-extrema` | implemented | float64/32/16/bf16 (and direct integer) inputs, float32 and float64 accumulation; NaN-propagating, -0 < +0; every non-sum-only plan, split, dynamic |
+| `sum` | `reduce` | implemented | float64/32/16/bf16 (float32/float64 accumulation), int8/16/32/64 and uint8 (UB-free two's-complement modular wrapping across all stages), and bool (boolean OR; default torch.sum(bool) promotes to int64); extents above 1048576 via guarded split; empty extent == 0 returns 0/False |
+| `prod` | `reduce-other` | implemented | float64/32/16/bf16 (independent elementwise relative/exceptional qualification, excluded from FP32 sum's coarse guard), int8/16/32/64 and uint8 (UB-free modular wrapping), and bool (boolean AND, ragged padding with 1); split and dynamic; empty extent == 0 returns 1/True |
+| `any` | `reduce-other` | implemented | bool inputs and output (covers torch.any, torch.all via ~any(~x), GradScaler/isfinite); ragged padding with 0; split and dynamic; empty extent == 0 returns False |
+| `xor_sum` | `reduce-other` | implemented | int8/16/32/64, uint8, and bool (bitwise XOR); split and dynamic; empty extent == 0 returns 0/False |
+| `max` | `reduce-extrema` | implemented | float64/32/16/bf16 (NaN-propagating, -0 < +0), int8/16/32/64, uint8, and bool; every non-sum-only plan, split, dynamic; empty extent == 0 refused at runtime |
+| `min` | `reduce-extrema` | implemented | float64/32/16/bf16 (NaN-propagating, -0 < +0), int8/16/32/64, uint8, and bool (ragged padding with 1); every non-sum-only plan, split, dynamic; empty extent == 0 refused at runtime |
 | `fmax` | `reduce-softmax` | missing | only producer is Inductor's two-pass softmax fallback |
-| `argmax` | `reduce-arg` | missing |  |
-| `argmin` | `reduce-arg` | missing |  |
-| `argmax_value` | `reduce-arg` | missing |  |
-| `argmin_value` | `reduce-arg` | missing |  |
-| `argmax_with_value` | `reduce-arg` | missing |  |
-| `argmin_with_value` | `reduce-arg` | missing |  |
+| `argmax` | `reduce-arg` | implemented | float64/32/16/bf16, int8/16/32/64, uint8, and bool -> int64 index; validity-aware padding, NaN-first, lowest-index ties; unsplit extent <= 1048576; empty extent == 0 refused; 2-tuple logical-index refused (4z8.7) |
+| `argmin` | `reduce-arg` | implemented | float64/32/16/bf16, int8/16/32/64, uint8, and bool -> int64 index; validity-aware padding, NaN-first, lowest-index ties; unsplit extent <= 1048576; empty extent == 0 refused; 2-tuple logical-index refused (4z8.7) |
+| `argmax_value` | `reduce-arg` | implemented | float64/32/16/bf16, int8/16/32/64, uint8, and bool value output; exact finite/inf/signed-zero bits (f16/bf16 NaN canonicalization under ddu); unsplit extent <= 1048576; empty extent == 0 refused |
+| `argmin_value` | `reduce-arg` | implemented | float64/32/16/bf16, int8/16/32/64, uint8, and bool value output; exact finite/inf/signed-zero bits (f16/bf16 NaN canonicalization under ddu); unsplit extent <= 1048576; empty extent == 0 refused |
+| `argmax_with_value` | `reduce-arg` | implemented | single-pass (value, int64 index) for non-bool max(dim) across float64/32/16/bf16, int8/16/32/64, uint8; exact index and finite/inf/signed-zero bits (f16/bf16 NaN canonicalization under ddu); unsplit extent <= 1048576; empty extent == 0 refused |
+| `argmin_with_value` | `reduce-arg` | implemented | single-pass (value, int64 index) for non-bool min(dim) across float64/32/16/bf16, int8/16/32/64, uint8; exact index and finite/inf/signed-zero bits (f16/bf16 NaN canonicalization under ddu); unsplit extent <= 1048576; empty extent == 0 refused |
 | `welford_reduce` | `reduce-welford` | implemented | float64 and float32 (Inductor upcasts half inputs to float32); one reduction dimension, extent <= 1048576 per kernel; Triton's two-pass on persistent-size rows; every non-sum-only plan, split, dynamic; dynamic GroupNorm indexing pending (4z8.22) |
 | `welford_combine` | `reduce-welford` | implemented | float64 and float32 (mean, m2, weight) partials: split second stages and masked first stages; every non-sum-only plan, split, dynamic |
 | `online_softmax_reduce` | `reduce-softmax` | missing |  |

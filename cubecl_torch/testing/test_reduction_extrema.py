@@ -115,8 +115,22 @@ print(json.dumps(out))
 
 
 def test_reductions_not_admitted_name_their_type(tmp_path):
+    from cubecl_torch.compiler.plan import PhysicalCandidate
+    from cubecl_torch.inductor import admission, legality
+
+    # Genuinely unadmitted reduction types are rejected with their type named.
+    for unadmitted in ("fmax", "online_softmax_reduce", "dot"):
+        assert not admission.reduction_supported(
+            torch.float32, torch.float32, unadmitted
+        )
+        why = legality.combiner_reason(
+            PhysicalCandidate("shared_tree_reduction_baseline"),
+            {"schema": 3, "ops": [{"op": "reduction", "reduction_type": unadmitted}]},
+        )
+        assert why is not None and unadmitted in why, (unadmitted, why)
+
+    # argmax/argmin (formerly rejected here) are now admitted and exact.
     code = """
-from cubecl_torch.inductor import UnsupportedCubeCL
 x = torch.randn(8, 129, device="cuda")
 cases = {
     "argmax": (lambda x: x.argmax(-1), x),

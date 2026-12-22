@@ -1,0 +1,351 @@
+{
+  "change": "reduction-combiners-coverage",
+  "beads": [
+    "pytortch-backend-experiments-4x9.18",
+    "pytortch-backend-experiments-4x9.9",
+    "pytortch-backend-experiments-4x9.8"
+  ],
+  "protocol": "3-round alternating CubeCL vs Inductor+Triton CUPTI GPU kernel duration (40 measured iterations after 10 warmup iterations + 4096x4096 GEMM clock warmup)",
+  "upstream_pins": {
+    "cubecl_upstream": "77de845e04296b99bc6f560c10af8095b5bdd02e",
+    "cubek_upstream": "c11c732d5b85884b8183196c86f70532f8a06df0",
+    "cubecl_fork_main": "db71236ee1557ad267a43c8d074d903ae8a0d257",
+    "cubek_fork_main": "b19cb33bf812fb4919f0b6fc64f3779f3070efd9"
+  },
+  "checkpoint2_int_bool_prod_any_xor": {
+    "rtx_3080": {
+      "device": "NVIDIA GeForce RTX 3080",
+      "summary": {
+        "int64_sum_rows": {
+          "cubecl_us": 25.07285000000014,
+          "triton_us": 24.89679999999987,
+          "ratio": 1.0070711898718017,
+          "plan": "cubek_composed_reduce:cube-held planes=8"
+        },
+        "int32_sum_rows": {
+          "cubecl_us": 25.086275000000036,
+          "triton_us": 25.793874999999957,
+          "ratio": 0.9725671307626356,
+          "plan": "cubek_composed_reduce:cube-held planes=8"
+        },
+        "int8_sum_wrap_rows": {
+          "cubecl_us": 4.187374999999991,
+          "triton_us": 5.644849999999963,
+          "ratio": 0.7418044766468584,
+          "plan": "cubek_composed_reduce:cube-held planes=4"
+        },
+        "int64_amax_rows": {
+          "cubecl_us": 24.42237499999995,
+          "triton_us": 24.961775000000138,
+          "ratio": 0.9783909597774924,
+          "plan": "cubek_composed_reduce:cube-held planes=8"
+        },
+        "bool_sum_cosy": {
+          "cubecl_us": 3.3362500000000184,
+          "triton_us": 5.454075000000091,
+          "ratio": 0.6116985923369156,
+          "plan": "cubek_composed_reduce:cube-held planes=2"
+        },
+        "bool_any_rows": {
+          "cubecl_us": 4.778424999999959,
+          "triton_us": 6.278474999999912,
+          "ratio": 0.7610805171638058,
+          "plan": "cubek_composed_reduce:cube-held planes=2"
+        },
+        "bool_all_rows": {
+          "cubecl_us": 4.7845499999999275,
+          "triton_us": 7.33744999999999,
+          "ratio": 0.6520725865252825,
+          "plan": "cubek_composed_reduce:cube-held planes=2"
+        },
+        "gradscaler_isfinite": {
+          "cubecl_us": 24.95884999999995,
+          "triton_us": 24.93664999999986,
+          "ratio": 1.0008902559084756,
+          "plan": "cubek_composed_reduce:cube-held planes=16"
+        },
+        "f32_prod_rows": {
+          "cubecl_us": 13.442375000000032,
+          "triton_us": 13.278149999999892,
+          "ratio": 1.0123680633220848,
+          "plan": "cubek_composed_reduce:cube-held planes=4"
+        },
+        "f64_prod_rows": {
+          "cubecl_us": 28.69312500000003,
+          "triton_us": 27.44022500000002,
+          "ratio": 1.0456592465987435,
+          "plan": "cubek_composed_reduce:plane-held planes_per_cube=4"
+        },
+        "int32_prod_rows": {
+          "cubecl_us": 13.38567500000006,
+          "triton_us": 13.288475000000052,
+          "ratio": 1.0073146090879508,
+          "plan": "cubek_composed_reduce:cube-held planes=4"
+        },
+        "int32_xor_sum_rows": {
+          "cubecl_us": 13.427024999999968,
+          "triton_us": 13.176850000000002,
+          "ratio": 1.0189859488420956,
+          "plan": "cubek_composed_reduce:cube-held planes=4"
+        },
+        "int64_sum_cols": {
+          "cubecl_us": 28.259725000000252,
+          "triton_us": 26.988849999999864,
+          "ratio": 1.0470888904121662,
+          "plan": "cubek_fused_reduce:cube-staged-reduce planes=4"
+        }
+      }
+    },
+    "rtx_3090": {
+      "device": "NVIDIA GeForce RTX 3090",
+      "summary": {
+        "int64_sum_rows": {
+          "cubecl_us": 21.263100000000087,
+          "triton_us": 20.882174999999915,
+          "ratio": 1.018241634312526,
+          "plan": "cubek_composed_reduce:cube-held planes=8"
+        },
+        "int32_sum_rows": {
+          "cubecl_us": 21.660700000000066,
+          "triton_us": 21.913625000000046,
+          "ratio": 0.9884580939940343,
+          "plan": "cubek_composed_reduce:cube-held planes=8"
+        },
+        "int8_sum_wrap_rows": {
+          "cubecl_us": 6.888225000000216,
+          "triton_us": 6.678200000000129,
+          "ratio": 1.03144934263725,
+          "plan": "cubek_composed_reduce:cube-held planes=4"
+        },
+        "int64_amax_rows": {
+          "cubecl_us": 21.507299999999912,
+          "triton_us": 21.057325000000013,
+          "ratio": 1.021369048537737,
+          "plan": "cubek_composed_reduce:cube-held planes=8"
+        },
+        "bool_sum_cosy": {
+          "cubecl_us": 3.4325250000000778,
+          "triton_us": 5.397549999999967,
+          "ratio": 0.6359413067039859,
+          "plan": "cubek_composed_reduce:cube-held planes=2"
+        },
+        "bool_any_rows": {
+          "cubecl_us": 6.880349999999964,
+          "triton_us": 7.052699999999914,
+          "ratio": 0.9755625505125766,
+          "plan": "cubek_composed_reduce:cube-held planes=2"
+        },
+        "bool_all_rows": {
+          "cubecl_us": 6.572400000000033,
+          "triton_us": 7.615849999999978,
+          "ratio": 0.8629896859838432,
+          "plan": "cubek_composed_reduce:cube-held planes=2"
+        },
+        "gradscaler_isfinite": {
+          "cubecl_us": 21.665649999999992,
+          "triton_us": 21.12159999999998,
+          "ratio": 1.0257579918188022,
+          "plan": "cubek_composed_reduce:cube-held planes=16"
+        },
+        "f32_prod_rows": {
+          "cubecl_us": 11.622849999999938,
+          "triton_us": 11.687474999999983,
+          "ratio": 0.9944705764076461,
+          "plan": "cubek_composed_reduce:cube-held planes=4"
+        },
+        "f64_prod_rows": {
+          "cubecl_us": 24.434349999999803,
+          "triton_us": 23.837825000000056,
+          "ratio": 1.0250243048600174,
+          "plan": "cubek_composed_reduce:plane-held planes_per_cube=4"
+        },
+        "int32_prod_rows": {
+          "cubecl_us": 11.83124999999996,
+          "triton_us": 11.714600000000008,
+          "ratio": 1.0099576596725413,
+          "plan": "cubek_composed_reduce:cube-held planes=4"
+        },
+        "int32_xor_sum_rows": {
+          "cubecl_us": 11.666349999999829,
+          "triton_us": 11.427074999999729,
+          "ratio": 1.0209393042401582,
+          "plan": "cubek_composed_reduce:cube-held planes=4"
+        },
+        "int64_sum_cols": {
+          "cubecl_us": 24.67779999999994,
+          "triton_us": 22.946175000000164,
+          "ratio": 1.0754646471579583,
+          "plan": "cubek_fused_reduce:cube-staged-reduce planes=4"
+        }
+      }
+    }
+  },
+  "checkpoint3_argmax_argmin": {
+    "rtx_3080": {
+      "device": "NVIDIA GeForce RTX 3080",
+      "summary": {
+        "f32_argmax_rows": {
+          "cubecl_us": 13.96830000000008,
+          "triton_us": 14.001625000000036,
+          "ratio": 0.9976199191165342,
+          "plan": "cubek_composed_reduce:cube-held planes=4"
+        },
+        "f32_argmin_rows": {
+          "cubecl_us": 14.020999999999873,
+          "triton_us": 14.069225000000051,
+          "ratio": 0.9965723058661597,
+          "plan": "cubek_composed_reduce:cube-held planes=4"
+        },
+        "f32_max_dim_rows": {
+          "cubecl_us": 14.014074999999895,
+          "triton_us": 14.008050000000049,
+          "ratio": 1.0004301098296942,
+          "plan": "cubek_composed_reduce:cube-held planes=4"
+        },
+        "f32_min_dim_rows": {
+          "cubecl_us": 13.294649999999887,
+          "triton_us": 14.01195000000007,
+          "ratio": 0.9488079817584149,
+          "plan": "cubek_composed_reduce:cube-held planes=4"
+        },
+        "f32_max_val_only": {
+          "cubecl_us": 13.219099999999992,
+          "triton_us": 13.949225000000002,
+          "ratio": 0.9476583824549385,
+          "plan": "cubek_composed_reduce:cube-held planes=4"
+        },
+        "bf16_argmax_rows": {
+          "cubecl_us": 15.788425000000007,
+          "triton_us": 17.890449999999998,
+          "ratio": 0.8825057502745883,
+          "plan": "cubek_composed_reduce:cube-held planes=4"
+        },
+        "bf16_max_dim_rows": {
+          "cubecl_us": 15.890925000000044,
+          "triton_us": 18.151525000000085,
+          "ratio": 0.8754594999593681,
+          "plan": "cubek_composed_reduce:cube-held planes=4"
+        },
+        "f64_argmax_rows": {
+          "cubecl_us": 44.54459999999985,
+          "triton_us": 71.1616,
+          "ratio": 0.6259640030578268,
+          "plan": "cubek_composed_reduce:plane-held planes_per_cube=4"
+        },
+        "i64_argmax_rows": {
+          "cubecl_us": 25.617100000000175,
+          "triton_us": 25.60374999999997,
+          "ratio": 1.0005214079968834,
+          "plan": "cubek_composed_reduce:cube-held planes=8"
+        },
+        "i32_argmax_rows": {
+          "cubecl_us": 25.675075000000003,
+          "triton_us": 25.160799999999927,
+          "ratio": 1.0204395329242344,
+          "plan": "cubek_composed_reduce:cube-held planes=8"
+        },
+        "f32_sum_argmax_fused": {
+          "cubecl_us": 14.293599999999861,
+          "triton_us": 14.141475000000014,
+          "ratio": 1.0107573644191887,
+          "plan": "cubek_composed_reduce:cube-held planes=4"
+        },
+        "f32_argmax_cols": {
+          "cubecl_us": 16.78117500000007,
+          "triton_us": 18.119600000000037,
+          "ratio": 0.9261338550519898,
+          "plan": "cubek_fused_reduce:cube-staged-reduce planes=16"
+        },
+        "i64_argmax_cols": {
+          "cubecl_us": 27.172524999999915,
+          "triton_us": 26.10532500000004,
+          "ratio": 1.0408805483172445,
+          "plan": "cubek_fused_reduce:cube-staged-reduce planes=8"
+        }
+      }
+    },
+    "rtx_3090": {
+      "device": "NVIDIA GeForce RTX 3090",
+      "summary": {
+        "f32_argmax_rows": {
+          "cubecl_us": 12.341224999999906,
+          "triton_us": 11.887225000000035,
+          "ratio": 1.0381922610196972,
+          "plan": "cubek_composed_reduce:cube-held planes=4"
+        },
+        "f32_argmin_rows": {
+          "cubecl_us": 12.184024999999934,
+          "triton_us": 12.30232499999994,
+          "ratio": 0.9903839314926239,
+          "plan": "cubek_composed_reduce:cube-held planes=4"
+        },
+        "f32_max_dim_rows": {
+          "cubecl_us": 12.221550000000025,
+          "triton_us": 12.163200000000028,
+          "ratio": 1.00479725730071,
+          "plan": "cubek_composed_reduce:cube-held planes=4"
+        },
+        "f32_min_dim_rows": {
+          "cubecl_us": 12.444874999999831,
+          "triton_us": 12.118874999999923,
+          "ratio": 1.0269001866922391,
+          "plan": "cubek_composed_reduce:cube-held planes=4"
+        },
+        "f32_max_val_only": {
+          "cubecl_us": 12.191125000000085,
+          "triton_us": 11.980424999999968,
+          "ratio": 1.0175870221632468,
+          "plan": "cubek_composed_reduce:cube-held planes=4"
+        },
+        "bf16_argmax_rows": {
+          "cubecl_us": 13.899325000000005,
+          "triton_us": 15.388075000000025,
+          "ratio": 0.903253005980279,
+          "plan": "cubek_composed_reduce:cube-held planes=4"
+        },
+        "bf16_max_dim_rows": {
+          "cubecl_us": 13.75644999999999,
+          "triton_us": 15.598674999999991,
+          "ratio": 0.8818986227996928,
+          "plan": "cubek_composed_reduce:cube-held planes=4"
+        },
+        "f64_argmax_rows": {
+          "cubecl_us": 57.375850000000014,
+          "triton_us": 75.30854999999994,
+          "ratio": 0.7618769714726955,
+          "plan": "cubek_composed_reduce:plane-held planes_per_cube=4"
+        },
+        "i64_argmax_rows": {
+          "cubecl_us": 22.130449999999918,
+          "triton_us": 21.511824999999895,
+          "ratio": 1.0287574392223824,
+          "plan": "cubek_composed_reduce:cube-held planes=8"
+        },
+        "i32_argmax_rows": {
+          "cubecl_us": 21.630724999999927,
+          "triton_us": 21.887674999999934,
+          "ratio": 0.9882605164778805,
+          "plan": "cubek_composed_reduce:cube-held planes=8"
+        },
+        "f32_sum_argmax_fused": {
+          "cubecl_us": 12.955525000000069,
+          "triton_us": 12.21352499999997,
+          "ratio": 1.0607523217089334,
+          "plan": "cubek_composed_reduce:cube-held planes=4"
+        },
+        "f32_argmax_cols": {
+          "cubecl_us": 16.397874999999896,
+          "triton_us": 17.652749999999912,
+          "ratio": 0.9289133421138337,
+          "plan": "cubek_fused_reduce:cube-staged-reduce planes=16"
+        },
+        "i64_argmax_cols": {
+          "cubecl_us": 23.610100000000045,
+          "triton_us": 22.879725000000008,
+          "ratio": 1.031922367948043,
+          "plan": "cubek_fused_reduce:cube-staged-reduce planes=8"
+        }
+      }
+    }
+  }
+}
