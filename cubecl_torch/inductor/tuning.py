@@ -35,6 +35,7 @@ from cubecl_torch.inductor.diagnostics import tracing
 from cubecl_torch.inductor.legality import (
     LONG_REDUCTION_THRESHOLD,
     candidates,
+    direct_arg_value_output,
     direct_exact_reduction_output,
     direct_fp_prod_output,
     exact_reduction,
@@ -506,18 +507,31 @@ def compare(actual, expected, semantic, plan=None):
     if direct_exact_reduction_output(semantic) or welford_weight_output(semantic):
         # Direct max/min/arg outputs and Welford weights (element counts) are
         # order-independent: a candidate that differs from the baseline beyond
-        # NaN payload is a codegen bug, not reassociation. Computed floating
-        # consumers of exact combiners (e.g. exp(amax(x))) fall through below.
+        # NaN payload is a codegen bug, not reassociation. Direct FP32/FP64
+        # indexed winning values additionally require exact winning NaN bit
+        # encodings (FP16/BF16 retain the known ddu half-NaN limitation).
+        # Computed floating consumers of exact combiners fall through below.
         if dtype not in BITS:
             for a, e in _iter_chunks(actual, expected):
                 assert torch.equal(a, e)
             return
+        exact_nan_bits = dtype in (
+            torch.float32,
+            torch.float64,
+        ) and direct_arg_value_output(semantic)
         for a, e in _iter_chunks(actual, expected):
             a_c = a if a.is_contiguous() else a.contiguous()
             e_c = e if e.is_contiguous() else e.contiguous()
-            nan = torch.isnan(a_c)
-            assert torch.equal(nan, torch.isnan(e_c))
-            assert ((a_c.view(BITS[dtype]) == e_c.view(BITS[dtype])) | nan).all().item()
+            if exact_nan_bits:
+                assert torch.equal(a_c.view(BITS[dtype]), e_c.view(BITS[dtype]))
+            else:
+                nan = torch.isnan(a_c)
+                assert torch.equal(nan, torch.isnan(e_c))
+                assert (
+                    ((a_c.view(BITS[dtype]) == e_c.view(BITS[dtype])) | nan)
+                    .all()
+                    .item()
+                )
         return
     if direct_fp_prod_output(semantic):
         prod_rtol, prod_atol = prod_tolerances(dtype)

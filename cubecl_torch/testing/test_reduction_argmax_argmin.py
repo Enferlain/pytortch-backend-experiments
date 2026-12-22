@@ -533,164 +533,209 @@ print(json.dumps(out))
 
 
 def test_forced_native_plans_and_worst_case_56b_shared_memory_launch(tmp_path):
-    """Verify forced native plans (tree, plane_shared scalar/vec4, independent_planes)
-    on GPU AND launch the worst-case 4-reduction 56 B/unit shared-memory descriptor
+    """Verify forced native plans (tree, plane_shared scalar/vector, independent_planes)
+    on GPU across both argmax_with_value and argmin_with_value for float32 and float64
+    with the full exceptional-value corpus (including exact winning NaN bit encodings),
+    AND launch the worst-case 4-reduction 56 B/unit shared-memory descriptor
     (welford f64 24B + argmax i64 16B + welford f32 12B + sum i32 4B = 56 B/unit)."""
     rows, cols = 8, 256
-    x = torch.randn(rows, cols, device="cuda:0", dtype=torch.float32)
-    x[0, :] = -100.0
-    x[0, 255] = -1.0
-    x[1, :] = -0.0
-    x[1, 33] = 0.0
-    x[2, 19] = float("nan")
-    x[2, 100] = float("nan")
-    ref_v, ref_i = x.max(dim=-1)
-
-    semantic = {
-        "schema": 3,
-        "index_dtype": "int64",
-        "buffers": [
-            {
-                "access": "read",
-                "dtype": "float32",
-                "size": [
-                    {"op": "constant", "value": rows},
-                    {"op": "constant", "value": cols},
-                ],
-                "stride": [
-                    {"op": "constant", "value": cols},
-                    {"op": "constant", "value": 1},
-                ],
-                "offset": {"op": "constant", "value": 0},
-            },
-            {
-                "access": "write",
-                "dtype": "float32",
-                "size": [{"op": "constant", "value": rows}],
-                "stride": [{"op": "constant", "value": 1}],
-                "offset": {"op": "constant", "value": 0},
-            },
-            {
-                "access": "write",
-                "dtype": "int64",
-                "size": [{"op": "constant", "value": rows}],
-                "stride": [{"op": "constant", "value": 1}],
-                "offset": {"op": "constant", "value": 0},
-            },
-        ],
-        "numel": {"op": "constant", "value": rows},
-        "outer": {"op": "constant", "value": rows},
-        "reduction_extent": {"op": "constant", "value": cols},
-        "scalars": [],
-        "ops": [
-            {
-                "op": "load",
-                "id": "x",
-                "args": [],
-                "buffer": 0,
-                "dtype": "float32",
-                "semantic_dtype": "float32",
-                "index": {
-                    "op": "add",
-                    "args": [
-                        {
-                            "op": "mul",
-                            "args": [
-                                {"op": "linear"},
-                                {"op": "constant", "value": cols},
-                            ],
-                        },
-                        {"op": "reduction"},
-                    ],
-                },
-            },
-            {
-                "op": "reduction",
-                "id": "r",
-                "args": ["x"],
-                "dtype": "float32",
-                "semantic_dtype": "float32",
-                "source_dtype": "float32",
-                "accumulator_dtype": "float32",
-                "reduction_type": "argmax_with_value",
-            },
-            {
-                "op": "reduction_component",
-                "id": "rv",
-                "args": ["r"],
-                "index": 0,
-                "dtype": "float32",
-                "semantic_dtype": "float32",
-            },
-            {
-                "op": "reduction_component",
-                "id": "ri",
-                "args": ["r"],
-                "index": 1,
-                "dtype": "int64",
-                "semantic_dtype": "int64",
-            },
-            {
-                "op": "store",
-                "args": ["rv"],
-                "buffer": 1,
-                "dtype": "float32",
-                "semantic_dtype": "float32",
-                "index": {"op": "linear"},
-                "iteration_scope": "outer",
-            },
-            {
-                "op": "store",
-                "args": ["ri"],
-                "buffer": 2,
-                "dtype": "int64",
-                "semantic_dtype": "int64",
-                "index": {"op": "linear"},
-                "iteration_scope": "outer",
-            },
-        ],
-    }
-    for name, cand in [
-        ("tree", PhysicalCandidate("shared_tree_reduction_baseline")),
+    for dt_name, dtype, bits_dt, nan_a, nan_b, vec_w in [
+        ("float32", torch.float32, torch.int32, 0x7FC12345, -0x003ABCDE, 4),
         (
-            "plane_s1",
-            PhysicalCandidate("plane_shared", workgroup=(128, 1, 1), plane_width=32),
-        ),
-        (
-            "plane_v4",
-            PhysicalCandidate(
-                "plane_shared", workgroup=(128, 1, 1), plane_width=32, vector_width=4
-            ),
-        ),
-        (
-            "indep",
-            PhysicalCandidate(
-                "independent_planes",
-                workgroup=(32, 4, 1),
-                plane_width=32,
-                outputs_per_workgroup=4,
-            ),
+            "float64",
+            torch.float64,
+            torch.int64,
+            0x7FF8123456789ABC,
+            -0x00070123456789AB,
+            2,
         ),
     ]:
-        art = compile_descriptor(
-            semantic,
-            cand.to_dict(),
-            0,
-            cache=ArtifactCache(tmp_path / f"native_{name}"),
-        ).artifact
-        kern = LoadedKernel(art)
-        yv = torch.empty((rows,), device="cuda:0", dtype=torch.float32)
-        yi = torch.empty((rows,), device="cuda:0", dtype=torch.int64)
-        kern((), x, yv, yi)
-        assert torch.equal(yi, ref_i), (name, yi, ref_i)
-        assert torch.equal(torch.isnan(yv), torch.isnan(ref_v)), name
-        assert (
-            ((yv.view(torch.int32) == ref_v.view(torch.int32)) | torch.isnan(ref_v))
-            .all()
-            .item()
-        ), name
+        g = torch.Generator(device="cpu").manual_seed(42)
+        x = torch.randn(rows, cols, generator=g, dtype=dtype).to("cuda:0")
+        # Row 0: negative-only (argmax padding must never win).
+        x[0] = -100.0 + (torch.arange(cols, device="cuda:0", dtype=dtype) % 13) * 0.5
+        # Row 1: positive-only (argmin padding must never win).
+        x[1] = 100.0 - (torch.arange(cols, device="cuda:0", dtype=dtype) % 13) * 0.5
+        # Row 2: [-0.0, +0.0, ...] -> winner must be (-0.0, 0) for both argmax & argmin.
+        x[2, 0::2] = -0.0
+        x[2, 1::2] = 0.0
+        # Row 3: [+0.0, -0.0, ...] -> winner must be (+0.0, 0) for both argmax & argmin.
+        x[3, 0::2] = 0.0
+        x[3, 1::2] = -0.0
+        # Row 4: two distinct custom NaN bit encodings -> first NaN (col 19) MUST win
+        # with exact sign and payload preserved!
+        x[4] = torch.arange(cols, device="cuda:0", dtype=dtype)
+        xb = x.view(bits_dt)
+        xb[4, 19] = nan_a
+        xb[4, 100] = nan_b
+        # Row 5: all -inf; Row 6: all +inf; Row 7: interior ties (lowest index wins).
+        x[5] = float("-inf")
+        x[6] = float("inf")
+        x[7] = ((torch.arange(cols, device="cuda:0") * 5) % 9).to(dtype) - 4.0
 
-    # Worst-case 4-reduction 56 B/unit shared-memory descriptor launched at 512 units (28 KiB <= 48 KiB).
+        for rtype in ("argmax_with_value", "argmin_with_value"):
+            ref_v, ref_i = (
+                x.max(dim=-1) if rtype == "argmax_with_value" else x.min(dim=-1)
+            )
+            # Confirm row 4 expected reference preserves exact first-NaN bits.
+            assert ref_i[4].item() == 19
+            assert ref_v.view(bits_dt)[4].item() == nan_a
+
+            semantic = {
+                "schema": 3,
+                "index_dtype": "int64",
+                "buffers": [
+                    {
+                        "access": "read",
+                        "dtype": dt_name,
+                        "size": [
+                            {"op": "constant", "value": rows},
+                            {"op": "constant", "value": cols},
+                        ],
+                        "stride": [
+                            {"op": "constant", "value": cols},
+                            {"op": "constant", "value": 1},
+                        ],
+                        "offset": {"op": "constant", "value": 0},
+                    },
+                    {
+                        "access": "write",
+                        "dtype": dt_name,
+                        "size": [{"op": "constant", "value": rows}],
+                        "stride": [{"op": "constant", "value": 1}],
+                        "offset": {"op": "constant", "value": 0},
+                    },
+                    {
+                        "access": "write",
+                        "dtype": "int64",
+                        "size": [{"op": "constant", "value": rows}],
+                        "stride": [{"op": "constant", "value": 1}],
+                        "offset": {"op": "constant", "value": 0},
+                    },
+                ],
+                "numel": {"op": "constant", "value": rows},
+                "outer": {"op": "constant", "value": rows},
+                "reduction_extent": {"op": "constant", "value": cols},
+                "scalars": [],
+                "ops": [
+                    {
+                        "op": "load",
+                        "id": "x",
+                        "args": [],
+                        "buffer": 0,
+                        "dtype": dt_name,
+                        "semantic_dtype": dt_name,
+                        "index": {
+                            "op": "add",
+                            "args": [
+                                {
+                                    "op": "mul",
+                                    "args": [
+                                        {"op": "linear"},
+                                        {"op": "constant", "value": cols},
+                                    ],
+                                },
+                                {"op": "reduction"},
+                            ],
+                        },
+                    },
+                    {
+                        "op": "reduction",
+                        "id": "r",
+                        "args": ["x"],
+                        "dtype": dt_name,
+                        "semantic_dtype": dt_name,
+                        "source_dtype": dt_name,
+                        "accumulator_dtype": dt_name,
+                        "reduction_type": rtype,
+                    },
+                    {
+                        "op": "reduction_component",
+                        "id": "rv",
+                        "args": ["r"],
+                        "index": 0,
+                        "dtype": dt_name,
+                        "semantic_dtype": dt_name,
+                    },
+                    {
+                        "op": "reduction_component",
+                        "id": "ri",
+                        "args": ["r"],
+                        "index": 1,
+                        "dtype": "int64",
+                        "semantic_dtype": "int64",
+                    },
+                    {
+                        "op": "store",
+                        "args": ["rv"],
+                        "buffer": 1,
+                        "dtype": dt_name,
+                        "semantic_dtype": dt_name,
+                        "index": {"op": "linear"},
+                        "iteration_scope": "outer",
+                    },
+                    {
+                        "op": "store",
+                        "args": ["ri"],
+                        "buffer": 2,
+                        "dtype": "int64",
+                        "semantic_dtype": "int64",
+                        "index": {"op": "linear"},
+                        "iteration_scope": "outer",
+                    },
+                ],
+            }
+            for name, cand in [
+                ("tree", PhysicalCandidate("shared_tree_reduction_baseline")),
+                (
+                    "plane_s1",
+                    PhysicalCandidate(
+                        "plane_shared", workgroup=(128, 1, 1), plane_width=32
+                    ),
+                ),
+                (
+                    f"plane_v{vec_w}",
+                    PhysicalCandidate(
+                        "plane_shared",
+                        workgroup=(128, 1, 1),
+                        plane_width=32,
+                        vector_width=vec_w,
+                    ),
+                ),
+                (
+                    "indep",
+                    PhysicalCandidate(
+                        "independent_planes",
+                        workgroup=(32, 4, 1),
+                        plane_width=32,
+                        outputs_per_workgroup=4,
+                    ),
+                ),
+            ]:
+                art = compile_descriptor(
+                    semantic,
+                    cand.to_dict(),
+                    0,
+                    cache=ArtifactCache(tmp_path / f"native_{dt_name}_{rtype}_{name}"),
+                ).artifact
+                kern = LoadedKernel(art)
+                yv = torch.empty((rows,), device="cuda:0", dtype=dtype)
+                yi = torch.empty((rows,), device="cuda:0", dtype=torch.int64)
+                kern((), x, yv, yi)
+                assert torch.equal(yi, ref_i), (dt_name, rtype, name, yi, ref_i)
+                # Exact encoded-bit equality including custom NaN sign + payload!
+                assert torch.equal(yv.view(bits_dt), ref_v.view(bits_dt)), (
+                    dt_name,
+                    rtype,
+                    name,
+                    yv.view(bits_dt),
+                    ref_v.view(bits_dt),
+                )
+
+    # Worst-case 4-reduction 56 B/unit shared-memory descriptor:
+    # - shared_tree_reduction_baseline (256 units) allocates 256 * 56 = 14,336 B (14 KiB),
+    #   exceeding the old 36 B/unit (9,216 B) launcher.c guard.
+    # - plane_shared (512 units, 16 planes) allocates per-plane scratch (16 * 56 = 896 B).
     w_rows, w_cols = 4, 512
     x_f64 = torch.randn(w_rows, w_cols, device="cuda:0", dtype=torch.float64)
     x_i64 = torch.randint(
@@ -1040,3 +1085,114 @@ def test_per_output_exactness_in_tuning_for_fused_sum_and_argmax():
     arg_proj = tuning.output_semantic(semantic, 2)
     assert not legality.exact_reduction(sum_proj)
     assert legality.exact_reduction(arg_proj)
+
+
+def test_tuning_compare_enforces_exact_nan_bits_for_fp32_fp64_arg_values():
+    """Review 3/5 F02: Directly stored FP32/FP64 indexed winning values must
+    match exact NaN bit encodings across candidates, while FP16/BF16 retain the
+    known ddu half-NaN limitation and plain max/min keep NaN-payload masking."""
+    for dt_name, dtype, bits_dt, nan_a, nan_b, nan_neg in [
+        ("float32", torch.float32, torch.int32, 0x7FC12345, 0x7FC00001, -0x003EDBBB),
+        (
+            "float64",
+            torch.float64,
+            torch.int64,
+            0x7FF8123456789ABC,
+            0x7FF8000000000001,
+            -0x0007EDCBA9876544,
+        ),
+    ]:
+        arg_val_sem = {
+            "schema": 3,
+            "ops": [
+                {
+                    "op": "reduction",
+                    "id": "r",
+                    "args": ["x"],
+                    "reduction_type": "argmax_with_value",
+                    "source_dtype": dt_name,
+                    "accumulator_dtype": dt_name,
+                    "dtype": dt_name,
+                },
+                {
+                    "op": "reduction_component",
+                    "id": "rv",
+                    "args": ["r"],
+                    "index": 0,
+                    "dtype": dt_name,
+                },
+                {"op": "store", "args": ["rv"], "buffer": 1, "dtype": dt_name},
+            ],
+        }
+        assert legality.direct_arg_value_output(arg_val_sem)
+        a = torch.tensor([nan_a, 0], dtype=bits_dt, device="cuda").view(dtype)
+        same = a.clone()
+        diff_payload = torch.tensor([nan_b, 0], dtype=bits_dt, device="cuda").view(
+            dtype
+        )
+        diff_sign = torch.tensor([nan_neg, 0], dtype=bits_dt, device="cuda").view(dtype)
+        tuning.compare(same, a, arg_val_sem)
+        with pytest.raises(AssertionError):
+            tuning.compare(diff_payload, a, arg_val_sem)
+        with pytest.raises(AssertionError):
+            tuning.compare(diff_sign, a, arg_val_sem)
+
+        # Plain max retains NaN-payload masking.
+        plain_max_sem = {
+            "schema": 3,
+            "ops": [
+                {
+                    "op": "reduction",
+                    "id": "r",
+                    "args": ["x"],
+                    "reduction_type": "max",
+                    "source_dtype": dt_name,
+                    "accumulator_dtype": dt_name,
+                    "dtype": dt_name,
+                },
+                {"op": "store", "args": ["r"], "buffer": 1, "dtype": dt_name},
+            ],
+        }
+        assert legality.direct_exact_reduction_output(plain_max_sem)
+        assert not legality.direct_arg_value_output(plain_max_sem)
+        tuning.compare(diff_payload, a, plain_max_sem)
+
+    # FP16/BF16 indexed winning values retain the known ddu half-NaN limitation
+    # (different NaN payloads pass, while finite/signed-zero bits stay exact).
+    for dt_name, dtype, bits_dt, nan_a, nan_b in [
+        ("float16", torch.float16, torch.int16, 0x7E12, 0x7E01),
+        ("bfloat16", torch.bfloat16, torch.int16, 0x7FC5, 0x7FC1),
+    ]:
+        half_sem = {
+            "schema": 3,
+            "ops": [
+                {
+                    "op": "reduction",
+                    "id": "r",
+                    "args": ["x"],
+                    "reduction_type": "argmin_with_value",
+                    "source_dtype": dt_name,
+                    "accumulator_dtype": "float32",
+                    "dtype": "float32",
+                },
+                {
+                    "op": "reduction_component",
+                    "id": "rv",
+                    "args": ["r"],
+                    "index": 0,
+                    "dtype": "float32",
+                },
+                {"op": "cast", "id": "c", "args": ["rv"], "dtype": dt_name},
+                {"op": "store", "args": ["c"], "buffer": 1, "dtype": dt_name},
+            ],
+        }
+        assert legality.direct_exact_reduction_output(half_sem)
+        assert not legality.direct_arg_value_output(half_sem)
+        a = torch.tensor([nan_a, 0], dtype=bits_dt, device="cuda").view(dtype)
+        b = torch.tensor([nan_b, 0], dtype=bits_dt, device="cuda").view(dtype)
+        tuning.compare(b, a, half_sem)
+        neg_zero = torch.tensor([nan_a, -0x8000], dtype=bits_dt, device="cuda").view(
+            dtype
+        )
+        with pytest.raises(AssertionError):
+            tuning.compare(neg_zero, a, half_sem)

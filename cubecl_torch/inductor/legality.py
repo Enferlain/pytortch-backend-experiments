@@ -177,6 +177,26 @@ def direct_exact_reduction_output(semantic):
     return exact_reduction(semantic) and bool(_direct_stored_reductions(semantic))
 
 
+def direct_arg_value_output(semantic):
+    """An output-projected reduction descriptor whose stored output is directly
+    an indexed winning value (``argmax_value``/``argmin_value`` or component 0
+    of ``argmax_with_value``/``argmin_with_value``) sourced from FP32/FP64.
+
+    FP32/FP64 indexed winning values preserve exact NaN bit encodings across
+    physical realizations; FP16/BF16 widen through FP32 and retain the known
+    ``ddu`` half-NaN payload limitation.
+    """
+    if not direct_exact_reduction_output(semantic):
+        return False
+    direct = _direct_stored_reductions(semantic)
+    return bool(direct) and all(
+        r.get("reduction_type")
+        in (ARG_VALUE_REDUCTION_TYPES | ARG_WITH_VALUE_REDUCTION_TYPES)
+        and r.get("source_dtype") in ("float32", "float64")
+        for r in direct
+    )
+
+
 def prod_reduction(semantic):
     """A reduction kernel with a floating-point product reduction."""
     return semantic["schema"] == 3 and any(

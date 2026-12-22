@@ -1,6 +1,6 @@
 //! Schema 3 validation and dataflow: binding the reduction coordinate,
 //! dependency closures and coordinate/effect queries.
-use super::combiner::{Combiner, CombinerKind};
+use super::combiner::{AccType, Combiner, CombinerKind};
 use crate::semantic::{MAX_RANK, check_buffers, check_index, validate_ops};
 use cubecl_core::ir::pliron::value::Value as IrValue;
 use serde_json::{Value, json};
@@ -224,10 +224,6 @@ pub(crate) fn validate_description(d: &Value) -> Result<(), Error> {
                 )
                 .into());
             }
-            combiners.insert(
-                op["id"].as_str().ok_or("reduction id")?.to_string(),
-                combiner,
-            );
             let expected_result_dtype = combiner.result_type().name();
             let valid_storage = |name: Option<&str>| {
                 matches!(
@@ -257,6 +253,19 @@ pub(crate) fn validate_description(d: &Value) -> Result<(), Error> {
             if !valid_storage(semantic_dtype) {
                 return Err("reduction result semantic dtype".into());
             }
+            let expected_arg_acc = |src: Option<&str>| -> Option<AccType> {
+                match src {
+                    Some("float16" | "bfloat16" | "float32") => Some(AccType::F32),
+                    Some("float64") => Some(AccType::F64),
+                    Some("int8") => Some(AccType::I8),
+                    Some("int16") => Some(AccType::I16),
+                    Some("int32") => Some(AccType::I32),
+                    Some("int64") => Some(AccType::I64),
+                    Some("uint8") => Some(AccType::U8),
+                    Some("bool") => Some(AccType::Bool),
+                    _ => None,
+                }
+            };
             let domain_ok = match combiner.kind {
                 CombinerKind::WelfordReduce | CombinerKind::WelfordCombine => {
                     is_float_name(source_dtype) && is_float_name(semantic_dtype)
@@ -267,14 +276,14 @@ pub(crate) fn validate_description(d: &Value) -> Result<(), Error> {
                 }
                 CombinerKind::ArgMax | CombinerKind::ArgMin => {
                     semantic_dtype == Some("int64")
-                        && (combiner.acc.is_float() == is_float_name(source_dtype))
+                        && expected_arg_acc(source_dtype) == Some(combiner.acc)
                 }
                 CombinerKind::ArgMaxValue
                 | CombinerKind::ArgMinValue
                 | CombinerKind::ArgMaxWithValue
                 | CombinerKind::ArgMinWithValue => {
-                    combiner.acc.is_float() == is_float_name(source_dtype)
-                        && combiner.acc.is_float() == is_float_name(semantic_dtype)
+                    semantic_dtype == source_dtype
+                        && expected_arg_acc(source_dtype) == Some(combiner.acc)
                 }
                 CombinerKind::Sum | CombinerKind::Prod | CombinerKind::Max | CombinerKind::Min => {
                     if combiner.acc.is_float() {
@@ -287,6 +296,10 @@ pub(crate) fn validate_description(d: &Value) -> Result<(), Error> {
             if !domain_ok {
                 return Err("unsupported reduction operator/accumulator".into());
             }
+            combiners.insert(
+                op["id"].as_str().ok_or("reduction id")?.to_string(),
+                (combiner, source_dtype.unwrap().to_string()),
+            );
             // Type-check the same SSA edge as a cast to the reduction's output
             // dtype; no IR is built until every scalar op and reduction record
             // is validated. Every operand is checked as an explicit
@@ -302,7 +315,7 @@ pub(crate) fn validate_description(d: &Value) -> Result<(), Error> {
                 .filter(|a| a.len() == 1)
                 .and_then(|a| a[0].as_str())
                 .ok_or("reduction component requires one reduction operand")?;
-            let combiner = combiners
+            let (combiner, source_dtype) = combiners
                 .get(source)
                 .ok_or("reduction component of an unknown or later reduction")?;
             let index = op["index"].as_u64().ok_or("reduction component index")?;
@@ -316,28 +329,10 @@ pub(crate) fn validate_description(d: &Value) -> Result<(), Error> {
             let comp_name = comp_ty.name();
             let sem_dtype = op["semantic_dtype"].as_str();
             let sem_ok = if combiner.is_arg() && index == 0 {
-                // Value component may carry a 16-bit semantic_dtype (e.g. f16/bf16
-                // computed in f32) matching the value accumulator's domain.
-                let is_float = matches!(
-                    sem_dtype,
-                    Some("float32" | "float64" | "float16" | "bfloat16")
-                );
-                let valid = matches!(
-                    sem_dtype,
-                    Some(
-                        "float32"
-                            | "float64"
-                            | "float16"
-                            | "bfloat16"
-                            | "bool"
-                            | "int8"
-                            | "int16"
-                            | "int32"
-                            | "int64"
-                            | "uint8"
-                    )
-                );
-                valid && (comp_ty.is_float() == is_float)
+                // Value component must carry the exact semantic dtype of its
+                // source reduction (e.g. bfloat16 computed in float32, or
+                // float64 computed in float64).
+                sem_dtype == Some(source_dtype.as_str())
             } else {
                 sem_dtype == Some(comp_name)
             };
@@ -725,5 +720,42 @@ mod tests {
             ))
             .is_err()
         );
+
+        // Review 3/5 F01: lossy or mismatched source -> value-accumulator mappings must fail.
+        for (rtype, src, acc, out_dt, sem) in [
+            ("argmax", "float64", "float32", "int64", "int64"),
+            ("argmin", "float32", "float64", "int64", "int64"),
+            ("argmax", "int64", "int32", "int64", "int64"),
+            ("argmin", "int8", "uint8", "int64", "int64"),
+            ("argmax", "int16", "int32", "int64", "int64"),
+            ("argmax_value", "float64", "float32", "float32", "float64"),
+            ("argmax_value", "bfloat16", "float32", "float32", "float32"),
+            ("argmin_value", "float16", "float32", "float32", "bfloat16"),
+        ] {
+            assert!(
+                validate_description(&make_arg(rtype, src, acc, out_dt, sem)).is_err(),
+                "expected invalid mapping {rtype}/{src}/{acc}/{sem} to be rejected"
+            );
+        }
+
+        // Review 3/5 F01: value projection (component 0) semantic_dtype must match source_dtype.
+        for bad_sem in ["float32", "float16", "float64"] {
+            let mut bad_proj = with_val.clone();
+            bad_proj["ops"][3]["semantic_dtype"] = json!(bad_sem);
+            assert!(
+                validate_description(&bad_proj).is_err(),
+                "expected bfloat16 argmax_with_value component 0 with semantic_dtype={bad_sem} to fail"
+            );
+        }
+        // argmax_with_value reduction itself with lossy float64 -> float32 must fail.
+        let mut lossy_with_val = with_val.clone();
+        lossy_with_val["buffers"][0]["dtype"] = json!("float64");
+        lossy_with_val["ops"][0]["dtype"] = json!("float64");
+        lossy_with_val["ops"][0]["semantic_dtype"] = json!("float64");
+        lossy_with_val["ops"][1]["semantic_dtype"] = json!("float64");
+        lossy_with_val["ops"][2]["source_dtype"] = json!("float64");
+        lossy_with_val["ops"][2]["semantic_dtype"] = json!("float64");
+        lossy_with_val["ops"][3]["semantic_dtype"] = json!("float64");
+        assert!(validate_description(&lossy_with_val).is_err());
     }
 }
