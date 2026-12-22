@@ -6,15 +6,18 @@ use crate::attention::{
     CacheLines, CacheOrder, D, DV, G, KV, Q, S, StepRange,
 };
 use crate::matmul::plane::{
-    PlaneFragmentGrid, PlaneFragmentMatmulMicrokernel, PlaneFragmentMatmulMicrokernelSettings,
+    PlaneFragmentGrid, PlaneFragmentInstruction, PlaneFragmentMatmulMicrokernel,
+    PlaneFragmentMatmulMicrokernelSettings,
 };
 use crate::matmul::{MatmulDim, MatmulMicrokernel, MatmulWorkItem};
-use cubecl::cmma::MatrixLayout;
-use cubecl::ir::ElemType;
+use cubecl::cmma::{LdMatrixForm, MatrixLayout};
+use cubecl::ir::{ElemType, FloatKind};
+use cubecl::tile::kind::Field;
 use cubecl::tile::launch::{CopyEngine, Decline, VectorRequirement, Vectorization};
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{
-    Dimension, FragmentSource, Level, Levels, Region, Scratch, Space, StageStorage, Tile,
+    Dimension, FragmentSource, Level, Levels, MmaOperands, Region, Scratch, Space, StageStorage,
+    Tile,
 };
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 use cubek_std::Hardware;
@@ -67,6 +70,10 @@ pub struct PlaneFragmentAttentionMicrokernel {
     /// The value's fragments: its rows by the whole value dim, walking a stage's keys.
     #[cube(comptime)]
     value: PlaneFragmentMatmulMicrokernel,
+    /// Whether the staged row-major 8-bit value fragments always load in column pairs via
+    /// transposing `ldmatrix` (`m16n16.trans.b8`), reading 16-byte rows rather than 8-byte ones.
+    #[cube(comptime)]
+    value_pairs_b8: bool,
 }
 
 /// What a routine whose planes' rows merge with another holder's declines where a plane keeps its
@@ -138,6 +145,7 @@ impl PlaneFragmentAttentionMicrokernel {
                 probability_scale_exponent: self.probability_scale_exponent,
                 score: self.score,
                 value: self.value,
+                value_pairs_b8: self.value_pairs_b8,
             }),
             pipelining,
             planes,
@@ -213,7 +221,7 @@ impl Microkernel for PlaneFragmentAttentionMicrokernel {
     }
 
     /// Its planes at each element the operands may be read in, the exact one first
-    /// ([`readings`](AttentionWorkItem::readings)). Within one reading, a score kept in its
+    /// (`AttentionWorkItem::readings`). Within one reading, a score kept in its
     /// fragments comes first where the settings ask for it, and through the windows where the
     /// tile picks nothing to keep it in; a score the settings read through the windows is read
     /// nowhere else.
@@ -336,6 +344,16 @@ impl PlaneFragmentAttentionMicrokernel {
     /// The edge a fragment of the output spans along the value dim, for internal plans.
     pub(crate) fn out_edge_len(&self) -> usize {
         self.value.leaf_extent(MatmulDim::N)
+    }
+
+    /// The stretch along `DV` that one fragment load of staged values reads: two column-paired
+    /// fragments (`16` bytes) when `m16n16.trans.b8` pairs 8-bit values, else one fragment's edge.
+    pub(crate) fn value_access_len(&self) -> usize {
+        if self.value_pairs_b8 {
+            2 * self.out_edge_len()
+        } else {
+            self.out_edge_len()
+        }
     }
 
     /// The elements its query, keys and values reach their instructions in, for internal walkers.
@@ -506,7 +524,8 @@ impl PlaneFragmentAttentionReading {
         // the values it decodes, and the kernel opens its sums on them as decoded. Both sides
         // decoded are decoded to one element alike.
         let holds = Self::holds_query(settings.query, item, read)
-            && Self::lays_values(settings.value_lines, item, read);
+            && Self::lays_values(settings.value_lines, item, read)
+            && Self::decodes_within_vector_limit(hw, item, read);
         let [keys, values] = item.stage_sources(read);
         let decodes_twice = keys == FragmentSource::Decoded
             && values == FragmentSource::Decoded
@@ -562,6 +581,29 @@ impl PlaneFragmentAttentionReading {
         }
     }
 
+    /// Whether every cache side decoded from `u32` words is a word-packable float kind and fits
+    /// within `hw`'s maximum vector width.
+    fn decodes_within_vector_limit(
+        hw: &Hardware,
+        item: &AttentionWorkItem,
+        read: AttentionRead,
+    ) -> bool {
+        let max_vector = hw.properties.hardware.max_vector_size.max(1);
+        let fits = |stored: ElemType, target: ElemType| match stored {
+            ElemType::Float(
+                kind @ (FloatKind::E4M3
+                | FloatKind::E5M2
+                | FloatKind::UE8M0
+                | FloatKind::F16
+                | FloatKind::BF16
+                | FloatKind::F32),
+            ) if stored != target => Field::of_float(kind).per_word() <= max_vector,
+            ElemType::Float(_) if stored != target => false,
+            _ => true,
+        };
+        fits(item.elements.key, read.score) && fits(item.elements.value, read.value)
+    }
+
     /// The plane keeping its score in `holder`: the tile's picks for both products, or none where
     /// it picks nothing for one.
     fn holding(
@@ -584,6 +626,23 @@ impl PlaneFragmentAttentionReading {
             grid,
             self.value_tile,
         )?;
+        let value_pairs_b8 = self.settings.value_lines == CacheLines::AsStored
+            && hw
+                .properties
+                .features
+                .matmul
+                .ldmatrix_forms
+                .contains(&LdMatrixForm::M16N16B8)
+            && matches!(
+                value.instruction(),
+                PlaneFragmentInstruction::Mma {
+                    shape,
+                    operands: MmaOperands::Plain,
+                } if shape.b_type.size() == 1 && shape.k == 32 && shape.n == 8
+            )
+            && value
+                .tile_extent(DV)
+                .is_multiple_of(2 * value.leaf_extent(MatmulDim::N));
         Some(PlaneFragmentAttentionMicrokernel {
             score_holder: holder,
             query_holder: self.settings.query,
@@ -594,6 +653,7 @@ impl PlaneFragmentAttentionReading {
             probability_scale_exponent: self.probability_scale_exponent,
             score,
             value,
+            value_pairs_b8,
         })
     }
 }
@@ -606,7 +666,15 @@ struct PlaneFragmentAttentionPlan<'a> {
 impl PlaneFragmentAttentionPlan<'_> {
     /// [`PlaneFragmentAttentionMicrokernel`]'s [`vectorize`](Microkernel::vectorize).
     fn vectorize(&self, vectorization: &mut Vectorization<AttentionOperand>) {
-        AttentionOperand::restate_products(&self.plane.score, &self.plane.value, vectorization);
+        if self.plane.value_pairs_b8 {
+            AttentionOperand::restate_score(&self.plane.score, vectorization);
+            vectorization.require(VectorRequirement::Access {
+                operand: AttentionOperand::Value,
+                elements: self.plane.value_access_len(),
+            });
+        } else {
+            AttentionOperand::restate_products(&self.plane.score, &self.plane.value, vectorization);
+        }
 
         vectorization.require(VectorRequirement::Access {
             operand: AttentionOperand::Out,
@@ -737,7 +805,7 @@ impl PlaneFragmentAttentionPlan<'_> {
             (
                 DV,
                 block_edge(
-                    self.plane.out_edge_len(),
+                    self.plane.value_access_len(),
                     self.plane.value.tile_extent(DV),
                     self.plane.read.value,
                 ),
@@ -882,5 +950,101 @@ mod tests {
         let window = held(ScoreHolder::Window);
         let cells = window.seq_q() * window.seq_kv();
         assert!(window.window_bytes(&item) >= cells * (F32.size() + F16.size()));
+    }
+
+    /// A device whose maximum vector width is narrower than one `u32` word of `e4m3` declines
+    /// widening `e4m3` to `f16`, while still accepting `f32` rounded to `tf32` (one value per word).
+    #[test]
+    fn decodes_refuse_device_narrower_than_a_packed_word() {
+        let e4m3 = ElemType::Float(FloatKind::E4M3);
+        let tf32 = ElemType::Float(FloatKind::TF32);
+        let cmma = |element, k| MmaConfig {
+            a_type: element,
+            b_type: element,
+            cd_type: F32,
+            m: 16,
+            n: 16,
+            k,
+        };
+        let mut hw = devices::offering_cmma(devices::h100(), [cmma(F16, 16), cmma(tf32, 8)]);
+        devices::topology(&mut hw).max_vector_size = 2;
+        let fp8_item = AttentionWorkItem {
+            elements: AttentionOperands {
+                query: F16,
+                key: e4m3,
+                value: e4m3,
+                out: F16,
+            },
+            sum: F32,
+            reading: AttentionReading::Rounded,
+            cache: AttentionCacheKind::Pages { page_size: 64 },
+            group: 4,
+            head_dim: 128,
+            val_dim: 128,
+        };
+        assert!(
+            PlaneFragmentAttentionMicrokernel::best(
+                &hw,
+                &fp8_item,
+                &PlaneFragmentAttentionMicrokernelSettings::DEFAULT,
+            )
+            .is_err()
+        );
+        let f32_item = AttentionWorkItem {
+            elements: AttentionOperands {
+                query: F32,
+                key: F32,
+                value: F32,
+                out: F32,
+            },
+            ..fp8_item
+        };
+        let resolved = PlaneFragmentAttentionMicrokernel::best(
+            &hw,
+            &f32_item,
+            &PlaneFragmentAttentionMicrokernelSettings::DEFAULT,
+        )
+        .expect("tf32 holds one value per u32 word and fits max_vector_size=2");
+        assert_eq!(resolved.read(), AttentionRead::all(tf32));
+    }
+
+    /// A float wider than a `u32` word (`f64`) cannot be decoded from packed `u32` words into a
+    /// narrower matrix element.
+    #[test]
+    fn decodes_refuse_float_wider_than_a_u32_word() {
+        let f64_elem = ElemType::Float(FloatKind::F64);
+        let hw = devices::offering_cmma(
+            devices::h100(),
+            [MmaConfig {
+                a_type: F32,
+                b_type: F32,
+                cd_type: F32,
+                m: 16,
+                n: 16,
+                k: 16,
+            }],
+        );
+        let f64_cache = AttentionWorkItem {
+            elements: AttentionOperands {
+                query: F32,
+                key: f64_elem,
+                value: f64_elem,
+                out: F32,
+            },
+            sum: F32,
+            reading: AttentionReading::Rounded,
+            cache: AttentionCacheKind::Pages { page_size: 64 },
+            group: 4,
+            head_dim: 128,
+            val_dim: 128,
+        };
+        assert!(
+            PlaneFragmentAttentionMicrokernel::best(
+                &hw,
+                &f64_cache,
+                &PlaneFragmentAttentionMicrokernelSettings::DEFAULT,
+            )
+            .is_err()
+        );
     }
 }

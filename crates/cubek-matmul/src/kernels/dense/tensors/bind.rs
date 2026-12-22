@@ -109,10 +109,26 @@ impl MatmulBinder {
         Ok((launcher, MatmulRegionBinding { product, half }))
     }
 
+    /// Binds the packed/float inputs of `tensors` under `launcher` for a non-TMA launch.
+    ///
+    /// # Assumptions
+    ///
+    /// When `launcher.space()` contains `S` and a packed `rhs` uses paired tile order, its block
+    /// scales are stored in tiles and bound as fields (not packed `u32` words), and it has no
+    /// per-column outer scales.
+    pub fn bind_packed_inputs<Out: MatmulLanding, Mk: MatmulMicrokernel, SM, O>(
+        tensors: &MatmulTensors<Out>,
+        launcher: Launcher,
+        blueprint: &MatmulBlueprint<Mk, SM>,
+        out: O,
+    ) -> Result<MatmulBinding<O, TileTensorLaunch, TileTensorLaunch>, Decline> {
+        bind_packed_inputs(tensors, launcher, blueprint, out)
+    }
+
     /// # Assumptions
     ///
     /// - `workspace.arrivals` holds at least `counters * size_of::<u32>()` bytes for the grid's
-    ///   arrival counter count.
+    ///   arrival counter count, initialized to `0u32`.
     pub fn bind_last_arrival<Out: MatmulLanding + MatmulOutput, Mk: MatmulMicrokernel, SM>(
         tensors: &MatmulTensors<Out>,
         blueprint: &MatmulBlueprint<Mk, SM>,
@@ -140,6 +156,26 @@ impl MatmulBinder {
         let sum = tensors.problem().sum();
         let slots_shape = partitioning.arrival_slots(&dimensions);
         let counters = partitioning.arrival_counters();
+        let required_partials_bytes = slots_shape
+            .iter()
+            .fold(1u64, |acc, &extent| acc.saturating_mul(extent as u64))
+            .saturating_mul(sum.size() as u64);
+        if workspace.partials.size_in_used() < required_partials_bytes {
+            return Result::broken("workspace partials hold every output box's partial");
+        }
+        let word_bytes = size_of::<u32>() as u64;
+        if !workspace
+            .arrivals
+            .offset_start
+            .unwrap_or(0)
+            .is_multiple_of(word_bytes)
+        {
+            return Result::broken("workspace arrival counters start on a 4-byte boundary");
+        }
+        let required_arrivals_bytes = (counters as u64).saturating_mul(word_bytes);
+        if workspace.arrivals.size_in_used() < required_arrivals_bytes {
+            return Result::broken("workspace arrival counters hold every output box's counter");
+        }
         let strides = row_major_contiguous_strides(&slots_shape);
         let slots_binding = TensorBinding {
             handle: workspace.partials.clone().binding(),
@@ -357,6 +393,18 @@ fn bind_packed_inputs<Out: MatmulLanding, Mk: MatmulMicrokernel, SM, O>(
             .or_broken(ADMITTED_PLAN_RUNS)
             .map(Bound::arg)
     };
+    let blocks = |which: MatmulOperand, operand: &StoredTensor, planned, width: usize| {
+        let scales = blueprint.block_scales.get(which);
+        let outer = problem.outer_scale(which, statement.outer_scale);
+        match placement(tensors, which) {
+            // Each row its own page, so the table picks a row where it lies.
+            Some(TablePlacement::RowPages { .. }) => operand
+                .clone()
+                .batched(operand.matrix_extent(M), TablePlacement::page_group())?
+                .bind(&launcher, planned, width, scales, outer),
+            _ => operand.bind(&launcher, planned, width, scales, outer),
+        }
+    };
     let bind = |which: MatmulOperand,
                 operand: &StoredTensor,
                 read: StoredRead,
@@ -368,13 +416,7 @@ fn bind_packed_inputs<Out: MatmulLanding, Mk: MatmulMicrokernel, SM, O>(
             &blks,
             values(which, operand.values(), dimensions, width)?,
         ),
-        StoredRead::Blocks(planned) => operand.bind(
-            &launcher,
-            planned,
-            width,
-            blueprint.block_scales.get(which),
-            problem.outer_scale(which, statement.outer_scale),
-        ),
+        StoredRead::Blocks(planned) => blocks(which, operand, planned, width),
     };
     let [lhs_read, rhs_read] = MatmulBinder::planned_reads(tensors, statement.planned_space);
     let lhs = bind(
@@ -640,5 +682,130 @@ mod tests {
         let err = MatmulBinder::bind_last_arrival(&tensors, &blueprint, &binding.launcher).err();
 
         assert!(matches!(err, Some(Decline::Broken { .. })));
+    }
+
+    fn prepare_last_arrival_for_bind(
+        tensors: &MatmulTensors,
+    ) -> Option<(
+        crate::kernels::HypercubeLastArrivalMatmulRoutineBlueprint,
+        crate::kernels::MatmulWorkspaceBytes,
+    )> {
+        use crate::kernels::{
+            HypercubeLastArrivalMatmulRoutine, HypercubeLastArrivalMatmulRoutineSettings,
+            MatmulWorkspaceCapacity,
+        };
+        use cubecl::features::MmaConfig;
+        use cubek_std::devices;
+
+        let f16 = ElemType::Float(FloatKind::F16);
+        let hw = devices::offering_cmma(
+            devices::strix_halo(),
+            [MmaConfig {
+                a_type: f16,
+                b_type: f16,
+                cd_type: ElemType::Float(FloatKind::F32),
+                m: 16,
+                n: 16,
+                k: 16,
+            }],
+        );
+        let problem = tensors
+            .problem()
+            .with_workspace(MatmulWorkspaceCapacity::UNBOUNDED);
+        let settings = HypercubeLastArrivalMatmulRoutineSettings::DEFAULT;
+        let (blueprint, _grid) =
+            HypercubeLastArrivalMatmulRoutine::prepare(&hw, &problem, &settings).ok()?;
+        let required =
+            HypercubeLastArrivalMatmulRoutine::workspace_bytes(&hw, &problem, &settings)?;
+        Some((blueprint, required))
+    }
+
+    fn client_launcher(client: &cubecl::client::Client) -> Launcher {
+        let hw = Hardware::from_client(client);
+        let tensors = MatmulTensors::new(
+            client,
+            zeros(&[4, 8]),
+            zeros(&[8, 16]),
+            MatmulRowsKind::Tiled,
+        )
+        .expect("dense float tensors");
+        let (blueprint, grid) =
+            UnitRegistersMatmulRoutine::prepare_first_served(&hw, &tensors.problem())
+                .expect("unit registers prepares small product");
+        grid.launcher(client, || {
+            (
+                blueprint.partitioning.kernel(),
+                blueprint.partitioning.as_tile().space().clone(),
+            )
+        })
+        .expect("grid launcher builds")
+    }
+
+    fn zeros_f16(shape: &[usize]) -> StoredTensor {
+        StoredTensor::plain(PlainTensor::from_handle(TensorHandle::zeros(
+            &client(),
+            shape.to_vec(),
+            ElemType::Float(FloatKind::F16),
+        )))
+    }
+
+    fn bind_last_arrival_with_arrivals(
+        make_arrivals: impl FnOnce(&cubecl::client::Client, u64) -> cubecl::server::Handle,
+    ) -> Result<MatmulLastArrivalBinding, Decline> {
+        use crate::kernels::MatmulWorkspace;
+
+        let client = client();
+        let probe = MatmulTensors::new(
+            &client,
+            zeros_f16(&[64, 128]),
+            zeros_f16(&[128, 64]),
+            MatmulRowsKind::Tiled,
+        )
+        .expect("dense f16 tensors");
+        let (blueprint, required) =
+            prepare_last_arrival_for_bind(&probe).expect("last-arrival prepares f16 product");
+        let tensors = probe.with_workspace(MatmulWorkspace {
+            partials: client.empty(required.partials_bytes as usize),
+            arrivals: make_arrivals(&client, required.arrivals_bytes),
+        });
+        let launcher = client_launcher(&client);
+        MatmulBinder::bind_last_arrival(&tensors, &blueprint, &launcher)
+    }
+
+    #[test]
+    fn bind_last_arrival_declines_broken_when_arrivals_too_short() {
+        let err = bind_last_arrival_with_arrivals(|client, _| client.empty(0)).err();
+
+        assert!(
+            matches!(
+                err,
+                Some(Decline::Broken {
+                    condition: "workspace arrival counters hold every output box's counter",
+                    ..
+                })
+            ),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn bind_last_arrival_declines_broken_when_arrivals_misaligned() {
+        let err = bind_last_arrival_with_arrivals(|client, arrivals_bytes| {
+            client
+                .empty((arrivals_bytes as usize).max(1024))
+                .offset_start(2)
+        })
+        .err();
+
+        assert!(
+            matches!(
+                err,
+                Some(Decline::Broken {
+                    condition: "workspace arrival counters start on a 4-byte boundary",
+                    ..
+                })
+            ),
+            "got {err:?}"
+        );
     }
 }

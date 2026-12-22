@@ -133,16 +133,13 @@ impl Routine for HypercubeStreamFragmentAttentionRoutine {
             .collect()
     }
 
-    /// Its cubes' microkernel's, and the output an element at a time: the last arrival merges a
-    /// row's slots one element a unit, as the slots are written, and writes them as it holds them.
+    /// Its cubes' microkernel's; `prepare` adds the slot-width access cap on the output so the
+    /// last-arrival merge writes whole vectors dividing the slot width.
     fn vectorize(
         microkernel: &HypercubeStagedAttentionMicrokernel,
         partitioning: &AttentionPartitioning,
         vectorization: &mut Vectorization<AttentionOperand>,
     ) {
-        vectorization.require(VectorRequirement::Elementwise {
-            operand: AttentionOperand::Out,
-        });
         microkernel.vectorize(partitioning.cube_space(), vectorization);
     }
 
@@ -208,8 +205,15 @@ impl Routine for HypercubeStreamFragmentAttentionRoutine {
                 + HypercubeMerge::LastArrival.shared_memory(),
         };
         let grid = Grid::new(hw, partitioning.as_tile(), cube)?;
+        let plane_value_dim =
+            problem.value_dim_count / microkernel.cube().layout().planes_along_values;
+        let slot_width_scalars = HypercubeMerge::slot_width_for(hw, plane_value_dim);
         let mut vectorization = Vectorization::new();
         Self::vectorize(&microkernel, &partitioning, &mut vectorization);
+        vectorization.require(VectorRequirement::Access {
+            operand: AttentionOperand::Out,
+            elements: slot_width_scalars,
+        });
         let blueprint = AttentionBlueprint::new(
             hw,
             problem,
@@ -217,7 +221,9 @@ impl Routine for HypercubeStreamFragmentAttentionRoutine {
             partitioning,
             vectorization,
             storage,
-        );
+        )
+        .with_slot_width(slot_width_scalars);
+        problem.admit_word_bindings(&blueprint)?;
         problem.admit_workspace(ArrivingSlotsAttentionWorkspaceView::bytes(
             problem,
             Self::kept_shape(problem, &blueprint),
@@ -279,6 +285,7 @@ impl AttentionRoutine<HypercubeStagedAttentionMicrokernel, StageStorage>
                 tensors.client(),
                 grid.launch.cube_count,
                 grid.launch.cube_dim,
+                blueprint.slot_width_scalars,
                 binding.query,
                 key,
                 value,
@@ -485,5 +492,36 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// A paged FP8 cache widens on a device without native FP8 MMA and declines unaligned word
+    /// bindings cleanly.
+    #[test]
+    fn a_paged_fp8_cache_widens_without_fp8_mma_and_declines_unaligned_words() {
+        use crate::kernels::ATTENTION_WORD_ALIGNMENT_UNMET;
+        use crate::kernels::test_support::{cached, storing_fp8};
+
+        let e4m3 = ElemType::Float(FloatKind::E4M3);
+        let no_fp8_mma = storing_fp8(offering(devices::rtx_pro_6000(), 16));
+        let mut paged = cached(512, 4096, e4m3, e4m3).unbounded();
+        paged.cache = AttentionCacheLayout::Pages { page_size: 64 };
+
+        let (blueprint, _) = HypercubeStreamFragmentAttentionRoutine::prepare(
+            &no_fp8_mma,
+            &paged,
+            &Settings::DEFAULT,
+        )
+        .expect("paged e4m3 widens in stream fragment routine");
+        let served = blueprint.microkernel.served(&paged.work_item()).elements;
+        assert_eq!((served.key, served.value), (F16, F16));
+
+        let mut unaligned = paged;
+        unaligned.start_bytes.value = 2;
+        let declined = HypercubeStreamFragmentAttentionRoutine::prepare(
+            &no_fp8_mma,
+            &unaligned,
+            &Settings::DEFAULT,
+        );
+        assert_eq!(declined.err(), Some(ATTENTION_WORD_ALIGNMENT_UNMET));
     }
 }

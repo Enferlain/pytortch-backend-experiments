@@ -121,7 +121,7 @@ impl PlaneDequantizeMatmulRoutine {
         element: ElemType,
         settings: &PlaneDequantizeMatmulRoutineSettings,
     ) -> Result<TensorHandle, Decline> {
-        if !MatmulInputs::FLOATS.contains(&element) {
+        if !MatmulInputs::PACKED_FLOAT_ELEMENTS.contains(&element) {
             return Err(MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED);
         }
         let Some(packing) = packed.packing() else {
@@ -217,7 +217,9 @@ impl Routine for PlaneDequantizeMatmulRoutine {
         let columns = blueprint.partitioning.columns();
         let k = problem.k as u64;
         let read = packing.bytes(problem.k * columns as usize) as u64;
+        let total_read = packing.bytes(problem.k * problem.n) as u64;
         let out_element = problem.elements.out.size() as u64;
+        let total_write = (problem.k * problem.n) as u64 * out_element;
         estimate.staging = Some(CubeStaging {
             shared_reads: 0,
             shared_writes: 0,
@@ -225,10 +227,12 @@ impl Routine for PlaneDequantizeMatmulRoutine {
             reads: vec![GlobalStream {
                 bytes: read,
                 run_bytes: (read / columns.max(1)) as usize,
+                operand_bytes: Some(total_read),
             }],
             writes: vec![GlobalStream {
                 bytes: columns * k * out_element,
                 run_bytes: (k * out_element) as usize,
+                operand_bytes: Some(total_write),
             }],
             stages: 1,
             slot_count: 1,
@@ -247,7 +251,7 @@ impl Routine for PlaneDequantizeMatmulRoutine {
         problem.check_outer_scales()?;
         problem.check_unindexed()?;
         problem.check_single_role()?;
-        if !MatmulInputs::FLOATS.contains(&problem.elements.out) {
+        if !MatmulInputs::PACKED_FLOAT_ELEMENTS.contains(&problem.elements.out) {
             return Err(MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED);
         }
         let alone = Self::alone(problem);
@@ -274,6 +278,13 @@ impl Routine for PlaneDequantizeMatmulRoutine {
         };
         let blueprint = MatmulBlueprint::packed(hw, problem, packing, microkernel, partitioning);
         let grid = Grid::new(hw, blueprint.partitioning.as_tile(), cube)?;
+        blueprint.partitioning.check_storage_tiles(
+            problem,
+            None,
+            blueprint.widths,
+            blueprint.block_scales,
+            &grid.launch.cube_count,
+        )?;
         Ok((blueprint, grid))
     }
 }

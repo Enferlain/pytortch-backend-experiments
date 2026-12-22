@@ -50,6 +50,7 @@ pub struct HypercubeShuffleLaunch<'a> {
     pub query: TileTensorLaunch,
     pub tables: ScoreTablesLaunch,
     pub lengths: TensorArg,
+    pub query_ends: Option<TensorArg>,
     pub slots: [TensorArg; 3],
     pub query_count: u32,
     pub key_count: u32,
@@ -85,8 +86,9 @@ impl<'a> HypercubeShuffleLaunch<'a> {
             query: binding.query,
             tables: binding.tables,
             lengths: binding.lengths,
+            query_ends: binding.query_ends,
             slots,
-            query_count: problem.query_count as u32,
+            query_count: binding.query_count,
             key_count: problem.key_count as u32,
             scale: binding.scale,
             microkernel: blueprint.microkernel,
@@ -158,7 +160,9 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
     /// Then what the product leaves out, off the default: two and four cubes on a box; one and
     /// eight keys in flight; four units on a key at one to eight keys in flight, and eight at one
     /// and eight, crossed because both size the step and the registers; and thirty-two units on a
-    /// key. A step spans one key a team to thirty-two a plane.
+    /// key — one entry on wide-register devices, or crossed with cube splits, planes along keys
+    /// and keys in flight on tight-register (`<= 128`) devices so wide heads avoid spilling. A
+    /// step spans one key a team to thirty-two a plane.
     ///
     /// Nothing where the device cannot merge this way, where every one of them declines.
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {
@@ -208,10 +212,71 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
                 ..lead_plane
             }));
         }
-        settings.push(with_plane(PlaneShuffleAttentionMicrokernelSettings {
-            units_per_key: count(32),
-            ..lead_plane
-        }));
+        // Full-plane teams (`units_per_key = 32`) halve per-unit register pressure at wide head
+        // dims (`head_dim = 256`) so `<= 128`-register units avoid spilling to memory; crossed
+        // with cube splits, multi-plane cubes and keys in flight on tight-register hardware, and
+        // kept as a single entry on wide-register hardware.
+        const COMPACT_UNIT_REGISTER_COUNT: usize = 128;
+        if hw
+            .properties
+            .hardware
+            .unit_register_count()
+            .is_some_and(|count| count <= COMPACT_UNIT_REGISTER_COUNT)
+        {
+            for cubes in [4, 8, 16, 32] {
+                for planes in [1, 2, 4] {
+                    for keys_in_flight in [1, 2, 4] {
+                        // Four planes with one key in flight adds sync/merge overhead without
+                        // pipelining reads; `planes = 4` is covered at `keys_in_flight = 2, 4`.
+                        if planes == 4 && keys_in_flight == 1 {
+                            continue;
+                        }
+                        settings.push(Self::Settings {
+                            microkernel: HypercubeUnstagedAttentionMicrokernelSettings {
+                                cube: CubeUnstagedAttentionMicrokernelSettings {
+                                    plane: PlaneShuffleAttentionMicrokernelSettings {
+                                        units_per_key: count(32),
+                                        keys_in_flight: count(keys_in_flight),
+                                        ..lead_plane
+                                    },
+                                    planes_along_keys: count(planes),
+                                    ..lead.microkernel.cube
+                                },
+                            },
+                            cubes_along_keys: count(cubes),
+                        });
+                    }
+                }
+            }
+            // Multi-query full-plane teams (`seq_q = 2, 4, 8`, `units_per_key = 32`) amortize KV
+            // cache loads across GQA query heads (single-token decode) and few-row prefill boxes
+            // (`M = 8` warm TTFT) while keeping per-lane register pressure within tight budgets.
+            for seq_q in [2, 4, 8] {
+                for cubes in [4, 8] {
+                    for planes in [1, 2] {
+                        settings.push(Self::Settings {
+                            microkernel: HypercubeUnstagedAttentionMicrokernelSettings {
+                                cube: CubeUnstagedAttentionMicrokernelSettings {
+                                    plane: PlaneShuffleAttentionMicrokernelSettings {
+                                        seq_q: count(seq_q),
+                                        units_per_key: count(32),
+                                        keys_in_flight: count(2),
+                                    },
+                                    planes_along_keys: count(planes),
+                                    ..lead.microkernel.cube
+                                },
+                            },
+                            cubes_along_keys: count(cubes),
+                        });
+                    }
+                }
+            }
+        } else {
+            settings.push(with_plane(PlaneShuffleAttentionMicrokernelSettings {
+                units_per_key: count(32),
+                ..lead_plane
+            }));
+        }
         settings
     }
 
@@ -259,7 +324,9 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
     ) -> Result<(Self::Blueprint, Grid), Decline> {
         problem.admit_extents()?;
         problem.admit_on(hw)?;
-        if let QueryLayout::EndToEnd { .. } = problem.queries {
+        if let QueryLayout::EndToEnd { .. } = problem.queries
+            && M::MERGE != HypercubeMerge::LastArrival
+        {
             return Err(PACKED_QUERIES_UNREAD);
         }
         if settings.cubes_along_keys.get() < 2 {
@@ -269,13 +336,22 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
         let item = problem.work_item();
         let microkernel =
             HypercubeUnstagedAttentionMicrokernel::best(hw, &item, &settings.microkernel)?;
-        let partitioning = AttentionPartitioning::new(
-            problem.space(),
-            microkernel.cube().tiling(),
-            microkernel.cube().page_steps(),
-            settings.cubes_along_keys,
-            QueryOrder::InOrder,
-        );
+        let partitioning = match problem.queries {
+            QueryLayout::EndToEnd { .. } => AttentionPartitioning::split_keys_packed_queries(
+                problem.space(),
+                microkernel.cube().tiling(),
+                microkernel.cube().page_steps(),
+                settings.cubes_along_keys,
+                QueryOrder::InOrder,
+            ),
+            QueryLayout::Dense { .. } => AttentionPartitioning::new(
+                problem.space(),
+                microkernel.cube().tiling(),
+                microkernel.cube().page_steps(),
+                settings.cubes_along_keys,
+                QueryOrder::InOrder,
+            ),
+        };
         let cube = CubeResources {
             plane_width: hw.plane_dim()?,
             shared_memory: microkernel.shared_memory(&item) + M::MERGE.shared_memory(),

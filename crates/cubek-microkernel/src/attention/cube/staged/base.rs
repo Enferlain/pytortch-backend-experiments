@@ -1,14 +1,16 @@
 use crate::attention::cube::{CubePlaneLayout, CubeStagedAttentionMicrokernelSettings};
-use crate::attention::plane::{PlaneFragmentAttentionMicrokernel, QueryHolder};
+use crate::attention::plane::{PlaneFragmentAttentionMicrokernel, QueryHolder, ScoreHolder};
 use crate::attention::{
-    AttentionMicrokernel, AttentionOperand, AttentionOperands, AttentionStagingCount,
-    AttentionWorkItem, B, CacheOrder, D, DV, InterleavedStepTurn, KV, S, StepBias, StepRange,
+    AttentionCacheKind, AttentionMicrokernel, AttentionOperand, AttentionOperands,
+    AttentionStagingCount, AttentionWorkItem, B, CacheOrder, D, DV, InterleavedStepTurn, KV, S,
+    StepBias, StepRange,
 };
 use crate::split_keys_merge::SlotBox;
 use crate::split_keys_merge::plane::PlaneSplitKeysMergeMicrokernel;
 use core::num::NonZeroUsize;
-use cubecl::tile::launch::{CopyEngine, Vectorization};
-use cubecl::tile::stage::{Pipelining, RingRoom, RingShape};
+use cubecl::ir::ElemType;
+use cubecl::tile::launch::{CopyEngine, VectorRequirement, Vectorization};
+use cubecl::tile::stage::{FragmentLoads, Pipelining, RingRoom, RingShape};
 use cubecl::tile::{Levels, Partitioning, Region, Space, StageStorage, Tile};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 use cubek_std::Hardware;
@@ -240,25 +242,41 @@ impl Microkernel for CubeStagedAttentionMicrokernel {
     ) -> impl Iterator<Item = Self> {
         let layout = settings.plane_layout().within_group(item.group);
         let merges = layout.planes_along_keys > 1;
+        let splits_values = layout.planes_along_values > 1;
+        let divisible = item.val_dim.is_multiple_of(layout.planes_along_values);
         let units = hw
             .plane_dim()
             .ok()
-            .filter(|_| !merges || layout.row_groups() == 1);
+            .filter(|_| (!merges || layout.row_groups() == 1) && !(merges && splits_values))
+            .filter(|_| divisible);
+        let plane_item = if divisible {
+            layout.plane_item(*item)
+        } else {
+            *item
+        };
         let (pipelining, stage_layout) = (settings.pipelining, settings.layout);
-        PlaneFragmentAttentionMicrokernel::candidates(hw, item, &settings.plane)
-            .take_while(move |plane| !merges || plane.merges_rows().is_ok())
-            .filter_map(move |plane| {
-                let cube = Self {
-                    plane,
-                    layout,
-                    pipelining,
-                    stage_layout,
-                    ring: AttentionStagingCount::UNPIPELINED,
-                    engine: CopyEngine::Units,
-                    units: units? as usize,
-                };
-                Some(cube.placed_on(hw, item))
-            })
+        let planes: Vec<_> = if units.is_some() {
+            PlaneFragmentAttentionMicrokernel::candidates(hw, &plane_item, &settings.plane)
+                .take_while(|plane| !merges || plane.merges_rows().is_ok())
+                .filter(|plane| {
+                    !splits_values || plane.score_holder_kind() == ScoreHolder::Fragments
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        planes.into_iter().filter_map(move |plane| {
+            let cube = Self {
+                plane,
+                layout,
+                pipelining,
+                stage_layout,
+                ring: AttentionStagingCount::UNPIPELINED,
+                engine: CopyEngine::Units,
+                units: units? as usize,
+            };
+            Some(cube.placed_on(hw, item))
+        })
     }
 
     /// Why its planes that split the keys cannot merge their rows at `settings`, else the plane
@@ -267,9 +285,16 @@ impl Microkernel for CubeStagedAttentionMicrokernel {
         settings.decline()
     }
 
-    /// Its planes', whose reads its ring copies.
+    /// Its planes', whose reads its ring copies. Fragment-ahead pipelining loads single fragments
+    /// per cell, so staged values stay within a single fragment's edge along `DV`.
     fn vectorize(&self, cube_space: &Space, vectorization: &mut Vectorization<AttentionOperand>) {
         self.plane.vectorize(cube_space, vectorization);
+        if self.pipelining.fragments != FragmentLoads::Whole {
+            vectorization.require(VectorRequirement::Access {
+                operand: AttentionOperand::Value,
+                elements: self.plane.out_edge_len(),
+            });
+        }
     }
 
     /// Its planes' work, and the staging, which it places: its box of the query, and every key and
@@ -282,7 +307,8 @@ impl Microkernel for CubeStagedAttentionMicrokernel {
         estimate: &mut KernelEstimate,
     ) {
         let plan = self.plan();
-        self.plane.estimate(item, cube_space, planes, estimate);
+        self.plane
+            .estimate(&self.layout.plane_item(*item), cube_space, planes, estimate);
         estimate.work = plan.with_fill_registers(estimate.work.take(), item, planes);
         estimate.staging = Some(plan.staging(item, cube_space));
     }
@@ -293,7 +319,7 @@ impl CubeStagedAttentionMicrokernel {
     /// [`HypercubeStagedAttentionMicrokernel::attention_partial`](crate::attention::hypercube::HypercubeStagedAttentionMicrokernel::attention_partial)
     /// on this cube, one plane along its keys.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn attention_partial<EA: Float, EV: Float>(
+    pub(crate) fn attention_partial<EA: Float, EV: Float, N: Size>(
         &self,
         partitioning: &Partitioning,
         out: &Tile,
@@ -303,13 +329,13 @@ impl CubeStagedAttentionMicrokernel {
         bias: &StepBias,
         turn: InterleavedStepTurn,
         scale: EA,
-        slot_out: &mut Tensor<Vector<EA, Const<1>>>,
+        slot_out: &mut Tensor<Vector<EA, N>>,
         slot_max: &mut Tensor<EA>,
         slot_sum: &mut Tensor<EA>,
         #[comptime] splits: usize,
         #[comptime] storage: StageStorage,
     ) -> SlotBox {
-        microkernel::cube_staged_attention_partial_microkernel::<EA, EV>(
+        microkernel::cube_staged_attention_partial_microkernel::<EA, EV, N>(
             partitioning,
             out,
             query,
@@ -335,10 +361,59 @@ impl CubeStagedAttentionMicrokernel {
         )
     }
 
+    /// [`HypercubeStagedAttentionMicrokernel::attention_last_arrival`](crate::attention::hypercube::HypercubeStagedAttentionMicrokernel::attention_last_arrival)
+    /// on this cube, one plane along its keys.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attention_last_arrival<EA: Float, EV: Float, E: Float, N: Size>(
+        &self,
+        partitioning: &Partitioning,
+        out: &Tile,
+        logsumexp: &ComptimeOption<Tile>,
+        query: &Tile,
+        key: &Tile,
+        value: &Tile,
+        bias: &StepBias,
+        turn: InterleavedStepTurn,
+        scale: EA,
+        slot_out: &mut Tensor<Vector<EA, N>>,
+        slot_max: &mut Tensor<EA>,
+        slot_sum: &mut Tensor<EA>,
+        arrivals: &[Atomic<u32>],
+        #[comptime] splits: usize,
+        #[comptime] storage: StageStorage,
+    ) {
+        microkernel::cube_staged_attention_last_arrival_microkernel::<EA, EV, E, N>(
+            partitioning,
+            out,
+            logsumexp,
+            query,
+            key,
+            value,
+            bias,
+            turn,
+            scale,
+            slot_out,
+            slot_max,
+            slot_sum,
+            arrivals,
+            comptime!(CubeStagedAttentionMicrokernel {
+                plane: self.plane,
+                layout: self.layout,
+                pipelining: self.pipelining,
+                stage_layout: self.stage_layout,
+                ring: self.ring,
+                engine: self.engine,
+                units: self.units,
+            }),
+            splits,
+            storage,
+        )
+    }
+
     /// [`HypercubeStagedAttentionMicrokernel::attention_shared`](crate::attention::hypercube::HypercubeStagedAttentionMicrokernel::attention_shared)
     /// on this cube, one plane along its keys.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn attention_shared<EA: Float, EV: Float, E: Float>(
+    pub(crate) fn attention_shared<EA: Float, EV: Float, E: Float, N: Size>(
         &self,
         cube: &Region,
         steps: StepRange,
@@ -349,7 +424,7 @@ impl CubeStagedAttentionMicrokernel {
         value: &Tile,
         bias: &StepBias,
         scale: EA,
-        slot_out: &mut Tensor<Vector<EA, Const<1>>>,
+        slot_out: &mut Tensor<Vector<EA, N>>,
         slot_max: &mut Tensor<EA>,
         slot_sum: &mut Tensor<EA>,
         arrivals: &[Atomic<u32>],
@@ -359,7 +434,7 @@ impl CubeStagedAttentionMicrokernel {
         #[comptime] splits: usize,
         #[comptime] storage: StageStorage,
     ) {
-        microkernel::cube_staged_attention_shared_microkernel::<EA, EV, E>(
+        microkernel::cube_staged_attention_shared_microkernel::<EA, EV, E, N>(
             cube,
             steps,
             out,
@@ -501,8 +576,8 @@ impl CubeStagedAttentionMicrokernel {
         ]);
         let storage = self.stage_storage(&stage);
         Self {
-            ring: self.ring(hw, &served, &storage).shape,
-            engine: StagedOperand::stage_engine(&self.staged_cache(hw, &served)),
+            ring: self.ring(hw, item, &storage).shape,
+            engine: StagedOperand::stage_engine(&self.staged_cache(hw, item)),
             ..self
         }
     }
@@ -516,13 +591,32 @@ struct CubeStagedAttentionPlan<'a> {
 impl CubeStagedAttentionPlan<'_> {
     /// [`CubeStagedAttentionMicrokernel::tiling`].
     fn tiling(&self) -> Levels {
-        self.cube.plane.tiling().planes(&self.cube.layout.counts())
+        self.cube
+            .plane
+            .tiling()
+            .planes(&self.cube.layout.active_counts())
     }
 
     /// [`CubeStagedAttentionMicrokernel::staged_cache`].
     fn staged_cache(&self, hw: &Hardware, item: &AttentionWorkItem) -> [StagedOperand; 2] {
-        item.stage(self.cube.seq_kv(), self.cube.cache_order())
-            .map(|operand| operand.moved_on(hw))
+        let served = self.cube.served(item);
+        let [key, value] = served.stage(self.cube.seq_kv(), self.cube.cache_order());
+        let side = |operand: StagedOperand, stored: ElemType, read: ElemType| {
+            let operand = match (stored != read, stored.size() < size_of::<u32>()) {
+                (true, true) => operand.decoded_by_fill(stored.size_bits()),
+                (true, false) => operand.converted_by_fill(),
+                (false, _) => operand,
+            };
+            let operand = match item.cache {
+                AttentionCacheKind::Pages { .. } => operand.without_register_fetch(),
+                AttentionCacheKind::Sequences | AttentionCacheKind::Packed => operand,
+            };
+            operand.moved_on(hw)
+        };
+        [
+            side(key, item.elements.key, served.elements.key),
+            side(value, item.elements.value, served.elements.value),
+        ]
     }
 
     /// [`CubeStagedAttentionMicrokernel::ring`].
@@ -558,9 +652,10 @@ impl CubeStagedAttentionPlan<'_> {
     ) -> usize {
         let cube = self.cube;
         let served = cube.served(item);
-        let planes = cube.layout.planes() * cube.plane.window_bytes(&served);
+        let planes =
+            cube.layout.planes() * cube.plane.window_bytes(&cube.layout.plane_item(served));
         let query = self.staged_query_bytes(hw, &served);
-        planes + query + self.ring(hw, &served, storage).bytes().max(after)
+        planes + query + self.ring(hw, item, storage).bytes().max(after)
     }
 
     /// Bytes of shared memory the cube holds for its staged query on `hw`, or none where its
@@ -596,8 +691,9 @@ impl CubeStagedAttentionPlan<'_> {
     /// [`CubeStagedAttentionMicrokernel::partial_bytes`].
     fn partial_bytes(&self, item: &AttentionWorkItem) -> usize {
         let elem = item.sum.size();
+        let plane_val_dim = item.val_dim / self.cube.layout.planes_along_values;
         let out = CopyEngine::TMA_STAGE_ALIGNMENT
-            + (self.cube.plane.seq_q() * item.val_dim * elem)
+            + (self.cube.plane.seq_q() * plane_val_dim * elem)
                 .next_multiple_of(PARTIAL_SCRATCH_ALIGNMENT_BYTES);
         let state = (self.cube.layout.row_groups() * self.cube.plane.seq_q() * elem)
             .next_multiple_of(PARTIAL_SCRATCH_ALIGNMENT_BYTES);
@@ -613,6 +709,7 @@ impl CubeStagedAttentionPlan<'_> {
             heads: count(cube.layout.heads),
             planes_along_queries: count(cube.layout.planes_along_queries),
             planes_along_keys: count(cube.layout.planes_along_keys),
+            planes_along_values: count(cube.layout.planes_along_values),
             pipelining: cube.pipelining,
             layout: cube.stage_layout,
         }
@@ -704,7 +801,7 @@ impl AttentionMicrokernel for CubeStagedAttentionMicrokernel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::attention::plane::{PlaneFragmentAttentionMicrokernelSettings, ScoreHolder};
+    use crate::attention::plane::PlaneFragmentAttentionMicrokernelSettings;
     use crate::attention::{AttentionCacheKind, AttentionReading, G, Q};
     use cubecl::features::MmaConfig;
     use cubecl::ir::{ElemType, FloatKind};
@@ -779,9 +876,12 @@ mod tests {
             work: None,
         };
         let mut plane_only = empty();
-        microkernel
-            .plane
-            .estimate(item, &cube_space, planes, &mut plane_only);
+        microkernel.plane.estimate(
+            &microkernel.layout.plane_item(*item),
+            &cube_space,
+            planes,
+            &mut plane_only,
+        );
         let mut total = empty();
         microkernel.estimate(item, &cube_space, planes, &mut total);
         (
@@ -982,7 +1082,10 @@ mod tests {
             },
             ..f16
         };
-        let settings = CubeStagedAttentionMicrokernelSettings::DEFAULT;
+        let settings = CubeStagedAttentionMicrokernelSettings {
+            layout: StageLayout::Blocks,
+            ..CubeStagedAttentionMicrokernelSettings::DEFAULT
+        };
         let mk_f16 = CubeStagedAttentionMicrokernel::best(&hw, &f16, &settings)
             .expect("the device runs f16 fragment attention");
         let mk_fp8 = CubeStagedAttentionMicrokernel::best(&hw, &fp8, &settings)
@@ -998,6 +1101,73 @@ mod tests {
         assert_eq!(
             mk_fp8.walk_then_shared_memory(&hw, &fp8, &storage, 0),
             mk_f16.walk_then_shared_memory(&hw, &f16, &storage, 0),
+        );
+    }
+
+    /// On a padded stage layout, decoding an `e4m3` cache to `f16` budgets packed-source row
+    /// padding beyond plain `f16` padded stages.
+    #[test]
+    fn walk_then_shared_memory_counts_decoded_padded_row_slack() {
+        let hw = offering_f16(devices::strix_halo(), 16);
+        let f16 = f16_item();
+        let fp8 = AttentionWorkItem {
+            elements: AttentionOperands {
+                key: E4M3,
+                value: E4M3,
+                ..f16.elements
+            },
+            ..f16
+        };
+        let padded = CubeStagedAttentionMicrokernelSettings::DEFAULT;
+        let mk_f16_padded = CubeStagedAttentionMicrokernel::best(&hw, &f16, &padded)
+            .expect("the device runs f16 padded fragment attention");
+        let mk_fp8_padded = CubeStagedAttentionMicrokernel::best(&hw, &fp8, &padded)
+            .expect("the device widens e4m3 padded stages to f16");
+        let stage = Space::new(&[
+            (B, 1),
+            (KV, 1),
+            (S, mk_fp8_padded.seq_kv()),
+            (D, fp8.head_dim),
+            (DV, fp8.val_dim),
+        ]);
+        let padded_storage = mk_fp8_padded.stage_storage(&stage);
+        assert!(
+            mk_fp8_padded.walk_then_shared_memory(&hw, &fp8, &padded_storage, 0)
+                > mk_f16_padded.walk_then_shared_memory(&hw, &f16, &padded_storage, 0),
+        );
+    }
+
+    /// A double-buffered paged cache cannot hold waiting stages in unit registers across a
+    /// non-direct page table, so its shared-memory budget counts both slots of the ring.
+    #[test]
+    fn paged_double_buffered_cache_budgets_both_ring_slots() {
+        let mut hw = offering_f16(devices::strix_halo(), 16);
+        devices::topology(&mut hw).max_shared_memory_size = 101_376;
+        let mut paged = f16_item();
+        paged.elements.key = E4M3;
+        paged.cache = AttentionCacheKind::Pages { page_size: 64 };
+        let settings = CubeStagedAttentionMicrokernelSettings {
+            plane: PlaneFragmentAttentionMicrokernelSettings::fragments(1, 8),
+            heads: NonZeroUsize::new(4).unwrap(),
+            planes_along_queries: NonZeroUsize::new(2).unwrap(),
+            pipelining: Pipelining::DOUBLE,
+            layout: StageLayout::Blocks,
+            ..CubeStagedAttentionMicrokernelSettings::DEFAULT
+        };
+        let mk = CubeStagedAttentionMicrokernel::best(&hw, &paged, &settings)
+            .expect("paged double-buffered e4m3/f16 resolves");
+        let stage = Space::new(&[
+            (B, 1),
+            (KV, 1),
+            (S, mk.seq_kv()),
+            (D, paged.head_dim),
+            (DV, paged.val_dim),
+        ]);
+        let storage = mk.stage_storage(&stage);
+        let smem = mk.walk_then_shared_memory(&hw, &paged, &storage, 0);
+        assert!(
+            smem > hw.properties.hardware.max_shared_memory_size,
+            "expected both ring slots to exceed 101376 B, got {smem}"
         );
     }
 
@@ -1049,5 +1219,91 @@ mod tests {
             cube.partial_bytes(&item),
             CopyEngine::TMA_STAGE_ALIGNMENT + 16_384 + 2 * 384
         );
+    }
+
+    /// Splitting `val_dim = 512` across 2 planes cuts the per-thread register estimate by 192
+    /// (128 `O` accumulator + 64 `V` fragments) while keeping `DOUBLE`-buffered compact stages
+    /// within 99 KiB on SM120.
+    #[test]
+    fn planes_along_values_cuts_d512_registers_and_fits_sm120() {
+        let shape = |m, n, k| cubecl::features::MmaConfig {
+            a_type: F16,
+            b_type: F16,
+            cd_type: F32,
+            m,
+            n,
+            k,
+        };
+        let hw =
+            devices::offering_mma(devices::rtx_pro_6000(), [shape(16, 8, 16), shape(16, 8, 8)]);
+        let item = AttentionWorkItem {
+            group: 8,
+            head_dim: 512,
+            val_dim: 512,
+            ..f16_item()
+        };
+        let unsplit = CubeStagedAttentionMicrokernelSettings {
+            plane: PlaneFragmentAttentionMicrokernelSettings::fragments(1, 2),
+            heads: NonZeroUsize::MIN,
+            planes_along_queries: NonZeroUsize::new(2).unwrap(),
+            planes_along_values: NonZeroUsize::MIN,
+            pipelining: Pipelining::DOUBLE,
+            layout: StageLayout::SwizzledBlocks,
+            ..CubeStagedAttentionMicrokernelSettings::DEFAULT
+        };
+        let split = CubeStagedAttentionMicrokernelSettings {
+            planes_along_values: NonZeroUsize::new(2).unwrap(),
+            ..unsplit
+        };
+        let (_plane_unsplit, regs_unsplit, _) = estimate_registers(&hw, &item, &unsplit);
+        let (_plane_split, regs_split, mk_split) = estimate_registers(&hw, &item, &split);
+        let stage = Space::new(&[(B, 1), (KV, 1), (S, mk_split.seq_kv()), (D, 512), (DV, 512)]);
+        let smem = mk_split.shared_memory(&hw, &item, &mk_split.stage_storage(&stage));
+        assert_eq!(
+            regs_unsplit - regs_split,
+            192,
+            "halving val_dim 512->256 saves 128 O acc + 64 V fragment regs/thread (got {regs_unsplit} -> {regs_split})"
+        );
+        assert_eq!(
+            smem, 98_304,
+            "1x2 staged Q (32 KiB) + DOUBLE K/V (64 KiB) = 96 KiB"
+        );
+        assert!(
+            smem <= hw.properties.hardware.max_shared_memory_size,
+            "smem {smem} exceeds {}",
+            hw.properties.hardware.max_shared_memory_size
+        );
+    }
+
+    /// Splitting both keys and values across planes declines with `SPLIT_KEYS_AND_VALUES`, and
+    /// `planes_along_values` that does not divide `val_dim` yields no candidate.
+    #[test]
+    fn planes_along_values_declines_split_keys_and_indivisible_dim() {
+        let hw = offering_f16(devices::strix_halo(), 16);
+        let both = CubeStagedAttentionMicrokernelSettings {
+            heads: NonZeroUsize::MIN,
+            planes_along_keys: NonZeroUsize::new(2).unwrap(),
+            planes_along_values: NonZeroUsize::new(2).unwrap(),
+            ..CubeStagedAttentionMicrokernelSettings::DEFAULT
+        };
+        assert_eq!(
+            CubeStagedAttentionMicrokernel::decline(&both),
+            CubeStagedAttentionMicrokernelSettings::SPLIT_KEYS_AND_VALUES
+        );
+        assert!(CubeStagedAttentionMicrokernel::best(&hw, &f16_item(), &both).is_err());
+
+        let indivisible = CubeStagedAttentionMicrokernelSettings {
+            planes_along_values: NonZeroUsize::new(3).unwrap(),
+            ..CubeStagedAttentionMicrokernelSettings::DEFAULT
+        };
+        assert!(CubeStagedAttentionMicrokernel::best(&hw, &f16_item(), &indivisible).is_err());
+
+        // CMMA-only device (no manual MMA) falls back to ScoreHolder::Window, which declines
+        // `planes_along_values > 1` because its score scratch is indexed by `[G, Q, S]`.
+        let window_only = CubeStagedAttentionMicrokernelSettings {
+            planes_along_values: NonZeroUsize::new(2).unwrap(),
+            ..CubeStagedAttentionMicrokernelSettings::DEFAULT
+        };
+        assert!(CubeStagedAttentionMicrokernel::best(&hw, &f16_item(), &window_only).is_err());
     }
 }

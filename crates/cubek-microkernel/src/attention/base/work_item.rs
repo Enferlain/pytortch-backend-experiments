@@ -30,8 +30,8 @@ pub struct AttentionWorkItem {
 pub enum AttentionReading {
     /// As stored, or rounded to an element a matrix instruction takes.
     Rounded,
-    /// The keys and values as stored only: a pool read through a page table is bound as stored,
-    /// never as words. The query, which no table places, may still be converted.
+    /// The keys and values as stored only, never decoded from words. The query may still be
+    /// converted.
     AsStored,
 }
 
@@ -233,10 +233,10 @@ impl AttentionWorkItem {
     pub fn partial_stream(&self, cube_space: &Space) -> GlobalStream {
         let rows = (cube_space.extent(Q) * cube_space.extent(G)) as u64;
         let size = self.sum.size();
-        GlobalStream {
-            bytes: rows * (self.val_dim as u64 + 2) * size as u64,
-            run_bytes: self.val_dim * size,
-        }
+        GlobalStream::new(
+            rows * (self.val_dim as u64 + 2) * size as u64,
+            self.val_dim * size,
+        )
     }
 }
 

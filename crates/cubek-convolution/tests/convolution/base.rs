@@ -10,6 +10,7 @@
 use core::fmt::Debug;
 
 use cubecl::client::Client;
+use cubecl::features::TypeUsage;
 use cubecl::ir::{AddressType, ElemType, FloatKind};
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
@@ -30,6 +31,9 @@ pub(crate) const F32: ElemType = ElemType::Float(FloatKind::F32);
 
 /// What a gap of a stored tensor holds: no convolution here reaches it.
 const POISON: f32 = 99.;
+
+/// The terms one matrix instruction sums: the `k` of the tile `Forced::instruction_tile` names.
+const INSTRUCTION_DEPTH: usize = if cfg!(target_os = "macos") { 8 } else { 16 };
 
 /// One pass of a convolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,9 +77,14 @@ pub(crate) enum Values {
     SixtyFourths,
     /// `-1`, `0` and `1` on periods of 7, 5, 11 and 13 (input, weight, output gradient, bias),
     /// prime to every channel and tap count here, so no position or channel repeats another's
-    /// values; every partial sum stays under 2048, so even an `f16` accumulator sums them
-    /// exactly, and the routine must match the host exactly.
+    /// values; every partial sum stays under 2048, so every accumulator sums them exactly. The
+    /// routine matches the host to within [`Conv::tolerance`].
     Ramp,
+    /// Every element is one, so an output is the count of products it sums.
+    Ones,
+    /// Sixty-fourths in `[0, 1.03]`: sums grow with the reduction, so an accumulator that is too
+    /// narrow drops the products that no longer change it.
+    Positive,
 }
 
 /// One convolution of `N` spatial axes: its geometry, the element it reads and writes, how its
@@ -94,6 +103,7 @@ pub(crate) struct Conv<const N: usize> {
     /// the end is the larger output it is handed.
     padding: [(usize, usize); N],
     bias: bool,
+    bias_storage: Option<Storage>,
     storage: Storage,
     out_grad_storage: Storage,
     element: ElemType,
@@ -115,6 +125,7 @@ impl<const N: usize> Conv<N> {
             dilation: [1; N],
             padding: [(0, 0); N],
             bias: false,
+            bias_storage: None,
             storage: Storage::Dense,
             out_grad_storage: Storage::Dense,
             element,
@@ -175,6 +186,14 @@ impl<const N: usize> Conv<N> {
     /// The same convolution plus a bias, one value per output channel.
     pub(crate) fn with_bias(self) -> Self {
         Self { bias: true, ..self }
+    }
+
+    /// The bias stored as `storage`, whatever the other tensors are.
+    pub(crate) fn bias_stored(self, storage: Storage) -> Self {
+        Self {
+            bias_storage: Some(storage),
+            ..self
+        }
     }
 
     /// Every tensor of the convolution stored as `storage`.
@@ -286,6 +305,8 @@ impl<const N: usize> Conv<N> {
             .map(|i| match self.values {
                 Values::SixtyFourths => ((i * 17 + seed) % 67) as f32 / 64. - 33. / 64.,
                 Values::Ramp => ((i % period) % 3) as f32 - 1.,
+                Values::Ones => 1.,
+                Values::Positive => ((i * 17 + seed) % 67) as f32 / 64.,
             })
             .map(|value| match self.element {
                 F16 => f16::from_f32(value).to_f32(),
@@ -383,14 +404,38 @@ impl<const N: usize> Conv<N> {
         )
     }
 
-    /// Exact where every accumulator sums the values exactly; else the output element's rounding.
-    pub(crate) fn tolerance(&self) -> f32 {
+    /// The most terms one element of `pass` sums: masked taps are counted.
+    fn term_count(&self, pass: Pass) -> usize {
+        let taps: usize = self.kernel.iter().product();
+        let positions: usize = self.out_spatial().iter().product();
+        match pass {
+            Pass::Forward => self.channels / self.groups * taps,
+            Pass::BackwardData => self.out_channels / self.groups * taps,
+            Pass::BackwardWeight => self.batches * positions,
+        }
+    }
+
+    /// A matrix instruction may round a sum whose partial sums cancel, once per instruction.
+    /// Otherwise exact where the element holds the result, else the output element's rounding.
+    pub(crate) fn tolerance(&self, pass: Pass) -> f32 {
+        let terms = self.term_count(pass);
         match (self.values, self.element) {
-            (Values::Ramp, _) => 0.,
+            (Values::Ones, _) => 0.,
+            (Values::Ramp, _) => {
+                f32::EPSILON * terms as f32 * terms.div_ceil(INSTRUCTION_DEPTH) as f32
+            }
             (_, F16) => 2e-3,
             (_, BF16) => 1.6e-2,
             _ => 2e-4,
         }
+    }
+
+    /// The largest error the comparison lets pass at `tolerance`, which it scales by the expected
+    /// value where that exceeds one.
+    fn allowance(&self, pass: Pass, tolerance: f32) -> f32 {
+        let peak = (self.reference(pass).iter_indexed_f32())
+            .fold(1f32, |peak, (_, value)| peak.max(value.abs()));
+        tolerance * peak
     }
 
     /// `values`, logically row-major in `shape`, uploaded as `storage` lays them, its gaps poisoned.
@@ -465,10 +510,10 @@ impl<const N: usize> Conv<N> {
             weight: self.store(client, &self.weight_shape(), &self.weight(), self.storage),
             // A bias beside channels-first tensors is a strided view, its gaps poisoned.
             bias: self.bias.then(|| {
-                let storage = match self.storage {
+                let storage = self.bias_storage.unwrap_or(match self.storage {
                     Storage::Dense | Storage::Padded => Storage::Dense,
                     _ => Storage::Gapped,
-                };
+                });
                 self.store(client, &[self.out_channels], &self.bias_values(), storage)
             }),
             out_grad: self.store(
@@ -652,6 +697,12 @@ impl<R: ConvRoutine<N>, const N: usize> ScopeChecker for Convolves<R, N> {
     ///
     /// Where a routine that declines nothing refuses a case.
     fn launch(&self, client: &Client, case: &ConvCase<N>) -> Result<Vec<Written>, Decline> {
+        let usage = client.properties().features.type_usage(case.conv.element);
+        if !usage.contains(TypeUsage::Arithmetic) {
+            return Err(Decline::Unserved {
+                why: "the device does no arithmetic in the element",
+            });
+        }
         let tensors = case.conv.tensors(client, case.pass);
         match (
             self.routine.launch(client, &case.conv, case.pass, &tensors),
@@ -676,8 +727,17 @@ impl<R: ConvRoutine<N>, const N: usize> ScopeChecker for Convolves<R, N> {
         vec![case.conv.reference(case.pass)]
     }
 
+    /// # Panics
+    ///
+    /// Where a Ramp case's tolerance, scaled by its largest expected value as the comparison
+    /// does, reaches half a term: a wrong index or mask could then pass.
     fn tolerance(&self, case: &ConvCase<N>) -> f32 {
-        case.conv.tolerance()
+        let tolerance = case.conv.tolerance(case.pass);
+        assert!(
+            case.conv.values != Values::Ramp || case.conv.allowance(case.pass, tolerance) < 0.5,
+            "{case:?} allows an error of half a term"
+        );
+        tolerance
     }
 }
 

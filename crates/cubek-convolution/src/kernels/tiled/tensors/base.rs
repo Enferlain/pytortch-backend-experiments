@@ -82,11 +82,8 @@ impl ConvTensors {
         dtypes: MatmulElems,
     ) -> Result<Self, Decline> {
         let operation = ConvolutionOperation::Forward;
-        let tensors = Self::checked(operation, client, [input, weight], out, window, dtypes)?;
-        match bias {
-            Some(bias) => tensors.with_bias(bias),
-            None => Ok(tensors),
-        }
+        let operands = [input, weight];
+        Self::checked(operation, client, operands, bias, out, window, dtypes)
     }
 
     /// The weight gradient of `input` and `out_grad` into `weight_grad` over `window`, each
@@ -105,7 +102,15 @@ impl ConvTensors {
     ) -> Result<Self, Decline> {
         let operation = ConvolutionOperation::BackwardWeight;
         let operands = [input, out_grad];
-        Self::checked(operation, client, operands, weight_grad, window, dtypes)
+        Self::checked(
+            operation,
+            client,
+            operands,
+            None,
+            weight_grad,
+            window,
+            dtypes,
+        )
     }
 
     /// The data gradient of `out_grad` and `weights` into `in_grad` over `window`, each element
@@ -127,7 +132,7 @@ impl ConvTensors {
         }
         let operation = ConvolutionOperation::BackwardData;
         let operands = [out_grad, weights];
-        Self::checked(operation, client, operands, in_grad, window, dtypes)
+        Self::checked(operation, client, operands, None, in_grad, window, dtypes)
     }
 
     /// Whether the output holds no element, so a launch has nothing to compute.
@@ -164,20 +169,41 @@ impl ConvTensors {
         )
     }
 
-    /// The tensors of `operation`, `[input, rhs]` and `out`, once the roles agree on every extent
-    /// they share: the batch, the input channels and the output channels, and the spatial extents
-    /// the window states.
+    /// The tensors of `operation`, `[input, rhs]`, `bias` and `out`, as given: a strided operand is
+    /// read through its strides, one element at a time along a strided innermost axis.
     fn checked(
         operation: ConvolutionOperation,
         client: &Client,
         [input, rhs]: [InputBinding; 2],
+        bias: Option<InputBinding>,
         out: TensorBinding,
         window: &[SpatialWindow],
         dtypes: MatmulElems,
     ) -> Result<Self, Decline> {
-        let (InputBinding::Normal(input, _), InputBinding::Normal(rhs, _)) = (input, rhs) else {
-            return Err(ConvDecline::Quantized.into());
+        let normal = |operand| match operand {
+            InputBinding::Normal(tensor, elem) => Ok((tensor, elem)),
+            InputBinding::Quantized { .. } => Err(Decline::from(ConvDecline::Quantized)),
         };
+        let ((input, _), (rhs, _)) = (normal(input)?, normal(rhs)?);
+        let bias = bias.map(normal).transpose()?;
+        let tensors = Self::stated(operation, client, [input, rhs], out, window, dtypes)?;
+        match bias {
+            Some((bias, elem)) => tensors.with_bias(bias, elem),
+            None => Ok(tensors),
+        }
+    }
+
+    /// The tensors of `operation`, `[input, rhs]` and `out`, once the roles agree on every extent
+    /// they share: the batch, the input channels and the output channels, and the spatial extents
+    /// the window states.
+    fn stated(
+        operation: ConvolutionOperation,
+        client: &Client,
+        [input, rhs]: [TensorBinding; 2],
+        out: TensorBinding,
+        window: &[SpatialWindow],
+        dtypes: MatmulElems,
+    ) -> Result<Self, Decline> {
         if !matches!(dtypes.acc_global, ElemType::Float(_)) {
             return Err(ConvDecline::OutputElement.into());
         }
@@ -244,10 +270,7 @@ impl ConvTensors {
     }
 
     /// These tensors with `bias` added to every output channel.
-    fn with_bias(self, bias: InputBinding) -> Result<Self, Decline> {
-        let InputBinding::Normal(bias, element) = bias else {
-            return Err(ConvDecline::Quantized.into());
-        };
+    fn with_bias(self, bias: TensorBinding, element: ElemType) -> Result<Self, Decline> {
         // The bias add reads its values along the output channels, which a depthwise forward
         // does not have: its channels are the groups.
         if self.grouping.is_depthwise() {

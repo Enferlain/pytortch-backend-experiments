@@ -8,6 +8,7 @@ use cubek_matmul::kernels::{
     CubeShuffleMatmulRoutine, CubeStagedMatmulRoutine, CubeStagedMatmulRoutineSettings,
     HypercubeLastArrivalMatmulRoutine, HypercubeLastArrivalMatmulRoutineSettings, LoadingSchedule,
     MatmulRoutine, MatmulTensors, PlaneDequantizeMatmulRoutine, PlaneShuffleMatmulRoutine,
+    PlaneShuffleMatmulRoutineSettings,
 };
 use cubek_microkernel::matmul::MatmulOperand;
 use cubek_microkernel::matmul::cube::{CubeStagedMatmulMicrokernelSettings, MatmulPlaneLayout};
@@ -50,6 +51,80 @@ fn a_transposed_packed_matrix_is_read_as_the_matrix_it_views() {
     cube.check(cube.at(
         CubeShuffleMatmulRoutine::packed_settings(cube.hw()),
         &[head],
+    ));
+}
+
+/// An MXFP4 weight whose `K` is one scale block of 32, read a block at a time: one unit of a
+/// plane walks the block, the rest of the plane takes columns.
+#[test]
+fn a_weight_one_scale_block_deep_answers_read_by_block() {
+    let weight = PackedProduct::of(
+        Stored::Bf16,
+        Stored::Packed {
+            format: PackedFormat::Mxfp4,
+            seed: 7,
+        },
+    );
+    let products = [weight.clone().m(1).n(64).k(32), weight.m(3).n(64).k(32)];
+    let settings = [PlaneShuffleMatmulRoutineSettings::PACKED_BY_BLOCK];
+    let probe = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
+    let first = probe.at(settings, &products[..1]);
+    let declines = match probe.outcome(&cubecl::test_device().client(), &first[0]) {
+        TestOutcome::Validated(ValidationResult::Skipped(_)) => Declines::AsItStates,
+        _ => Declines::Never,
+    };
+    let plane = ByRoutine::new(PlaneShuffleMatmulRoutine, declines);
+    plane.check(plane.at(settings, &products));
+}
+
+/// Weights whose scale blocks along `K` are not a multiple of the plane width (e.g. `K = 2880` =
+/// 90 blocks of 32 for MXFP4/Q4, or `K = 1536` = 12 scale words for MXFP8) spread across wide
+/// unit groups with a partial final turn whose overhanging lanes read zero.
+#[test]
+fn non_power_of_two_scale_blocks_answer_with_partial_final_turn() {
+    let mxfp4 = PackedProduct::of(
+        Stored::Bf16,
+        Stored::Packed {
+            format: PackedFormat::Mxfp4,
+            seed: 11,
+        },
+    );
+    let mxfp4_products = [mxfp4.clone().m(1).n(64).k(2880), mxfp4.m(4).n(64).k(2880)];
+    let by_block = [
+        PlaneShuffleMatmulRoutineSettings::PACKED_BY_BLOCK,
+        PlaneShuffleMatmulRoutineSettings::BY_BLOCK_TWO_COLUMNS,
+    ];
+    let plane = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
+    plane.check_some(plane.at(by_block, &mxfp4_products));
+
+    let q4 = PackedProduct::of(
+        Stored::Bf16,
+        Stored::Packed {
+            format: PackedFormat::Q4,
+            seed: 13,
+        },
+    )
+    .m(1)
+    .n(64)
+    .k(2880);
+    let mxfp8 = PackedProduct::of(
+        Stored::Bf16,
+        Stored::Packed {
+            format: PackedFormat::Mxfp8,
+            seed: 17,
+        },
+    )
+    .m(1)
+    .n(64)
+    .k(1536);
+    plane.check_some(plane.at(
+        PlaneShuffleMatmulRoutine::packed_settings(plane.hw()),
+        &[q4.clone(), mxfp8.clone()],
+    ));
+    let cube = ByRoutine::new(CubeShuffleMatmulRoutine, Declines::AsItStates);
+    cube.check(cube.at(
+        CubeShuffleMatmulRoutine::packed_settings(cube.hw()),
+        &[q4, mxfp8],
     ));
 }
 
@@ -297,4 +372,101 @@ fn a_weight_scaled_by_row_decodes_each_row_under_its_scale() {
     assert_equals_approx(&actual, &expected, 1e-3)
         .as_test_outcome()
         .enforce();
+}
+
+/// `Q8F`, `Q4F`, and `E5M2` packed weights against a `bf16` activation at power-of-two and
+/// non-power-of-two shapes: every setting that admits a format must match the host reference,
+/// while unsupported settings decline cleanly as skipped.
+#[test]
+fn q8f_q4f_and_e5m2_packed_weights_answer_or_decline() {
+    let formats = [
+        PackedFormat::Q8F,
+        PackedFormat::Q4F,
+        PackedFormat::Mxfp8E5M2,
+    ];
+    let decode: Vec<PackedProduct> = formats
+        .into_iter()
+        .map(|format| {
+            PackedProduct::of(Stored::Bf16, Stored::Packed { format, seed: 9 })
+                .m(3)
+                .n(64)
+                .k(128)
+        })
+        .collect();
+    let prefill: Vec<PackedProduct> = formats
+        .into_iter()
+        .flat_map(|format| {
+            let proj = PackedProduct::of(Stored::Bf16, Stored::Packed { format, seed: 11 });
+            [proj.clone().m(64).n(64).k(64), proj.m(33).n(96).k(64)]
+        })
+        .collect();
+
+    let plane = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
+    plane.check(plane.at(
+        PlaneShuffleMatmulRoutine::packed_settings(plane.hw()),
+        &decode,
+    ));
+
+    let cube_shuffle = ByRoutine::new(CubeShuffleMatmulRoutine, Declines::AsItStates);
+    cube_shuffle.check(cube_shuffle.at(
+        CubeShuffleMatmulRoutine::packed_settings(cube_shuffle.hw()),
+        &decode,
+    ));
+
+    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
+    staged.check(staged.at(
+        CubeStagedMatmulRoutine::packed_settings(staged.hw()),
+        &prefill,
+    ));
+}
+
+/// An MXFP8 weight stored in `128×8` row-by-row tiles against a `bf16` activation at decode
+/// shapes, across the shuffle and one-step staged routines: a 16-value load consumes the two
+/// innermost physical carriers (words per load and values per word), leaving them unit-extent with
+/// truncated stride `0`, so contiguous-tile addressing must step along the finest non-unit carrier
+/// rather than the innermost carrier.
+#[test]
+fn an_mxfp8_weight_in_tile_order_answers_decode_at_every_setting() {
+    use cubek_matmul::kernels::HypercubeShuffleLastArrivalMatmulRoutine;
+    use cubek_std::layout::tile_order::TileWords;
+
+    let rhs = Stored::PackedInExplicitTiles {
+        format: PackedFormat::Mxfp8,
+        seed: 7,
+        words: TileWords::RowByRow,
+        tile: (128, 8),
+    };
+    let decode = PackedProduct::of(Stored::Bf16, rhs);
+    let products = [
+        decode.clone().m(1).n(16).k(256),
+        decode.clone().m(1).n(128).k(1024),
+        decode.m(4).n(128).k(1024),
+    ];
+
+    let plane = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
+    plane.check_some(plane.at(
+        PlaneShuffleMatmulRoutine::packed_settings(plane.hw()),
+        &products,
+    ));
+
+    let cube = ByRoutine::new(CubeShuffleMatmulRoutine, Declines::AsItStates);
+    cube.check(cube.at(
+        CubeShuffleMatmulRoutine::packed_settings(cube.hw()),
+        &products,
+    ));
+
+    let hypercube = ByRoutine::new(
+        HypercubeShuffleLastArrivalMatmulRoutine,
+        Declines::AsItStates,
+    );
+    hypercube.check(hypercube.at(
+        HypercubeShuffleLastArrivalMatmulRoutine::packed_settings(hypercube.hw()),
+        &products,
+    ));
+
+    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
+    staged.check(staged.at(
+        CubeStagedMatmulRoutine::packed_one_step_settings(),
+        &products,
+    ));
 }
