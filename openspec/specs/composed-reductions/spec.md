@@ -10,11 +10,11 @@ composed-reduction realizations under PyTorch's runtime contracts and Triton's a
 
 ### Requirement: Generic composed reduction offered to the ecosystem
 
-For a schema-3 kernel with 1–4 uniform `float32`- or `float64`-accumulated reductions (`sum`, `max`, `min`,
-`welford_reduce`, or `welford_combine`, matching frontend and shared descriptor validation; `mean`
-lowers to `sum / N`) across independent or dependent barrier layers, with per-element operations
-and reduction-scope or outer-only stores, the backend SHALL offer ecosystem composed-reduction
-candidates derived directly from the recorded body without workload-specific templates.
+For a schema-3 kernel with 1–4 reductions of uniform value-accumulator dtype (`float32`,
+`float64`, `int8`, `int16`, `int32`, `int64`, `uint8`, or `bool`) across independent or dependent
+barrier layers using any admitted reduction type (`sum`, `max`, `min`, `prod`, `any`, `xor_sum`,
+`welford_*`, `arg*`), with reduction-scope or outer-only stores on a contiguous reduction layout,
+the backend SHALL offer generic ecosystem composed-reduction candidates without workload templates.
 
 #### Scenario: RMSNorm forward with dual-scope stores
 
@@ -51,13 +51,18 @@ candidates derived directly from the recorded body without workload-specific tem
 - **WHEN** an unmasked schema-3 kernel containing `welford_reduce` (such as LayerNorm forward at `D >= 1280`, unsplit `var_mean` at `D >= 1280`, or a mixed barrier combining `welford_reduce` with `sum`) or `welford_combine` (such as an unmasked split GroupNorm or split `var_mean` combine stage) with `reduction_component` projections is compiled on a supported contiguous layout
 - **THEN** the candidate set includes ecosystem composed-reduction candidates derived generically from the recorded body without workload-specific templates
 
+#### Scenario: Integer, boolean, product, bitwise, and coupled argmax/argmin composed reductions
+
+- **WHEN** an unmasked contiguous-row schema-3 kernel containing integer/boolean `sum`/`max`/`min`/`any`/`prod`/`xor_sum` or `argmax`/`argmin`/`argmax_value`/`argmin_value`/`argmax_with_value`/`argmin_with_value` (including mixed barriers such as `sum(f32)` + `argmax(f32)` or fused prologue/epilogue consumers) is compiled
+- **THEN** the candidate set includes ecosystem composed-reduction candidates derived generically from the recorded barrier DAG without workload-specific templates
+
 ### Requirement: Semantic equivalence across producer and consumer regions
 
-A composed reduction SHALL preserve the exact semantics of all recorded loads, intermediates,
-casts, broadcasts, explicit rounding ops (`div_rn`, `mul_rn`, `fma`), nonfinite propagation,
-coupled Welford `(mean, m2, weight)` updates/combines, and index expressions across all stages
-under the backend's numerics policy, regardless of retention, dead-slot reuse, or recomputation.
-Numerical acceptance SHALL come from Triton's band against a high-precision reference.
+A composed reduction SHALL preserve exact semantics of all recorded ops, casts, rounding ops,
+nonfinite propagation, Welford updates/combines, UB-free modular integer wrapping, `edge_monoid`
+physical padding, boolean/bitwise algebra, and validity-aware `arg*` tie-breaking across
+retention and recomputation. Floating `sum`/Welford SHALL pass Triton's band, floating `prod`
+its own qualification domain, and exact reductions eager/Triton bit-for-bit (half NaNs per `ddu`).
 
 #### Scenario: Exact evaluation of shared intermediates and broadcasts
 
@@ -84,18 +89,28 @@ Numerical acceptance SHALL come from Triton's band against a high-precision refe
 - **WHEN** a split Welford workload runs either with both stages on the ecosystem path (such as unmasked `GroupNorm 1x320x64x64`) or with a native masked producer handing `(mean, m2, weight)` partials to an ecosystem `welford_combine` stage (such as `GroupNorm 1x640x32x32`, `var_mean 8x300000`, or `var_mean 2x1048579`)
 - **THEN** each split stage satisfies the numerical, exact-weight, and special-value contracts both independently and end-to-end, while masked producer stages preserve their explicit named refusal on the composed path
 
+#### Scenario: Coupled argmax/argmin validity-aware padding, tie-breaking, signed zero, and integers
+
+- **WHEN** a composed `argmax`, `argmin`, `argmax_value`, `argmin_value`, `argmax_with_value`, or `argmin_with_value` kernel runs across all four topologies (`Unit`, `CubeGroups`, `Plane`, `Cube`) in both `HeldRow` and `Streaming` modes over `float32`, `float64`, `float16`, `bfloat16`, `int8`, `int16`, `int32`, `int64`, and `uint8` rows with ties, `NaN`s, `[-0.0, +0.0]`, ragged negative-only/positive-only/type-bound rows, first-line initialization, and inactive lanes
+- **THEN** padding/inactive lanes never win regardless of payload, every `int64` index (carried losslessly via `u32` for `reduced_extent < u32::MAX`), finite/infinite value, and signed zero matches eager CUDA bit for bit (with `float16`/`bfloat16` NaN canonicalization recorded under `ddu`)
+
+#### Scenario: UB-free modular integer wrapping and edge-monoid physical padding
+
+- **WHEN** composed integer `sum`/`prod`/`max`/`min`/`xor_sum` and boolean `any`/`all`/`sum`/`prod`/`max`/`min`/`xor_sum` run on signed-overflowing inputs and ragged tail geometries across all four topologies in `HeldRow` and `Streaming` modes
+- **THEN** signed integer `sum`/`prod` wrap modulo `2^width` without C++ signed-overflow UB, `All`/`prod(bool)`/`min(bool)` pad inactive slots with `1` while `Any`/`sum(bool)`/`max(bool)` pad with `0`, and every output matches eager CUDA (or Inductor+Triton for `xor_sum`) bit for bit
+
 #### Scenario: Numerical acceptance against Triton band
 
-- **WHEN** qualified composed-reduction candidates run single-, multi-, and Welford-reduction qualification workloads on random and offset inputs
-- **THEN** their numerical verdict is taken from the paired band test against Inductor+Triton on both GPUs rather than agreement with a native plan
+- **WHEN** qualified composed-reduction candidates run single-, multi-, Welford-, and floating-point `prod`-reduction qualification workloads on random, bounded, and exceptional inputs
+- **THEN** `sum` and Welford workloads pass the paired band test against Inductor+Triton on both GPUs, and floating-point `prod` passes its independent bounded relative-error, Triton-parity, and exceptional-classification qualification domain
 
 ### Requirement: Ecosystem-owned physical realization and selection
 
-The backend SHALL pass barrier regions, reduction items (both scalar monoids and coupled Welford
-accumulators with result projections), cross-barrier liveness alternatives, and actual memory
-layout to CubeK, consuming CubeK's candidate enumeration, cost estimation, and zero-tuning
-selection generically. CubeK SHALL own traversal, synchronization, cooperative ownership, and
-retention/slot-reuse/recomputation choices without backend routine catalogs or per-shape hacks.
+The backend SHALL pass barrier regions, reduction items (scalar monoids, coupled Welford, and
+coupled indexed value+index accumulators), cross-barrier liveness alternatives, and memory layout
+to CubeK, consuming CubeK's candidate enumeration, cost estimation, and zero-tuning selection
+generically. CubeK SHALL own traversal, synchronization, cooperative ownership, and
+retention/recomputation choices without backend routine catalogs or per-shape hacks.
 
 #### Scenario: Register-held and streaming realizations coexist
 
@@ -122,16 +137,26 @@ retention/slot-reuse/recomputation choices without backend routine catalogs or p
 - **WHEN** a composed reduction contains `welford_reduce` or `welford_combine` items alongside optional scalar items
 - **THEN** CubeK distinguishes internal accumulator state arity from projected result arity and accounts for coupled accumulator plus temporary register pressure in both `HeldRow` and `Streaming` preparation (`ComposeCandidate`, `estimate_prepared`, and `select_by_rule`) alongside `result_arity`-sized shared slabs without adding a parallel Welford candidate catalog
 
+#### Scenario: Indexed and int64 accumulator accounting inside existing candidate infrastructure
+
+- **WHEN** a composed reduction contains `argmax*`/`argmin*` items or uses `int64` accumulators
+- **THEN** CubeK accounts for coupled value+index state registers and conditional `u32` shared-memory slabs in `ComposeCandidate`, `estimate_prepared`, and `select_by_rule`, and applies `float64`-specific reduced-pipe throttling only to `float64` (not `int64`)
+
 ### Requirement: Coverage refused with a specific reason
 
-A reduction kernel outside Milestone 2B composed-reduction coverage SHALL receive no
-composed-reduction candidate, and the rejection record SHALL name the unsupported reduction
-operation, effect, control-flow construct, or layout conflict.
+A reduction kernel outside composed-reduction coverage SHALL receive no composed-reduction
+candidate, and the rejection record SHALL name the unsupported reduction operation, mixed
+value-accumulator dtype, empty extent, effect, control-flow construct, or layout conflict.
 
 #### Scenario: Multiple reductions or non-sum reduction
 
-- **WHEN** a kernel containing an unsupported reduction operation (such as `argmax`, `argmin`, or an integer reduction) is compiled
-- **THEN** no Milestone 2B composed-reduction candidate is offered and the rejection names the unsupported reduction type
+- **WHEN** a kernel containing an unsupported reduction operation (such as `fmax` or `online_softmax_reduce`) is compiled
+- **THEN** no composed-reduction candidate is offered and the rejection names the unsupported reduction type
+
+#### Scenario: Mixed value accumulator dtypes
+
+- **WHEN** a kernel mixes distinct value accumulator dtypes across reductions in the same kernel (such as `sum(float32)` + `sum(int64)`)
+- **THEN** no composed-reduction candidate is offered and the rejection names the mixed accumulator dtypes while the native reduction path remains eligible
 
 #### Scenario: Disagreeing full-domain load layouts
 
@@ -145,7 +170,7 @@ operation, effect, control-flow construct, or layout conflict.
 
 #### Scenario: Unsupported control flow or effects
 
-- **WHEN** a reduction kernel contains a masked region (such as a ragged split Welford stage), indirect index, RNG, or buffer mutation
+- **WHEN** a reduction kernel contains a masked region (such as a ragged split stage), indirect index, RNG, or buffer mutation
 - **THEN** no composed-reduction candidate is offered and the rejection names the unsupported construct or effect
 
 ### Requirement: Runtime bridge and Triton floor compliance
@@ -168,7 +193,11 @@ with any gap fixed in ecosystem sources or tracked on a bead.
 
 ### Requirement: Direct non-indirect integer storage buffers in composed reductions
 
-Composed and fused ecosystem reductions whose reduction operands have floating-point semantic dtypes (accumulated in `float32`) SHALL admit direct `int8`, `int16`, `int32`, `uint8`, and `int64` buffer storage dtypes across applicable fused/composed candidates (preserving per-candidate applicability rules, mixed-width alignment, strided storage, and alias/store-footprint guarantees; plain single-tensor `cubek_reduce` stays float-storage only). Non-reduced integer outputs SHALL match eager CUDA bit for bit. Indirect reductions (`4z8.25`) and integer combiners (`4x9.18`) SHALL stay refused.
+Composed and fused ecosystem reductions SHALL admit direct `int8`, `int16`, `int32`, `uint8`,
+`int64`, and `bool` buffer storage dtypes across applicable fused/composed candidates (preserving
+per-candidate applicability, alignment, strided storage, and alias/store-footprint guarantees;
+plain `cubek_reduce` stays float-storage sum only). Integer-reduced and non-reduced integer/bool
+outputs SHALL match eager CUDA bit for bit. Indirect reductions (`4z8.25`) SHALL stay refused.
 
 #### Scenario: Dequantized integer input reduced through the ecosystem path
 
