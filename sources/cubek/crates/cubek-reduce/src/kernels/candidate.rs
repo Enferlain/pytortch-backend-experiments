@@ -48,6 +48,15 @@ impl ReduceCandidate {
         self.launcher.name()
     }
 
+    /// Whether this candidate's routine reads and writes a [`ReduceWorkspace`]. It declines every
+    /// problem given none, and every other routine ignores one, so a caller that asks first
+    /// allocates and zeroes a workspace only where it is used.
+    ///
+    /// [`ReduceWorkspace`]: crate::ReduceWorkspace
+    pub fn takes_workspace(&self) -> bool {
+        self.launcher.takes_workspace()
+    }
+
     /// `tensors` reduced at this candidate's setting.
     ///
     /// # Guarantees
@@ -90,11 +99,6 @@ impl ReduceCandidate {
         self.try_prepare_problem(problem)
             .ok()
             .map(|p| p.estimate().clone())
-    }
-
-    /// Whether this candidate requires a caller-supplied [`ReduceWorkspace`](crate::kernels::ReduceWorkspace).
-    pub fn requires_workspace(&self) -> bool {
-        self.launcher.requires_workspace()
     }
 
     /// Whether this candidate accumulates partial results atomically into the output buffer
@@ -267,13 +271,6 @@ impl ReduceCandidateLauncher {
         }
     }
 
-    fn requires_workspace(&self) -> bool {
-        matches!(
-            self.dispatch,
-            ReduceCandidateLauncherDispatch::HypercubeLastArrival(_)
-        )
-    }
-
     fn is_atomic(&self) -> bool {
         matches!(
             self.dispatch,
@@ -418,6 +415,16 @@ impl ReduceCandidateLauncher {
         }
     }
 
+    fn takes_workspace(&self) -> bool {
+        match &self.dispatch {
+            ReduceCandidateLauncherDispatch::HypercubeLastArrival(_) => true,
+            ReduceCandidateLauncherDispatch::UnitDirect(_)
+            | ReduceCandidateLauncherDispatch::PlaneShuffle(_)
+            | ReduceCandidateLauncherDispatch::CubeStaged(_)
+            | ReduceCandidateLauncherDispatch::HypercubeAtomic(_) => false,
+        }
+    }
+
     fn name(&self) -> &str {
         match &self.dispatch {
             ReduceCandidateLauncherDispatch::UnitDirect(c) => c.name(),
@@ -541,6 +548,26 @@ mod tests {
         assert!(prepared.estimate().demand.is_some());
         assert!(prepared.estimate().staging.is_some());
         assert!(prepared.launch().units_per_cube() > 0);
+    }
+
+    #[test]
+    fn only_a_candidate_that_takes_a_workspace_needs_one_to_prepare() {
+        let without = ReduceKey::from(&ReduceRoutineProblem::dense(
+            &[4, 1 << 20],
+            1,
+            ReduceOperation::Sum,
+        ));
+        let with = ReduceKey {
+            has_workspace: true,
+            ..without.clone()
+        };
+        let candidates = ReduceCandidate::list(&devices::m2_pro());
+        assert!(candidates.iter().any(ReduceCandidate::takes_workspace));
+        for candidate in candidates {
+            let needs_one =
+                candidate.prepared(&with).is_some() && candidate.prepared(&without).is_none();
+            assert_eq!(candidate.takes_workspace(), needs_one, "{candidate}");
+        }
     }
 
     #[test]

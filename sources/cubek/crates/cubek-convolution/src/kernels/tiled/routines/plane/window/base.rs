@@ -213,6 +213,9 @@ impl Routine for PlaneWindowConvRoutine {
         if roles.grouping.is_depthwise() && problem.bias == ConvBias::PerChannel {
             return Err(ConvDecline::Depthwise.into());
         }
+        if problem.sum.size() > problem.elements.out.size() {
+            return Err(ConvDecline::SumWiderThanOutput.into());
+        }
         let (rows, columns) = BlockForm::of(&roles).size(settings.block, hw, problem.sum);
         let along = |count: usize| NonZeroUsize::new(count).unwrap_or(NonZeroUsize::MIN);
         let block = UnitRegistersMatmulRoutineSettings {
@@ -327,6 +330,7 @@ mod tests {
     use crate::kernels::tiled::{B, CO, ConvDimension, ConvProblem};
     use cubecl::ir::{ElemType, FloatKind};
     use cubecl::tile::space::PlaneOrder;
+    use cubek_microkernel::matmul::MatmulOperands;
     use cubek_std::Hardware;
     use cubek_std::devices;
     use cubek_std::routine::Routine;
@@ -393,6 +397,22 @@ mod tests {
                 assert_eq!(block, expected, "{operation:?} at {settings}");
             }
         }
+    }
+
+    /// The window's units sum in the output's element, so a sum wider than it is refused.
+    #[test]
+    fn a_sum_wider_than_the_output_is_declined() {
+        let hw = cpu(THREAD_COUNT, CORE_COUNT);
+        let problem = ConvProblem {
+            sum: ElemType::Float(FloatKind::F32),
+            elements: MatmulOperands {
+                out: ElemType::Float(FloatKind::F16),
+                ..on(ConvolutionOperation::BackwardData).elements
+            },
+            ..on(ConvolutionOperation::BackwardData)
+        };
+        let refusal = PlaneWindowConvRoutine::prepare_first_served(&hw, &problem).err();
+        assert_eq!(refusal, Some(ConvDecline::SumWiderThanOutput.into()));
     }
 
     #[test]
@@ -590,14 +610,19 @@ mod tests {
     }
 
     /// A device whose plane width is a range lists no cube staged setting, and the plane window
-    /// routine still serves it.
+    /// routine still serves it. The problem is `f32`, since an `f16` one sums wider than its output
+    /// and is declined.
     #[test]
     fn the_plane_window_routine_serves_a_ranged_plane_width() {
         let mut hw = nvidia();
         let device = devices::topology(&mut hw);
         (device.plane_size_min, device.plane_size_max) = (32, 64);
+        let problem = Conv2dProblem {
+            element: Conv2dElement::F32,
+            ..dense()
+        };
         assert!(
-            PlaneWindowConvRoutine::prepare_first_served(&hw, &ConvProblem::from(&dense())).is_ok()
+            PlaneWindowConvRoutine::prepare_first_served(&hw, &ConvProblem::from(&problem)).is_ok()
         );
     }
 

@@ -6,17 +6,19 @@ use super::base::{
     StoredTensor, StoredTiles, matrix_of, packed_ref,
 };
 use cubecl::prelude::TensorBinding;
+use cubecl::quant::scheme::BlockSize;
 use cubecl::tile::Dimension;
 use cubecl::tile::Projection;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::layout::{AxesBuilder, Offset, PhysicalAxisMap};
 use cubecl::zspace::metadata::Metadata;
+use cubek_std::layout::ColumnRoles;
 use cubek_std::layout::stored::Operand;
 use cubek_std::layout::tile_order::TileOrder;
-use cubek_std::matmul_dimensions::{EXPERT, K};
+use cubek_std::matmul_dimensions::{EXPERT, K, blocked};
 
 /// No slab splits a read, a scale block or a word of block scales; in tile order each slab is whole
-/// strips (rows of tiles).
+/// strips (rows of tiles) with a single column role.
 pub fn slabs_are_whole(operand: &Operand, along: Dimension, extent: usize, slabs: usize) -> bool {
     if slabs == 0 || !extent.is_multiple_of(slabs) {
         return false;
@@ -25,9 +27,11 @@ pub fn slabs_are_whole(operand: &Operand, along: Dimension, extent: usize, slabs
     let blocks_whole = operand.grouping(along, extent).is_none_or(|block| {
         slab.is_multiple_of(block) && (slab / block).is_multiple_of(operand.scales_per_word())
     });
-    let strips_whole = operand
-        .tile_order()
-        .is_none_or(|order| along != operand.lined() && order.holds_whole_strips(slab));
+    let strips_whole = operand.tile_order().is_none_or(|order| {
+        along != operand.lined()
+            && order.roles() == ColumnRoles::Single
+            && order.holds_whole_strips(slab)
+    });
     slab.is_multiple_of(operand.read(along)) && blocks_whole && strips_whole
 }
 
@@ -86,7 +90,11 @@ pub fn batched(
     let rows_dimension = other_dimension_of(packed.matrix, packed.lined);
     let rows = extent_of(packed.matrix, rows_dimension);
     let unread = packed.tiles.is_some()
-        || packed.outer_scales.is_some()
+        || packed
+            .scheme
+            .levels()
+            .skip(1)
+            .any(|level| level.size != BlockSize::TENSOR)
         || packed.stack.is_some()
         || packed.window.is_some()
         || batches == 0
@@ -248,20 +256,37 @@ pub fn stacked_dimensions(
         .chain(dimensions.iter().copied())
 }
 
-pub fn values_in_tiles(tensor: &StoredTensor, order: TileOrder, words_per_load: usize) -> Metadata {
+pub fn values_in_tiles(
+    tensor: &StoredTensor,
+    order: TileOrder,
+    words_per_load: usize,
+    by_role: bool,
+) -> Metadata {
     let (k, across) = (tensor.matrix_extent(K), other_dimension(tensor, K));
     stated_by_slab(tensor.slabs(), tensor.matrix_extent(across), |rows| {
-        Some(order.kernel_values_read(k, (across, rows), words_per_load))
+        Some(match by_role {
+            true => order.kernel_values_read_by_role(k, (across, rows), words_per_load),
+            false => order.kernel_values_read(k, (across, rows), words_per_load),
+        })
     })
     .expect("tile order states the values of any matrix it stores")
 }
 
-pub fn scales_in_tiles(tensor: &StoredTensor, rows_a_read: usize) -> Option<Metadata> {
+pub fn scales_in_tiles(
+    tensor: &StoredTensor,
+    rows_a_read: usize,
+    by_role: bool,
+) -> Option<Metadata> {
     let (k, across) = (tensor.matrix_extent(K), other_dimension(tensor, K));
     let order = packed_ref(tensor).tiles?.order;
-    stated_by_slab(tensor.slabs(), tensor.matrix_extent(across), |rows| {
-        order.kernel_scales_read(k, (across, rows), rows_a_read)
-    })
+    stated_by_slab(
+        tensor.slabs(),
+        tensor.matrix_extent(across),
+        |rows| match by_role {
+            true => order.kernel_scales_read_by_role(k, (across, rows), rows_a_read),
+            false => order.kernel_scales_read(k, (across, rows), rows_a_read),
+        },
+    )
 }
 
 pub fn per_slab(tensor: &StoredTensor, binding: TensorBinding) -> TensorBinding {
@@ -294,10 +319,15 @@ pub fn stored_rows(tensor: &StoredTensor) -> usize {
         })
 }
 
+/// Rows no scale groups are one axis alone, which a table of row runs can place a window along.
 pub fn rows_dim(tensor: &StoredTensor, rows_along: Dimension) -> PhysicalAxisMap {
+    let rows = match tensor.row_grouping() {
+        Some(_) => dim(tensor, rows_along),
+        None => PhysicalAxisMap::of(blocked(rows_along).1),
+    };
     match packed_ref(tensor).window {
-        Some(_) => dim(tensor, rows_along).shifted(Offset::Dynamic),
-        None => dim(tensor, rows_along),
+        Some(_) => rows.shifted(Offset::Dynamic),
+        None => rows,
     }
 }
 
@@ -448,7 +478,7 @@ mod tests {
         let stack = matrix(Some(tiles())).stacked(3, N).expect("whole strips");
         let whole = order.kernel_values_read(DEPTH, (N, ROWS), 4);
         assert_eq!(
-            Some(values_in_tiles(&stack, order, 4)),
+            Some(values_in_tiles(&stack, order, 4, false)),
             TileOrder::stacked(&whole, 3)
         );
     }
@@ -457,7 +487,7 @@ mod tests {
     fn one_matrix_states_its_values_whole() {
         let order = in_tiles().1;
         assert_eq!(
-            values_in_tiles(&matrix(Some(tiles())), order, 4),
+            values_in_tiles(&matrix(Some(tiles())), order, 4, false),
             order.kernel_values_read(DEPTH, (N, ROWS), 4)
         );
     }
@@ -469,12 +499,54 @@ mod tests {
         let whole = order
             .kernel_scales_read(DEPTH, (N, ROWS), 1)
             .expect("scales in tiles");
-        assert_eq!(scales_in_tiles(&stack, 1), TileOrder::stacked(&whole, 3));
+        assert_eq!(
+            scales_in_tiles(&stack, 1, false),
+            TileOrder::stacked(&whole, 3)
+        );
     }
 
     #[test]
     fn scales_in_rows_are_stated_in_no_tiles() {
-        assert_eq!(scales_in_tiles(&matrix(None), 1), None);
+        assert_eq!(scales_in_tiles(&matrix(None), 1, false), None);
+        assert_eq!(scales_in_tiles(&matrix(None), 1, true), None);
+    }
+
+    #[test]
+    fn slabs_in_paired_tiles_are_rejected() {
+        let order = in_tiles().1.in_roles(ColumnRoles::Pairs);
+        let operand = in_rows()
+            .in_tile_order(order, N, 4)
+            .expect("paired tile order is read");
+        assert!(!slabs_are_whole(&operand, N, 32, 2));
+    }
+
+    #[test]
+    fn paired_matrix_states_values_and_scales_by_role() {
+        let order = in_tiles().1.in_roles(ColumnRoles::Pairs);
+        let rows = 32;
+        let client = client();
+        let u8s = ElemType::UInt(UIntKind::U8);
+        let paired = StoredTensor::new(
+            PlainTensor::zeros(&client, &[rows, DEPTH / 8], vec![DEPTH / 8, 1], WORD),
+            PlainTensor::zeros(&client, &[rows, DEPTH / 16], vec![DEPTH / 16, 1], u8s),
+            Some(PlainTensor::zeros(&client, &[1, 1], vec![1, 1], WORD)),
+            nvfp4_scheme(),
+            K,
+            Some(StoredTiles {
+                order,
+                across: N,
+                words: 4,
+            }),
+            [(K, DEPTH), (N, rows)],
+        );
+        assert_eq!(
+            values_in_tiles(&paired, order, 4, true),
+            order.kernel_values_read_by_role(DEPTH, (N, rows), 4)
+        );
+        assert_eq!(
+            scales_in_tiles(&paired, 1, true),
+            order.kernel_scales_read_by_role(DEPTH, (N, rows), 1)
+        );
     }
 
     #[test]

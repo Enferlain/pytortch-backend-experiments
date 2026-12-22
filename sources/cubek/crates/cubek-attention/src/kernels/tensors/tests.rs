@@ -378,16 +378,24 @@ fn packed_queries_take_no_mask() {
     assert_eq!(declined, Some(ATTENTION_MASK_UNREAD));
 }
 
+/// A logsumexp of queries end to end is `[Σ q_b, h]`: the dense `[b, h, q]` declines.
 #[test]
-fn packed_queries_write_no_logsumexp() {
-    let ends = zeros(&[2], u32::elem_type_native());
-    let tensors = attend_packed_queries(ends, AttentionVisibility::Attended).expect("an attention");
+fn packed_queries_write_a_logsumexp_of_rows_end_to_end() {
+    let f32 = f32::elem_type_native();
+    let ends = || zeros(&[2], u32::elem_type_native());
+    let tensors =
+        || attend_packed_queries(ends(), AttentionVisibility::Attended).expect("an attention");
 
-    let declined = tensors
-        .with_logsumexp(zeros(&[2, 4, 2], f32::elem_type_native()))
-        .err();
-
-    assert_eq!(declined, Some(ATTENTION_LOGSUMEXP_UNWRITTEN));
+    assert!(tensors().with_logsumexp(zeros(&[2, 4], f32)).is_ok());
+    assert_eq!(
+        tensors().with_logsumexp(zeros(&[2, 4, 2], f32)).err(),
+        Some(ATTENTION_LOGSUMEXP_UNWRITTEN)
+    );
+    let aliased = zeros(&[2, 4], f32).viewed(Metadata::new([2, 4], [1, 1]));
+    assert_eq!(
+        tensors().with_logsumexp(aliased).err(),
+        Some(ATTENTION_OUTPUT_OVERLAPS)
+    );
 }
 
 /// A logsumexp is `[b, h, q]` in the sum's element.
@@ -719,4 +727,363 @@ fn listed_blocks_are_keyed_as_the_pages_read() {
 
     let key = tensors.key_at_depth(12).expect("a float cache is keyed");
     assert_eq!(key.page_size, Some(4));
+}
+
+fn paged_float_attention(
+    client: &Client,
+    pool_pages: usize,
+    batch: usize,
+    pages_per_seq: usize,
+    page_size: usize,
+) -> AttentionTensors {
+    let (f32, u32) = (f32::elem_type_native(), u32::elem_type_native());
+    let queries = AttentionQueries::Dense {
+        query: zeros(&[batch, 4, 1, 8], f32),
+        lengths: PlainTensor::from_u32s(client, &[1], &[(pages_per_seq * page_size) as u32]),
+    };
+    let kv = KvSource::new(AttentionCache::float(
+        zeros(&[pool_pages, 2, page_size, 8], f32),
+        zeros(&[pool_pages, 2, page_size, 8], f32),
+    ))
+    .paged(zeros(&[batch, pages_per_seq], u32));
+    let scoring = AttentionScoring::standard(AttentionVisibility::Attended);
+    attention_into(client, queries, kv, scoring)
+        .expect("paged float attention is admitted")
+        .0
+}
+
+#[test]
+fn page_pool_reports_geometry_for_paged_float_cache() {
+    let client: Client = cubecl::test_device().client();
+    let tensors = paged_float_attention(&client, 5, 2, 3, 4);
+
+    assert_eq!(
+        tensors.page_pool(),
+        Some(AttentionPagePool {
+            pool_page_count: 5,
+            sequence_count: 2,
+            sequence_page_count: 3,
+            page_position_count: 4,
+        })
+    );
+}
+
+#[test]
+fn page_pool_reports_geometry_for_paged_packed_cache() {
+    let client: Client = cubecl::test_device().client();
+    let (f32, u32) = (f32::elem_type_native(), u32::elem_type_native());
+    let operand = || PackedAttentionOperand {
+        words: zeros(&[5, 2, 4, 1], u32),
+        norms: zeros(&[5, 2, 4, 1], f32),
+        codebook: zeros(&[16], f32),
+    };
+    let cache = PackedAttentionCache::new(
+        operand(),
+        operand(),
+        KvBitWidths {
+            key_bits: 4,
+            value_bits: 4,
+        },
+        None,
+    );
+    let kv = KvSource::new(AttentionCache::Packed(cache)).paged(zeros(&[2, 3], u32));
+    let queries = AttentionQueries::Dense {
+        query: zeros(&[2, 4, 1, 8], f32),
+        lengths: one_length(),
+    };
+    let scoring = AttentionScoring::standard(AttentionVisibility::Attended);
+    let (tensors, _) =
+        attention_into(&client, queries, kv, scoring).expect("paged packed attention is admitted");
+
+    assert_eq!(
+        tensors.page_pool(),
+        Some(AttentionPagePool {
+            pool_page_count: 5,
+            sequence_count: 2,
+            sequence_page_count: 3,
+            page_position_count: 4,
+        })
+    );
+}
+
+#[test]
+fn page_pool_is_none_for_sequence_cache() {
+    let tensors = attend(&QUERY, &VALUE, one_length()).expect("an attention");
+
+    assert_eq!(tensors.page_pool(), None);
+}
+
+#[test]
+fn page_pool_is_none_for_listed_keys() {
+    let client: Client = cubecl::test_device().client();
+    let tensors = paged_float_attention(&client, 5, 2, 3, 4).with_keys_listed();
+
+    assert_eq!(tensors.page_pool(), None);
+}
+
+#[test]
+fn with_pages_declines_sequence_cache() {
+    let tensors = attend(&QUERY, &VALUE, one_length()).expect("an attention");
+    let pages = zeros(&[1, 1], u32::elem_type_native());
+
+    assert_eq!(
+        tensors.with_pages(pages).err(),
+        Some(ATTENTION_CACHE_UNPAGED)
+    );
+}
+
+#[test]
+fn with_pages_declines_listed_keys() {
+    let client: Client = cubecl::test_device().client();
+    let tensors = paged_float_attention(&client, 5, 2, 3, 4).with_keys_listed();
+    let pages = zeros(&[2, 3], u32::elem_type_native());
+
+    assert_eq!(
+        tensors.with_pages(pages).err(),
+        Some(ATTENTION_PAGES_OVER_LISTED_KEYS)
+    );
+}
+
+#[test]
+fn with_pages_declines_non_u32_table() {
+    let client: Client = cubecl::test_device().client();
+    let tensors = paged_float_attention(&client, 5, 2, 3, 4);
+    let pages = zeros(&[2, 3], f32::elem_type_native());
+
+    assert_eq!(
+        tensors.with_pages(pages).err(),
+        Some(ATTENTION_PAGES_UNREAD)
+    );
+}
+
+#[test]
+fn with_pages_declines_wrong_rank_or_shape() {
+    let client: Client = cubecl::test_device().client();
+    let u32 = u32::elem_type_native();
+    for bad in [zeros(&[2], u32), zeros(&[3, 3], u32), zeros(&[2, 4], u32)] {
+        let tensors = paged_float_attention(&client, 5, 2, 3, 4);
+        assert_eq!(tensors.with_pages(bad).err(), Some(ATTENTION_PAGES_UNREAD));
+    }
+}
+
+#[test]
+fn with_pages_accepts_strided_page_table() {
+    let client: Client = cubecl::test_device().client();
+    let tensors = paged_float_attention(&client, 5, 2, 3, 4);
+    let broadcast =
+        PlainTensor::from_u32s(&client, &[1], &[1]).viewed(Metadata::new([2, 3], [0, 0]));
+
+    assert!(tensors.with_pages(broadcast).is_ok());
+}
+
+#[test]
+fn with_pages_replaces_page_table_on_paged_packed_cache() {
+    let client: Client = cubecl::test_device().client();
+    let (f32, u32) = (f32::elem_type_native(), u32::elem_type_native());
+    let operand = || PackedAttentionOperand {
+        words: zeros(&[5, 2, 4, 1], u32),
+        norms: zeros(&[5, 2, 4, 1], f32),
+        codebook: zeros(&[16], f32),
+    };
+    let cache = PackedAttentionCache::new(
+        operand(),
+        operand(),
+        KvBitWidths {
+            key_bits: 4,
+            value_bits: 4,
+        },
+        None,
+    );
+    let kv = KvSource::new(AttentionCache::Packed(cache)).paged(zeros(&[2, 3], u32));
+    let queries = AttentionQueries::Dense {
+        query: zeros(&[2, 4, 1, 8], f32),
+        lengths: one_length(),
+    };
+    let scoring = AttentionScoring::standard(AttentionVisibility::Attended);
+    let (tensors, _) =
+        attention_into(&client, queries, kv, scoring).expect("paged packed attention is admitted");
+    let replacement = PlainTensor::from_u32s(&client, &[2, 3], &[1, 2, 3, 4, 0, 1]);
+
+    let updated = tensors
+        .with_pages(replacement)
+        .expect("replacement page table is admitted");
+    assert_eq!(
+        updated.page_pool(),
+        Some(AttentionPagePool {
+            pool_page_count: 5,
+            sequence_count: 2,
+            sequence_page_count: 3,
+            page_position_count: 4,
+        })
+    );
+}
+
+#[test]
+fn with_pages_replaces_page_table_and_preserves_attachments() {
+    use crate::{Attention, AttentionStrategy};
+    use cubecl::std::tensor::TensorHandle;
+    use cubecl::zspace::striding::row_major_contiguous_strides;
+
+    let client: Client = cubecl::test_device().client();
+    let f32_elem = f32::elem_type_native();
+    let float_tensor = |shape: [usize; 4], values: &[f32]| {
+        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        let handle =
+            TensorHandle::new_contiguous(shape, client.create_from_slice(&bytes), f32_elem);
+        PlainTensor::from_handle(handle)
+    };
+    let query = float_tensor([1, 1, 1, 4], &[0.0; 4]);
+    let key = float_tensor([2, 1, 2, 4], &[0.0; 16]);
+    // Page 0 holds 1.0, page 1 holds 5.0; equal scores average the attended page's values.
+    let mut value_data = vec![1.0f32; 8];
+    value_data.extend([5.0f32; 8]);
+    let value = float_tensor([2, 1, 2, 4], &value_data);
+    let out = TensorHandle::new_contiguous(
+        [1, 1, 1, 4],
+        client.create_from_slice(&vec![0u8; 4 * size_of::<f32>()]),
+        f32_elem,
+    );
+    let kv = KvSource::new(AttentionCache::Float {
+        key,
+        value,
+        scales: CacheScales {
+            key: Some(PlainTensor::from_handle(TensorHandle::new_contiguous(
+                [1],
+                client.create_from_slice(&1.0f32.to_ne_bytes()),
+                f32_elem,
+            ))),
+            value: None,
+        },
+        blocks: None,
+    })
+    .paged(PlainTensor::from_u32s(&client, &[1, 1], &[0]));
+    let queries = AttentionQueries::Dense {
+        query,
+        lengths: PlainTensor::from_u32s(&client, &[1], &[2]),
+    };
+    let scoring = AttentionScoring::standard(AttentionVisibility::Attended);
+    let base = AttentionTensors::attention(
+        &client,
+        queries,
+        kv,
+        scoring,
+        PlainTensor::from_handle(out.clone()),
+    )
+    .expect("paged attention is admitted")
+    .with_logsumexp(PlainTensor::zeros(
+        &client,
+        &[1, 1, 1],
+        row_major_contiguous_strides([1, 1, 1]),
+        f32_elem,
+    ))
+    .expect("logsumexp is admitted")
+    .with_mask(PlainTensor::zeros(
+        &client,
+        &[1, 1, 1, 2],
+        row_major_contiguous_strides([1, 1, 1, 2]),
+        u32::elem_type_native(),
+    ))
+    .expect("mask is admitted")
+    .with_distance_bias(PlainTensor::zeros(
+        &client,
+        &[1, 1, 1, 2],
+        row_major_contiguous_strides([1, 1, 1, 2]),
+        f32_elem,
+    ))
+    .expect("distance bias is admitted");
+    let workspace = AttentionWorkspace::allocate(
+        &client,
+        Attention::new(AttentionStrategy::Specific(AttentionKernel::Unit)).workspace_bytes(&base),
+    );
+    let base = base.with_workspace(workspace);
+    let expected_problem = base.problem().clone();
+    let expected_pool = base.page_pool();
+    let expected_key = base.key_at_depth(2).expect("keyed");
+
+    let updated = base
+        .with_pages(PlainTensor::from_u32s(&client, &[1, 1], &[1]))
+        .expect("replacement page table is admitted");
+    assert_eq!(updated.problem(), &expected_problem);
+    assert_eq!(updated.page_pool(), expected_pool);
+    assert_eq!(updated.key_at_depth(2).expect("keyed"), expected_key);
+
+    Attention::new(AttentionStrategy::Specific(AttentionKernel::Unit))
+        .execute(&updated)
+        .expect("unit routine executes over replacement page");
+    let bytes = client.read_one(out.handle).expect("output reads back");
+    let values: Vec<f32> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| f32::from_ne_bytes(*chunk))
+        .collect();
+    assert_eq!(values, [5.0; 4]);
+}
+
+/// An end-to-end attention of two sequences (total 3 queries, longest 2) over four keys of two
+/// heads, of head dim eight.
+fn packed_query_attention(client: &Client) -> AttentionTensors {
+    let f32 = f32::elem_type_native();
+    let queries = AttentionQueries::Packed {
+        query: zeros(&[3, 4, 8], f32),
+        ends: PlainTensor::from_u32s(client, &[2], &[1, 3]),
+        longest: 2,
+        lengths: PlainTensor::from_u32s(client, &[2], &[4, 4]),
+    };
+    let kv = KvSource::new(AttentionCache::float(
+        zeros(&[2, 2, 4, 8], f32),
+        zeros(&[2, 2, 4, 8], f32),
+    ));
+    let scoring = AttentionScoring::standard(AttentionVisibility::Attended);
+    AttentionTensors::attention(client, queries, kv, scoring, zeros(&[3, 4, 8], f32))
+        .expect("packed-query attention is admitted")
+}
+
+#[test]
+fn with_query_ends_declines_dense_queries() {
+    let tensors = attend(&QUERY, &VALUE, one_length()).expect("an attention");
+    let ends = zeros(&[1], u32::elem_type_native());
+
+    assert_eq!(
+        tensors.with_query_ends(ends).err(),
+        Some(ATTENTION_QUERIES_UNREAD)
+    );
+}
+
+#[test]
+fn with_query_ends_declines_non_u32_ends() {
+    let client: Client = cubecl::test_device().client();
+    let tensors = packed_query_attention(&client);
+    let ends = zeros(&[2], f32::elem_type_native());
+
+    assert_eq!(
+        tensors.with_query_ends(ends).err(),
+        Some(ATTENTION_QUERIES_UNREAD)
+    );
+}
+
+#[test]
+fn with_query_ends_declines_wrong_rank_or_shape() {
+    let client: Client = cubecl::test_device().client();
+    let u32 = u32::elem_type_native();
+    for bad in [zeros(&[1], u32), zeros(&[3], u32), zeros(&[2, 1], u32)] {
+        let tensors = packed_query_attention(&client);
+        assert_eq!(
+            tensors.with_query_ends(bad).err(),
+            Some(ATTENTION_QUERIES_UNREAD)
+        );
+    }
+}
+
+#[test]
+fn with_query_ends_replaces_ends_and_preserves_problem() {
+    let client: Client = cubecl::test_device().client();
+    let tensors = packed_query_attention(&client);
+    let expected_problem = tensors.problem().clone();
+    let replacement = PlainTensor::from_u32s(&client, &[2], &[2, 3]);
+
+    let updated = tensors
+        .with_query_ends(replacement)
+        .expect("replacement query ends are admitted");
+    assert_eq!(updated.problem(), &expected_problem);
 }

@@ -50,6 +50,11 @@ pub const MATMUL_SCALED_BESIDE_FLOAT: Decline = Decline::Unserved {
     why: "8-bit floats under scales are multiplied with a packed input, as one matrix",
 };
 
+/// What a product reading a table declines of packed rows beside a float stack.
+pub const MATMUL_PACKED_ROWS_BESIDE_FLOAT: Decline = Decline::Unserved {
+    why: "a product reading a table multiplies packed rows with a packed stack",
+};
+
 /// What a routine streaming the `[k, n]` input packed declines: a float one.
 pub const MATMUL_STREAMED_INPUT_FLOAT: Decline = Decline::Unserved {
     why: "the packed placement walks the block-split space of the [k, n] input it streams, and this one is float",
@@ -58,7 +63,7 @@ pub const MATMUL_STREAMED_INPUT_FLOAT: Decline = Decline::Unserved {
 /// What a launch declines before preparing anything: operands of two elements, or of one the
 /// routines do not take.
 pub const MATMUL_ELEMENT_UNVERIFIED: Decline = Decline::Unserved {
-    why: "the microkernel matmul takes f32, f16, bf16 and i32 operands of one element",
+    why: "the microkernel matmul takes f64, f32, f16, bf16 and i32 operands of one element",
 };
 
 /// A table of entries other than untiled `u32`.
@@ -189,11 +194,11 @@ impl MatmulTensors<MatmulOutputBuffer> {
         MatmulAdmitter::admit_writing_into(client, lhs, rhs, out, rows_kind)
     }
 
-    /// The float `lhs` against `rhs`, every batch reading its entry of `table`, written into
-    /// `out`.
+    /// `lhs` against `rhs`, every batch reading its entry of `table`, written into `out`. A
+    /// packed `lhs` takes a packed `rhs`, and `out` states the element the product is written in.
     pub fn indexed(
         client: &Client,
-        lhs: PlainTensor,
+        lhs: StoredTensor,
         rhs: StoredTensor,
         table: MatmulIndexTable,
         out: PlainTensor,
@@ -419,7 +424,7 @@ impl MatmulTensors<MatmulOutputBuffer> {
         let mut rebuilt = match &self.table {
             Some(table) => Self::indexed(
                 &self.client,
-                self.lhs.values().clone(),
+                self.lhs.clone(),
                 self.rhs.clone(),
                 table.clone(),
                 self.out.plain().clone(),
@@ -449,7 +454,7 @@ impl MatmulTensors<MatmulOutputBuffer> {
         let mut rebuilt = match &self.table {
             Some(table) => Self::indexed(
                 &self.client,
-                new_lhs.values().clone(),
+                new_lhs,
                 self.rhs.clone(),
                 table.clone(),
                 self.out.plain().clone(),
@@ -480,7 +485,7 @@ impl MatmulTensors<MatmulOutputBuffer> {
         let mut rebuilt = match &self.table {
             Some(table) => Self::indexed(
                 &self.client,
-                new_lhs.values().clone(),
+                new_lhs,
                 new_rhs,
                 table.clone(),
                 self.out.plain().clone(),
@@ -518,6 +523,22 @@ impl MatmulTensors<MatmulRegionOutput> {
         grid: &Grid,
     ) -> Result<(Launcher, MatmulRegionBinding), Decline> {
         MatmulBinder::bind_region(self, blueprint, grid)
+    }
+
+    /// Binds the packed/float inputs of a non-TMA region launch under `launcher`.
+    ///
+    /// # Assumptions
+    ///
+    /// When `launcher.space()` contains `S` and a packed `rhs` uses paired tile order, its block
+    /// scales are stored in tiles and bound as fields (not packed `u32` words), and it has no
+    /// per-column outer scales.
+    pub(crate) fn bind_packed_inputs<Mk: MatmulMicrokernel, SM, O>(
+        &self,
+        launcher: Launcher,
+        blueprint: &MatmulBlueprint<Mk, SM>,
+        out: O,
+    ) -> Result<MatmulBinding<O, TileTensorLaunch, TileTensorLaunch>, Decline> {
+        MatmulBinder::bind_packed_inputs(self, launcher, blueprint, out)
     }
 }
 

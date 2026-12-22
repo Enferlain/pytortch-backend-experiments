@@ -11,6 +11,7 @@ use cubek_convolution::components::ConvSetupError;
 use cubek_convolution::eval::benchmarks::settings;
 use cubek_convolution::kernels::tiled::{
     ConvDecline, ConvRoutineKind, CubeStagedConvCandidate, CubeStagedConvSettings,
+    CubeStagedConvTuneKey,
 };
 use cubek_convolution::{ConvolutionArgs, ConvolutionInputs, Strategy, launch_ref};
 use cubek_matmul::definition::{MatmulAvailabilityError, MatmulSetupError};
@@ -276,6 +277,42 @@ mod cube {
         channels_first_whole_boxes: conv(2, (64, 64), [4, 64], [3, 3], SAME).stored(Storage::ChannelsFirst);
         gapped_whole_boxes: conv(2, (64, 64), [4, 64], [3, 3], SAME).stored(Storage::Gapped);
         conv_3d_asymmetric: conv(2, (32, 32), [7, 9, 7], [3, 3, 3], ASYMMETRIC_3D);
+    }
+
+    cases! {
+        forward_flattened_ring, Forward;
+        many_stages: pinned(settings::F2X2_P2X2_T16.flattened().double_ring()), Instruction, conv(2, (64, 64), [9, 9], [3, 3], SAME);
+        odd_map_three_batches: pinned(settings::F2X2_P2X2_T16.flattened().double_ring()), Instruction, conv(3, (64, 32), [5, 9], [3, 3], SAME);
+    }
+
+    cases! {
+        weight_grad_flattened_ring, BackwardWeight;
+        many_stages: pinned(settings::F2X2_P2X2_T16.flattened().double_ring()), Instruction, conv(2, (64, 64), [9, 9], [3, 3], SAME);
+        odd_map_three_batches: pinned(settings::F2X2_P2X2_T16.flattened().double_ring()), Instruction, conv(3, (64, 32), [5, 9], [3, 3], SAME);
+    }
+
+    cases! {
+        data_grad_flattened_ring, BackwardData;
+        many_stages: pinned(settings::F2X2_P2X2_T16.flattened().double_ring()), Instruction, conv(2, (64, 64), [9, 9], [3, 3], SAME);
+        odd_map_three_batches: pinned(settings::F2X2_P2X2_T16.flattened().double_ring()), Instruction, conv(3, (64, 32), [5, 9], [3, 3], SAME);
+    }
+
+    cases! {
+        forward_wide_short_stages, Forward;
+        many_stages: pinned(settings::F4X4_P2X2_T16.flattened().short_stages()), Instruction, conv(2, (64, 64), [9, 9], [3, 3], SAME);
+        odd_map_three_batches: pinned(settings::F4X4_P2X2_T16.flattened().short_stages()), Instruction, conv(3, (64, 32), [5, 9], [3, 3], SAME);
+    }
+
+    cases! {
+        weight_grad_wide_short_stages, BackwardWeight;
+        many_stages: pinned(settings::F4X4_P2X2_T16.flattened().short_stages()), Instruction, conv(2, (64, 64), [9, 9], [3, 3], SAME);
+        odd_map_three_batches: pinned(settings::F4X4_P2X2_T16.flattened().short_stages()), Instruction, conv(3, (64, 32), [5, 9], [3, 3], SAME);
+    }
+
+    cases! {
+        data_grad_wide_short_stages, BackwardData;
+        many_stages: pinned(settings::F4X4_P2X2_T16.flattened().short_stages()), Instruction, conv(2, (64, 64), [9, 9], [3, 3], SAME);
+        odd_map_three_batches: pinned(settings::F4X4_P2X2_T16.flattened().short_stages()), Instruction, conv(3, (64, 32), [5, 9], [3, 3], SAME);
     }
 
     cases! {
@@ -667,6 +704,44 @@ fn launch(
     launch_ref::<2>(strategy, client, inputs, args, elems).map_err(|e| format!("{e:?}"))
 }
 
+/// A data gradient whose every cell sums `2048 + 1 - 2048` over the output channels: an `f16`
+/// sum rounds the `1` away, an `f32` one keeps it. A routine that sums in the output's element
+/// refuses it instead.
+fn check_data_grad_sums_in_f32(strategy: Strategy) {
+    const CHANNELS: usize = 16;
+    let client = client();
+    let conv = Conv::<2>::of(F16);
+    let mut out_grad = vec![0.0; CHANNELS];
+    out_grad[..3].copy_from_slice(&[2048.0, 1.0, -2048.0]);
+    let out_grad = conv.store(&client, &[1, 1, 1, CHANNELS], &out_grad, Storage::Dense);
+    let weights = filled(&client, &[CHANNELS, 1, 1, CHANNELS], 1.0);
+    let in_grad = filled(&client, &[1, 1, 1, CHANNELS], UNTOUCHED);
+    let binding = |tensor: &TensorHandle| InputBinding::new(tensor.clone().binding(), F16);
+    let operands = inputs(
+        BackwardData,
+        binding(&out_grad),
+        binding(&weights),
+        in_grad.clone().binding(),
+    );
+    if launch(&strategy, &client, operands, VALID).is_err() {
+        return;
+    }
+    let after = HostData::from_tensor_handle(&client, in_grad, HostDataType::F32);
+    for channel in 0..CHANNELS {
+        assert_eq!(after.get_f32(&[0, 0, 0, channel]), 1.0, "channel {channel}");
+    }
+}
+
+#[test]
+fn plane_window_data_grad_of_half_precision_sums_in_f32() {
+    check_data_grad_sums_in_f32(plane_window());
+}
+
+#[test]
+fn cube_staged_data_grad_of_half_precision_sums_in_f32() {
+    check_data_grad_sums_in_f32(first_served());
+}
+
 /// The reason a refusal the routines name states.
 fn why(declined: impl Into<Decline>) -> &'static str {
     match declined.into() {
@@ -697,4 +772,41 @@ fn an_empty_output_launches_nothing() {
     assert_eq!(launch(&first_served(), &client, operands, VALID), Ok(()));
     let after = HostData::from_tensor_handle(&client, sentinel, HostDataType::F32);
     assert_eq!(after.get_f32(&[0, 0, 0, 0]), UNTOUCHED);
+}
+
+/// A channels-first input and weight are read one element at a time along their strided channels.
+#[test]
+fn a_channels_first_operand_is_read_narrow() {
+    let client = client();
+    let conv = Conv::<2>::of(F32);
+    let width = |storage: Storage| {
+        let tensor = |shape: &[usize]| {
+            let values = vec![0.0; shape.iter().product()];
+            InputBinding::new(conv.store(&client, shape, &values, storage).binding(), F32)
+        };
+        let out = conv.store(
+            &client,
+            &[2, 6, 7, 32],
+            &[0.0; 2 * 6 * 7 * 32],
+            Storage::Dense,
+        );
+        let operands = inputs(
+            Forward,
+            tensor(&[2, 6, 7, 64]),
+            tensor(&[32, 3, 3, 64]),
+            out.binding(),
+        );
+        let tensors = cubek_convolution::kernels::tiled::ConvTensors::of(
+            &client,
+            operands,
+            &SAME.windows(),
+            conv.matmul_elems(),
+        )
+        .expect("a dense forward");
+        let key = CubeStagedConvTuneKey::of(&tensors, &Hardware::from_client(&client));
+        (key.lhs_width_elems, key.rhs_width_elems)
+    };
+    let dense = width(Storage::Dense);
+    assert!(dense.0 > 1 && dense.1 > 1, "{dense:?}");
+    assert_eq!(width(Storage::ChannelsFirst), (1, 1));
 }

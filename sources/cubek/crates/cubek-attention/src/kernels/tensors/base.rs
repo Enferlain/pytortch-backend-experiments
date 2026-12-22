@@ -1,7 +1,7 @@
 //! The tensors of one attention ([`AttentionTensors`]).
 
 use crate::kernels::{
-    ATTENTION_PACKED_UNREAD, AttentionCache, AttentionKey, AttentionQueries,
+    ATTENTION_PACKED_UNREAD, AttentionCache, AttentionKey, AttentionPagePool, AttentionQueries,
     AttentionRoutineProblem, AttentionScoring, AttentionWorkspace, KvSource, PackedAttentionCache,
     QueryDimension, QueryLayout,
 };
@@ -60,6 +60,23 @@ pub const ATTENTION_LENGTHS_UNREAD: Decline = Decline::Unserved {
     why: "attended lengths are u32 of rank one, one value or one a sequence",
 };
 
+/// What an attention declines when replacing the page table over keys read through an index list:
+/// listed keys compose their block table at admission.
+pub const ATTENTION_PAGES_OVER_LISTED_KEYS: Decline = Decline::Unserved {
+    why: "keys read through an index list compose their block table at admission",
+};
+
+/// What an attention declines when replacing the page table on a cache laid out as sequences.
+pub const ATTENTION_CACHE_UNPAGED: Decline = Decline::Unserved {
+    why: "replacing a page table requires a cache laid out in pools of pages",
+};
+
+/// What an attention declines when replacing the page table with a tensor that is not `u32` of the
+/// admitted `[b, pages_per_sequence]` shape.
+pub const ATTENTION_PAGES_UNREAD: Decline = Decline::Unserved {
+    why: "a replacement page table is u32 of the admitted table's [b, pages_per_sequence] shape",
+};
+
 /// What an attention declines of a mask: another shape than the scores', or queries that lie end
 /// to end.
 pub const ATTENTION_MASK_UNREAD: Decline = Decline::Unserved {
@@ -87,11 +104,11 @@ pub const ATTENTION_DISTANCE_BIAS_QUERIES_UNPLACED: Decline = Decline::Unserved 
           visibility to place them",
 };
 
-/// What an attention declines of a logsumexp: one over a packed cache, of queries that lie end
-/// to end, or another than `[b, h, q]` in the sum's element.
+/// What an attention declines of a logsumexp: one over a packed cache, or another than `[b, h, q]`
+/// (`[Σ q_b, h]` for queries end to end) in the sum's element.
 pub const ATTENTION_LOGSUMEXP_UNWRITTEN: Decline = Decline::Unserved {
-    why: "an attention writes its logsumexp [b, h, q] in f32 over a float cache, for queries \
-          [b, h, q, d]",
+    why: "an attention writes its logsumexp [b, h, q], or [Σ q_b, h] for queries end to end, in \
+          f32 over a float cache",
 };
 
 /// What a launch declines before preparing anything: an output of another shape or element than
@@ -363,6 +380,52 @@ impl AttentionTensors {
         Ok(self)
     }
 
+    /// The same attention, reading each sequence's pages through `pages` in place of its own:
+    /// `u32` of the admitted page table's `[b, pages_per_sequence]` shape, read where it lies.
+    ///
+    /// # Guarantees
+    ///
+    /// Replaces only the page table, leaving the problem, cache pools, scales, lengths, output,
+    /// workspace, and any attached mask, distance bias, or logsumexp unchanged.
+    ///
+    /// # Errors
+    ///
+    /// [`ATTENTION_PAGES_OVER_LISTED_KEYS`] over keys read through an index list;
+    /// [`ATTENTION_CACHE_UNPAGED`] over a cache laid out as sequences; and
+    /// [`ATTENTION_PAGES_UNREAD`] for a table of another element or shape than the admitted one.
+    pub fn with_pages(mut self, pages: PlainTensor) -> Result<Self, Decline> {
+        AttentionAdmitter::admit_replacement_pages(self.keys, self.kv.pages.as_ref(), &pages)?;
+        self.kv.pages = Some(pages);
+        Ok(self)
+    }
+
+    /// The same end-to-end attention, each sequence ending at `ends[b]` in place of its own:
+    /// `u32`, one cumulative end a sequence, read where it lies.
+    ///
+    /// # Assumptions
+    ///
+    /// `ends` resides on [`client`](Self::client), is non-decreasing, ends at `total_count`, and
+    /// every sequence's run length `ends[b] - ends[b - 1]` (with `ends[-1] = 0`) is at most the
+    /// admitted `longest` count.
+    ///
+    /// # Guarantees
+    ///
+    /// Replaces only the cumulative query ends, leaving the problem, cache pools, scales, pages,
+    /// lengths, output, workspace, and any attached mask, distance bias, or logsumexp unchanged.
+    ///
+    /// # Errors
+    ///
+    /// [`ATTENTION_QUERIES_UNREAD`] when the queries are not laid end to end, or when `ends` is
+    /// not a rank-1 `u32` tensor of length `batch_count`.
+    pub fn with_query_ends(mut self, ends: PlainTensor) -> Result<Self, Decline> {
+        self.queries = AttentionAdmitter::admit_replacement_query_ends(
+            &self.queries,
+            self.problem.batch_count,
+            ends,
+        )?;
+        Ok(self)
+    }
+
     /// The same attention, query `q` of head `h` of sequence `b` not seeing key `s` where
     /// `mask[b, h, q, s]` is not zero, on top of what its visibility hides. A dim the mask does
     /// not vary along is read at stride zero, so a mask broadcast over the batch or the heads is
@@ -442,32 +505,42 @@ impl AttentionTensors {
     }
 
     /// The same attention, writing beside its output each query's logsumexp of its scaled scores
-    /// into `logsumexp`, `[b, h, q]` at any strides in the sum's element: what a backward pass
-    /// reads its probabilities back from. A query that sees no key holds the minimum value.
+    /// into `logsumexp`, `[b, h, q]` (`[Σ q_b, h]` where the queries lie end to end) at any
+    /// strides in the sum's element: what a backward pass reads its probabilities back from. A
+    /// query that sees no key holds the minimum value.
     ///
     /// # Errors
     ///
     /// [`ATTENTION_LOGSUMEXP_UNWRITTEN`]: a packed cache is read for inference, and no backward
     /// pass reads its logsumexp; and [`ATTENTION_OUTPUT_OVERLAPS`].
     pub fn with_logsumexp(mut self, logsumexp: PlainTensor) -> Result<Self, Decline> {
-        if let (AdmittedQueries::EndToEnd { .. }, _) | (_, AttentionCache::Packed(_)) =
-            (&self.queries, &self.kv.cache)
-        {
+        if let AttentionCache::Packed(_) = self.kv.cache {
             return Err(ATTENTION_LOGSUMEXP_UNWRITTEN);
         }
         let (batch, heads, queries) = self.problem.caller_dims();
-        if logsumexp.shape().as_slice() != [batch, heads, queries]
+        let rows = self.query_rows();
+        if logsumexp.shape().as_slice() != rows.as_slice()
             || logsumexp.elem() != AttentionRoutineProblem::SUM
         {
             return Err(ATTENTION_LOGSUMEXP_UNWRITTEN);
         }
         AttentionAdmitter::admit_unaliased(&logsumexp)?;
-        // Viewed along the query dimension as the output is: a last dim one wide, then left out.
+        // Viewed along the query dimension as the output is, a last dim one wide that the view then
+        // leaves out.
         let strides = &logsumexp.binding().strides;
-        let widened = logsumexp.viewed(Metadata::new(
-            [batch, heads, queries, 1],
-            [strides[0], strides[1], strides[2], 1],
-        ));
+        let widened = match &self.queries {
+            AdmittedQueries::Dense => logsumexp.viewed(Metadata::new(
+                [batch, heads, queries, 1],
+                [strides[0], strides[1], strides[2], 1],
+            )),
+            AdmittedQueries::EndToEnd { ends, .. } => AttentionAdmitter::end_to_end(
+                logsumexp.viewed(Metadata::new(
+                    [rows[0], heads, 1],
+                    [strides[0], strides[1], 1],
+                )),
+                ends,
+            )?,
+        };
         let group = heads / self.kv.num_kv_heads();
         let view = self
             .problem
@@ -483,6 +556,21 @@ impl AttentionTensors {
     /// The problem the tensors state, read off them at admission.
     pub fn problem(&self) -> &AttentionRoutineProblem {
         &self.problem
+    }
+
+    /// Geometry of the cache's page pools and page table when the attention reads through a
+    /// replaceable page table, or `None` for sequence caches and keys read through an index list.
+    ///
+    /// # Guarantees
+    ///
+    /// When `Some(pool)` is returned, `pool.pool_page_count >= 1`, `pool.sequence_page_count >= 1`,
+    /// `pool.page_position_count >= 1`, and `[pool.sequence_count, pool.sequence_page_count]` is
+    /// the exact page-table shape accepted by [`with_pages`](Self::with_pages).
+    pub fn page_pool(&self) -> Option<AttentionPagePool> {
+        match self.keys {
+            AdmittedKeys::Positions => self.kv.page_pool(),
+            AdmittedKeys::Listed => None,
+        }
     }
 
     /// The key of this call over the first `depth_count` keys, as its caller buckets its depth
@@ -546,14 +634,20 @@ impl AttentionTensors {
     /// The element of every count the kernels read: a length, a page, an end.
     pub(crate) const COUNTER: ElemType = ElemType::UInt(UIntKind::U32);
 
+    /// The dims a value a query lies over: `[b, h, q]`, or `[Σ q_b, h]` where the queries lie end
+    /// to end.
+    fn query_rows(&self) -> Vec<usize> {
+        let (batch, heads, queries) = self.problem.caller_dims();
+        match self.problem.queries {
+            QueryLayout::EndToEnd { total_count } => vec![total_count, heads],
+            QueryLayout::Dense { .. } => vec![batch, heads, queries],
+        }
+    }
+
     /// Whether `table` holds a row of at least one cell for each query of each head:
     /// `[b, h, q, ·]`, or `[Σ q_b, h, ·]` where the queries lie end to end.
     fn rows_a_query(&self, table: &PlainTensor) -> bool {
-        let (batch, heads, queries) = self.problem.caller_dims();
-        let rows = match self.problem.queries {
-            QueryLayout::EndToEnd { total_count } => vec![total_count, heads],
-            QueryLayout::Dense { .. } => vec![batch, heads, queries],
-        };
+        let rows = self.query_rows();
         table
             .shape()
             .as_slice()

@@ -51,7 +51,9 @@ const MANTISSAS: [f32; 4] = [1., 1.5, 2., 3.];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PackedFormat {
     Q8,
+    Q8F,
     Q4,
+    Q4F,
     Nvfp4,
     Mxfp4,
     /// MXFP4 under one more scale a row, its block scales at most one.
@@ -63,6 +65,7 @@ pub(crate) enum PackedFormat {
     /// [`Nvfp4RowFactored`](Self::Nvfp4RowFactored) under [`ODD_ROW_SCALES`].
     Nvfp4RowFactoredOdd,
     Mxfp8,
+    Mxfp8E5M2,
 }
 
 impl PackedFormat {
@@ -83,7 +86,9 @@ impl PackedFormat {
         };
         match self {
             Self::Q8 => blocks_of_32(QuantValue::Q8S),
+            Self::Q8F => blocks_of_32(QuantValue::Q8F),
             Self::Q4 => blocks_of_32(QuantValue::Q4S),
+            Self::Q4F => blocks_of_32(QuantValue::Q4F),
             Self::Nvfp4 => nvfp4_scheme(),
             Self::Mxfp4 => QuantScheme::default()
                 .with_value(QuantValue::E2M1)
@@ -98,6 +103,10 @@ impl PackedFormat {
             }
             Self::Mxfp8 => QuantScheme::default()
                 .with_value(QuantValue::E4M3)
+                .with_levels([BlockScale::per_block([32], ScaleDtype::UE8M0)])
+                .with_store(QuantStore::PackedU32(0)),
+            Self::Mxfp8E5M2 => QuantScheme::default()
+                .with_value(QuantValue::E5M2)
                 .with_levels([BlockScale::per_block([32], ScaleDtype::UE8M0)])
                 .with_store(QuantStore::PackedU32(0)),
         }
@@ -150,6 +159,16 @@ impl HostSlabs {
 
 impl PackedSlabs {
     pub(crate) fn new(client: &Client, spec: PackedSlabsSpec) -> Self {
+        Self::pitched(client, spec, None)
+    }
+
+    /// [`new`](Self::new) with each row of block scales stored in `pitch_bytes` bytes, as an
+    /// allocator that rounds row pitches lays them.
+    pub(crate) fn pitched(
+        client: &Client,
+        spec: PackedSlabsSpec,
+        pitch_bytes: Option<usize>,
+    ) -> Self {
         let scheme = spec.format.scheme();
         let rows = spec.slabs * spec.rows;
         let exact = spec.exact_values(&scheme);
@@ -162,6 +181,7 @@ impl PackedSlabs {
             &scheme,
             quantized.quantization.expect("a quantized tensor").scale,
             (rows, spec.k / block_of(&scheme)),
+            pitch_bytes,
         );
         let outer_scales = outer_scales(spec.format, rows)
             .map(|scales| upload(client, &[scales.len(), 1], &scales));
@@ -236,21 +256,28 @@ impl PackedSlabs {
         tile: (usize, usize),
         roles: ColumnRoles,
     ) -> StoredTensor {
+        let mut down_k = self.spec.format.scheme();
+        down_k.swap_block_dims(2, 0, 1);
+        down_k.store = QuantStore::PackedU32(1);
         assert!(
-            matches!(self.spec.format, PackedFormat::Nvfp4)
-                && self.spec.operand == MatmulOperand::Rhs,
-            "tile order is laid for an NVFP4 rhs here"
+            TileOrder::stores(&down_k),
+            "tile order does not store {:?}",
+            self.spec.format
         );
-        let scheme = tile_order::nvfp4_scheme();
+        let across_dim = across(self.spec.operand);
+        let scheme = match self.spec.operand {
+            MatmulOperand::Lhs => self.spec.format.scheme(),
+            _ => down_k,
+        };
         let hw = Hardware::from_client(client);
-        let (k, n) = (self.spec.k, self.spec.slabs * self.spec.rows);
+        let (k, rows) = (self.spec.k, self.spec.slabs * self.spec.rows);
         let byte_bits = u8::BITS as usize;
         let transaction =
             Stagger::new(hw.transaction_bytes() * byte_bits, byte_bits).expect("bytes divide it");
-        let order = TileOrder::laid(&scheme, words, tile)
-            .expect("NVFP4 is tile order")
+        let order = TileOrder::laid(&down_k, words, tile)
+            .expect("format is tile order")
             .staggered(transaction)
-            .for_matrix(k, n)
+            .for_matrix(k, rows)
             .in_roles(roles);
         let word = ElemType::UInt(UIntKind::U32);
         let words_per_load = hw.load_values(word);
@@ -259,7 +286,7 @@ impl PackedSlabs {
             storage::tile(client, source, dimensions, word, Some(field), storage)
                 .unwrap_or_else(|err| panic!("the stack lays out in tile order: {err:?}"))
         };
-        // `[n, ...]` of `strides`, its rows split by role where the columns are read in pairs:
+        // `[rows, ...]` of `strides`, its rows split by role where the columns are read in pairs:
         // the first half of the rows role `0`, the second role `1`.
         let by_role = |shape: &[usize], strides: &[usize]| {
             let (rows, finer) = shape.split_first().expect("a matrix has rows");
@@ -272,40 +299,48 @@ impl PackedSlabs {
             };
             Metadata::new(Shape::from(shape), Strides::from(strides))
         };
-        // The values as the kernel names them, `[n, k/block, block]`, counted in values.
+        // The values as the kernel names them, `[rows, k/block, block]`, counted in values.
         let packed = self.tensor.values();
         let row_words = packed.binding().strides[0];
         let values = packed.bound_as(by_role(
-            &[n, blocks, order.block()],
+            &[rows, blocks, order.block()],
             &[row_words * scheme.num_quants(), order.block(), 1],
         ));
         let values = relayout(
             values,
-            &order.values_dimensions(N),
+            &order.values_dimensions(across_dim),
             Field::from(scheme.value),
-            order.values_storage(N, words_per_load),
+            order.values_storage(across_dim, words_per_load),
         );
-        // Row by row the scales stay the rows they are; block by block they are laid in tiles of
-        // their own beside the values.
+        // Row by row the scales stay the rows they are unless tiles hold whole scale words;
+        // otherwise laid in tiles of their own beside the values.
         let scales = self
             .tensor
             .scales()
             .next()
             .expect("a block-scaled matrix")
             .clone();
-        let scales = match order.scales_storage(N, order.rows_a_load(N, words_per_load)) {
-            None => scales,
-            Some(storage) => PlainTensor::from_handle(relayout(
-                scales.bound_as(by_role(&[n, blocks], &[blocks, 1])),
-                &order.scales_dimensions(N),
-                Field::of_scale(block_scales(&scheme).dtype),
-                storage,
-            )),
+        let scales =
+            match order.scales_storage(across_dim, order.rows_a_load(across_dim, words_per_load)) {
+                None => scales,
+                Some(storage) => PlainTensor::from_handle(relayout(
+                    scales.bound_as(by_role(&[rows, blocks], &[blocks, 1])),
+                    &order.scales_dimensions(across_dim),
+                    Field::of_scale(block_scales(&scheme).dtype),
+                    storage,
+                )),
+            };
+        let matrix_meta = tile_order::matrix_values(&values.metadata);
+        let (words_meta, sized, dims) = match self.spec.operand {
+            MatmulOperand::Lhs => (
+                tile_order::swapped(&matrix_meta),
+                [(across_dim, rows), (K, k)],
+                [across_dim, K],
+            ),
+            _ => (matrix_meta, [(K, k), (across_dim, rows)], [K, across_dim]),
         };
-        let words = PlainTensor::from_handle(values.clone())
-            .viewed(tile_order::matrix_values(&values.metadata));
-        let sized = [(K, k), (N, n)];
-        let operand = Operand::of_scheme(&scheme, K, [K, N]).expect("NVFP4 blocks k");
+        let words = PlainTensor::from_handle(values.clone()).viewed(words_meta);
+        let operand = Operand::of_scheme(&scheme, K, dims).expect("format blocks k");
         let tiles = StoredTensor::read_in_tiles(&hw, sized, operand, &words.meta())
             .expect("a matrix laid in tile order reads in its tiles");
         StoredTensor::new(
@@ -379,13 +414,19 @@ impl PackedSlabsSpec {
     /// quantizer rounds nothing and the host's values are the dequantized ones.
     fn exact_values(&self, scheme: &QuantScheme) -> Vec<f32> {
         let block = block_of(scheme);
-        let peak = scheme.value.range().1;
+        let (range_min, peak) = scheme.value.range();
+        let anchor = if range_min.abs() > peak {
+            range_min
+        } else {
+            peak
+        };
         let codes: Vec<f32> = match scheme.value {
             QuantValue::E2M1 => vec![0., 0.5, 1., 1.5, 2., 3., 4., 6.],
             QuantValue::E4M3 => e4m3_codes(),
+            QuantValue::E5M2 => e5m2_codes(),
             _ => (0..=peak as usize).map(|code| code as f32).collect(),
         };
-        let headroom = peak.log2().ceil() as i32 + 2;
+        let headroom = anchor.abs().log2().ceil() as i32 + 2;
         (0..self.slabs * self.rows * self.k)
             .map(|i| {
                 let (block_at, within) = (i / block, i % block);
@@ -397,7 +438,7 @@ impl PackedSlabsSpec {
                 let scale = mantissa * 2f32.powi(-headroom - ((h / 4) % 3) as i32);
                 let pick = hashed(i, self.seed) % (2 * codes.len());
                 let code = match within {
-                    0 => peak,
+                    0 => anchor,
                     _ if pick < codes.len() => codes[pick],
                     _ => -codes[pick - codes.len()],
                 };
@@ -416,6 +457,20 @@ fn e4m3_codes() -> Vec<f32> {
             match exponent {
                 0 => mantissa / 8. * 2f32.powi(-6),
                 _ => (1. + mantissa / 8.) * 2f32.powi(exponent - 7),
+            }
+        })
+        .collect()
+}
+
+/// Every finite non-negative value `e5m2` holds: its 124 codes below inf/NaN, so a block of them
+/// quantizes to itself.
+fn e5m2_codes() -> Vec<f32> {
+    (0..0x7c_u8)
+        .map(|code| {
+            let (exponent, mantissa) = (i32::from(code >> 2), f32::from(code & 0b11));
+            match exponent {
+                0 => mantissa / 4. * 2f32.powi(-14),
+                _ => (1. + mantissa / 4.) * 2f32.powi(exponent - 15),
             }
         })
         .collect()
@@ -496,6 +551,7 @@ fn stored_scales(
     scheme: &QuantScheme,
     scales: TensorHandle,
     (rows, blocks): (usize, usize),
+    pitch_bytes: Option<usize>,
 ) -> TensorHandle {
     let stored = block_scales(scheme).dtype;
     if stored == ScaleDtype::F32 {
@@ -510,9 +566,22 @@ fn stored_scales(
     let bytes: Vec<u8> = (0..rows * blocks)
         .map(|i| byte(host.get_f32(&[i / blocks, i % blocks])))
         .collect();
-    TensorHandle::new_contiguous(
+    let Some(pitch) = pitch_bytes else {
+        return TensorHandle::new_contiguous(
+            Shape::from(vec![rows, blocks]),
+            client.create_from_slice(&bytes),
+            ElemType::from_scale_dtype(stored),
+        );
+    };
+    assert!(pitch >= blocks, "a row pitch holds its row of scales");
+    let mut padded = vec![0u8; rows * pitch];
+    for (row, scales) in bytes.chunks(blocks).enumerate() {
+        padded[row * pitch..row * pitch + blocks].copy_from_slice(scales);
+    }
+    TensorHandle::new(
+        client.create_from_slice(&padded),
         Shape::from(vec![rows, blocks]),
-        client.create_from_slice(&bytes),
+        Strides::from(vec![pitch, 1]),
         ElemType::from_scale_dtype(stored),
     )
 }

@@ -3,9 +3,9 @@
 
 use super::{AdmittedQueries, AttentionTensors};
 use crate::kernels::{
-    AttentionBinding, AttentionBlueprint, AttentionCache, AttentionCacheBinding,
+    AttentionBinding, AttentionBlueprint, AttentionCache, AttentionCacheBinding, AttentionRace,
     AttentionRoutineProblem, AttentionSlotsShape, AttentionWorkspace, AttentionWorkspaceBytes,
-    CacheScales, PreparedQueryRead, QueryLayout, ScoreTablesLaunch,
+    CacheScales, OperandBinding, PreparedQueryRead, QueryLayout, ScoreTablesLaunch,
     UnitConvertQueryAttentionBlueprint, UnitConvertQueryAttentionProblem,
     UnitConvertQueryAttentionRoutine,
 };
@@ -198,7 +198,19 @@ impl<'a> AttentionBinder<'a> {
         .or_broken(ADMITTED_PLAN_RUNS)?;
         let widths = blueprint.widths;
         let problem = &self.tensors.problem;
+        problem
+            .admit_word_bindings(blueprint)
+            .or_broken(ADMITTED_PLAN_RUNS)?;
         let read = blueprint.microkernel.served(&problem.work_item()).elements;
+        let arg = |tensor: &PlainTensor,
+                   dimensions: &'static [Dimension],
+                   width: usize,
+                   element: ElemType| {
+            launcher
+                .arg(tensor.binding().clone(), element)
+                .dimensions(dimensions)
+                .vectorize(width)
+        };
         // Read at another element than the float it is stored in, a side of the cache is bound as
         // its u32 words, which its stage decodes at the read element as it fills: the cache is
         // read once a launch, where it lies. A decoding fill passes the words through the units'
@@ -211,35 +223,19 @@ impl<'a> AttentionBinder<'a> {
         // Decoded by its stage instead, Devstral Small 2's 128k prompt over an `e4m3` cache took
         // 24.1 s to its first token on an RTX PRO 6000, against 22.1 s converted ahead, under the
         // same tuned routine.
-        let words = |operand: AttentionOperand| match problem.elements.get(operand) {
-            stored @ ElemType::Float(kind)
-                if read.get(operand) != stored
-                    && (operand != AttentionOperand::Query
-                        || stored.size() == u32::BITS as usize / 8) =>
-            {
-                Some(kind)
-            }
-            _ => None,
-        };
-        let arg = |tensor: &PlainTensor,
-                   dimensions: &'static [Dimension],
-                   width: usize,
-                   element: ElemType| {
-            launcher
-                .arg(tensor.binding().clone(), element)
-                .dimensions(dimensions)
-                .vectorize(width)
-        };
-        let read_operand =
-            |tensor: &PlainTensor,
-             dimensions: &'static [Dimension],
-             width: usize,
-             operand: AttentionOperand| match words(operand) {
-                Some(kind) => {
+        let read_operand = |tensor: &PlainTensor,
+                            dimensions: &'static [Dimension],
+                            width: usize,
+                            operand: AttentionOperand| {
+            match OperandBinding::of(operand, problem.elements.get(operand), read.get(operand)) {
+                OperandBinding::PackedWords(kind) => {
                     arg(tensor, dimensions, width, ElemType::UInt(UIntKind::U32)).packed(kind)
                 }
-                None => arg(tensor, dimensions, width, read.get(operand)),
-            };
+                OperandBinding::Plain(elem) | OperandBinding::ConvertedQuery(elem) => {
+                    arg(tensor, dimensions, width, elem)
+                }
+            }
+        };
         // Where the queries lie end to end, the query and the output each read the run of their
         // sequence: its entry of the cumulative counts, keyed by the batch, places it along `Q`.
         let runs = |bound: TileTensorLaunch| match &self.tensors.queries {
@@ -286,16 +282,19 @@ impl<'a> AttentionBinder<'a> {
             .or_broken(ADMITTED_PLAN_RUNS)?
             .arg(),
         )?;
-        // A value a query, written by whoever holds its row.
+        // A value a query, written by whoever holds its row, in the run of its sequence as the
+        // output is.
         let logsumexp = self
             .tensors
             .logsumexp
             .as_ref()
             .map(|view| {
-                arg(view, &[B, KV, G, Q], 1, AttentionRoutineProblem::SUM)
-                    .build()
-                    .or_broken(ADMITTED_PLAN_RUNS)
-                    .map(Bound::arg)
+                runs(
+                    arg(view, &[B, KV, G, Q], 1, AttentionRoutineProblem::SUM)
+                        .build()
+                        .or_broken(ADMITTED_PLAN_RUNS)?
+                        .arg(),
+                )
             })
             .transpose()?;
         // A table read a cell a score, over the scores' dimensions, in its own element.
@@ -490,6 +489,11 @@ impl AttentionBinder<'_> {
             )
         };
         let order = blueprint.microkernel.cache_order();
+        // Single-query decode scans each KV cache entry once per query group, so evict-first
+        // streaming loads avoid polluting L2 with KV pages while keeping queries, page tables,
+        // and partial slots hot. Multi-query prefill reuses KV tiles across query tiles in L2.
+        let streaming_cache =
+            AttentionRace::from_problem(&self.tensors.problem) == AttentionRace::OneQuery;
         // The side's scale is stated before its table, so the table places the values under it.
         let bind = |tensor: &PlainTensor,
                     stored: &'static [Dimension],
@@ -508,12 +512,13 @@ impl AttentionBinder<'_> {
                 Some(scale) => arg.scales(per_tensor(scale, head)),
                 None => arg,
             };
-            match self.tensors.kv.to_page_table() {
+            let arg = match self.tensors.kv.to_page_table() {
                 Some(table) => arg
                     .indexed_covering(table, Indexing::Coordinate(B))
-                    .or_broken(ADMITTED_PLAN_RUNS),
-                None => Ok(arg),
-            }
+                    .or_broken(ADMITTED_PLAN_RUNS)?,
+                None => arg,
+            };
+            Ok::<_, Decline>(arg.with_streaming(streaming_cache))
         };
         let widths = &blueprint.widths;
         let key = bind(
