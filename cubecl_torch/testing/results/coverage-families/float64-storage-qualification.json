@@ -5,7 +5,7 @@
   "parent_bead": "pytortch-backend-experiments-4x9.11",
   "recorded_at": "2026-12-17",
   "branch": "scoreboard-and-consolidation-plan",
-  "status": "archived_with_sanitizer_exception",
+  "status": "archived",
   "commits": {
     "proposal_base": "95713ff13",
     "spec_revision_points_1_5": "ecdff1bb4",
@@ -96,12 +96,27 @@
       "duration_seconds": 650.0
     },
     "compute_sanitizer": {
-      "status": "BLOCKED_ENV",
-      "closure_exception": "Approved external-review closure exception preserving the normative memcheck/initcheck requirement as outstanding tracked work; not counted as passed.",
+      "status": "PASS",
+      "qualified_at": "2026-12-23",
       "tracking_bead": "pytortch-backend-experiments-gii",
-      "binary": "/run/current-system/sw/bin/compute-sanitizer -> /nix/store/w6malp9911srlgirr2pp1jv2rbyqf3ly-cuda13.5-cuda_sanitizer_api-13.5.25/bin/compute-sanitizer",
-      "error": "E0000 descriptor_database.cc:550 Invalid file descriptor data passed to EncodedDescriptorDatabase::Add() / Check failed: GeneratedDatabase()->Add(encoded_file_descriptor, size)",
-      "note": "Installed NixOS CUDA 13.5 compute-sanitizer aborts even on `compute-sanitizer --tool memcheck --error-exitcode=1 true` before instrumenting any target API call, and the CUDA 13.4 nix store binary used during fp8-storage is no longer present in /nix/store. Memory confinement is independently exercised by leading/trailing storage canary tests on scalar/w=2 pointwise and mixed-width kernels, runtime ABI span/alignment/alias guards, and explicit 36B/unit mixed float32+float64 Welford shared-memory execution (F02), while compute-sanitizer memcheck/initcheck remains outstanding under bead pytortch-backend-experiments-gii."
+      "binary": "PyPI nvidia-cuda-sanitizer-api==13.5.76 (Version 2026.4.0.0, build 39431206)",
+      "device": "cuda:1 (NVIDIA GeForce RTX 3080)",
+      "memcheck": {
+        "status": "PASS",
+        "errors": 0
+      },
+      "initcheck": {
+        "status": "PASS",
+        "errors": 0
+      },
+      "coverage": [
+        "float64 scalar (w=1) and vector (w=2) pointwise kernels across aligned and odd tail extents (1, 3, 255, 256, 257, 259, 1025) plus compiled where/sin/cast/pad",
+        "native cooperative reductions: shared_tree_reduction_baseline, shared_tree (128), shared_tree_compensated (256), plane_shared (w=1 and w=2), independent_planes, coalesced_columns",
+        "36B/unit mixed float32+float64 Welford shared scratch: shared_tree_reduction_baseline (9216B) and plane_shared 512x1x1 (576B)",
+        "CubeK bridge reductions: CUBEK_REDUCE sum, FUSED_REDUCE sum, COMPOSED_REDUCE amax/amin/Welford/long-row-Welford/LayerNorm/RMSNorm/softmax",
+        "float64 non-deterministic atomic_add with colliding indices"
+      ],
+      "note": "Default PATH NixOS CUDA 13.5.25 (build 39022338) compute-sanitizer binary still aborts on EncodedDescriptorDatabase::Add() before instrumentation; PyPI nvidia-cuda-sanitizer-api==13.5.76 (build 39431206) resolves the protobuf init bug and passed both --tool memcheck and --tool initcheck with 0 errors across all required float64 kernel families (running in-process to avoid CUPTI multi-subscriber conflicts with first_use benchmarking)."
     },
     "pytest_full": {
       "command": ".venv/bin/python -m pytest -q -n 4 -rs cubecl_torch/testing",
@@ -113,7 +128,7 @@
       "tracked_failure": {
         "tracking_bead": "pytortch-backend-experiments-psp",
         "test": "cubecl_torch/testing/test_prepared_bridge.py::test_prepared_concurrent_cold_miss_same_key_free_threaded",
-        "failure_mode": "Intermittent SIGSEGV (-11) in libtorch_python.so inside torch/_dynamo/eval_frame.py under -n 4 load (suspected upstream PyTorch 2.14.1 free-threaded involvement; root cause unestablished).",
+        "failure_mode": "Intermittent SIGSEGV (-11) in libtorch_python.so inside torch/_dynamo/eval_frame.py under -n 4 load. Diagnosed 2026-12-23 (bead psp): upstream PyTorch 2.14.1 unlocked ExtraState::cache_entry_list std::list race in try_lookup_without_guard_eval+0x2a under PYTHON_GIL=0 (reproduced in pure PyTorch CPU with zero CubeCL; fixed upstream in PyTorch v2.16.0 via CodeLock). Triggered because test_prepared_concurrent_cold_miss_same_key_free_threaded called _compile_capture (which runs torch._dynamo.reset()) three times before stressing sum_fn; fixed test to keep Dynamo warm per case while clearing _prepared_handles, verified 1200/1200 concurrent cold-prep launches with 0 failures.",
         "isolated_rerun_command": ".venv/bin/python -m pytest -v cubecl_torch/testing/test_prepared_bridge.py -k test_prepared_concurrent_cold_miss_same_key_free_threaded",
         "isolated_rerun_status": "PASS",
         "isolated_rerun_duration_seconds": 10.4
@@ -202,11 +217,13 @@
     }
   },
   "deferred_followups": {
-    "float64_compute_sanitizer_qualification": "pytortch-backend-experiments-gii",
-    "prepared_bridge_free_threaded_sigsegv": "pytortch-backend-experiments-psp",
     "float64_cubek_reduction_perf": "pytortch-backend-experiments-4wn",
     "float64_fp8_conversions": "pytortch-backend-experiments-uaj.3",
     "float_constants_in_index_arithmetic": "pytortch-backend-experiments-4z8.8",
     "complex_storage": "pytortch-backend-experiments-uaj.9"
+  },
+  "resolved_followups": {
+    "float64_compute_sanitizer_qualification": "pytortch-backend-experiments-gii (closed 2026-12-23: 0 memcheck/initcheck errors via nvidia-cuda-sanitizer-api==13.5.76)",
+    "prepared_bridge_free_threaded_sigsegv": "pytortch-backend-experiments-psp (closed 2026-12-23: upstream PyTorch 2.14.1 ExtraState std::list race fixed in v2.16.0; accidental Dynamo reset wipe removed from test)"
   }
 }

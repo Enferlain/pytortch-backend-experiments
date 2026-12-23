@@ -700,70 +700,62 @@ def test_prepared_concurrent_cold_miss_same_key_free_threaded():
     n_threads = 8
     rounds = 5
 
-    # 1. BridgedKernel
-    x_sum = torch.randn((32, 1024), device=device, dtype=torch.float32)
-
     def sum_fn(inp):
         return inp.sum(dim=-1)
-
-    compiled_sum, sum_aks, _ = _compile_capture(sum_fn, (x_sum,))
-    bk = next(
-        ak.last.kernel
-        for ak in sum_aks
-        if type(ak.last.kernel) is bridged.BridgedKernel
-    )
-
-    # 2. FusedKernel
-    x_col = torch.randn((128, 64), device=device, dtype=torch.float32)
 
     def col_fn(inp):
         return (inp * inp).sum(dim=0) + 1.0
 
-    compiled_col, col_aks, _ = _compile_capture(col_fn, (x_col,))
-    fk = next(
-        ak.last.kernel
-        for ak in col_aks
-        if isinstance(ak.last.kernel, bridged.FusedKernel)
-    )
-
-    # 3. ComposedKernel
-    x_ln = torch.randn((32, 1024), device=device, dtype=torch.float32)
-    w_ln = torch.randn((1024,), device=device, dtype=torch.float32)
-    b_ln = torch.randn((1024,), device=device, dtype=torch.float32)
-
     def ln_fn(inp, weight, bias):
         return torch.nn.functional.layer_norm(inp, (inp.shape[-1],), weight, bias, 1e-5)
 
-    compiled_ln, ln_aks, _ = _compile_capture(ln_fn, (x_ln, w_ln, b_ln))
-    ck = next(
-        ak.last.kernel
-        for ak in ln_aks
-        if isinstance(ak.last.kernel, bridged.ComposedKernel)
-    )
-
-    cases = [
-        (bk, lambda: compiled_sum(x_sum), sum_fn(x_sum), 1e-4, 1e-4),
-        (fk, lambda: compiled_col(x_col), col_fn(x_col), 1e-4, 1e-4),
+    specs = [
         (
-            ck,
-            lambda: compiled_ln(x_ln, w_ln, b_ln),
-            ln_fn(x_ln, w_ln, b_ln),
+            sum_fn,
+            (torch.randn((32, 1024), device=device, dtype=torch.float32),),
+            lambda k: type(k) is bridged.BridgedKernel,
+            1e-4,
+            1e-4,
+        ),
+        (
+            col_fn,
+            (torch.randn((128, 64), device=device, dtype=torch.float32),),
+            lambda k: isinstance(k, bridged.FusedKernel),
+            1e-4,
+            1e-4,
+        ),
+        (
+            ln_fn,
+            (
+                torch.randn((32, 1024), device=device, dtype=torch.float32),
+                torch.randn((1024,), device=device, dtype=torch.float32),
+                torch.randn((1024,), device=device, dtype=torch.float32),
+            ),
+            lambda k: isinstance(k, bridged.ComposedKernel),
             1e-4,
             1e-5,
         ),
     ]
-    for kernel, invoke, ref, rtol, atol in cases:
+
+    # Compile and stress each case immediately after its own _compile_capture so
+    # its Dynamo ExtraState stays warm (subsequent _compile_capture calls invoke
+    # torch._dynamo.reset(), which on PyTorch 2.14.1 under GIL=0 exposes an
+    # upstream unlocked std::list race in try_lookup_without_guard_eval fixed in
+    # PyTorch 2.16.0 via CodeLock; see bead psp). Only _prepared_handles is cold.
+    for fn, args, pred, rtol, atol in specs:
+        compiled, aks, ref = _compile_capture(fn, args)
+        kernel = next(ak.last.kernel for ak in aks if pred(ak.last.kernel))
         kernel._prepared_handles.clear()
         base_count = bridge.prepared_count(dev_idx)
         for _ in range(rounds):
             kernel._prepared_handles.clear()
             barrier = threading.Barrier(n_threads)
 
-            def worker(b=barrier, fn=invoke):
+            def worker(b=barrier, f=compiled, a=args):
                 stream = torch.cuda.Stream(device=device)
                 b.wait()
                 with torch.cuda.stream(stream):
-                    out = fn()
+                    out = f(*a)
                 stream.synchronize()
                 return out
 
