@@ -1,0 +1,426 @@
+//! Unit and CUDA codegen tests for the cooperative reduction emitter.
+
+use super::*;
+use crate::reduction::combiner::CombinerKind;
+
+#[test]
+fn adjacent_merge_rejects_invalid_chain_count_before_ir_construction() {
+    for count in [0, 1, 2, 3, 5] {
+        let error = build_physical(
+            &json!({}),
+            [256, 1, 1],
+            "plane_shared_load_batch",
+            1,
+            count,
+            "adjacent",
+        )
+        .err()
+        .expect("invalid adjacent chain count must fail locally");
+        assert_eq!(
+            error.to_string(),
+            "adjacent private merge requires four accumulators"
+        );
+    }
+}
+
+fn f64_reduction_descriptor(rtype: &str, with_component: bool) -> Value {
+    let mut ops = vec![
+        json!({"op": "load", "id": "x", "args": [], "buffer": 0, "dtype": "float64",
+               "semantic_dtype": "float64",
+               "index": {"op": "add", "args": [{"op": "mul", "args": [{"op": "linear"}, {"op": "scalar", "slot": 1}]}, {"op": "reduction"}]}}),
+        json!({"op": "reduction", "id": "r", "args": ["x"], "dtype": "float64",
+               "semantic_dtype": "float64", "source_dtype": "float64",
+               "accumulator_dtype": "float64", "reduction_type": rtype}),
+    ];
+    if with_component {
+        ops.push(
+            json!({"op": "reduction_component", "id": "m2", "args": ["r"],
+                        "index": 1, "dtype": "float64", "semantic_dtype": "float64"}),
+        );
+        ops.push(
+            json!({"op": "store", "args": ["m2"], "buffer": 1, "dtype": "float64",
+                        "semantic_dtype": "float64", "index": {"op": "linear"},
+                        "iteration_scope": "outer"}),
+        );
+    } else {
+        ops.push(
+            json!({"op": "store", "args": ["r"], "buffer": 1, "dtype": "float64",
+                        "semantic_dtype": "float64", "index": {"op": "linear"},
+                        "iteration_scope": "outer"}),
+        );
+    }
+    json!({
+        "schema": 3, "index_dtype": "int64", "entrypoint": "cubecl5_f64_red_test",
+        "buffers": [
+            {"access": "read", "dtype": "float64", "offset": {"op": "constant", "value": 0},
+             "size": [{"op": "scalar", "slot": 0}, {"op": "scalar", "slot": 1}],
+             "stride": [{"op": "scalar", "slot": 1}, {"op": "constant", "value": 1}]},
+            {"access": "write", "dtype": "float64", "offset": {"op": "constant", "value": 0},
+             "size": [{"op": "scalar", "slot": 0}], "stride": [{"op": "constant", "value": 1}]}
+        ],
+        "numel": {"op": "scalar", "slot": 0},
+        "outer": {"op": "scalar", "slot": 0},
+        "reduction_extent": {"op": "scalar", "slot": 1},
+        "scalars": [
+            {"dtype": "int64", "id": 0, "positive": true},
+            {"dtype": "int64", "id": 1, "positive": true}
+        ],
+        "ops": ops
+    })
+}
+
+#[test]
+fn float64_reductions_build_across_native_plans_and_reject_frozen_f32_templates() {
+    let sum = f64_reduction_descriptor("sum", false);
+    build_physical(&sum, [256, 1, 1], "shared_tree", 1, 1, "halving").unwrap();
+    build_physical(
+        &sum,
+        [256, 1, 1],
+        "shared_tree_compensated",
+        1,
+        1,
+        "halving",
+    )
+    .unwrap();
+    build_physical(&sum, [256, 1, 1], "plane_shared", 2, 1, "halving").unwrap();
+    build_physical(&sum, [32, 4, 1], "independent_planes", 1, 1, "halving").unwrap();
+    build_physical(&sum, [32, 4, 1], "coalesced_columns", 1, 1, "halving").unwrap();
+
+    // Frozen f32 templates reject float64.
+    assert!(
+        build_physical(
+            &sum,
+            [512, 1, 1],
+            "plane_shared_reference512",
+            1,
+            4,
+            "adjacent"
+        )
+        .is_err()
+    );
+    let mut small_sum = sum.clone();
+    small_sum["reduction_extent"] = json!({"op": "constant", "value": 9});
+    assert!(
+        build_physical_codegen(
+            &small_sum,
+            [32, 4, 1],
+            "independent_planes",
+            1,
+            1,
+            "halving",
+            CodegenOptions {
+                final_plane: true,
+                ..Default::default()
+            },
+        )
+        .is_err()
+    );
+
+    for rtype in ["max", "min"] {
+        let d = f64_reduction_descriptor(rtype, false);
+        build_physical(&d, [256, 1, 1], "shared_tree", 1, 1, "halving").unwrap();
+        build_physical(&d, [256, 1, 1], "plane_shared", 2, 1, "halving").unwrap();
+    }
+    let welf = f64_reduction_descriptor("welford_reduce", true);
+    build_physical(&welf, [256, 1, 1], "shared_tree", 1, 1, "halving").unwrap();
+    build_physical(&welf, [256, 1, 1], "plane_shared", 2, 1, "lanes").unwrap();
+
+    // Mixed float32 + float64 multi-reduction builds cleanly on native cooperative plans.
+    let mixed = json!({
+        "schema": 3, "index_dtype": "int64", "entrypoint": "cubecl5_mixed_f32_f64",
+        "buffers": [
+            {"access": "read", "dtype": "float32", "offset": {"op": "constant", "value": 0},
+             "size": [{"op": "scalar", "slot": 0}, {"op": "scalar", "slot": 1}],
+             "stride": [{"op": "scalar", "slot": 1}, {"op": "constant", "value": 1}]},
+            {"access": "read", "dtype": "float64", "offset": {"op": "constant", "value": 0},
+             "size": [{"op": "scalar", "slot": 0}, {"op": "scalar", "slot": 1}],
+             "stride": [{"op": "scalar", "slot": 1}, {"op": "constant", "value": 1}]},
+            {"access": "write", "dtype": "float32", "offset": {"op": "constant", "value": 0},
+             "size": [{"op": "scalar", "slot": 0}], "stride": [{"op": "constant", "value": 1}]},
+            {"access": "write", "dtype": "float64", "offset": {"op": "constant", "value": 0},
+             "size": [{"op": "scalar", "slot": 0}], "stride": [{"op": "constant", "value": 1}]}
+        ],
+        "numel": {"op": "scalar", "slot": 0},
+        "outer": {"op": "scalar", "slot": 0},
+        "reduction_extent": {"op": "scalar", "slot": 1},
+        "scalars": [
+            {"dtype": "int64", "id": 0, "positive": true},
+            {"dtype": "int64", "id": 1, "positive": true}
+        ],
+        "ops": [
+            {"op": "load", "id": "a", "args": [], "buffer": 0, "dtype": "float32",
+             "semantic_dtype": "float32",
+             "index": {"op": "add", "args": [{"op": "mul", "args": [{"op": "linear"}, {"op": "scalar", "slot": 1}]}, {"op": "reduction"}]}},
+            {"op": "load", "id": "b", "args": [], "buffer": 1, "dtype": "float64",
+             "semantic_dtype": "float64",
+             "index": {"op": "add", "args": [{"op": "mul", "args": [{"op": "linear"}, {"op": "scalar", "slot": 1}]}, {"op": "reduction"}]}},
+            {"op": "reduction", "id": "ra", "args": ["a"], "dtype": "float32",
+             "semantic_dtype": "float32", "source_dtype": "float32",
+             "accumulator_dtype": "float32", "reduction_type": "sum"},
+            {"op": "reduction", "id": "rb", "args": ["b"], "dtype": "float64",
+             "semantic_dtype": "float64", "source_dtype": "float64",
+             "accumulator_dtype": "float64", "reduction_type": "sum"},
+            {"op": "store", "args": ["ra"], "buffer": 2, "dtype": "float32",
+             "semantic_dtype": "float32", "index": {"op": "linear"}, "iteration_scope": "outer"},
+            {"op": "store", "args": ["rb"], "buffer": 3, "dtype": "float64",
+             "semantic_dtype": "float64", "index": {"op": "linear"}, "iteration_scope": "outer"}
+        ]
+    });
+    build_physical(&mixed, [256, 1, 1], "shared_tree", 1, 1, "halving").unwrap();
+    build_physical(&mixed, [256, 1, 1], "plane_shared", 1, 1, "halving").unwrap();
+}
+
+#[test]
+fn integer_bool_prod_any_xor_build_and_compile_to_cuda_and_check_shared_accounting() {
+    use cubecl_cpp::{
+        shared::{CompilationOptions, CppCompiler},
+        target::Cuda,
+    };
+    use cubecl_runtime::compiler::Compiler;
+
+    let make = |rtype: &str, ty: &str| {
+        json!({
+            "schema": 3, "index_dtype": "int64",
+            "entrypoint": format!("cubecl5_{rtype}_{ty}_test"),
+            "buffers": [
+                {"access": "read", "dtype": ty, "offset": {"op": "constant", "value": 0},
+                 "size": [{"op": "scalar", "slot": 0}, {"op": "scalar", "slot": 1}],
+                 "stride": [{"op": "scalar", "slot": 1}, {"op": "constant", "value": 1}]},
+                {"access": "write", "dtype": ty, "offset": {"op": "constant", "value": 0},
+                 "size": [{"op": "scalar", "slot": 0}], "stride": [{"op": "constant", "value": 1}]}
+            ],
+            "numel": {"op": "scalar", "slot": 0},
+            "outer": {"op": "scalar", "slot": 0},
+            "reduction_extent": {"op": "scalar", "slot": 1},
+            "scalars": [
+                {"dtype": "int64", "id": 0, "positive": true},
+                {"dtype": "int64", "id": 1, "positive": true}
+            ],
+            "ops": [
+                {"op": "load", "id": "x", "args": [], "buffer": 0, "dtype": ty,
+                 "semantic_dtype": ty,
+                 "index": {"op": "add", "args": [{"op": "mul", "args": [{"op": "linear"}, {"op": "scalar", "slot": 1}]}, {"op": "reduction"}]}},
+                {"op": "reduction", "id": "r", "args": ["x"], "dtype": ty,
+                 "semantic_dtype": ty, "source_dtype": ty,
+                 "accumulator_dtype": ty, "reduction_type": rtype},
+                {"op": "store", "args": ["r"], "buffer": 1, "dtype": ty,
+                 "semantic_dtype": ty, "index": {"op": "linear"},
+                 "iteration_scope": "outer"}
+            ]
+        })
+    };
+
+    let mut compiler = CppCompiler::<Cuda>::default();
+    let opts = CompilationOptions::default();
+
+    for (rtype, ty) in [
+        ("sum", "int8"),
+        ("sum", "int16"),
+        ("sum", "int32"),
+        ("sum", "int64"),
+        ("sum", "uint8"),
+        ("sum", "bool"),
+        ("prod", "float32"),
+        ("prod", "float64"),
+        ("prod", "int8"),
+        ("prod", "int32"),
+        ("prod", "int64"),
+        ("prod", "uint8"),
+        ("prod", "bool"),
+        ("max", "int8"),
+        ("max", "int64"),
+        ("max", "uint8"),
+        ("max", "bool"),
+        ("min", "int16"),
+        ("min", "int32"),
+        ("min", "uint8"),
+        ("min", "bool"),
+        ("any", "bool"),
+        ("xor_sum", "int8"),
+        ("xor_sum", "int32"),
+        ("xor_sum", "int64"),
+        ("xor_sum", "uint8"),
+        ("xor_sum", "bool"),
+    ] {
+        let d = make(rtype, ty);
+        for (wg, strat) in [
+            ([256, 1, 1], "shared_tree"),
+            ([256, 1, 1], "plane_shared"),
+            ([32, 4, 1], "independent_planes"),
+            ([32, 4, 1], "coalesced_columns"),
+        ] {
+            let def = build_physical(&d, wg, strat, 1, 1, "halving")
+                .unwrap_or_else(|e| panic!("build {rtype}/{ty} {strat}: {e}"));
+            let compiled = compiler
+                .compile(def, &opts)
+                .unwrap_or_else(|e| panic!("compile {rtype}/{ty} {strat}: {e}"));
+            // Signed integer sum/prod must never emit UB-prone signed add/mul
+            // directly on the signed accumulator type without unsigned wrap.
+            if matches!(rtype, "sum" | "prod") && matches!(ty, "int8" | "int16" | "int32" | "int64")
+            {
+                assert!(
+                    compiled.source.contains("uint"),
+                    "expected unsigned wrapping reinterpretation in {rtype}/{ty} {strat}:\n{}",
+                    compiled.source
+                );
+            }
+            if strat == "independent_planes" {
+                assert_eq!(compiled.shared_memory_size, 0);
+            }
+        }
+        // Float-sum-only compensated plan must reject integer/bool sum and all non-sum combiners.
+        assert!(
+            build_physical(&d, [256, 1, 1], "shared_tree_compensated", 1, 1, "halving").is_err(),
+            "shared_tree_compensated must reject {rtype}/{ty}"
+        );
+    }
+
+    // Verify shared-memory byte accounting against launcher.c's 56 B/unit guard.
+    let mut worst_case = SharedArities::default();
+    worst_case.record(Combiner {
+        kind: CombinerKind::WelfordReduce,
+        acc: AccType::F64,
+    });
+    worst_case.record(Combiner {
+        kind: CombinerKind::WelfordReduce,
+        acc: AccType::F32,
+    });
+    worst_case.record(Combiner {
+        kind: CombinerKind::Sum,
+        acc: AccType::I64,
+    });
+    worst_case.record(Combiner {
+        kind: CombinerKind::Sum,
+        acc: AccType::I32,
+    });
+    // 3*8 (f64) + 3*4 (f32) + 1*8 (i64) + 1*4 (i32) = 48 B/unit (plus 1 more i64 slot for
+    // argmax(i64) in Checkpoint 3 -> 56 B/unit <= launcher.c 56 * units, 28672 <= 49152).
+    assert_eq!(worst_case.total_bytes(1), 48);
+    assert_eq!(worst_case.total_bytes(512), 48 * 512);
+    assert!(worst_case.total_bytes(512) + 8 * 512 <= 56 * 512);
+    assert!(worst_case.total_bytes(512) + 8 * 512 <= 49152);
+}
+
+#[test]
+fn arg_reductions_compile_to_cuda_and_verify_worst_case_56b_shared_accounting() {
+    use cubecl_cpp::{
+        shared::{CompilationOptions, CppCompiler},
+        target::Cuda,
+    };
+    use cubecl_runtime::compiler::Compiler;
+
+    let mut compiler = CppCompiler::<Cuda>::default();
+    let opts = CompilationOptions::default();
+
+    for (rtype, val_ty) in [
+        ("argmax", "float32"),
+        ("argmin", "float64"),
+        ("argmax", "int8"),
+        ("argmin", "int64"),
+        ("argmax", "uint8"),
+        ("argmin", "bool"),
+        ("argmax_value", "float32"),
+        ("argmin_value", "int32"),
+        ("argmax_with_value", "float32"),
+        ("argmin_with_value", "int64"),
+    ] {
+        let is_with_val = matches!(rtype, "argmax_with_value" | "argmin_with_value");
+        let out_ty = if matches!(rtype, "argmax" | "argmin") {
+            "int64"
+        } else {
+            val_ty
+        };
+        let mut buffers = vec![
+            json!({"access": "read", "dtype": val_ty, "offset": {"op": "constant", "value": 0},
+                   "size": [{"op": "scalar", "slot": 0}, {"op": "scalar", "slot": 1}],
+                   "stride": [{"op": "scalar", "slot": 1}, {"op": "constant", "value": 1}]}),
+            json!({"access": "write", "dtype": out_ty, "offset": {"op": "constant", "value": 0},
+                   "size": [{"op": "scalar", "slot": 0}], "stride": [{"op": "constant", "value": 1}]}),
+        ];
+        let mut ops = vec![
+            json!({"op": "load", "id": "x", "args": [], "buffer": 0, "dtype": val_ty,
+                   "semantic_dtype": val_ty,
+                   "index": {"op": "add", "args": [{"op": "mul", "args": [{"op": "linear"}, {"op": "scalar", "slot": 1}]}, {"op": "reduction"}]}}),
+            json!({"op": "reduction", "id": "r", "args": ["x"], "dtype": out_ty,
+                   "semantic_dtype": out_ty, "source_dtype": val_ty,
+                   "accumulator_dtype": val_ty, "reduction_type": rtype}),
+        ];
+        if is_with_val {
+            buffers.push(json!({"access": "write", "dtype": "int64", "offset": {"op": "constant", "value": 0},
+                   "size": [{"op": "scalar", "slot": 0}], "stride": [{"op": "constant", "value": 1}]}));
+            ops.push(
+                json!({"op": "reduction_component", "id": "v", "args": ["r"], "index": 0,
+                   "dtype": val_ty, "semantic_dtype": val_ty}),
+            );
+            ops.push(
+                json!({"op": "reduction_component", "id": "idx", "args": ["r"], "index": 1,
+                   "dtype": "int64", "semantic_dtype": "int64"}),
+            );
+            ops.push(json!({"op": "store", "args": ["v"], "buffer": 1, "dtype": val_ty,
+                   "semantic_dtype": val_ty, "index": {"op": "linear"}, "iteration_scope": "outer"}));
+            ops.push(json!({"op": "store", "args": ["idx"], "buffer": 2, "dtype": "int64",
+                   "semantic_dtype": "int64", "index": {"op": "linear"}, "iteration_scope": "outer"}));
+        } else {
+            ops.push(json!({"op": "store", "args": ["r"], "buffer": 1, "dtype": out_ty,
+                   "semantic_dtype": out_ty, "index": {"op": "linear"}, "iteration_scope": "outer"}));
+        }
+        let d = json!({
+            "schema": 3, "index_dtype": "int64",
+            "entrypoint": format!("cubecl5_{rtype}_{val_ty}_test"),
+            "buffers": buffers,
+            "numel": {"op": "scalar", "slot": 0},
+            "outer": {"op": "scalar", "slot": 0},
+            "reduction_extent": {"op": "scalar", "slot": 1},
+            "scalars": [
+                {"dtype": "int64", "id": 0, "positive": true},
+                {"dtype": "int64", "id": 1, "positive": true}
+            ],
+            "ops": ops
+        });
+        for (wg, strat, vw) in [
+            ([256, 1, 1], "shared_tree", 1),
+            ([256, 1, 1], "plane_shared", 1),
+            ([32, 4, 1], "independent_planes", 1),
+            ([32, 4, 1], "coalesced_columns", 1),
+        ] {
+            let def = build_physical(&d, wg, strat, vw, 1, "halving")
+                .unwrap_or_else(|e| panic!("build {rtype}/{val_ty} {strat}: {e}"));
+            let compiled = compiler
+                .compile(def, &opts)
+                .unwrap_or_else(|e| panic!("compile {rtype}/{val_ty} {strat}: {e}"));
+            if strat == "independent_planes" {
+                assert_eq!(compiled.shared_memory_size, 0);
+            }
+        }
+        if val_ty == "float32" {
+            let def = build_physical(&d, [256, 1, 1], "plane_shared", 4, 1, "halving")
+                .unwrap_or_else(|e| panic!("vec4 {rtype}/{val_ty}: {e}"));
+            compiler.compile(def, &opts).unwrap();
+        }
+        assert!(
+            build_physical(&d, [256, 1, 1], "shared_tree_compensated", 1, 1, "halving").is_err()
+        );
+    }
+
+    // Exact worst-case 4-reduction shared-memory accounting against launcher.c (56 B/unit <= 49152 B).
+    let mut worst = SharedArities::default();
+    worst.record(Combiner {
+        kind: CombinerKind::WelfordReduce,
+        acc: AccType::F64,
+    });
+    worst.record(Combiner {
+        kind: CombinerKind::ArgMaxWithValue,
+        acc: AccType::I64,
+    });
+    worst.record(Combiner {
+        kind: CombinerKind::WelfordReduce,
+        acc: AccType::F32,
+    });
+    worst.record(Combiner {
+        kind: CombinerKind::Sum,
+        acc: AccType::I32,
+    });
+    assert_eq!(worst.total_bytes(1), 56);
+    assert_eq!(worst.total_bytes(512), 56 * 512);
+    assert!(worst.total_bytes(512) <= 49152);
+}

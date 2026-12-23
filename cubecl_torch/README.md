@@ -11,11 +11,11 @@ Dependencies point downwards only; `testing/test_layers.py` enforces it.
 
 | Layer | Contents |
 | --- | --- |
-| `runtime/` | `KernelArtifact` contract, contract-driven validation, launch on the current stream, integrity-checked artifact cache, provenance check, opt-in tracing, GIL/Triton guard, and the in-process CubeCL/CubeK runtime bridge (`bridge.py`) |
+| `runtime/` | `KernelArtifact` contract, contract-driven validation, launch on the current stream, integrity-checked artifact cache, provenance check, opt-in tracing, GIL/Triton guard, and the in-process CubeCL/CubeK runtime bridge (`bridge/`) |
 | `compiler/` | descriptor validation, schema-5 packets, indexing model, physical plans, Rust/NVRTC adapter, descriptor-to-contract binding, the sources' recorded state (`source.py`) |
 | `inductor/` | `install()` (pinned overlay) and `compile_backend` (`backend`); admission at backend selection, pre-fusion and fusion with the shared op table (`admission`); the Inductor kernel, ops handler and scheduling (`codegen`); generic CubeK candidate integration (`bridged.py`, `operand_layout.py`); candidate legality, reduction policy, legacy plans, first-use tuning |
 | `ops/` | `torch.library` registration over artifacts; proof op `cubecl_torch::sin_plus_one` |
-| `native/` | Rust descriptor compiler (`cubecl-stage0`), CUDA driver launcher, and in-process runtime bridge (`native/bridge/`, driving tile-stack `cubek-reduce` via generic `ReduceCandidate` + `fusion.rs` and `ComposeCandidate` + `composed.rs`); built from `sources/cubecl` and `sources/cubek` |
+| `native/` | Rust descriptor compiler (`cubecl-stage0`), CUDA driver launcher, and in-process runtime bridge (`native/bridge/`, driving tile-stack `cubek-reduce` via generic `ReduceCandidate` + `fusion.rs` and `ComposeCandidate` + `composed/`); built from `sources/cubecl` and `sources/cubek` |
 | `testing/` | tests, corpus runner (`equivalence.py`), structural manifest, gate contract inventory, and tile-stack qualification harnesses (`stage3_qualify.py`, `composed_qualify.py`) |
 
 The descriptor compiler in `native/src/`. The JSON `schema` numbers (1–5) are data-format
@@ -25,10 +25,10 @@ versions; `main.rs` dispatches on them.
 | --- | --- |
 | `main.rs` | CLI: reads a descriptor, builds the kernel, writes `kernel.cu`/IR/manifest; offline codegen probe routes |
 | `plan.rs` | schema 5: physical-plan validation (Rust legality layer) and dispatch to the builders below |
-| `semantic.rs` | the semantic op layer every schema shares: index expressions, op validation, scalar replay into IR |
+| `semantic/` | the semantic op layer every schema shares: index expressions, op validation (`validate.rs`), scalar replay into IR (`emit.rs`) |
 | `ir.rs` | IR helpers: storage dtypes, constants, guarded branches, indexed and vector pointers |
 | `pointwise/` | `physical` (schema-5 scalar/vector plans), `column` (bounded column plan), `scalar` (frozen scalar256, schemas 2 and 4), `minimal` (schema 1) |
-| `reduction/` | `combiner` (`sum`, `prod`, `max`/`min`, `any`, `xor_sum`, Welford, and 6 `arg*` variants across floats, integers, and `bool`), `analysis` (schema-3 validation, dependency closures), `emit` (the cooperative emitter for every strategy, `CodegenOptions` probes), `vector` (vector loads, unit-stride proof) |
+| `reduction/` | `combiner` (`sum`, `prod`, `max`/`min`, `any`, `xor_sum`, Welford, and 6 `arg*` variants across floats, integers, and `bool`), `analysis` (schema-3 validation, dependency closures), `emit/` (the cooperative emitter for every strategy: `mod.rs`, `chains.rs`, `combine.rs`, `CodegenOptions` probes), `vector` (vector loads, unit-stride proof) |
 | `effects.rs` | schema 4: Philox RNG, checked indirect addressing, atomics |
 | `require.rs` | the device-trap precondition op used by indirect addressing |
 | `lib.rs` | C ABI metadata serialization used by the launcher |

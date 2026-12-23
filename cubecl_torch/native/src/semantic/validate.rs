@@ -1,0 +1,471 @@
+//! Descriptor validation: buffer contracts, index expressions, and typed op rules.
+
+use super::{Error, MAX_BUFFERS, MAX_RANK};
+use crate::ir::{elem, fp8_format, integer, validate_constant};
+use cubecl_core::ir::{Scope, pliron::value::Value as IrValue, types::Fp8Format};
+use serde_json::Value;
+use std::collections::HashMap;
+
+/// The buffer contract: read buffers, then one or more write buffers. A read
+/// buffer is only loaded; each write buffer is written by a store or atomic and
+/// never loaded. A pointwise kernel may store an output several times (each unit
+/// runs them in program order at its own element, as a fill then a predicated
+/// store); a reduction kernel stores each output exactly once, since a per-row
+/// and a per-element store to one buffer would race.
+pub(crate) fn check_buffers(
+    buffers: &[Value],
+    ops: &[Value],
+    reduction: bool,
+) -> Result<(), Error> {
+    if !(1..=MAX_BUFFERS).contains(&buffers.len()) {
+        return Err(format!(
+            "{} buffers declared, outside 1..={MAX_BUFFERS}",
+            buffers.len()
+        )
+        .into());
+    }
+    let first_write = buffers
+        .iter()
+        .position(|b| b["access"] == "write")
+        .ok_or("descriptor declares no output buffer")?;
+    for (i, b) in buffers.iter().enumerate() {
+        let expected = if i < first_write { "read" } else { "write" };
+        if b["access"] != expected {
+            return Err(format!(
+                "buffer {i} has access {}, expected {expected}: inputs precede outputs",
+                b["access"].as_str().unwrap_or("missing")
+            )
+            .into());
+        }
+    }
+    fn writes(ops: &[Value], buffers: &[Value], count: &mut [usize]) -> Result<(), Error> {
+        for op in ops {
+            let name = op["op"].as_str().unwrap_or("");
+            if matches!(name, "load" | "store" | "atomic_add") {
+                let i = op["buffer"]
+                    .as_u64()
+                    .ok_or("memory operation without buffer")? as usize;
+                let b = buffers.get(i).ok_or_else(|| {
+                    format!(
+                        "{name} of buffer {i} outside the {} declared",
+                        buffers.len()
+                    )
+                })?;
+                if name == "load" {
+                    if b["access"] != "read" {
+                        return Err(format!("load from output buffer {i}").into());
+                    }
+                } else if b["access"] != "write" {
+                    return Err(format!("{name} into input buffer {i}").into());
+                } else {
+                    count[i] += 1;
+                }
+            }
+            if let Some(body) = op["body"].as_array() {
+                writes(body, buffers, count)?;
+            }
+        }
+        Ok(())
+    }
+    let mut count = vec![0; buffers.len()];
+    writes(ops, buffers, &mut count)?;
+    for (i, &n) in count.iter().enumerate().skip(first_write) {
+        match n {
+            0 => return Err(format!("output buffer {i} is never written").into()),
+            n if n > 1 && reduction => {
+                return Err(format!("output buffer {i} is written by {n} stores").into());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+pub(crate) fn dtype(v: &Value) -> Result<&str, Error> {
+    v["dtype"].as_str().ok_or_else(|| "dtype missing".into())
+}
+// Symbol positivity is a descriptor ABI contract, checked again on runtime arguments.
+fn positive_index(v: &Value, scalars: &[Value]) -> bool {
+    match v["op"].as_str() {
+        Some("constant") => v["value"].as_i64().is_some_and(|x| x > 0),
+        Some("scalar") => v["slot"]
+            .as_u64()
+            .and_then(|slot| scalars.get(slot as usize))
+            .is_some_and(|s| s["positive"] == true),
+        Some("add" | "mul") => v["args"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty() && a.iter().all(|x| positive_index(x, scalars))),
+        _ => false,
+    }
+}
+pub(crate) fn check_index(v: &Value, scalars: &[Value], linear: bool) -> Result<(), Error> {
+    match v["op"].as_str().ok_or("index op missing")? {
+        "linear" if linear => {}
+        "constant" => {
+            v["value"].as_i64().ok_or("index constant missing")?;
+        }
+        "scalar" => {
+            let slot = v["slot"].as_u64().ok_or("scalar slot missing")? as usize;
+            if slot >= scalars.len() {
+                return Err("invalid scalar slot".into());
+            }
+            if scalars[slot]["dtype"] != "int64" {
+                return Err("index expression references a float scalar value".into());
+            }
+        }
+        "add" | "mul" | "floor_div" | "mod" => {
+            let a = v["args"].as_array().ok_or("index args")?;
+            let op = v["op"].as_str().unwrap();
+            if a.len() < 2 || ((op == "mod" || op == "floor_div") && a.len() != 2) {
+                return Err("index arity".into());
+            }
+            if (op == "mod" || op == "floor_div") && !positive_index(&a[1], scalars) {
+                return Err("index divisor requires positive constant/scalar domain".into());
+            }
+            for x in a {
+                check_index(x, scalars, linear)?;
+            }
+        }
+        _ => return Err("unsupported index expression".into()),
+    };
+    Ok(())
+}
+/// A value dtype's size in bytes.
+fn size(ty: &str) -> Result<u32, Error> {
+    Ok(match (ty, integer(ty)) {
+        ("float64", _) => 8,
+        ("float32", _) => 4,
+        ("float16" | "bfloat16", _) => 2,
+        ("float8_e4m3fn" | "float8_e5m2", _) => 1,
+        (_, Some((_, width))) => width / 8,
+        _ => return Err(format!("no size for {ty}").into()),
+    })
+}
+const FLOAT: &[&str] = &["float32", "float64"];
+// Numbers exclude bool; INT also excludes floats; ANY is every value dtype.
+const INT: &[&str] = &["int8", "int16", "int32", "int64", "uint8"];
+const NUMBER: &[&str] = &[
+    "float32", "float64", "int8", "int16", "int32", "int64", "uint8",
+];
+const ANY: &[&str] = &[
+    "float32", "float64", "bool", "int8", "int16", "int32", "int64", "uint8",
+];
+// Integers with bool: the bitwise ops.
+const INTEGER: &[&str] = &["bool", "int8", "int16", "int32", "int64", "uint8"];
+/// Value-op typing: (op, arity, operand dtypes, result dtype; None is the
+/// operands' dtype). Operands share one dtype. Mirrors Python's
+/// `admission.OP_RULES`, whose float16/bfloat16 compute here as float32.
+const VALUE_OPS: &[(&str, usize, &[&str], Option<&str>)] = &[
+    ("sin", 1, FLOAT, None),
+    ("cos", 1, FLOAT, None),
+    ("tan", 1, FLOAT, None),
+    ("tanh", 1, FLOAT, None),
+    ("sinh", 1, FLOAT, None),
+    ("cosh", 1, FLOAT, None),
+    ("asin", 1, FLOAT, None),
+    ("acos", 1, FLOAT, None),
+    ("atan", 1, FLOAT, None),
+    ("atan2", 2, FLOAT, None),
+    ("asinh", 1, FLOAT, None),
+    ("acosh", 1, FLOAT, None),
+    ("atanh", 1, FLOAT, None),
+    ("neg", 1, NUMBER, None),
+    ("abs", 1, NUMBER, None),
+    ("exp", 1, FLOAT, None),
+    ("exp2", 1, FLOAT, None),
+    ("expm1", 1, FLOAT, None),
+    ("log", 1, FLOAT, None),
+    ("log2", 1, FLOAT, None),
+    ("log10", 1, FLOAT, None),
+    ("log1p", 1, FLOAT, None),
+    ("erf", 1, FLOAT, None),
+    ("erfc", 1, FLOAT, None),
+    ("erfinv", 1, FLOAT, None),
+    ("lgamma", 1, FLOAT, None),
+    ("pow", 2, FLOAT, None),
+    ("hypot", 2, FLOAT, None),
+    ("sqrt", 1, FLOAT, None),
+    ("rsqrt", 1, FLOAT, None),
+    ("reciprocal", 1, FLOAT, None),
+    ("add", 2, NUMBER, None),
+    ("sub", 2, NUMBER, None),
+    ("mul", 2, NUMBER, None),
+    ("truediv", 2, FLOAT, None),
+    // Explicit rounding: one rounding, a product never contracted, IEEE division.
+    ("fma", 3, FLOAT, None),
+    ("mul_rn", 2, FLOAT, None),
+    ("div_rn", 2, FLOAT, None),
+    ("maximum", 2, ANY, None),
+    ("minimum", 2, ANY, None),
+    ("bitwise_and", 2, INTEGER, None),
+    ("bitwise_or", 2, INTEGER, None),
+    ("bitwise_xor", 2, INTEGER, None),
+    ("bitwise_not", 1, INTEGER, None),
+    ("truncdiv", 2, INT, None),
+    ("floordiv", 2, INT, None),
+    // C remainder: truncating, exact for floats (CUDA fmod), as eager.
+    ("mod", 2, NUMBER, None),
+    ("fmod", 2, FLOAT, None),
+    ("bitwise_left_shift", 2, INT, None),
+    ("bitwise_right_shift", 2, INT, None),
+    ("isnan", 1, FLOAT, Some("bool")),
+    ("isinf", 1, FLOAT, Some("bool")),
+    // Integral values: half to even for round, as eager and Triton's nearbyint.
+    ("floor", 1, FLOAT, None),
+    ("ceil", 1, FLOAT, None),
+    ("trunc", 1, FLOAT, None),
+    ("round", 1, FLOAT, None),
+    ("eq", 2, ANY, Some("bool")),
+    ("ne", 2, ANY, Some("bool")),
+    ("lt", 2, ANY, Some("bool")),
+    ("le", 2, ANY, Some("bool")),
+    ("gt", 2, ANY, Some("bool")),
+    ("ge", 2, ANY, Some("bool")),
+];
+pub(crate) fn validate_ops_no_fp8(
+    ops: &[Value],
+    buffers: &[Value],
+    scalars: &[Value],
+    values: &mut HashMap<String, String>,
+    depth: usize,
+) -> Result<(), Error> {
+    validate_ops(ops, buffers, scalars, values, depth, false)
+}
+
+pub(crate) fn validate_ops(
+    ops: &[Value],
+    buffers: &[Value],
+    scalars: &[Value],
+    values: &mut HashMap<String, String>,
+    depth: usize,
+    allow_fp8: bool,
+) -> Result<(), Error> {
+    if depth > 8 || ops.len() > 4096 {
+        return Err("descriptor region limit".into());
+    }
+    for op in ops {
+        let ty = dtype(op)?;
+        let value = |t: &str| {
+            matches!(t, "float32" | "float64" | "float16" | "bfloat16")
+                || (allow_fp8 && fp8_format(t).is_some())
+                || integer(t).is_some()
+        };
+        let sem_ty = op["semantic_dtype"]
+            .as_str()
+            .ok_or("semantic dtype missing")?;
+        if !value(ty) || !value(sem_ty) {
+            return Err("unsupported Stage2 value dtype".into());
+        }
+        if (fp8_format(ty).is_some() || fp8_format(sem_ty).is_some()) && ty != sem_ty {
+            return Err("FP8 operations require dtype == semantic_dtype".into());
+        }
+        elem(ty)?;
+        elem(sem_ty)?;
+        let args = op["args"].as_array().ok_or("operand list")?;
+        let types: Vec<_> = args
+            .iter()
+            .map(|a| {
+                a.as_str()
+                    .and_then(|n| values.get(n))
+                    .map(String::as_str)
+                    .ok_or("unknown SSA operand")
+            })
+            .collect::<Result<_, _>>()?;
+        let name = op["op"].as_str().ok_or("op missing")?;
+        let rule = VALUE_OPS.iter().find(|(n, ..)| *n == name);
+        let arity = match (name, rule) {
+            (_, Some((_, arity, ..))) => *arity,
+            ("load" | "constant" | "index" | "scalar_value", _) => 0,
+            ("store" | "cast" | "bitcast" | "masked", _) => 1,
+            ("ldexp", _) => 2,
+            ("where", _) => 3,
+            _ => return Err(format!("unsupported semantic op {name}").into()),
+        };
+        if types.len() != arity {
+            return Err("operation arity".into());
+        }
+        match name {
+            "load" | "store" => {
+                let index = op["buffer"].as_u64().ok_or("buffer missing")? as usize;
+                let b = buffers.get(index).ok_or("buffer out of range")?;
+                if b["dtype"] != ty || b["access"] != if name == "load" { "read" } else { "write" }
+                {
+                    return Err("buffer access/type mismatch".into());
+                }
+                check_index(&op["index"], scalars, true)?;
+                if name == "store" && types[0] != ty {
+                    return Err("store conversion missing".into());
+                }
+            }
+            "constant" => {
+                validate_constant(&op["value"], ty)?;
+            }
+            "index" => {
+                if ty != "int64" {
+                    return Err("index dtype".into());
+                }
+                check_index(&op["index"], scalars, true)?;
+            }
+            "masked" => {
+                if types[0] != "bool" {
+                    return Err("masked predicate".into());
+                }
+                let mut inner = values.clone();
+                validate_ops(
+                    op["body"].as_array().ok_or("region missing")?,
+                    buffers,
+                    scalars,
+                    &mut inner,
+                    depth + 1,
+                    allow_fp8,
+                )?;
+                if inner
+                    .get(op["result"].as_str().ok_or("region result")?)
+                    .map(String::as_str)
+                    != Some(ty)
+                {
+                    return Err("region result type".into());
+                }
+                validate_constant(&op["other"], ty).map_err(|e| format!("masked fill: {e}"))?;
+            }
+            "where" => {
+                if types[0] != "bool" || types[1] != ty || types[2] != ty {
+                    return Err("select operand type".into());
+                }
+            }
+            "scalar_value" => {
+                let slot = op["slot"].as_u64().ok_or("scalar value slot")? as usize;
+                if scalars.get(slot).map(|s| &s["dtype"]) != Some(&Value::from("float64"))
+                    || ty != "float64"
+                {
+                    return Err("scalar value requires a float64 scalar slot".into());
+                }
+            }
+            "bitcast" => {
+                // Never to or from bool: a reinterpreted byte need not be 0 or 1.
+                if types[0] == "bool" || ty == "bool" || size(types[0])? != size(ty)? {
+                    return Err("bitcast requires equal sizes".into());
+                }
+            }
+            "cast" => {
+                if (types[0] == "float64" && fp8_format(ty).is_some())
+                    || (fp8_format(types[0]).is_some() && ty == "float64")
+                {
+                    return Err("float64 <-> fp8 cast is unsupported".into());
+                }
+                if let Some(dst_fp8) = fp8_format(ty) {
+                    if types[0] == ty {
+                        return Err(
+                            "same-format fp8 cast is forbidden; use identity or copy".into()
+                        );
+                    }
+                    let valid_policy = matches!(
+                        (dst_fp8, op.get("overflow").and_then(Value::as_str)),
+                        (Fp8Format::E4M3, Some("saturate_finite"))
+                            | (Fp8Format::E5M2, Some("saturate_finite" | "overflow_to_inf"))
+                    );
+                    if !valid_policy {
+                        return Err(format!(
+                            "cast to {ty} requires valid explicit overflow policy"
+                        )
+                        .into());
+                    }
+                } else if op.get("overflow").is_some() {
+                    return Err("cast overflow policy is only valid for fp8 target dtypes".into());
+                }
+            }
+            "ldexp" => {
+                if !FLOAT.contains(&types[0]) || types[1] != "int32" || ty != types[0] {
+                    return Err("ldexp requires float operand and int32 exponent".into());
+                }
+            }
+            _ => {
+                let (_, _, operands, result) = rule.ok_or("value op without a typing rule")?;
+                if !operands.contains(&types[0])
+                    || types.iter().any(|t| *t != types[0])
+                    || ty != result.unwrap_or(types[0])
+                {
+                    return Err(format!(
+                        "{name} over {} requires explicit {} compute conversion",
+                        types[0],
+                        operands.join("/")
+                    )
+                    .into());
+                }
+            }
+        }
+        if name != "store" {
+            let id = op["id"].as_str().ok_or("SSA result missing")?;
+            if values.insert(id.into(), ty.into()).is_some() {
+                return Err("duplicate SSA result".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) type Validator =
+    fn(&[Value], &[Value], &[Value], &mut HashMap<String, String>, usize) -> Result<(), Error>;
+pub(crate) type Emitter = fn(
+    &Scope,
+    &[Value],
+    &[IrValue],
+    IrValue,
+    &[IrValue],
+    &mut HashMap<String, IrValue>,
+) -> Result<(), Error>;
+pub(crate) fn validate_description(
+    d: &Value,
+    schema: u64,
+    validate: Validator,
+) -> Result<(), Error> {
+    if d["schema"] != schema || d["index_dtype"] != "int64" {
+        return Err("unsupported semantic schema".into());
+    }
+    let buffers = d["buffers"].as_array().ok_or("buffers missing")?;
+    check_buffers(buffers, d["ops"].as_array().ok_or("ops missing")?, false)?;
+    let scalar_defs = d["scalars"].as_array().ok_or("scalars missing")?;
+    let ns = scalar_defs.len();
+    if ns > 32 {
+        return Err("scalar limit".into());
+    }
+    for (i, scalar) in d["scalars"].as_array().unwrap().iter().enumerate() {
+        if !(scalar["dtype"] == "int64"
+            || scalar["dtype"] == "float64" && scalar["positive"] != true)
+            || scalar["id"] != i
+            || (scalar.get("positive").is_some() && !scalar["positive"].is_boolean())
+        {
+            return Err("scalar schema".into());
+        }
+    }
+    check_index(&d["numel"], scalar_defs, false)?;
+    for b in buffers {
+        if !(matches!(dtype(b)?, "float32" | "float16" | "bfloat16" | "bool")
+            || schema == 4
+                && matches!(
+                    dtype(b)?,
+                    "float64"
+                        | "int8"
+                        | "int16"
+                        | "int32"
+                        | "int64"
+                        | "uint8"
+                        | "float8_e4m3fn"
+                        | "float8_e5m2"
+                ))
+        {
+            return Err("storage dtype".into());
+        }
+        let sizes = b["size"].as_array().ok_or("sizes")?;
+        let strides = b["stride"].as_array().ok_or("strides")?;
+        if sizes.len() > MAX_RANK || sizes.len() != strides.len() {
+            return Err("layout rank".into());
+        }
+        for x in sizes.iter().chain(strides) {
+            check_index(x, scalar_defs, false)?;
+        }
+        check_index(&b["offset"], scalar_defs, false)?;
+    }
+    let ops = d["ops"].as_array().ok_or("ops missing")?;
+    validate(ops, buffers, scalar_defs, &mut HashMap::new(), 0)?;
+    Ok(())
+}

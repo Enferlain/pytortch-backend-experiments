@@ -1,0 +1,503 @@
+//! Unit tests for semantic op validation across integers, floats, FP8, and float64.
+
+use super::*;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+
+fn check(ops: Value) -> Result<(), Error> {
+    validate_ops(
+        ops.as_array().unwrap(),
+        &[],
+        &[],
+        &mut HashMap::new(),
+        0,
+        true,
+    )
+}
+
+fn check_no_fp8(ops: Value) -> Result<(), Error> {
+    validate_ops(
+        ops.as_array().unwrap(),
+        &[],
+        &[],
+        &mut HashMap::new(),
+        0,
+        false,
+    )
+}
+
+fn constant_op(id: &str, ty: &str, value: Value) -> Value {
+    json!({"id": id, "op": "constant", "args": [], "dtype": ty, "semantic_dtype": ty, "value": value})
+}
+
+fn buffer_contract(access: &[&str], ops: Value) -> Result<(), Error> {
+    let buffers: Vec<Value> = access.iter().map(|a| json!({"access": a})).collect();
+    check_buffers(&buffers, ops.as_array().unwrap(), true)
+}
+
+#[test]
+fn buffer_contract_admits_several_outputs_and_names_each_violation() {
+    let load = |b: u64| json!({"op": "load", "buffer": b});
+    let store = |b: u64| json!({"op": "store", "buffer": b});
+    buffer_contract(&["read", "write"], json!([load(0), store(1)])).unwrap();
+    buffer_contract(
+        &["read", "read", "write", "write", "write"],
+        json!([load(0), load(1), store(2), store(3), store(4)]),
+    )
+    .unwrap();
+    // A store inside a masked body counts as that buffer's one store.
+    buffer_contract(
+        &["read", "write"],
+        json!([load(0), {"op": "masked", "body": [store(1)]}]),
+    )
+    .unwrap();
+    // A pointwise kernel may fill an output, then store to it again under a mask.
+    let buffers = [json!({"access": "read"}), json!({"access": "write"})];
+    let fill_then_predicated = json!([load(0), store(1), {"op": "masked", "body": [store(1)]}]);
+    check_buffers(&buffers, fill_then_predicated.as_array().unwrap(), false).unwrap();
+    let error = |access: &[&str], ops| buffer_contract(access, ops).unwrap_err().to_string();
+    assert_eq!(
+        error(&["read", "write"], json!([load(0), store(0)])),
+        "store into input buffer 0"
+    );
+    assert_eq!(
+        error(&["read", "write"], json!([load(1), store(1)])),
+        "load from output buffer 1"
+    );
+    assert_eq!(
+        error(&["read", "write", "write"], json!([load(0), store(1)])),
+        "output buffer 2 is never written"
+    );
+    assert_eq!(
+        error(&["read", "write"], json!([load(0), store(1), store(1)])),
+        "output buffer 1 is written by 2 stores"
+    );
+    assert_eq!(
+        error(&["write", "read"], json!([store(0), load(1)])),
+        "buffer 1 has access read, expected write: inputs precede outputs"
+    );
+    assert_eq!(
+        error(&["read"], json!([load(0)])),
+        "descriptor declares no output buffer"
+    );
+    let mut access = vec!["read"; MAX_BUFFERS];
+    access.push("write");
+    assert_eq!(
+        error(&access, json!([])),
+        format!("17 buffers declared, outside 1..={MAX_BUFFERS}")
+    );
+}
+
+#[test]
+fn bitcast_requires_equal_sizes() {
+    let bitcast = |ty: &str| {
+        json!([
+            constant_op("c", "int32", json!(7)),
+            {"id": "b", "op": "bitcast", "args": ["c"], "dtype": ty, "semantic_dtype": ty},
+        ])
+    };
+    check(bitcast("float32")).unwrap();
+    assert!(
+        check(json!([
+            constant_op("c", "uint8", json!(2)),
+            {"id": "b", "op": "bitcast", "args": ["c"], "dtype": "bool", "semantic_dtype": "bool"},
+        ]))
+        .is_err()
+    );
+    let error = check(bitcast("int16")).unwrap_err().to_string();
+    assert_eq!(error, "bitcast requires equal sizes");
+}
+
+#[test]
+fn integer_ops_require_one_operand_dtype() {
+    let add = |a: &str, b: &str, op: &str| {
+        json!([
+            constant_op("a", a, json!(1)),
+            constant_op("b", b, json!(2)),
+            {"id": "c", "op": op, "args": ["a", "b"], "dtype": a, "semantic_dtype": a},
+        ])
+    };
+    check(add("int8", "int8", "add")).unwrap();
+    check(add("uint8", "uint8", "bitwise_right_shift")).unwrap();
+    assert!(check(add("int8", "int16", "add")).is_err());
+    assert!(check(add("float32", "float32", "floordiv")).is_err());
+    let bools = json!([
+        constant_op("a", "bool", json!(true)),
+        {"id": "c", "op": "add", "args": ["a", "a"], "dtype": "bool", "semantic_dtype": "bool"},
+    ]);
+    assert!(check(bools).is_err());
+}
+
+#[test]
+fn abs_takes_numbers_but_not_bool() {
+    let abs = |ty: &str, value: Value| {
+        json!([
+            constant_op("a", ty, value),
+            {"id": "b", "op": "abs", "args": ["a"], "dtype": ty, "semantic_dtype": ty},
+        ])
+    };
+    for ty in ["float32", "int8", "int16", "int32", "int64", "uint8"] {
+        check(abs(ty, json!(1))).unwrap();
+    }
+    let error = check(abs("bool", json!(true))).unwrap_err().to_string();
+    assert!(error.starts_with("abs over bool requires"), "{error}");
+}
+
+#[test]
+fn explicit_rounding_ops_take_floats_only() {
+    let float = |v: f64| constant_op("x", "float32", json!(v));
+    check(json!([
+        float(1.5),
+        {"id": "f", "op": "fma", "args": ["x", "x", "x"], "dtype": "float32", "semantic_dtype": "float32"},
+        {"id": "m", "op": "mul_rn", "args": ["x", "x"], "dtype": "float32", "semantic_dtype": "float32"},
+        {"id": "d", "op": "div_rn", "args": ["x", "x"], "dtype": "float32", "semantic_dtype": "float32"},
+    ]))
+    .unwrap();
+    let int_fma = json!([
+        constant_op("a", "int32", json!(2)),
+        {"id": "f", "op": "fma", "args": ["a", "a", "a"], "dtype": "int32", "semantic_dtype": "int32"},
+    ]);
+    let error = check(int_fma).unwrap_err().to_string();
+    assert!(error.contains("fma") && error.contains("int32"), "{error}");
+    let two = json!([
+        float(1.5),
+        {"id": "f", "op": "fma", "args": ["x", "x"], "dtype": "float32", "semantic_dtype": "float32"},
+    ]);
+    assert_eq!(check(two).unwrap_err().to_string(), "operation arity");
+}
+
+#[test]
+fn float_remainders_take_floats_and_mod_takes_integers_too() {
+    let rem = |op: &str, ty: &str, value: Value| {
+        json!([
+            constant_op("a", ty, value),
+            {"id": "r", "op": op, "args": ["a", "a"], "dtype": ty, "semantic_dtype": ty},
+        ])
+    };
+    check(rem("fmod", "float32", json!(1.5))).unwrap();
+    check(rem("mod", "float32", json!(1.5))).unwrap();
+    check(rem("mod", "int32", json!(3))).unwrap();
+    let error = check(rem("fmod", "int32", json!(3)))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("fmod") && error.contains("int32"), "{error}");
+    for op in ["fmod", "mod"] {
+        let error = check(rem(op, "bool", json!(true))).unwrap_err().to_string();
+        assert!(error.contains(op) && error.contains("bool"), "{error}");
+    }
+}
+
+#[test]
+fn rounding_and_isinf_take_floats_only() {
+    let unary = |op: &str, ty: &str, result: &str, value: Value| {
+        json!([
+            constant_op("a", ty, value),
+            {"id": "r", "op": op, "args": ["a"], "dtype": result, "semantic_dtype": result},
+        ])
+    };
+    for op in ["floor", "ceil", "trunc", "round"] {
+        check(unary(op, "float32", "float32", json!(1.5))).unwrap();
+        let error = check(unary(op, "bool", "bool", json!(true)))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(op) && error.contains("bool"), "{error}");
+        // Integer operands never reach the descriptor: the front end
+        // returns them unchanged.
+        assert!(check(unary(op, "int32", "int32", json!(3))).is_err());
+    }
+    check(unary("isinf", "float32", "bool", json!(1.5))).unwrap();
+    assert!(check(unary("isinf", "float32", "float32", json!(1.5))).is_err());
+}
+
+#[test]
+fn log_takes_floats_only() {
+    let unary = |ty: &str, result: &str, value: Value| {
+        json!([
+            constant_op("a", ty, value),
+            {"id": "r", "op": "log", "args": ["a"], "dtype": result, "semantic_dtype": result},
+        ])
+    };
+    check(unary("float32", "float32", json!(1.5))).unwrap();
+    for (ty, value) in [
+        ("int32", json!(3)),
+        ("int64", json!(3)),
+        ("bool", json!(true)),
+    ] {
+        let error = check(unary(ty, ty, value)).unwrap_err().to_string();
+        assert!(error.contains("log") && error.contains(ty), "{error}");
+    }
+    assert!(check(unary("float32", "int32", json!(1.5))).is_err());
+    let two = json!([
+        constant_op("a", "float32", json!(1.5)),
+        {"id": "r", "op": "log", "args": ["a", "a"], "dtype": "float32", "semantic_dtype": "float32"},
+    ]);
+    assert_eq!(check(two).unwrap_err().to_string(), "operation arity");
+}
+
+#[test]
+fn transcendental_ops_take_floats_only_and_check_arity() {
+    let unaries = [
+        "exp2", "expm1", "log2", "log10", "log1p", "tan", "tanh", "sinh", "cosh", "asin", "acos",
+        "atan", "asinh", "acosh", "atanh", "erf", "erfc", "erfinv", "lgamma",
+    ];
+    let binaries = ["pow", "atan2", "hypot"];
+
+    for op in unaries {
+        check(json!([
+            constant_op("a", "float32", json!(0.5)),
+            {"id": "r", "op": op, "args": ["a"], "dtype": "float32", "semantic_dtype": "float32"},
+        ]))
+        .unwrap();
+        for (ty, value) in [
+            ("int32", json!(2)),
+            ("int64", json!(2)),
+            ("bool", json!(true)),
+        ] {
+            let error = check(json!([
+                constant_op("a", ty, value),
+                {"id": "r", "op": op, "args": ["a"], "dtype": ty, "semantic_dtype": ty},
+            ]))
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains(op) && error.contains(ty), "{error}");
+        }
+        let bad_arity = check(json!([
+            constant_op("a", "float32", json!(0.5)),
+            {"id": "r", "op": op, "args": ["a", "a"], "dtype": "float32", "semantic_dtype": "float32"},
+        ]))
+        .unwrap_err()
+        .to_string();
+        assert_eq!(bad_arity, "operation arity");
+    }
+
+    for op in binaries {
+        check(json!([
+            constant_op("a", "float32", json!(1.5)),
+            constant_op("b", "float32", json!(2.0)),
+            {"id": "r", "op": op, "args": ["a", "b"], "dtype": "float32", "semantic_dtype": "float32"},
+        ]))
+        .unwrap();
+        for (ty, value) in [
+            ("int32", json!(2)),
+            ("int64", json!(2)),
+            ("bool", json!(true)),
+        ] {
+            let error = check(json!([
+                constant_op("a", ty, value.clone()),
+                constant_op("b", ty, value),
+                {"id": "r", "op": op, "args": ["a", "b"], "dtype": ty, "semantic_dtype": ty},
+            ]))
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains(op) && error.contains(ty), "{error}");
+        }
+        let bad_arity = check(json!([
+            constant_op("a", "float32", json!(1.5)),
+            {"id": "r", "op": op, "args": ["a"], "dtype": "float32", "semantic_dtype": "float32"},
+        ]))
+        .unwrap_err()
+        .to_string();
+        assert_eq!(bad_arity, "operation arity");
+    }
+}
+
+#[test]
+fn fp8_cast_overflow_bitcast_and_allow_fp8_rules() {
+    // Valid FP8 casts and overflow policies.
+    check(json!([
+        constant_op("x", "float32", json!(1.5)),
+        {"id": "a", "op": "cast", "args": ["x"], "dtype": "float8_e4m3fn",
+         "semantic_dtype": "float8_e4m3fn", "overflow": "saturate_finite"},
+        {"id": "b", "op": "cast", "args": ["x"], "dtype": "float8_e5m2",
+         "semantic_dtype": "float8_e5m2", "overflow": "saturate_finite"},
+        {"id": "c", "op": "cast", "args": ["x"], "dtype": "float8_e5m2",
+         "semantic_dtype": "float8_e5m2", "overflow": "overflow_to_inf"},
+        {"id": "d", "op": "cast", "args": ["a"], "dtype": "float32", "semantic_dtype": "float32"},
+        {"id": "e", "op": "cast", "args": ["a"], "dtype": "float8_e5m2",
+         "semantic_dtype": "float8_e5m2", "overflow": "overflow_to_inf"},
+        {"id": "f", "op": "bitcast", "args": ["a"], "dtype": "uint8", "semantic_dtype": "uint8"},
+        {"id": "g", "op": "bitcast", "args": ["f"], "dtype": "float8_e5m2",
+         "semantic_dtype": "float8_e5m2"},
+        {"id": "h", "op": "bitcast", "args": ["g"], "dtype": "int8", "semantic_dtype": "int8"},
+    ]))
+    .unwrap();
+
+    // Invalid overflow policies (missing, null, wrong policy for e4m3, present on non-fp8).
+    for bad in [
+        json!([
+            constant_op("x", "float32", json!(1.5)),
+            {"id": "a", "op": "cast", "args": ["x"], "dtype": "float8_e4m3fn",
+             "semantic_dtype": "float8_e4m3fn"},
+        ]),
+        json!([
+            constant_op("x", "float32", json!(1.5)),
+            {"id": "a", "op": "cast", "args": ["x"], "dtype": "float8_e4m3fn",
+             "semantic_dtype": "float8_e4m3fn", "overflow": "overflow_to_inf"},
+        ]),
+        json!([
+            constant_op("x", "float32", json!(1.5)),
+            {"id": "a", "op": "cast", "args": ["x"], "dtype": "float8_e5m2",
+             "semantic_dtype": "float8_e5m2", "overflow": null},
+        ]),
+        json!([
+            constant_op("x", "float8_e4m3fn", json!(1.5)),
+            {"id": "a", "op": "cast", "args": ["x"], "dtype": "float32",
+             "semantic_dtype": "float32", "overflow": "saturate_finite"},
+        ]),
+        json!([
+            constant_op("x", "float32", json!(1.5)),
+            {"id": "a", "op": "cast", "args": ["x"], "dtype": "float16",
+             "semantic_dtype": "float16", "overflow": null},
+        ]),
+        // Same-format FP8 cast rejected.
+        json!([
+            constant_op("x", "float8_e4m3fn", json!(1.5)),
+            {"id": "a", "op": "cast", "args": ["x"], "dtype": "float8_e4m3fn",
+             "semantic_dtype": "float8_e4m3fn", "overflow": "saturate_finite"},
+        ]),
+        // FP8 bitcast to bool or wrong size rejected.
+        json!([
+            constant_op("x", "float8_e4m3fn", json!(1.5)),
+            {"id": "a", "op": "bitcast", "args": ["x"], "dtype": "bool", "semantic_dtype": "bool"},
+        ]),
+        json!([
+            constant_op("x", "float8_e4m3fn", json!(1.5)),
+            {"id": "a", "op": "bitcast", "args": ["x"], "dtype": "int16", "semantic_dtype": "int16"},
+        ]),
+        // FP8 arithmetic rejected.
+        json!([
+            constant_op("x", "float8_e4m3fn", json!(1.5)),
+            {"id": "a", "op": "add", "args": ["x", "x"], "dtype": "float8_e4m3fn",
+             "semantic_dtype": "float8_e4m3fn"},
+        ]),
+        // FP8 dtype != semantic_dtype rejected across all ops (F01).
+        json!([
+            constant_op("x", "float32", json!(1.5)),
+            {"id": "a", "op": "add", "args": ["x", "x"], "dtype": "float32",
+             "semantic_dtype": "float8_e4m3fn"},
+        ]),
+        json!([
+            {"id": "x", "op": "constant", "args": [], "value": 1.5,
+             "dtype": "float8_e5m2", "semantic_dtype": "float32"},
+        ]),
+        json!([
+            constant_op("x", "float32", json!(1.5)),
+            {"id": "a", "op": "cast", "args": ["x"], "dtype": "float8_e4m3fn",
+             "semantic_dtype": "float8_e5m2", "overflow": "saturate_finite"},
+        ]),
+    ] {
+        assert!(check(bad.clone()).is_err(), "expected rejection: {bad}");
+    }
+
+    // float64 scalar_value -> fp8 rejected.
+    let scalars = vec![json!({"dtype": "float64", "id": 0, "positive": false})];
+    let f64_to_fp8 = json!([
+        {"id": "s", "op": "scalar_value", "args": [], "slot": 0,
+         "dtype": "float64", "semantic_dtype": "float64"},
+        {"id": "c", "op": "cast", "args": ["s"], "dtype": "float8_e4m3fn",
+         "semantic_dtype": "float8_e4m3fn", "overflow": "saturate_finite"},
+    ]);
+    assert!(
+        validate_ops(
+            f64_to_fp8.as_array().unwrap(),
+            &[],
+            &scalars,
+            &mut HashMap::new(),
+            0,
+            true,
+        )
+        .is_err()
+    );
+
+    // allow_fp8 = false rejects FP8 both at top level and recursively inside masked.
+    let transient_fp8 = json!([
+        constant_op("x", "float32", json!(1.5)),
+        {"id": "a", "op": "cast", "args": ["x"], "dtype": "float8_e4m3fn",
+         "semantic_dtype": "float8_e4m3fn", "overflow": "saturate_finite"},
+        {"id": "b", "op": "cast", "args": ["a"], "dtype": "float32", "semantic_dtype": "float32"},
+    ]);
+    check(transient_fp8.clone()).unwrap();
+    assert!(check_no_fp8(transient_fp8).is_err());
+
+    let masked_transient_fp8 = json!([
+        constant_op("m", "bool", json!(true)),
+        constant_op("x", "float32", json!(1.5)),
+        {"id": "r", "op": "masked", "args": ["m"], "dtype": "float32", "semantic_dtype": "float32",
+         "other": 0.0, "result": "b", "body": [
+            {"id": "a", "op": "cast", "args": ["x"], "dtype": "float8_e5m2",
+             "semantic_dtype": "float8_e5m2", "overflow": "overflow_to_inf"},
+            {"id": "b", "op": "cast", "args": ["a"], "dtype": "float32", "semantic_dtype": "float32"},
+         ]},
+    ]);
+    check(masked_transient_fp8.clone()).unwrap();
+    assert!(check_no_fp8(masked_transient_fp8).is_err());
+}
+
+#[test]
+fn float64_ops_bitcast_ldexp_casts_and_fp8_refusal() {
+    check(json!([
+        constant_op("x", "float64", json!(1.5)),
+        constant_op("y", "float64", json!(2.25)),
+        constant_op("e", "int32", json!(-3)),
+        {"id": "sum", "op": "add", "args": ["x", "y"], "dtype": "float64", "semantic_dtype": "float64"},
+        {"id": "rec", "op": "reciprocal", "args": ["sum"], "dtype": "float64", "semantic_dtype": "float64"},
+        {"id": "fma", "op": "fma", "args": ["x", "y", "rec"], "dtype": "float64", "semantic_dtype": "float64"},
+        {"id": "exp", "op": "exp2", "args": ["fma"], "dtype": "float64", "semantic_dtype": "float64"},
+        {"id": "ld", "op": "ldexp", "args": ["exp", "e"], "dtype": "float64", "semantic_dtype": "float64"},
+        {"id": "bits", "op": "bitcast", "args": ["ld"], "dtype": "int64", "semantic_dtype": "int64"},
+        {"id": "back", "op": "bitcast", "args": ["bits"], "dtype": "float64", "semantic_dtype": "float64"},
+        {"id": "cmp", "op": "lt", "args": ["back", "y"], "dtype": "bool", "semantic_dtype": "bool"},
+        {"id": "i32v", "op": "cast", "args": ["back"], "dtype": "int32", "semantic_dtype": "int32"},
+        {"id": "f64_from_i32", "op": "cast", "args": ["i32v"], "dtype": "float64", "semantic_dtype": "float64"},
+        {"id": "bf16v", "op": "cast", "args": ["f64_from_i32"], "dtype": "bfloat16", "semantic_dtype": "bfloat16"},
+    ]))
+    .unwrap();
+
+    // float64 bitcast to mismatched width rejected.
+    assert!(
+        check(json!([
+            constant_op("x", "float64", json!(1.5)),
+            {"id": "b", "op": "bitcast", "args": ["x"], "dtype": "int32", "semantic_dtype": "int32"},
+        ]))
+        .is_err()
+    );
+
+    // ldexp requires float + int32 -> same float.
+    for bad in [
+        json!([
+            constant_op("x", "float64", json!(1.5)),
+            constant_op("e", "int64", json!(2)),
+            {"id": "r", "op": "ldexp", "args": ["x", "e"], "dtype": "float64", "semantic_dtype": "float64"},
+        ]),
+        json!([
+            constant_op("x", "int32", json!(1)),
+            constant_op("e", "int32", json!(2)),
+            {"id": "r", "op": "ldexp", "args": ["x", "e"], "dtype": "int32", "semantic_dtype": "int32"},
+        ]),
+        json!([
+            constant_op("x", "float64", json!(1.5)),
+            constant_op("e", "int32", json!(2)),
+            {"id": "r", "op": "ldexp", "args": ["x", "e"], "dtype": "float32", "semantic_dtype": "float32"},
+        ]),
+    ] {
+        assert!(check(bad.clone()).is_err(), "expected rejection: {bad}");
+    }
+
+    // float64 <-> fp8 remains rejected in both directions.
+    for fp8 in ["float8_e4m3fn", "float8_e5m2"] {
+        assert!(
+            check(json!([
+                constant_op("x", "float64", json!(1.5)),
+                {"id": "c", "op": "cast", "args": ["x"], "dtype": fp8, "semantic_dtype": fp8, "overflow": "saturate_finite"},
+            ]))
+            .is_err()
+        );
+        assert!(
+            check(json!([
+                constant_op("x", fp8, json!(1.5)),
+                {"id": "c", "op": "cast", "args": ["x"], "dtype": "float64", "semantic_dtype": "float64"},
+            ]))
+            .is_err()
+        );
+    }
+}
