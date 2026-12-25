@@ -73,20 +73,20 @@ print(json.dumps({
 
 
 def test_independent_cubecl_forward_and_lazy_backward_fallback(cache_dir):
-    """Forward compiles on CubeCL; lazy backward falls back after compile_backend returns."""
+    """Forward compiles on CubeCL; lazy backward falls back to inner_graph_fallback after compile_backend returns."""
     result = run_python(
         """
 import functools
 import torch._functorch.config
-from cubecl_torch.inductor import kernels
+from torch._inductor.virtualized import V
+from cubecl_torch.compiler.errors import UnsupportedCubeCL
+from cubecl_torch.inductor import codegen, kernels
 from cubecl_torch.inductor.fallback import FallbackRecorder
 
 # Explicitly test PyTorch's default lazy backward lowering.
 torch._functorch.config.force_non_lazy_backward_lowering = False
 
 rec = FallbackRecorder()
-# Forward: conv2d (extern) + relu + mul (CubeCL, fully supported).
-# Backward: bias gradient is a 3-dim reduction over (N, H, W) -> rejected (4z8.7) in bwd only!
 conv = torch.nn.Conv2d(8, 8, 3, padding=1, bias=True, device="cuda")
 
 def model(x):
@@ -100,6 +100,14 @@ ref_gw = conv.weight.grad.clone()
 ref_gb = conv.bias.grad.clone()
 conv.zero_grad()
 
+# Force a post-pre-fusion codegen refusal ONLY in backward so we directly test
+# lazy backward inner_graph_fallback independent of Pass 1/Pass 2 node recovery.
+orig_codegen = codegen.CubeCLScheduling.codegen_node
+def fail_bwd_codegen(self, node):
+    if getattr(V.graph, "is_backward", False):
+        raise UnsupportedCubeCL("simulated backward codegen refusal")
+    return orig_codegen(self, node)
+
 x = x_ref.detach().clone().requires_grad_(True)
 backend = functools.partial(
     ci.compile_backend,
@@ -108,15 +116,19 @@ backend = functools.partial(
     provenance=rec,
     region_index=0,
 )
-before = kernels.COMPILER_INVOCATIONS
-compiled = torch.compile(model, backend=backend)
-y = compiled(x)
-fwd_compiles = kernels.COMPILER_INVOCATIONS - before
-# Before backward runs, no bwd fallback event exists yet (lazy backward!).
-pre_bwd_events = [(e.category, e.phase) for e in rec.accepted_events()]
+codegen.CubeCLScheduling.codegen_node = fail_bwd_codegen
+try:
+    before = kernels.COMPILER_INVOCATIONS
+    compiled = torch.compile(model, backend=backend)
+    y = compiled(x)
+    fwd_compiles = kernels.COMPILER_INVOCATIONS - before
+    # Before backward runs, no bwd fallback event exists yet (lazy backward!).
+    pre_bwd_events = [(e.category, e.phase) for e in rec.accepted_events()]
 
-y.sum().backward()
-post_bwd_events = [(e.category, e.phase) for e in rec.accepted_events()]
+    y.sum().backward()
+    post_bwd_events = [(e.category, e.phase) for e in rec.accepted_events()]
+finally:
+    codegen.CubeCLScheduling.codegen_node = orig_codegen
 
 print(json.dumps({
     "fwd_compiles": fwd_compiles,
@@ -150,6 +162,9 @@ def test_proactive_saved_tensor_layout_under_lazy_backward_with_conv_and_view(
 import functools
 import torch._functorch.config
 from torch._inductor import config as inductor_config
+from torch._inductor.virtualized import V
+from cubecl_torch.compiler.errors import UnsupportedCubeCL
+from cubecl_torch.inductor import codegen
 from cubecl_torch.inductor.fallback import FallbackRecorder
 
 torch._functorch.config.force_non_lazy_backward_lowering = False
@@ -172,6 +187,12 @@ ref_gb2 = conv2.bias.grad.clone()
 conv1.zero_grad()
 conv2.zero_grad()
 
+orig_codegen = codegen.CubeCLScheduling.codegen_node
+def fail_bwd_codegen(self, node):
+    if getattr(V.graph, "is_backward", False):
+        raise UnsupportedCubeCL("simulated backward codegen refusal")
+    return orig_codegen(self, node)
+
 rec = FallbackRecorder()
 x = x_ref.detach().clone().requires_grad_(True)
 backend = functools.partial(
@@ -180,10 +201,14 @@ backend = functools.partial(
     fallback="graceful",
     provenance=rec,
 )
-with inductor_config.patch({"layout_optimization": True, "force_layout_optimization": True}):
-    compiled = torch.compile(model, backend=backend)
-    y = compiled(x)
-    y.sum().backward()
+codegen.CubeCLScheduling.codegen_node = fail_bwd_codegen
+try:
+    with inductor_config.patch({"layout_optimization": True, "force_layout_optimization": True}):
+        compiled = torch.compile(model, backend=backend)
+        y = compiled(x)
+        y.sum().backward()
+finally:
+    codegen.CubeCLScheduling.codegen_node = orig_codegen
 
 print(json.dumps({
     "out_match": torch.allclose(y, y_ref, atol=1e-4, rtol=1e-4),
@@ -208,15 +233,22 @@ print(json.dumps({
 
 
 def test_gate_b_escalation_for_decomposed_inductor_random_prim(cache_dir):
-    """randn decomposes to prims.inductor_random in sub_gm -> Gate B rejects inner -> escalates to region_fallback."""
+    """rand_like decomposes to prims.inductor_random in sub_gm -> Gate B rejects inner -> escalates to region_fallback."""
     result = run_python(
         """
 import functools
+from cubecl_torch.compiler.errors import UnsupportedCubeCL
+from cubecl_torch.inductor import codegen
 from cubecl_torch.inductor.fallback import FallbackRecorder
 
 rec = FallbackRecorder()
 def fn(x):
-    return torch.randn_like(x) + x
+    # rand_like(float32) decomposes via fast_random_decomps into prims.inductor_random.default.
+    return torch.rand_like(x) + x
+
+orig_codegen = codegen.CubeCLScheduling.codegen_node
+def fail_codegen(self, node):
+    raise UnsupportedCubeCL("simulated inner codegen refusal")
 
 x = torch.randn(16, 16, device="cuda")
 backend = functools.partial(
@@ -225,7 +257,11 @@ backend = functools.partial(
     fallback="graceful",
     provenance=rec,
 )
-out = torch.compile(fn, backend=backend)(x)
+codegen.CubeCLScheduling.codegen_node = fail_codegen
+try:
+    out = torch.compile(fn, backend=backend)(x)
+finally:
+    codegen.CubeCLScheduling.codegen_node = orig_codegen
 cats = [e.category for e in rec.accepted_events()]
 print(json.dumps({
     "shape_ok": list(out.shape) == [16, 16] and out.device.type == "cuda",
@@ -245,8 +281,9 @@ def test_gate_b_failure_in_lazy_backward_propagates_cleanly(cache_dir):
         """
 import functools
 import torch._functorch.config
+from torch._inductor.virtualized import V
 from cubecl_torch.compiler.errors import UnsupportedCubeCL
-from cubecl_torch.inductor import fallback as fb
+from cubecl_torch.inductor import codegen, fallback as fb
 
 torch._functorch.config.force_non_lazy_backward_lowering = False
 conv = torch.nn.Conv2d(4, 4, 3, padding=1, bias=True, device="cuda")
@@ -258,6 +295,12 @@ orig_verify = fb.verify_eager_replacement
 def reject_inner(gm, **kw):
     return (False, "simulated non-eager inner prim")
 
+orig_codegen = codegen.CubeCLScheduling.codegen_node
+def fail_bwd_codegen(self, node):
+    if getattr(V.graph, "is_backward", False):
+        raise UnsupportedCubeCL("simulated backward codegen refusal")
+    return orig_codegen(self, node)
+
 rec = fb.FallbackRecorder()
 x = torch.randn(2, 4, 8, 8, device="cuda", requires_grad=True)
 backend = functools.partial(
@@ -266,17 +309,21 @@ backend = functools.partial(
     fallback="graceful",
     provenance=rec,
 )
-compiled = torch.compile(model, backend=backend)
-y = compiled(x)
-
-caught = None
-fb.verify_eager_replacement = reject_inner
+codegen.CubeCLScheduling.codegen_node = fail_bwd_codegen
 try:
-    y.sum().backward()
-except Exception as exc:
-    caught = type(fb.unwrap_inductor_exception(exc)).__name__
+    compiled = torch.compile(model, backend=backend)
+    y = compiled(x)
+
+    caught = None
+    fb.verify_eager_replacement = reject_inner
+    try:
+        y.sum().backward()
+    except Exception as exc:
+        caught = type(fb.unwrap_inductor_exception(exc)).__name__
+    finally:
+        fb.verify_eager_replacement = orig_verify
 finally:
-    fb.verify_eager_replacement = orig_verify
+    codegen.CubeCLScheduling.codegen_node = orig_codegen
 
 print(json.dumps({
     "caught": caught,
@@ -469,7 +516,9 @@ def test_dynamic_lazy_backward_gate_b_escalation_not_swallowed_by_aot(cache_dir)
         """
 import functools
 import torch._functorch.config
-from cubecl_torch.inductor import fallback as fb
+from torch._inductor.virtualized import V
+from cubecl_torch.compiler.errors import UnsupportedCubeCL
+from cubecl_torch.inductor import codegen, fallback as fb
 
 torch._functorch.config.force_non_lazy_backward_lowering = False
 conv = torch.nn.Conv2d(4, 4, 3, padding=1, bias=True, device="cuda")
@@ -484,6 +533,12 @@ def reject_inner_only(gm, **kw):
         return (False, "simulated inner bwd Gate B failure")
     return orig_verify(gm, **kw)
 
+orig_codegen = codegen.CubeCLScheduling.codegen_node
+def fail_bwd_codegen(self, node):
+    if getattr(V.graph, "is_backward", False):
+        raise UnsupportedCubeCL("simulated backward codegen refusal")
+    return orig_codegen(self, node)
+
 rec = fb.FallbackRecorder()
 x = torch.randn(2, 4, 8, 8, device="cuda", requires_grad=True)
 x_ref = x.detach().clone().requires_grad_(True)
@@ -493,6 +548,7 @@ ref_gx = x_ref.grad.clone()
 conv.zero_grad()
 
 fb.verify_eager_replacement = reject_inner_only
+codegen.CubeCLScheduling.codegen_node = fail_bwd_codegen
 try:
     backend = functools.partial(
         ci.compile_backend, tuning="baseline", fallback="graceful", provenance=rec
@@ -502,6 +558,7 @@ try:
     y.sum().backward()
 finally:
     fb.verify_eager_replacement = orig_verify
+    codegen.CubeCLScheduling.codegen_node = orig_codegen
 
 cats = [e.category for e in rec.accepted_events()]
 abandoned = [

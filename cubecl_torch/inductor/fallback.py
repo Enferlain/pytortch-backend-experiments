@@ -1114,14 +1114,19 @@ class RegionEagerWrapper:
         return out
 
 
-def classify_extern_nodes(nodes: list[Any]) -> tuple[list[str], list[str]]:
-    """Classify non-CubeCL scheduler nodes into ``(cpu_targets, inductor_extern_targets)``.
+def classify_scheduler_nodes(
+    nodes: list[Any],
+) -> tuple[list[tuple[str, str]], list[str], list[str]]:
+    """Classify non-CubeCL scheduler nodes into ``(node_fallbacks, cpu_targets, inductor_extern_targets)``.
 
-    Uses Inductor's own node/device types:
-      - ``NopKernelSchedulerNode`` (no-op buffer/alias markers) are ignored.
+    Uses Inductor's own node/device types and ``NODE_FALLBACK_META_KEY`` origins:
+      - ``NopKernelSchedulerNode`` and ``MultiOutput`` alias wrappers are ignored.
       - CPU-device ``SchedulerNode`` (``CppScheduling``), CPU-device
         ``ExternKernelSchedulerNode``, and ``DeviceCopy`` belong to
         ``cpu_execution``.
+      - ``ExternKernelSchedulerNode``s whose ``ir_node.origins`` carry
+        ``cubecl_node_fallback`` metadata belong to ``node_fallback`` as
+        ``(target_name, reason)`` pairs.
       - All other ``ExternKernelSchedulerNode``s (cuBLAS, cuDNN, FlashAttention,
         native Inductor fallbacks such as ``aten.sort`` or ``RandomSeeds``)
         belong to ``inductor_extern``.
@@ -1133,6 +1138,9 @@ def classify_extern_nodes(nodes: list[Any]) -> tuple[list[str], list[str]]:
         SchedulerNode,
     )
 
+    from cubecl_torch.inductor.node_fallback import extract_node_fallback_meta
+
+    node_fallbacks: list[tuple[str, str]] = []
     cpu_targets: list[str] = []
     extern_targets: list[str] = []
     for n in nodes:
@@ -1146,7 +1154,18 @@ def classify_extern_nodes(nodes: list[Any]) -> tuple[list[str], list[str]]:
         if not isinstance(n, ExternKernelSchedulerNode):
             continue
         ir_node = getattr(n, "node", None)
-        if ir_node is None:
+        if ir_node is None or isinstance(ir_node, inductor_ir.MultiOutput):
+            continue
+        fb_meta = extract_node_fallback_meta(ir_node)
+        if fb_meta is not None:
+            reason, pass_name, target_name = fb_meta
+            device = n.get_device()
+            if pass_name == "cpu_scalar_ancestor" or (
+                device is not None and device.type == "cpu"
+            ):
+                cpu_targets.append(target_name)
+            else:
+                node_fallbacks.append((target_name, reason))
             continue
         op_name = str(
             getattr(ir_node, "op_overload", None)
@@ -1160,4 +1179,10 @@ def classify_extern_nodes(nodes: list[Any]) -> tuple[list[str], list[str]]:
             cpu_targets.append(op_name)
         else:
             extern_targets.append(op_name)
+    return node_fallbacks, cpu_targets, extern_targets
+
+
+def classify_extern_nodes(nodes: list[Any]) -> tuple[list[str], list[str]]:
+    """Classify non-CubeCL, non-node-fallback scheduler nodes into ``(cpu_targets, inductor_extern_targets)``."""
+    _node_fbs, cpu_targets, extern_targets = classify_scheduler_nodes(nodes)
     return cpu_targets, extern_targets

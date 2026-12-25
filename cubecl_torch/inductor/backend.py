@@ -12,6 +12,7 @@ from torch._inductor.virtualized import V
 from cubecl_torch.compiler.errors import UnsupportedCubeCL, UnsupportedPolicyContract
 from cubecl_torch.inductor import POLICIES, admission, diagnostics
 from cubecl_torch.inductor import fallback as _fallback
+from cubecl_torch.inductor import node_fallback as _node_fallback
 from cubecl_torch.inductor import rejections as _rejections
 from cubecl_torch.inductor.codegen import CubeCLScheduling
 
@@ -201,6 +202,8 @@ def _graceful_graph(
     region_index,
     synchronous_box,
     escalation_box,
+    cpu_policy="auto",
+    rng_policy="generated",
 ):
     """Graceful inner_compile boundary: independent fwd/bwd/inference fallback."""
 
@@ -219,67 +222,149 @@ def _graceful_graph(
             if (synchronous_box[0] and staged_recorder is not None)
             else recorder
         )
-        staged: list = []
-        token = _staged_nodes.set(staged)
-        try:
-            result = inner(gm, example_inputs, *args, **kwargs)
-        except Exception as exc:
-            classified = _fallback.classify_recoverable_exception(exc)
-            if classified is None:
-                raise
-            _, reason = classified
-            ok, _ = _fallback.verify_eager_replacement(
-                sub_gm_orig, example_inputs=example_inputs
+        # Pass 1: compute targeted pre-lowering ATen FallbackKernel markers.
+        forced = _node_fallback.compute_pass1_fallbacks(
+            sub_gm_orig, example_inputs=example_inputs, rng_policy=rng_policy
+        )
+        shape_env = _node_fallback.find_shape_env(example_inputs)
+        se_snapshot = _node_fallback.snapshot_shape_env(shape_env)
+
+        last_exc: Exception | None = None
+        last_reason: str | None = None
+        for attempt in range(_node_fallback.MAX_NODE_FALLBACK_RETRIES + 1):
+            attempt_gm = _fallback.snapshot_graph_module(sub_gm_orig)
+            cpu_aten_only = bool(forced) and (
+                cpu_policy != "strict"
+                and _fallback.resolve_cpu_backend(cpu_policy) == "aten"
             )
-            if not ok:
-                if synchronous_box[0]:
-                    if escalation_box is not None and escalation_box[0] is None:
-                        escalation_box[0] = (exc, reason)
-                    raise _fallback._EscalateToRegionFallback(exc, reason) from None
-                raise
-            fallback_code = _fallback.make_eager_fallback_output_code(
-                sub_gm_orig,
+            _node_fallback.apply_forced_fallbacks(
+                attempt_gm,
+                forced,
+                cpu_aten_only=cpu_aten_only,
+                example_inputs=example_inputs,
+            )
+            staged: list = []
+            token = _staged_nodes.set(staged)
+            try:
+                with _node_fallback.node_fallback_scope(collect_pass2=True):
+                    result = inner(attempt_gm, example_inputs, *args, **kwargs)
+            except Exception as exc:
+                _node_fallback.restore_shape_env(shape_env, se_snapshot)
+                classified = _fallback.classify_recoverable_exception(exc)
+                if classified is None:
+                    raise
+                _, reason = classified
+                last_exc, last_reason = exc, reason
+                cause = _fallback.unwrap_inductor_exception(exc)
+                if (
+                    isinstance(cause, _node_fallback.PreFusionRejected)
+                    and attempt < _node_fallback.MAX_NODE_FALLBACK_RETRIES
+                ):
+                    new_forced, _unresolved = _node_fallback.select_pass2_origins(
+                        sub_gm_orig,
+                        cause.rejected_nodes,
+                        already_forced=forced,
+                        example_inputs=example_inputs,
+                    )
+                    if target_recorder is not None:
+                        target_recorder.record_recovery_attempt(
+                            phase=phase,
+                            attempt=attempt + 1,
+                            outcome=(
+                                "retrying" if new_forced else "no_fallbackable_origin"
+                            ),
+                            reasons=[rs[0] for _, rs in cause.rejected_nodes if rs],
+                            region_index=region_index,
+                        )
+                    if new_forced:
+                        forced.update(new_forced)
+                        continue
+                elif target_recorder is not None and (
+                    attempt > 0 or isinstance(cause, _node_fallback.PreFusionRejected)
+                ):
+                    target_recorder.record_recovery_attempt(
+                        phase=phase,
+                        attempt=attempt + 1,
+                        outcome=(
+                            "retry_cap_exhausted"
+                            if attempt >= _node_fallback.MAX_NODE_FALLBACK_RETRIES
+                            else "non_prefusion_failure"
+                        ),
+                        reasons=[reason],
+                        region_index=region_index,
+                    )
+                break
+            finally:
+                _staged_nodes.reset(token)
+
+            # Commit node_fallback / cpu_execution / inductor_extern provenance
+            # ONLY for final accepted compilations.
+            if target_recorder is not None and staged:
+                node_fbs, cpu_targets, extern_targets = (
+                    _fallback.classify_scheduler_nodes(staged)
+                )
+                for target_name, fb_reason in node_fbs:
+                    target_recorder.record_accepted(
+                        "node_fallback",
+                        phase=phase,
+                        reason=fb_reason,
+                        target=target_name,
+                        count=1,
+                        region_index=region_index,
+                    )
+                for target in cpu_targets:
+                    target_recorder.record_accepted(
+                        "cpu_execution",
+                        phase=phase,
+                        reason="cpu_device_dispatch",
+                        target=target,
+                        count=1,
+                        region_index=region_index,
+                    )
+                for target in extern_targets:
+                    target_recorder.record_accepted(
+                        "inductor_extern",
+                        phase=phase,
+                        reason="inductor_extern",
+                        target=target,
+                        count=1,
+                        region_index=region_index,
+                    )
+            return result
+
+        # Node-level recovery exhausted or non-fallbackable: degrade to
+        # inner_graph_fallback ONLY if Gate B approves sub_gm_orig.
+        if last_exc is None or last_reason is None:
+            raise RuntimeError("node-level recovery exited without an exception")
+        ok, _ = _fallback.verify_eager_replacement(
+            sub_gm_orig, example_inputs=example_inputs
+        )
+        if not ok:
+            if synchronous_box[0]:
+                if escalation_box is not None and escalation_box[0] is None:
+                    escalation_box[0] = (last_exc, last_reason)
+                raise _fallback._EscalateToRegionFallback(
+                    last_exc, last_reason
+                ) from None
+            raise last_exc
+        fallback_code = _fallback.make_eager_fallback_output_code(
+            sub_gm_orig,
+            phase=phase,
+            reason=last_reason,
+            recorder=recorder,
+            region_index=region_index,
+        )
+        fallback_code.post_compile(example_inputs, None, kwargs)
+        if target_recorder is not None:
+            target_recorder.record_accepted(
+                "inner_graph_fallback",
                 phase=phase,
-                reason=reason,
-                recorder=recorder,
+                reason=last_reason,
+                target=f"{phase}_gm.forward",
+                count=1,
                 region_index=region_index,
             )
-            fallback_code.post_compile(example_inputs, None, kwargs)
-            if target_recorder is not None:
-                target_recorder.record_accepted(
-                    "inner_graph_fallback",
-                    phase=phase,
-                    reason=reason,
-                    target=f"{phase}_gm.forward",
-                    count=1,
-                    region_index=region_index,
-                )
-            return fallback_code
-        finally:
-            _staged_nodes.reset(token)
-
-        # Commit extern/CPU provenance ONLY for final accepted compilations.
-        if target_recorder is not None and staged:
-            cpu_targets, extern_targets = _fallback.classify_extern_nodes(staged)
-            for target in cpu_targets:
-                target_recorder.record_accepted(
-                    "cpu_execution",
-                    phase=phase,
-                    reason="cpu_device_dispatch",
-                    target=target,
-                    count=1,
-                    region_index=region_index,
-                )
-            for target in extern_targets:
-                target_recorder.record_accepted(
-                    "inductor_extern",
-                    phase=phase,
-                    reason="inductor_extern",
-                    target=target,
-                    count=1,
-                    region_index=region_index,
-                )
-        return result
+        return fallback_code
 
     return compile_graph
 
@@ -413,7 +498,13 @@ def _compile(
         staged = _staged_nodes.get()
         if staged is not None:
             staged.extend(nodes)
-        return admission.pre_fusion(widen_mask_indices(nodes))
+        widened = widen_mask_indices(nodes)
+        if _node_fallback.is_pass2_collecting():
+            rejected = _node_fallback.scan_prefusion_rejections(widened)
+            if rejected:
+                raise _node_fallback.PreFusionRejected(rejected)
+            return widened
+        return admission.pre_fusion(widened)
 
     extra_patches = (
         {} if choices_class is None else {"inductor_choices_class": choices_class}
@@ -446,6 +537,9 @@ def _compile(
         )
     synchronous_box = [True]
     if fallback == "graceful":
+        compile_options["decompositions"] = _node_fallback.graceful_decompositions(
+            rng_policy
+        )
         compile_options["inner_compile"] = _graceful_graph(
             compile_options.get("inner_compile", compile_fx_inner),
             recorder=provenance,
@@ -453,6 +547,8 @@ def _compile(
             region_index=region_index,
             synchronous_box=synchronous_box,
             escalation_box=escalation_box,
+            cpu_policy=cpu_policy,
+            rng_policy=rng_policy,
         )
     try:
         return compile_fx(

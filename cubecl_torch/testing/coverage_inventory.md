@@ -35,7 +35,7 @@ Statuses:
 | `scan` | Scan, sort and bucketize kernels. New kernel shapes with their own combine semantics. | `reduce`, `int` | 4x9.13 | 0 | 0 | 7 |
 | `templates` | Matmul/convolution templates with fused epilogues. The CubeK path; needs the artifact contract extended. | `reduce` | 4x9.14 | 0 | 0 | 3 |
 | `scheduling` | Scheduling features: foreach/combo kernels, tiling, store loop order. Mostly performance: correct results exist without them. | - | 4x9.15 | 0 | 0 | 3 |
-| `runtime` | Runtime: CUDA graphs, fallback, platforms, compile-time behaviour. Cross-cutting; fallback has no prerequisite and decides how gaps surface. | - | 4z8.10, 4z8.3, s2m, 9zp, dm4 | 0 | 0 | 6 |
+| `runtime` | Runtime: CUDA graphs, fallback, platforms, compile-time behaviour. Cross-cutting; fallback has no prerequisite and decides how gaps surface. | - | 4z8.10, 4z8.3, s2m, 9zp, dm4 | 2 | 0 | 4 |
 | `n/a` | Not applicable to this backend. Backend-specific hooks of other code generators, or FX plumbing. | - | - | 0 | 0 | 0 |
 
 ## Ops (`OpsHandler`)
@@ -258,12 +258,12 @@ Statuses:
 | `indirect indexing inside reductions` | `core` | missing | gather-then-reduce: LM cross-entropy, per-sample modulation in packed batches (4z8.25) |
 | `up to 16 buffers per kernel` | `core` | implemented | inputs and outputs together (4z8.23, was 5-6); more are rejected at fusion |
 | `multi-output kernels` | `reduce` | implemented | several external outputs per pointwise or reduction kernel, per-row and per-element stores together, one reduction per value (4z8.21); up to 16 buffers; RNG and atomic kernels keep one output; no outputs aliasing inputs |
-| `CPU-only graphs` | `runtime` | missing | host-side bookkeeping graphs (Wan 2.2); 4z8.3 |
+| `CPU-only graphs` | `runtime` | implemented | decoupled cpu_policy ('strict' | 'auto' | 'aten' | 'cpp', 4z8.3): CPU-only and mixed CPU+CUDA graphs dispatch CPU ops and DeviceCopy via Inductor's CPU path (subprocess-probed CppScheduling or ATen FallbackKernel, GIL=off) while CUDA ops stay on CubeCL; 'strict' preserves legacy CUDA-input rejection |
 | `user-visible mutation in graphs` | `effects` | missing | 4z8.9 |
 | `deterministic scatter backward` | `effects` | missing | fm5 |
 | `2-D tiling` | `scheduling` | missing | every kernel is one flattened range |
 | `CUDA graph capture (reduce-overhead)` | `runtime` | missing | 4z8.10 |
-| `graceful fallback for unsupported kernels` | `runtime` | missing | 4z8.3 |
+| `graceful fallback for unsupported kernels` | `runtime` | implemented | opt-in fallback='graceful' (4z8.3, default 'strict' fail-fast for qualification): Gate A capability-only exception filter + Gate B device-aware Triton-free replacement verification; Pass 1 targeted pre-lowering and Pass 2 bounded (max_retries=2) isolated origin-guided ATen FallbackKernel recovery; independent AOT fwd/bwd/inference EagerFallbackOutputCode with proactive saved-tensor layout constraints and AOT cache bypass; Dynamo region fallback preserving live module state; zero execution-time retry; thread-safe 5-way FallbackRecorder provenance (inductor_extern, cpu_execution, node_fallback, inner_graph_fallback, region_fallback) and GIL=off |
 | `native Windows` | `runtime` | missing | s2m |
 | `compilation during training` | `runtime` | missing | 9zp |
 | `bounded metadata retention` | `runtime` | missing | dm4 |

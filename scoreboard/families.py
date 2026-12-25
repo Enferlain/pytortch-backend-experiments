@@ -20,7 +20,15 @@ PATTERNS = [
     # Before 2026-10-26 every direct check_bounds was refused.
     (r"semantic operation check_bounds unsupported", "core", "4z8.27"),
     (r"check_bounds with requested bounds", "core", "4z8.30"),
-    (r"one logical reduction dimension required", "index", "4z8.7"),
+    (
+        r"one logical reduction dimension required|4z8\.7: multi-dimensional reduction",
+        "index",
+        "4z8.7",
+    ),
+    (r"4z8\.26: reflect-pad", "index", "4z8.26"),
+    (r"4x9\.4: unsupported special op", "special", "4x9.4"),
+    (r"4x9\.5: unsupported RNG", "rng", "4x9.5"),
+    (r"4x9\.12: unsupported (?:atomic|scatter)", "effects", "4x9.12"),
     # Before 2026-10-26 the indirect path refused floating index values.
     (r"non-int64 symbolic value expression", "index", "4z8.8"),
     (r"unsupported (direct )?index expression|layout/index expression", "index", ""),

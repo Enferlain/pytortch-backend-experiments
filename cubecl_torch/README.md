@@ -13,7 +13,7 @@ Dependencies point downwards only; `testing/test_layers.py` enforces it.
 | --- | --- |
 | `runtime/` | `KernelArtifact` contract, contract-driven validation, launch on the current stream, integrity-checked artifact cache, provenance check, opt-in tracing, GIL/Triton guard, and the in-process CubeCL/CubeK runtime bridge (`bridge/`) |
 | `compiler/` | descriptor validation, schema-5 packets, indexing model, physical plans, Rust/NVRTC adapter, descriptor-to-contract binding, the sources' recorded state (`source.py`) |
-| `inductor/` | `install()` (pinned overlay) and `compile_backend` (`backend`); admission at backend selection, pre-fusion and fusion with the shared op table (`admission`); the Inductor kernel, ops handler and scheduling (`codegen`); generic CubeK candidate integration (`bridged.py`, `operand_layout.py`); candidate legality, reduction policy, legacy plans, first-use tuning |
+| `inductor/` | `install()` (pinned overlay) and `compile_backend` (`backend`); admission at backend selection, pre-fusion and fusion with the shared op table (`admission`); explicit strict/graceful fallback policy, decoupled CPU dispatch policy, Gate A/B eligibility, `EagerFallbackOutputCode`, and 5-way `FallbackRecorder` (`fallback.py`); targeted Pass 1 pre-lowering and bounded Pass 2 origin-guided ATen `FallbackKernel` recovery (`node_fallback.py`); the Inductor kernel, ops handler and scheduling (`codegen`); generic CubeK candidate integration (`bridged.py`, `operand_layout.py`); candidate legality, reduction policy, legacy plans, first-use tuning |
 | `ops/` | `torch.library` registration over artifacts; proof op `cubecl_torch::sin_plus_one` |
 | `native/` | Rust descriptor compiler (`cubecl-stage0`), CUDA driver launcher, and in-process runtime bridge (`native/bridge/`, driving tile-stack `cubek-reduce` via generic `ReduceCandidate` + `fusion.rs` and `ComposeCandidate` + `composed/`); built from `sources/cubecl` and `sources/cubek` |
 | `testing/` | tests, corpus runner (`equivalence.py`), structural manifest, gate contract inventory, and tile-stack qualification harnesses (`stage3_qualify.py`, `composed_qualify.py`) |
@@ -94,6 +94,7 @@ CUBECL_TORCH_GPU_TRAPS=1 .venv/bin/python -m pytest cubecl_torch/testing -k devi
 Use the backend:
 
 ```python
+import functools
 from cubecl_torch.runtime import guard
 
 guard.install()  # optional: GIL/Triton evidence, before torch
@@ -101,7 +102,20 @@ import torch
 import cubecl_torch.inductor
 
 cubecl_torch.inductor.install()  # before anything imports torch._inductor
-f = torch.compile(fn, backend=cubecl_torch.inductor.compile_backend)
+# Strict mode (default, fail-fast for qualification):
+f_strict = torch.compile(fn, backend=cubecl_torch.inductor.compile_backend)
+
+# Graceful GIL-free fallback + decoupled CPU policy + 5-way provenance:
+recorder = cubecl_torch.inductor.FallbackRecorder()
+f_graceful = torch.compile(
+    fn,
+    backend=functools.partial(
+        cubecl_torch.inductor.compile_backend,
+        fallback="graceful",  # "strict" (default) | "graceful"
+        cpu_policy="auto",  # "strict" | "auto" | "aten" | "cpp"
+        provenance=recorder,
+    ),
+)
 ```
 
 Manifest, the structural gate over the 168-case Stage 5 corpus. After a change, `check` reports
