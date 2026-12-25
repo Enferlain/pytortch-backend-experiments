@@ -187,6 +187,190 @@ print(json.dumps({
     assert "inductor_random" in result["why_nested"]
 
 
+def test_gate_b_device_aware_and_conservative_callables(cache_dir):
+    """F01: Gate B verifies device-applicable dispatch keys and rejects unknown Python callables/modules."""
+    result = run_python(
+        """
+from cubecl_torch.inductor import fallback as fb
+
+# 1. CPU-only custom op: accepted on CPU, rejected on CUDA.
+lib = torch.library.Library("cubecl_test_cpu_only", "DEF")
+lib.define("cpu_only_op(Tensor x) -> Tensor")
+lib_cpu = torch.library.Library("cubecl_test_cpu_only", "IMPL", "CPU")
+lib_cpu.impl("cpu_only_op", lambda x: x + 1)
+cpu_op = torch.ops.cubecl_test_cpu_only.cpu_only_op.default
+
+g_cpu = torch.fx.Graph()
+xc = g_cpu.placeholder("x")
+xc.meta["val"] = torch.empty(4, device="cpu")
+yc = g_cpu.call_function(cpu_op, (xc,))
+yc.meta["val"] = torch.empty(4, device="cpu")
+g_cpu.output((yc,))
+gm_cpu = torch.fx.GraphModule({}, g_cpu)
+ok_cpu_on_cpu, _ = fb.verify_eager_replacement(gm_cpu)
+
+# Same op without meta, checked via example_inputs on CPU.
+g_nometa = torch.fx.Graph()
+xn = g_nometa.placeholder("x")
+yn = g_nometa.call_function(cpu_op, (xn,))
+g_nometa.output((yn,))
+gm_nometa = torch.fx.GraphModule({}, g_nometa)
+ok_nometa_cpu, _ = fb.verify_eager_replacement(
+    gm_nometa, example_inputs=[torch.empty(4, device="cpu")]
+)
+ok_op_cuda, why_op_cuda = fb.verify_op_eager_replacement(cpu_op, frozenset(("cuda",)))
+ok_op_mixed, why_op_mixed = fb.verify_op_eager_replacement(
+    cpu_op, frozenset(("cuda", "cpu")), exact_devices=True
+)
+# Multi-overload OpOverloadPacket: CUDA default + CPU-only .other -> rejected on CUDA.
+lib_pkt = torch.library.Library("cubecl_test_pkt", "DEF")
+lib_pkt.define("pkt(Tensor x) -> Tensor")
+lib_pkt.define("pkt.other(Tensor x, int n) -> Tensor")
+lib_pkt_cuda = torch.library.Library("cubecl_test_pkt", "IMPL", "CUDA")
+lib_pkt_cuda.impl("pkt", lambda x: x)
+lib_pkt_cpu = torch.library.Library("cubecl_test_pkt", "IMPL", "CPU")
+lib_pkt_cpu.impl("pkt.other", lambda x, n: x + n)
+g_pkt = torch.fx.Graph()
+xp = g_pkt.placeholder("x")
+yp = g_pkt.call_function(torch.ops.cubecl_test_pkt.pkt, (xp, 2))
+g_pkt.output((yp,))
+gm_pkt = torch.fx.GraphModule({}, g_pkt)
+ok_pkt_cuda, why_pkt_cuda = fb.verify_eager_replacement(
+    gm_pkt, default_devices=frozenset(("cuda",))
+)
+# CUDA-only op (FlashAttention): accepted on CUDA (and mixed CUDA+CPU), rejected on CPU.
+fa_op = torch.ops.aten._scaled_dot_product_flash_attention.default
+ok_fa_cuda, _ = fb.verify_op_eager_replacement(fa_op, frozenset(("cuda", "cpu")), exact_devices=True)
+ok_fa_cpu, why_fa_cpu = fb.verify_op_eager_replacement(fa_op, frozenset(("cpu",)))
+
+# 2. Unknown user Python callable -> rejected; torch.nn.functional.relu -> accepted.
+def user_mystery_fn(x):
+    return x
+
+g_fn = torch.fx.Graph()
+xf = g_fn.placeholder("x")
+yf = g_fn.call_function(user_mystery_fn, (xf,))
+g_fn.output((yf,))
+gm_fn = torch.fx.GraphModule({}, g_fn)
+ok_user_fn, why_user_fn = fb.verify_eager_replacement(gm_fn)
+
+g_builtin_fn = torch.fx.Graph()
+xb = g_builtin_fn.placeholder("x")
+yb = g_builtin_fn.call_function(torch.nn.functional.relu, (xb,))
+g_builtin_fn.output((yb,))
+gm_builtin_fn = torch.fx.GraphModule({}, g_builtin_fn)
+ok_builtin_fn, _ = fb.verify_eager_replacement(gm_builtin_fn)
+
+# 3. Custom non-FX nn.Module subclass -> rejected; built-in nn.Linear -> accepted.
+class _CustomMod(torch.nn.Module):
+    def forward(self, x):
+        return x
+
+g_cmod = torch.fx.Graph()
+xm = g_cmod.placeholder("x")
+ym = g_cmod.call_module("sub", (xm,))
+g_cmod.output((ym,))
+gm_cmod = torch.fx.GraphModule({"sub": _CustomMod()}, g_cmod)
+ok_cmod, why_cmod = fb.verify_eager_replacement(gm_cmod)
+
+g_lin = torch.fx.Graph()
+xl = g_lin.placeholder("x")
+yl = g_lin.call_module("lin", (xl,))
+g_lin.output((yl,))
+gm_lin = torch.fx.GraphModule({"lin": torch.nn.Linear(4, 4)}, g_lin)
+ok_lin, _ = fb.verify_eager_replacement(gm_lin)
+
+# 4. Unverified method OR call_method on custom non-Tensor receiver -> rejected; Tensor method -> accepted.
+g_meth_bad = torch.fx.Graph()
+xmb = g_meth_bad.placeholder("x")
+ymb = g_meth_bad.call_method("launch_custom_triton_kernel", (xmb,))
+g_meth_bad.output((ymb,))
+gm_meth_bad = torch.fx.GraphModule({}, g_meth_bad)
+ok_meth_bad, why_meth_bad = fb.verify_eager_replacement(gm_meth_bad)
+
+class _EvilObj:
+    def add(self, x):
+        return x
+
+g_meth_evil = torch.fx.Graph()
+xe = g_meth_evil.placeholder("x")
+obj_node = g_meth_evil.get_attr("evil")
+ye = g_meth_evil.call_method("add", (obj_node, xe))
+g_meth_evil.output((ye,))
+root_evil = torch.nn.Module()
+root_evil.evil = _EvilObj()
+gm_meth_evil = torch.fx.GraphModule(root_evil, g_meth_evil)
+ok_meth_evil, why_meth_evil = fb.verify_eager_replacement(gm_meth_evil)
+
+g_meth_ok = torch.fx.Graph()
+xmo = g_meth_ok.placeholder("x")
+ymo = g_meth_ok.call_method("relu", (xmo,))
+g_meth_ok.output((ymo,))
+gm_meth_ok = torch.fx.GraphModule({}, g_meth_ok)
+ok_meth_ok, _ = fb.verify_eager_replacement(gm_meth_ok)
+
+g_tdesc = torch.fx.Graph()
+xtd = g_tdesc.placeholder("x")
+ytd = g_tdesc.call_function(torch.Tensor.relu, (xtd,))
+g_tdesc.output((ytd,))
+gm_tdesc = torch.fx.GraphModule({}, g_tdesc)
+ok_tdesc, _ = fb.verify_eager_replacement(gm_tdesc)
+
+g_to_mps = torch.fx.Graph()
+xtm = g_to_mps.placeholder("x")
+ytm = g_to_mps.call_method("to", (xtm,), {"device": "mps"})
+g_to_mps.output((ytm,))
+gm_to_mps = torch.fx.GraphModule({}, g_to_mps)
+ok_to_mps, why_to_mps = fb.verify_eager_replacement(gm_to_mps)
+
+print(json.dumps({
+    "ok_cpu_on_cpu": ok_cpu_on_cpu,
+    "ok_nometa_cpu": ok_nometa_cpu,
+    "ok_op_cuda": ok_op_cuda, "why_op_cuda": why_op_cuda,
+    "ok_op_mixed": ok_op_mixed, "why_op_mixed": why_op_mixed,
+    "ok_pkt_cuda": ok_pkt_cuda, "why_pkt_cuda": why_pkt_cuda,
+    "ok_fa_cuda": ok_fa_cuda,
+    "ok_fa_cpu": ok_fa_cpu, "why_fa_cpu": why_fa_cpu,
+    "ok_user_fn": ok_user_fn, "why_user_fn": why_user_fn,
+    "ok_builtin_fn": ok_builtin_fn,
+    "ok_cmod": ok_cmod, "why_cmod": why_cmod,
+    "ok_lin": ok_lin,
+    "ok_meth_bad": ok_meth_bad, "why_meth_bad": why_meth_bad,
+    "ok_meth_evil": ok_meth_evil, "why_meth_evil": why_meth_evil,
+    "ok_meth_ok": ok_meth_ok,
+    "ok_tdesc": ok_tdesc,
+    "ok_to_mps": ok_to_mps, "why_to_mps": why_to_mps,
+}))
+""",
+        cache_dir,
+    )
+    assert result["ok_cpu_on_cpu"] is True
+    assert result["ok_nometa_cpu"] is True
+    assert result["ok_op_cuda"] is False
+    assert "cuda" in result["why_op_cuda"]
+    assert result["ok_op_mixed"] is False
+    assert "cuda" in result["why_op_mixed"]
+    assert result["ok_pkt_cuda"] is False
+    assert "pkt.other" in result["why_pkt_cuda"]
+    assert result["ok_fa_cuda"] is True
+    assert result["ok_fa_cpu"] is False
+    assert "cpu" in result["why_fa_cpu"]
+    assert result["ok_user_fn"] is False
+    assert "user_mystery_fn" in result["why_user_fn"]
+    assert result["ok_builtin_fn"] is True
+    assert result["ok_cmod"] is False
+    assert "_CustomMod" in result["why_cmod"]
+    assert result["ok_lin"] is True
+    assert result["ok_meth_bad"] is False
+    assert "launch_custom_triton_kernel" in result["why_meth_bad"]
+    assert result["ok_meth_evil"] is False
+    assert "_EvilObj" in result["why_meth_evil"]
+    assert result["ok_meth_ok"] is True
+    assert result["ok_tdesc"] is True
+    assert result["ok_to_mps"] is False
+    assert "mps" in result["why_to_mps"]
+
+
 def test_cpu_auto_probes_usable_compilation_and_caches(cache_dir):
     result = run_python(
         """
@@ -223,19 +407,53 @@ print(json.dumps({"r": [r1, r2, r3, r4], "calls": calls}))
 
 
 def test_cpu_auto_unmocked_probe_and_nop_node_and_meta_only_op(cache_dir):
-    """Unmocked cpu_policy='auto' probe runs without config error; NopKernel skipped; Meta-only op rejected."""
+    """F03: Unmocked cpu_policy='auto' probe runs in an isolated subprocess without touching parent env/GIL."""
     result = run_python(
         """
 import os
+import subprocess
 import sys
 from torch._inductor.scheduler import NopKernelSchedulerNode
 from cubecl_torch.inductor import fallback as fb
 
-# 1. Real unmocked probe returns a valid mode ("aten" or "cpp"), restores env, keeps GIL off.
-env_before = os.environ.get("TORCHINDUCTOR_CACHE_DIR")
+# 1. Real unmocked probe spawns an isolated subprocess, never mutates parent env, keeps GIL off.
+sentinel_cache = "/tmp/cubecl-parent-sentinel-cache"
+os.environ["TORCHINDUCTOR_CACHE_DIR"] = sentinel_cache
+orig_run = subprocess.run
+spawned = []
+env_during_probe = []
+
+def spy_run(cmd, *args, **kwargs):
+    spawned.append(list(cmd))
+    env_during_probe.append(os.environ.get("TORCHINDUCTOR_CACHE_DIR"))
+    child_env = kwargs.get("env", {})
+    child_cache_dirs.append(child_env.get("TORCHINDUCTOR_CACHE_DIR"))
+    child_gil_env.append(child_env.get("PYTHON_GIL"))
+    return orig_run(cmd, *args, **kwargs)
+
+child_cache_dirs = []
+child_gil_env = []
 fb._reset_cpu_probe_cache()
-mode = fb.resolve_cpu_backend("auto")
+subprocess.run = spy_run
+try:
+    mode = fb.resolve_cpu_backend("auto")
+finally:
+    subprocess.run = orig_run
 env_after = os.environ.get("TORCHINDUCTOR_CACHE_DIR")
+child_cache_cleaned = bool(child_cache_dirs) and not os.path.exists(child_cache_dirs[0])
+
+# Also verify timeout cleans up parent-owned temp dir.
+timeout_dirs = []
+def spy_timeout(cmd, *args, **kwargs):
+    timeout_dirs.append(kwargs.get("env", {}).get("TORCHINDUCTOR_CACHE_DIR"))
+    raise subprocess.TimeoutExpired(cmd, 60)
+
+subprocess.run = spy_timeout
+try:
+    timeout_ok = fb._probe_cpp_codegen_usable()
+finally:
+    subprocess.run = orig_run
+timeout_cleaned = bool(timeout_dirs) and not os.path.exists(timeout_dirs[0])
 
 # 2. NopKernelSchedulerNode must never inflate inductor_extern or cpu_execution.
 nop = NopKernelSchedulerNode.__new__(NopKernelSchedulerNode)
@@ -256,7 +474,13 @@ ok_meta, why_meta = fb.verify_eager_replacement(gm_meta)
 
 print(json.dumps({
     "mode": mode,
-    "env_preserved": env_before == env_after,
+    "spawned_python": bool(spawned) and spawned[0][0] == sys.executable and "-c" in spawned[0],
+    "python_gil_forwarded": child_gil_env == ["0"],
+    "child_cache_cleaned": child_cache_cleaned,
+    "timeout_ok": timeout_ok,
+    "timeout_cleaned": timeout_cleaned,
+    "env_untouched_during": env_during_probe == [sentinel_cache],
+    "env_preserved": env_after == sentinel_cache,
     "gil": sys._is_gil_enabled(),
     "cpu_t": cpu_t,
     "ext_t": ext_t,
@@ -267,6 +491,12 @@ print(json.dumps({
         cache_dir,
     )
     assert result["mode"] in ("aten", "cpp")
+    assert result["spawned_python"] is True
+    assert result["python_gil_forwarded"] is True
+    assert result["child_cache_cleaned"] is True
+    assert result["timeout_ok"] is False
+    assert result["timeout_cleaned"] is True
+    assert result["env_untouched_during"] is True
     assert result["env_preserved"] is True
     assert result["gil"] is False
     assert result["cpu_t"] == []

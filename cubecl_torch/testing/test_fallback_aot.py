@@ -344,8 +344,127 @@ print(json.dumps({
     }
 
 
+def test_snapshot_preserves_live_module_state_on_region_and_inner_fallback(cache_dir):
+    """F02: Graph snapshotting preserves live registered buffers/params on both region and inner fallback."""
+    result = run_python(
+        """
+import functools
+from cubecl_torch.compiler.errors import UnsupportedCubeCL
+from cubecl_torch.inductor import backend as cb
+from cubecl_torch.inductor.fallback import FallbackRecorder
+
+# 1. Region fallback mutating a module-owned registered buffer (get_attr) must update the live buffer.
+class StatefulBufferMod(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("buf", torch.ones(8, device="cuda"))
+
+    def forward(self, x):
+        self.buf.add_(x)
+        return self.buf * 2.0
+
+mod = StatefulBufferMod()
+buf_ptr_before = mod.buf.data_ptr()
+rec_reg = FallbackRecorder()
+backend = functools.partial(
+    ci.compile_backend, tuning="baseline", fallback="graceful", provenance=rec_reg
+)
+x = torch.full((8,), 3.0, device="cuda")
+out = torch.compile(mod, backend=backend)(x)
+region_same_ptr = mod.buf.data_ptr() == buf_ptr_before
+region_buf_val = mod.buf.detach().cpu().tolist()
+region_out_val = out.detach().cpu().tolist()
+region_cats = [e.category for e in rec_reg.accepted_events()]
+
+# 2. Inner compilation that mutates gm.graph in place before raising UnsupportedCubeCL
+#    must still wrap the untouched pre-lowering sub_gm_orig with live buffer identity.
+class InnerBufRoot(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("state", torch.full((4,), 10.0, device="cuda"))
+
+root = InnerBufRoot()
+state_ptr_before = root.state.data_ptr()
+g = torch.fx.Graph()
+x_node = g.placeholder("x")
+s_node = g.get_attr("state")
+add_node = g.call_function(torch.ops.aten.add.Tensor, (s_node, x_node))
+g.output((add_node,))
+inner_gm = torch.fx.GraphModule(root, g)
+
+def mutating_failing_inner(gm, example_inputs, *args, **kwargs):
+    # Mutate gm.graph in place (as post_grad_passes can) before failing.
+    for n in list(gm.graph.nodes):
+        if n.op == "call_function":
+            n.target = torch.ops.aten.mul.Tensor
+    gm.recompile()
+    raise UnsupportedCubeCL("simulated post-grad unsupported op")
+
+rec_inner = FallbackRecorder()
+wrapped_inner = cb._graceful_graph(
+    mutating_failing_inner,
+    recorder=rec_inner,
+    staged_recorder=None,
+    region_index=0,
+    synchronous_box=[False],
+    escalation_box=None,
+)
+sample = torch.full((4,), 2.0, device="cuda")
+code = wrapped_inner(inner_gm, [sample])
+(inner_out,) = code([sample])
+inner_val = inner_out.detach().cpu().tolist()
+inner_same_ptr = code.gm.state.data_ptr() == state_ptr_before
+
+# 3. Nested GraphModule owning extra_buf referenced only from the outer graph via get_attr("sub.extra_buf").
+from cubecl_torch.inductor.fallback import snapshot_graph_module
+
+g_sub = torch.fx.Graph()
+xs = g_sub.placeholder("x")
+ys = g_sub.call_function(torch.ops.aten.relu.default, (xs,))
+g_sub.output(ys)
+sub_gm = torch.fx.GraphModule({}, g_sub)
+sub_gm.register_buffer("extra_buf", torch.full((4,), 5.0, device="cuda"))
+extra_ptr = sub_gm.extra_buf.data_ptr()
+
+g_outer = torch.fx.Graph()
+xo = g_outer.placeholder("x")
+h = g_outer.call_module("sub", (xo,))
+eb = g_outer.get_attr("sub.extra_buf")
+yo = g_outer.call_function(torch.ops.aten.add.Tensor, (h, eb))
+g_outer.output((yo,))
+outer_root = torch.nn.Module()
+outer_root.sub = sub_gm
+outer_gm = torch.fx.GraphModule(outer_root, g_outer)
+snap_outer = snapshot_graph_module(outer_gm)
+(nested_out,) = snap_outer(torch.full((4,), 2.0, device="cuda"))
+nested_val = nested_out.detach().cpu().tolist()
+nested_same_ptr = snap_outer.sub.extra_buf.data_ptr() == extra_ptr
+
+print(json.dumps({
+    "region_same_ptr": region_same_ptr,
+    "region_buf_val": region_buf_val,
+    "region_out_val": region_out_val,
+    "region_cats": region_cats,
+    "inner_val": inner_val,
+    "inner_same_ptr": inner_same_ptr,
+    "nested_val": nested_val,
+    "nested_same_ptr": nested_same_ptr,
+}))
+""",
+        cache_dir,
+    )
+    assert result["region_same_ptr"] is True
+    assert result["region_buf_val"] == [4.0] * 8
+    assert result["region_out_val"] == [8.0] * 8
+    assert result["region_cats"] == ["region_fallback"]
+    assert result["inner_val"] == [12.0] * 4
+    assert result["inner_same_ptr"] is True
+    assert result["nested_val"] == [7.0] * 4
+    assert result["nested_same_ptr"] is True
+
+
 def test_dynamic_lazy_backward_gate_b_escalation_not_swallowed_by_aot(cache_dir):
-    """Under dynamic=True + lazy backward, Gate B escalation is captured via escalation_box (not swallowed)."""
+    """Under dynamic=True + lazy backward, Gate B escalation is captured via escalation_box and stages provenance (F04)."""
     result = run_python(
         """
 import functools
@@ -385,14 +504,21 @@ finally:
     fb.verify_eager_replacement = orig_verify
 
 cats = [e.category for e in rec.accepted_events()]
+abandoned = [
+    a for a in rec.recovery_attempts() if a.get("outcome") == "abandoned_by_region_fallback"
+]
 print(json.dumps({
     "out_match": torch.allclose(y, y_ref, atol=1e-4, rtol=1e-4),
     "gx_match": torch.allclose(x.grad, ref_gx, atol=1e-4, rtol=1e-4),
     "cats": cats,
+    "abandoned_count": len(abandoned),
+    "abandoned_phases": sorted({a["phase"] for a in abandoned}),
 }))
 """,
         cache_dir,
     )
     assert result["out_match"] is True
     assert result["gx_match"] is True
-    assert "region_fallback" in result["cats"]
+    assert result["cats"] == ["region_fallback"]
+    assert result["abandoned_count"] > 0
+    assert result["abandoned_phases"] == ["fwd"]

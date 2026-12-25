@@ -2,7 +2,6 @@
 
 import contextlib
 import contextvars
-import copy
 import threading
 from functools import partial
 
@@ -82,15 +81,27 @@ def _compile_with_policy(gm, inputs, **options):
     recorder = options["provenance"]
     region_index = options["region_index"]
     # compile_fx takes ownership of gm and may mutate it in place (pre-grad
-    # passes). Keep an untouched copy for Gate B and RegionEagerWrapper.
-    gm_orig = copy.deepcopy(gm)
+    # passes). Snapshot only the FX graph while keeping exact live parameter,
+    # buffer, and stateful module identities.
+    gm_orig = _fallback.snapshot_graph_module(gm)
     escalation_box: list = [None]
+    region_staged = (
+        _fallback.FallbackRecorder(nvtx=recorder.nvtx) if recorder is not None else None
+    )
 
     def _finish_region_fallback(orig_exc, reason):
-        ok, _ = _fallback.verify_eager_replacement(gm_orig)
+        ok, _ = _fallback.verify_eager_replacement(gm_orig, example_inputs=inputs)
         if not ok:
+            if recorder is not None and region_staged is not None:
+                recorder.abandon_staged(
+                    region_staged,
+                    reason=f"region_fallback_ineligible:{reason}",
+                    outcome="abandoned_before_commit",
+                )
             raise orig_exc from None
         if recorder is not None:
+            if region_staged is not None:
+                recorder.abandon_staged(region_staged, reason=reason)
             recorder.record_accepted(
                 "region_fallback",
                 phase="region",
@@ -104,12 +115,24 @@ def _compile_with_policy(gm, inputs, **options):
         )
 
     try:
-        compiled = _compile(gm, inputs, escalation_box=escalation_box, **options)
+        compiled = _compile(
+            gm,
+            inputs,
+            escalation_box=escalation_box,
+            staged_recorder=region_staged,
+            **options,
+        )
     except _fallback._EscalateToRegionFallback as esc:
         return _finish_region_fallback(esc.original, esc.reason)
     except Exception as exc:
         classified = _fallback.classify_recoverable_exception(exc)
         if classified is None:
+            if recorder is not None and region_staged is not None:
+                recorder.abandon_staged(
+                    region_staged,
+                    reason=f"unrecoverable:{type(exc).__name__}",
+                    outcome="abandoned_before_commit",
+                )
             raise
         _, reason = classified
         return _finish_region_fallback(exc, reason)
@@ -120,6 +143,8 @@ def _compile_with_policy(gm, inputs, **options):
     if escalation_box[0] is not None:
         orig_exc, reason = escalation_box[0]
         return _finish_region_fallback(orig_exc, reason)
+    if recorder is not None and region_staged is not None:
+        recorder.commit_staged(region_staged)
     return compiled
 
 
@@ -168,7 +193,15 @@ def _with_cpu_dispatch(inner, *, cpu_policy):
     return compile_graph
 
 
-def _graceful_graph(inner, *, recorder, region_index, synchronous_box, escalation_box):
+def _graceful_graph(
+    inner,
+    *,
+    recorder,
+    staged_recorder,
+    region_index,
+    synchronous_box,
+    escalation_box,
+):
     """Graceful inner_compile boundary: independent fwd/bwd/inference fallback."""
 
     def compile_graph(gm, example_inputs, *args, **kwargs):
@@ -178,6 +211,14 @@ def _graceful_graph(inner, *, recorder, region_index, synchronous_box, escalatio
             phase = "inference"
         else:
             phase = "fwd"
+        # Snapshot the pre-lowering graph before post_grad_passes can mutate gm
+        # in place while preserving exact live buffer/parameter/module identities.
+        sub_gm_orig = _fallback.snapshot_graph_module(gm)
+        target_recorder = (
+            staged_recorder
+            if (synchronous_box[0] and staged_recorder is not None)
+            else recorder
+        )
         staged: list = []
         token = _staged_nodes.set(staged)
         try:
@@ -187,7 +228,9 @@ def _graceful_graph(inner, *, recorder, region_index, synchronous_box, escalatio
             if classified is None:
                 raise
             _, reason = classified
-            ok, _ = _fallback.verify_eager_replacement(gm)
+            ok, _ = _fallback.verify_eager_replacement(
+                sub_gm_orig, example_inputs=example_inputs
+            )
             if not ok:
                 if synchronous_box[0]:
                     if escalation_box is not None and escalation_box[0] is None:
@@ -195,15 +238,15 @@ def _graceful_graph(inner, *, recorder, region_index, synchronous_box, escalatio
                     raise _fallback._EscalateToRegionFallback(exc, reason) from None
                 raise
             fallback_code = _fallback.make_eager_fallback_output_code(
-                gm,
+                sub_gm_orig,
                 phase=phase,
                 reason=reason,
                 recorder=recorder,
                 region_index=region_index,
             )
             fallback_code.post_compile(example_inputs, None, kwargs)
-            if recorder is not None:
-                recorder.record_accepted(
+            if target_recorder is not None:
+                target_recorder.record_accepted(
                     "inner_graph_fallback",
                     phase=phase,
                     reason=reason,
@@ -216,10 +259,10 @@ def _graceful_graph(inner, *, recorder, region_index, synchronous_box, escalatio
             _staged_nodes.reset(token)
 
         # Commit extern/CPU provenance ONLY for final accepted compilations.
-        if recorder is not None and staged:
+        if target_recorder is not None and staged:
             cpu_targets, extern_targets = _fallback.classify_extern_nodes(staged)
             for target in cpu_targets:
-                recorder.record_accepted(
+                target_recorder.record_accepted(
                     "cpu_execution",
                     phase=phase,
                     reason="cpu_device_dispatch",
@@ -228,7 +271,7 @@ def _graceful_graph(inner, *, recorder, region_index, synchronous_box, escalatio
                     region_index=region_index,
                 )
             for target in extern_targets:
-                recorder.record_accepted(
+                target_recorder.record_accepted(
                     "inductor_extern",
                     phase=phase,
                     reason="inductor_extern",
@@ -327,6 +370,7 @@ def _compile(
     provenance=None,
     region_index=None,
     escalation_box=None,
+    staged_recorder=None,
 ):
     if rng_policy not in ("generated", "aten_extern"):
         raise UnsupportedPolicyContract("unsupported explicit RNG execution policy")
@@ -405,6 +449,7 @@ def _compile(
         compile_options["inner_compile"] = _graceful_graph(
             compile_options.get("inner_compile", compile_fx_inner),
             recorder=provenance,
+            staged_recorder=staged_recorder,
             region_index=region_index,
             synchronous_box=synchronous_box,
             escalation_box=escalation_box,
