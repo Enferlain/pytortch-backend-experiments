@@ -2,6 +2,7 @@
 
 import contextlib
 import contextvars
+import copy
 import threading
 from functools import partial
 
@@ -9,8 +10,9 @@ from torch._inductor import config
 from torch._inductor.codegen.common import device_codegens, register_backend_for_device
 from torch._inductor.virtualized import V
 
-from cubecl_torch.compiler.errors import UnsupportedCubeCL
+from cubecl_torch.compiler.errors import UnsupportedCubeCL, UnsupportedPolicyContract
 from cubecl_torch.inductor import POLICIES, admission, diagnostics
+from cubecl_torch.inductor import fallback as _fallback
 from cubecl_torch.inductor import rejections as _rejections
 from cubecl_torch.inductor.codegen import CubeCLScheduling
 
@@ -23,6 +25,10 @@ _schedulers = {}
 _two_step_rule = contextvars.ContextVar("cubecl_two_step_rule", default=False)
 # Set while Inductor's reduce_max / reduce_min lowering runs (_install_arg_with_value).
 _arg_reduce_rule = contextvars.ContextVar("cubecl_arg_reduce_rule", default=False)
+# Staged per-attempt extern/CPU node lists for an active inner_compile call.
+_staged_nodes: contextvars.ContextVar[list | None] = contextvars.ContextVar(
+    "cubecl_staged_extern_nodes", default=None
+)
 
 
 def compile_backend(
@@ -33,6 +39,10 @@ def compile_backend(
     rng_policy="generated",
     split_policy="guarded",
     rejections="first",
+    fallback="strict",
+    cpu_policy=None,
+    provenance=None,
+    region_index=None,
 ):
     """Compile ``gm``; ``rejections="all"`` rejects once with every reason found."""
     if tuning not in POLICIES:
@@ -43,17 +53,73 @@ def compile_backend(
         raise ValueError(
             f"unsupported split policy {split_policy!r}; expected guarded or inherited"
         )
-    options = {"tuning": tuning, "rng_policy": rng_policy, "split_policy": split_policy}
+    fallback, resolved_cpu_policy = _fallback.resolve_policies(
+        fallback=fallback, cpu_policy=cpu_policy, rejections=rejections
+    )
+    options = {
+        "tuning": tuning,
+        "rng_policy": rng_policy,
+        "split_policy": split_policy,
+        "fallback": fallback,
+        "cpu_policy": resolved_cpu_policy,
+        "provenance": provenance,
+        "region_index": region_index,
+    }
     if rejections == "first":
-        return _compile(gm, inputs, **options)
-    if rejections != "all":
-        raise ValueError("rejections: first or all")
+        return _compile_with_policy(gm, inputs, **options)
     compiled = None
     # Stop: a boundary the scan cannot pass; ``reasons`` say why.
     with _rejections.collecting() as reasons, contextlib.suppress(_rejections.Stop):
         compiled = _compile(gm, inputs, **options)
     if reasons:
         raise _rejections.rejected(reasons)
+    return compiled
+
+
+def _compile_with_policy(gm, inputs, **options):
+    if options["fallback"] == "strict":
+        return _compile(gm, inputs, **options)
+    recorder = options["provenance"]
+    region_index = options["region_index"]
+    # compile_fx takes ownership of gm and may mutate it in place (pre-grad
+    # passes). Keep an untouched copy for Gate B and RegionEagerWrapper.
+    gm_orig = copy.deepcopy(gm)
+    escalation_box: list = [None]
+
+    def _finish_region_fallback(orig_exc, reason):
+        ok, _ = _fallback.verify_eager_replacement(gm_orig)
+        if not ok:
+            raise orig_exc from None
+        if recorder is not None:
+            recorder.record_accepted(
+                "region_fallback",
+                phase="region",
+                reason=reason,
+                target="gm.forward",
+                count=1,
+                region_index=region_index,
+            )
+        return _fallback.RegionEagerWrapper(
+            gm_orig, reason=reason, recorder=recorder, region_index=region_index
+        )
+
+    try:
+        compiled = _compile(gm, inputs, escalation_box=escalation_box, **options)
+    except _fallback._EscalateToRegionFallback as esc:
+        return _finish_region_fallback(esc.original, esc.reason)
+    except Exception as exc:
+        classified = _fallback.classify_recoverable_exception(exc)
+        if classified is None:
+            raise
+        _, reason = classified
+        return _finish_region_fallback(exc, reason)
+
+    # PyTorch's aot_autograd catches and suppresses exceptions from eager
+    # dynamic backward compilation when force_non_lazy_backward_lowering=False.
+    # Check escalation_box so Gate B escalations are never silently swallowed.
+    if escalation_box[0] is not None:
+        orig_exc, reason = escalation_box[0]
+        return _finish_region_fallback(orig_exc, reason)
     return compiled
 
 
@@ -85,6 +151,92 @@ def _record_graph(inner):
                 # Rejected during scheduling or code generation.
                 _rejections.reject(str(cause))
             return Unlowered()
+
+    return compile_graph
+
+
+def _with_cpu_dispatch(inner, *, cpu_policy):
+    """Ensure AOT-created CPU ops (including lazy backward) use the resolved CPU backend."""
+
+    def compile_graph(gm, example_inputs, *args, **kwargs):
+        if _fallback.graph_needs_cpu_dispatch(gm, example_inputs):
+            cpu_backend = _fallback.resolve_cpu_backend(cpu_policy)
+            with config.patch({"disable_cpp_codegen": cpu_backend == "aten"}):
+                return inner(gm, example_inputs, *args, **kwargs)
+        return inner(gm, example_inputs, *args, **kwargs)
+
+    return compile_graph
+
+
+def _graceful_graph(inner, *, recorder, region_index, synchronous_box, escalation_box):
+    """Graceful inner_compile boundary: independent fwd/bwd/inference fallback."""
+
+    def compile_graph(gm, example_inputs, *args, **kwargs):
+        if kwargs.get("is_backward"):
+            phase = "bwd"
+        elif kwargs.get("is_inference"):
+            phase = "inference"
+        else:
+            phase = "fwd"
+        staged: list = []
+        token = _staged_nodes.set(staged)
+        try:
+            result = inner(gm, example_inputs, *args, **kwargs)
+        except Exception as exc:
+            classified = _fallback.classify_recoverable_exception(exc)
+            if classified is None:
+                raise
+            _, reason = classified
+            ok, _ = _fallback.verify_eager_replacement(gm)
+            if not ok:
+                if synchronous_box[0]:
+                    if escalation_box is not None and escalation_box[0] is None:
+                        escalation_box[0] = (exc, reason)
+                    raise _fallback._EscalateToRegionFallback(exc, reason) from None
+                raise
+            fallback_code = _fallback.make_eager_fallback_output_code(
+                gm,
+                phase=phase,
+                reason=reason,
+                recorder=recorder,
+                region_index=region_index,
+            )
+            fallback_code.post_compile(example_inputs, None, kwargs)
+            if recorder is not None:
+                recorder.record_accepted(
+                    "inner_graph_fallback",
+                    phase=phase,
+                    reason=reason,
+                    target=f"{phase}_gm.forward",
+                    count=1,
+                    region_index=region_index,
+                )
+            return fallback_code
+        finally:
+            _staged_nodes.reset(token)
+
+        # Commit extern/CPU provenance ONLY for final accepted compilations.
+        if recorder is not None and staged:
+            cpu_targets, extern_targets = _fallback.classify_extern_nodes(staged)
+            for target in cpu_targets:
+                recorder.record_accepted(
+                    "cpu_execution",
+                    phase=phase,
+                    reason="cpu_device_dispatch",
+                    target=target,
+                    count=1,
+                    region_index=region_index,
+                )
+            for target in extern_targets:
+                recorder.record_accepted(
+                    "inductor_extern",
+                    phase=phase,
+                    reason="inductor_extern",
+                    target=target,
+                    count=1,
+                    region_index=region_index,
+                )
+        return result
 
     return compile_graph
 
@@ -163,9 +315,21 @@ def _install_arg_with_value():
             lowering.lowerings[key] = wrapped_min
 
 
-def _compile(gm, inputs, *, tuning, rng_policy, split_policy):
+def _compile(
+    gm,
+    inputs,
+    *,
+    tuning,
+    rng_policy,
+    split_policy,
+    fallback="strict",
+    cpu_policy="strict",
+    provenance=None,
+    region_index=None,
+    escalation_box=None,
+):
     if rng_policy not in ("generated", "aten_extern"):
-        raise UnsupportedCubeCL("unsupported explicit RNG execution policy")
+        raise UnsupportedPolicyContract("unsupported explicit RNG execution policy")
     from cubecl_torch.inductor.choices import CubeCLChoices
     from cubecl_torch.inductor.index_masks import widen_mask_indices
 
@@ -173,7 +337,8 @@ def _compile(gm, inputs, *, tuning, rng_policy, split_policy):
     backend_name = "cubecl_torch_" + tuning
     _schedulers[backend_name] = partial(CubeCLScheduling, tuning=tuning)
     choices_class = CubeCLChoices if split_policy == "guarded" else None
-    admission.check_graph(gm, inputs)
+    allow_cpu = cpu_policy != "strict"
+    admission.check_graph(gm, inputs, allow_cpu=allow_cpu)
     from torch._inductor.codegen.common import init_backend_registration
     from torch._inductor.compile_fx import compile_fx, compile_fx_inner
 
@@ -201,11 +366,20 @@ def _compile(gm, inputs, *, tuning, rng_policy, split_policy):
 
     def pre_fusion(nodes):
         nodes = previous_pass(nodes) if previous_pass else nodes
+        staged = _staged_nodes.get()
+        if staged is not None:
+            staged.extend(nodes)
         return admission.pre_fusion(widen_mask_indices(nodes))
 
     extra_patches = (
         {} if choices_class is None else {"inductor_choices_class": choices_class}
     )
+    if allow_cpu and _fallback.graph_needs_cpu_dispatch(gm, inputs):
+        cpu_backend = _fallback.resolve_cpu_backend(cpu_policy)
+        extra_patches["disable_cpp_codegen"] = cpu_backend == "aten"
+    if fallback == "graceful":
+        extra_patches.update(_fallback.GRACEFUL_LAYOUT_PATCHES)
+
     compile_options = {}
     if choices_class is not None:
         # Initialize the caller's lazy handler before compile_fx patches the
@@ -217,26 +391,43 @@ def _compile(gm, inputs, *, tuning, rng_policy, split_policy):
                 return compile_fx_inner(*args, **kwargs)
 
         compile_options["inner_compile"] = inner_with_choices
+    if allow_cpu:
+        compile_options["inner_compile"] = _with_cpu_dispatch(
+            compile_options.get("inner_compile", compile_fx_inner),
+            cpu_policy=cpu_policy,
+        )
     if _rejections.recording():
         compile_options["inner_compile"] = _record_graph(
             compile_options.get("inner_compile", compile_fx_inner)
         )
-    return compile_fx(
-        gm,
-        inputs,
-        **compile_options,
-        config_patches={
-            **extra_patches,
-            "cuda_backend": backend_name,
-            "compile_threads": 1,
-            "fx_graph_cache": False,
-            "fallback_random": rng_policy == "aten_extern",
-            "_pre_fusion_custom_pass": pre_fusion,
-            "triton.cudagraphs": False,
-            "inplace_buffers": False,
-            "benchmark_kernel": False,
-            "combo_kernels": False,
-            "triton.coalesce_tiling_analysis": False,
-            "joint_graph_constant_folding": False,
-        },
-    )
+    synchronous_box = [True]
+    if fallback == "graceful":
+        compile_options["inner_compile"] = _graceful_graph(
+            compile_options.get("inner_compile", compile_fx_inner),
+            recorder=provenance,
+            region_index=region_index,
+            synchronous_box=synchronous_box,
+            escalation_box=escalation_box,
+        )
+    try:
+        return compile_fx(
+            gm,
+            inputs,
+            **compile_options,
+            config_patches={
+                **extra_patches,
+                "cuda_backend": backend_name,
+                "compile_threads": 1,
+                "fx_graph_cache": False,
+                "fallback_random": rng_policy == "aten_extern",
+                "_pre_fusion_custom_pass": pre_fusion,
+                "triton.cudagraphs": False,
+                "inplace_buffers": False,
+                "benchmark_kernel": False,
+                "combo_kernels": False,
+                "triton.coalesce_tiling_analysis": False,
+                "joint_graph_constant_folding": False,
+            },
+        )
+    finally:
+        synchronous_box[0] = False

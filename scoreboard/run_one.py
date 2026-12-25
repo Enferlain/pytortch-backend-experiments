@@ -6,12 +6,16 @@ Paths:
   cubecl  Inductor + the CubeCL backend (cubecl_torch.inductor), GIL must stay off
 
 CubeCL rejections:
-  --on-reject fail    stop at the first rejected region and report it (default)
-  --on-reject record  record every rejected region, run it eagerly and continue.
-                      Each region is scanned past its first unsupported feature, so
-                      it lists every distinct reason found (forward and backward).
-                      Inventory only: rejected regions are reported as unsupported,
-                      never as CubeCL coverage, and timings are labelled accordingly.
+  --on-reject fail      stop at the first rejected region and report it (default)
+  --on-reject record    record every rejected region, run it eagerly and continue.
+                        Each region is scanned past its first unsupported feature, so
+                        it lists every distinct reason found (forward and backward).
+                        Inventory only: rejected regions are reported as unsupported,
+                        never as CubeCL coverage, and timings are labelled accordingly.
+  --on-reject fallback  run with ``fallback="graceful"`` and record structured 5-way
+                        provenance (inductor_extern, cpu_execution, node_fallback,
+                        inner_graph_fallback, region_fallback) and fallback timings
+                        separately from CubeCL coverage.
 """
 
 from __future__ import annotations
@@ -43,7 +47,9 @@ parser.add_argument("--out", required=True)
 parser.add_argument("--device", default="cuda:0")
 parser.add_argument("--warmup", type=int, default=3)
 parser.add_argument("--steps", type=int, default=10)
-parser.add_argument("--on-reject", choices=("fail", "record"), default="fail")
+parser.add_argument(
+    "--on-reject", choices=("fail", "record", "fallback"), default="fail"
+)
 parser.add_argument("--batch", type=int)
 parser.add_argument("--resolution", type=int)
 parser.add_argument("--blocks", type=int)
@@ -86,16 +92,26 @@ if args.path == "cubecl":
     guard.install()  # Triton must be absent and unimportable.
 import torch
 
+FALLBACK_RECORDER = None
 if args.path == "cubecl":
     import cubecl_torch.inductor
+    from cubecl_torch.inductor.fallback import FallbackRecorder
 
     # Must precede any torch._inductor import (model imports pull it in).
     cubecl_torch.inductor.install()
-    # Record mode scans past the first unsupported feature of each region.
-    cubecl_compile = functools.partial(
-        cubecl_torch.inductor.compile_backend,
-        rejections="all" if args.on_reject == "record" else "first",
-    )
+    if args.on_reject == "fallback":
+        FALLBACK_RECORDER = FallbackRecorder(nvtx=True)
+        cubecl_compile = functools.partial(
+            cubecl_torch.inductor.compile_backend,
+            fallback="graceful",
+            provenance=FALLBACK_RECORDER,
+        )
+    else:
+        # Record mode scans past the first unsupported feature of each region.
+        cubecl_compile = functools.partial(
+            cubecl_torch.inductor.compile_backend,
+            rejections="all" if args.on_reject == "record" else "first",
+        )
 gil("after_backend_import")
 
 from scoreboard.workloads import WORKLOADS, source_revision
@@ -172,7 +188,10 @@ def cubecl_backend(gm, inputs):
     }
     REGIONS.append(region)
     try:
-        compiled = cubecl_compile(gm, inputs)
+        if args.on_reject == "fallback":
+            compiled = cubecl_compile(gm, inputs, region_index=region["index"])
+        else:
+            compiled = cubecl_compile(gm, inputs)
     except torch._dynamo.exc.RestartAnalysis:
         # Dynamo control flow (e.g. specializing a float the tensorify pass
         # cannot keep symbolic), not a rejection: Dynamo retraces the region.
@@ -184,9 +203,36 @@ def cubecl_backend(gm, inputs):
         region["reasons"] = getattr(e, "reasons", None) or {
             region["reason"].split("\n")[0][:300]: 1
         }
-        if args.on_reject == "fail":
+        if args.on_reject in ("fail", "fallback"):
             raise
         return gm.forward
+    if args.on_reject == "fallback" and FALLBACK_RECORDER is not None:
+        region_events = [
+            ev
+            for ev in FALLBACK_RECORDER.accepted_events()
+            if ev.region_index == region["index"]
+        ]
+        fb_events = [
+            ev
+            for ev in region_events
+            if ev.category
+            in ("region_fallback", "inner_graph_fallback", "node_fallback")
+        ]
+        if any(ev.category == "region_fallback" for ev in fb_events):
+            region["status"] = "region_fallback"
+        elif any(ev.category == "inner_graph_fallback" for ev in fb_events):
+            region["status"] = "inner_graph_fallback"
+        elif any(ev.category == "node_fallback" for ev in fb_events):
+            region["status"] = "node_fallback"
+        elif not any(
+            isinstance(x, torch.Tensor) and x.device.type == "cuda" for x in inputs
+        ):
+            region["status"] = "cpu_execution"
+        else:
+            region["status"] = "cubecl"
+        if fb_events:
+            region["reasons"] = dict(Counter(ev.reason for ev in fb_events))
+        return compiled
     region["status"] = "cubecl"
     return compiled
 
@@ -280,13 +326,38 @@ def timed_steps(step, count):
 def kernel_census(step):
     from torch.profiler import ProfilerActivity, profile
 
+    activities = [ProfilerActivity.CUDA]
+    correlate_fallback = args.path == "cubecl" and args.on_reject == "fallback"
+    if correlate_fallback:
+        activities.append(ProfilerActivity.CPU)
     torch.cuda.synchronize(device)
-    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+    with profile(activities=activities) as prof:
         step()
         torch.cuda.synchronize(device)
     events = prof.profiler.kineto_results.events()
+    fallback_corrs = set()
+    if correlate_fallback:
+        ranges_by_tid = {}
+        for e in events:
+            if e.name().startswith("cubecl_fallback:"):
+                ranges_by_tid.setdefault(e.start_thread_id(), []).append(
+                    (e.start_ns(), e.end_ns())
+                )
+        if ranges_by_tid:
+            for e in events:
+                cid = e.correlation_id()
+                if cid and e.device_type() == torch.autograd.DeviceType.CPU:
+                    t_ranges = ranges_by_tid.get(e.start_thread_id())
+                    if t_ranges and any(
+                        rs <= e.start_ns() and e.end_ns() <= re for rs, re in t_ranges
+                    ):
+                        fallback_corrs.add(cid)
     kernels = [
-        (e.name(), (e.end_ns() - e.start_ns()) / 1000)
+        (
+            e.name(),
+            (e.end_ns() - e.start_ns()) / 1000,
+            e.correlation_id() in fallback_corrs,
+        )
         for e in events
         if e.device_type() == torch.autograd.DeviceType.CUDA
         and e.activity_type() == "kernel"
@@ -294,18 +365,17 @@ def kernel_census(step):
     # Direct evidence that CUDA graph replay happened (mode="reduce-overhead" alone does not prove it).
     graph_launches = sum("cudaGraphLaunch" in e.name() for e in events)
     by_class, by_name = {}, {}
-    for name, us in kernels:
-        c = by_class.setdefault(kernel_class(name), {"calls": 0, "us": 0.0})
+    for name, us, is_fallback in kernels:
+        cls = "fallback" if is_fallback else kernel_class(name)
+        c = by_class.setdefault(cls, {"calls": 0, "us": 0.0})
         c["calls"] += 1
         c["us"] += us
-        n = by_name.setdefault(
-            name, {"class": kernel_class(name), "calls": 0, "us": 0.0}
-        )
+        n = by_name.setdefault(name, {"class": cls, "calls": 0, "us": 0.0})
         n["calls"] += 1
         n["us"] += us
     top = sorted(by_name.items(), key=lambda kv: -kv[1]["us"])[:40]
     return {
-        "total_us": sum(us for _, us in kernels),
+        "total_us": sum(us for _, us, _ in kernels),
         "kernels": len(kernels),
         "by_class": by_class,
         "cuda_graph_launches": graph_launches,
@@ -384,9 +454,30 @@ try:
     for _ in range(args.warmup):
         instance.step()
     stage = "steady_state"
+    fb_before = (
+        FALLBACK_RECORDER.summary()["execution"]
+        if FALLBACK_RECORDER is not None
+        else None
+    )
     result["steady_gpu_ms"], result["steady_wall_ms"] = timed_steps(
         instance.step, args.steps
     )
+    if FALLBACK_RECORDER is not None and fb_before is not None:
+        fb_after = FALLBACK_RECORDER.summary()["execution"]
+        result["fallback_steady_per_step"] = {
+            cat: {
+                "calls": (
+                    fb_after[cat]["calls"] - fb_before.get(cat, {}).get("calls", 0)
+                )
+                / args.steps,
+                "host_ms": (
+                    fb_after[cat]["host_ms"]
+                    - fb_before.get(cat, {}).get("host_ms", 0.0)
+                )
+                / args.steps,
+            }
+            for cat in fb_after
+        }
     stage = "kernel_census"
     result["gpu_kernels"] = kernel_census(instance.step)
     result["peak_memory_gib"] = torch.cuda.max_memory_allocated(device) / 2**30
@@ -411,13 +502,35 @@ finally:
         },
     }
     if args.path == "cubecl":
+        if args.on_reject == "fallback" and FALLBACK_RECORDER is not None:
+            # Refresh region statuses in case lazy backward fell back after compile_backend returned.
+            all_events = FALLBACK_RECORDER.accepted_events()
+            for r in REGIONS:
+                if r["status"] in ("restarted", "rejected"):
+                    continue
+                revents = [ev for ev in all_events if ev.region_index == r["index"]]
+                fbevents = [
+                    ev
+                    for ev in revents
+                    if ev.category
+                    in ("region_fallback", "inner_graph_fallback", "node_fallback")
+                ]
+                if any(ev.category == "region_fallback" for ev in fbevents):
+                    r["status"] = "region_fallback"
+                elif any(ev.category == "inner_graph_fallback" for ev in fbevents):
+                    r["status"] = "inner_graph_fallback"
+                elif any(ev.category == "node_fallback" for ev in fbevents):
+                    r["status"] = "node_fallback"
+                if fbevents:
+                    r["reasons"] = dict(Counter(ev.reason for ev in fbevents))
         statuses = Counter(r["status"] for r in REGIONS)
         # Regions per reason: a region counts once for each reason it was found to have.
         reasons = Counter(
             reason
             for r in REGIONS
-            if r["status"] == "rejected"
-            for reason in r["reasons"]
+            if r["status"]
+            in ("rejected", "region_fallback", "inner_graph_fallback", "node_fallback")
+            for reason in r.get("reasons", {})
         )
         result["coverage"] = {
             "regions": len(REGIONS),
@@ -425,9 +538,18 @@ finally:
             "rejection_reasons": dict(reasons.most_common()),
             "regions_detail": REGIONS,
         }
+        if FALLBACK_RECORDER is not None:
+            result["fallback_provenance"] = FALLBACK_RECORDER.summary()
         if args.on_reject == "record" and statuses.get("rejected"):
             result["config_deviations"].append(
                 "inventory run: rejected regions executed eagerly; timings are not a CubeCL result"
+            )
+        if args.on_reject == "fallback" and any(
+            statuses.get(k)
+            for k in ("region_fallback", "inner_graph_fallback", "node_fallback")
+        ):
+            result["config_deviations"].append(
+                "graceful fallback run: fallback executions are reported separately from CubeCL coverage"
             )
     write()
 

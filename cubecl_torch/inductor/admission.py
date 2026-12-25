@@ -19,7 +19,7 @@ from torch._inductor.virtualized import V
 
 from cubecl_torch.compiler import descriptor
 from cubecl_torch.compiler.descriptor import MAX_BUFFERS, MAX_RANK
-from cubecl_torch.compiler.errors import UnsupportedCubeCL
+from cubecl_torch.compiler.errors import UnsupportedCubeCL, UnsupportedPolicyContract
 from cubecl_torch.compiler.indexing import encode
 from cubecl_torch.inductor import diagnostics, rejections
 from cubecl_torch.inductor.diagnostics import TraceLog
@@ -377,36 +377,55 @@ def scalar_input(name):
 CUDA_INPUTS = "CUDA tensor inputs required"
 
 
-def input_reasons(inputs, storage_dtypes, extern_dtypes=EXTERN_INPUT_DTYPES):
+def input_reasons(
+    inputs, storage_dtypes, extern_dtypes=EXTERN_INPUT_DTYPES, *, allow_cpu=False
+):
     """Why the region's inputs are outside the backend's contract, in check order."""
     # Lifted float scalars become kernel scalar values, not tensor arguments.
     tensors = [x for x in inputs if isinstance(x, torch.Tensor) and not cpu_scalar(x)]
-    if not tensors or any(x.device.type != "cuda" for x in tensors):
-        yield CUDA_INPUTS
-        return
+    if allow_cpu:
+        if any(x.device.type not in ("cuda", "cpu") for x in tensors):
+            yield "CUDA or CPU tensor inputs required"
+            return
+        cuda_tensors = [x for x in tensors if x.device.type == "cuda"]
+    else:
+        if not tensors or any(x.device.type != "cuda" for x in tensors):
+            yield CUDA_INPUTS
+            return
+        cuda_tensors = tensors
     if any(not isinstance(x, (torch.Tensor, torch.SymInt, int)) for x in inputs):
         yield "only tensor and integer shape/stride arguments supported"
     allowed_dtypes = (*storage_dtypes, *extern_dtypes)
-    if bad := sorted({str(x.dtype) for x in tensors if x.dtype not in allowed_dtypes}):
+    if bad := sorted(
+        {str(x.dtype) for x in cuda_tensors if x.dtype not in allowed_dtypes}
+    ):
         yield (
             f"storage dtype {', '.join(bad)} unsupported ("
             + "/".join(str(t).removeprefix("torch.") for t in storage_dtypes)
             + " only)"
         )
-    if any(x.layout != torch.strided or x.ndim > MAX_RANK for x in tensors):
+    if any(x.layout != torch.strided or x.ndim > MAX_RANK for x in cuda_tensors):
         yield f"direct strided rank 0..{MAX_RANK} inputs required"
     # SymInt comparisons deliberately retain nonnegative-stride guards.
     if any(
         s.is_negative is True if isinstance(s, sympy.Expr) else s < 0
-        for x in tensors
+        for x in cuda_tensors
         if x.layout == torch.strided
         for s in x.stride()
     ):
         yield "negative strides unsupported"
 
 
-def check_inputs(inputs, *, storage_dtypes=STORAGE, extern_dtypes=EXTERN_INPUT_DTYPES):
-    reasons = rejections.scan(input_reasons(inputs, storage_dtypes, extern_dtypes))
+def check_inputs(
+    inputs,
+    *,
+    storage_dtypes=STORAGE,
+    extern_dtypes=EXTERN_INPUT_DTYPES,
+    allow_cpu=False,
+):
+    reasons = rejections.scan(
+        input_reasons(inputs, storage_dtypes, extern_dtypes, allow_cpu=allow_cpu)
+    )
     TRACE.append(
         {
             "event": "capability",
@@ -423,7 +442,7 @@ def check_inputs(inputs, *, storage_dtypes=STORAGE, extern_dtypes=EXTERN_INPUT_D
         )
 
 
-def check_graph(gm, inputs):
+def check_graph(gm, inputs, *, allow_cpu=False):
     """Backend selection: the graph's inputs, mutation and RNG ordering contract."""
     if diagnostics.tracing():
         TRACE.append(
@@ -441,7 +460,13 @@ def check_graph(gm, inputs):
                 "graph": str(gm.graph),
             }
         )
-    check_inputs(inputs)
+    if config.align_random_eager or config.numerics == "strict":
+        msg = "unsupported RNG alignment/exact ordering contract"
+        if rejections.recording():
+            rejections.reject(msg)
+        else:
+            raise UnsupportedPolicyContract(msg)
+    check_inputs(inputs, allow_cpu=allow_cpu)
     for n in gm.graph.nodes:
         schema = getattr(n.target, "_schema", None)
         if (
@@ -462,8 +487,6 @@ def check_graph(gm, inputs):
                 "unsupported user-visible mutation/alias pattern; functional atomic destinations only"
             )
             break
-    if config.align_random_eager or config.numerics == "strict":
-        rejections.reject("unsupported RNG alignment/exact ordering contract")
 
 
 def call_methods(node):
@@ -489,6 +512,10 @@ def node_reason(node):
 def node_reasons(node):
     """Every reason ``node`` cannot be generated, the first being the fail-fast one."""
     if not isinstance(node, SchedulerNode):
+        return
+    device = node.get_device() if getattr(node, "node", None) is not None else None
+    if device is not None and device.type == "cpu":
+        # CPU scheduler nodes are lowered by Inductor's CPU backend, not CubeCL.
         return
     if call_methods(node) & RNG_OPS:
         yield from rng_reasons(node)

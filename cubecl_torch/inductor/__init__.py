@@ -6,7 +6,7 @@ edits Inductor into the cache root, pinned to one PyTorch wheel), then pass
 neither Inductor nor the overlay.
 """
 
-from cubecl_torch.compiler.errors import UnsupportedCubeCL
+from cubecl_torch.compiler.errors import UnsupportedCubeCL, UnsupportedPolicyContract
 
 POLICIES = (
     "first_use",
@@ -17,8 +17,18 @@ POLICIES = (
     "adjacent_merge_diagnostic",
     "reference512_diagnostic",
 )
+FALLBACK_POLICIES = ("strict", "graceful")
+CPU_POLICIES = ("strict", "auto", "aten", "cpp")
 
-__all__ = ["POLICIES", "UnsupportedCubeCL", "compile_backend", "install"]
+__all__ = [
+    "CPU_POLICIES",
+    "FALLBACK_POLICIES",
+    "POLICIES",
+    "UnsupportedCubeCL",
+    "UnsupportedPolicyContract",
+    "compile_backend",
+    "install",
+]
 
 
 def install(*, precision_casts=True):
@@ -36,6 +46,10 @@ def compile_backend(
     rng_policy="generated",
     split_policy="guarded",
     rejections="first",
+    fallback="strict",
+    cpu_policy=None,
+    provenance=None,
+    region_index=None,
 ):
     """``torch.compile`` backend.
 
@@ -53,6 +67,12 @@ def compile_backend(
     ``rejections="all"`` (inventory runs) scans past the first unsupported
     feature and rejects once; the ``UnsupportedCubeCL`` carries ``reasons``,
     every distinct reason with its count (see ``inductor.rejections``).
+
+    ``fallback`` selects ``"strict"`` (default, fail-fast) or ``"graceful"``
+    (layered GIL-free fallback with structured provenance). ``cpu_policy``
+    controls CPU/mixed-device dispatch independently (``"strict"``, ``"auto"``,
+    ``"aten"``, or ``"cpp"``; defaults to ``"strict"`` under strict fallback
+    and ``"auto"`` under graceful fallback).
     """
     install()
     from cubecl_torch.inductor.backend import compile_backend as compile_cubecl
@@ -64,4 +84,8 @@ def compile_backend(
         rng_policy=rng_policy,
         split_policy=split_policy,
         rejections=rejections,
+        fallback=fallback,
+        cpu_policy=cpu_policy,
+        provenance=provenance,
+        region_index=region_index,
     )

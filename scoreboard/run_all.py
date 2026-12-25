@@ -40,7 +40,9 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--workloads", default="sdxl,anima,optimizer")
 parser.add_argument("--paths", default="eager,triton,cubecl")
 parser.add_argument("--out-dir")
-parser.add_argument("--on-reject", choices=("fail", "record"), default="fail")
+parser.add_argument(
+    "--on-reject", choices=("fail", "record", "fallback"), default="fail"
+)
 parser.add_argument("--timeout", type=int, default=3 * 3600, help="seconds per run")
 parser.add_argument(
     "--passthrough",
@@ -58,6 +60,8 @@ out = Path(
 )
 if args.on_reject == "record" and not args.out_dir:
     out = out.with_name(out.name + "-inventory")
+elif args.on_reject == "fallback" and not args.out_dir:
+    out = out.with_name(out.name + "-fallback")
 out.mkdir(parents=True, exist_ok=True)
 
 for workload in args.workloads.split(","):

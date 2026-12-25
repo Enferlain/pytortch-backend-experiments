@@ -83,7 +83,12 @@ def reasons_table(results):
             continue
         regions, found = {}, {}
         for region in (r.get("coverage") or {}).get("regions_detail", []):
-            if region["status"] != "rejected":
+            if region["status"] not in (
+                "rejected",
+                "region_fallback",
+                "inner_graph_fallback",
+                "node_fallback",
+            ):
                 continue
             for reason, n in region_reasons(region).items():
                 # One row per reason, whichever shape symbols (s33, s53, ...) it names.
@@ -106,7 +111,12 @@ def family_rollup(results):
         if p != "cubecl":
             continue
         for region in (r.get("coverage") or {}).get("regions_detail", []):
-            if region["status"] != "rejected":
+            if region["status"] not in (
+                "rejected",
+                "region_fallback",
+                "inner_graph_fallback",
+                "node_fallback",
+            ):
                 continue
             families = {}
             for reason in region_reasons(region):
@@ -132,14 +142,29 @@ def family_rollup(results):
 
 
 def cost_table(results):
-    lines = [
-        (
-            "| Workload | Path | Step GPU-elapsed ms (median) | Kernel sum ms | Generated ms | Vendor-library ms "
-            "| Attention ms | ATen/other ms | vs eager | vs Triton | First step s | Peak GiB | Output rel err "
-            "| Grad-norm rel err (max) |"
-        ),
-        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
-    ]
+    has_fallback = any(
+        "fallback" in ((r.get("gpu_kernels") or {}).get("by_class") or {})
+        or r.get("fallback_provenance")
+        for r in results.values()
+    )
+    if has_fallback:
+        lines = [
+            (
+                "| Workload | Path | Step GPU-elapsed ms (median) | Kernel sum ms | Generated ms | Vendor-library ms "
+                "| Attention ms | Fallback ms | ATen/other ms | vs eager | vs Triton | First step s | Peak GiB | Output rel err "
+                "| Grad-norm rel err (max) |"
+            ),
+            "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+        ]
+    else:
+        lines = [
+            (
+                "| Workload | Path | Step GPU-elapsed ms (median) | Kernel sum ms | Generated ms | Vendor-library ms "
+                "| Attention ms | ATen/other ms | vs eager | vs Triton | First step s | Peak GiB | Output rel err "
+                "| Grad-norm rel err (max) |"
+            ),
+            "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+        ]
     for (w, p), r in sorted(
         results.items(), key=lambda kv: (kv[0][0], PATHS.index(kv[0][1]))
     ):
@@ -151,10 +176,13 @@ def cost_table(results):
         ratio = {q: f"{step / v:.2f}×" if step and v else "–" for q, v in ref.items()}
         kernels = r.get("gpu_kernels") or {}
         c = r.get("correctness") or {}
+        fb_col = (
+            f" {ms(class_us(r, lambda k: k == 'fallback'))} |" if has_fallback else ""
+        )
         lines.append(
             f"| {w} | {p} | {fmt(step, '.1f')} | {ms(kernels.get('total_us'))} | "
             f"{ms(class_us(r, lambda k: k.startswith(('triton_', 'cubecl'))))} | {ms(class_us(r, lambda k: k == 'vendor_library'))} | "
-            f"{ms(class_us(r, lambda k: k == 'attention'))} | {ms(class_us(r, lambda k: k == 'aten_other'))} | {ratio['eager']} | {ratio['triton']} | {fmt(r.get('first_step_s'), '.1f')} | "
+            f"{ms(class_us(r, lambda k: k == 'attention'))} |{fb_col} {ms(class_us(r, lambda k: k == 'aten_other'))} | {ratio['eager']} | {ratio['triton']} | {fmt(r.get('first_step_s'), '.1f')} | "
             f"{fmt(r.get('peak_memory_gib'), '.1f')} | {fmt(c.get('output_rel_l2_max'))} | {fmt(c.get('grad_norm_rel_max'))} |"
         )
     return "\n".join(lines)
@@ -219,38 +247,72 @@ def notes(results):
     return "\n".join(out)
 
 
+def fallback_provenance_table(results):
+    """Structured 5-way fallback provenance summary for graceful-fallback runs."""
+    rows = []
+    for (w, _p), r in sorted(results.items()):
+        fb = r.get("fallback_provenance")
+        if not fb:
+            continue
+        by_cat = fb.get("by_category") or {}
+        steady = r.get("fallback_steady_per_step") or {}
+        fb_gpu_ms = ms(class_us(r, lambda k: k == "fallback"))
+        host_ms = sum(v.get("host_ms", 0.0) for v in steady.values())
+        cats = [
+            "inductor_extern",
+            "cpu_execution",
+            "node_fallback",
+            "inner_graph_fallback",
+            "region_fallback",
+        ]
+        counts = [str((by_cat.get(c) or {}).get("count", 0)) for c in cats]
+        rows.append(
+            f"| {w} | {' | '.join(counts)} | {fb_gpu_ms} | {fmt(host_ms, '.2f')} | {len(fb.get('recovery_attempts') or [])} |"
+        )
+    if not rows:
+        return ""
+    header = [
+        "| Workload | `inductor_extern` | `cpu_execution` | `node_fallback` | `inner_graph_fallback` | `region_fallback` | Fallback GPU ms | Fallback host ms/step | Recovery attempts |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    return "\n".join(header + rows)
+
+
 def render(directory: Path) -> str:
     results = load(directory)
-    return (
-        "\n\n".join(
-            [
-                f"# Scoreboard — {directory.name}",
-                (
-                    "Step time is the CUDA-event interval around one training/optimizer step (includes GPU idle gaps, so host-bound "
-                    "steps show up). Kernel columns sum CUPTI kernel durations from one profiled step. *Generated* = Inductor "
-                    "kernels (Triton or CubeCL); *ATen/other* mixes eager code outside compiled regions, extern ATen calls and "
-                    "fallbacks."
-                ),
-                "## Coverage",
-                coverage_table(results),
-                "## Families needed",
-                family_rollup(results),
-                "## Rejection reasons",
-                (
-                    "Inventory (`--on-reject record`) runs scan each region past its first unsupported "
-                    "feature, forward and backward; fail-fast runs and older results list only the first."
-                ),
-                reasons_table(results),
-                "## Cost",
-                cost_table(results),
-                "## Kernel classes",
-                family_table(results),
-                "## Notes",
-                notes(results),
-            ]
-        )
-        + "\n"
+    sections = [
+        f"# Scoreboard — {directory.name}",
+        (
+            "Step time is the CUDA-event interval around one training/optimizer step (includes GPU idle gaps, so host-bound "
+            "steps show up). Kernel columns sum CUPTI kernel durations from one profiled step. *Generated* = Inductor "
+            "kernels (Triton or CubeCL); *ATen/other* mixes eager code outside compiled regions, extern ATen calls and "
+            "fallbacks (in `--on-reject fallback` runs, fallback GPU kernels are separated into the `fallback` class)."
+        ),
+        "## Coverage",
+        coverage_table(results),
+    ]
+    fb_table = fallback_provenance_table(results)
+    if fb_table:
+        sections.extend(["## Fallback provenance", fb_table])
+    sections.extend(
+        [
+            "## Families needed",
+            family_rollup(results),
+            "## Rejection reasons",
+            (
+                "Inventory (`--on-reject record`) runs scan each region past its first unsupported "
+                "feature, forward and backward; fail-fast runs and older results list only the first."
+            ),
+            reasons_table(results),
+            "## Cost",
+            cost_table(results),
+            "## Kernel classes",
+            family_table(results),
+            "## Notes",
+            notes(results),
+        ]
     )
+    return "\n\n".join(sections) + "\n"
 
 
 if __name__ == "__main__":
