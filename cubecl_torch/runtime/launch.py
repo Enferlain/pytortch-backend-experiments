@@ -499,7 +499,12 @@ class LoadedKernel:
                     "dtype",
                     f"runtime tensor dtype {tensor.dtype}, contract declares {dtype}",
                 )
-            if tensor.shape != size or tensor.stride() != stride:
+            if tensor.shape != size or (
+                tensor.stride() != stride
+                and not validation.layout_matches(
+                    tensor.shape, tensor.stride(), size, stride
+                )
+            ):
                 raise LaunchContractError(
                     "layout",
                     f"runtime tensor layout {tuple(tensor.shape)}/{tuple(tensor.stride())}"

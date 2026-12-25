@@ -431,7 +431,12 @@ def _validate_composed_runtime(semantic, layout, tensors, packed_scalars):
             raise BridgeError(
                 f"buffer {i} descriptor layout has negative size, offset, or stride"
             )
-        if tuple(t.shape) != desc_size or tuple(t.stride()) != desc_stride:
+        if tuple(t.shape) != desc_size or (
+            tuple(t.stride()) != desc_stride
+            and not validation.layout_matches(
+                t.shape, t.stride(), desc_size, desc_stride
+            )
+        ):
             raise BridgeError(
                 f"buffer {i} layout {tuple(t.shape)}/{tuple(t.stride())} "
                 f"differs from descriptor {desc_size}/{desc_stride}"

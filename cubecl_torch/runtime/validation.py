@@ -266,6 +266,45 @@ def geometry_scalar_slots(semantic, layouts=None, *, extra_slots=()):
     return tuple(sorted(slots))
 
 
+def layout_matches(actual_size, actual_stride, expected_size, expected_stride):
+    """Return True iff runtime ``(actual_size, actual_stride)`` matches the guard layout.
+
+    Matches PyTorch/Inductor layout semantics:
+      - Shapes (and ranks) must match exactly.
+      - Any negative size or stride is rejected.
+      - Empty tensors (``0 in expected_size``) have no addressable elements, so
+        any non-negative strides match.
+      - Dimensions with ``size == 1`` only ever take index 0 (``0 * stride == 0``),
+        so their stride does not affect element addressing and is exempt; every
+        dimension with ``size > 1`` must match strides exactly.
+    """
+    actual_size = tuple(actual_size)
+    expected_size = tuple(expected_size)
+    if actual_size != expected_size:
+        return False
+    actual_stride = tuple(actual_stride)
+    expected_stride = tuple(expected_stride)
+    if len(actual_stride) != len(expected_stride) or len(actual_stride) != len(
+        expected_size
+    ):
+        return False
+    if (
+        any(s < 0 for s in expected_size)
+        or any(st < 0 for st in actual_stride)
+        or any(st < 0 for st in expected_stride)
+    ):
+        return False
+    if actual_stride == expected_stride:
+        return True
+    if 0 in expected_size:
+        return True
+    return all(
+        a == b
+        for s, a, b in zip(expected_size, actual_stride, expected_stride, strict=True)
+        if s > 1
+    )
+
+
 def span_elems(size, stride, offset=0):
     """Elements from ``data_ptr()`` reached by ``(size, stride, offset)``."""
     if not size:
