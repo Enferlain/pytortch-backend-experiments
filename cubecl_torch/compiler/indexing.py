@@ -9,6 +9,33 @@ from cubecl_torch.compiler.errors import UnsupportedCubeCL
 LIMIT = (1 << 63) - 1
 
 
+def is_positive_domain(expr, linear=None):
+    """Mirror ``native/src/semantic/validate.rs:positive_index`` on SymPy trees.
+
+    Rust's descriptor validator only accepts divisors structurally proven
+    positive from positive constants, positive int64 scalar slots, and
+    sums/products thereof. Rejecting expressions outside that structural domain
+    here raises ``UnsupportedCubeCL`` instead of a physical-compiler error.
+    """
+    expr = sympy.sympify(expr)
+    if expr == linear:
+        return False
+    if isinstance(expr, sympy.Integer):
+        return int(expr) > 0
+    if isinstance(expr, sympy.Symbol):
+        return expr.is_positive is True
+    if isinstance(expr, sympy.Pow):
+        base, exponent = expr.args
+        if not isinstance(exponent, sympy.Integer) or not 0 <= exponent <= MAX_RANK:
+            return False
+        return int(exponent) == 0 or is_positive_domain(base, linear)
+    if isinstance(expr, Identity):
+        return is_positive_domain(expr.args[0], linear)
+    if isinstance(expr, (sympy.Add, sympy.Mul)):
+        return bool(expr.args) and all(is_positive_domain(a, linear) for a in expr.args)
+    return False
+
+
 def encode(expr, symbols, linear=None):
     expr = sympy.sympify(expr)
     if expr == linear:
@@ -38,7 +65,7 @@ def encode(expr, symbols, linear=None):
         return encode(expr.args[0], symbols, linear)
     if isinstance(expr, ModularIndexing):
         a, b, c = expr.args
-        if c.is_positive is not True:
+        if not is_positive_domain(c, linear):
             raise UnsupportedCubeCL(f"index modulus must be provably positive: {expr}")
         return {
             "op": "mod",
@@ -56,7 +83,7 @@ def encode(expr, symbols, linear=None):
     kind = next((v for t, v in kinds.items() if isinstance(expr, t)), None)
     if kind:
         args = list(expr.args)
-        if kind in ("floor_div", "mod") and args[1].is_positive is not True:
+        if kind in ("floor_div", "mod") and not is_positive_domain(args[1], linear):
             raise UnsupportedCubeCL(f"index divisor must be provably positive: {expr}")
         return {"op": kind, "args": [encode(a, symbols, linear) for a in args]}
     raise UnsupportedCubeCL(

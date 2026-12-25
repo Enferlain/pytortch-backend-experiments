@@ -182,9 +182,19 @@ def test_signed_i64_floor_mod_encoding():
         for v in (-(2**32) - 1, -9, -1, 0, 2**31 + 1, 2**32 + 257):
             assert evaluate(tree, [257], v) == int(expr.subs({i: v, n: 257}))
     unknown = sympy.Symbol("modulus", integer=True)
-    for expr in (ModularIndexing(i, 2, unknown), FloorDiv(i, -n)):
+    nz = sympy.Symbol("nz", nonzero=True, integer=True)
+    pos_linear = sympy.Symbol("pos_i", positive=True, integer=True)
+    for expr, lin in (
+        (ModularIndexing(i, 2, unknown), i),
+        (FloorDiv(i, -n), i),
+        # SymPy proves nz**2 > 0, but nz lacks positive=True scalar domain in Rust.
+        (FloorDiv(i, nz**2), i),
+        # Rust positive_index rejects FloorDiv and linear divisors even when SymPy says positive.
+        (FloorDiv(i, FloorDiv(n, 2)), i),
+        (FloorDiv(n, pos_linear), pos_linear),
+    ):
         with pytest.raises(UnsupportedCubeCL, match="positive"):
-            encode(expr, lambda s: 0, i)
+            encode(expr, lambda s: 0, lin)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
