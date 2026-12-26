@@ -407,7 +407,7 @@ print(json.dumps({"r": [r1, r2, r3, r4], "calls": calls}))
 
 
 def test_cpu_auto_unmocked_probe_and_nop_node_and_meta_only_op(cache_dir):
-    """F03: Unmocked cpu_policy='auto' probe runs in an isolated subprocess without touching parent env/GIL."""
+    """F03/F01: Unmocked cpu_policy='auto' probe runs naturally GIL-free in an isolated subprocess."""
     result = run_python(
         """
 import os
@@ -416,23 +416,27 @@ import sys
 from torch._inductor.scheduler import NopKernelSchedulerNode
 from cubecl_torch.inductor import fallback as fb
 
-# 1. Real unmocked probe spawns an isolated subprocess, never mutates parent env, keeps GIL off.
+# 1. Real unmocked probe spawns an isolated subprocess WITHOUT injecting
+#    PYTHON_GIL=0 or -X gil=0, never mutates parent env, and keeps GIL off.
 sentinel_cache = "/tmp/cubecl-parent-sentinel-cache"
 os.environ["TORCHINDUCTOR_CACHE_DIR"] = sentinel_cache
 orig_run = subprocess.run
 spawned = []
 env_during_probe = []
+child_cache_dirs = []
+child_gil_env = []
+child_has_gil_xopt = []
 
 def spy_run(cmd, *args, **kwargs):
-    spawned.append(list(cmd))
+    cmd_list = list(cmd)
+    spawned.append(cmd_list)
     env_during_probe.append(os.environ.get("TORCHINDUCTOR_CACHE_DIR"))
     child_env = kwargs.get("env", {})
     child_cache_dirs.append(child_env.get("TORCHINDUCTOR_CACHE_DIR"))
     child_gil_env.append(child_env.get("PYTHON_GIL"))
+    child_has_gil_xopt.append(any(str(a).startswith("gil=") for a in cmd_list))
     return orig_run(cmd, *args, **kwargs)
 
-child_cache_dirs = []
-child_gil_env = []
 fb._reset_cpu_probe_cache()
 subprocess.run = spy_run
 try:
@@ -441,6 +445,31 @@ finally:
     subprocess.run = orig_run
 env_after = os.environ.get("TORCHINDUCTOR_CACHE_DIR")
 child_cache_cleaned = bool(child_cache_dirs) and not os.path.exists(child_cache_dirs[0])
+
+# Also verify that even if PYTHON_GIL=0 is present in parent env, the probe strips it
+# so CPython naturally enforces extension GIL compatibility instead of forcing GIL off.
+stripped_gil_env = []
+def spy_strip(cmd, *args, **kwargs):
+    stripped_gil_env.append(kwargs.get("env", {}).get("PYTHON_GIL"))
+    return subprocess.CompletedProcess(cmd, 1)
+
+os.environ["PYTHON_GIL"] = "0"
+subprocess.run = spy_strip
+try:
+    fb._probe_cpp_codegen_usable()
+finally:
+    subprocess.run = orig_run
+    os.environ.pop("PYTHON_GIL", None)
+
+# Also verify that if the child subprocess starts with GIL enabled (e.g. PYTHON_GIL=1)
+# while parent requires natural GIL-free execution ("1"), _CPU_PROBE_SCRIPT fails fast.
+gil_enabled_proc = subprocess.run(
+    [sys.executable, "-c", fb._CPU_PROBE_SCRIPT, "1"],
+    env={**os.environ, "PYTHON_GIL": "1"},
+    capture_output=True,
+    timeout=30,
+    check=False,
+)
 
 # Also verify timeout cleans up parent-owned temp dir.
 timeout_dirs = []
@@ -475,7 +504,11 @@ ok_meta, why_meta = fb.verify_eager_replacement(gm_meta)
 print(json.dumps({
     "mode": mode,
     "spawned_python": bool(spawned) and spawned[0][0] == sys.executable and "-c" in spawned[0],
-    "python_gil_forwarded": child_gil_env == ["0"],
+    "python_gil_not_injected": child_gil_env == [None],
+    "python_gil_stripped_when_forced": stripped_gil_env == [None],
+    "no_gil_xopt": child_has_gil_xopt == [False],
+    "require_gil_free_arg": bool(spawned) and spawned[0][-1] == "1",
+    "gil_enabled_rejected": gil_enabled_proc.returncode != 0,
     "child_cache_cleaned": child_cache_cleaned,
     "timeout_ok": timeout_ok,
     "timeout_cleaned": timeout_cleaned,
@@ -492,7 +525,11 @@ print(json.dumps({
     )
     assert result["mode"] in ("aten", "cpp")
     assert result["spawned_python"] is True
-    assert result["python_gil_forwarded"] is True
+    assert result["python_gil_not_injected"] is True
+    assert result["python_gil_stripped_when_forced"] is True
+    assert result["no_gil_xopt"] is True
+    assert result["require_gil_free_arg"] is True
+    assert result["gil_enabled_rejected"] is True
     assert result["child_cache_cleaned"] is True
     assert result["timeout_ok"] is False
     assert result["timeout_cleaned"] is True

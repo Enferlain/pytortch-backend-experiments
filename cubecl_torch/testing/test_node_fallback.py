@@ -778,3 +778,238 @@ print(json.dumps({
     assert result["resimplify_set"] is True
     assert result["fake_cache_cleared"] is True
     assert result["unbacked_vals_restored"] is True
+
+
+def test_pass2_recovery_matches_direct_forced_fallback_differentially(cache_dir):
+    """F02: Real Pass 2 ShapeEnv recovery matches direct compilation with the final forced set."""
+    result = run_python(
+        """
+import torch
+from cubecl_torch.inductor import node_fallback as nf
+from cubecl_torch.inductor.fallback import FallbackRecorder
+
+def _run_differential_case(fn, run_steps, *, dynamic=True):
+    def _execute(seed_by_sig=None):
+        torch._dynamo.reset()
+        rec = FallbackRecorder()
+        compile_calls = []
+        guard_snapshots = []
+        captured_by_sig = {}
+        restore_calls = [0]
+
+        orig_apply = nf.apply_forced_fallbacks
+        orig_compute = nf.compute_pass1_fallbacks
+        orig_restore = nf.restore_shape_env
+
+        def spy_restore(se, snap):
+            restore_calls[0] += 1
+            return orig_restore(se, snap)
+
+        def spy_apply(gm, forced, **kwargs):
+            sig = tuple(n.name for n in gm.graph.nodes)
+            captured_by_sig[sig] = dict(forced)
+            return orig_apply(gm, forced, **kwargs)
+
+        def direct_compute(gm, **kwargs):
+            base = orig_compute(gm, **kwargs)
+            sig = tuple(n.name for n in gm.graph.nodes)
+            if sig in seed_by_sig:
+                merged = dict(base)
+                merged.update(seed_by_sig[sig])
+                return merged
+            return base
+
+        def counting_backend(gm, inputs):
+            se = nf.find_shape_env(inputs)
+            compile_calls.append(len(inputs))
+            out = ci.compile_backend(
+                gm, inputs, tuning="baseline", fallback="graceful", provenance=rec
+            )
+            if se is not None:
+                guard_snapshots.append((
+                    sorted({str(g.expr) for g in se.guards}),
+                    sorted({
+                        str(ra.expr)
+                        for ras in se.deferred_runtime_asserts.values()
+                        for ra in ras
+                    }),
+                ))
+            return out
+
+        nf.restore_shape_env = spy_restore
+        if seed_by_sig is not None:
+            nf.compute_pass1_fallbacks = direct_compute
+        else:
+            nf.apply_forced_fallbacks = spy_apply
+
+        try:
+            compiled = torch.compile(fn, backend=counting_backend, dynamic=dynamic)
+            tensors = run_steps(compiled)
+        finally:
+            nf.restore_shape_env = orig_restore
+            nf.compute_pass1_fallbacks = orig_compute
+            nf.apply_forced_fallbacks = orig_apply
+
+        accepted = sorted(
+            (e.category, e.phase, e.target) for e in rec.accepted_events()
+        )
+        attempts = [a["outcome"] for a in rec.recovery_attempts()]
+        return {
+            "compiles": len(compile_calls),
+            "restores": restore_calls[0],
+            "attempts": attempts,
+            "accepted": accepted,
+            "guards": guard_snapshots,
+            "tensors": tensors,
+            "captured": captured_by_sig,
+        }
+
+    path_a = _execute(seed_by_sig=None)
+    path_b = _execute(seed_by_sig=path_a["captured"])
+    eager_tensors = run_steps(fn)
+
+    max_diff_ab = [
+        max((a - b).abs().max().item() for a, b in zip(step_a, step_b))
+        for step_a, step_b in zip(path_a["tensors"], path_b["tensors"])
+    ]
+    eager_match_a = all(
+        torch.allclose(a, e, atol=1e-4, rtol=1e-4)
+        for step_a, step_e in zip(path_a["tensors"], eager_tensors)
+        for a, e in zip(step_a, step_e)
+    )
+    return {
+        "compiles_a": path_a["compiles"],
+        "compiles_b": path_b["compiles"],
+        "restores_a": path_a["restores"],
+        "restores_b": path_b["restores"],
+        "attempts_a": path_a["attempts"],
+        "attempts_b": path_b["attempts"],
+        "accepted_match": path_a["accepted"] == path_b["accepted"],
+        "guards_match": path_a["guards"] == path_b["guards"],
+        "guards_a": path_a["guards"],
+        "max_diff_ab": max_diff_ab,
+        "eager_match_a": eager_match_a,
+    }
+
+# Case 1: Backed dynamic 2D fwd+bwd (Max() dynamic slice + CubeCL pointwise/sum).
+# Path A reaches the final forced-fallback set via real Pass 2 recovery + ShapeEnv rollback;
+# Path B compiles directly with that final forced set (0 retries / 0 rollbacks).
+torch.manual_seed(0)
+w_base = torch.randn(1, 1, device="cuda")
+
+def fn_backed_2d(x, w):
+    clean = (torch.cos(x) * w + 0.5).sum(dim=-1)
+    s = x[1:, 1:]
+    a = (s * 2.0 + 0.5).sum(dim=-1)
+    return clean, a
+
+def run_backed_2d(call_fn):
+    out = []
+    for shape in ((7, 9), (11, 13), (5, 16), (9, 7), (3, 4)):
+        torch.manual_seed(sum(shape) + 17)
+        x = torch.randn(shape, device="cuda", requires_grad=True)
+        w = w_base.detach().clone().requires_grad_(True)
+        y1, y2 = call_fn(x, w)
+        (y1.sum() + y2.sum()).backward()
+        out.append((
+            y1.detach().clone(),
+            y2.detach().clone(),
+            x.grad.detach().clone(),
+            w.grad.detach().clone(),
+        ))
+    return out
+
+case1 = _run_differential_case(fn_backed_2d, run_backed_2d, dynamic=True)
+
+# Case 2: Dynamic 4D GroupNorm + Max() slice fwd+bwd (reproduces ShapeEnv._inner_evaluate_expr
+# stale @lru_cache guard-drop hazard if plain @lru_cache methods are not cleared on rollback).
+torch.manual_seed(0)
+gn = torch.nn.GroupNorm(4, 16, device="cuda")
+
+def fn_gn_4d(x):
+    clean = gn(x).relu() * 1.5
+    s = x[:, :, 1:, 1:]
+    a = (s * 2.0 + 0.5).sum(dim=-1)
+    return clean.sum(dim=-1), a
+
+def run_gn_4d(call_fn):
+    out = []
+    for shape in ((2, 16, 7, 9), (3, 16, 11, 13), (4, 16, 10, 14), (2, 16, 8, 8)):
+        torch.manual_seed(sum(shape))
+        x = torch.randn(shape, device="cuda", requires_grad=True)
+        gn.zero_grad()
+        y1, y2 = call_fn(x)
+        (y1.sum() + y2.sum()).backward()
+        out.append((
+            y1.detach().clone(),
+            y2.detach().clone(),
+            x.grad.detach().clone(),
+            gn.weight.grad.detach().clone(),
+            gn.bias.grad.detach().clone(),
+        ))
+    return out
+
+case2 = _run_differential_case(fn_gn_4d, run_gn_4d, dynamic=True)
+
+# Case 3: Unbacked symbols (mark_unbacked + torch._check) with Pass 2 gather-reduce recovery.
+torch.manual_seed(0)
+table = torch.randn(32, 16, device="cuda")
+
+def fn_unbacked_gather(tbl, idx):
+    torch._check(idx.shape[0] >= 2)
+    torch._check(idx.shape[1] >= 2)
+    g = tbl[idx]
+    return g.sum(dim=-1), (tbl * 0.5).sin()
+
+def run_unbacked_gather(call_fn):
+    out = []
+    for i, shape in enumerate(((5, 7), (9, 11), (3, 13))):
+        torch.manual_seed(sum(shape) + 101)
+        idx = torch.randint(0, 32, shape, device="cuda")
+        if i == 0 and call_fn is not fn_unbacked_gather:
+            torch._dynamo.decorators.mark_unbacked(idx, 0)
+            torch._dynamo.decorators.mark_unbacked(idx, 1)
+        y1, y2 = call_fn(table, idx)
+        out.append((y1.detach().clone(), y2.detach().clone()))
+    return out
+
+case3 = _run_differential_case(fn_unbacked_gather, run_unbacked_gather, dynamic=False)
+
+print(json.dumps({
+    "case1": case1,
+    "case2": case2,
+    "case3": case3,
+}))
+""",
+        cache_dir,
+    )
+    # Case 1: backed dynamic fwd+bwd — recovery vs direct forced-fallback
+    c1 = result["case1"]
+    assert c1["restores_a"] >= 1
+    assert c1["restores_b"] == 0
+    assert "retrying" in c1["attempts_a"]
+    assert c1["attempts_b"] == []
+    assert c1["compiles_a"] == c1["compiles_b"] == 1
+    assert c1["accepted_match"] is True
+    assert c1["guards_match"] is True
+    assert c1["max_diff_ab"] == [0.0, 0.0, 0.0, 0.0, 0.0]
+    assert c1["eager_match_a"] is True
+
+    # Case 2: GroupNorm 4D dynamic fwd+bwd — exact guard parity across rollback + recompilation parity
+    c2 = result["case2"]
+    assert c2["restores_a"] > c2["restores_b"]
+    assert c2["compiles_a"] == c2["compiles_b"]
+    assert c2["accepted_match"] is True
+    assert c2["guards_match"] is True
+    assert c2["max_diff_ab"] == [0.0, 0.0, 0.0, 0.0]
+    assert c2["eager_match_a"] is True
+
+    # Case 3: unbacked symbols — deferred runtime asserts and outputs match identically
+    c3 = result["case3"]
+    assert c3["restores_a"] >= 1
+    assert c3["compiles_a"] == c3["compiles_b"] == 1
+    assert c3["guards_match"] is True
+    assert any("2 <= u0" in asserts for _, asserts in c3["guards_a"])
+    assert any("2 <= u1" in asserts for _, asserts in c3["guards_a"])
+    assert c3["max_diff_ab"] == [0.0, 0.0, 0.0]
+    assert c3["eager_match_a"] is True

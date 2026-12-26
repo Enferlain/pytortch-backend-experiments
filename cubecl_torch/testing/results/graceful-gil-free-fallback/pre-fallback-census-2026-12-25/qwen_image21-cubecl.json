@@ -1,0 +1,410 @@
+{
+ "path": "cubecl",
+ "workload": "qwen_image21",
+ "on_reject": "record",
+ "status": "ok",
+ "environment": {
+  "python": "3.14.5 free-threading build (main, Jun  2 2026, 22:25:39) [Clang 22.1.3 ]",
+  "platform": "Linux-6.18.40.1-microsoft-standard-WSL2-x86_64-with-glibc2.44",
+  "gil": {
+   "start": false,
+   "after_backend_import": false,
+   "after_build": false,
+   "after_first_step": false,
+   "end": false
+  },
+  "torch": "2.14.1+cu130",
+  "device": "NVIDIA GeForce RTX 3090",
+  "cubecl_backend": "cubecl_torch.inductor (native release build)",
+  "revisions": {
+   "experiments": "f19fa650458ec481f2e3f336eadffb406f0bf961",
+   "qwen_image21_source": "ea3afb405f5468ece31df0868f3342ac4dc9fec5"
+  }
+ },
+ "config_deviations": [],
+ "compile_requested": {
+  "fullgraph": false,
+  "dynamic": null,
+  "mode": "default"
+ },
+ "settings": {
+  "microbatch": 1,
+  "config": "Qwen-Image 2.1 transformer constructor defaults (4096 dim, 32 heads, block-causal attention)",
+  "image": "1024x1024",
+  "image_tokens": 4096,
+  "text_tokens": "256 (200 valid)",
+  "attention": "diffusers dispatch_attention_fn (default backend)",
+  "regions": [
+   "QwenImage21TransformerBlock"
+  ],
+  "blocks": "2 of 32 (reduced depth: same block config, so the same regions)",
+  "weights": "random init, bf16, under bf16 autocast",
+  "gradient_checkpointing": false,
+  "trainable": "all DiT parameters (a superset of the LoRA trainers' gradients)"
+ },
+ "clocks_before": [
+  "NVIDIA GeForce RTX 3090, 1905 MHz, 9501 MHz, P2, 42.80, 114.71 W",
+  "NVIDIA GeForce RTX 3080, 210 MHz, 405 MHz, P8, 37.70, 8.21 W"
+ ],
+ "compile_applied": {
+  "backend": "<function cubecl_backend at 0x5f6c7ff6180>",
+  "fullgraph": false,
+  "dynamic": null
+ },
+ "first_step_s": 90.58907528501004,
+ "correctness": {
+  "output_rel_l2_max": 0.0019953118171542883,
+  "output_rel_l2": {
+   "output": 0.0019953118171542883,
+   "loss": 7.520475264755078e-06
+  },
+  "grad_norm_rel_max": 0.001677223015576601,
+  "grad_norm_rel_median": 0.0007142025278881192,
+  "nonfinite_grads": 0
+ },
+ "steady_gpu_ms": {
+  "median": 403.5494842529297,
+  "min": 396.71722412109375,
+  "max": 419.9969787597656,
+  "p10": 401.26263427734375,
+  "p90": 419.9969787597656,
+  "n": 10
+ },
+ "steady_wall_ms": {
+  "median": 403.6567585062585,
+  "min": 396.8187399877934,
+  "max": 420.3297189960722,
+  "p10": 401.37182899343316,
+  "p90": 420.3297189960722,
+  "n": 10
+ },
+ "gpu_kernels": {
+  "total_us": 402289.507,
+  "kernels": 303,
+  "by_class": {
+   "vendor_library": {
+    "calls": 58,
+    "us": 204388.10499999995
+   },
+   "aten_other": {
+    "calls": 165,
+    "us": 5848.064999999999
+   },
+   "cubecl": {
+    "calls": 72,
+    "us": 12818.430999999999
+   },
+   "attention": {
+    "calls": 8,
+    "us": 179234.90600000002
+   }
+  },
+  "cuda_graph_launches": 0,
+  "attention_kernels": [
+   "fmha_cutlassB_bf16_aligned_64x64_k128_seqaligned_sm80(PyTorchMemEffAttention::AttentionBackwardKernel<cutlass::arch::Sm80, cutlass::bfloat16_t, true, false, false, 64, 64, 128, true>::Params)",
+   "fmha_cutlassF_bf16_aligned_64x128_rf_sm80(PyTorchMemEffAttention::AttentionKernel<cutlass::bfloat16_t, cutlass::arch::Sm80, true, 64, 128, 128, true, true>::Params)"
+  ],
+  "top_kernels": [
+   {
+    "name": "fmha_cutlassB_bf16_aligned_64x64_k128_seqaligned_sm80(PyTorchMemEffAttention::AttentionBackwardKernel<cutlass::arch::Sm80, cutlass::bfloat16_t, true, false, false, 64, 64, 128, true>::Params)",
+    "class": "attention",
+    "calls": 4,
+    "us": 162238.534
+   },
+   {
+    "name": "void cutlass::Kernel2<cutlass_80_tensorop_bf16_s16816gemm_relu_bf16_256x128_32x3_nn_align8>(cutlass_80_tensorop_bf16_s16816gemm_relu_bf16_256x128_32x3_nn_align8::Params)",
+    "class": "vendor_library",
+    "calls": 4,
+    "us": 45622.784999999996
+   },
+   {
+    "name": "ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_nt",
+    "class": "vendor_library",
+    "calls": 10,
+    "us": 36536.63199999999
+   },
+   {
+    "name": "void cutlass::Kernel2<cutlass_80_tensorop_bf16_s16816gemm_relu_bf16_256x128_32x3_tn_align8>(cutlass_80_tensorop_bf16_s16816gemm_relu_bf16_256x128_32x3_tn_align8::Params)",
+    "class": "vendor_library",
+    "calls": 2,
+    "us": 33493.535
+   },
+   {
+    "name": "ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_tn",
+    "class": "vendor_library",
+    "calls": 11,
+    "us": 33277.003000000004
+   },
+   {
+    "name": "ampere_bf16_s1688gemm_bf16_256x128_ldg8_f2f_nt",
+    "class": "vendor_library",
+    "calls": 2,
+    "us": 30568.525
+   },
+   {
+    "name": "ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_nn",
+    "class": "vendor_library",
+    "calls": 11,
+    "us": 22343.306
+   },
+   {
+    "name": "fmha_cutlassF_bf16_aligned_64x128_rf_sm80(PyTorchMemEffAttention::AttentionKernel<cutlass::bfloat16_t, cutlass::arch::Sm80, true, 64, 128, 128, true, true>::Params)",
+    "class": "attention",
+    "calls": 4,
+    "us": 16996.372000000003
+   },
+   {
+    "name": "cubecl5_e58d6bff0e5c158d",
+    "class": "cubecl",
+    "calls": 2,
+    "us": 2805.574
+   },
+   {
+    "name": "void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::BinaryFunctor<c10::complex<float>, c10::complex<float>, c10::complex<float>, at::native::binary_internal::Mul",
+    "class": "aten_other",
+    "calls": 8,
+    "us": 1434.356
+   },
+   {
+    "name": "cubecl5_dddd0a96a43c5686",
+    "class": "cubecl",
+    "calls": 2,
+    "us": 1389.3310000000001
+   },
+   {
+    "name": "cubecl5_9c2a99524955dfe2",
+    "class": "cubecl",
+    "calls": 2,
+    "us": 1029.716
+   },
+   {
+    "name": "cube_staged_reduce_kernel_in_f32_acc_f32_out_f32_idx_f32_n_4_k_1_out_v_4_f61d1d82",
+    "class": "cubecl",
+    "calls": 4,
+    "us": 992.528
+   },
+   {
+    "name": "cube_compose_streaming_kernel_acc_f32_n_4_a8370c6d",
+    "class": "cubecl",
+    "calls": 2,
+    "us": 918.827
+   },
+   {
+    "name": "void at::native::(anonymous namespace)::layer_norm_grad_input_kernel_vectorized<float, float, false>(float const*, float const*, float const*, float const*, float const*, float*, int)",
+    "class": "aten_other",
+    "calls": 1,
+    "us": 896.426
+   },
+   {
+    "name": "cubecl5_7ac7ff94448544b8",
+    "class": "cubecl",
+    "calls": 2,
+    "us": 766.238
+   },
+   {
+    "name": "plane_compose_held_kernel_acc_f32_n_4_45593da0",
+    "class": "cubecl",
+    "calls": 4,
+    "us": 679.9280000000001
+   },
+   {
+    "name": "cubecl5_2ffe33b4e04c38bb",
+    "class": "cubecl",
+    "calls": 2,
+    "us": 660.886
+   },
+   {
+    "name": "cube_compose_held_kernel_acc_f32_n_8_3d41094a",
+    "class": "cubecl",
+    "calls": 2,
+    "us": 598.578
+   },
+   {
+    "name": "ampere_bf16_s1688gemm_bf16_256x64_ldg8_f2f_nt",
+    "class": "vendor_library",
+    "calls": 1,
+    "us": 582.064
+   },
+   {
+    "name": "plane_compose_held_kernel_acc_f32_n_4_b38d3941",
+    "class": "cubecl",
+    "calls": 4,
+    "us": 528.748
+   },
+   {
+    "name": "cubecl5_b808e73df5108175",
+    "class": "cubecl",
+    "calls": 4,
+    "us": 521.804
+   },
+   {
+    "name": "void cutlass::Kernel2<cutlass_80_tensorop_bf16_s16816gemm_relu_bf16_128x128_32x4_nt_align8>(cutlass_80_tensorop_bf16_s16816gemm_relu_bf16_128x128_32x4_nt_align8::Params)",
+    "class": "vendor_library",
+    "calls": 1,
+    "us": 497.672
+   },
+   {
+    "name": "cube_compose_held_kernel_acc_f32_n_8_f99b3883",
+    "class": "cubecl",
+    "calls": 2,
+    "us": 434.852
+   },
+   {
+    "name": "void at::native::unrolled_elementwise_kernel<at::native::BinaryFunctor<float, float, float, at::native::binary_internal::MulFunctor<float> >, std::array<char*, 3ul>, 4, TrivialOffsetCalculator<2, unsi",
+    "class": "aten_other",
+    "calls": 2,
+    "us": 432.9
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::bfloat16_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda(float)#1}, std::array<char*, 2ul>, false>(int, at::native::bfloat16_copy_kerne",
+    "class": "aten_other",
+    "calls": 8,
+    "us": 402.24
+   },
+   {
+    "name": "cubecl5_db0e21f4e0ae6b62",
+    "class": "cubecl",
+    "calls": 2,
+    "us": 344.125
+   },
+   {
+    "name": "ampere_bf16_s16816gemm_bf16_256x128_ldg8_f2f_stages_32x3_nt",
+    "class": "vendor_library",
+    "calls": 2,
+    "us": 334.715
+   },
+   {
+    "name": "void at::native::indexFuncLargeIndex<c10::BFloat16, long, unsigned int, 2, 2, -2, true, at::native::(anonymous namespace)::ReduceAdd>(at::cuda::detail::TensorInfo<c10::BFloat16, unsigned int>, at::cud",
+    "class": "aten_other",
+    "calls": 1,
+    "us": 320.634
+   },
+   {
+    "name": "ampere_bf16_s16816gemm_bf16_128x64_ldg8_f2f_tn",
+    "class": "vendor_library",
+    "calls": 2,
+    "us": 311.61
+   },
+   {
+    "name": "void at::native::unrolled_elementwise_kernel<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::operator()() const::{lambda()#7}::operator()() const::{lambda(float)#1}, std::a",
+    "class": "aten_other",
+    "calls": 8,
+    "us": 301.017
+   },
+   {
+    "name": "ampere_bf16_s16816gemm_bf16_64x64_sliced1x2_ldg8_f2f_stages_64x6_nn",
+    "class": "vendor_library",
+    "calls": 3,
+    "us": 269.943
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::BinaryFunctor<float, float, float, at::native::binary_internal::MulFunctor<float> >, std::array<char*, 3ul>, false>(int, at::native::Binar",
+    "class": "aten_other",
+    "calls": 2,
+    "us": 268.438
+   },
+   {
+    "name": "cubecl5_f06992666b4b6428",
+    "class": "cubecl",
+    "calls": 2,
+    "us": 263.83000000000004
+   },
+   {
+    "name": "void at::native::(anonymous namespace)::vectorized_layer_norm_kernel<float, float, false>(int, float, float const*, float const*, float const*, float*, float*, float*)",
+    "class": "aten_other",
+    "calls": 1,
+    "us": 263.158
+   },
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::(anonymous namespace)::where_kernel_impl(at::TensorIterator&)::{lambda()#1}::operator()() const::{lambda()#2}",
+    "class": "aten_other",
+    "calls": 3,
+    "us": 258.645
+   },
+   {
+    "name": "cubecl5_a423b8c15d03e081",
+    "class": "cubecl",
+    "calls": 2,
+    "us": 253.396
+   },
+   {
+    "name": "void at::native::index_elementwise_kernel<128, 4, at::native::gpu_index_kernel<at::native::index_put_kernel_impl<at::native::OpaqueType<2> >(at::TensorIterator&, c10::ArrayRef<long>, c10::ArrayRef<lon",
+    "class": "aten_other",
+    "calls": 2,
+    "us": 236.14600000000002
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<unsigned char>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<unsigned char>, std::array<char*, 1ul>)",
+    "class": "aten_other",
+    "calls": 4,
+    "us": 228.88200000000003
+   },
+   {
+    "name": "void at::native::reduce_kernel<128, 4, at::native::ReduceOp<c10::BFloat16, at::native::func_wrapper_t<c10::BFloat16, at::native::sum_functor<c10::BFloat16, float, c10::BFloat16>::operator()(at::Tensor",
+    "class": "aten_other",
+    "calls": 3,
+    "us": 191.567
+   }
+  ]
+ },
+ "peak_memory_gib": 4.812131404876709,
+ "clocks_after": [
+  "NVIDIA GeForce RTX 3090, 1815 MHz, 9501 MHz, P2, 49.50, 250.17 W",
+  "NVIDIA GeForce RTX 3080, 210 MHz, 405 MHz, P8, 37.70, 8.35 W"
+ ],
+ "dynamo": {
+  "unique_graphs": 1,
+  "graph_breaks": {},
+  "inductor_counters": {}
+ },
+ "coverage": {
+  "regions": 1,
+  "by_status": {
+   "cubecl": 1
+  },
+  "rejection_reasons": {},
+  "regions_detail": [
+   {
+    "index": 0,
+    "inputs": {
+     "Tensor:cuda:0:torch.bfloat16": 2,
+     "Tensor:cuda:0:torch.bool": 2,
+     "Parameter:cuda:0:torch.bfloat16": 8,
+     "Tensor:cuda:0:torch.complex64": 1
+    },
+    "ops": {
+     "chunk": 4,
+     "<built-in function getitem>": 24,
+     "<function layer_norm at 0x5f6bdef4ec0>": 2,
+     "unsqueeze": 10,
+     "view": 4,
+     "<built-in method where of type object at 0x7dd5ad89f740>": 4,
+     "<built-in function add>": 6,
+     "<built-in function mul>": 11,
+     "<built-in function linear>": 6,
+     "unflatten": 3,
+     "to": 6,
+     "pow": 2,
+     "mean": 2,
+     "<built-in method rsqrt of type object at 0x7dd5ad89f740>": 2,
+     "float": 2,
+     "reshape": 2,
+     "<built-in method view_as_complex of type object at 0x7dd5ad89f740>": 2,
+     "<built-in method view_as_real of type object at 0x7dd5ad89f740>": 2,
+     "flatten": 3,
+     "type_as": 3,
+     "<built-in method ones of type object at 0x7dd5ad89f740>": 2,
+     "<built-in method tril of type object at 0x7dd5ad89f740>": 1,
+     "<built-in method cat of type object at 0x7dd5ad89f740>": 2,
+     "<built-in function and_>": 1,
+     "permute": 8,
+     "<built-in function scaled_dot_product_attention>": 2,
+     "<function dropout at 0x5f6bdef1bc0>": 1,
+     "tanh": 2,
+     "<function silu at 0x5f6bdef3fc0>": 1
+    },
+    "status": "cubecl"
+   }
+  ]
+ }
+}

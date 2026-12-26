@@ -1,0 +1,1438 @@
+{
+ "path": "cubecl",
+ "workload": "kohaku_moss_ops",
+ "on_reject": "fallback",
+ "status": "ok",
+ "environment": {
+  "python": "3.14.5 free-threading build (main, Jun  2 2026, 22:25:39) [Clang 22.1.3 ]",
+  "platform": "Linux-6.18.40.1-microsoft-standard-WSL2-x86_64-with-glibc2.44",
+  "gil": {
+   "start": false,
+   "after_backend_import": false,
+   "after_build": false,
+   "after_first_step": false,
+   "end": false
+  },
+  "torch": "2.14.1+cu130",
+  "device": "NVIDIA GeForce RTX 3080",
+  "cubecl_backend": "cubecl_torch.inductor (native release build)",
+  "revisions": {
+   "experiments": "29667c211af53a90d2caa48deb921b4a58350f4c",
+   "kohaku_moss_ops_source": "da5dd97e15492e4dfb3caa171f023388004884ff"
+  }
+ },
+ "config_deviations": [
+  "graceful fallback run: fallback executions are reported separately from CubeCL coverage"
+ ],
+ "compile_requested": {
+  "fullgraph": false,
+  "dynamic": true,
+  "mode": "default"
+ },
+ "settings": {
+  "ops": [
+   "rms_norm",
+   "rms_norm_mod",
+   "gated_residual",
+   "qk_norm_rope",
+   "situ_glu",
+   "token_mse",
+   "linear_situ",
+   "linear_gated_residual",
+   "linear_qk_rope",
+   "causal_conv_varlen",
+   "rms_norm_gated"
+  ],
+  "excluded": "group_hadamard (rotated-quantization frozen bases only)",
+  "dtype": "bf16 activations, fp32 per-sample modulation and norm weights",
+  "batch": "packed: 2 samples of 64x64 latents + 300/120 text tokens (8612 joint tokens), MOSS-Image dim 3072, 24 heads",
+  "backward": "DiT ops forward+backward; text-encoder ops forward only",
+  "source": "KohakuMossTrainer kohakumoss_kernels.backends.eager (EAGER table)"
+ },
+ "clocks_before": [
+  "NVIDIA GeForce RTX 3090, 675 MHz, 810 MHz, P5, 35.40, 37.60 W",
+  "NVIDIA GeForce RTX 3080, 1710 MHz, 9501 MHz, P2, 49.70, 36.43 W"
+ ],
+ "compile_applied": {
+  "backend": "<function cubecl_backend at 0x2d737ffa5c0>",
+  "fullgraph": false,
+  "dynamic": true
+ },
+ "first_step_s": 104.67248146999918,
+ "correctness": {
+  "output_rel_l2_max": 2.294968544447329e-05,
+  "output_rel_l2": {
+   "rms_norm.0": 1.2616688763955608e-05,
+   "rms_norm.grad0": 1.2064869224559516e-05,
+   "rms_norm.grad1": 1.6873741515155416e-07,
+   "rms_norm_mod.0": 1.7137206668849103e-05,
+   "rms_norm_mod.grad0": 1.4374431884789374e-05,
+   "rms_norm_mod.grad1": 1.6825690352106903e-07,
+   "rms_norm_mod.grad2": 0.0,
+   "rms_norm_mod.grad3": 8.53397466471506e-07,
+   "gated_residual.0": 6.39629433862865e-06,
+   "gated_residual.grad0": 0.0,
+   "gated_residual.grad1": 0.0,
+   "gated_residual.grad2": 4.272594722465328e-08,
+   "qk_norm_rope.0": 1.0164643754251301e-05,
+   "qk_norm_rope.1": 1.0774680049507879e-05,
+   "qk_norm_rope.grad0": 6.8414383349590935e-06,
+   "qk_norm_rope.grad1": 9.448757737118285e-06,
+   "qk_norm_rope.grad2": 2.5008409920701524e-07,
+   "qk_norm_rope.grad3": 2.651671593412175e-07,
+   "situ_glu.0": 0.0,
+   "situ_glu.grad0": 9.853880328591913e-06,
+   "token_mse.0": 1.1911735953162861e-07,
+   "token_mse.grad0": 0.0,
+   "linear_situ.0": 0.0,
+   "linear_situ.grad0": 1.0971835763484705e-05,
+   "linear_situ.grad1": 7.702735274506267e-06,
+   "linear_gated_residual.0": 4.576007540890714e-06,
+   "linear_gated_residual.grad0": 0.0,
+   "linear_gated_residual.grad1": 0.0,
+   "linear_gated_residual.grad3": 0.0,
+   "linear_gated_residual.grad4": 4.356915184189347e-08,
+   "linear_qk_rope.0": 0.0,
+   "linear_qk_rope.1": 0.0,
+   "linear_qk_rope.grad0": 0.0,
+   "linear_qk_rope.grad1": 0.0,
+   "linear_qk_rope.grad2": 0.0,
+   "linear_qk_rope.grad3": 0.0,
+   "linear_qk_rope.grad4": 0.0,
+   "causal_conv_varlen.0": 7.368862952716881e-06,
+   "rms_norm_gated.0": 2.294968544447329e-05
+  }
+ },
+ "steady_gpu_ms": {
+  "median": 191.80213928222656,
+  "min": 191.3249969482422,
+  "max": 192.3374786376953,
+  "p10": 191.3249969482422,
+  "p90": 192.3374786376953,
+  "n": 3
+ },
+ "steady_wall_ms": {
+  "median": 192.02152399520855,
+  "min": 191.55670299369376,
+  "max": 192.74679099908099,
+  "p10": 191.55670299369376,
+  "p90": 192.74679099908099,
+  "n": 3
+ },
+ "fallback_steady_per_step": {
+  "inner_graph_fallback": {
+   "calls": 4.0,
+   "host_ms": 13.831510649955211
+  }
+ },
+ "gpu_kernels": {
+  "total_us": 185779.789,
+  "kernels": 280,
+  "by_class": {
+   "cubecl": {
+    "calls": 27,
+    "us": 7304.62
+   },
+   "aten_other": {
+    "calls": 51,
+    "us": 15672.726999999997
+   },
+   "fallback": {
+    "calls": 196,
+    "us": 134584.95999999996
+   },
+   "vendor_library": {
+    "calls": 6,
+    "us": 28217.482
+   }
+  },
+  "cuda_graph_launches": 0,
+  "attention_kernels": [],
+  "top_kernels": [
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::BinaryFunctor<float, float, float, at::native::binary_internal::MulFunctor<float> >, std::array<char*, 3ul>, false>(int, at::native::Binar",
+    "class": "fallback",
+    "calls": 42,
+    "us": 35767.802
+   },
+   {
+    "name": "void cutlass::Kernel2<cutlass_80_tensorop_bf16_s16816gemm_relu_bf16_128x256_32x3_nn_align8>(cutlass_80_tensorop_bf16_s16816gemm_relu_bf16_128x256_32x3_nn_align8::Params)",
+    "class": "fallback",
+    "calls": 1,
+    "us": 14671.575
+   },
+   {
+    "name": "ampere_bf16_s1688gemm_bf16_128x256_ldg8_f2f_stages_32x1_nt",
+    "class": "fallback",
+    "calls": 1,
+    "us": 14385.582
+   },
+   {
+    "name": "void cutlass::Kernel2<cutlass_80_tensorop_bf16_s16816gemm_relu_bf16_256x128_32x3_tn_align8>(cutlass_80_tensorop_bf16_s16816gemm_relu_bf16_256x128_32x3_tn_align8::Params)",
+    "class": "vendor_library",
+    "calls": 1,
+    "us": 14168.071
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::AUnaryFunctor<float, float, float, at::native::binary_internal::MulFunctor<float> >, std::array<char*, 2ul>, false>(int, at::native::AUnar",
+    "class": "fallback",
+    "calls": 20,
+    "us": 11099.524999999998
+   },
+   {
+    "name": "void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::BinaryFunctor<float, float, float, at::native::binary_internal::MulFunctor<float> > >(at::TensorIteratorBase&",
+    "class": "fallback",
+    "calls": 42,
+    "us": 8774.454999999998
+   },
+   {
+    "name": "ampere_bf16_s16816gemm_bf16_256x128_ldg8_f2f_stages_32x3_tn",
+    "class": "vendor_library",
+    "calls": 3,
+    "us": 8454.287
+   },
+   {
+    "name": "ampere_bf16_s16816gemm_bf16_256x128_ldg8_f2f_stages_32x3_nn",
+    "class": "vendor_library",
+    "calls": 3,
+    "us": 8351.82
+   },
+   {
+    "name": "ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_nt",
+    "class": "vendor_library",
+    "calls": 3,
+    "us": 8295.723
+   },
+   {
+    "name": "void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::BUnaryFunctor<float, float, float, at::native::binary_internal::MulFunctor<float> > >(at::TensorIteratorBase&",
+    "class": "fallback",
+    "calls": 12,
+    "us": 7172.101999999999
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<float>, std::array<char*, 3ul>, false>(int, at::native::CUDAFunctor_add<float>, std::array<char*, 3ul>)",
+    "class": "fallback",
+    "calls": 18,
+    "us": 7070.275999999999
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::tanh_kernel_cuda(at::TensorIteratorBase&)::{lambda()#2}::operator()() const::{lambda()#2}::operator()() const::{lambda(float)#1}, std::arr",
+    "class": "fallback",
+    "calls": 8,
+    "us": 6568.82
+   },
+   {
+    "name": "void at::native::unrolled_elementwise_kernel<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::operator()() const::{lambda()#7}::operator()() const::{lambda(float)#1}, std::a",
+    "class": "fallback",
+    "calls": 14,
+    "us": 6154.377
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::bfloat16_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda(float)#1}, std::array<char*, 2ul>, false>(int, at::native::bfloat16_copy_kerne",
+    "class": "fallback",
+    "calls": 10,
+    "us": 5066.0830000000005
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctorOnOther_add<float>, std::array<char*, 2ul>, false>(int, at::native::CUDAFunctorOnOther_add<float>, std::array<char*, 2ul>)",
+    "class": "fallback",
+    "calls": 6,
+    "us": 4928.1900000000005
+   },
+   {
+    "name": "void at::native::(anonymous namespace)::CatArrayBatchedCopy_vectorized<at::native::(anonymous namespace)::OpaqueType<4u>, unsigned int, 2, 128, 1, 16, 4>(char*, at::native::(anonymous namespace)::CatA",
+    "class": "fallback",
+    "calls": 2,
+    "us": 3325.676
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::BUnaryFunctor<float, float, float, at::native::binary_internal::MulFunctor<float> >, std::array<char*, 2ul>, false>(int, at::native::BUnar",
+    "class": "fallback",
+    "calls": 4,
+    "us": 3285.7360000000003
+   },
+   {
+    "name": "void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::sigmoid_kernel_cuda(at::TensorIteratorBase&)::{lambda()#2}::operator()() const::{lambda()#2}::operator()() co",
+    "class": "fallback",
+    "calls": 4,
+    "us": 3263.8799999999997
+   },
+   {
+    "name": "cubecl5_7c7ea767b0a2dc93",
+    "class": "fallback",
+    "calls": 2,
+    "us": 2464.687
+   },
+   {
+    "name": "void at::native::(anonymous namespace)::CatArrayBatchedCopy_vectorized<at::native::(anonymous namespace)::OpaqueType<4u>, unsigned int, 3, 128, 1, 16, 4>(char*, at::native::(anonymous namespace)::CatA",
+    "class": "fallback",
+    "calls": 6,
+    "us": 1882.8120000000001
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul>)",
+    "class": "aten_other",
+    "calls": 10,
+    "us": 981.918
+   },
+   {
+    "name": "cubecl5_e0e529b2c1774c85",
+    "class": "cubecl",
+    "calls": 1,
+    "us": 890.365
+   },
+   {
+    "name": "void at::native::reduce_kernel<128, 4, at::native::ReduceOp<float, at::native::func_wrapper_t<float, at::native::sum_functor<float, float, float>::operator()(at::TensorIterator&)::{lambda(float, float",
+    "class": "fallback",
+    "calls": 4,
+    "us": 870.78
+   },
+   {
+    "name": "cubecl5_cc1e32870c7588f8",
+    "class": "cubecl",
+    "calls": 1,
+    "us": 712.727
+   },
+   {
+    "name": "cubecl5_d183c4612df039da",
+    "class": "cubecl",
+    "calls": 2,
+    "us": 641.941
+   },
+   {
+    "name": "void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::neg_kernel_cuda(at::TensorIteratorBase&)::{lambda()#2}::operator()() const::{lambda()#7}::operator()() const:",
+    "class": "fallback",
+    "calls": 4,
+    "us": 627.188
+   },
+   {
+    "name": "cubecl5_728a18d728aa493a",
+    "class": "cubecl",
+    "calls": 2,
+    "us": 626.42
+   },
+   {
+    "name": "void at::native::reduce_kernel<512, 1, at::native::ReduceOp<float, at::native::func_wrapper_t<float, at::native::sum_functor<float, float, float>::operator()(at::TensorIterator&)::{lambda(float, float",
+    "class": "fallback",
+    "calls": 4,
+    "us": 625.8439999999999
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::(anonymous namespace)::pow_tensor_scalar_kernel_impl<float, float>(at::TensorIteratorBase&, float)::{lambda(float)#1}, std::array<char*, 2",
+    "class": "aten_other",
+    "calls": 2,
+    "us": 617.94
+   },
+   {
+    "name": "cubecl5_ee4def9dff9dfd26",
+    "class": "cubecl",
+    "calls": 2,
+    "us": 583.155
+   },
+   {
+    "name": "cubecl5_ab1b29a70e2ff228",
+    "class": "cubecl",
+    "calls": 1,
+    "us": 510.192
+   },
+   {
+    "name": "cube_compose_held_kernel_acc_f32_n_4_6433046e",
+    "class": "cubecl",
+    "calls": 1,
+    "us": 374.188
+   },
+   {
+    "name": "cubecl5_f8ec0f85bb7ba396",
+    "class": "cubecl",
+    "calls": 1,
+    "us": 325.259
+   },
+   {
+    "name": "void at::native::reduce_kernel<512, 1, at::native::ReduceOp<float, at::native::MeanOps<float, float, float, float>, unsigned int, float, 4, 4> >(at::native::ReduceOp<float, at::native::MeanOps<float, ",
+    "class": "aten_other",
+    "calls": 2,
+    "us": 313.354
+   },
+   {
+    "name": "cubecl5_5bb9d845fe6bbb33",
+    "class": "cubecl",
+    "calls": 2,
+    "us": 311.946
+   },
+   {
+    "name": "cubecl5_80950d1bb2eabc59",
+    "class": "cubecl",
+    "calls": 1,
+    "us": 303.53
+   },
+   {
+    "name": "cubecl5_ea2628c6eb429c76",
+    "class": "cubecl",
+    "calls": 1,
+    "us": 291.146
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul>, false>(int, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul>)",
+    "class": "fallback",
+    "calls": 1,
+    "us": 231.336
+   },
+   {
+    "name": "cube_compose_held_kernel_acc_f32_n_4_4b4f7fa6",
+    "class": "cubecl",
+    "calls": 1,
+    "us": 229.416
+   },
+   {
+    "name": "cube_compose_held_kernel_acc_f32_n_4_ae207c88",
+    "class": "cubecl",
+    "calls": 1,
+    "us": 155.365
+   }
+  ]
+ },
+ "peak_memory_gib": 6.839930057525635,
+ "clocks_after": [
+  "NVIDIA GeForce RTX 3090, 300 MHz, 405 MHz, P8, 35.00, 33.91 W",
+  "NVIDIA GeForce RTX 3080, 1860 MHz, 9251 MHz, P2, 69.10, 224.46 W"
+ ],
+ "dynamo": {
+  "unique_graphs": 11,
+  "graph_breaks": {},
+  "inductor_counters": {}
+ },
+ "coverage": {
+  "regions": 12,
+  "by_status": {
+   "cubecl": 4,
+   "node_fallback": 3,
+   "restarted": 1,
+   "inner_graph_fallback": 4
+  },
+  "rejection_reasons": {
+   "CubeCL unsupported before fusion: indirect reduction/lazy subblock scheduling unsupported": 3,
+   "index modulus must be provably positive: ModularIndexing(xindex, 1, 2*s0 - 2*(((s0 + 1)//2)))": 1,
+   "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s27 - (((s27 + 1)//2))) (Max)": 1,
+   "index divisor must be provably positive: (xindex//(s27 - (((s27 + 1)//2))))": 1,
+   "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s15 - (((s15 + 1)//2))) (Max)": 1,
+   "index divisor must be provably positive: (xindex//(s15 - (((s15 + 1)//2))))": 1,
+   "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)": 1,
+   "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, (s94//s26)) (Max)": 1
+  },
+  "regions_detail": [
+   {
+    "index": 0,
+    "inputs": {
+     "SymInt::": 2,
+     "Tensor:cuda:1:torch.bfloat16": 1,
+     "Tensor:cpu:torch.float64": 1,
+     "Tensor:cuda:1:torch.float32": 1
+    },
+    "ops": {
+     "to": 3,
+     "square": 1,
+     "mean": 1,
+     "item": 1,
+     "<built-in function add>": 1,
+     "<built-in method rsqrt of type object at 0x7daff449f740>": 1,
+     "<built-in function mul>": 2
+    },
+    "status": "cubecl"
+   },
+   {
+    "index": 1,
+    "inputs": {
+     "SymInt::": 3,
+     "Tensor:cuda:1:torch.bfloat16": 1,
+     "Tensor:cpu:torch.float64": 1,
+     "Tensor:cuda:1:torch.float32": 3,
+     "Tensor:cuda:1:torch.int32": 1
+    },
+    "ops": {
+     "to": 5,
+     "square": 1,
+     "mean": 1,
+     "item": 1,
+     "<built-in function add>": 3,
+     "<built-in method rsqrt of type object at 0x7daff449f740>": 1,
+     "<built-in function mul>": 3,
+     "index_select": 2
+    },
+    "status": "node_fallback",
+    "reasons": {
+     "CubeCL unsupported before fusion: indirect reduction/lazy subblock scheduling unsupported": 1
+    }
+   },
+   {
+    "index": 2,
+    "inputs": {
+     "SymInt::": 3,
+     "Tensor:cuda:1:torch.bfloat16": 2,
+     "Tensor:cuda:1:torch.float32": 1,
+     "Tensor:cuda:1:torch.int32": 1
+    },
+    "ops": {
+     "to": 4,
+     "index_select": 1,
+     "<built-in function mul>": 1,
+     "<built-in function add>": 1
+    },
+    "status": "restarted"
+   },
+   {
+    "index": 3,
+    "inputs": {
+     "SymInt::": 3,
+     "Tensor:cuda:1:torch.bfloat16": 2,
+     "Tensor:cuda:1:torch.float32": 1,
+     "Tensor:cuda:1:torch.int32": 1
+    },
+    "ops": {
+     "to": 4,
+     "index_select": 1,
+     "<built-in function mul>": 1,
+     "<built-in function add>": 1
+    },
+    "status": "cubecl"
+   },
+   {
+    "index": 4,
+    "inputs": {
+     "SymInt::": 5,
+     "Tensor:cuda:1:torch.bfloat16": 2,
+     "Tensor:cuda:1:torch.float32": 4,
+     "Tensor:cpu:torch.float64": 1
+    },
+    "ops": {
+     "to": 8,
+     "unsqueeze": 5,
+     "<built-in function mul>": 13,
+     "flatten": 1,
+     "sin": 1,
+     "cos": 1,
+     "square": 2,
+     "mean": 2,
+     "item": 1,
+     "<built-in function add>": 4,
+     "<built-in method rsqrt of type object at 0x7daff449f740>": 2,
+     "chunk": 2,
+     "<built-in function getitem>": 4,
+     "<built-in function sub>": 2,
+     "<built-in method cat of type object at 0x7daff449f740>": 2
+    },
+    "status": "inner_graph_fallback",
+    "reasons": {
+     "index modulus must be provably positive: ModularIndexing(xindex, 1, 2*s0 - 2*(((s0 + 1)//2)))": 1
+    }
+   },
+   {
+    "index": 5,
+    "inputs": {
+     "SymInt::": 2,
+     "Tensor:cuda:1:torch.bfloat16": 1
+    },
+    "ops": {
+     "to": 2,
+     "chunk": 1,
+     "<built-in function getitem>": 2,
+     "<built-in function truediv>": 2,
+     "<built-in method tanh of type object at 0x7daff449f740>": 2,
+     "<built-in function mul>": 4,
+     "<built-in method sigmoid of type object at 0x7daff449f740>": 1
+    },
+    "status": "inner_graph_fallback",
+    "reasons": {
+     "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s27 - (((s27 + 1)//2))) (Max)": 10,
+     "index divisor must be provably positive: (xindex//(s27 - (((s27 + 1)//2))))": 1
+    }
+   },
+   {
+    "index": 6,
+    "inputs": {
+     "SymInt::": 3,
+     "Tensor:cuda:1:torch.bfloat16": 2,
+     "Tensor:cuda:1:torch.float32": 1,
+     "Tensor:cuda:1:torch.int32": 1
+    },
+    "ops": {
+     "to": 3,
+     "<built-in function sub>": 1,
+     "square": 1,
+     "mean": 1,
+     "index_select": 1,
+     "<built-in function mul>": 1,
+     "sum": 1
+    },
+    "status": "node_fallback",
+    "reasons": {
+     "CubeCL unsupported before fusion: indirect reduction/lazy subblock scheduling unsupported": 1
+    }
+   },
+   {
+    "index": 7,
+    "inputs": {
+     "SymInt::": 3,
+     "Tensor:cuda:1:torch.bfloat16": 2
+    },
+    "ops": {
+     "to": 3,
+     "<built-in function linear>": 1,
+     "chunk": 1,
+     "<built-in function getitem>": 2,
+     "<built-in function truediv>": 2,
+     "<built-in method tanh of type object at 0x7daff449f740>": 2,
+     "<built-in function mul>": 4,
+     "<built-in method sigmoid of type object at 0x7daff449f740>": 1
+    },
+    "status": "inner_graph_fallback",
+    "reasons": {
+     "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s15 - (((s15 + 1)//2))) (Max)": 10,
+     "index divisor must be provably positive: (xindex//(s15 - (((s15 + 1)//2))))": 1
+    }
+   },
+   {
+    "index": 8,
+    "inputs": {
+     "SymInt::": 3,
+     "Tensor:cuda:1:torch.bfloat16": 3,
+     "Tensor:cuda:1:torch.float32": 1,
+     "Tensor:cuda:1:torch.int32": 1
+    },
+    "ops": {
+     "to": 5,
+     "<built-in function linear>": 1,
+     "index_select": 1,
+     "<built-in function mul>": 1,
+     "<built-in function add>": 1
+    },
+    "status": "cubecl"
+   },
+   {
+    "index": 9,
+    "inputs": {
+     "SymInt::": 6,
+     "Tensor:cuda:1:torch.bfloat16": 3,
+     "Tensor:cuda:1:torch.float32": 4,
+     "Tensor:cpu:torch.float64": 1
+    },
+    "ops": {
+     "to": 10,
+     "<built-in function linear>": 2,
+     "unflatten": 2,
+     "unsqueeze": 5,
+     "<built-in function mul>": 13,
+     "flatten": 1,
+     "sin": 1,
+     "cos": 1,
+     "square": 2,
+     "mean": 2,
+     "item": 1,
+     "<built-in function add>": 4,
+     "<built-in method rsqrt of type object at 0x7daff449f740>": 2,
+     "chunk": 2,
+     "<built-in function getitem>": 4,
+     "<built-in function sub>": 2,
+     "<built-in method cat of type object at 0x7daff449f740>": 2
+    },
+    "status": "inner_graph_fallback",
+    "reasons": {
+     "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)": 30,
+     "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, (s94//s26)) (Max)": 1
+    }
+   },
+   {
+    "index": 10,
+    "inputs": {
+     "SymInt::": 3,
+     "Tensor:cuda:1:torch.bfloat16": 2,
+     "Tensor:cuda:1:torch.int32": 1
+    },
+    "ops": {
+     "to": 4,
+     "size": 1,
+     "<built-in function getitem>": 9,
+     "<built-in method arange of type object at 0x7daff449f740>": 1,
+     "<built-in method searchsorted of type object at 0x7daff449f740>": 1,
+     "index_select": 1,
+     "<built-in function sub>": 8,
+     "<built-in function mul>": 4,
+     "<built-in function pad>": 3,
+     "<built-in function ge>": 3,
+     "unsqueeze": 3,
+     "<built-in method where of type object at 0x7daff449f740>": 3,
+     "<built-in function add>": 3,
+     "<function silu at 0x2d72e033e40>": 1
+    },
+    "status": "node_fallback",
+    "reasons": {
+     "CubeCL unsupported before fusion: indirect reduction/lazy subblock scheduling unsupported": 1
+    }
+   },
+   {
+    "index": 11,
+    "inputs": {
+     "SymInt::": 2,
+     "Tensor:cuda:1:torch.bfloat16": 2,
+     "Tensor:cpu:torch.float64": 1,
+     "Tensor:cuda:1:torch.float32": 1
+    },
+    "ops": {
+     "to": 4,
+     "square": 1,
+     "mean": 1,
+     "item": 1,
+     "<built-in function add>": 1,
+     "<built-in method rsqrt of type object at 0x7daff449f740>": 1,
+     "<built-in function mul>": 3,
+     "<function silu at 0x2d72e033e40>": 1
+    },
+    "status": "cubecl"
+   }
+  ]
+ },
+ "fallback_provenance": {
+  "by_category": {
+   "node_fallback": {
+    "events": 53,
+    "count": 53
+   },
+   "inner_graph_fallback": {
+    "events": 4,
+    "count": 4
+   },
+   "inductor_extern": {
+    "events": 7,
+    "count": 7
+   },
+   "cpu_execution": {
+    "events": 1,
+    "count": 1
+   }
+  },
+  "by_reason": {
+   "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)": 30,
+   "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s27 - (((s27 + 1)//2))) (Max)": 10,
+   "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s15 - (((s15 + 1)//2))) (Max)": 10,
+   "CubeCL unsupported before fusion: indirect reduction/lazy subblock scheduling unsupported": 3,
+   "index modulus must be provably positive: ModularIndexing(xindex, 1, 2*s0 - 2*(((s0 + 1)//2)))": 1,
+   "index divisor must be provably positive: (xindex//(s27 - (((s27 + 1)//2))))": 1,
+   "index divisor must be provably positive: (xindex//(s15 - (((s15 + 1)//2))))": 1,
+   "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, (s94//s26)) (Max)": 1
+  },
+  "execution": {
+   "inner_graph_fallback": {
+    "calls": 24,
+    "host_ms": 108.70942297333386
+   }
+  },
+  "events": [
+   {
+    "category": "node_fallback",
+    "phase": "bwd",
+    "reason": "CubeCL unsupported before fusion: indirect reduction/lazy subblock scheduling unsupported",
+    "target": "aten::index.Tensor",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inner_graph_fallback",
+    "phase": "bwd",
+    "reason": "index modulus must be provably positive: ModularIndexing(xindex, 1, 2*s0 - 2*(((s0 + 1)//2)))",
+    "target": "bwd_gm.forward",
+    "count": 1,
+    "region_index": 4
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s27 - (((s27 + 1)//2))) (Max)",
+    "target": "aten::div.Tensor",
+    "count": 1,
+    "region_index": 5
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s27 - (((s27 + 1)//2))) (Max)",
+    "target": "aten::tanh",
+    "count": 1,
+    "region_index": 5
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s27 - (((s27 + 1)//2))) (Max)",
+    "target": "aten::mul.Tensor",
+    "count": 1,
+    "region_index": 5
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s27 - (((s27 + 1)//2))) (Max)",
+    "target": "aten::sigmoid",
+    "count": 1,
+    "region_index": 5
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s27 - (((s27 + 1)//2))) (Max)",
+    "target": "aten::mul.Tensor",
+    "count": 1,
+    "region_index": 5
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s27 - (((s27 + 1)//2))) (Max)",
+    "target": "aten::div.Tensor",
+    "count": 1,
+    "region_index": 5
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s27 - (((s27 + 1)//2))) (Max)",
+    "target": "aten::tanh",
+    "count": 1,
+    "region_index": 5
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s27 - (((s27 + 1)//2))) (Max)",
+    "target": "aten::mul.Tensor",
+    "count": 1,
+    "region_index": 5
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s27 - (((s27 + 1)//2))) (Max)",
+    "target": "aten::mul.Tensor",
+    "count": 1,
+    "region_index": 5
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s27 - (((s27 + 1)//2))) (Max)",
+    "target": "prims::convert_element_type",
+    "count": 1,
+    "region_index": 5
+   },
+   {
+    "category": "inner_graph_fallback",
+    "phase": "bwd",
+    "reason": "index divisor must be provably positive: (xindex//(s27 - (((s27 + 1)//2))))",
+    "target": "bwd_gm.forward",
+    "count": 1,
+    "region_index": 5
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: indirect reduction/lazy subblock scheduling unsupported",
+    "target": "aten::index.Tensor",
+    "count": 1,
+    "region_index": 6
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s15 - (((s15 + 1)//2))) (Max)",
+    "target": "aten::div.Tensor",
+    "count": 1,
+    "region_index": 7
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s15 - (((s15 + 1)//2))) (Max)",
+    "target": "aten::tanh",
+    "count": 1,
+    "region_index": 7
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s15 - (((s15 + 1)//2))) (Max)",
+    "target": "aten::mul.Tensor",
+    "count": 1,
+    "region_index": 7
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s15 - (((s15 + 1)//2))) (Max)",
+    "target": "aten::sigmoid",
+    "count": 1,
+    "region_index": 7
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s15 - (((s15 + 1)//2))) (Max)",
+    "target": "aten::mul.Tensor",
+    "count": 1,
+    "region_index": 7
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s15 - (((s15 + 1)//2))) (Max)",
+    "target": "aten::div.Tensor",
+    "count": 1,
+    "region_index": 7
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s15 - (((s15 + 1)//2))) (Max)",
+    "target": "aten::tanh",
+    "count": 1,
+    "region_index": 7
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s15 - (((s15 + 1)//2))) (Max)",
+    "target": "aten::mul.Tensor",
+    "count": 1,
+    "region_index": 7
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s15 - (((s15 + 1)//2))) (Max)",
+    "target": "aten::mul.Tensor",
+    "count": 1,
+    "region_index": 7
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s15 - (((s15 + 1)//2))) (Max)",
+    "target": "prims::convert_element_type",
+    "count": 1,
+    "region_index": 7
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "fwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 7
+   },
+   {
+    "category": "inner_graph_fallback",
+    "phase": "bwd",
+    "reason": "index divisor must be provably positive: (xindex//(s15 - (((s15 + 1)//2))))",
+    "target": "bwd_gm.forward",
+    "count": 1,
+    "region_index": 7
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "fwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 8
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "bwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 8
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "bwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 8
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+    "target": "prims::convert_element_type",
+    "count": 1,
+    "region_index": 9
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+    "target": "aten::pow.Tensor_Scalar",
+    "count": 1,
+    "region_index": 9
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+    "target": "aten::mean.dim",
+    "count": 1,
+    "region_index": 9
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+    "target": "aten::add.Tensor",
+    "count": 1,
+    "region_index": 9
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+    "target": "aten::rsqrt",
+    "count": 1,
+    "region_index": 9
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+    "target": "aten::mul.Tensor",
+    "count": 1,
+    "region_index": 9
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+    "target": "aten::mul.Tensor",
+    "count": 1,
+    "region_index": 9
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+    "target": "aten::mul.Tensor",
+    "count": 1,
+    "region_index": 9
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+    "target": "aten::mul.Tensor",
+    "count": 1,
+    "region_index": 9
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+    "target": "aten::sub.Tensor",
+    "count": 1,
+    "region_index": 9
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+    "target": "aten::mul.Tensor",
+    "count": 1,
+    "region_index": 9
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+    "target": "aten::mul.Tensor",
+    "count": 1,
+    "region_index": 9
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+    "target": "aten::add.Tensor",
+    "count": 1,
+    "region_index": 9
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+    "target": "aten::cat",
+    "count": 1,
+    "region_index": 9
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+    "target": "prims::convert_element_type",
+    "count": 1,
+    "region_index": 9
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+    "target": "prims::convert_element_type",
+    "count": 1,
+    "region_index": 9
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+    "target": "aten::pow.Tensor_Scalar",
+    "count": 1,
+    "region_index": 9
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+    "target": "aten::mean.dim",
+    "count": 1,
+    "region_index": 9
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+    "target": "aten::add.Tensor",
+    "count": 1,
+    "region_index": 9
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+    "target": "aten::rsqrt",
+    "count": 1,
+    "region_index": 9
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+    "target": "aten::mul.Tensor",
+    "count": 1,
+    "region_index": 9
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+    "target": "aten::mul.Tensor",
+    "count": 1,
+    "region_index": 9
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+    "target": "aten::mul.Tensor",
+    "count": 1,
+    "region_index": 9
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+    "target": "aten::mul.Tensor",
+    "count": 1,
+    "region_index": 9
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+    "target": "aten::sub.Tensor",
+    "count": 1,
+    "region_index": 9
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+    "target": "aten::mul.Tensor",
+    "count": 1,
+    "region_index": 9
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+    "target": "aten::mul.Tensor",
+    "count": 1,
+    "region_index": 9
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+    "target": "aten::add.Tensor",
+    "count": 1,
+    "region_index": 9
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+    "target": "aten::cat",
+    "count": 1,
+    "region_index": 9
+   },
+   {
+    "category": "node_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+    "target": "prims::convert_element_type",
+    "count": 1,
+    "region_index": 9
+   },
+   {
+    "category": "cpu_execution",
+    "phase": "fwd",
+    "reason": "cpu_device_dispatch",
+    "target": "prims::convert_element_type",
+    "count": 1,
+    "region_index": 9
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "fwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 9
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "fwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 9
+   },
+   {
+    "category": "inner_graph_fallback",
+    "phase": "bwd",
+    "reason": "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, (s94//s26)) (Max)",
+    "target": "bwd_gm.forward",
+    "count": 1,
+    "region_index": 9
+   },
+   {
+    "category": "node_fallback",
+    "phase": "inference",
+    "reason": "CubeCL unsupported before fusion: indirect reduction/lazy subblock scheduling unsupported",
+    "target": "aten::index.Tensor",
+    "count": 1,
+    "region_index": 10
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.searchsorted.Tensor",
+    "count": 1,
+    "region_index": 10
+   }
+  ],
+  "recovery_attempts": [
+   {
+    "region_index": 1,
+    "phase": "bwd",
+    "attempt": 1,
+    "outcome": "retrying",
+    "reasons": [
+     "CubeCL unsupported before fusion: indirect reduction/lazy subblock scheduling unsupported",
+     "CubeCL unsupported before fusion: indirect reduction/lazy subblock scheduling unsupported"
+    ]
+   },
+   {
+    "region_index": 4,
+    "phase": "bwd",
+    "attempt": 1,
+    "outcome": "retrying",
+    "reasons": [
+     "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, 2*s0 - 2*(((s0 + 1)//2))) (Max)",
+     "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, 2*s0 - 2*(((s0 + 1)//2))) (Max)"
+    ]
+   },
+   {
+    "region_index": 4,
+    "phase": "bwd",
+    "attempt": 2,
+    "outcome": "retrying",
+    "reasons": [
+     "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, 2*s0 - 2*(((s0 + 1)//2))) (Max)",
+     "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, 2*s0 - 2*(((s0 + 1)//2))) (Max)"
+    ]
+   },
+   {
+    "region_index": 4,
+    "phase": "bwd",
+    "attempt": 3,
+    "outcome": "retry_cap_exhausted",
+    "reasons": [
+     "index modulus must be provably positive: ModularIndexing(xindex, 1, 2*s0 - 2*(((s0 + 1)//2)))"
+    ]
+   },
+   {
+    "region_index": 5,
+    "phase": "fwd",
+    "attempt": 1,
+    "outcome": "retrying",
+    "reasons": [
+     "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s27 - (((s27 + 1)//2))) (Max)"
+    ]
+   },
+   {
+    "region_index": 5,
+    "phase": "bwd",
+    "attempt": 1,
+    "outcome": "retrying",
+    "reasons": [
+     "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s27 - (((s27 + 1)//2))) (Max)",
+     "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, 2*s27 - 2*(((s27 + 1)//2))) (Max)"
+    ]
+   },
+   {
+    "region_index": 5,
+    "phase": "bwd",
+    "attempt": 2,
+    "outcome": "non_prefusion_failure",
+    "reasons": [
+     "index divisor must be provably positive: (xindex//(s27 - (((s27 + 1)//2))))"
+    ]
+   },
+   {
+    "region_index": 6,
+    "phase": "fwd",
+    "attempt": 1,
+    "outcome": "retrying",
+    "reasons": [
+     "CubeCL unsupported before fusion: indirect reduction/lazy subblock scheduling unsupported"
+    ]
+   },
+   {
+    "region_index": 7,
+    "phase": "fwd",
+    "attempt": 1,
+    "outcome": "retrying",
+    "reasons": [
+     "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s15 - (((s15 + 1)//2))) (Max)"
+    ]
+   },
+   {
+    "region_index": 7,
+    "phase": "bwd",
+    "attempt": 1,
+    "outcome": "retrying",
+    "reasons": [
+     "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s15 - (((s15 + 1)//2))) (Max)"
+    ]
+   },
+   {
+    "region_index": 7,
+    "phase": "bwd",
+    "attempt": 2,
+    "outcome": "retrying",
+    "reasons": [
+     "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, 2*s15 - 2*(((s15 + 1)//2))) (Max)"
+    ]
+   },
+   {
+    "region_index": 7,
+    "phase": "bwd",
+    "attempt": 3,
+    "outcome": "retry_cap_exhausted",
+    "reasons": [
+     "index divisor must be provably positive: (xindex//(s15 - (((s15 + 1)//2))))"
+    ]
+   },
+   {
+    "region_index": 9,
+    "phase": "fwd",
+    "attempt": 1,
+    "outcome": "retrying",
+    "reasons": [
+     "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+     "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+     "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+     "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+     "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+     "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+     "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+     "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)"
+    ]
+   },
+   {
+    "region_index": 9,
+    "phase": "bwd",
+    "attempt": 1,
+    "outcome": "retrying",
+    "reasons": [
+     "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+     "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+     "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+     "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+     "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+     "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+     "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+     "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+     "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+     "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+     "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)"
+    ]
+   },
+   {
+    "region_index": 9,
+    "phase": "bwd",
+    "attempt": 2,
+    "outcome": "retrying",
+    "reasons": [
+     "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, (s94//s26)) (Max)",
+     "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, (s94//s26)) (Max)",
+     "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, (s94//s26)) (Max)",
+     "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, (s94//s26)) (Max)",
+     "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s26) (Max)",
+     "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, (s94//s26)) (Max)",
+     "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, (s94//s26)) (Max)",
+     "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, (s94//s26)) (Max)",
+     "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, (s94//s26)) (Max)",
+     "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s26) (Max)",
+     "CubeCL unsupported before fusion: layout/index expression unsupported: index divisor must be provably positive: (s94//s26)"
+    ]
+   },
+   {
+    "region_index": 9,
+    "phase": "bwd",
+    "attempt": 3,
+    "outcome": "retry_cap_exhausted",
+    "reasons": [
+     "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, (s94//s26)) (Max)"
+    ]
+   },
+   {
+    "region_index": 10,
+    "phase": "inference",
+    "attempt": 1,
+    "outcome": "retrying",
+    "reasons": [
+     "CubeCL unsupported before fusion: indirect reduction/lazy subblock scheduling unsupported",
+     "CubeCL unsupported before fusion: indirect reduction/lazy subblock scheduling unsupported"
+    ]
+   }
+  ]
+ }
+}

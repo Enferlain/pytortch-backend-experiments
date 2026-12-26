@@ -131,7 +131,10 @@ def resolve_policies(
 _CPU_PROBE_SCRIPT = """
 import sys
 try:
+    require_gil_free = len(sys.argv) > 1 and sys.argv[1] == "1"
     gil_before = sys._is_gil_enabled()
+    if require_gil_free and gil_before:
+        sys.exit(1)
     import torch
     from torch._inductor import config
     from torch._inductor.compile_fx import compile_fx
@@ -151,7 +154,7 @@ try:
         compiled = compile_fx(gm, [sample])
         out = compiled(sample)
     ok = bool(torch.equal(out, sample + 1)) and (
-        not (not gil_before and sys._is_gil_enabled())
+        not sys._is_gil_enabled() if (require_gil_free or not gil_before) else True
     )
     sys.exit(0 if ok else 1)
 except Exception:
@@ -166,14 +169,21 @@ def _probe_cpp_codegen_usable() -> bool:
     ``TORCHINDUCTOR_CACHE_DIR`` nor main-process GIL state can be contaminated
     by an unsuccessful C++ codegen attempt, and owns the temporary cache
     directory in the parent so timeout/crash cannot leak files.
+
+    Never injects ``PYTHON_GIL=0`` or ``-X gil=0``: when the parent has the GIL
+    disabled, the child must start and stay naturally GIL-free so any C++
+    extension that triggers GIL re-enablement fails the probe.
     """
+    parent_gil_disabled = not sys._is_gil_enabled()
     env = os.environ.copy()
     cmd = [sys.executable]
-    if "gil" in sys._xoptions:
+    if parent_gil_disabled:
+        # Remove any forced PYTHON_GIL override so CPython naturally enforces
+        # free-threaded extension compatibility (Py_MOD_GIL_NOT_USED).
+        env.pop("PYTHON_GIL", None)
+    elif "gil" in sys._xoptions:
         cmd.extend(["-X", f"gil={sys._xoptions['gil']}"])
-    if not sys._is_gil_enabled():
-        env["PYTHON_GIL"] = "0"
-    cmd.extend(["-c", _CPU_PROBE_SCRIPT])
+    cmd.extend(["-c", _CPU_PROBE_SCRIPT, "1" if parent_gil_disabled else "0"])
     try:
         with tempfile.TemporaryDirectory(prefix="cubecl-cpu-probe-") as cache_dir:
             env["TORCHINDUCTOR_CACHE_DIR"] = cache_dir

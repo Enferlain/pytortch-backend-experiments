@@ -1,0 +1,504 @@
+{
+ "path": "cubecl",
+ "workload": "optimizer",
+ "on_reject": "record",
+ "status": "ok",
+ "environment": {
+  "python": "3.14.5 free-threading build (main, Jun  2 2026, 22:25:39) [Clang 22.1.3 ]",
+  "platform": "Linux-6.18.40.1-microsoft-standard-WSL2-x86_64-with-glibc2.44",
+  "gil": {
+   "start": false,
+   "after_backend_import": false,
+   "after_build": false,
+   "after_first_step": false,
+   "end": false
+  },
+  "torch": "2.14.1+cu130",
+  "device": "NVIDIA GeForce RTX 3090",
+  "cubecl_backend": "cubecl_torch.inductor (native release build)",
+  "revisions": {
+   "experiments": "f19fa650458ec481f2e3f336eadffb406f0bf961",
+   "optimizer_source": "c6367d93ac713ff0f9068125e148c6de69072829"
+  }
+ },
+ "config_deviations": [
+  "mode='reduce-overhead' dropped: the CubeCL backend does not support it (the backend forces triton.cudagraphs=False; CUDA graph capture unsupported)",
+  "inventory run: rejected regions executed eagerly; timings are not a CubeCL result"
+ ],
+ "compile_requested": {
+  "fullgraph": true,
+  "mode": "reduce-overhead"
+ },
+ "settings": {
+  "shapes": [
+   [
+    1280,
+    1280
+   ],
+   [
+    10240,
+    1280
+   ],
+   [
+    1280,
+    5120
+   ],
+   [
+    640,
+    640
+   ],
+   [
+    5120,
+    640
+   ],
+   [
+    640,
+    2560
+   ],
+   [
+    1280,
+    2048
+   ]
+  ],
+  "dtype": "bf16",
+  "excluded": "paper_orthograd_compile: fails under fullgraph=True with Triton too (data-dependent branch)"
+ },
+ "clocks_before": [
+  "NVIDIA GeForce RTX 3090, 1710 MHz, 9501 MHz, P2, 37.10, 112.45 W",
+  "NVIDIA GeForce RTX 3080, 210 MHz, 405 MHz, P8, 37.50, 8.05 W"
+ ],
+ "compile_applied": {
+  "backend": "<function cubecl_backend at 0x2cba7ff6180>",
+  "fullgraph": true
+ },
+ "first_step_s": 102.07062607399712,
+ "correctness": {
+  "output_rel_l2_max": 3.1048557502799667e-06,
+  "output_rel_l2": {
+   "ns6.0": 9.619462844057125e-07,
+   "bias.0": 0.0,
+   "ns6.1": 3.1048557502799667e-06,
+   "bias.1": 0.0,
+   "ns6.2": 1.6272440461762017e-06,
+   "bias.2": 0.0,
+   "ns6.3": 1.0821034948094166e-06,
+   "bias.3": 0.0,
+   "ns6.4": 2.248315695396741e-06,
+   "bias.4": 0.0,
+   "ns6.5": 1.006588718155399e-06,
+   "bias.5": 0.0,
+   "ns6.6": 1.786596385500161e-06,
+   "bias.6": 0.0
+  }
+ },
+ "steady_gpu_ms": {
+  "median": 76.47275161743164,
+  "min": 75.16912078857422,
+  "max": 86.66627502441406,
+  "p10": 75.31766510009766,
+  "p90": 86.66627502441406,
+  "n": 10
+ },
+ "steady_wall_ms": {
+  "median": 76.7759440059308,
+  "min": 75.59490000130609,
+  "max": 86.98220000951551,
+  "p10": 75.75085198914167,
+  "p90": 86.98220000951551,
+  "n": 10
+ },
+ "gpu_kernels": {
+  "total_us": 71182.77100000001,
+  "kernels": 291,
+  "by_class": {
+   "aten_other": {
+    "calls": 44,
+    "us": 673.411
+   },
+   "cubecl": {
+    "calls": 107,
+    "us": 4245.189
+   },
+   "vendor_library": {
+    "calls": 140,
+    "us": 66264.17099999997
+   }
+  },
+  "cuda_graph_launches": 0,
+  "attention_kernels": [],
+  "top_kernels": [
+   {
+    "name": "ampere_sgemm_128x64_tn",
+    "class": "vendor_library",
+    "calls": 31,
+    "us": 20415.890999999996
+   },
+   {
+    "name": "void cutlass::Kernel2<cutlass_80_simt_sgemm_256x128_8x4_nn_align1>(cutlass_80_simt_sgemm_256x128_8x4_nn_align1::Params)",
+    "class": "vendor_library",
+    "calls": 11,
+    "us": 12982.099
+   },
+   {
+    "name": "ampere_sgemm_128x64_nn",
+    "class": "vendor_library",
+    "calls": 41,
+    "us": 11621.829999999998
+   },
+   {
+    "name": "ampere_sgemm_128x128_tn",
+    "class": "vendor_library",
+    "calls": 5,
+    "us": 10760.735
+   },
+   {
+    "name": "void cutlass::Kernel2<cutlass_80_simt_sgemm_128x64_8x5_nn_align1>(cutlass_80_simt_sgemm_128x64_8x5_nn_align1::Params)",
+    "class": "vendor_library",
+    "calls": 6,
+    "us": 7012.062
+   },
+   {
+    "name": "void cutlass::Kernel2<cutlass_80_simt_sgemm_256x128_8x4_nt_align1>(cutlass_80_simt_sgemm_256x128_8x4_nt_align1::Params)",
+    "class": "vendor_library",
+    "calls": 1,
+    "us": 1374.123
+   },
+   {
+    "name": "ampere_sgemm_128x32_nn",
+    "class": "vendor_library",
+    "calls": 24,
+    "us": 1156.3349999999998
+   },
+   {
+    "name": "cubecl5_32fa76ea8acb69a1",
+    "class": "cubecl",
+    "calls": 4,
+    "us": 594.7260000000001
+   },
+   {
+    "name": "void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::operator()() const::{lambda()#7}::operator()(",
+    "class": "aten_other",
+    "calls": 2,
+    "us": 367.267
+   },
+   {
+    "name": "ampere_sgemm_128x32_tn",
+    "class": "vendor_library",
+    "calls": 6,
+    "us": 323.617
+   },
+   {
+    "name": "cubecl5_c028864154662809",
+    "class": "cubecl",
+    "calls": 2,
+    "us": 321.571
+   },
+   {
+    "name": "cubecl5_86d24193fc3dd481",
+    "class": "cubecl",
+    "calls": 2,
+    "us": 319.555
+   },
+   {
+    "name": "cubecl5_ee919fd91430068b",
+    "class": "cubecl",
+    "calls": 2,
+    "us": 290.69
+   },
+   {
+    "name": "void cutlass::Kernel2<cutlass_80_simt_sgemm_128x64_8x5_nt_align1>(cutlass_80_simt_sgemm_128x64_8x5_nt_align1::Params)",
+    "class": "vendor_library",
+    "calls": 1,
+    "us": 257.282
+   },
+   {
+    "name": "cubecl5_de2db588ede09541",
+    "class": "cubecl",
+    "calls": 4,
+    "us": 223.682
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::bfloat16_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda(float)#1}, std::array<char*, 2ul>, false>(int, at::native::bfloat16_copy_kerne",
+    "class": "aten_other",
+    "calls": 7,
+    "us": 217.47299999999998
+   },
+   {
+    "name": "cubecl5_e071c5e1bd4e5be9",
+    "class": "cubecl",
+    "calls": 4,
+    "us": 206.849
+   },
+   {
+    "name": "cubecl5_10ecb0a581e78d9d",
+    "class": "cubecl",
+    "calls": 2,
+    "us": 164.09799999999998
+   },
+   {
+    "name": "cubecl5_03ab010909a5d759",
+    "class": "cubecl",
+    "calls": 2,
+    "us": 163.075
+   },
+   {
+    "name": "cubecl5_b0a4ef24dda72eb6",
+    "class": "cubecl",
+    "calls": 2,
+    "us": 162.497
+   },
+   {
+    "name": "cubecl5_d14e49aac403ea69",
+    "class": "cubecl",
+    "calls": 2,
+    "us": 161.378
+   },
+   {
+    "name": "cubecl5_49175e0437a036e2",
+    "class": "cubecl",
+    "calls": 2,
+    "us": 160.067
+   },
+   {
+    "name": "std::enable_if<true, void>::type internal::gemvx::kernel<int, int, float, float, float, float, true, true, false, false, 7, false, cublasGemvParamsEx<int, cublasGemvTensorStridedBatched<float const>, ",
+    "class": "vendor_library",
+    "calls": 1,
+    "us": 140.001
+   },
+   {
+    "name": "cubecl5_e259a8559abacda6",
+    "class": "cubecl",
+    "calls": 4,
+    "us": 131.298
+   },
+   {
+    "name": "cubecl5_a521ff125431edbf",
+    "class": "cubecl",
+    "calls": 4,
+    "us": 128.09699999999998
+   },
+   {
+    "name": "cubecl5_5e540d6de9e2620c",
+    "class": "cubecl",
+    "calls": 4,
+    "us": 128.032
+   },
+   {
+    "name": "cubecl5_a19022f41c3717aa",
+    "class": "cubecl",
+    "calls": 4,
+    "us": 127.681
+   },
+   {
+    "name": "cubecl5_48ef14962c4ca67e",
+    "class": "cubecl",
+    "calls": 4,
+    "us": 127.171
+   },
+   {
+    "name": "void dot_kernel<float, 128, 0, cublasDotParams<cublasGemvTensorStridedBatched<float const>, cublasGemvTensorStridedBatched<float> > >(cublasDotParams<cublasGemvTensorStridedBatched<float const>, cubla",
+    "class": "vendor_library",
+    "calls": 5,
+    "us": 117.05699999999999
+   },
+   {
+    "name": "cubecl5_688533ebacf4cde3",
+    "class": "cubecl",
+    "calls": 4,
+    "us": 110.65700000000001
+   },
+   {
+    "name": "cubecl5_990e3ea3a087079d",
+    "class": "cubecl",
+    "calls": 4,
+    "us": 104.961
+   },
+   {
+    "name": "cubecl5_da8d44bbe8eee8e1",
+    "class": "cubecl",
+    "calls": 4,
+    "us": 104.54499999999999
+   },
+   {
+    "name": "cubecl5_df5f90d6e5c31eb3",
+    "class": "cubecl",
+    "calls": 4,
+    "us": 103.456
+   },
+   {
+    "name": "cubecl5_60032619c10042db",
+    "class": "cubecl",
+    "calls": 4,
+    "us": 103.42499999999998
+   },
+   {
+    "name": "cubecl5_3a462a8e450534e7",
+    "class": "cubecl",
+    "calls": 4,
+    "us": 101.602
+   },
+   {
+    "name": "std::enable_if<!(false), void>::type internal::gemvx::kernel<int, int, float, float, float, float, false, true, false, false, 6, false, cublasGemvParamsEx<int, cublasGemvTensorStridedBatched<float con",
+    "class": "vendor_library",
+    "calls": 1,
+    "us": 69.761
+   },
+   {
+    "name": "cubecl5_d101daf10b3f4854",
+    "class": "cubecl",
+    "calls": 2,
+    "us": 56.16
+   },
+   {
+    "name": "void at::native::reduce_kernel<512, 1, at::native::ReduceOp<c10::BFloat16, at::native::func_wrapper_t<c10::BFloat16, at::native::sum_functor<c10::BFloat16, float, c10::BFloat16>::operator()(at::Tensor",
+    "class": "aten_other",
+    "calls": 7,
+    "us": 28.16
+   },
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::BinaryFunctor<c10::BFloat16, c10::BFloat16, c10::BFloat16, at::native::binary_internal::DivFunctor<c10::BFloa",
+    "class": "aten_other",
+    "calls": 7,
+    "us": 21.311999999999998
+   },
+   {
+    "name": "void cublasLt::splitKreduce_kernel<32, 16, int, float, float, float, float, false, float, float, float, true, false, false, false>(cublasLt::cublasSplitKParams<float>, float const*, float const*, floa",
+    "class": "vendor_library",
+    "calls": 2,
+    "us": 19.649
+   }
+  ]
+ },
+ "peak_memory_gib": 0.6504392623901367,
+ "clocks_after": [
+  "NVIDIA GeForce RTX 3090, 1560 MHz, 9501 MHz, P2, 45.00, 250.89 W",
+  "NVIDIA GeForce RTX 3080, 210 MHz, 405 MHz, P8, 37.50, 8.23 W"
+ ],
+ "dynamo": {
+  "unique_graphs": 5,
+  "graph_breaks": {},
+  "inductor_counters": {}
+ },
+ "coverage": {
+  "regions": 5,
+  "by_status": {
+   "cubecl": 3,
+   "rejected": 2
+  },
+  "rejection_reasons": {
+   "unsupported user-visible mutation/alias pattern; functional atomic destinations only": 2
+  },
+  "regions_detail": [
+   {
+    "index": 0,
+    "inputs": {
+     "Tensor:cuda:0:torch.bfloat16": 1
+    },
+    "ops": {
+     "<built-in function _set_grad_enabled>": 2,
+     "view": 2,
+     "float": 1,
+     "norm": 1,
+     "add": 1,
+     "div": 1,
+     "aten.numpy_T": 6,
+     "<built-in function matmul>": 18,
+     "<built-in function mul>": 19,
+     "<built-in function add>": 12,
+     "type_as": 1,
+     "<function einsum at 0x2cb9e806d80>": 1,
+     "clamp": 1
+    },
+    "status": "cubecl"
+   },
+   {
+    "index": 1,
+    "inputs": {
+     "SymInt::": 1,
+     "Tensor:cuda:0:torch.bfloat16": 1
+    },
+    "ops": {
+     "<built-in function _set_grad_enabled>": 2,
+     "pow": 1,
+     "<built-in method sum of type object at 0x7faa0829f740>": 1,
+     "<built-in method sqrt of type object at 0x7faa0829f740>": 1,
+     "add_": 1,
+     "div": 1
+    },
+    "status": "rejected",
+    "reason": "UnsupportedCubeCL: 1 unsupported feature(s): unsupported user-visible mutation/alias pattern; functional atomic destinations only",
+    "reasons": {
+     "unsupported user-visible mutation/alias pattern; functional atomic destinations only": 1
+    }
+   },
+   {
+    "index": 2,
+    "inputs": {
+     "SymInt::": 2,
+     "Tensor:cuda:0:torch.bfloat16": 1
+    },
+    "ops": {
+     "<built-in function _set_grad_enabled>": 2,
+     "size": 1,
+     "view": 2,
+     "float": 1,
+     "aten.numpy_T": 8,
+     "norm": 1,
+     "add": 1,
+     "div": 1,
+     "<built-in function matmul>": 18,
+     "<built-in function mul>": 19,
+     "<built-in function add>": 12,
+     "type_as": 1,
+     "<function einsum at 0x2cb9e806d80>": 1,
+     "clamp": 1
+    },
+    "status": "cubecl"
+   },
+   {
+    "index": 3,
+    "inputs": {
+     "SymInt::": 1,
+     "Tensor:cuda:0:torch.bfloat16": 1
+    },
+    "ops": {
+     "<built-in function _set_grad_enabled>": 2,
+     "pow": 1,
+     "<built-in method sum of type object at 0x7faa0829f740>": 1,
+     "<built-in method sqrt of type object at 0x7faa0829f740>": 1,
+     "add_": 1,
+     "div": 1
+    },
+    "status": "rejected",
+    "reason": "UnsupportedCubeCL: 1 unsupported feature(s): unsupported user-visible mutation/alias pattern; functional atomic destinations only",
+    "reasons": {
+     "unsupported user-visible mutation/alias pattern; functional atomic destinations only": 1
+    }
+   },
+   {
+    "index": 4,
+    "inputs": {
+     "SymInt::": 2,
+     "Tensor:cuda:0:torch.bfloat16": 1
+    },
+    "ops": {
+     "<built-in function _set_grad_enabled>": 2,
+     "size": 1,
+     "view": 2,
+     "float": 1,
+     "norm": 1,
+     "add": 1,
+     "div": 1,
+     "aten.numpy_T": 6,
+     "<built-in function matmul>": 18,
+     "<built-in function mul>": 19,
+     "<built-in function add>": 12,
+     "type_as": 1,
+     "<function einsum at 0x2cb9e806d80>": 1,
+     "clamp": 1
+    },
+    "status": "cubecl"
+   }
+  ]
+ }
+}

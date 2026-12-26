@@ -1,0 +1,28 @@
+{
+  "captured_at": "2026-12-25T22:13:03+01:00",
+  "workload": "cosyvoice3",
+  "component": "HiFi-GAN _stft (region 16)",
+  "purpose": "Confirm that the AssertionError in AOTAutograd gen_alias_from_base triggered after Checkpoint 2 Pass 1 unblocks aten.reflection_pad1d is an upstream PyTorch 2.14.1 Inductor bug and reproduces identically on stock PyTorch 2.14.1 Inductor+Triton.",
+  "repro_script": "import torch\ndef fn(x, win):\n    spec = torch.stft(x, n_fft=16, hop_length=4, win_length=16, window=win, return_complex=True)\n    return spec.real, spec.imag\nx = torch.randn(2, 24960, device=\"cuda\", requires_grad=True)\nwin = torch.hann_window(16, device=\"cuda\")\nr, i = torch.compile(fn)(x, win)\nprint(\"Triton Inductor OK:\", r.shape, i.shape)",
+  "stock_inductor_triton_repro": {
+    "python": "/home/imi/Projects/sd-scripts/.venv-wsl/bin/python",
+    "pytorch_version": "2.14.1+cu130",
+    "exit_code": 1,
+    "source_log": "task-833.log",
+    "error_type": "AssertionError",
+    "error_message": "AssertionError: incorrect out shape after application of ViewMeta sequence: (2, 6241, 9) (actual) vs (2, 9, 6241) (expected)",
+    "stderr": "<frozen importlib._bootstrap>:491: RuntimeWarning: The global interpreter lock (GIL) has been enabled to load module 'triton._C.libtriton', which has not declared that it can run safely without the GIL. To override this behavior and keep the GIL disabled (at your own risk), run with PYTHON_GIL=0 or -Xgil=0.\n/home/imi/Projects/sd-scripts/.venv-wsl/lib/python3.14t/site-packages/torch/_inductor/lowering.py:2774: UserWarning: Torchinductor does not support code generation for complex operators. Performance may be worse than eager.\n  warnings.warn(\nTraceback (most recent call last):\n  File \"<string>\", line 8, in <module>\n    r, i = torch.compile(fn)(x, win)\n           ~~~~~~~~~~~~~~~~~^^^^^^^^\n  File \"/home/imi/Projects/sd-scripts/.venv-wsl/lib/python3.14t/site-packages/torch/_dynamo/eval_frame.py\", line 1261, in compile_wrapper\n    result = fn(*args, **kwargs)\n  File \"<string>\", line 3, in fn\n    def fn(x, win):\n  File \"/home/imi/Projects/sd-scripts/.venv-wsl/lib/python3.14t/site-packages/torch/_dynamo/eval_frame.py\", line 1548, in _fn\n    return fn(*args, **kwargs)\n  File \"/home/imi/Projects/sd-scripts/.venv-wsl/lib/python3.14t/site-packages/torch/_functorch/aot_autograd.py\", line 1289, in forward\n    return compiled_fn(full_args)\n  File \"/home/imi/Projects/sd-scripts/.venv-wsl/lib/python3.14t/site-packages/torch/_functorch/_aot_autograd/runtime_wrappers.py\", line 1189, in runtime_wrapper\n    result = _codegen_runtime_wrapper(\n        _inner_compiled_fn,\n    ...<2 lines>...\n        args,\n    )\n  File \"/home/imi/Projects/sd-scripts/.venv-wsl/lib/python3.14t/site-packages/torch/_functorch/_aot_autograd/codegen.py:codegen(runtime_wrapper_orchestration)\", line 23, in _runtime_wrapper\n  File \"/home/imi/Projects/sd-scripts/.venv-wsl/lib/python3.14t/site-packages/torch/_functorch/_aot_autograd/codegen.py:codegen(output_alias_wrapper)\", line 3, in _alias_fn\n  File \"/home/imi/Projects/sd-scripts/.venv-wsl/lib/python3.14t/site-packages/torch/_functorch/_aot_autograd/functional_utils.py\", line 350, in gen_alias_from_base\n    raise AssertionError(\n    ...<2 lines>...\n    )\nAssertionError: incorrect out shape after application of ViewMeta sequence: (2, 6241, 9) (actual) vs (2, 9, 6241) (expected)"
+  },
+  "cubecl_graceful_repro": {
+    "pass1_marked": {
+      "reflection_pad1d": [
+        "4z8.26: reflect-pad Abs indexing (aten::reflection_pad1d)",
+        "pass1_pre_lowering",
+        "aten::reflection_pad1d"
+      ]
+    },
+    "error_type": "AssertionError",
+    "error_message": "incorrect out shape after application of ViewMeta sequence: (2, 6241, 9) (actual) vs (2, 9, 6241) (expected)",
+    "gate_a_outcome": "Propagated uncaught (AssertionError is not a recognized unsupported-capability refusal; never masked by fallback)."
+  }
+}

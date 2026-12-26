@@ -1,0 +1,777 @@
+{
+ "path": "cubecl",
+ "workload": "cosyvoice3",
+ "on_reject": "record",
+ "status": "ok",
+ "environment": {
+  "python": "3.14.5 free-threading build (main, Jun  2 2026, 22:25:39) [Clang 22.1.3 ]",
+  "platform": "Linux-6.18.40.1-microsoft-standard-WSL2-x86_64-with-glibc2.44",
+  "gil": {
+   "start": false,
+   "after_backend_import": false,
+   "after_build": false,
+   "after_first_step": false,
+   "end": false
+  },
+  "torch": "2.14.1+cu130",
+  "device": "NVIDIA GeForce RTX 3090",
+  "cubecl_backend": "cubecl_torch.inductor (native release build)",
+  "revisions": {
+   "experiments": "f19fa650458ec481f2e3f336eadffb406f0bf961",
+   "cosyvoice3_source": "074ca6dc9e80a2f424f1f74b48bdd7d3fea531cc"
+  }
+ },
+ "config_deviations": [
+  "inventory run: rejected regions executed eagerly; timings are not a CubeCL result"
+ ],
+ "compile_requested": {
+  "fullgraph": false,
+  "dynamic": null,
+  "mode": "default"
+ },
+ "settings": {
+  "recipe": "examples/libritts/cosyvoice3 (conf/cosyvoice3.yaml), --use_amp",
+  "weights": "random init, fp32, under bf16 autocast (the recipe's --use_amp)",
+  "blocks": "Qwen2 2 of 24 layers, DiT 2 of 22 (reduced depth)",
+  "llm": "CosyVoice3LM over Qwen2.5-0.5B config; speech-token CE (6761 classes)",
+  "flow": "CausalMaskedDiffWithDiT + CausalConditionalCFM, DiT 1024 dim",
+  "hifigan": "CausalHiFTGenerator + MPD/MRSD discriminators, generator and discriminator turns",
+  "batch": "2 utterances: text 40/30, instruct 8/6, speech tokens 150/120 (mel 300/240); GAN crops 24960 samples",
+  "regions": [
+   "Qwen2Encoder",
+   "LabelSmoothingLoss",
+   "PreLookaheadLayer",
+   "DiT",
+   "CausalHiFTGenerator",
+   "MultipleDiscriminator"
+  ],
+  "stand_ins": "cosyvoice.utils.onnx (precomputed tokens), torchaudio (import only), librosa.filters.mel (Slaney)",
+  "deviation": "sine generators' numpy upsample_scale as int (Dynamo fails on it with every backend)",
+  "gradient_checkpointing": false
+ },
+ "clocks_before": [
+  "NVIDIA GeForce RTX 3090, 1710 MHz, 9501 MHz, P2, 39.90, 114.85 W",
+  "NVIDIA GeForce RTX 3080, 210 MHz, 405 MHz, P8, 35.60, 8.36 W"
+ ],
+ "compile_applied": {
+  "backend": "<function cubecl_backend at 0x4d9b1ff6180>",
+  "fullgraph": false,
+  "dynamic": null
+ },
+ "first_step_s": 199.41044620799948,
+ "correctness": {
+  "output_rel_l2_max": 0.0004923637607134879,
+  "output_rel_l2": {
+   "llm": 2.3507836885983124e-06,
+   "flow": 8.783607336226851e-05,
+   "generator": 0.0004923637607134879,
+   "discriminator": 5.985333473290666e-08
+  },
+  "grad_norm_rel_max": 0.17269711196422577,
+  "grad_norm_rel_median": 0.005347473081201315,
+  "nonfinite_grads": 0
+ },
+ "steady_gpu_ms": {
+  "median": 590.7131652832031,
+  "min": 509.1998291015625,
+  "max": 640.1714477539062,
+  "p10": 530.9654541015625,
+  "p90": 640.1714477539062,
+  "n": 10
+ },
+ "steady_wall_ms": {
+  "median": 590.837816002022,
+  "min": 509.42214200040326,
+  "max": 640.2876820066012,
+  "p10": 531.238318013493,
+  "p90": 640.2876820066012,
+  "n": 10
+ },
+ "gpu_kernels": {
+  "total_us": 154071.111,
+  "kernels": 12544,
+  "by_class": {
+   "aten_other": {
+    "calls": 8510,
+    "us": 52973.254999999925
+   },
+   "cubecl": {
+    "calls": 237,
+    "us": 1996.123
+   },
+   "vendor_library": {
+    "calls": 3789,
+    "us": 97990.75000000016
+   },
+   "attention": {
+    "calls": 8,
+    "us": 1110.983
+   }
+  },
+  "cuda_graph_launches": 0,
+  "attention_kernels": [
+   "fmha_cutlassB_bf16_aligned_64x64_k64_sm80(PyTorchMemEffAttention::AttentionBackwardKernel<cutlass::arch::Sm80, cutlass::bfloat16_t, true, false, true, 64, 64, 64, false>::Params)",
+   "fmha_cutlassF_bf16_aligned_64x64_rf_sm80(PyTorchMemEffAttention::AttentionKernel<cutlass::bfloat16_t, cutlass::arch::Sm80, true, 64, 64, 64, true, true>::Params)"
+  ],
+  "top_kernels": [
+   {
+    "name": "void cudnn::engines_precompiled::nchwToNhwcKernel<__nv_bfloat16, __nv_bfloat16, float, false, true, (cudnnKernelDataType_t)0>(cudnn::engines_precompiled::nchw2nhwc_params_t<float>, __nv_bfloat16 const",
+    "class": "vendor_library",
+    "calls": 1645,
+    "us": 14654.944999999987
+   },
+   {
+    "name": "void cutlass__5x_cudnn::Kernel<cutlass_tensorop_bf16_s16816fprop_optimized_bf16_64x64_64x5_nhwc_align8>(cutlass_tensorop_bf16_s16816fprop_optimized_bf16_64x64_64x5_nhwc_align8::Params)",
+    "class": "vendor_library",
+    "calls": 60,
+    "us": 10513.73
+   },
+   {
+    "name": "sm80_xmma_wgrad_implicit_gemm_indexed_bf16bf16_bf16f32_f32_nhwckrsc_nhwc_tilesize64x32x64_stage5_warpsize2x2x1_g1_tensor16x8x16_execute_kernel__5x_cudnn",
+    "class": "vendor_library",
+    "calls": 70,
+    "us": 6682.946999999998
+   },
+   {
+    "name": "void cudnn::engines_precompiled::nhwcToNchwKernel<__nv_bfloat16, __nv_bfloat16, float, true, false, (cudnnKernelDataType_t)0>(cudnn::engines_precompiled::nhwc2nchw_params_t<float>, __nv_bfloat16 const",
+    "class": "vendor_library",
+    "calls": 843,
+    "us": 6509.064999999996
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<float>, std::array<char*, 3ul>, false>(int, at::native::CUDAFunctor_add<float>, std::array<char*, 3ul>)",
+    "class": "aten_other",
+    "calls": 474,
+    "us": 5538.904000000001
+   },
+   {
+    "name": "void at::native::(anonymous namespace)::weight_norm_bwd_first_dim_kernel<float, float>(float*, float*, float const*, float const*, float const*, float const*, int)",
+    "class": "aten_other",
+    "calls": 274,
+    "us": 5106.295999999997
+   },
+   {
+    "name": "sm80_xmma_wgrad_implicit_gemm_indexed_bf16bf16_bf16f32_f32_nhwckrsc_nhwc_tilesize32x128x32_stage4_warpsize1x4x1_g1_tensor16x8x16_execute_kernel__5x_cudnn",
+    "class": "vendor_library",
+    "calls": 36,
+    "us": 5063.277
+   },
+   {
+    "name": "void at::native::(anonymous namespace)::weight_norm_fwd_first_dim_kernel<float, float>(float*, float*, float const*, float const*, int)",
+    "class": "aten_other",
+    "calls": 356,
+    "us": 4542.200999999997
+   },
+   {
+    "name": "void cutlass__5x_cudnn::Kernel<cutlass_tensorop_bf16_s16816wgrad_optimized_bf16_256x128_32x3_nhwc_align8>(cutlass_tensorop_bf16_s16816wgrad_optimized_bf16_256x128_32x3_nhwc_align8::Params)",
+    "class": "vendor_library",
+    "calls": 45,
+    "us": 4473.755
+   },
+   {
+    "name": "void cutlass__5x_cudnn::Kernel<cutlass_tensorop_bf16_s16816dgrad_optimized_bf16_128x256_32x3_nhwc_align8>(cutlass_tensorop_bf16_s16816dgrad_optimized_bf16_128x256_32x3_nhwc_align8::Params)",
+    "class": "vendor_library",
+    "calls": 20,
+    "us": 4361.9710000000005
+   },
+   {
+    "name": "sm86_xmma_fprop_implicit_gemm_bf16bf16_bf16f32_f32_nhwckrsc_nhwc_tilesize128x64x32_stage4_warpsize2x2x1_g1_tensor16x8x16_execute_kernel__5x_cudnn",
+    "class": "vendor_library",
+    "calls": 62,
+    "us": 4233.668
+   },
+   {
+    "name": "sm80_xmma_dgrad_implicit_gemm_bf16bf16_bf16f32_f32_nhwckrsc_nhwc_tilesize128x32x32_stage4_warpsize4x1x1_g1_tensor16x8x16_execute_kernel__5x_cudnn",
+    "class": "vendor_library",
+    "calls": 36,
+    "us": 4106.326999999999
+   },
+   {
+    "name": "sm80_xmma_dgrad_implicit_gemm_indexed_bf16bf16_bf16f32_f32_nhwckrsc_nhwc_tilesize64x64x64_stage4_warpsize2x2x1_g1_tensor16x8x16_execute_kernel__5x_cudnn",
+    "class": "vendor_library",
+    "calls": 45,
+    "us": 3746.3650000000007
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul>, false>(int, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul>)",
+    "class": "aten_other",
+    "calls": 581,
+    "us": 3633.515000000007
+   },
+   {
+    "name": "void cutlass__5x_cudnn::Kernel<cutlass_tensorop_bf16_s16816dgrad_analytic_bf16_256x64_32x4_nhwc_align8>(cutlass_tensorop_bf16_s16816dgrad_analytic_bf16_256x64_32x4_nhwc_align8::Params)",
+    "class": "vendor_library",
+    "calls": 32,
+    "us": 3599.594
+   },
+   {
+    "name": "void at::native::unrolled_elementwise_kernel<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::operator()() const::{lambda()#7}::operator()() const::{lambda(float)#1}, std::a",
+    "class": "aten_other",
+    "calls": 627,
+    "us": 3596.4560000000015
+   },
+   {
+    "name": "void at::native::reduce_kernel<512, 1, at::native::ReduceOp<c10::BFloat16, at::native::func_wrapper_t<c10::BFloat16, at::native::sum_functor<c10::BFloat16, float, c10::BFloat16>::operator()(at::Tensor",
+    "class": "aten_other",
+    "calls": 296,
+    "us": 3438.4320000000016
+   },
+   {
+    "name": "void cudnn::cnn::conv2d_grouped_direct_kernel<false, true, false, false, false, false, 0, 0, int, float, __nv_bfloat16, __nv_bfloat16, __nv_bfloat16, float, __nv_bfloat16>(cudnn::cnn::GroupedDirectFpr",
+    "class": "vendor_library",
+    "calls": 12,
+    "us": 3303.0860000000007
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::bfloat16_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda(float)#1}, std::array<char*, 2ul>, false>(int, at::native::bfloat16_copy_kerne",
+    "class": "aten_other",
+    "calls": 841,
+    "us": 2800.759000000003
+   },
+   {
+    "name": "void precomputed_convolve_sgemm<__nv_bfloat16, int, 1024, 5, 5, 4, 3, 3, 1, false>(int, int, int, __nv_bfloat16 const*, int, __nv_bfloat16*, __nv_bfloat16 const*, kernel_conv_params, unsigned long lon",
+    "class": "vendor_library",
+    "calls": 41,
+    "us": 2706.587
+   },
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::CUDAFunctor_add<c10::BFloat16> >(at::TensorIteratorBase&, at::native::CUDAFunctor_add<c10::BFloat16> const&):",
+    "class": "aten_other",
+    "calls": 404,
+    "us": 2489.005000000001
+   },
+   {
+    "name": "void cutlass__5x_cudnn::Kernel<cutlass_tensorop_bf16_s16816fprop_optimized_bf16_128x128_32x3_nhwc_align8>(cutlass_tensorop_bf16_s16816fprop_optimized_bf16_128x128_32x3_nhwc_align8::Params)",
+    "class": "vendor_library",
+    "calls": 40,
+    "us": 2397.081000000001
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::(anonymous namespace)::leaky_relu_backward_kernel(at::TensorIteratorBase&, c10::Scalar const&)::{lambda()#1}::operator()() const::{lambda(",
+    "class": "aten_other",
+    "calls": 164,
+    "us": 2290.1809999999996
+   },
+   {
+    "name": "void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::BinaryFunctor<float, float, float, at::native::binary_internal::MulFunctor<float> > >(at::TensorIteratorBase&",
+    "class": "aten_other",
+    "calls": 399,
+    "us": 2209.8339999999976
+   },
+   {
+    "name": "_ZN17cutlass__5x_cudnn6KernelINS_4conv6kernel23ImplicitGemmConvolutionINS1_11threadblock22ImplicitGemmMultistageINS_4gemm9GemmShapeILi64ELi64ELi32EEENS4_52Conv2dWgradOutputGradientTileAccessIteratorOp",
+    "class": "vendor_library",
+    "calls": 49,
+    "us": 2162.1200000000003
+   },
+   {
+    "name": "void cutlass__5x_cudnn::Kernel<cutlass_tensorop_bf16_s16816fprop_analytic_bf16_128x64_32x6_nhwc_align8>(cutlass_tensorop_bf16_s16816fprop_analytic_bf16_128x64_32x6_nhwc_align8::Params)",
+    "class": "vendor_library",
+    "calls": 32,
+    "us": 1748.738
+   },
+   {
+    "name": "void at::native::reduce_kernel<512, 1, at::native::ReduceOp<float, at::native::func_wrapper_t<float, at::native::sum_functor<float, float, float>::operator()(at::TensorIterator&)::{lambda(float, float",
+    "class": "aten_other",
+    "calls": 149,
+    "us": 1625.6799999999994
+   },
+   {
+    "name": "void cutlass__5x_cudnn::Kernel<cutlass_tensorop_bf16_s16816wgrad_optimized_bf16_256x64_32x4_nhwc_align8>(cutlass_tensorop_bf16_s16816wgrad_optimized_bf16_256x64_32x4_nhwc_align8::Params)",
+    "class": "vendor_library",
+    "calls": 16,
+    "us": 1595.087
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array<char*, 1ul>)",
+    "class": "aten_other",
+    "calls": 78,
+    "us": 1534.2539999999992
+   },
+   {
+    "name": "sm80_xmma_fprop_implicit_gemm_bf16bf16_bf16f32_f32_nhwckrsc_nhwc_tilesize64x32x64_stage5_warpsize2x2x1_g1_tensor16x8x16_execute_kernel__5x_cudnn",
+    "class": "vendor_library",
+    "calls": 38,
+    "us": 1357.112
+   },
+   {
+    "name": "sm80_xmma_wgrad_implicit_gemm_indexed_bf16bf16_bf16f32_f32_nhwckrsc_nhwc_tilesize64x128x32_stage5_warpsize2x2x1_g1_tensor16x8x16_execute_kernel__5x_cudnn",
+    "class": "vendor_library",
+    "calls": 13,
+    "us": 1202.765
+   },
+   {
+    "name": "void implicit_convolve_sgemm<__nv_bfloat16, __nv_bfloat16, int, 128, 5, 5, 3, 3, 3, 1, false, false, false>(int, int, int, __nv_bfloat16 const*, int, __nv_bfloat16*, __nv_bfloat16 const*, kernel_conv_",
+    "class": "vendor_library",
+    "calls": 16,
+    "us": 1198.093
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::BinaryFunctor<float, float, float, at::native::binary_internal::MulFunctor<float> >, std::array<char*, 3ul>, false>(int, at::native::Binar",
+    "class": "aten_other",
+    "calls": 333,
+    "us": 1076.7920000000004
+   },
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl<at::native::BinaryFunctor<float, float, float, at::native::binary_internal::MulFunctor<float> > >(at::TensorIteratorBase&, at::n",
+    "class": "aten_other",
+    "calls": 152,
+    "us": 1068.9850000000001
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::(anonymous namespace)::leaky_relu_kernel(at::TensorIteratorBase&, c10::Scalar const&)::{lambda()#1}::operator()() const::{lambda()#4}::ope",
+    "class": "aten_other",
+    "calls": 169,
+    "us": 1028.4760000000006
+   },
+   {
+    "name": "void cutlass__5x_cudnn::Kernel<cutlass_tensorop_bf16_s16816dgrad_optimized_bf16_128x64_32x6_nhwc_unity_stride_align8>(cutlass_tensorop_bf16_s16816dgrad_optimized_bf16_128x64_32x6_nhwc_unity_stride_ali",
+    "class": "vendor_library",
+    "calls": 42,
+    "us": 1018.9079999999999
+   },
+   {
+    "name": "void at::native::unrolled_elementwise_kernel<at::native::CUDAFunctor_add<float>, std::array<char*, 3ul>, 4, TrivialOffsetCalculator<2, unsigned int>, TrivialOffsetCalculator<1, unsigned int>, at::nati",
+    "class": "aten_other",
+    "calls": 146,
+    "us": 1013.8260000000004
+   },
+   {
+    "name": "fmha_cutlassB_bf16_aligned_64x64_k64_sm80(PyTorchMemEffAttention::AttentionBackwardKernel<cutlass::arch::Sm80, cutlass::bfloat16_t, true, false, true, 64, 64, 64, false>::Params)",
+    "class": "attention",
+    "calls": 4,
+    "us": 997.373
+   },
+   {
+    "name": "sm80_xmma_wgrad_implicit_gemm_indexed_bf16bf16_bf16f32_f32_nhwckrsc_nhwc_tilesize64x64x64_stage4_warpsize2x2x1_g1_tensor16x8x16_execute_kernel__5x_cudnn",
+    "class": "vendor_library",
+    "calls": 33,
+    "us": 937.0439999999998
+   },
+   {
+    "name": "void tensorTransformGeneric<__nv_bfloat16, __nv_bfloat16, float, true, false, false, (cudnnKernelDataType_t)0>(cudnnTensorTransformStruct, tensorTransformParams, int, unsigned long, __nv_bfloat16 cons",
+    "class": "vendor_library",
+    "calls": 41,
+    "us": 730.8179999999999
+   }
+  ]
+ },
+ "peak_memory_gib": 5.286304950714111,
+ "clocks_after": [
+  "NVIDIA GeForce RTX 3090, 1905 MHz, 9501 MHz, P2, 39.20, 121.77 W",
+  "NVIDIA GeForce RTX 3080, 210 MHz, 405 MHz, P8, 35.50, 8.23 W"
+ ],
+ "dynamo": {
+  "unique_graphs": 11,
+  "graph_breaks": {
+   "Unsupported Tensor.item() call with capture_scalar_outputs=False\n  Explanation: Dynamo does not support tracing `Tensor.item()` with config.capture_scalar_outputs=False.\n  Hint: Set `torch._dynamo.config.capture_scalar_outputs = True` or `export TORCHDYNAMO_CAPTURE_SCALAR_OUTPUTS=1` to include these": 3
+  },
+  "inductor_counters": {}
+ },
+ "coverage": {
+  "regions": 11,
+  "by_status": {
+   "cubecl": 2,
+   "rejected": 9
+  },
+  "rejection_reasons": {
+   "CubeCL unsupported before fusion: one logical reduction dimension required": 4,
+   "CubeCL unsupported input contract: CUDA tensor inputs required": 3,
+   "unsupported user-visible mutation/alias pattern; functional atomic destinations only": 2,
+   "CubeCL unsupported before fusion: unsupported direct index expression: Abs(7*p1 + p2 - 24959) (Abs)": 2,
+   "CubeCL unsupported before fusion: unsupported direct index expression: Abs(11*p1 + p2 - 24959) (Abs)": 2,
+   "CubeCL unsupported before fusion: unsupported direct index expression: Abs(Abs(120*p1 + p2 - 512) - 24959) (Abs)": 2,
+   "CubeCL unsupported before fusion: unsupported direct index expression: Abs(Abs(240*p1 + p2 - 1024) - 24959) (Abs)": 2,
+   "CubeCL unsupported before fusion: unsupported direct index expression: Abs(Abs(50*p1 + p2 - 256) - 24959) (Abs)": 2,
+   "CubeCL unsupported before fusion: atomic/mutation store mode unsupported": 1
+  },
+  "regions_detail": [
+   {
+    "index": 0,
+    "inputs": {
+     "Tensor:cuda:0:torch.float32": 2,
+     "Tensor:cuda:0:torch.int32": 1,
+     "Parameter:cuda:0:torch.float32": 26
+    },
+    "ops": {
+     "<built-in method arange of type object at 0x7e88c8c9f740>": 6,
+     "unsqueeze": 8,
+     "expand": 6,
+     "<built-in function ge>": 1,
+     "<built-in function invert>": 1,
+     "<built-in function add>": 16,
+     "to": 16,
+     "<built-in function getitem>": 18,
+     "new_ones": 1,
+     "<built-in function le>": 1,
+     "<built-in function and_>": 2,
+     "<built-in function _set_grad_enabled>": 2,
+     "float": 1,
+     "<built-in function mul>": 23,
+     "<built-in method cat of type object at 0x7e88c8c9f740>": 9,
+     "cos": 1,
+     "sin": 1,
+     "<built-in function _log_api_usage_once>": 1,
+     "pow": 5,
+     "mean": 5,
+     "<built-in method rsqrt of type object at 0x7e88c8c9f740>": 5,
+     "<built-in function linear>": 15,
+     "view": 6,
+     "transpose": 8,
+     "<built-in function neg>": 4,
+     "<built-in method tensor of type object at 0x7e88c8c9f740>": 4,
+     "reshape": 6,
+     "<built-in function scaled_dot_product_attention>": 2,
+     "contiguous": 4,
+     "<function silu at 0x4d9a7ef3fc0>": 2
+    },
+    "status": "cubecl"
+   },
+   {
+    "index": 1,
+    "inputs": {
+     "Tensor:cuda:0:torch.bfloat16": 1,
+     "Tensor:cuda:0:torch.int64": 1
+    },
+    "ops": {
+     "view": 2,
+     "<built-in method zeros_like of type object at 0x7e88c8c9f740>": 1,
+     "fill_": 1,
+     "<built-in function eq>": 1,
+     "sum": 1
+    },
+    "status": "rejected",
+    "reason": "UnsupportedCubeCL: 1 unsupported feature(s): unsupported user-visible mutation/alias pattern; functional atomic destinations only",
+    "reasons": {
+     "unsupported user-visible mutation/alias pattern; functional atomic destinations only": 1
+    }
+   },
+   {
+    "index": 2,
+    "inputs": {
+     "Tensor:cuda:0:torch.int64": 1,
+     "Tensor:cuda:0:torch.bool": 1,
+     "Tensor:cuda:0:torch.bfloat16": 2
+    },
+    "ops": {
+     "masked_fill": 2,
+     "unsqueeze": 2,
+     "scatter_": 1,
+     "<built-in method log_softmax of type object at 0x7e88c8c9f740>": 1,
+     "<function kl_div at 0x4d9a7ef5ac0>": 1,
+     "sum": 1,
+     "<built-in function truediv>": 1
+    },
+    "status": "rejected",
+    "reason": "UnsupportedCubeCL: 1 unsupported feature(s): unsupported user-visible mutation/alias pattern; functional atomic destinations only",
+    "reasons": {
+     "unsupported user-visible mutation/alias pattern; functional atomic destinations only": 1
+    }
+   },
+   {
+    "index": 3,
+    "inputs": {
+     "Tensor:cuda:0:torch.float32": 1,
+     "Tensor:cpu:torch.float32": 1,
+     "Parameter:cuda:0:torch.float32": 4
+    },
+    "ops": {
+     "transpose": 3,
+     "contiguous": 3,
+     "<built-in function pad>": 2,
+     "<built-in method conv1d of type object at 0x7e88c8c9f740>": 2,
+     "<function leaky_relu at 0x4d9a7ef30c0>": 1,
+     "<built-in function add>": 1
+    },
+    "status": "rejected",
+    "reason": "UnsupportedCubeCL: 1 unsupported feature(s): CubeCL unsupported input contract: CUDA tensor inputs required",
+    "reasons": {
+     "CubeCL unsupported input contract: CUDA tensor inputs required": 1
+    }
+   },
+   {
+    "index": 4,
+    "inputs": {
+     "Tensor:cuda:0:torch.float32": 6,
+     "Tensor:cuda:0:torch.bfloat16": 1,
+     "Parameter:cuda:0:torch.float32": 10
+    },
+    "ops": {
+     "transpose": 3,
+     "unsqueeze": 3,
+     "<built-in method arange of type object at 0x7e88c8c9f740>": 2,
+     "float": 1,
+     "<built-in function mul>": 3,
+     "<built-in method exp of type object at 0x7e88c8c9f740>": 1,
+     "sin": 1,
+     "cos": 1,
+     "<built-in method cat of type object at 0x7e88c8c9f740>": 2,
+     "to": 1,
+     "<built-in function linear>": 3,
+     "<function silu at 0x4d9a7ef3fc0>": 1,
+     "squeeze": 1,
+     "<built-in method unsqueeze of type object at 0x7e88c8c9f740>": 1,
+     "expand": 1,
+     "permute": 2,
+     "<built-in function pad>": 2,
+     "<built-in method conv1d of type object at 0x7e88c8c9f740>": 2,
+     "<function mish at 0x4d9a7ef4140>": 2,
+     "<built-in function add>": 2,
+     "<function _enter_autocast at 0x4d9a5eab400>": 1,
+     "max": 1,
+     "reshape": 2,
+     "type_as": 1,
+     "<function einsum at 0x4d9a8806d80>": 1,
+     "<built-in function truediv>": 1,
+     "<built-in method stack of type object at 0x7e88c8c9f740>": 1,
+     "<function _exit_autocast at 0x4d9a5eab1c0>": 1,
+     "bool": 1
+    },
+    "status": "rejected",
+    "reason": "UnsupportedCubeCL: 1 unsupported feature(s): CubeCL unsupported before fusion: one logical reduction dimension required",
+    "reasons": {
+     "CubeCL unsupported before fusion: one logical reduction dimension required": 2
+    }
+   },
+   {
+    "index": 5,
+    "inputs": {
+     "Tensor:cuda:0:torch.bool": 1
+    },
+    "ops": {
+     "<built-in method arange of type object at 0x7e88c8c9f740>": 1,
+     "<built-in method div of type object at 0x7e88c8c9f740>": 1,
+     "<built-in function add>": 1,
+     "<built-in function mul>": 1,
+     "unsqueeze": 3,
+     "<built-in function lt>": 1,
+     "<built-in function and_>": 1,
+     "sum": 2,
+     "<built-in function eq>": 1
+    },
+    "status": "rejected",
+    "reason": "UnsupportedCubeCL: 1 unsupported feature(s): CubeCL unsupported before fusion: one logical reduction dimension required",
+    "reasons": {
+     "CubeCL unsupported before fusion: one logical reduction dimension required": 1
+    }
+   },
+   {
+    "index": 6,
+    "inputs": {
+     "Tensor:cuda:0:torch.bool": 1,
+     "Tensor:cuda:0:torch.bfloat16": 2,
+     "Parameter:cuda:0:torch.float32": 32,
+     "Tensor:cuda:0:torch.float32": 1
+    },
+    "ops": {
+     "unsqueeze": 7,
+     "bool": 2,
+     "<function silu at 0x4d9a7ef3fc0>": 3,
+     "<built-in function linear>": 16,
+     "<built-in method chunk of type object at 0x7e88c8c9f740>": 3,
+     "<built-in function getitem>": 46,
+     "<function layer_norm at 0x4d9a7ef4ec0>": 5,
+     "<built-in function add>": 18,
+     "<built-in function mul>": 25,
+     "<function _enter_autocast at 0x4d9a5eab400>": 4,
+     "cos": 4,
+     "reshape": 10,
+     "unbind": 4,
+     "<built-in function neg>": 4,
+     "<built-in method stack of type object at 0x7e88c8c9f740>": 4,
+     "sin": 4,
+     "<built-in method cat of type object at 0x7e88c8c9f740>": 4,
+     "type": 4,
+     "<function _exit_autocast at 0x4d9a5eab1c0>": 4,
+     "view": 6,
+     "transpose": 9,
+     "<built-in function scaled_dot_product_attention>": 2,
+     "to": 2,
+     "<function dropout at 0x4d9a7ef1bc0>": 4,
+     "<built-in function invert>": 2,
+     "masked_fill": 2,
+     "<built-in function gelu>": 2
+    },
+    "status": "cubecl"
+   },
+   {
+    "index": 7,
+    "inputs": {
+     "Tensor:cuda:0:torch.float32": 1,
+     "Parameter:cuda:0:torch.float32": 328,
+     "Tensor:cpu:torch.float32": 1,
+     "Tensor:cpu:torch.int64": 4
+    },
+    "ops": {
+     "transpose": 8,
+     "to": 84,
+     "<built-in method zeros of type object at 0x7e88c8c9f740>": 80,
+     "<built-in method concat of type object at 0x7e88c8c9f740>": 80,
+     "<built-in method _weight_norm of type object at 0x7e88c8c9f740>": 82,
+     "<built-in method conv1d of type object at 0x7e88c8c9f740>": 85,
+     "<function elu at 0x4d9a7ef2c40>": 5,
+     "<built-in function linear>": 2,
+     "squeeze": 2,
+     "<built-in method abs of type object at 0x7e88c8c9f740>": 1,
+     "<built-in function getitem>": 6,
+     "<function interpolate at 0x4d9a7ef7740>": 6,
+     "<built-in function _set_grad_enabled>": 2,
+     "<class 'torch.FloatTensor'>": 1,
+     "<built-in method multiply of type object at 0x7e88c8c9f740>": 1,
+     "<built-in function truediv>": 78,
+     "<built-in function mod>": 1,
+     "<built-in method rand of type object at 0x7e88c8c9f740>": 1,
+     "<built-in function setitem>": 2,
+     "<built-in function add>": 186,
+     "<built-in method cumsum of type object at 0x7e88c8c9f740>": 1,
+     "<built-in function mul>": 155,
+     "<built-in method sin of type object at 0x7e88c8c9f740>": 75,
+     "<built-in function gt>": 1,
+     "type": 1,
+     "<built-in function sub>": 1,
+     "<built-in method randn_like of type object at 0x7e88c8c9f740>": 2,
+     "<built-in method tanh of type object at 0x7e88c8c9f740>": 1,
+     "<function stft at 0x4d9a88090c0>": 1,
+     "<built-in method view_as_real of type object at 0x7e88c8c9f740>": 1,
+     "<built-in method cat of type object at 0x7e88c8c9f740>": 1,
+     "<function leaky_relu at 0x4d9a7ef30c0>": 4,
+     "<built-in function pad>": 6,
+     "unsqueeze": 144,
+     "<built-in method pow of type object at 0x7e88c8c9f740>": 72,
+     "<built-in function iadd>": 6,
+     "<built-in method exp of type object at 0x7e88c8c9f740>": 1,
+     "<built-in method clip of type object at 0x7e88c8c9f740>": 1,
+     "<built-in method cos of type object at 0x7e88c8c9f740>": 1,
+     "<built-in method complex of type object at 0x7e88c8c9f740>": 1,
+     "<built-in method istft of type object at 0x7e88c8c9f740>": 1,
+     "<built-in method clamp of type object at 0x7e88c8c9f740>": 1
+    },
+    "status": "rejected",
+    "reason": "UnsupportedCubeCL: 1 unsupported feature(s): CubeCL unsupported input contract: CUDA tensor inputs required",
+    "reasons": {
+     "CubeCL unsupported input contract: CUDA tensor inputs required": 1
+    }
+   },
+   {
+    "index": 8,
+    "inputs": {
+     "Tensor:cuda:0:torch.float32": 5,
+     "Parameter:cuda:0:torch.float32": 144
+    },
+    "ops": {
+     "unsqueeze": 8,
+     "view": 10,
+     "<built-in method _weight_norm of type object at 0x7e88c8c9f740>": 96,
+     "<built-in method conv2d of type object at 0x7e88c8c9f740>": 96,
+     "<function leaky_relu at 0x4d9a7ef30c0>": 80,
+     "<built-in method flatten of type object at 0x7e88c8c9f740>": 16,
+     "<built-in function pad>": 4,
+     "squeeze": 6,
+     "to": 6,
+     "<function stft at 0x4d9a88090c0>": 6,
+     "<built-in method abs of type object at 0x7e88c8c9f740>": 6,
+     "transpose": 6
+    },
+    "status": "rejected",
+    "reason": "UnsupportedCubeCL: 7 unsupported feature(s): CubeCL unsupported before fusion: one logical reduction dimension required; CubeCL unsupported before fusion: unsupported direct index expression: Abs(7*p1 + p2 - 24959) (Abs); CubeCL unsupported before fusion: unsupported direct index expression: Abs(11*p1 + p2 - 24959) (Abs); CubeCL unsupported before fusion: unsupported direct index expression: Abs(Abs(120*p1 + p2 - 512) - 24959) (Abs); CubeCL unsupported before fusion: unsupported direct index expression: Abs(Abs(240*p1 + p2 - 1024) - 24959) (Abs); CubeCL unsupported before fusion: unsupported direct index expression: Abs(Abs(50*p1 + p2 - 256) - 24959) (Abs); CubeCL unsupported before fusion: atomic/mutation store mode unsupported",
+    "reasons": {
+     "CubeCL unsupported before fusion: one logical reduction dimension required": 93,
+     "CubeCL unsupported before fusion: unsupported direct index expression: Abs(7*p1 + p2 - 24959) (Abs)": 2,
+     "CubeCL unsupported before fusion: unsupported direct index expression: Abs(11*p1 + p2 - 24959) (Abs)": 2,
+     "CubeCL unsupported before fusion: unsupported direct index expression: Abs(Abs(120*p1 + p2 - 512) - 24959) (Abs)": 2,
+     "CubeCL unsupported before fusion: unsupported direct index expression: Abs(Abs(240*p1 + p2 - 1024) - 24959) (Abs)": 2,
+     "CubeCL unsupported before fusion: unsupported direct index expression: Abs(Abs(50*p1 + p2 - 256) - 24959) (Abs)": 2,
+     "CubeCL unsupported before fusion: atomic/mutation store mode unsupported": 3
+    }
+   },
+   {
+    "index": 9,
+    "inputs": {
+     "Tensor:cuda:0:torch.float32": 1,
+     "Parameter:cuda:0:torch.float32": 328,
+     "Tensor:cpu:torch.float32": 1,
+     "Tensor:cpu:torch.int64": 4
+    },
+    "ops": {
+     "transpose": 8,
+     "to": 84,
+     "<built-in method zeros of type object at 0x7e88c8c9f740>": 80,
+     "<built-in method concat of type object at 0x7e88c8c9f740>": 80,
+     "<built-in method _weight_norm of type object at 0x7e88c8c9f740>": 82,
+     "<built-in method conv1d of type object at 0x7e88c8c9f740>": 85,
+     "<function elu at 0x4d9a7ef2c40>": 5,
+     "<built-in function linear>": 2,
+     "squeeze": 2,
+     "<built-in method abs of type object at 0x7e88c8c9f740>": 1,
+     "<built-in function getitem>": 6,
+     "<function interpolate at 0x4d9a7ef7740>": 6,
+     "<class 'torch.FloatTensor'>": 1,
+     "<built-in method multiply of type object at 0x7e88c8c9f740>": 1,
+     "<built-in function truediv>": 78,
+     "<built-in function mod>": 1,
+     "<built-in method rand of type object at 0x7e88c8c9f740>": 1,
+     "<built-in function setitem>": 2,
+     "<built-in function add>": 186,
+     "<built-in method cumsum of type object at 0x7e88c8c9f740>": 1,
+     "<built-in function mul>": 155,
+     "<built-in method sin of type object at 0x7e88c8c9f740>": 75,
+     "<built-in function gt>": 1,
+     "type": 1,
+     "<built-in function sub>": 1,
+     "<built-in method randn_like of type object at 0x7e88c8c9f740>": 2,
+     "<built-in method tanh of type object at 0x7e88c8c9f740>": 1,
+     "<function stft at 0x4d9a88090c0>": 1,
+     "<built-in method view_as_real of type object at 0x7e88c8c9f740>": 1,
+     "<built-in method cat of type object at 0x7e88c8c9f740>": 1,
+     "<function leaky_relu at 0x4d9a7ef30c0>": 4,
+     "<built-in function pad>": 6,
+     "unsqueeze": 144,
+     "<built-in method pow of type object at 0x7e88c8c9f740>": 72,
+     "<built-in function iadd>": 6,
+     "<built-in method exp of type object at 0x7e88c8c9f740>": 1,
+     "<built-in method clip of type object at 0x7e88c8c9f740>": 1,
+     "<built-in method cos of type object at 0x7e88c8c9f740>": 1,
+     "<built-in method complex of type object at 0x7e88c8c9f740>": 1,
+     "<built-in method istft of type object at 0x7e88c8c9f740>": 1,
+     "<built-in method clamp of type object at 0x7e88c8c9f740>": 1
+    },
+    "status": "rejected",
+    "reason": "UnsupportedCubeCL: 1 unsupported feature(s): CubeCL unsupported input contract: CUDA tensor inputs required",
+    "reasons": {
+     "CubeCL unsupported input contract: CUDA tensor inputs required": 1
+    }
+   },
+   {
+    "index": 10,
+    "inputs": {
+     "Tensor:cuda:0:torch.float32": 5,
+     "Parameter:cuda:0:torch.float32": 144
+    },
+    "ops": {
+     "unsqueeze": 8,
+     "view": 10,
+     "<built-in method _weight_norm of type object at 0x7e88c8c9f740>": 96,
+     "<built-in method conv2d of type object at 0x7e88c8c9f740>": 96,
+     "<function leaky_relu at 0x4d9a7ef30c0>": 80,
+     "<built-in method flatten of type object at 0x7e88c8c9f740>": 16,
+     "<built-in function pad>": 4,
+     "squeeze": 6,
+     "to": 6,
+     "<function stft at 0x4d9a88090c0>": 6,
+     "<built-in method abs of type object at 0x7e88c8c9f740>": 6,
+     "transpose": 6
+    },
+    "status": "rejected",
+    "reason": "UnsupportedCubeCL: 6 unsupported feature(s): CubeCL unsupported before fusion: one logical reduction dimension required; CubeCL unsupported before fusion: unsupported direct index expression: Abs(7*p1 + p2 - 24959) (Abs); CubeCL unsupported before fusion: unsupported direct index expression: Abs(11*p1 + p2 - 24959) (Abs); CubeCL unsupported before fusion: unsupported direct index expression: Abs(Abs(120*p1 + p2 - 512) - 24959) (Abs); CubeCL unsupported before fusion: unsupported direct index expression: Abs(Abs(240*p1 + p2 - 1024) - 24959) (Abs); CubeCL unsupported before fusion: unsupported direct index expression: Abs(Abs(50*p1 + p2 - 256) - 24959) (Abs)",
+    "reasons": {
+     "CubeCL unsupported before fusion: one logical reduction dimension required": 93,
+     "CubeCL unsupported before fusion: unsupported direct index expression: Abs(7*p1 + p2 - 24959) (Abs)": 2,
+     "CubeCL unsupported before fusion: unsupported direct index expression: Abs(11*p1 + p2 - 24959) (Abs)": 2,
+     "CubeCL unsupported before fusion: unsupported direct index expression: Abs(Abs(120*p1 + p2 - 512) - 24959) (Abs)": 2,
+     "CubeCL unsupported before fusion: unsupported direct index expression: Abs(Abs(240*p1 + p2 - 1024) - 24959) (Abs)": 2,
+     "CubeCL unsupported before fusion: unsupported direct index expression: Abs(Abs(50*p1 + p2 - 256) - 24959) (Abs)": 2
+    }
+   }
+  ]
+ }
+}

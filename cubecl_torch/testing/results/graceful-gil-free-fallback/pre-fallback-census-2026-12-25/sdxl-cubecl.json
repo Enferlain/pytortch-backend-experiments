@@ -1,0 +1,580 @@
+{
+ "path": "cubecl",
+ "workload": "sdxl",
+ "on_reject": "record",
+ "status": "failed",
+ "environment": {
+  "python": "3.14.5 free-threading build (main, Jun  2 2026, 22:25:39) [Clang 22.1.3 ]",
+  "platform": "Linux-6.18.40.1-microsoft-standard-WSL2-x86_64-with-glibc2.44",
+  "gil": {
+   "start": false,
+   "after_backend_import": false,
+   "after_build": false,
+   "end": false
+  },
+  "torch": "2.14.1+cu130",
+  "device": "NVIDIA GeForce RTX 3090",
+  "cubecl_backend": "cubecl_torch.inductor (native release build)",
+  "revisions": {
+   "experiments": "f19fa650458ec481f2e3f336eadffb406f0bf961",
+   "sdxl_source": "c6367d93ac713ff0f9068125e148c6de69072829"
+  }
+ },
+ "config_deviations": [
+  "inventory run: rejected regions executed eagerly; timings are not a CubeCL result"
+ ],
+ "compile_requested": {
+  "fullgraph": false,
+  "dynamic": true,
+  "mode": "default"
+ },
+ "settings": {
+  "microbatch": 1,
+  "gradient_accumulation": 1,
+  "image": "1024x1024",
+  "latent_shape": [
+   1,
+   4,
+   128,
+   128
+  ],
+  "conditioning": {
+   "context": [
+    1,
+    77,
+    2048
+   ],
+   "y": [
+    1,
+    2816
+   ]
+  },
+  "weights": "bf16 (full_bf16 profile) under bf16 autocast",
+  "attention": "SDPA (implementation chosen by PyTorch; see attention kernels)",
+  "gradient_checkpointing": false,
+  "regions": [
+   "ResnetBlock2D",
+   "Transformer2DModel",
+   "Downsample2D",
+   "Upsample2D"
+  ],
+  "trainable": "all UNet (denoiser) parameters; text encoders and VAE excluded"
+ },
+ "clocks_before": [
+  "NVIDIA GeForce RTX 3090, 1920 MHz, 9501 MHz, P2, 39.10, 117.61 W",
+  "NVIDIA GeForce RTX 3080, 210 MHz, 405 MHz, P8, 35.50, 8.81 W"
+ ],
+ "compile_applied": {
+  "backend": "<function cubecl_backend at 0x33271ff6180>",
+  "fullgraph": false,
+  "dynamic": true
+ },
+ "failure": {
+  "stage": "first_step",
+  "error": "LaunchContractError: runtime tensor layout (1, 1280, 32, 32)/(1966080, 1024, 32, 1) differs from the guard (1, 1280, 32, 32)/(1310720, 1024, 32, 1) [layout mismatch]",
+  "traceback": "Traceback (most recent call last):\n  File \"/home/imi/Projects/pytortch-backend-experiments/scoreboard/run_one.py\", line 355, in <module>\n    outputs = instance.step()\n  File \"/home/imi/Projects/pytortch-backend-experiments/scoreboard/workloads.py\", line 108, in step\n    loss.backward()\n    ~~~~~~~~~~~~~^^\n  File \"/home/imi/Projects/pytortch-backend-experiments/.venv/python-deps/torch/_tensor.py\", line 623, in backward\n    torch.autograd.backward(\n    ~~~~~~~~~~~~~~~~~~~~~~~^\n        self, gradient, retain_graph, create_graph, inputs=inputs\n        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n    )\n    ^\n  File \"/home/imi/Projects/pytortch-backend-experiments/.venv/python-deps/torch/autograd/__init__.py\", line 395, in backward\n    _engine_run_backward(\n    ~~~~~~~~~~~~~~~~~~~~^\n        tensors,\n        ^^^^^^^^\n    ...<5 lines>...\n        accumulate_grad=True,\n        ^^^^^^^^^^^^^^^^^^^^^\n    )\n    ^\n  File \"/home/imi/Projects/pytortch-backend-experiments/.venv/python-deps/torch/autograd/graph.py\", line 1072, in _engine_run_backward\n    return Variable._execution_engine.run_backward(  # Calls into the C++ engine to run the backward pass\n           ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n        t_outputs, *args, **kwargs\n        ^^^^^^^^^^^^^^^^^^^^^^^^^^\n    )  # Calls into the C++ engine to run the backward pass\n    ^\n  File \"/home/imi/Projects/pytortch-backend-experiments/.venv/python-deps/torch/autograd/function.py\", line 374, in apply_boxed\n    return self._get_user_fn()(self, *args)\n           ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^\n  File \"/home/imi/Projects/pytortch-backend-experiments/.venv/python-deps/torch/_functorch/_aot_autograd/runtime_wrappers.py\", line 3532, in backward\n    return CompiledFunction._bwd_fn(\n           ~~~~~~~~~~~~~~~~~~~~~~~~^\n        flat_args,\n        ^^^^^^^^^^\n    ...<5 lines>...\n        CompiledFunction._double_backward,\n        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n    )\n    ^\n  File \"/home/imi/Projects/pytortch-backend-experiments/.venv/python-deps/torch/_functorch/_aot_autograd/codegen.py:codegen(compiled_function_backward)\", line 16, in _compiled_backward\n  File \"/home/imi/Projects/pytortch-backend-experiments/.venv/python-deps/torch/_functorch/_aot_autograd/codegen.py:codegen(compiled_function_backward)\", line 10, in impl_fn\n  File \"/home/imi/Projects/pytortch-backend-experiments/.venv/python-deps/torch/_functorch/_aot_autograd/runtime_wrappers.py\", line 3613, in _backward_impl\n    return call_func_at_runtime_with_args(\n        compiled_bw,\n    ...<2 lines>...\n        disable_amp=disable_amp,\n    )\n  File \"/home/imi/Projects/pytortch-backend-experiments/.venv/python-deps/torch/_functorch/_aot_autograd/utils.py\", line 151, in call_func_at_runtime_with_args\n    out = normalize_as_list(f(args))\n                            ~^^^^^^\n  File \"/home/imi/Projects/pytortch-backend-experiments/.venv/python-deps/torch/_dynamo/eval_frame.py\", line 1548, in _fn\n    return fn(*args, **kwargs)\n  File \"/tmp/scoreboard-cubecl_torch-u900zr3v/inductor-overlay/5c4886908584029761b579af026dcfb627c84070/precision-9c81a88be6fd9a88/torch/_inductor/output_code.py\", line 828, in __call__\n    return self.current_callable(inputs)\n           ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^\n  File \"/tmp/scoreboard-cubecl-o713yxe_/me/cme4d62vfdzijn3j22w2a4yum47qbppzhbvzyu6qunlaedjb3pgx.py\", line 656, in call\n    cubecl_kernel_0((s20, s33), tangents_1, buf3)\n    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/home/imi/Projects/pytortch-backend-experiments/cubecl_torch/inductor/tuning.py\", line 419, in __call__\n    result = compiled_winner(scalars, *tensors)\n  File \"/home/imi/Projects/pytortch-backend-experiments/cubecl_torch/inductor/bridged.py\", line 391, in __call__\n    return self.kernel(scalars, *tensors, record_stream=record_stream)\n           ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/home/imi/Projects/pytortch-backend-experiments/cubecl_torch/inductor/bridged.py\", line 288, in __call__\n    packed, _n, ptrs, span_bytes = self.contract._validate_bridge(scalars, tensors)\n                                   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^\n  File \"/home/imi/Projects/pytortch-backend-experiments/cubecl_torch/runtime/launch.py\", line 555, in _validate_bridge\n    packed, _key, n, pointers, span_bytes, _grid = self._validate_core(\n                                                   ~~~~~~~~~~~~~~~~~~~^\n        scalars, tensors\n        ^^^^^^^^^^^^^^^^\n    )\n    ^\n  File \"/home/imi/Projects/pytortch-backend-experiments/cubecl_torch/runtime/launch.py\", line 503, in _validate_core\n    raise LaunchContractError(\n    ...<3 lines>...\n    )\ncubecl_torch.runtime.launch.LaunchContractError: runtime tensor layout (1, 1280, 32, 32)/(1966080, 1024, 32, 1) differs from the guard (1, 1280, 32, 32)/(1310720, 1024, 32, 1) [layout mismatch]\n"
+ },
+ "clocks_after": [
+  "NVIDIA GeForce RTX 3090, 1905 MHz, 9501 MHz, P2, 40.40, 155.89 W",
+  "NVIDIA GeForce RTX 3080, 210 MHz, 405 MHz, P8, 36.00, 8.11 W"
+ ],
+ "dynamo": {
+  "unique_graphs": 18,
+  "graph_breaks": {},
+  "inductor_counters": {}
+ },
+ "coverage": {
+  "regions": 21,
+  "by_status": {
+   "restarted": 3,
+   "rejected": 17,
+   "cubecl": 1
+  },
+  "rejection_reasons": {
+   "CubeCL unsupported before fusion: one logical reduction dimension required": 16,
+   "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, ((s53**2)//s53)) (Max)": 1,
+   "CubeCL unsupported before fusion: layout/index expression unsupported: unsupported direct index expression: Max(1, ((s53**2)//s53)) (Max)": 1,
+   "CubeCL unsupported before fusion: index divisor must be provably positive: ((p1*(((10*s53*(((s53**2)//s53)) + 7)//8)) + p2*((((((10*s53*(((s53**2)//s53)) + 7)//8)) + 159)//160)) + p3)//(s53*(((s53**2)//s53))))": 1,
+   "CubeCL unsupported before fusion: index divisor must be provably positive: (p1//(((s53**2)//s53)))": 1,
+   "CubeCL unsupported before fusion: index divisor must be provably positive: (p2//(((s53**2)//s53)))": 1,
+   "CubeCL unsupported before fusion: layout/index expression unsupported: unsupported direct index expression: Max(1, s33*(((s33**2)//s33))) (Max)": 1,
+   "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, ((s33**2)//s33)) (Max)": 1,
+   "CubeCL unsupported before fusion: layout/index expression unsupported: unsupported direct index expression: Max(1, ((s33**2)//s33)) (Max)": 1,
+   "CubeCL unsupported before fusion: index modulus must be provably positive: ModularIndexing(p1, 1, s33*(((s33**2)//s33)))": 1,
+   "CubeCL unsupported before fusion: index divisor must be provably positive: (p1//(((s33**2)//s33)))": 1,
+   "CubeCL unsupported before fusion: index modulus must be provably positive: ModularIndexing(p2, 1, s33*(((s33**2)//s33)))": 1
+  },
+  "regions_detail": [
+   {
+    "index": 0,
+    "inputs": {
+     "Parameter:cuda:0:torch.bfloat16": 10,
+     "SymInt::": 1,
+     "Tensor:cuda:0:torch.bfloat16": 2,
+     "Tensor:cpu:torch.float64": 2
+    },
+    "ops": {
+     "item": 2,
+     "<function group_norm at 0x33267ef51c0>": 2,
+     "<function silu at 0x33267ef3fc0>": 3,
+     "<built-in method conv2d of type object at 0x7485ee49f740>": 2,
+     "<built-in function linear>": 1,
+     "type": 1,
+     "<built-in function getitem>": 1,
+     "<built-in function add>": 2
+    },
+    "status": "restarted"
+   },
+   {
+    "index": 1,
+    "inputs": {
+     "Parameter:cuda:0:torch.bfloat16": 10,
+     "SymInt::": 1,
+     "Tensor:cuda:0:torch.bfloat16": 2
+    },
+    "ops": {
+     "<function group_norm at 0x33267ef51c0>": 2,
+     "<function silu at 0x33267ef3fc0>": 3,
+     "<built-in method conv2d of type object at 0x7485ee49f740>": 2,
+     "<built-in function linear>": 1,
+     "type": 1,
+     "<built-in function getitem>": 1,
+     "<built-in function add>": 2
+    },
+    "status": "rejected",
+    "reason": "UnsupportedCubeCL: 6 unsupported feature(s): CubeCL unsupported before fusion: unsupported direct index expression: Max(1, ((s53**2)//s53)) (Max); CubeCL unsupported before fusion: layout/index expression unsupported: unsupported direct index expression: Max(1, ((s53**2)//s53)) (Max); CubeCL unsupported before fusion: index divisor must be provably positive: ((p1*(((10*s53*(((s53**2)//s53)) + 7)//8)) + p2*((((((10*s53*(((s53**2)//s53)) + 7)//8)) + 159)//160)) + p3)//(s53*(((s53**2)//s53)))); CubeCL unsupported before fusion: one logical reduction dimension required; CubeCL unsupported before fusion: index divisor must be provably positive: (p1//(((s53**2)//s53))); CubeCL unsupported before fusion: index divisor must be provably positive: (p2//(((s53**2)//s53)))",
+    "reasons": {
+     "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, ((s53**2)//s53)) (Max)": 12,
+     "CubeCL unsupported before fusion: layout/index expression unsupported: unsupported direct index expression: Max(1, ((s53**2)//s53)) (Max)": 17,
+     "CubeCL unsupported before fusion: index divisor must be provably positive: ((p1*(((10*s53*(((s53**2)//s53)) + 7)//8)) + p2*((((((10*s53*(((s53**2)//s53)) + 7)//8)) + 159)//160)) + p3)//(s53*(((s53**2)//s53))))": 3,
+     "CubeCL unsupported before fusion: one logical reduction dimension required": 3,
+     "CubeCL unsupported before fusion: index divisor must be provably positive: (p1//(((s53**2)//s53)))": 4,
+     "CubeCL unsupported before fusion: index divisor must be provably positive: (p2//(((s53**2)//s53)))": 2
+    }
+   },
+   {
+    "index": 2,
+    "inputs": {
+     "SymInt::": 1,
+     "Tensor:cuda:0:torch.bfloat16": 1,
+     "Parameter:cuda:0:torch.bfloat16": 2
+    },
+    "ops": {
+     "<built-in method conv2d of type object at 0x7485ee49f740>": 1
+    },
+    "status": "rejected",
+    "reason": "UnsupportedCubeCL: 1 unsupported feature(s): CubeCL unsupported before fusion: one logical reduction dimension required",
+    "reasons": {
+     "CubeCL unsupported before fusion: one logical reduction dimension required": 1
+    }
+   },
+   {
+    "index": 3,
+    "inputs": {
+     "Parameter:cuda:0:torch.bfloat16": 12,
+     "SymInt::": 2,
+     "Tensor:cuda:0:torch.bfloat16": 2
+    },
+    "ops": {
+     "<function group_norm at 0x33267ef51c0>": 2,
+     "<function silu at 0x33267ef3fc0>": 3,
+     "<built-in method conv2d of type object at 0x7485ee49f740>": 3,
+     "<built-in function linear>": 1,
+     "type": 1,
+     "<built-in function getitem>": 1,
+     "<built-in function add>": 2
+    },
+    "status": "rejected",
+    "reason": "UnsupportedCubeCL: 1 unsupported feature(s): CubeCL unsupported before fusion: one logical reduction dimension required",
+    "reasons": {
+     "CubeCL unsupported before fusion: one logical reduction dimension required": 4
+    }
+   },
+   {
+    "index": 4,
+    "inputs": {
+     "SymInt::": 2,
+     "Tensor:cuda:0:torch.bfloat16": 2,
+     "Parameter:cuda:0:torch.bfloat16": 46,
+     "Tensor:cpu:torch.float64": 7
+    },
+    "ops": {
+     "item": 7,
+     "<function group_norm at 0x33267ef51c0>": 1,
+     "<built-in function pow>": 1,
+     "<built-in function floordiv>": 1,
+     "permute": 18,
+     "reshape": 18,
+     "<built-in function linear>": 22,
+     "<function layer_norm at 0x33267ef4ec0>": 6,
+     "to": 4,
+     "<built-in function mul>": 3,
+     "<built-in function scaled_dot_product_attention>": 4,
+     "<built-in function add>": 7,
+     "chunk": 2,
+     "<built-in function getitem>": 4,
+     "<built-in function gelu>": 2,
+     "contiguous": 1
+    },
+    "status": "restarted"
+   },
+   {
+    "index": 5,
+    "inputs": {
+     "SymInt::": 2,
+     "Tensor:cuda:0:torch.bfloat16": 2,
+     "Parameter:cuda:0:torch.bfloat16": 46
+    },
+    "ops": {
+     "<function group_norm at 0x33267ef51c0>": 1,
+     "<built-in function pow>": 1,
+     "<built-in function floordiv>": 1,
+     "permute": 18,
+     "reshape": 18,
+     "<built-in function linear>": 22,
+     "<function layer_norm at 0x33267ef4ec0>": 6,
+     "to": 4,
+     "<built-in function mul>": 3,
+     "<built-in function scaled_dot_product_attention>": 4,
+     "<built-in function add>": 7,
+     "chunk": 2,
+     "<built-in function getitem>": 4,
+     "<built-in function gelu>": 2,
+     "contiguous": 1
+    },
+    "status": "rejected",
+    "reason": "UnsupportedCubeCL: 6 unsupported feature(s): CubeCL unsupported before fusion: layout/index expression unsupported: unsupported direct index expression: Max(1, s33*(((s33**2)//s33))) (Max); CubeCL unsupported before fusion: unsupported direct index expression: Max(1, ((s33**2)//s33)) (Max); CubeCL unsupported before fusion: layout/index expression unsupported: unsupported direct index expression: Max(1, ((s33**2)//s33)) (Max); CubeCL unsupported before fusion: index modulus must be provably positive: ModularIndexing(p1, 1, s33*(((s33**2)//s33))); CubeCL unsupported before fusion: index divisor must be provably positive: (p1//(((s33**2)//s33))); CubeCL unsupported before fusion: index modulus must be provably positive: ModularIndexing(p2, 1, s33*(((s33**2)//s33)))",
+    "reasons": {
+     "CubeCL unsupported before fusion: layout/index expression unsupported: unsupported direct index expression: Max(1, s33*(((s33**2)//s33))) (Max)": 103,
+     "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, ((s33**2)//s33)) (Max)": 3,
+     "CubeCL unsupported before fusion: layout/index expression unsupported: unsupported direct index expression: Max(1, ((s33**2)//s33)) (Max)": 4,
+     "CubeCL unsupported before fusion: index modulus must be provably positive: ModularIndexing(p1, 1, s33*(((s33**2)//s33)))": 2,
+     "CubeCL unsupported before fusion: index divisor must be provably positive: (p1//(((s33**2)//s33)))": 1,
+     "CubeCL unsupported before fusion: index modulus must be provably positive: ModularIndexing(p2, 1, s33*(((s33**2)//s33)))": 1
+    }
+   },
+   {
+    "index": 6,
+    "inputs": {
+     "Parameter:cuda:0:torch.bfloat16": 10,
+     "SymInt::": 2,
+     "Tensor:cuda:0:torch.bfloat16": 2
+    },
+    "ops": {
+     "<function group_norm at 0x33267ef51c0>": 2,
+     "<function silu at 0x33267ef3fc0>": 3,
+     "<built-in method conv2d of type object at 0x7485ee49f740>": 2,
+     "<built-in function linear>": 1,
+     "type": 1,
+     "<built-in function getitem>": 1,
+     "<built-in function add>": 2
+    },
+    "status": "rejected",
+    "reason": "UnsupportedCubeCL: 1 unsupported feature(s): CubeCL unsupported before fusion: one logical reduction dimension required",
+    "reasons": {
+     "CubeCL unsupported before fusion: one logical reduction dimension required": 3
+    }
+   },
+   {
+    "index": 7,
+    "inputs": {
+     "SymInt::": 2,
+     "Tensor:cuda:0:torch.bfloat16": 1,
+     "Parameter:cuda:0:torch.bfloat16": 2
+    },
+    "ops": {
+     "<built-in method conv2d of type object at 0x7485ee49f740>": 1
+    },
+    "status": "rejected",
+    "reason": "UnsupportedCubeCL: 1 unsupported feature(s): CubeCL unsupported before fusion: one logical reduction dimension required",
+    "reasons": {
+     "CubeCL unsupported before fusion: one logical reduction dimension required": 1
+    }
+   },
+   {
+    "index": 8,
+    "inputs": {
+     "Parameter:cuda:0:torch.bfloat16": 12,
+     "SymInt::": 2,
+     "Tensor:cuda:0:torch.bfloat16": 2
+    },
+    "ops": {
+     "<function group_norm at 0x33267ef51c0>": 2,
+     "<function silu at 0x33267ef3fc0>": 3,
+     "<built-in method conv2d of type object at 0x7485ee49f740>": 3,
+     "<built-in function linear>": 1,
+     "type": 1,
+     "<built-in function getitem>": 1,
+     "<built-in function add>": 2
+    },
+    "status": "rejected",
+    "reason": "UnsupportedCubeCL: 1 unsupported feature(s): CubeCL unsupported before fusion: one logical reduction dimension required",
+    "reasons": {
+     "CubeCL unsupported before fusion: one logical reduction dimension required": 4
+    }
+   },
+   {
+    "index": 9,
+    "inputs": {
+     "SymInt::": 3,
+     "Tensor:cuda:0:torch.bfloat16": 2,
+     "Parameter:cuda:0:torch.bfloat16": 206,
+     "Tensor:cpu:torch.float64": 24
+    },
+    "ops": {
+     "<function group_norm at 0x33267ef51c0>": 1,
+     "permute": 82,
+     "<built-in function mul>": 11,
+     "reshape": 82,
+     "<built-in function linear>": 102,
+     "<function layer_norm at 0x33267ef4ec0>": 30,
+     "to": 20,
+     "<built-in function scaled_dot_product_attention>": 20,
+     "<built-in function add>": 31,
+     "chunk": 10,
+     "<built-in function getitem>": 20,
+     "<built-in function gelu>": 10,
+     "item": 24,
+     "contiguous": 1
+    },
+    "status": "restarted"
+   },
+   {
+    "index": 10,
+    "inputs": {
+     "SymInt::": 3,
+     "Tensor:cuda:0:torch.bfloat16": 2,
+     "Parameter:cuda:0:torch.bfloat16": 206
+    },
+    "ops": {
+     "<function group_norm at 0x33267ef51c0>": 1,
+     "permute": 82,
+     "<built-in function mul>": 11,
+     "reshape": 82,
+     "<built-in function linear>": 102,
+     "<function layer_norm at 0x33267ef4ec0>": 30,
+     "to": 20,
+     "<built-in function scaled_dot_product_attention>": 20,
+     "<built-in function add>": 31,
+     "chunk": 10,
+     "<built-in function getitem>": 20,
+     "<built-in function gelu>": 10,
+     "contiguous": 1
+    },
+    "status": "cubecl"
+   },
+   {
+    "index": 11,
+    "inputs": {
+     "Parameter:cuda:0:torch.bfloat16": 10,
+     "SymInt::": 2,
+     "Tensor:cuda:0:torch.bfloat16": 2
+    },
+    "ops": {
+     "<function group_norm at 0x33267ef51c0>": 2,
+     "<function silu at 0x33267ef3fc0>": 3,
+     "<built-in method conv2d of type object at 0x7485ee49f740>": 2,
+     "<built-in function linear>": 1,
+     "type": 1,
+     "<built-in function getitem>": 1,
+     "<built-in function add>": 2
+    },
+    "status": "rejected",
+    "reason": "UnsupportedCubeCL: 1 unsupported feature(s): CubeCL unsupported before fusion: one logical reduction dimension required",
+    "reasons": {
+     "CubeCL unsupported before fusion: one logical reduction dimension required": 3
+    }
+   },
+   {
+    "index": 12,
+    "inputs": {
+     "Parameter:cuda:0:torch.bfloat16": 12,
+     "SymInt::": 2,
+     "Tensor:cuda:0:torch.bfloat16": 2
+    },
+    "ops": {
+     "<function group_norm at 0x33267ef51c0>": 2,
+     "<function silu at 0x33267ef3fc0>": 3,
+     "<built-in method conv2d of type object at 0x7485ee49f740>": 3,
+     "<built-in function linear>": 1,
+     "type": 1,
+     "<built-in function getitem>": 1,
+     "<built-in function add>": 2
+    },
+    "status": "rejected",
+    "reason": "UnsupportedCubeCL: 1 unsupported feature(s): CubeCL unsupported before fusion: one logical reduction dimension required",
+    "reasons": {
+     "CubeCL unsupported before fusion: one logical reduction dimension required": 4
+    }
+   },
+   {
+    "index": 13,
+    "inputs": {
+     "Parameter:cuda:0:torch.bfloat16": 12,
+     "SymInt::": 2,
+     "Tensor:cuda:0:torch.bfloat16": 2
+    },
+    "ops": {
+     "<function group_norm at 0x33267ef51c0>": 2,
+     "<function silu at 0x33267ef3fc0>": 3,
+     "<built-in method conv2d of type object at 0x7485ee49f740>": 3,
+     "<built-in function linear>": 1,
+     "type": 1,
+     "<built-in function getitem>": 1,
+     "<built-in function add>": 2
+    },
+    "status": "rejected",
+    "reason": "UnsupportedCubeCL: 1 unsupported feature(s): CubeCL unsupported before fusion: one logical reduction dimension required",
+    "reasons": {
+     "CubeCL unsupported before fusion: one logical reduction dimension required": 4
+    }
+   },
+   {
+    "index": 14,
+    "inputs": {
+     "SymInt::": 2,
+     "Tensor:cuda:0:torch.bfloat16": 1,
+     "Parameter:cuda:0:torch.bfloat16": 2
+    },
+    "ops": {
+     "numel": 1,
+     "<function interpolate at 0x33267ef7740>": 1,
+     "<built-in method conv2d of type object at 0x7485ee49f740>": 1
+    },
+    "status": "rejected",
+    "reason": "UnsupportedCubeCL: 1 unsupported feature(s): CubeCL unsupported before fusion: one logical reduction dimension required",
+    "reasons": {
+     "CubeCL unsupported before fusion: one logical reduction dimension required": 1
+    }
+   },
+   {
+    "index": 15,
+    "inputs": {
+     "Parameter:cuda:0:torch.bfloat16": 12,
+     "SymInt::": 2,
+     "Tensor:cuda:0:torch.bfloat16": 2
+    },
+    "ops": {
+     "<function group_norm at 0x33267ef51c0>": 2,
+     "<function silu at 0x33267ef3fc0>": 3,
+     "<built-in method conv2d of type object at 0x7485ee49f740>": 3,
+     "<built-in function linear>": 1,
+     "type": 1,
+     "<built-in function getitem>": 1,
+     "<built-in function add>": 2
+    },
+    "status": "rejected",
+    "reason": "UnsupportedCubeCL: 1 unsupported feature(s): CubeCL unsupported before fusion: one logical reduction dimension required",
+    "reasons": {
+     "CubeCL unsupported before fusion: one logical reduction dimension required": 4
+    }
+   },
+   {
+    "index": 16,
+    "inputs": {
+     "Parameter:cuda:0:torch.bfloat16": 12,
+     "SymInt::": 2,
+     "Tensor:cuda:0:torch.bfloat16": 2
+    },
+    "ops": {
+     "<function group_norm at 0x33267ef51c0>": 2,
+     "<function silu at 0x33267ef3fc0>": 3,
+     "<built-in method conv2d of type object at 0x7485ee49f740>": 3,
+     "<built-in function linear>": 1,
+     "type": 1,
+     "<built-in function getitem>": 1,
+     "<built-in function add>": 2
+    },
+    "status": "rejected",
+    "reason": "UnsupportedCubeCL: 1 unsupported feature(s): CubeCL unsupported before fusion: one logical reduction dimension required",
+    "reasons": {
+     "CubeCL unsupported before fusion: one logical reduction dimension required": 4
+    }
+   },
+   {
+    "index": 17,
+    "inputs": {
+     "Parameter:cuda:0:torch.bfloat16": 12,
+     "SymInt::": 2,
+     "Tensor:cuda:0:torch.bfloat16": 2
+    },
+    "ops": {
+     "<function group_norm at 0x33267ef51c0>": 2,
+     "<function silu at 0x33267ef3fc0>": 3,
+     "<built-in method conv2d of type object at 0x7485ee49f740>": 3,
+     "<built-in function linear>": 1,
+     "type": 1,
+     "<built-in function getitem>": 1,
+     "<built-in function add>": 2
+    },
+    "status": "rejected",
+    "reason": "UnsupportedCubeCL: 1 unsupported feature(s): CubeCL unsupported before fusion: one logical reduction dimension required",
+    "reasons": {
+     "CubeCL unsupported before fusion: one logical reduction dimension required": 4
+    }
+   },
+   {
+    "index": 18,
+    "inputs": {
+     "SymInt::": 2,
+     "Tensor:cuda:0:torch.bfloat16": 1,
+     "Parameter:cuda:0:torch.bfloat16": 2
+    },
+    "ops": {
+     "numel": 1,
+     "<function interpolate at 0x33267ef7740>": 1,
+     "<built-in method conv2d of type object at 0x7485ee49f740>": 1
+    },
+    "status": "rejected",
+    "reason": "UnsupportedCubeCL: 1 unsupported feature(s): CubeCL unsupported before fusion: one logical reduction dimension required",
+    "reasons": {
+     "CubeCL unsupported before fusion: one logical reduction dimension required": 1
+    }
+   },
+   {
+    "index": 19,
+    "inputs": {
+     "Parameter:cuda:0:torch.bfloat16": 12,
+     "SymInt::": 2,
+     "Tensor:cuda:0:torch.bfloat16": 2
+    },
+    "ops": {
+     "<function group_norm at 0x33267ef51c0>": 2,
+     "<function silu at 0x33267ef3fc0>": 3,
+     "<built-in method conv2d of type object at 0x7485ee49f740>": 3,
+     "<built-in function linear>": 1,
+     "type": 1,
+     "<built-in function getitem>": 1,
+     "<built-in function add>": 2
+    },
+    "status": "rejected",
+    "reason": "UnsupportedCubeCL: 1 unsupported feature(s): CubeCL unsupported before fusion: one logical reduction dimension required",
+    "reasons": {
+     "CubeCL unsupported before fusion: one logical reduction dimension required": 4
+    }
+   },
+   {
+    "index": 20,
+    "inputs": {
+     "Parameter:cuda:0:torch.bfloat16": 12,
+     "SymInt::": 2,
+     "Tensor:cuda:0:torch.bfloat16": 2
+    },
+    "ops": {
+     "<function group_norm at 0x33267ef51c0>": 2,
+     "<function silu at 0x33267ef3fc0>": 3,
+     "<built-in method conv2d of type object at 0x7485ee49f740>": 3,
+     "<built-in function linear>": 1,
+     "type": 1,
+     "<built-in function getitem>": 1,
+     "<built-in function add>": 2
+    },
+    "status": "rejected",
+    "reason": "UnsupportedCubeCL: 1 unsupported feature(s): CubeCL unsupported before fusion: one logical reduction dimension required",
+    "reasons": {
+     "CubeCL unsupported before fusion: one logical reduction dimension required": 4
+    }
+   }
+  ]
+ }
+}

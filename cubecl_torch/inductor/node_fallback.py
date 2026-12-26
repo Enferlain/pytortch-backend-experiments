@@ -500,11 +500,19 @@ def snapshot_shape_env(shape_env: Any) -> dict[str, Any] | None:
             if isinstance(getattr(shape_env, "_unbacked_replacements", None), dict)
             else getattr(shape_env, "_unbacked_replacements", None)
         ),
+        "unbacked_renamings": dict(getattr(shape_env, "unbacked_renamings", {})),
+        "pending_fresh_unbacked_symbols": list(
+            getattr(shape_env, "pending_fresh_unbacked_symbols", ())
+        ),
+        "ignorable_fresh_unbacked_symbols": list(
+            getattr(shape_env, "ignorable_fresh_unbacked_symbols", ())
+        ),
+        "unbacked_alloc_order": dict(getattr(shape_env, "unbacked_alloc_order", {})),
     }
 
 
 def restore_shape_env(shape_env: Any, snap: dict[str, Any] | None) -> None:
-    """Restore ``shape_env`` to ``snap`` and bump version counters so cached entries invalidate."""
+    """Restore ``shape_env`` to ``snap`` and clear/invalidate all ShapeEnv caches."""
     if shape_env is None or snap is None:
         return
     shape_env.guards = list(snap["guards"])
@@ -546,10 +554,31 @@ def restore_shape_env(shape_env: Any, snap: dict[str, Any] | None) -> None:
     if hasattr(shape_env, "_unbacked_replacements"):
         ur = snap["_unbacked_replacements"]
         shape_env._unbacked_replacements = dict(ur) if isinstance(ur, dict) else ur
+    if hasattr(shape_env, "unbacked_renamings"):
+        shape_env.unbacked_renamings = dict(snap["unbacked_renamings"])
+    if hasattr(shape_env, "pending_fresh_unbacked_symbols"):
+        shape_env.pending_fresh_unbacked_symbols = list(
+            snap["pending_fresh_unbacked_symbols"]
+        )
+    if hasattr(shape_env, "ignorable_fresh_unbacked_symbols"):
+        shape_env.ignorable_fresh_unbacked_symbols = list(
+            snap["ignorable_fresh_unbacked_symbols"]
+        )
+    if hasattr(shape_env, "unbacked_alloc_order"):
+        shape_env.unbacked_alloc_order = dict(snap["unbacked_alloc_order"])
     if hasattr(shape_env, "_equality_graph"):
         shape_env._equality_graph = None
     if hasattr(shape_env, "fake_tensor_cache"):
         shape_env.fake_tensor_cache.clear()
+    # Clear plain @lru_cache methods on ShapeEnv (e.g., _inner_evaluate_expr,
+    # _maybe_guard_rel, guard_or_defer_runtime_assert, constrain_symbol_range):
+    # unlike @_lru_cache, these do not key on _version_counter, so stale hits
+    # from a rolled-back attempt would otherwise skip re-emitting shape guards.
+    for cls in type(shape_env).__mro__:
+        for attr in vars(cls).values():
+            cache_clear = getattr(attr, "cache_clear", None)
+            if callable(cache_clear):
+                cache_clear()
 
 
 def _is_static_one(dim_size: Any) -> bool:

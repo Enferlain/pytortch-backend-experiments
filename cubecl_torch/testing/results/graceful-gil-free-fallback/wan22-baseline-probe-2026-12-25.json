@@ -1,0 +1,20 @@
+{
+  "captured_at": "2026-12-25T22:59:18+01:00",
+  "workload": "wan22",
+  "device": "NVIDIA GeForce RTX 3080 (cuda:1, 20 GiB)",
+  "tuning": "baseline",
+  "fallback": "graceful",
+  "cpu_policy": "auto",
+  "status": "ok",
+  "regions_compiled": 8,
+  "gil_enabled": false,
+  "triton_loaded": false,
+  "provenance_by_category": {
+    "inductor_extern": { "events": 42, "count": 42 },
+    "cpu_execution": { "events": 5, "count": 5 }
+  },
+  "duration_s": 28,
+  "source_log": "task-913.log",
+  "stdout": "wan22 step: ok regions_compiled: 8 gil: False triton: False\nprovenance: {'inductor_extern': {'events': 42, 'count': 42}, 'cpu_execution': {'events': 5, 'count': 5}}",
+  "note": "Ran with tuning='baseline' on RTX 3080 (20 GiB) because tuning='first_use' triggers autotune memory overhead (bead zah.11) on this workload. CUDACachingAllocator logged two transient defragmentation retries before succeeding."
+}

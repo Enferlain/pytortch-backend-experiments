@@ -1,0 +1,818 @@
+{
+ "path": "cubecl",
+ "workload": "kohaku_moss_ops",
+ "on_reject": "fallback",
+ "status": "ok",
+ "environment": {
+  "python": "3.14.5 free-threading build (main, Jun  2 2026, 22:25:39) [Clang 22.1.3 ]",
+  "platform": "Linux-6.18.40.1-microsoft-standard-WSL2-x86_64-with-glibc2.44",
+  "gil": {
+   "start": false,
+   "after_backend_import": false,
+   "after_build": false,
+   "after_first_step": false,
+   "end": false
+  },
+  "torch": "2.14.1+cu130",
+  "device": "NVIDIA GeForce RTX 3080",
+  "cubecl_backend": "cubecl_torch.inductor (native release build)",
+  "revisions": {
+   "experiments": "506bd6d2e5c14c803c7408bdfb501370be5779e8",
+   "kohaku_moss_ops_source": "da5dd97e15492e4dfb3caa171f023388004884ff"
+  }
+ },
+ "config_deviations": [
+  "graceful fallback run: fallback executions are reported separately from CubeCL coverage"
+ ],
+ "compile_requested": {
+  "fullgraph": false,
+  "dynamic": true,
+  "mode": "default"
+ },
+ "settings": {
+  "ops": [
+   "rms_norm",
+   "rms_norm_mod",
+   "gated_residual",
+   "qk_norm_rope",
+   "situ_glu",
+   "token_mse",
+   "linear_situ",
+   "linear_gated_residual",
+   "linear_qk_rope",
+   "causal_conv_varlen",
+   "rms_norm_gated"
+  ],
+  "excluded": "group_hadamard (rotated-quantization frozen bases only)",
+  "dtype": "bf16 activations, fp32 per-sample modulation and norm weights",
+  "batch": "packed: 2 samples of 64x64 latents + 300/120 text tokens (8612 joint tokens), MOSS-Image dim 3072, 24 heads",
+  "backward": "DiT ops forward+backward; text-encoder ops forward only",
+  "source": "KohakuMossTrainer kohakumoss_kernels.backends.eager (EAGER table)"
+ },
+ "clocks_before": [
+  "NVIDIA GeForce RTX 3090, 1710 MHz, 9751 MHz, P0, 36.90, 82.30 W",
+  "NVIDIA GeForce RTX 3080, 1710 MHz, 9501 MHz, P2, 54.30, 44.32 W"
+ ],
+ "compile_applied": {
+  "backend": "<function cubecl_backend at 0x25307fd9600>",
+  "fullgraph": false,
+  "dynamic": true
+ },
+ "first_step_s": 56.48738440799934,
+ "correctness": {
+  "output_rel_l2_max": 0.0025008085649460554,
+  "output_rel_l2": {
+   "rms_norm.0": 1.2616688763955608e-05,
+   "rms_norm.grad0": 1.2064869224559516e-05,
+   "rms_norm.grad1": 1.7017269726693485e-07,
+   "rms_norm_mod.0": 1.7137206668849103e-05,
+   "rms_norm_mod.grad0": 1.181279822048964e-05,
+   "rms_norm_mod.grad1": 1.4021695449173421e-07,
+   "rms_norm_mod.grad2": 0.0,
+   "rms_norm_mod.grad3": 8.53762571750849e-07,
+   "gated_residual.0": 6.39629433862865e-06,
+   "gated_residual.grad0": 0.0,
+   "gated_residual.grad1": 0.0,
+   "gated_residual.grad2": 4.037543988033576e-08,
+   "qk_norm_rope.0": 1.0164643754251301e-05,
+   "qk_norm_rope.1": 1.0774680049507879e-05,
+   "qk_norm_rope.grad0": 6.8414383349590935e-06,
+   "qk_norm_rope.grad1": 9.448757737118285e-06,
+   "qk_norm_rope.grad2": 2.5008409920701524e-07,
+   "qk_norm_rope.grad3": 2.651671593412175e-07,
+   "situ_glu.0": 0.0,
+   "situ_glu.grad0": 9.853880328591913e-06,
+   "token_mse.0": 0.0,
+   "token_mse.grad0": 0.0,
+   "linear_situ.0": 0.0,
+   "linear_situ.grad0": 1.0971835763484705e-05,
+   "linear_situ.grad1": 7.702735274506267e-06,
+   "linear_gated_residual.0": 4.576007540890714e-06,
+   "linear_gated_residual.grad0": 0.0,
+   "linear_gated_residual.grad1": 0.0,
+   "linear_gated_residual.grad3": 0.0,
+   "linear_gated_residual.grad4": 4.489138660801473e-08,
+   "linear_qk_rope.0": 0.0,
+   "linear_qk_rope.1": 0.0,
+   "linear_qk_rope.grad0": 0.0025008085649460554,
+   "linear_qk_rope.grad1": 0.0,
+   "linear_qk_rope.grad2": 0.0,
+   "linear_qk_rope.grad3": 0.0,
+   "linear_qk_rope.grad4": 0.0,
+   "causal_conv_varlen.0": 0.0,
+   "rms_norm_gated.0": 2.294968544447329e-05
+  }
+ },
+ "steady_gpu_ms": {
+  "median": 202.91091918945312,
+  "min": 201.09820556640625,
+  "max": 203.58224487304688,
+  "p10": 201.09820556640625,
+  "p90": 203.58224487304688,
+  "n": 5
+ },
+ "steady_wall_ms": {
+  "median": 203.16589499998372,
+  "min": 201.37908500328194,
+  "max": 203.8712389912689,
+  "p10": 201.37908500328194,
+  "p90": 203.8712389912689,
+  "n": 5
+ },
+ "fallback_steady_per_step": {
+  "inner_graph_fallback": {
+   "calls": 10.0,
+   "host_ms": 23.180624601081945
+  }
+ },
+ "gpu_kernels": {
+  "total_us": 195634.779,
+  "kernels": 355,
+  "by_class": {
+   "cubecl": {
+    "calls": 15,
+    "us": 2801.0590000000007
+   },
+   "aten_other": {
+    "calls": 3,
+    "us": 343.707
+   },
+   "fallback": {
+    "calls": 335,
+    "us": 186900.76499999996
+   },
+   "vendor_library": {
+    "calls": 2,
+    "us": 5589.248
+   }
+  },
+  "cuda_graph_launches": 0,
+  "attention_kernels": [],
+  "top_kernels": [
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::BinaryFunctor<float, float, float, at::native::binary_internal::MulFunctor<float> >, std::array<char*, 3ul>, false>(int, at::native::Binar",
+    "class": "fallback",
+    "calls": 49,
+    "us": 38061.836
+   },
+   {
+    "name": "ampere_bf16_s1688gemm_bf16_128x256_ldg8_f2f_stages_32x1_nt",
+    "class": "fallback",
+    "calls": 1,
+    "us": 14492.954
+   },
+   {
+    "name": "void cutlass::Kernel2<cutlass_80_tensorop_bf16_s16816gemm_relu_bf16_128x256_32x3_nn_align8>(cutlass_80_tensorop_bf16_s16816gemm_relu_bf16_128x256_32x3_nn_align8::Params)",
+    "class": "fallback",
+    "calls": 1,
+    "us": 14322.332
+   },
+   {
+    "name": "void cutlass::Kernel2<cutlass_80_tensorop_bf16_s16816gemm_relu_bf16_256x128_32x3_tn_align8>(cutlass_80_tensorop_bf16_s16816gemm_relu_bf16_256x128_32x3_tn_align8::Params)",
+    "class": "fallback",
+    "calls": 1,
+    "us": 14271.709
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::AUnaryFunctor<float, float, float, at::native::binary_internal::MulFunctor<float> >, std::array<char*, 2ul>, false>(int, at::native::AUnar",
+    "class": "fallback",
+    "calls": 22,
+    "us": 11409.980000000001
+   },
+   {
+    "name": "void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::BinaryFunctor<float, float, float, at::native::binary_internal::MulFunctor<float> > >(at::TensorIteratorBase&",
+    "class": "fallback",
+    "calls": 51,
+    "us": 10183.535
+   },
+   {
+    "name": "void at::native::unrolled_elementwise_kernel<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::operator()() const::{lambda()#7}::operator()() const::{lambda(float)#1}, std::a",
+    "class": "fallback",
+    "calls": 22,
+    "us": 9206.456999999999
+   },
+   {
+    "name": "ampere_bf16_s16816gemm_bf16_256x128_ldg8_f2f_stages_32x3_tn",
+    "class": "fallback",
+    "calls": 3,
+    "us": 8489.151
+   },
+   {
+    "name": "ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_nt",
+    "class": "vendor_library",
+    "calls": 3,
+    "us": 8297.121
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<float>, std::array<char*, 3ul>, false>(int, at::native::CUDAFunctor_add<float>, std::array<char*, 3ul>)",
+    "class": "fallback",
+    "calls": 23,
+    "us": 7718.727000000002
+   },
+   {
+    "name": "void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::BUnaryFunctor<float, float, float, at::native::binary_internal::MulFunctor<float> > >(at::TensorIteratorBase&",
+    "class": "fallback",
+    "calls": 13,
+    "us": 7335.307999999999
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::tanh_kernel_cuda(at::TensorIteratorBase&)::{lambda()#2}::operator()() const::{lambda()#2}::operator()() const::{lambda(float)#1}, std::arr",
+    "class": "fallback",
+    "calls": 8,
+    "us": 6573.526
+   },
+   {
+    "name": "ampere_bf16_s16816gemm_bf16_256x128_ldg8_f2f_stages_32x3_nn",
+    "class": "vendor_library",
+    "calls": 2,
+    "us": 5640.671
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::bfloat16_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda(float)#1}, std::array<char*, 2ul>, false>(int, at::native::bfloat16_copy_kerne",
+    "class": "fallback",
+    "calls": 12,
+    "us": 5331.521
+   },
+   {
+    "name": "void (anonymous namespace)::indexing_backward_kernel<float, 4>(long const*, long const*, float const*, float*, long, long, long, long, bool)",
+    "class": "fallback",
+    "calls": 2,
+    "us": 5097.573
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctorOnOther_add<float>, std::array<char*, 2ul>, false>(int, at::native::CUDAFunctorOnOther_add<float>, std::array<char*, 2ul>)",
+    "class": "fallback",
+    "calls": 6,
+    "us": 4926.761
+   },
+   {
+    "name": "void at::native::(anonymous namespace)::CatArrayBatchedCopy_vectorized<at::native::(anonymous namespace)::OpaqueType<4u>, unsigned int, 2, 128, 1, 16, 4>(char*, at::native::(anonymous namespace)::CatA",
+    "class": "fallback",
+    "calls": 2,
+    "us": 3324.441
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::BUnaryFunctor<float, float, float, at::native::binary_internal::MulFunctor<float> >, std::array<char*, 2ul>, false>(int, at::native::BUnar",
+    "class": "fallback",
+    "calls": 4,
+    "us": 3290.554
+   },
+   {
+    "name": "void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::sigmoid_kernel_cuda(at::TensorIteratorBase&)::{lambda()#2}::operator()() const::{lambda()#2}::operator()() co",
+    "class": "fallback",
+    "calls": 4,
+    "us": 3263.195
+   },
+   {
+    "name": "ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_nn",
+    "class": "fallback",
+    "calls": 1,
+    "us": 2787.936
+   },
+   {
+    "name": "void at::native::(anonymous namespace)::CatArrayBatchedCopy_vectorized<at::native::(anonymous namespace)::OpaqueType<4u>, unsigned int, 3, 128, 1, 16, 4>(char*, at::native::(anonymous namespace)::CatA",
+    "class": "fallback",
+    "calls": 6,
+    "us": 1880.2980000000002
+   },
+   {
+    "name": "void at::native::reduce_kernel<128, 4, at::native::ReduceOp<float, at::native::func_wrapper_t<float, at::native::sum_functor<float, float, float>::operator()(at::TensorIterator&)::{lambda(float, float",
+    "class": "fallback",
+    "calls": 5,
+    "us": 1037.427
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul>)",
+    "class": "aten_other",
+    "calls": 10,
+    "us": 982.417
+   },
+   {
+    "name": "cubecl5_e0e529b2c1774c85",
+    "class": "fallback",
+    "calls": 1,
+    "us": 897.238
+   },
+   {
+    "name": "void at::native::reduce_kernel<512, 1, at::native::ReduceOp<float, at::native::func_wrapper_t<float, at::native::sum_functor<float, float, float>::operator()(at::TensorIterator&)::{lambda(float, float",
+    "class": "fallback",
+    "calls": 6,
+    "us": 784.31
+   },
+   {
+    "name": "cubecl5_d183c4612df039da",
+    "class": "fallback",
+    "calls": 2,
+    "us": 636.665
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::(anonymous namespace)::pow_tensor_scalar_kernel_impl<float, float>(at::TensorIteratorBase&, float)::{lambda(float)#1}, std::array<char*, 2",
+    "class": "fallback",
+    "calls": 3,
+    "us": 628.537
+   },
+   {
+    "name": "void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::neg_kernel_cuda(at::TensorIteratorBase&)::{lambda()#2}::operator()() const::{lambda()#7}::operator()() const:",
+    "class": "fallback",
+    "calls": 4,
+    "us": 626.776
+   },
+   {
+    "name": "cubecl5_728a18d728aa493a",
+    "class": "cubecl",
+    "calls": 2,
+    "us": 620.57
+   },
+   {
+    "name": "cubecl5_ee4def9dff9dfd26",
+    "class": "cubecl",
+    "calls": 2,
+    "us": 575.802
+   },
+   {
+    "name": "cubecl5_ab1b29a70e2ff228",
+    "class": "cubecl",
+    "calls": 1,
+    "us": 501.819
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctorOnSelf_add<float>, std::array<char*, 2ul>, false>(int, at::native::CUDAFunctorOnSelf_add<float>, std::array<char*, 2ul>)",
+    "class": "fallback",
+    "calls": 4,
+    "us": 356.221
+   },
+   {
+    "name": "void at::native::reduce_kernel<512, 1, at::native::ReduceOp<float, at::native::MeanOps<float, float, float, float>, unsigned int, float, 4, 4> >(at::native::ReduceOp<float, at::native::MeanOps<float, ",
+    "class": "fallback",
+    "calls": 3,
+    "us": 320.348
+   },
+   {
+    "name": "cubecl5_5bb9d845fe6bbb33",
+    "class": "cubecl",
+    "calls": 2,
+    "us": 310.78
+   },
+   {
+    "name": "cubecl5_80950d1bb2eabc59",
+    "class": "cubecl",
+    "calls": 1,
+    "us": 304.797
+   },
+   {
+    "name": "cube_compose_held_kernel_acc_f32_n_4_4b4f7fa6",
+    "class": "cubecl",
+    "calls": 1,
+    "us": 228.958
+   },
+   {
+    "name": "cube_compose_held_kernel_acc_f32_n_4_ae207c88",
+    "class": "cubecl",
+    "calls": 1,
+    "us": 156.094
+   },
+   {
+    "name": "void at::native::vectorized_gather_kernel<16, long>(char*, char*, long*, int, long, long, long, long, bool)",
+    "class": "fallback",
+    "calls": 1,
+    "us": 151.454
+   },
+   {
+    "name": "void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::(anonymous namespace)::where_kernel_impl(at::TensorIterator&)::{lambda()#1}::operator()() const::{lambda()#3}",
+    "class": "fallback",
+    "calls": 3,
+    "us": 127.582
+   },
+   {
+    "name": "cube_compose_held_kernel_acc_f32_n_8_9ecf3c7d",
+    "class": "cubecl",
+    "calls": 1,
+    "us": 81.407
+   }
+  ]
+ },
+ "peak_memory_gib": 5.399620532989502,
+ "clocks_after": [
+  "NVIDIA GeForce RTX 3090, 1710 MHz, 9751 MHz, P0, 37.10, 110.76 W",
+  "NVIDIA GeForce RTX 3080, 1875 MHz, 9251 MHz, P2, 67.00, 243.23 W"
+ ],
+ "dynamo": {
+  "unique_graphs": 11,
+  "graph_breaks": {},
+  "inductor_counters": {}
+ },
+ "coverage": {
+  "regions": 12,
+  "by_status": {
+   "cubecl": 4,
+   "inner_graph_fallback": 7,
+   "restarted": 1
+  },
+  "rejection_reasons": {
+   "CubeCL unsupported before fusion: indirect reduction/lazy subblock scheduling unsupported": 3,
+   "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, 2*s0 - 2*(((s0 + 1)//2))) (Max)": 1,
+   "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s27 - (((s27 + 1)//2))) (Max)": 1,
+   "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s15 - (((s15 + 1)//2))) (Max)": 1,
+   "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)": 1
+  },
+  "regions_detail": [
+   {
+    "index": 0,
+    "inputs": {
+     "SymInt::": 2,
+     "Tensor:cuda:1:torch.bfloat16": 1,
+     "Tensor:cpu:torch.float64": 1,
+     "Tensor:cuda:1:torch.float32": 1
+    },
+    "ops": {
+     "to": 3,
+     "square": 1,
+     "mean": 1,
+     "item": 1,
+     "<built-in function add>": 1,
+     "<built-in method rsqrt of type object at 0x74721609f740>": 1,
+     "<built-in function mul>": 2
+    },
+    "status": "cubecl"
+   },
+   {
+    "index": 1,
+    "inputs": {
+     "SymInt::": 3,
+     "Tensor:cuda:1:torch.bfloat16": 1,
+     "Tensor:cpu:torch.float64": 1,
+     "Tensor:cuda:1:torch.float32": 3,
+     "Tensor:cuda:1:torch.int32": 1
+    },
+    "ops": {
+     "to": 5,
+     "square": 1,
+     "mean": 1,
+     "item": 1,
+     "<built-in function add>": 3,
+     "<built-in method rsqrt of type object at 0x74721609f740>": 1,
+     "<built-in function mul>": 3,
+     "index_select": 2
+    },
+    "status": "inner_graph_fallback",
+    "reasons": {
+     "CubeCL unsupported before fusion: indirect reduction/lazy subblock scheduling unsupported": 1
+    }
+   },
+   {
+    "index": 2,
+    "inputs": {
+     "SymInt::": 3,
+     "Tensor:cuda:1:torch.bfloat16": 2,
+     "Tensor:cuda:1:torch.float32": 1,
+     "Tensor:cuda:1:torch.int32": 1
+    },
+    "ops": {
+     "to": 4,
+     "index_select": 1,
+     "<built-in function mul>": 1,
+     "<built-in function add>": 1
+    },
+    "status": "restarted"
+   },
+   {
+    "index": 3,
+    "inputs": {
+     "SymInt::": 3,
+     "Tensor:cuda:1:torch.bfloat16": 2,
+     "Tensor:cuda:1:torch.float32": 1,
+     "Tensor:cuda:1:torch.int32": 1
+    },
+    "ops": {
+     "to": 4,
+     "index_select": 1,
+     "<built-in function mul>": 1,
+     "<built-in function add>": 1
+    },
+    "status": "cubecl"
+   },
+   {
+    "index": 4,
+    "inputs": {
+     "SymInt::": 5,
+     "Tensor:cuda:1:torch.bfloat16": 2,
+     "Tensor:cuda:1:torch.float32": 4,
+     "Tensor:cpu:torch.float64": 1
+    },
+    "ops": {
+     "to": 8,
+     "unsqueeze": 5,
+     "<built-in function mul>": 13,
+     "flatten": 1,
+     "sin": 1,
+     "cos": 1,
+     "square": 2,
+     "mean": 2,
+     "item": 1,
+     "<built-in function add>": 4,
+     "<built-in method rsqrt of type object at 0x74721609f740>": 2,
+     "chunk": 2,
+     "<built-in function getitem>": 4,
+     "<built-in function sub>": 2,
+     "<built-in method cat of type object at 0x74721609f740>": 2
+    },
+    "status": "inner_graph_fallback",
+    "reasons": {
+     "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, 2*s0 - 2*(((s0 + 1)//2))) (Max)": 1
+    }
+   },
+   {
+    "index": 5,
+    "inputs": {
+     "SymInt::": 2,
+     "Tensor:cuda:1:torch.bfloat16": 1
+    },
+    "ops": {
+     "to": 2,
+     "chunk": 1,
+     "<built-in function getitem>": 2,
+     "<built-in function truediv>": 2,
+     "<built-in method tanh of type object at 0x74721609f740>": 2,
+     "<built-in function mul>": 4,
+     "<built-in method sigmoid of type object at 0x74721609f740>": 1
+    },
+    "status": "inner_graph_fallback",
+    "reasons": {
+     "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s27 - (((s27 + 1)//2))) (Max)": 2
+    }
+   },
+   {
+    "index": 6,
+    "inputs": {
+     "SymInt::": 3,
+     "Tensor:cuda:1:torch.bfloat16": 2,
+     "Tensor:cuda:1:torch.float32": 1,
+     "Tensor:cuda:1:torch.int32": 1
+    },
+    "ops": {
+     "to": 3,
+     "<built-in function sub>": 1,
+     "square": 1,
+     "mean": 1,
+     "index_select": 1,
+     "<built-in function mul>": 1,
+     "sum": 1
+    },
+    "status": "inner_graph_fallback",
+    "reasons": {
+     "CubeCL unsupported before fusion: indirect reduction/lazy subblock scheduling unsupported": 1
+    }
+   },
+   {
+    "index": 7,
+    "inputs": {
+     "SymInt::": 3,
+     "Tensor:cuda:1:torch.bfloat16": 2
+    },
+    "ops": {
+     "to": 3,
+     "<built-in function linear>": 1,
+     "chunk": 1,
+     "<built-in function getitem>": 2,
+     "<built-in function truediv>": 2,
+     "<built-in method tanh of type object at 0x74721609f740>": 2,
+     "<built-in function mul>": 4,
+     "<built-in method sigmoid of type object at 0x74721609f740>": 1
+    },
+    "status": "inner_graph_fallback",
+    "reasons": {
+     "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s15 - (((s15 + 1)//2))) (Max)": 2
+    }
+   },
+   {
+    "index": 8,
+    "inputs": {
+     "SymInt::": 3,
+     "Tensor:cuda:1:torch.bfloat16": 3,
+     "Tensor:cuda:1:torch.float32": 1,
+     "Tensor:cuda:1:torch.int32": 1
+    },
+    "ops": {
+     "to": 5,
+     "<built-in function linear>": 1,
+     "index_select": 1,
+     "<built-in function mul>": 1,
+     "<built-in function add>": 1
+    },
+    "status": "cubecl"
+   },
+   {
+    "index": 9,
+    "inputs": {
+     "SymInt::": 6,
+     "Tensor:cuda:1:torch.bfloat16": 3,
+     "Tensor:cuda:1:torch.float32": 4,
+     "Tensor:cpu:torch.float64": 1
+    },
+    "ops": {
+     "to": 10,
+     "<built-in function linear>": 2,
+     "unflatten": 2,
+     "unsqueeze": 5,
+     "<built-in function mul>": 13,
+     "flatten": 1,
+     "sin": 1,
+     "cos": 1,
+     "square": 2,
+     "mean": 2,
+     "item": 1,
+     "<built-in function add>": 4,
+     "<built-in method rsqrt of type object at 0x74721609f740>": 2,
+     "chunk": 2,
+     "<built-in function getitem>": 4,
+     "<built-in function sub>": 2,
+     "<built-in method cat of type object at 0x74721609f740>": 2
+    },
+    "status": "inner_graph_fallback",
+    "reasons": {
+     "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)": 2
+    }
+   },
+   {
+    "index": 10,
+    "inputs": {
+     "SymInt::": 3,
+     "Tensor:cuda:1:torch.bfloat16": 2,
+     "Tensor:cuda:1:torch.int32": 1
+    },
+    "ops": {
+     "to": 4,
+     "size": 1,
+     "<built-in function getitem>": 9,
+     "<built-in method arange of type object at 0x74721609f740>": 1,
+     "<built-in method searchsorted of type object at 0x74721609f740>": 1,
+     "index_select": 1,
+     "<built-in function sub>": 8,
+     "<built-in function mul>": 4,
+     "<built-in function pad>": 3,
+     "<built-in function ge>": 3,
+     "unsqueeze": 3,
+     "<built-in method where of type object at 0x74721609f740>": 3,
+     "<built-in function add>": 3,
+     "<function silu at 0x252fe133e40>": 1
+    },
+    "status": "inner_graph_fallback",
+    "reasons": {
+     "CubeCL unsupported before fusion: indirect reduction/lazy subblock scheduling unsupported": 1
+    }
+   },
+   {
+    "index": 11,
+    "inputs": {
+     "SymInt::": 2,
+     "Tensor:cuda:1:torch.bfloat16": 2,
+     "Tensor:cpu:torch.float64": 1,
+     "Tensor:cuda:1:torch.float32": 1
+    },
+    "ops": {
+     "to": 4,
+     "square": 1,
+     "mean": 1,
+     "item": 1,
+     "<built-in function add>": 1,
+     "<built-in method rsqrt of type object at 0x74721609f740>": 1,
+     "<built-in function mul>": 3,
+     "<function silu at 0x252fe133e40>": 1
+    },
+    "status": "cubecl"
+   }
+  ]
+ },
+ "fallback_provenance": {
+  "by_category": {
+   "inner_graph_fallback": {
+    "events": 10,
+    "count": 10
+   },
+   "inductor_extern": {
+    "events": 3,
+    "count": 3
+   }
+  },
+  "by_reason": {
+   "CubeCL unsupported before fusion: indirect reduction/lazy subblock scheduling unsupported": 3,
+   "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s27 - (((s27 + 1)//2))) (Max)": 2,
+   "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s15 - (((s15 + 1)//2))) (Max)": 2,
+   "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)": 2,
+   "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, 2*s0 - 2*(((s0 + 1)//2))) (Max)": 1
+  },
+  "execution": {
+   "inner_graph_fallback": {
+    "calls": 100,
+    "host_ms": 670.5814388988074
+   }
+  },
+  "events": [
+   {
+    "category": "inner_graph_fallback",
+    "phase": "bwd",
+    "reason": "CubeCL unsupported before fusion: indirect reduction/lazy subblock scheduling unsupported",
+    "target": "bwd_gm.forward",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inner_graph_fallback",
+    "phase": "bwd",
+    "reason": "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, 2*s0 - 2*(((s0 + 1)//2))) (Max)",
+    "target": "bwd_gm.forward",
+    "count": 1,
+    "region_index": 4
+   },
+   {
+    "category": "inner_graph_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s27 - (((s27 + 1)//2))) (Max)",
+    "target": "fwd_gm.forward",
+    "count": 1,
+    "region_index": 5
+   },
+   {
+    "category": "inner_graph_fallback",
+    "phase": "bwd",
+    "reason": "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s27 - (((s27 + 1)//2))) (Max)",
+    "target": "bwd_gm.forward",
+    "count": 1,
+    "region_index": 5
+   },
+   {
+    "category": "inner_graph_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: indirect reduction/lazy subblock scheduling unsupported",
+    "target": "fwd_gm.forward",
+    "count": 1,
+    "region_index": 6
+   },
+   {
+    "category": "inner_graph_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s15 - (((s15 + 1)//2))) (Max)",
+    "target": "fwd_gm.forward",
+    "count": 1,
+    "region_index": 7
+   },
+   {
+    "category": "inner_graph_fallback",
+    "phase": "bwd",
+    "reason": "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s15 - (((s15 + 1)//2))) (Max)",
+    "target": "bwd_gm.forward",
+    "count": 1,
+    "region_index": 7
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "fwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 8
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "bwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 8
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "bwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 8
+   },
+   {
+    "category": "inner_graph_fallback",
+    "phase": "fwd",
+    "reason": "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+    "target": "fwd_gm.forward",
+    "count": 1,
+    "region_index": 9
+   },
+   {
+    "category": "inner_graph_fallback",
+    "phase": "bwd",
+    "reason": "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)",
+    "target": "bwd_gm.forward",
+    "count": 1,
+    "region_index": 9
+   },
+   {
+    "category": "inner_graph_fallback",
+    "phase": "inference",
+    "reason": "CubeCL unsupported before fusion: indirect reduction/lazy subblock scheduling unsupported",
+    "target": "inference_gm.forward",
+    "count": 1,
+    "region_index": 10
+   }
+  ],
+  "recovery_attempts": []
+ }
+}

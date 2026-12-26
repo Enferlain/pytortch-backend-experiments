@@ -1,0 +1,147 @@
+{
+  "captured_at": "2026-12-25",
+  "device": "NVIDIA GeForce RTX 3080 (cuda:1)",
+  "note": "Recovered verbatim from Checkpoint 1 scoreboard summary outputs (task-656.log and task-688.log); temporary /tmp/scoreboard-* raw work directories were removed after summary capture per disk-space policy. Machine-readable JSONs for optimizer, minimax_h3, and kohaku_moss_ops are preserved in cp1-fallback-smoke-2026-12-25/.",
+  "workloads": {
+    "sdxl": {
+      "command": ".venv/bin/python scoreboard/run_all.py --workloads sdxl --paths cubecl --on-reject fallback --out-dir /tmp/scoreboard-sdxl-fallback --passthrough --device cuda:1 --warmup 1 --steps 2",
+      "commit_context": "Checkpoint 1 + F01-F04 (cb6ffbb2c) + 8q7 (d28583365) + 4z8.22 divisor alignment (29667c211)",
+      "status": "ok",
+      "gil_at_end": "off",
+      "dynamo_regions": 18,
+      "graph_breaks": 0,
+      "cubecl_regions": {
+        "cubecl": 2,
+        "inner_graph_fallback": 16,
+        "restarted": 3
+      },
+      "provenance": {
+        "inductor_extern": 608,
+        "cpu_execution": 0,
+        "node_fallback": 0,
+        "inner_graph_fallback": 19,
+        "region_fallback": 0,
+        "recovery_attempts": 0,
+        "fallback_gpu_ms": 128.9,
+        "fallback_host_ms_per_step": 176.22
+      },
+      "timing": {
+        "step_gpu_elapsed_ms_median": 724.0,
+        "kernel_sum_ms": 659.1,
+        "first_step_s": 365.9,
+        "peak_gib": 15.2
+      },
+      "accuracy": {
+        "output_rel_err": 0.00847,
+        "grad_norm_rel_err_max": 0.0121
+      },
+      "kernel_classes": {
+        "vendor_library": { "calls": 2387, "gpu_ms": 311.2, "share_pct": 47 },
+        "cubecl": { "calls": 1898, "gpu_ms": 146.4, "share_pct": 22 },
+        "fallback": { "calls": 2512, "gpu_ms": 128.9, "share_pct": 20 },
+        "attention": { "calls": 560, "gpu_ms": 71.2, "share_pct": 11 },
+        "aten_other": { "calls": 84, "gpu_ms": 1.4, "share_pct": 0 }
+      },
+      "rejection_reasons": [
+        {
+          "family": "index",
+          "beads": ["4z8.7"],
+          "reason": "CubeCL unsupported before fusion: one logical reduction dimension required",
+          "regions": 16,
+          "found": 16
+        },
+        {
+          "family": "index",
+          "beads": ["4z8.22"],
+          "reason": "index divisor must be provably positive: (xindex//((((sN - 1)//2))*(((sN - 1)//2)) + (((sN - 1)//2)) + (((sN - 1)//2)) + 1))",
+          "regions": 2,
+          "found": 2
+        },
+        {
+          "family": "index",
+          "beads": ["4z8.18"],
+          "reason": "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, ((sN**2)//sN)) (Max)",
+          "regions": 1,
+          "found": 1
+        }
+      ]
+    },
+    "anima": {
+      "command": ".venv/bin/python scoreboard/run_all.py --workloads anima,cosyvoice3 --paths cubecl --on-reject fallback --out-dir /tmp/scoreboard-cp1-evidence --passthrough --device cuda:1 --warmup 1 --steps 2",
+      "commit_context": "Checkpoint 1 + F01-F04 (cb6ffbb2c) + 8q7 (d28583365) + 4z8.22 divisor alignment (29667c211)",
+      "status": "ok",
+      "gil_at_end": "off",
+      "dynamo_regions": 1,
+      "graph_breaks": 0,
+      "cubecl_regions": {
+        "inner_graph_fallback": 1,
+        "restarted": 1
+      },
+      "provenance": {
+        "inductor_extern": 0,
+        "cpu_execution": 0,
+        "node_fallback": 0,
+        "inner_graph_fallback": 2,
+        "region_fallback": 0,
+        "recovery_attempts": 0,
+        "fallback_gpu_ms": 919.9,
+        "fallback_host_ms_per_step": 848.05
+      },
+      "timing": {
+        "step_gpu_elapsed_ms_median": 1027.5,
+        "kernel_sum_ms": 931.8,
+        "first_step_s": 14.1,
+        "peak_gib": 17.2
+      },
+      "accuracy": {
+        "output_rel_err": 0.0119,
+        "grad_norm_rel_err_max": 0.00248
+      },
+      "kernel_classes": {
+        "fallback": { "calls": 10860, "gpu_ms": 919.9, "share_pct": 99 },
+        "aten_other": { "calls": 1253, "gpu_ms": 6.0, "share_pct": 1 },
+        "vendor_library": { "calls": 139, "gpu_ms": 4.7, "share_pct": 0 },
+        "attention": { "calls": 27, "gpu_ms": 1.2, "share_pct": 0 }
+      },
+      "rejection_reasons": [
+        {
+          "family": "index",
+          "beads": ["4z8.22"],
+          "reason": "CubeCL unsupported before fusion: index modulus must be provably positive: ModularIndexing(p0*(((sN*(((sN**2)//sN)) + 17)//18)) + p2, 1, ((sN**2)//sN))",
+          "regions": 1,
+          "found": 1
+        },
+        {
+          "family": "index",
+          "beads": ["4z8.18"],
+          "reason": "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, ((sN**2)//sN)) (Max)",
+          "regions": 1,
+          "found": 1
+        }
+      ]
+    },
+    "cosyvoice3": {
+      "command": ".venv/bin/python scoreboard/run_all.py --workloads anima,cosyvoice3 --paths cubecl --on-reject fallback --out-dir /tmp/scoreboard-cp1-evidence --passthrough --device cuda:1 --warmup 1 --steps 2",
+      "commit_context": "Checkpoint 1 + F01-F04 (cb6ffbb2c) + 8q7 (d28583365) + 4z8.22 divisor alignment (29667c211)",
+      "status": "failed",
+      "gil_at_end": "off",
+      "dynamo_regions": 9,
+      "graph_breaks": 3,
+      "cubecl_regions": {
+        "cubecl": 2,
+        "region_fallback": 3,
+        "inner_graph_fallback": 4,
+        "rejected": 5
+      },
+      "provenance": {
+        "inductor_extern": 134,
+        "cpu_execution": 0,
+        "node_fallback": 0,
+        "inner_graph_fallback": 5,
+        "region_fallback": 3,
+        "recovery_attempts": 1
+      },
+      "failure": "InductorError: NotImplementedError: NoneLayout (propagated per Gate A; not masked by fallback)"
+    }
+  }
+}

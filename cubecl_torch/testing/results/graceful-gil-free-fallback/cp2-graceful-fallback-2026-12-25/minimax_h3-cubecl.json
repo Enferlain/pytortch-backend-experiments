@@ -1,0 +1,610 @@
+{
+ "path": "cubecl",
+ "workload": "minimax_h3",
+ "on_reject": "fallback",
+ "status": "ok",
+ "environment": {
+  "python": "3.14.5 free-threading build (main, Jun  2 2026, 22:25:39) [Clang 22.1.3 ]",
+  "platform": "Linux-6.18.40.1-microsoft-standard-WSL2-x86_64-with-glibc2.44",
+  "gil": {
+   "start": false,
+   "after_backend_import": false,
+   "after_build": false,
+   "after_first_step": false,
+   "end": false
+  },
+  "torch": "2.14.1+cu130",
+  "device": "NVIDIA GeForce RTX 3080",
+  "cubecl_backend": "cubecl_torch.inductor (native release build)",
+  "revisions": {
+   "experiments": "29667c211af53a90d2caa48deb921b4a58350f4c",
+   "minimax_h3_source": "f8a1b03794a49239a3539015075f5123d6c07d66"
+  }
+ },
+ "config_deviations": [
+  "graceful fallback run: fallback executions are reported separately from CubeCL coverage"
+ ],
+ "compile_requested": {
+  "fullgraph": false,
+  "dynamic": null,
+  "mode": "default"
+ },
+ "settings": {
+  "microbatch": 1,
+  "config": "MiniMax-H3 R1 (hidden 5376, 56 heads; packed video+audio+text rows)",
+  "task": "t2va",
+  "video": "22 frames at 480x832 (latent 7x30x52)",
+  "audio_latent_frames": 37,
+  "packed_rows": 3060,
+  "text_tokens": 256,
+  "attention": "attn_mode=torch, i.e. SDPA",
+  "regions": [
+   "DiTBlock"
+  ],
+  "blocks": "2 of 50 (reduced depth: same block config, so the same regions)",
+  "weights": "random init, bf16, under bf16 autocast",
+  "gradient_checkpointing": false,
+  "trainable": "all DiT parameters (a superset of the LoRA trainers' gradients)"
+ },
+ "clocks_before": [
+  "NVIDIA GeForce RTX 3090, 210 MHz, 405 MHz, P8, 35.10, 32.92 W",
+  "NVIDIA GeForce RTX 3080, 1725 MHz, 9251 MHz, P2, 68.70, 85.09 W"
+ ],
+ "compile_applied": {
+  "backend": "<function cubecl_backend at 0x524b3f9a5c0>",
+  "fullgraph": false,
+  "dynamic": null
+ },
+ "first_step_s": 48.21575400100846,
+ "correctness": {
+  "output_rel_l2_max": 0.0007485796813853085,
+  "output_rel_l2": {
+   "output": 0.0007485796813853085,
+   "loss": 1.4428999293158995e-06
+  },
+  "grad_norm_rel_max": 0.001180269056931138,
+  "grad_norm_rel_median": 3.106000804109499e-05,
+  "nonfinite_grads": 0
+ },
+ "steady_gpu_ms": {
+  "median": 450.5535583496094,
+  "min": 448.50567626953125,
+  "max": 450.6694641113281,
+  "p10": 448.50567626953125,
+  "p90": 450.6694641113281,
+  "n": 3
+ },
+ "steady_wall_ms": {
+  "median": 450.7851230009692,
+  "min": 448.7722379999468,
+  "max": 450.9967699996196,
+  "p10": 448.7722379999468,
+  "p90": 450.9967699996196,
+  "n": 3
+ },
+ "fallback_steady_per_step": {
+  "region_fallback": {
+   "calls": 4.0,
+   "host_ms": 5.459755663954032
+  }
+ },
+ "gpu_kernels": {
+  "total_us": 433077.002,
+  "kernels": 1664,
+  "by_class": {
+   "aten_other": {
+    "calls": 446,
+    "us": 19671.92099999999
+   },
+   "vendor_library": {
+    "calls": 1079,
+    "us": 303890.6690000001
+   },
+   "attention": {
+    "calls": 16,
+    "us": 36682.15600000001
+   },
+   "fallback": {
+    "calls": 84,
+    "us": 65916.687
+   },
+   "cubecl": {
+    "calls": 39,
+    "us": 6915.5689999999995
+   }
+  },
+  "cuda_graph_launches": 0,
+  "attention_kernels": [
+   "void pytorch_flash::flash_bwd_convert_dq_kernel<Flash_bwd_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 64, 64, 8, cutlass::bfloat16_t> > >(pytorch_",
+   "void pytorch_flash::flash_bwd_dot_do_o_kernel<true, Flash_bwd_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 64, 64, 8, cutlass::bfloat16_t> > >(pyto",
+   "void pytorch_flash::flash_bwd_dq_dk_dv_loop_seqk_parallel_kernel<Flash_bwd_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 64, 64, 8, cutlass::bfloat1",
+   "void pytorch_flash::flash_fwd_kernel<Flash_fwd_kernel_traits<128, 128, 32, 4, false, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 128, 32, 4, cutlass::bfloat16_t> >, false, false, false, false"
+  ],
+  "top_kernels": [
+   {
+    "name": "void cutlass::Kernel2<cutlass_80_tensorop_bf16_s16816gemm_relu_bf16_256x128_32x3_tn_align8>(cutlass_80_tensorop_bf16_s16816gemm_relu_bf16_256x128_32x3_tn_align8::Params)",
+    "class": "vendor_library",
+    "calls": 9,
+    "us": 79599.603
+   },
+   {
+    "name": "void cutlass::Kernel2<cutlass_80_tensorop_bf16_s16816gemm_relu_bf16_256x128_32x3_nn_align8>(cutlass_80_tensorop_bf16_s16816gemm_relu_bf16_256x128_32x3_nn_align8::Params)",
+    "class": "vendor_library",
+    "calls": 8,
+    "us": 73255.286
+   },
+   {
+    "name": "ampere_bf16_s1688gemm_bf16_256x128_ldg8_f2f_nt",
+    "class": "vendor_library",
+    "calls": 4,
+    "us": 55744.672999999995
+   },
+   {
+    "name": "std::enable_if<!(false), void>::type internal::gemvx::kernel<int, int, __nv_bfloat16, __nv_bfloat16, __nv_bfloat16, float, false, true, true, false, 5, false, cublasGemvParamsEx<int, cublasGemvTensorS",
+    "class": "vendor_library",
+    "calls": 504,
+    "us": 47982.32100000006
+   },
+   {
+    "name": "std::enable_if<!(false), void>::type internal::gemvx::kernel<int, int, __nv_bfloat16, __nv_bfloat16, __nv_bfloat16, float, false, true, false, false, 5, false, cublasGemvParamsEx<int, cublasGemvTensor",
+    "class": "vendor_library",
+    "calls": 504,
+    "us": 46301.41599999996
+   },
+   {
+    "name": "void pytorch_flash::flash_bwd_dq_dk_dv_loop_seqk_parallel_kernel<Flash_bwd_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 64, 64, 8, cutlass::bfloat1",
+    "class": "attention",
+    "calls": 2,
+    "us": 25728.027000000002
+   },
+   {
+    "name": "ampere_bf16_s16816gemm_bf16_256x128_ldg8_f2f_stages_32x3_nt",
+    "class": "vendor_library",
+    "calls": 4,
+    "us": 24915.387
+   },
+   {
+    "name": "ampere_bf16_s16816gemm_bf16_256x128_ldg8_f2f_stages_32x3_nn",
+    "class": "vendor_library",
+    "calls": 6,
+    "us": 13676.094000000001
+   },
+   {
+    "name": "void pytorch_flash::flash_fwd_kernel<Flash_fwd_kernel_traits<128, 128, 32, 4, false, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 128, 32, 4, cutlass::bfloat16_t> >, false, false, false, false",
+    "class": "attention",
+    "calls": 2,
+    "us": 9585.083999999999
+   },
+   {
+    "name": "ampere_bf16_s16816gemm_bf16_256x128_ldg8_f2f_stages_32x3_tn",
+    "class": "vendor_library",
+    "calls": 8,
+    "us": 7540.812
+   },
+   {
+    "name": "ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_nt",
+    "class": "vendor_library",
+    "calls": 10,
+    "us": 7502.954000000001
+   },
+   {
+    "name": "void at::native::(anonymous namespace)::layer_norm_grad_input_kernel_vectorized<float, float, true>(float const*, float const*, float const*, float const*, float const*, float*, int)",
+    "class": "aten_other",
+    "calls": 15,
+    "us": 2634.0529999999994
+   },
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::BinaryFunctor<c10::BFloat16, c10::BFloat16, c10::BFloat16, at::native::binary_internal::MulFunctor<float> > >",
+    "class": "aten_other",
+    "calls": 32,
+    "us": 2525.8630000000003
+   },
+   {
+    "name": "void cutlass::Kernel2<cutlass_75_tensorop_bf16_s1688gemm_bf16_64x64_nn_align1>(cutlass_75_tensorop_bf16_s1688gemm_bf16_64x64_nn_align1::Params)",
+    "class": "vendor_library",
+    "calls": 4,
+    "us": 1959.3080000000002
+   },
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl<at::native::BinaryFunctor<float, float, float, at::native::binary_internal::MulFunctor<float> > >(at::TensorIteratorBase&, at::n",
+    "class": "fallback",
+    "calls": 28,
+    "us": 1951.565
+   },
+   {
+    "name": "void cutlass::Kernel2<cutlass_80_tensorop_bf16_s16816gemm_relu_bf16_128x256_32x3_nn_align8>(cutlass_80_tensorop_bf16_s16816gemm_relu_bf16_128x256_32x3_nn_align8::Params)",
+    "class": "vendor_library",
+    "calls": 2,
+    "us": 1614.2730000000001
+   },
+   {
+    "name": "void at::native::(anonymous namespace)::vectorized_layer_norm_kernel<float, float, true>(int, float, float const*, float const*, float const*, float*, float*, float*)",
+    "class": "aten_other",
+    "calls": 15,
+    "us": 1612.7350000000001
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::bfloat16_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda(float)#1}, std::array<char*, 2ul>, false>(int, at::native::bfloat16_copy_kerne",
+    "class": "aten_other",
+    "calls": 94,
+    "us": 1588.3839999999998
+   },
+   {
+    "name": "cubecl5_f2328df1fde124a0",
+    "class": "cubecl",
+    "calls": 4,
+    "us": 1586.078
+   },
+   {
+    "name": "ampere_bf16_s16816gemm_bf16_128x64_ldg8_f2f_stages_64x3_nn",
+    "class": "vendor_library",
+    "calls": 2,
+    "us": 1538.557
+   },
+   {
+    "name": "ampere_bf16_s16816gemm_bf16_64x64_ldg8_relu_f2f_stages_64x6_tn",
+    "class": "fallback",
+    "calls": 2,
+    "us": 1499.996
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<float>, std::array<char*, 3ul>, false>(int, at::native::CUDAFunctor_add<float>, std::array<char*, 3ul>)",
+    "class": "aten_other",
+    "calls": 5,
+    "us": 1419.992
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::BinaryFunctor<float, float, float, at::native::binary_internal::MulFunctor<float> >, std::array<char*, 3ul>, false>(int, at::native::Binar",
+    "class": "aten_other",
+    "calls": 14,
+    "us": 1402.9660000000001
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::BinaryFunctor<c10::BFloat16, c10::BFloat16, c10::BFloat16, at::native::binary_internal::MulFunctor<float> >, std::array<char*, 3ul>, false",
+    "class": "aten_other",
+    "calls": 16,
+    "us": 1401.08
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul>, false>(int, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul>)",
+    "class": "aten_other",
+    "calls": 45,
+    "us": 1267.668
+   },
+   {
+    "name": "void at::native::(anonymous namespace)::CatArrayBatchedCopy_vectorized<at::native::(anonymous namespace)::OpaqueType<2u>, unsigned int, 3, 128, 1, 16, 8>(char*, at::native::(anonymous namespace)::CatA",
+    "class": "aten_other",
+    "calls": 6,
+    "us": 1182.2230000000002
+   },
+   {
+    "name": "void at::native::reduce_kernel<128, 4, at::native::ReduceOp<float, at::native::func_wrapper_t<float, at::native::sum_functor<float, float, float>::operator()(at::TensorIterator&)::{lambda(float, float",
+    "class": "aten_other",
+    "calls": 28,
+    "us": 1116.6820000000002
+   },
+   {
+    "name": "cubecl5_9e45029d9a827b36",
+    "class": "cubecl",
+    "calls": 4,
+    "us": 1019.72
+   },
+   {
+    "name": "void at::native::unrolled_elementwise_kernel<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::operator()() const::{lambda()#7}::operator()() const::{lambda(float)#1}, std::a",
+    "class": "aten_other",
+    "calls": 49,
+    "us": 1006.7950000000001
+   },
+   {
+    "name": "void at::native::unrolled_elementwise_kernel<at::native::CUDAFunctor_add<float>, std::array<char*, 3ul>, 4, TrivialOffsetCalculator<2, unsigned int>, TrivialOffsetCalculator<1, unsigned int>, at::nati",
+    "class": "fallback",
+    "calls": 12,
+    "us": 965.8950000000001
+   },
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl<at::native::CUDAFunctor_add<float> >(at::TensorIteratorBase&, at::native::CUDAFunctor_add<float> const&)::{lambda(int)#1}>(int, ",
+    "class": "fallback",
+    "calls": 14,
+    "us": 965.892
+   },
+   {
+    "name": "void at::native::(anonymous namespace)::GammaBetaBackwardCUDAKernelTemplate<float, float, 32u, 32u, 256u, false, false, true>(long, long, float const*, float const*, float const*, float const*, float*",
+    "class": "aten_other",
+    "calls": 5,
+    "us": 935.429
+   },
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::(anonymous namespace)::silu_backward_kernel(at::TensorIteratorBase&)::{lambda()#1}::operator()() const::{lamb",
+    "class": "aten_other",
+    "calls": 4,
+    "us": 841.3770000000001
+   },
+   {
+    "name": "cubecl5_5f2e6db704e873ab",
+    "class": "cubecl",
+    "calls": 4,
+    "us": 787.0400000000001
+   },
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::(anonymous namespace)::silu_kernel(at::TensorIteratorBase&)::{lambda()#1}::operator()() const::{lambda()#6}::",
+    "class": "aten_other",
+    "calls": 4,
+    "us": 626.616
+   },
+   {
+    "name": "cubecl5_4584e19c1301833c",
+    "class": "cubecl",
+    "calls": 4,
+    "us": 603.224
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul>)",
+    "class": "aten_other",
+    "calls": 52,
+    "us": 593.463
+   },
+   {
+    "name": "cubecl5_354da78a0d21755e",
+    "class": "cubecl",
+    "calls": 4,
+    "us": 572.4390000000001
+   },
+   {
+    "name": "void pytorch_flash::flash_bwd_dot_do_o_kernel<true, Flash_bwd_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 64, 64, 8, cutlass::bfloat16_t> > >(pyto",
+    "class": "attention",
+    "calls": 4,
+    "us": 567.094
+   },
+   {
+    "name": "cubecl5_51bf7dfd7f47ce62",
+    "class": "cubecl",
+    "calls": 4,
+    "us": 447.60200000000003
+   }
+  ]
+ },
+ "peak_memory_gib": 10.055783748626709,
+ "clocks_after": [
+  "NVIDIA GeForce RTX 3090, 210 MHz, 405 MHz, P8, 35.00, 32.96 W",
+  "NVIDIA GeForce RTX 3080, 1860 MHz, 9251 MHz, P2, 75.10, 234.89 W"
+ ],
+ "dynamo": {
+  "unique_graphs": 4,
+  "graph_breaks": {
+   "torch.* op returned non-Tensor\n  Explanation: torch.* ops that return a non-Tensor cannot be traced into the Dynamo FX graph output\n\n\n  Developer debug context: example_value type: int; op: call_method; target: storage_offset\n\n For more details about this graph break, please visit: https://meta-pyto": 3
+  },
+  "inductor_counters": {}
+ },
+ "coverage": {
+  "regions": 4,
+  "by_status": {
+   "region_fallback": 2,
+   "cubecl": 2
+  },
+  "rejection_reasons": {
+   "unsupported user-visible mutation/alias pattern; functional atomic destinations only": 2
+  },
+  "regions_detail": [
+   {
+    "index": 0,
+    "inputs": {
+     "Tensor:cuda:1:torch.bfloat16": 1,
+     "Parameter:cuda:1:torch.bfloat16": 3,
+     "Tensor:cuda:1:torch.float32": 1
+    },
+    "ops": {
+     "<function silu at 0x524aa033e40>": 1,
+     "<built-in function linear>": 1,
+     "reshape": 1,
+     "chunk": 1,
+     "<built-in function getitem>": 15,
+     "<built-in method rms_norm of type object at 0x7a590f89f740>": 1,
+     "<built-in function add>": 3,
+     "mul_": 3,
+     "add_": 3
+    },
+    "status": "region_fallback",
+    "reasons": {
+     "unsupported user-visible mutation/alias pattern; functional atomic destinations only": 1
+    }
+   },
+   {
+    "index": 1,
+    "inputs": {
+     "Tensor:cuda:1:torch.float32": 1,
+     "Parameter:cuda:1:torch.bfloat16": 3
+    },
+    "ops": {
+     "<built-in function linear>": 1,
+     "split": 1,
+     "<built-in function getitem>": 3,
+     "reshape": 3,
+     "<built-in method rms_norm of type object at 0x7a590f89f740>": 2
+    },
+    "status": "cubecl"
+   },
+   {
+    "index": 2,
+    "inputs": {
+     "Tensor:cuda:1:torch.float32": 3,
+     "Tensor:cuda:1:torch.bfloat16": 1,
+     "Parameter:cuda:1:torch.bfloat16": 1
+    },
+    "ops": {
+     "<built-in function getitem>": 10,
+     "<built-in method stack of type object at 0x7a590f89f740>": 2,
+     "unsqueeze": 2,
+     "<built-in method matmul of type object at 0x7a590f89f740>": 2,
+     "squeeze": 2,
+     "<built-in method cat of type object at 0x7a590f89f740>": 4,
+     "to": 2,
+     "transpose": 4,
+     "<built-in function scaled_dot_product_attention>": 1,
+     "reshape": 1,
+     "<built-in function linear>": 1
+    },
+    "status": "cubecl"
+   },
+   {
+    "index": 3,
+    "inputs": {
+     "Tensor:cuda:1:torch.float32": 1,
+     "Tensor:cuda:1:torch.bfloat16": 5,
+     "Parameter:cuda:1:torch.bfloat16": 3
+    },
+    "ops": {
+     "clone": 2,
+     "<built-in function getitem>": 29,
+     "<built-in function mul>": 7,
+     "add_": 9,
+     "<built-in method rms_norm of type object at 0x7a590f89f740>": 1,
+     "<built-in function add>": 3,
+     "mul_": 3,
+     "<built-in function linear>": 2,
+     "chunk": 1,
+     "<function silu at 0x524aa033e40>": 1
+    },
+    "status": "region_fallback",
+    "reasons": {
+     "unsupported user-visible mutation/alias pattern; functional atomic destinations only": 1
+    }
+   }
+  ]
+ },
+ "fallback_provenance": {
+  "by_category": {
+   "region_fallback": {
+    "events": 2,
+    "count": 2
+   },
+   "inductor_extern": {
+    "events": 12,
+    "count": 12
+   }
+  },
+  "by_reason": {
+   "unsupported user-visible mutation/alias pattern; functional atomic destinations only": 2
+  },
+  "execution": {
+   "region_fallback": {
+    "calls": 24,
+    "host_ms": 34.63226200256031
+   }
+  },
+  "events": [
+   {
+    "category": "region_fallback",
+    "phase": "region",
+    "reason": "unsupported user-visible mutation/alias pattern; functional atomic destinations only",
+    "target": "gm.forward",
+    "count": 1,
+    "region_index": 0
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "fwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "bwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "bwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "fwd",
+    "reason": "inductor_extern",
+    "target": "aten.bmm.out",
+    "count": 1,
+    "region_index": 2
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "fwd",
+    "reason": "inductor_extern",
+    "target": "aten.bmm.out",
+    "count": 1,
+    "region_index": 2
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "fwd",
+    "reason": "inductor_extern",
+    "target": "aten._scaled_dot_product_flash_attention.default",
+    "count": 1,
+    "region_index": 2
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "fwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 2
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "bwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 2
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "bwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 2
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "bwd",
+    "reason": "inductor_extern",
+    "target": "aten._scaled_dot_product_flash_attention_backward.default",
+    "count": 1,
+    "region_index": 2
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "bwd",
+    "reason": "inductor_extern",
+    "target": "aten.bmm.out",
+    "count": 1,
+    "region_index": 2
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "bwd",
+    "reason": "inductor_extern",
+    "target": "aten.bmm.out",
+    "count": 1,
+    "region_index": 2
+   },
+   {
+    "category": "region_fallback",
+    "phase": "region",
+    "reason": "unsupported user-visible mutation/alias pattern; functional atomic destinations only",
+    "target": "gm.forward",
+    "count": 1,
+    "region_index": 3
+   }
+  ],
+  "recovery_attempts": []
+ }
+}

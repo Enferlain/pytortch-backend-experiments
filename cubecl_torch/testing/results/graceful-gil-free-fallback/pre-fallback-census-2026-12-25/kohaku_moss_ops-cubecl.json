@@ -1,0 +1,701 @@
+{
+ "path": "cubecl",
+ "workload": "kohaku_moss_ops",
+ "on_reject": "record",
+ "status": "ok",
+ "environment": {
+  "python": "3.14.5 free-threading build (main, Jun  2 2026, 22:25:39) [Clang 22.1.3 ]",
+  "platform": "Linux-6.18.40.1-microsoft-standard-WSL2-x86_64-with-glibc2.44",
+  "gil": {
+   "start": false,
+   "after_backend_import": false,
+   "after_build": false,
+   "after_first_step": false,
+   "end": false
+  },
+  "torch": "2.14.1+cu130",
+  "device": "NVIDIA GeForce RTX 3090",
+  "cubecl_backend": "cubecl_torch.inductor (native release build)",
+  "revisions": {
+   "experiments": "f19fa650458ec481f2e3f336eadffb406f0bf961",
+   "kohaku_moss_ops_source": "da5dd97e15492e4dfb3caa171f023388004884ff"
+  }
+ },
+ "config_deviations": [
+  "inventory run: rejected regions executed eagerly; timings are not a CubeCL result"
+ ],
+ "compile_requested": {
+  "fullgraph": false,
+  "dynamic": true,
+  "mode": "default"
+ },
+ "settings": {
+  "ops": [
+   "rms_norm",
+   "rms_norm_mod",
+   "gated_residual",
+   "qk_norm_rope",
+   "situ_glu",
+   "token_mse",
+   "linear_situ",
+   "linear_gated_residual",
+   "linear_qk_rope",
+   "causal_conv_varlen",
+   "rms_norm_gated"
+  ],
+  "excluded": "group_hadamard (rotated-quantization frozen bases only)",
+  "dtype": "bf16 activations, fp32 per-sample modulation and norm weights",
+  "batch": "packed: 2 samples of 64x64 latents + 300/120 text tokens (8612 joint tokens), MOSS-Image dim 3072, 24 heads",
+  "backward": "DiT ops forward+backward; text-encoder ops forward only",
+  "source": "KohakuMossTrainer kohakumoss_kernels.backends.eager (EAGER table)"
+ },
+ "clocks_before": [
+  "NVIDIA GeForce RTX 3090, 1710 MHz, 9501 MHz, P2, 40.50, 85.39 W",
+  "NVIDIA GeForce RTX 3080, 210 MHz, 405 MHz, P8, 36.00, 16.77 W"
+ ],
+ "compile_applied": {
+  "backend": "<function cubecl_backend at 0x2e301ff6180>",
+  "fullgraph": false,
+  "dynamic": true
+ },
+ "first_step_s": 38.27618200999859,
+ "correctness": {
+  "output_rel_l2_max": 1.3865384062228259e-05,
+  "output_rel_l2": {
+   "rms_norm.0": 1.2141562365286518e-05,
+   "rms_norm.grad0": 1.3865384062228259e-05,
+   "rms_norm.grad1": 1.6441461525573686e-07,
+   "rms_norm_mod.0": 0.0,
+   "rms_norm_mod.grad0": 0.0,
+   "rms_norm_mod.grad1": 0.0,
+   "rms_norm_mod.grad2": 0.0,
+   "rms_norm_mod.grad3": 9.449056506127818e-07,
+   "gated_residual.0": 4.796072516910499e-06,
+   "gated_residual.grad0": 0.0,
+   "gated_residual.grad1": 0.0,
+   "gated_residual.grad2": 4.503728590066203e-08,
+   "qk_norm_rope.0": 0.0,
+   "qk_norm_rope.1": 0.0,
+   "qk_norm_rope.grad0": 0.0,
+   "qk_norm_rope.grad1": 0.0,
+   "qk_norm_rope.grad2": 0.0,
+   "qk_norm_rope.grad3": 0.0,
+   "situ_glu.0": 0.0,
+   "situ_glu.grad0": 0.0,
+   "token_mse.0": 0.0,
+   "token_mse.grad0": 0.0,
+   "linear_situ.0": 0.0,
+   "linear_situ.grad0": 0.0,
+   "linear_situ.grad1": 0.0,
+   "linear_gated_residual.0": 6.605449470953317e-06,
+   "linear_gated_residual.grad0": 0.0,
+   "linear_gated_residual.grad1": 0.0,
+   "linear_gated_residual.grad3": 0.0,
+   "linear_gated_residual.grad4": 4.521522356526475e-08,
+   "linear_qk_rope.0": 0.0,
+   "linear_qk_rope.1": 0.0,
+   "linear_qk_rope.grad0": 0.0,
+   "linear_qk_rope.grad1": 0.0,
+   "linear_qk_rope.grad2": 0.0,
+   "linear_qk_rope.grad3": 0.0,
+   "linear_qk_rope.grad4": 0.0,
+   "causal_conv_varlen.0": 0.0,
+   "rms_norm_gated.0": 6.302188467088854e-06
+  }
+ },
+ "steady_gpu_ms": {
+  "median": 182.77935791015625,
+  "min": 179.64572143554688,
+  "max": 189.06886291503906,
+  "p10": 180.13555908203125,
+  "p90": 189.06886291503906,
+  "n": 10
+ },
+ "steady_wall_ms": {
+  "median": 183.12290050380398,
+  "min": 179.95787000108976,
+  "max": 189.6283109963406,
+  "p10": 180.45171900303103,
+  "p90": 189.6283109963406,
+  "n": 10
+ },
+ "gpu_kernels": {
+  "total_us": 179291.519,
+  "kernels": 324,
+  "by_class": {
+   "cubecl": {
+    "calls": 15,
+    "us": 3785.3130000000006
+   },
+   "aten_other": {
+    "calls": 297,
+    "us": 111570.66699999991
+   },
+   "vendor_library": {
+    "calls": 12,
+    "us": 63935.539000000004
+   }
+  },
+  "cuda_graph_launches": 0,
+  "attention_kernels": [],
+  "top_kernels": [
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::BinaryFunctor<float, float, float, at::native::binary_internal::MulFunctor<float> >, std::array<char*, 3ul>, false>(int, at::native::Binar",
+    "class": "aten_other",
+    "calls": 37,
+    "us": 24475.323000000004
+   },
+   {
+    "name": "ampere_bf16_s16816gemm_bf16_256x128_ldg8_f2f_stages_32x3_nn",
+    "class": "vendor_library",
+    "calls": 4,
+    "us": 23238.809999999998
+   },
+   {
+    "name": "void cutlass::Kernel2<cutlass_80_tensorop_bf16_s16816gemm_relu_bf16_256x128_32x3_tn_align8>(cutlass_80_tensorop_bf16_s16816gemm_relu_bf16_256x128_32x3_tn_align8::Params)",
+    "class": "vendor_library",
+    "calls": 1,
+    "us": 12908.912
+   },
+   {
+    "name": "ampere_bf16_s1688gemm_bf16_128x256_ldg8_f2f_stages_32x1_nt",
+    "class": "vendor_library",
+    "calls": 1,
+    "us": 12532.301
+   },
+   {
+    "name": "void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::BinaryFunctor<float, float, float, at::native::binary_internal::MulFunctor<float> > >(at::TensorIteratorBase&",
+    "class": "aten_other",
+    "calls": 59,
+    "us": 12196.510999999999
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<float>, std::array<char*, 3ul>, false>(int, at::native::CUDAFunctor_add<float>, std::array<char*, 3ul>)",
+    "class": "aten_other",
+    "calls": 28,
+    "us": 11726.801
+   },
+   {
+    "name": "void at::native::unrolled_elementwise_kernel<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::operator()() const::{lambda()#7}::operator()() const::{lambda(float)#1}, std::a",
+    "class": "aten_other",
+    "calls": 18,
+    "us": 9588.61
+   },
+   {
+    "name": "ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_nt",
+    "class": "vendor_library",
+    "calls": 3,
+    "us": 7983.959000000001
+   },
+   {
+    "name": "ampere_bf16_s16816gemm_bf16_256x128_ldg8_f2f_stages_32x3_tn",
+    "class": "vendor_library",
+    "calls": 3,
+    "us": 7271.557
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::AUnaryFunctor<float, float, float, at::native::binary_internal::MulFunctor<float> >, std::array<char*, 2ul>, false>(int, at::native::AUnar",
+    "class": "aten_other",
+    "calls": 19,
+    "us": 7114.911999999999
+   },
+   {
+    "name": "void at::native::(anonymous namespace)::CatArrayBatchedCopy_vectorized<at::native::(anonymous namespace)::OpaqueType<4u>, unsigned int, 3, 128, 1, 16, 4>(char*, at::native::(anonymous namespace)::CatA",
+    "class": "aten_other",
+    "calls": 8,
+    "us": 6427.714
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::tanh_backward_kernel_cuda(at::TensorIteratorBase&)::{lambda()#2}::operator()() const::{lambda()#2}::operator()() const::{lambda(float, flo",
+    "class": "aten_other",
+    "calls": 4,
+    "us": 5531.244000000001
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::bfloat16_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda(float)#1}, std::array<char*, 2ul>, false>(int, at::native::bfloat16_copy_kerne",
+    "class": "aten_other",
+    "calls": 16,
+    "us": 5477.630999999999
+   },
+   {
+    "name": "void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::BUnaryFunctor<float, float, float, at::native::binary_internal::MulFunctor<float> > >(at::TensorIteratorBase&",
+    "class": "aten_other",
+    "calls": 10,
+    "us": 4167.732
+   },
+   {
+    "name": "void at::native::(anonymous namespace)::CatArrayBatchedCopy_vectorized<at::native::(anonymous namespace)::OpaqueType<4u>, unsigned int, 2, 128, 1, 16, 4>(char*, at::native::(anonymous namespace)::CatA",
+    "class": "aten_other",
+    "calls": 2,
+    "us": 3620.2259999999997
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::BUnaryFunctor<float, float, float, at::native::binary_internal::MulFunctor<float> >, std::array<char*, 2ul>, false>(int, at::native::BUnar",
+    "class": "aten_other",
+    "calls": 4,
+    "us": 3245.107
+   },
+   {
+    "name": "void at::native::vectorized_scatter_add_kernel<16, float, int>(float*, float const*, int const*, int, long, long, long, long, int, int)",
+    "class": "aten_other",
+    "calls": 2,
+    "us": 2911.219
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::tanh_kernel_cuda(at::TensorIteratorBase&)::{lambda()#2}::operator()() const::{lambda()#2}::operator()() const::{lambda(float)#1}, std::arr",
+    "class": "aten_other",
+    "calls": 4,
+    "us": 2711.249
+   },
+   {
+    "name": "void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::sigmoid_kernel_cuda(at::TensorIteratorBase&)::{lambda()#2}::operator()() const::{lambda()#2}::operator()() co",
+    "class": "aten_other",
+    "calls": 2,
+    "us": 2030.143
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::sigmoid_backward_kernel_cuda(at::TensorIteratorBase&)::{lambda()#2}::operator()() const::{lambda()#2}::operator()() const::{lambda(float, ",
+    "class": "aten_other",
+    "calls": 2,
+    "us": 2029.9850000000001
+   },
+   {
+    "name": "cubecl5_728a18d728aa493a",
+    "class": "cubecl",
+    "calls": 2,
+    "us": 1786.878
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul>)",
+    "class": "aten_other",
+    "calls": 10,
+    "us": 1770.15
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::(anonymous namespace)::pow_tensor_scalar_kernel_impl<float, float>(at::TensorIteratorBase&, float)::{lambda(float)#1}, std::array<char*, 2",
+    "class": "aten_other",
+    "calls": 6,
+    "us": 1647.8509999999999
+   },
+   {
+    "name": "void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::neg_kernel_cuda(at::TensorIteratorBase&)::{lambda()#2}::operator()() const::{lambda()#7}::operator()() const:",
+    "class": "aten_other",
+    "calls": 4,
+    "us": 1275.017
+   },
+   {
+    "name": "void at::native::reduce_kernel<512, 1, at::native::ReduceOp<float, at::native::MeanOps<float, float, float, float>, unsigned int, float, 4, 4> >(at::native::ReduceOp<float, at::native::MeanOps<float, ",
+    "class": "aten_other",
+    "calls": 6,
+    "us": 1032.83
+   },
+   {
+    "name": "void at::native::reduce_kernel<128, 4, at::native::ReduceOp<float, at::native::func_wrapper_t<float, at::native::sum_functor<float, float, float>::operator()(at::TensorIterator&)::{lambda(float, float",
+    "class": "aten_other",
+    "calls": 5,
+    "us": 957.4449999999999
+   },
+   {
+    "name": "void at::native::reduce_kernel<512, 1, at::native::ReduceOp<float, at::native::func_wrapper_t<float, at::native::sum_functor<float, float, float>::operator()(at::TensorIterator&)::{lambda(float, float",
+    "class": "aten_other",
+    "calls": 6,
+    "us": 647.554
+   },
+   {
+    "name": "cubecl5_d183c4612df039da",
+    "class": "cubecl",
+    "calls": 2,
+    "us": 521.7950000000001
+   },
+   {
+    "name": "cubecl5_ee4def9dff9dfd26",
+    "class": "cubecl",
+    "calls": 2,
+    "us": 467.93100000000004
+   },
+   {
+    "name": "cubecl5_df5fef9fba15829a",
+    "class": "cubecl",
+    "calls": 1,
+    "us": 411.685
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctorOnSelf_add<float>, std::array<char*, 2ul>, false>(int, at::native::CUDAFunctorOnSelf_add<float>, std::array<char*, 2ul>)",
+    "class": "aten_other",
+    "calls": 6,
+    "us": 270.30999999999995
+   },
+   {
+    "name": "void at::native::vectorized_gather_kernel<16, int>(char*, char*, int*, int, long, long, long, long, bool)",
+    "class": "aten_other",
+    "calls": 2,
+    "us": 265.13599999999997
+   },
+   {
+    "name": "cubecl5_9ddc6783b58bb814",
+    "class": "cubecl",
+    "calls": 2,
+    "us": 258.914
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul>, false>(int, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul>)",
+    "class": "aten_other",
+    "calls": 1,
+    "us": 191.496
+   },
+   {
+    "name": "cube_compose_held_kernel_acc_f32_n_4_4b4f7fa6",
+    "class": "cubecl",
+    "calls": 1,
+    "us": 189.718
+   },
+   {
+    "name": "cube_compose_held_kernel_acc_f32_n_4_ae207c88",
+    "class": "cubecl",
+    "calls": 1,
+    "us": 129.219
+   },
+   {
+    "name": "void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::(anonymous namespace)::where_kernel_impl(at::TensorIterator&)::{lambda()#1}::operator()() const::{lambda()#3}",
+    "class": "aten_other",
+    "calls": 3,
+    "us": 106.07900000000001
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<float>, std::array<char*, 1ul>)",
+    "class": "aten_other",
+    "calls": 9,
+    "us": 60.404
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::(anonymous namespace)::silu_kernel(at::TensorIteratorBase&)::{lambda()#1}::operator()() const::{lambda()#2}::operator()() const::{lambda(f",
+    "class": "aten_other",
+    "calls": 1,
+    "us": 34.757
+   },
+   {
+    "name": "plane_compose_held_kernel_acc_f32_n_4_04b3d197",
+    "class": "cubecl",
+    "calls": 1,
+    "us": 13.427
+   }
+  ]
+ },
+ "peak_memory_gib": 6.889305591583252,
+ "clocks_after": [
+  "NVIDIA GeForce RTX 3090, 1890 MHz, 9501 MHz, P2, 42.60, 250.60 W",
+  "NVIDIA GeForce RTX 3080, 210 MHz, 405 MHz, P8, 35.50, 8.06 W"
+ ],
+ "dynamo": {
+  "unique_graphs": 11,
+  "graph_breaks": {},
+  "inductor_counters": {}
+ },
+ "coverage": {
+  "regions": 12,
+  "by_status": {
+   "cubecl": 4,
+   "rejected": 7,
+   "restarted": 1
+  },
+  "rejection_reasons": {
+   "CubeCL unsupported before fusion: indirect reduction/lazy subblock scheduling unsupported": 3,
+   "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, 2*s0 - 2*(((s0 + 1)//2))) (Max)": 1,
+   "CubeCL unsupported before fusion: layout/index expression unsupported: unsupported direct index expression: Max(1, 2*s0 - 2*(((s0 + 1)//2))) (Max)": 1,
+   "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s27 - (((s27 + 1)//2))) (Max)": 1,
+   "CubeCL unsupported before fusion: layout/index expression unsupported: unsupported direct index expression: Max(1, s27 - (((s27 + 1)//2))) (Max)": 1,
+   "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, 2*s27 - 2*(((s27 + 1)//2))) (Max)": 1,
+   "CubeCL unsupported before fusion: layout/index expression unsupported: unsupported direct index expression: Max(1, 2*s27 - 2*(((s27 + 1)//2))) (Max)": 1,
+   "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s15 - (((s15 + 1)//2))) (Max)": 1,
+   "CubeCL unsupported before fusion: layout/index expression unsupported: unsupported direct index expression: Max(1, s15 - (((s15 + 1)//2))) (Max)": 1,
+   "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)": 1,
+   "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s26) (Max)": 1,
+   "CubeCL unsupported before fusion: layout/index expression unsupported: unsupported direct index expression: Max(1, s26) (Max)": 1,
+   "CubeCL unsupported before fusion: layout/index expression unsupported: index divisor must be provably positive: (s94//s26)": 1,
+   "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, (s94//s26)) (Max)": 1
+  },
+  "regions_detail": [
+   {
+    "index": 0,
+    "inputs": {
+     "SymInt::": 2,
+     "Tensor:cuda:0:torch.bfloat16": 1,
+     "Tensor:cpu:torch.float64": 1,
+     "Tensor:cuda:0:torch.float32": 1
+    },
+    "ops": {
+     "to": 3,
+     "square": 1,
+     "mean": 1,
+     "item": 1,
+     "<built-in function add>": 1,
+     "<built-in method rsqrt of type object at 0x7cec0509f740>": 1,
+     "<built-in function mul>": 2
+    },
+    "status": "cubecl"
+   },
+   {
+    "index": 1,
+    "inputs": {
+     "SymInt::": 3,
+     "Tensor:cuda:0:torch.bfloat16": 1,
+     "Tensor:cpu:torch.float64": 1,
+     "Tensor:cuda:0:torch.float32": 3,
+     "Tensor:cuda:0:torch.int32": 1
+    },
+    "ops": {
+     "to": 5,
+     "square": 1,
+     "mean": 1,
+     "item": 1,
+     "<built-in function add>": 3,
+     "<built-in method rsqrt of type object at 0x7cec0509f740>": 1,
+     "<built-in function mul>": 3,
+     "index_select": 2
+    },
+    "status": "rejected",
+    "reason": "UnsupportedCubeCL: 1 unsupported feature(s): CubeCL unsupported before fusion: indirect reduction/lazy subblock scheduling unsupported",
+    "reasons": {
+     "CubeCL unsupported before fusion: indirect reduction/lazy subblock scheduling unsupported": 2
+    }
+   },
+   {
+    "index": 2,
+    "inputs": {
+     "SymInt::": 3,
+     "Tensor:cuda:0:torch.bfloat16": 2,
+     "Tensor:cuda:0:torch.float32": 1,
+     "Tensor:cuda:0:torch.int32": 1
+    },
+    "ops": {
+     "to": 4,
+     "index_select": 1,
+     "<built-in function mul>": 1,
+     "<built-in function add>": 1
+    },
+    "status": "restarted"
+   },
+   {
+    "index": 3,
+    "inputs": {
+     "SymInt::": 3,
+     "Tensor:cuda:0:torch.bfloat16": 2,
+     "Tensor:cuda:0:torch.float32": 1,
+     "Tensor:cuda:0:torch.int32": 1
+    },
+    "ops": {
+     "to": 4,
+     "index_select": 1,
+     "<built-in function mul>": 1,
+     "<built-in function add>": 1
+    },
+    "status": "cubecl"
+   },
+   {
+    "index": 4,
+    "inputs": {
+     "SymInt::": 5,
+     "Tensor:cuda:0:torch.bfloat16": 2,
+     "Tensor:cuda:0:torch.float32": 4,
+     "Tensor:cpu:torch.float64": 1
+    },
+    "ops": {
+     "to": 8,
+     "unsqueeze": 5,
+     "<built-in function mul>": 13,
+     "flatten": 1,
+     "sin": 1,
+     "cos": 1,
+     "square": 2,
+     "mean": 2,
+     "item": 1,
+     "<built-in function add>": 4,
+     "<built-in method rsqrt of type object at 0x7cec0509f740>": 2,
+     "chunk": 2,
+     "<built-in function getitem>": 4,
+     "<built-in function sub>": 2,
+     "<built-in method cat of type object at 0x7cec0509f740>": 2
+    },
+    "status": "rejected",
+    "reason": "UnsupportedCubeCL: 2 unsupported feature(s): CubeCL unsupported before fusion: unsupported direct index expression: Max(1, 2*s0 - 2*(((s0 + 1)//2))) (Max); CubeCL unsupported before fusion: layout/index expression unsupported: unsupported direct index expression: Max(1, 2*s0 - 2*(((s0 + 1)//2))) (Max)",
+    "reasons": {
+     "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, 2*s0 - 2*(((s0 + 1)//2))) (Max)": 2,
+     "CubeCL unsupported before fusion: layout/index expression unsupported: unsupported direct index expression: Max(1, 2*s0 - 2*(((s0 + 1)//2))) (Max)": 2
+    }
+   },
+   {
+    "index": 5,
+    "inputs": {
+     "SymInt::": 2,
+     "Tensor:cuda:0:torch.bfloat16": 1
+    },
+    "ops": {
+     "to": 2,
+     "chunk": 1,
+     "<built-in function getitem>": 2,
+     "<built-in function truediv>": 2,
+     "<built-in method tanh of type object at 0x7cec0509f740>": 2,
+     "<built-in function mul>": 4,
+     "<built-in method sigmoid of type object at 0x7cec0509f740>": 1
+    },
+    "status": "rejected",
+    "reason": "UnsupportedCubeCL: 4 unsupported feature(s): CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s27 - (((s27 + 1)//2))) (Max); CubeCL unsupported before fusion: layout/index expression unsupported: unsupported direct index expression: Max(1, s27 - (((s27 + 1)//2))) (Max); CubeCL unsupported before fusion: unsupported direct index expression: Max(1, 2*s27 - 2*(((s27 + 1)//2))) (Max); CubeCL unsupported before fusion: layout/index expression unsupported: unsupported direct index expression: Max(1, 2*s27 - 2*(((s27 + 1)//2))) (Max)",
+    "reasons": {
+     "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s27 - (((s27 + 1)//2))) (Max)": 3,
+     "CubeCL unsupported before fusion: layout/index expression unsupported: unsupported direct index expression: Max(1, s27 - (((s27 + 1)//2))) (Max)": 3,
+     "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, 2*s27 - 2*(((s27 + 1)//2))) (Max)": 1,
+     "CubeCL unsupported before fusion: layout/index expression unsupported: unsupported direct index expression: Max(1, 2*s27 - 2*(((s27 + 1)//2))) (Max)": 1
+    }
+   },
+   {
+    "index": 6,
+    "inputs": {
+     "SymInt::": 3,
+     "Tensor:cuda:0:torch.bfloat16": 2,
+     "Tensor:cuda:0:torch.float32": 1,
+     "Tensor:cuda:0:torch.int32": 1
+    },
+    "ops": {
+     "to": 3,
+     "<built-in function sub>": 1,
+     "square": 1,
+     "mean": 1,
+     "index_select": 1,
+     "<built-in function mul>": 1,
+     "sum": 1
+    },
+    "status": "rejected",
+    "reason": "UnsupportedCubeCL: 1 unsupported feature(s): CubeCL unsupported before fusion: indirect reduction/lazy subblock scheduling unsupported",
+    "reasons": {
+     "CubeCL unsupported before fusion: indirect reduction/lazy subblock scheduling unsupported": 1
+    }
+   },
+   {
+    "index": 7,
+    "inputs": {
+     "SymInt::": 3,
+     "Tensor:cuda:0:torch.bfloat16": 2
+    },
+    "ops": {
+     "to": 3,
+     "<built-in function linear>": 1,
+     "chunk": 1,
+     "<built-in function getitem>": 2,
+     "<built-in function truediv>": 2,
+     "<built-in method tanh of type object at 0x7cec0509f740>": 2,
+     "<built-in function mul>": 4,
+     "<built-in method sigmoid of type object at 0x7cec0509f740>": 1
+    },
+    "status": "rejected",
+    "reason": "UnsupportedCubeCL: 2 unsupported feature(s): CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s15 - (((s15 + 1)//2))) (Max); CubeCL unsupported before fusion: layout/index expression unsupported: unsupported direct index expression: Max(1, s15 - (((s15 + 1)//2))) (Max)",
+    "reasons": {
+     "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s15 - (((s15 + 1)//2))) (Max)": 3,
+     "CubeCL unsupported before fusion: layout/index expression unsupported: unsupported direct index expression: Max(1, s15 - (((s15 + 1)//2))) (Max)": 3
+    }
+   },
+   {
+    "index": 8,
+    "inputs": {
+     "SymInt::": 3,
+     "Tensor:cuda:0:torch.bfloat16": 3,
+     "Tensor:cuda:0:torch.float32": 1,
+     "Tensor:cuda:0:torch.int32": 1
+    },
+    "ops": {
+     "to": 5,
+     "<built-in function linear>": 1,
+     "index_select": 1,
+     "<built-in function mul>": 1,
+     "<built-in function add>": 1
+    },
+    "status": "cubecl"
+   },
+   {
+    "index": 9,
+    "inputs": {
+     "SymInt::": 6,
+     "Tensor:cuda:0:torch.bfloat16": 3,
+     "Tensor:cuda:0:torch.float32": 4,
+     "Tensor:cpu:torch.float64": 1
+    },
+    "ops": {
+     "to": 10,
+     "<built-in function linear>": 2,
+     "unflatten": 2,
+     "unsqueeze": 5,
+     "<built-in function mul>": 13,
+     "flatten": 1,
+     "sin": 1,
+     "cos": 1,
+     "square": 2,
+     "mean": 2,
+     "item": 1,
+     "<built-in function add>": 4,
+     "<built-in method rsqrt of type object at 0x7cec0509f740>": 2,
+     "chunk": 2,
+     "<built-in function getitem>": 4,
+     "<built-in function sub>": 2,
+     "<built-in method cat of type object at 0x7cec0509f740>": 2
+    },
+    "status": "rejected",
+    "reason": "UnsupportedCubeCL: 5 unsupported feature(s): CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26); CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s26) (Max); CubeCL unsupported before fusion: layout/index expression unsupported: unsupported direct index expression: Max(1, s26) (Max); CubeCL unsupported before fusion: layout/index expression unsupported: index divisor must be provably positive: (s94//s26); CubeCL unsupported before fusion: unsupported direct index expression: Max(1, (s94//s26)) (Max)",
+    "reasons": {
+     "CubeCL unsupported before fusion: index divisor must be provably positive: (s94//s26)": 89,
+     "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, s26) (Max)": 8,
+     "CubeCL unsupported before fusion: layout/index expression unsupported: unsupported direct index expression: Max(1, s26) (Max)": 8,
+     "CubeCL unsupported before fusion: layout/index expression unsupported: index divisor must be provably positive: (s94//s26)": 33,
+     "CubeCL unsupported before fusion: unsupported direct index expression: Max(1, (s94//s26)) (Max)": 10
+    }
+   },
+   {
+    "index": 10,
+    "inputs": {
+     "SymInt::": 3,
+     "Tensor:cuda:0:torch.bfloat16": 2,
+     "Tensor:cuda:0:torch.int32": 1
+    },
+    "ops": {
+     "to": 4,
+     "size": 1,
+     "<built-in function getitem>": 9,
+     "<built-in method arange of type object at 0x7cec0509f740>": 1,
+     "<built-in method searchsorted of type object at 0x7cec0509f740>": 1,
+     "index_select": 1,
+     "<built-in function sub>": 8,
+     "<built-in function mul>": 4,
+     "<built-in function pad>": 3,
+     "<built-in function ge>": 3,
+     "unsqueeze": 3,
+     "<built-in method where of type object at 0x7cec0509f740>": 3,
+     "<built-in function add>": 3,
+     "<function silu at 0x2e2f7ef3fc0>": 1
+    },
+    "status": "rejected",
+    "reason": "UnsupportedCubeCL: 1 unsupported feature(s): CubeCL unsupported before fusion: indirect reduction/lazy subblock scheduling unsupported",
+    "reasons": {
+     "CubeCL unsupported before fusion: indirect reduction/lazy subblock scheduling unsupported": 2
+    }
+   },
+   {
+    "index": 11,
+    "inputs": {
+     "SymInt::": 2,
+     "Tensor:cuda:0:torch.bfloat16": 2,
+     "Tensor:cpu:torch.float64": 1,
+     "Tensor:cuda:0:torch.float32": 1
+    },
+    "ops": {
+     "to": 4,
+     "square": 1,
+     "mean": 1,
+     "item": 1,
+     "<built-in function add>": 1,
+     "<built-in method rsqrt of type object at 0x7cec0509f740>": 1,
+     "<built-in function mul>": 3,
+     "<function silu at 0x2e2f7ef3fc0>": 1
+    },
+    "status": "cubecl"
+   }
+  ]
+ }
+}
