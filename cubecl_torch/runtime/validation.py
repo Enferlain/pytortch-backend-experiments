@@ -355,6 +355,24 @@ def collect_write_indices(ops):
     return {buf: tuple(items) for buf, items in by_buf.items()}
 
 
+def _is_pure_scalar_predicate(node):
+    if not isinstance(node, dict):
+        return False
+    op = node.get("op")
+    if op == "bool_constant":
+        return type(node.get("value")) is bool
+    args = node.get("args")
+    if not isinstance(args, list):
+        return False
+    if op in ("lt", "le", "gt", "ge", "eq", "ne"):
+        return len(args) == 2 and all(_is_pure_scalar(a) for a in args)
+    if op == "not":
+        return len(args) == 1 and _is_pure_scalar_predicate(args[0])
+    if op in ("and", "or"):
+        return len(args) >= 2 and all(_is_pure_scalar_predicate(a) for a in args)
+    return False
+
+
 def _is_pure_scalar(node):
     if not isinstance(node, dict):
         return False
@@ -364,6 +382,18 @@ def _is_pure_scalar(node):
     if op == "scalar":
         slot = node.get("slot")
         return type(slot) is int and slot >= 0
+    if op == "abs":
+        args = node.get("args")
+        return isinstance(args, list) and len(args) == 1 and _is_pure_scalar(args[0])
+    if op == "where":
+        args = node.get("args")
+        return (
+            isinstance(args, list)
+            and len(args) == 3
+            and _is_pure_scalar_predicate(args[0])
+            and _is_pure_scalar(args[1])
+            and _is_pure_scalar(args[2])
+        )
     if op in ("add", "mul", "floor_div", "mod", "max", "min"):
         args = node.get("args")
         min_arity = 2 if op in ("floor_div", "mod", "max", "min") else 1
@@ -374,6 +404,100 @@ def _is_pure_scalar(node):
             and all(_is_pure_scalar(a) for a in args)
         )
     return False
+
+
+def _predicate_bounds_truth(node, scalars, linear_bound, reduction_bound):
+    """Validate predicate AST and determine static truth over operand intervals.
+
+    Returns ``(valid, truth)`` where ``valid`` is False on any malformed node or
+    operand overflow, and ``truth`` is ``True`` / ``False`` when statically
+    determined by operand intervals or ``None`` otherwise.
+    """
+    if not isinstance(node, dict):
+        return (False, None)
+    op = node.get("op")
+    if op == "bool_constant":
+        val = node.get("value")
+        return (True, val) if type(val) is bool else (False, None)
+    args = node.get("args")
+    if not isinstance(args, list):
+        return (False, None)
+    if op in ("lt", "le", "gt", "ge", "eq", "ne"):
+        if len(args) != 2:
+            return (False, None)
+        lhs = _index_range(args[0], scalars, linear_bound, reduction_bound)
+        rhs = _index_range(args[1], scalars, linear_bound, reduction_bound)
+        if lhs is None or rhs is None:
+            return (False, None)
+        a_lo, a_hi = lhs
+        b_lo, b_hi = rhs
+        if op == "lt":
+            if a_hi < b_lo:
+                return (True, True)
+            if a_lo >= b_hi:
+                return (True, False)
+            return (True, None)
+        if op == "le":
+            if a_hi <= b_lo:
+                return (True, True)
+            if a_lo > b_hi:
+                return (True, False)
+            return (True, None)
+        if op == "gt":
+            if a_lo > b_hi:
+                return (True, True)
+            if a_hi <= b_lo:
+                return (True, False)
+            return (True, None)
+        if op == "ge":
+            if a_lo >= b_hi:
+                return (True, True)
+            if a_hi < b_lo:
+                return (True, False)
+            return (True, None)
+        if op == "eq":
+            if a_lo == a_hi == b_lo == b_hi:
+                return (True, True)
+            if a_hi < b_lo or b_hi < a_lo:
+                return (True, False)
+            return (True, None)
+        # op == "ne"
+        if a_hi < b_lo or b_hi < a_lo:
+            return (True, True)
+        if a_lo == a_hi == b_lo == b_hi:
+            return (True, False)
+        return (True, None)
+    if op == "not":
+        if len(args) != 1:
+            return (False, None)
+        valid, truth = _predicate_bounds_truth(
+            args[0], scalars, linear_bound, reduction_bound
+        )
+        if not valid:
+            return (False, None)
+        return (True, None if truth is None else (not truth))
+    if op in ("and", "or"):
+        if len(args) < 2:
+            return (False, None)
+        results = [
+            _predicate_bounds_truth(a, scalars, linear_bound, reduction_bound)
+            for a in args
+        ]
+        if any(not v for v, _ in results):
+            return (False, None)
+        truths = [t for _, t in results]
+        if op == "and":
+            if any(t is False for t in truths):
+                return (True, False)
+            if all(t is True for t in truths):
+                return (True, True)
+            return (True, None)
+        if any(t is True for t in truths):
+            return (True, True)
+        if all(t is False for t in truths):
+            return (True, False)
+        return (True, None)
+    return (False, None)
 
 
 def _eval_pure_scalar_i64(node, scalars):
@@ -478,6 +602,37 @@ def _index_range(node, scalars, linear_bound, reduction_bound):
         if op == "max":
             return (max(r[0] for r in ranges), max(r[1] for r in ranges))
         return (min(r[0] for r in ranges), min(r[1] for r in ranges))
+    if op == "abs":
+        if len(args) != 1:
+            return None
+        r = _index_range(args[0], scalars, linear_bound, reduction_bound)
+        if r is None:
+            return None
+        lo, hi = r
+        if lo >= 0:
+            res = (lo, hi)
+        elif hi <= 0:
+            res = (-hi, -lo)
+        else:
+            res = (0, max(-lo, hi))
+        if res[1] > I64_LIMIT:
+            return None
+        return res
+    if op == "where":
+        if len(args) != 3:
+            return None
+        valid, truth = _predicate_bounds_truth(
+            args[0], scalars, linear_bound, reduction_bound
+        )
+        then_rng = _index_range(args[1], scalars, linear_bound, reduction_bound)
+        else_rng = _index_range(args[2], scalars, linear_bound, reduction_bound)
+        if not valid or then_rng is None or else_rng is None:
+            return None
+        if truth is True:
+            return then_rng
+        if truth is False:
+            return else_rng
+        return (min(then_rng[0], else_rng[0]), max(then_rng[1], else_rng[1]))
     return None
 
 

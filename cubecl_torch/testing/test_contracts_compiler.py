@@ -331,6 +331,191 @@ def test_max_min_rules_descriptor_and_interval_bounds():
         assert evaluate(enc_div, [5], 11) == 2
 
 
+def test_abs_where_predicate_encoding_rules_bounds_and_validation():
+    import sympy
+    from torch.utils._sympy.functions import FloorDiv, Where
+
+    from cubecl_torch.compiler.descriptor import validate
+    from cubecl_torch.compiler.errors import MalformedDescriptor, UnsupportedCubeCL
+    from cubecl_torch.compiler.indexing import encode, evaluate, is_positive_domain
+    from cubecl_torch.runtime import rules, validation
+
+    s0 = sympy.Symbol("s0", integer=True, positive=True)
+    s1 = sympy.Symbol("s1", integer=True)
+    x = sympy.Symbol("x", integer=True, nonnegative=True)
+    slots: dict[sympy.Symbol, int] = {}
+
+    def bind(sym):
+        return slots.setdefault(sym, len(slots))
+
+    # 1. Nested Abs + Where (dynamic reflect-pad pattern).
+    reflect = Where(
+        s0 - sympy.Abs(-s0 + sympy.Abs(x - 4) + 1) - 1 < 0,
+        2 * s0 - sympy.Abs(-s0 + sympy.Abs(x - 4) + 1) - 1,
+        s0 - sympy.Abs(-s0 + sympy.Abs(x - 4) + 1) - 1,
+    )
+    enc = encode(reflect, bind, x)
+    assert enc["op"] == "where" and enc["args"][0]["op"] == "lt"
+    for xi in range(16):
+        val = evaluate(enc, [8], xi)
+        assert 0 <= val < 8
+
+    # 2. Compound predicates: comparisons, and/or/not, bool_constant.
+    pred_expr = Where(
+        sympy.And(
+            sympy.Not(sympy.Eq(s1, 0)),
+            sympy.Or(s1 < 0, s1 >= 5),
+        ),
+        sympy.Abs(s1),
+        s0 + 1,
+    )
+    enc_pred = encode(pred_expr, bind, x)
+    assert evaluate(enc_pred, [8, -7], 0) == 7
+    assert evaluate(enc_pred, [8, 6], 0) == 6
+    assert evaluate(enc_pred, [8, 0], 0) == 9
+    assert evaluate(enc_pred, [8, 3], 0) == 9
+    assert rules.evaluate(enc_pred, [8, -7]) == 7
+    assert rules.evaluate(enc_pred, [8, 3]) == 9
+
+    # 3. Structural positivity: where positive iff both branches positive; abs is not.
+    assert is_positive_domain(sympy.Abs(s1), x) is False
+    assert is_positive_domain(Where(s1 < 0, s0, sympy.Integer(2)), x) is True
+    assert is_positive_domain(Where(s1 < 0, s0, s1), x) is False
+    # Positive Where accepted directly as FloorDiv divisor; Abs refused structurally.
+    enc_wdiv = encode(FloorDiv(x, Where(s1 < 0, s0, sympy.Integer(3))), bind, x)
+    assert enc_wdiv["op"] == "floor_div"
+    assert evaluate(enc_wdiv, [4, -1], 10) == 2
+    assert evaluate(enc_wdiv, [4, 1], 10) == 3
+    with pytest.raises(UnsupportedCubeCL, match="provably positive"):
+        encode(FloorDiv(x, sympy.Abs(s1)), bind, x)
+    with pytest.raises(UnsupportedCubeCL, match="provably positive"):
+        encode(FloorDiv(x, Where(s1 < 0, s0, s1)), bind, x)
+
+    # 4. Eager both-branch validation: inactive branch with non-positive divisor or overflow refused.
+    with pytest.raises(UnsupportedCubeCL, match="provably positive"):
+        encode(Where(s1 > 0, s0, FloorDiv(x, s1)), bind, x)
+    bad_overflow_where = {
+        "op": "where",
+        "args": [
+            {"op": "bool_constant", "value": True},
+            {"op": "constant", "value": 1},
+            {
+                "op": "add",
+                "args": [
+                    {"op": "constant", "value": (1 << 63) - 1},
+                    {"op": "constant", "value": 1},
+                ],
+            },
+        ],
+    }
+    with pytest.raises(ValueError, match="overflow"):
+        evaluate(bad_overflow_where, [])
+    with pytest.raises(rules.RuleDomainError, match="overflow"):
+        rules.evaluate(bad_overflow_where, [])
+    assert validation._index_range(bad_overflow_where, (), 4, None) is None
+
+    # i64::MIN rejected in abs and constant evaluation.
+    with pytest.raises(UnsupportedCubeCL, match="outside bounded signed i64"):
+        encode(sympy.Integer(-(1 << 63)), bind, x)
+    with pytest.raises(rules.RuleDomainError, match="overflow"):
+        rules.evaluate(
+            {"op": "abs", "args": [{"op": "scalar", "slot": 0}]}, [-(1 << 63)]
+        )
+
+    # 5. Type-mismatch and arity rejections in descriptor.validate.
+    for bad_rule in (
+        {"op": "abs", "args": []},
+        {
+            "op": "abs",
+            "args": [{"op": "constant", "value": 1}, {"op": "constant", "value": 2}],
+        },
+        {
+            "op": "where",
+            "args": [
+                {"op": "constant", "value": 1},
+                {"op": "constant", "value": 2},
+                {"op": "constant", "value": 3},
+            ],
+        },
+        {
+            "op": "where",
+            "args": [
+                {"op": "bool_constant", "value": 1},
+                {"op": "constant", "value": 2},
+                {"op": "constant", "value": 3},
+            ],
+        },
+        {
+            "op": "where",
+            "args": [
+                {"op": "bool_constant", "value": True},
+                {"op": "bool_constant", "value": False},
+                {"op": "constant", "value": 3},
+            ],
+        },
+        {
+            "op": "lt",
+            "args": [{"op": "constant", "value": 1}, {"op": "constant", "value": 2}],
+        },
+        {
+            "op": "where",
+            "args": [
+                {"op": "and", "args": [{"op": "bool_constant", "value": True}]},
+                {"op": "constant", "value": 1},
+                {"op": "constant", "value": 2},
+            ],
+        },
+    ):
+        d = copy.deepcopy(captured("add-float32"))
+        d["buffers"][0]["stride"][0] = bad_rule
+        with pytest.raises(MalformedDescriptor):
+            validate(d)
+
+    # 6. _is_pure_scalar and _index_range for abs and where.
+    assert validation._is_pure_scalar(enc_pred) is True
+    assert validation._is_pure_scalar(enc) is False
+    # abs over [-5, 3] -> [0, 5]; over [-5, -2] -> [2, 5]; over [2, 5] -> [2, 5].
+    assert validation._index_range(
+        {
+            "op": "abs",
+            "args": [
+                {
+                    "op": "add",
+                    "args": [{"op": "linear"}, {"op": "constant", "value": -5}],
+                }
+            ],
+        },
+        (),
+        9,
+        None,
+    ) == (0, 5)
+    assert validation._index_range(
+        {
+            "op": "abs",
+            "args": [
+                {
+                    "op": "add",
+                    "args": [{"op": "linear"}, {"op": "constant", "value": -5}],
+                }
+            ],
+        },
+        (),
+        4,
+        None,
+    ) == (2, 5)
+    # Statically decided where picks exact branch; undecidable picks conservative union.
+    static_true_where = {
+        "op": "where",
+        "args": [
+            {"op": "lt", "args": [{"op": "linear"}, {"op": "constant", "value": 10}]},
+            {"op": "constant", "value": 3},
+            {"op": "constant", "value": 99},
+        ],
+    }
+    assert validation._index_range(static_true_where, (), 5, None) == (3, 3)
+    assert validation._index_range(static_true_where, (), 12, None) == (3, 99)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_literal_zero_axis_coefficient_broadcasts_from_misaligned_scalar():
     d = captured("row_sum-float32")

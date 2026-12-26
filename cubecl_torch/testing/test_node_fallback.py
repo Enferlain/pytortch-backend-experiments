@@ -94,8 +94,8 @@ print(json.dumps({
     assert result["triton_loaded"] is False
 
 
-def test_pass1_reflect_pad_fwd_and_bwd_node_fallback(cache_dir):
-    """4z8.26: reflection_pad1d/2d fwd+bwd stay ATen FallbackKernel (not prims.iota+Abs); surrounding ops stay CubeCL."""
+def test_reflect_pad_compiles_natively_with_zero_fallbacks_in_graceful_mode(cache_dir):
+    """4z8.26: reflection_pad1d/2d fwd+bwd now compile natively on CubeCL with zero fallbacks."""
     result = run_python(
         """
 import functools
@@ -136,8 +136,7 @@ region_fb = [e for e in events if e.category == "region_fallback"]
 
 print(json.dumps({
     "compiled_count": compiled_count,
-    "node_fb_phases": sorted({e.phase for e in node_fb}),
-    "node_fb_reasons": [e.reason for e in node_fb],
+    "node_fb_count": len(node_fb),
     "inner_fb_count": len(inner_fb),
     "region_fb_count": len(region_fb),
     "out_match": torch.allclose(y, y_ref, atol=1e-4, rtol=1e-4),
@@ -150,8 +149,7 @@ print(json.dumps({
         cache_dir,
     )
     assert result["compiled_count"] >= 2
-    assert result["node_fb_phases"] == ["bwd", "fwd"]
-    assert all("4z8.26" in r for r in result["node_fb_reasons"])
+    assert result["node_fb_count"] == 0
     assert result["inner_fb_count"] == 0
     assert result["region_fb_count"] == 0
     assert result["out_match"] is True

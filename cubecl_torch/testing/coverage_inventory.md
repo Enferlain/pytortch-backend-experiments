@@ -29,7 +29,7 @@ Statuses:
 | `reduce-arg` | Argmax/argmin reductions. Value plus index accumulators. | `reduce`, `reduce-extrema`, `int` | 4x9.8 | 6 | 0 | 0 |
 | `reduce-other` | any, prod and xor_sum reductions. any covers GradScaler/isfinite checks. | `reduce`, `int` | 4x9.9 | 3 | 0 | 0 |
 | `reduce-softmax` | Online softmax reductions. Inductor's fused max+sum softmax lowering. | `reduce`, `reduce-extrema`, `transcendental` | 4x9.10 | 0 | 0 | 3 |
-| `index` | Index-expression and reduction-shape completeness. Max/Min and Abs in layouts and indices, provable divisor positivity, float constants in index math, multi-dim reductions. | - | 4z8.18, 4z8.8, 4z8.7, 4z8.22, 4z8.26 | 1 | 0 | 3 |
+| `index` | Index-expression and reduction-shape completeness. Max/Min and Abs in layouts and indices, provable divisor positivity, float constants in index math, multi-dim reductions. | - | 4z8.18, 4z8.8, 4z8.7, 4z8.22, 4z8.26 | 3 | 0 | 1 |
 | `dtypes` | Storage dtypes beyond float32/16/bf16, bool and int64. float64, fp8, int8/16/32, uint8 storage. | `int`, `policy` | 4x9.11 | 3 | 0 | 0 |
 | `effects` | Mutation, in-place buffers and scatter. User-visible mutation, Inductor buffer reuse, masked scatter, determinism. | - | 4z8.9, fm5, 4x9.12 | 0 | 0 | 4 |
 | `scan` | Scan, sort and bucketize kernels. New kernel shapes with their own combine semantics. | `reduce`, `int` | 4x9.13 | 0 | 0 | 7 |
@@ -242,7 +242,7 @@ Statuses:
 | `float32/float16/bfloat16 storage` | `core` | implemented | direct strided, nonnegative strides |
 | `bool storage` | `core` | implemented | load/store and predicates; no bool arithmetic |
 | `int64 storage` | `core` | implemented | load/store (pointwise scalar and 2-lane 16B vector, plus direct non-indirect reduction/CubeK buffers); values feed integer arithmetic and indexing |
-| `float64 storage` | `dtypes` | implemented | native IEEE binary64 pointwise storage/compute (w<=2 16B vectors with mandatory alignment, bitcast f64<->i64, 64-bit bit-level ops, native LdexpOp, transcendentals, masked, indirect, nondeterministic atomic_add), native cooperative and CubeK reductions (sum/max/min/Welford; uniform accumulator in COMPOSED_REDUCE; mixed f32+f64 native; domain-scoped qualification) (4x9.11.3); float64<->fp8 refused (uaj.3), float constants in index arithmetic separate (4z8.8) |
+| `float64 storage` | `dtypes` | implemented | native IEEE binary64 pointwise storage/compute (w<=2 16B vectors with mandatory alignment, bitcast f64<->i64, 64-bit bit-level ops, native LdexpOp, transcendentals, masked, indirect, nondeterministic atomic_add), native cooperative and CubeK reductions (sum/max/min/Welford; uniform accumulator in COMPOSED_REDUCE; mixed f32+f64 native; domain-scoped qualification) (4x9.11.3); float64<->fp8 refused (uaj.3) |
 | `fp8 storage (e4m3fn, e5m2)` | `dtypes` | implemented | pointwise/indirect-non-atomic/RNG storage, exact 256-code identity/where/masked/1-byte bitcasts, vector widths 2/4/8 (<=16B) with mandatory alignment, portable software RTNE conversions via FpCastOp (e4m3fn saturate_finite, e5m2 overflow_to_inf & saturate_finite) (4x9.11.2); fp8 arithmetic, reductions, atomics, f64<->fp8, and native sm_89+ conversion deferred |
 | `int8/int16/int32/uint8 storage` | `dtypes` | implemented | pointwise scalar/vector (<=16B, catalog widths 2/4/8), frexp int32 output, public int32 indexing + internal narrow-int widening, direct non-indirect reduction/CubeK buffers (4x9.11.1); uint16/32/64 rejected |
 | `complex dtypes` | `n/a` | n/a | Inductor falls back to ATen |
@@ -251,8 +251,8 @@ Statuses:
 | `dynamic shapes, int64 shape scalars` | `core` | implemented | sizes/strides as int64 launch scalars, including n-ary signed-int64 max/min (4z8.18) and launch-invariant positive-divisor lifting up to 32 scalars (4z8.22) |
 | `lifted Python floats (0-d CPU float64)` | `core` | implemented | float64 scalar values feeding a cast to float compute |
 | `Max/Min in layout expressions` | `index` | implemented | n-ary signed-int64 max/min (arity >= 2) in index and buffer layout expressions across Python compiler/runtime and Rust native compiler/bridge (4z8.18); launch-invariant positive-divisor proving and host-scalar lifting (4z8.22) |
-| `Abs in index expressions (reflect padding)` | `index` | missing | 4z8.26 |
-| `float constants in index arithmetic` | `index` | missing | 4z8.8 |
+| `Abs in index expressions (reflect padding)` | `index` | implemented | unary signed-int64 abs (UB-free) and ternary where over typed boolean predicates (lt/le/gt/ge/eq/ne/and/or/not/bool_constant) across Python compiler/runtime and Rust native compiler/bridge; static and dynamic F.pad(reflect) 1D/2D/3D and STFT reflect indexing compile natively in strict and graceful modes (4z8.26) |
+| `float constants in index arithmetic` | `index` | implemented | consumer-separated address vs typed value_expr/index_expr lowering onto existing semantic SSA (IntTrueDiv, FloatTrueDiv, Float, Rational, ToFloat, FloorToInt/floor, CeilToInt/ceiling, TruncToInt, RoundToInt, TruncToFloat, FloatPow, PowByNatural) preserving pure-int64 subtrees and strict int64 memory addresses; dynamic F.interpolate fwd/bwd compiles natively (4z8.8) |
 | `multi-dimension reductions` | `index` | missing | 4z8.7 |
 | `split/cooperative long reductions` | `reduce` | implemented | guarded split for float sum, max and min, static and dynamic shapes, including extents the split does not divide |
 | `indirect indexing inside reductions` | `core` | missing | gather-then-reduce: LM cross-entropy, per-sample modulation in packed batches (4z8.25) |

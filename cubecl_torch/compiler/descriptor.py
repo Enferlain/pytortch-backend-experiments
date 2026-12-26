@@ -38,7 +38,30 @@ DTYPES = tuple(
 # native/src/ir.rs DTYPE_FACTS. Values may have these dtypes without their storage.
 INTEGERS = dict(dtypes.INTEGERS)
 SCALAR_DTYPES = tuple(dtypes.BY_NAME[name].name for name in ("int64", "float64"))
-RULE_OPS = ("constant", "scalar", "add", "mul", "floor_div", "mod", "max", "min")
+RULE_OPS = (
+    "constant",
+    "scalar",
+    "add",
+    "mul",
+    "floor_div",
+    "mod",
+    "max",
+    "min",
+    "abs",
+    "where",
+)
+PREDICATE_OPS = (
+    "bool_constant",
+    "lt",
+    "le",
+    "gt",
+    "ge",
+    "eq",
+    "ne",
+    "and",
+    "or",
+    "not",
+)
 # Buffers a kernel may declare, inputs and outputs together.
 MAX_BUFFERS = 16
 # A sanity bound on descriptor size, not a kernel limit: kernels address through
@@ -52,6 +75,33 @@ def canonical(value):
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def _predicate(tree, scalars, where):
+    if not isinstance(tree, dict) or tree.get("op") not in PREDICATE_OPS:
+        raise MalformedDescriptor(f"{where}: not a layout predicate: {tree!r}")
+    op = tree["op"]
+    if op == "bool_constant":
+        if type(tree.get("value")) is not bool:
+            raise MalformedDescriptor(f"{where}: bool_constant without a bool value")
+        return
+    args = tree.get("args")
+    if not isinstance(args, list) or not args:
+        raise MalformedDescriptor(f"{where}: {op} without arguments")
+    if op in ("lt", "le", "gt", "ge", "eq", "ne"):
+        if len(args) != 2:
+            raise MalformedDescriptor(f"{where}: {op} requires exactly 2 arguments")
+        _rule(args[0], scalars, f"{where}.args[0]")
+        _rule(args[1], scalars, f"{where}.args[1]")
+    elif op == "not":
+        if len(args) != 1:
+            raise MalformedDescriptor(f"{where}: not requires exactly 1 argument")
+        _predicate(args[0], scalars, f"{where}.args[0]")
+    else:
+        if len(args) < 2:
+            raise MalformedDescriptor(f"{where}: {op} requires at least 2 arguments")
+        for i, arg in enumerate(args):
+            _predicate(arg, scalars, f"{where}.args[{i}]")
 
 
 def _rule(tree, scalars, where):
@@ -71,10 +121,19 @@ def _rule(tree, scalars, where):
             raise MalformedDescriptor(
                 f"{where}: layout expression references float scalar slot {tree['slot']}"
             )
+    elif op == "where":
+        args = tree.get("args")
+        if not isinstance(args, list) or len(args) != 3:
+            raise MalformedDescriptor(f"{where}: where requires exactly 3 arguments")
+        _predicate(args[0], scalars, f"{where}.args[0]")
+        _rule(args[1], scalars, f"{where}.args[1]")
+        _rule(args[2], scalars, f"{where}.args[2]")
     else:
         args = tree.get("args")
         if not isinstance(args, list) or not args:
             raise MalformedDescriptor(f"{where}: {op} without arguments")
+        if op == "abs" and len(args) != 1:
+            raise MalformedDescriptor(f"{where}: abs requires exactly 1 argument")
         if op in ("max", "min") and len(args) < 2:
             raise MalformedDescriptor(f"{where}: {op} requires at least 2 arguments")
         if op in ("floor_div", "mod") and len(args) != 2:

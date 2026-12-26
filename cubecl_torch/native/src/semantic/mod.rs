@@ -12,7 +12,9 @@ pub(crate) const MAX_RANK: usize = 25;
 /// Buffers a kernel may declare, inputs and outputs together.
 pub(crate) const MAX_BUFFERS: usize = 16;
 
-pub(crate) use emit::{emit, emit_with, index, validate_access, wrapping};
+pub(crate) use emit::{
+    emit, emit_predicate_with, emit_with, index, index_abs, validate_access, wrapping,
+};
 pub(crate) use validate::{
     Emitter, Validator, check_buffers, check_index, dtype, validate_description, validate_ops,
     validate_ops_no_fp8,

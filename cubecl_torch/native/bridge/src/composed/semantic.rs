@@ -40,16 +40,73 @@ pub(super) fn referenced_buffers_across<'a>(
     order.into_iter().map(|b| (b, writable[&b])).collect()
 }
 
+fn eval_predicate_expr(expr: &Value, scalars: &[i64]) -> Result<bool, String> {
+    let op = expr["op"]
+        .as_str()
+        .ok_or_else(|| "predicate expression missing op".to_string())?;
+    match op {
+        "bool_constant" => expr["value"]
+            .as_bool()
+            .ok_or_else(|| "bool_constant predicate missing bool value".to_string()),
+        "lt" | "le" | "gt" | "ge" | "eq" | "ne" => {
+            let raw_args = expr["args"]
+                .as_array()
+                .ok_or_else(|| format!("{op} predicate missing args"))?;
+            if raw_args.len() != 2 {
+                return Err(format!("{op} predicate expects 2 args"));
+            }
+            let a = eval_index_expr(&raw_args[0], scalars)?;
+            let b = eval_index_expr(&raw_args[1], scalars)?;
+            Ok(match op {
+                "lt" => a < b,
+                "le" => a <= b,
+                "gt" => a > b,
+                "ge" => a >= b,
+                "eq" => a == b,
+                "ne" => a != b,
+                _ => unreachable!(),
+            })
+        }
+        "not" => {
+            let raw_args = expr["args"]
+                .as_array()
+                .ok_or_else(|| "not predicate missing args".to_string())?;
+            if raw_args.len() != 1 {
+                return Err("not predicate expects 1 arg".into());
+            }
+            Ok(!eval_predicate_expr(&raw_args[0], scalars)?)
+        }
+        "and" | "or" => {
+            let raw_args = expr["args"]
+                .as_array()
+                .ok_or_else(|| format!("{op} predicate missing args"))?;
+            if raw_args.len() < 2 {
+                return Err(format!("{op} predicate expects at least 2 args"));
+            }
+            let vals: Vec<bool> = raw_args
+                .iter()
+                .map(|a| eval_predicate_expr(a, scalars))
+                .collect::<Result<_, _>>()?;
+            Ok(if op == "and" {
+                vals.into_iter().all(|b| b)
+            } else {
+                vals.into_iter().any(|b| b)
+            })
+        }
+        other => Err(format!("unsupported predicate op {other:?}")),
+    }
+}
+
 /// Evaluates a schema-3 scalar index expression (`outer`, `reduction_extent`, ...)
 /// against runtime `scalars` (in signed i64 arithmetic, matching `compiler/indexing.py`).
 pub(crate) fn eval_index_expr(expr: &Value, scalars: &[i64]) -> Result<i64, String> {
     let op = expr["op"]
         .as_str()
         .ok_or_else(|| "index expression missing op".to_string())?;
-    match op {
+    let val = match op {
         "constant" => expr["value"]
             .as_i64()
-            .ok_or_else(|| "constant index value missing".to_string()),
+            .ok_or_else(|| "constant index value missing".to_string())?,
         "scalar" => {
             let slot = expr["slot"]
                 .as_u64()
@@ -57,7 +114,30 @@ pub(crate) fn eval_index_expr(expr: &Value, scalars: &[i64]) -> Result<i64, Stri
             scalars
                 .get(slot)
                 .copied()
-                .ok_or_else(|| format!("runtime scalar slot {slot} out of range"))
+                .ok_or_else(|| format!("runtime scalar slot {slot} out of range"))?
+        }
+        "abs" => {
+            let raw_args = expr["args"]
+                .as_array()
+                .ok_or_else(|| "abs missing args".to_string())?;
+            if raw_args.len() != 1 {
+                return Err("abs expects 1 arg".into());
+            }
+            let v = eval_index_expr(&raw_args[0], scalars)?;
+            v.checked_abs()
+                .ok_or_else(|| "index abs overflow".to_string())?
+        }
+        "where" => {
+            let raw_args = expr["args"]
+                .as_array()
+                .ok_or_else(|| "where missing args".to_string())?;
+            if raw_args.len() != 3 {
+                return Err("where expects 3 args".into());
+            }
+            let cond = eval_predicate_expr(&raw_args[0], scalars)?;
+            let then_v = eval_index_expr(&raw_args[1], scalars)?;
+            let else_v = eval_index_expr(&raw_args[2], scalars)?;
+            if cond { then_v } else { else_v }
         }
         "add" | "mul" | "floor_div" | "mod" | "max" | "min" => {
             let raw_args = expr["args"]
@@ -71,11 +151,11 @@ pub(crate) fn eval_index_expr(expr: &Value, scalars: &[i64]) -> Result<i64, Stri
                 "add" => args
                     .into_iter()
                     .try_fold(0i64, |acc, v| acc.checked_add(v))
-                    .ok_or_else(|| "index add overflow".to_string()),
+                    .ok_or_else(|| "index add overflow".to_string())?,
                 "mul" => args
                     .into_iter()
                     .try_fold(1i64, |acc, v| acc.checked_mul(v))
-                    .ok_or_else(|| "index mul overflow".to_string()),
+                    .ok_or_else(|| "index mul overflow".to_string())?,
                 "floor_div" => {
                     let [a, b] = args.as_slice() else {
                         return Err("floor_div expects 2 args".into());
@@ -84,7 +164,7 @@ pub(crate) fn eval_index_expr(expr: &Value, scalars: &[i64]) -> Result<i64, Stri
                         return Err(format!("floor_div non-positive divisor {b}"));
                     }
                     a.checked_div_euclid(*b)
-                        .ok_or_else(|| "index floor_div overflow".to_string())
+                        .ok_or_else(|| "index floor_div overflow".to_string())?
                 }
                 "mod" => {
                     let [a, b] = args.as_slice() else {
@@ -94,27 +174,33 @@ pub(crate) fn eval_index_expr(expr: &Value, scalars: &[i64]) -> Result<i64, Stri
                         return Err(format!("mod non-positive divisor {b}"));
                     }
                     a.checked_rem_euclid(*b)
-                        .ok_or_else(|| "index mod overflow".to_string())
+                        .ok_or_else(|| "index mod overflow".to_string())?
                 }
                 "max" => {
                     if args.len() < 2 {
                         return Err("max expects at least 2 args".into());
                     }
-                    Ok(args.into_iter().max().unwrap())
+                    args.into_iter().max().unwrap()
                 }
                 "min" => {
                     if args.len() < 2 {
                         return Err("min expects at least 2 args".into());
                     }
-                    Ok(args.into_iter().min().unwrap())
+                    args.into_iter().min().unwrap()
                 }
                 _ => unreachable!(),
             }
         }
-        other => Err(format!(
-            "unsupported index op {other:?} in extent expression"
-        )),
+        other => {
+            return Err(format!(
+                "unsupported index op {other:?} in extent expression"
+            ));
+        }
+    };
+    if val == i64::MIN {
+        return Err("signed index arithmetic overflow".into());
     }
+    Ok(val)
 }
 
 /// Per-item operand and projection metadata for one reduction inside a barrier.
@@ -811,5 +897,53 @@ mod tests {
             let bad = json!({"op": op, "args": [{"op": "constant", "value": 1}]});
             assert!(eval_index_expr(&bad, &scalars).is_err());
         }
+    }
+
+    #[test]
+    fn eval_index_expr_abs_where_predicates_and_overflow() {
+        let scalars = [8i64, -5i64, i64::MIN];
+        let abs_neg = json!({"op": "abs", "args": [{"op": "scalar", "slot": 1}]});
+        assert_eq!(eval_index_expr(&abs_neg, &scalars).unwrap(), 5);
+        // i64::MIN is rejected by checked_abs / bounded i64 check.
+        let abs_min = json!({"op": "abs", "args": [{"op": "scalar", "slot": 2}]});
+        assert!(eval_index_expr(&abs_min, &scalars).is_err());
+
+        let where_expr = json!({
+            "op": "where",
+            "args": [
+                {
+                    "op": "and",
+                    "args": [
+                        {"op": "lt", "args": [{"op": "scalar", "slot": 1}, {"op": "constant", "value": 0}]},
+                        {"op": "not", "args": [{"op": "eq", "args": [{"op": "scalar", "slot": 0}, {"op": "constant", "value": 0}]}]}
+                    ]
+                },
+                {"op": "abs", "args": [{"op": "scalar", "slot": 1}]},
+                {"op": "scalar", "slot": 0}
+            ]
+        });
+        assert_eq!(eval_index_expr(&where_expr, &scalars).unwrap(), 5);
+
+        // Inactive branch overflow must still fail (eager evaluation).
+        let eager_overflow = json!({
+            "op": "where",
+            "args": [
+                {"op": "bool_constant", "value": true},
+                {"op": "constant", "value": 1},
+                {"op": "add", "args": [{"op": "constant", "value": i64::MAX}, {"op": "constant", "value": 1}]}
+            ]
+        });
+        assert!(eval_index_expr(&eager_overflow, &scalars).is_err());
+
+        // Type mismatch (integer as predicate) rejected.
+        let bad_pred = json!({
+            "op": "where",
+            "args": [
+                {"op": "constant", "value": 1},
+                {"op": "constant", "value": 2},
+                {"op": "constant", "value": 3}
+            ]
+        });
+        assert!(eval_index_expr(&bad_pred, &scalars).is_err());
     }
 }

@@ -13,19 +13,303 @@ from dataclasses import dataclass
 
 import sympy
 import torch
+from sympy.logic.boolalg import BooleanFalse, BooleanTrue
 from torch._inductor import config
 from torch._inductor.scheduler import SchedulerNode
 from torch._inductor.virtualized import V
+from torch.utils._sympy.functions import (
+    CeilToInt,
+    FloatPow,
+    FloatTrueDiv,
+    FloorDiv,
+    FloorToInt,
+    Identity,
+    IntTrueDiv,
+    ModularIndexing,
+    PowByNatural,
+    RoundToInt,
+    ToFloat,
+    TruncToFloat,
+    TruncToInt,
+    Where,
+)
 
 from cubecl_torch.compiler import descriptor
 from cubecl_torch.compiler.descriptor import MAX_BUFFERS, MAX_RANK
 from cubecl_torch.compiler.errors import UnsupportedCubeCL, UnsupportedPolicyContract
-from cubecl_torch.compiler.indexing import encode
+from cubecl_torch.compiler.indexing import (
+    LIMIT as INDEX_LIMIT,
+)
+from cubecl_torch.compiler.indexing import (
+    MAX_TYPES,
+    MIN_TYPES,
+    PRED_CMP_TYPES,
+    encode,
+    is_positive_domain,
+)
 from cubecl_torch.inductor import diagnostics, rejections
 from cubecl_torch.inductor.diagnostics import TraceLog
 from cubecl_torch.runtime import dtypes
 
 MAX_SCALARS = 32
+
+VALUE_ONLY_SYMPY_TYPES = (
+    sympy.Float,
+    IntTrueDiv,
+    FloatTrueDiv,
+    ToFloat,
+    FloorToInt,
+    CeilToInt,
+    TruncToInt,
+    RoundToInt,
+    TruncToFloat,
+    sympy.floor,
+    sympy.ceiling,
+    FloatPow,
+    PowByNatural,
+)
+
+
+def has_value_only_sympy_ops(expr):
+    """Return True iff ``expr`` contains floating/rounding SymPy nodes outside the
+    pure signed-``int64`` direct index AST."""
+    expr = sympy.sympify(expr)
+    if isinstance(expr, VALUE_ONLY_SYMPY_TYPES):
+        return True
+    if isinstance(expr, sympy.Rational) and not isinstance(expr, sympy.Integer):
+        return True
+    if isinstance(expr, sympy.Pow):
+        _, exponent = expr.args
+        if (
+            not isinstance(exponent, sympy.Integer)
+            or not 0 <= int(exponent) <= MAX_RANK
+        ):
+            return True
+    return any(has_value_only_sympy_ops(a) for a in expr.args)
+
+
+def _value_only_index_names(body):
+    """Classify ``LoopBody.indexing_exprs`` keys by their FX consumers across
+    ``root_block`` and all ``subblocks``.
+
+    Only keys consumed exclusively by ``ops.index_expr`` / ``ops.value_expr``
+    may use floating/rounding SymPy value expressions; keys consumed by memory,
+    layout, or bounds ops (or shared with them) stay strictly signed ``int64``.
+    """
+    value_used = set()
+    address_used = set()
+    for block in (body.root_block, *body.subblocks.values()):
+        for node in block.graph.nodes:
+            if node.op == "call_module" and node.target == "get_index" and node.args:
+                name = node.args[0]
+                if not node.users:
+                    address_used.add(name)
+                    continue
+                for user in node.users:
+                    if user.op == "call_method" and user.target in (
+                        "index_expr",
+                        "value_expr",
+                    ):
+                        value_used.add(name)
+                    else:
+                        address_used.add(name)
+    return value_used - address_used
+
+
+def _validate_value_predicate(expr, symbols, lift_positive_divisor, forbidden):
+    if expr is True or expr is False or isinstance(expr, (BooleanTrue, BooleanFalse)):
+        return "bool"
+    if any(isinstance(expr, t) for t in PRED_CMP_TYPES):
+        if len(expr.args) != 2:
+            raise UnsupportedCubeCL(
+                f"unsupported value predicate: {expr} ({type(expr).__name__})"
+            )
+        _validate_value_expr_kind(
+            expr.args[0], symbols, lift_positive_divisor, forbidden
+        )
+        _validate_value_expr_kind(
+            expr.args[1], symbols, lift_positive_divisor, forbidden
+        )
+        return "bool"
+    if isinstance(expr, sympy.Not):
+        if len(expr.args) != 1:
+            raise UnsupportedCubeCL(
+                f"unsupported value predicate: {expr} ({type(expr).__name__})"
+            )
+        _validate_value_predicate(
+            expr.args[0], symbols, lift_positive_divisor, forbidden
+        )
+        return "bool"
+    if isinstance(expr, (sympy.And, sympy.Or)):
+        if len(expr.args) < 2:
+            raise UnsupportedCubeCL(
+                f"unsupported value predicate: {expr} ({type(expr).__name__})"
+            )
+        for a in expr.args:
+            _validate_value_predicate(a, symbols, lift_positive_divisor, forbidden)
+        return "bool"
+    raise UnsupportedCubeCL(
+        f"unsupported value predicate: {expr} ({type(expr).__name__})"
+    )
+
+
+def _validate_value_expr_kind(expr, symbols, lift_positive_divisor, forbidden):
+    expr = sympy.sympify(expr)
+    if (
+        not has_value_only_sympy_ops(expr)
+        and not isinstance(
+            expr, (BooleanTrue, BooleanFalse, sympy.And, sympy.Or, sympy.Not)
+        )
+        and not any(isinstance(expr, t) for t in PRED_CMP_TYPES)
+    ):
+        encode(expr, symbols, lift_positive_divisor=lift_positive_divisor)
+        return "int64"
+    if isinstance(expr, sympy.Integer):
+        if not -INDEX_LIMIT <= int(expr) <= INDEX_LIMIT:
+            raise UnsupportedCubeCL("index constant outside bounded signed i64")
+        return "int64"
+    if isinstance(expr, sympy.Symbol):
+        symbols(expr)
+        return "int64"
+    if isinstance(expr, (sympy.Float, sympy.Rational)):
+        return "float64"
+    if isinstance(expr, Identity):
+        return _validate_value_expr_kind(
+            expr.args[0], symbols, lift_positive_divisor, forbidden
+        )
+    if isinstance(expr, ToFloat):
+        if len(expr.args) != 1:
+            raise UnsupportedCubeCL(f"unsupported value expression: {expr}")
+        _validate_value_expr_kind(
+            expr.args[0], symbols, lift_positive_divisor, forbidden
+        )
+        return "float64"
+    if isinstance(expr, (IntTrueDiv, FloatTrueDiv, FloatPow, PowByNatural)):
+        if len(expr.args) != 2:
+            raise UnsupportedCubeCL(f"unsupported value expression: {expr}")
+        _validate_value_expr_kind(
+            expr.args[0], symbols, lift_positive_divisor, forbidden
+        )
+        _validate_value_expr_kind(
+            expr.args[1], symbols, lift_positive_divisor, forbidden
+        )
+        return "float64"
+    if isinstance(
+        expr,
+        (FloorToInt, CeilToInt, TruncToInt, RoundToInt, sympy.floor, sympy.ceiling),
+    ):
+        if len(expr.args) != 1:
+            raise UnsupportedCubeCL(f"unsupported value expression: {expr}")
+        _validate_value_expr_kind(
+            expr.args[0], symbols, lift_positive_divisor, forbidden
+        )
+        return "int64"
+    if isinstance(expr, TruncToFloat):
+        if len(expr.args) != 1:
+            raise UnsupportedCubeCL(f"unsupported value expression: {expr}")
+        _validate_value_expr_kind(
+            expr.args[0], symbols, lift_positive_divisor, forbidden
+        )
+        return "float64"
+    if isinstance(expr, sympy.Pow):
+        if len(expr.args) != 2:
+            raise UnsupportedCubeCL(f"unsupported value expression: {expr}")
+        base_kind = _validate_value_expr_kind(
+            expr.args[0], symbols, lift_positive_divisor, forbidden
+        )
+        exp = expr.args[1]
+        if (
+            base_kind == "int64"
+            and isinstance(exp, sympy.Integer)
+            and 0 <= int(exp) <= MAX_RANK
+        ):
+            return "int64"
+        _validate_value_expr_kind(exp, symbols, lift_positive_divisor, forbidden)
+        return "float64"
+    if isinstance(expr, sympy.Abs):
+        if len(expr.args) != 1:
+            raise UnsupportedCubeCL(f"unsupported value expression: {expr}")
+        return _validate_value_expr_kind(
+            expr.args[0], symbols, lift_positive_divisor, forbidden
+        )
+    if isinstance(expr, (sympy.Add, sympy.Mul)):
+        if len(expr.args) < 2:
+            raise UnsupportedCubeCL(f"unsupported value expression: {expr}")
+        kinds = [
+            _validate_value_expr_kind(a, symbols, lift_positive_divisor, forbidden)
+            for a in expr.args
+        ]
+        return "float64" if "float64" in kinds else "int64"
+    if isinstance(expr, (*MAX_TYPES, *MIN_TYPES)):
+        if len(expr.args) < 2:
+            raise UnsupportedCubeCL(f"unsupported value expression: {expr}")
+        kinds = [
+            _validate_value_expr_kind(a, symbols, lift_positive_divisor, forbidden)
+            for a in expr.args
+        ]
+        return "float64" if "float64" in kinds else "int64"
+    if isinstance(expr, Where):
+        if len(expr.args) != 3:
+            raise UnsupportedCubeCL(f"unsupported value expression: {expr}")
+        _validate_value_predicate(
+            expr.args[0], symbols, lift_positive_divisor, forbidden
+        )
+        tk = _validate_value_expr_kind(
+            expr.args[1], symbols, lift_positive_divisor, forbidden
+        )
+        ek = _validate_value_expr_kind(
+            expr.args[2], symbols, lift_positive_divisor, forbidden
+        )
+        return "float64" if "float64" in (tk, ek) else "int64"
+    if isinstance(expr, (FloorDiv, sympy.Mod)):
+        if len(expr.args) != 2:
+            raise UnsupportedCubeCL(f"unsupported value expression: {expr}")
+        lk = _validate_value_expr_kind(
+            expr.args[0], symbols, lift_positive_divisor, forbidden
+        )
+        rk = _validate_value_expr_kind(
+            expr.args[1], symbols, lift_positive_divisor, forbidden
+        )
+        if lk != "int64" or rk != "int64":
+            raise UnsupportedCubeCL(
+                f"floating-point floor_div/mod in value expression unsupported: {expr}"
+            )
+        div = sympy.sympify(expr.args[1])
+        if div.free_symbols & forbidden or not is_positive_domain(div):
+            if lift_positive_divisor is None or lift_positive_divisor(div) is None:
+                raise UnsupportedCubeCL(
+                    f"index divisor must be provably positive: {expr}"
+                )
+        return "int64"
+    if isinstance(expr, ModularIndexing):
+        a, b, c = expr.args
+        _validate_value_expr_kind(
+            FloorDiv(a, b), symbols, lift_positive_divisor, forbidden
+        )
+        ck = _validate_value_expr_kind(c, symbols, lift_positive_divisor, forbidden)
+        if ck != "int64":
+            raise UnsupportedCubeCL(
+                f"floating-point modulus in value expression unsupported: {expr}"
+            )
+        mod = sympy.sympify(c)
+        if mod.free_symbols & forbidden or not is_positive_domain(mod):
+            if lift_positive_divisor is None or lift_positive_divisor(mod) is None:
+                raise UnsupportedCubeCL(
+                    f"index modulus must be provably positive: {expr}"
+                )
+        return "int64"
+    raise UnsupportedCubeCL(
+        f"unsupported value expression: {expr} ({type(expr).__name__})"
+    )
+
+
+def validate_value_expr(
+    expr, symbols, *, lift_positive_divisor=None, forbidden_symbols=frozenset()
+):
+    """Validate an ``ops.index_expr`` / ``ops.value_expr`` SymPy expression."""
+    return _validate_value_expr_kind(
+        expr, symbols, lift_positive_divisor, forbidden_symbols
+    )
 
 
 def prove_positive_divisor(
@@ -731,8 +1015,25 @@ def body_reasons(n, path):
         | frozenset(body.indirect_vars)
     )
     body_lifter = make_admission_positive_lifter(forbidden)
+    value_only_names = _value_only_index_names(body)
+    for name, expr in body.indexing_exprs.items():
+        try:
+            if name in value_only_names:
+                validate_value_expr(
+                    expr,
+                    lambda s: variables.get(s, 0),
+                    lift_positive_divisor=body_lifter,
+                    forbidden_symbols=forbidden,
+                )
+            else:
+                encode(
+                    expr,
+                    lambda s: variables.get(s, 0),
+                    lift_positive_divisor=body_lifter,
+                )
+        except UnsupportedCubeCL as error:
+            yield str(error)
     for expr in [
-        *body.indexing_exprs.values(),
         *ranges,
         *reductions,
         sympy.prod(ranges),

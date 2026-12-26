@@ -554,3 +554,90 @@ fn max_min_index_validation_and_positivity() {
         assert!(check_index(&bad_arity, &scalars, false).is_err());
     }
 }
+
+#[test]
+fn abs_where_predicate_validation_and_positivity() {
+    let scalars = vec![
+        json!({"dtype": "int64", "id": 0, "positive": true}),
+        json!({"dtype": "int64", "id": 1, "positive": false}),
+    ];
+    // Valid nested abs + where with compound predicate.
+    let valid = json!({
+        "op": "where",
+        "args": [
+            {
+                "op": "and",
+                "args": [
+                    {"op": "lt", "args": [{"op": "linear"}, {"op": "scalar", "slot": 0}]},
+                    {"op": "not", "args": [{"op": "eq", "args": [{"op": "scalar", "slot": 1}, {"op": "constant", "value": 0}]}]}
+                ]
+            },
+            {"op": "abs", "args": [{"op": "add", "args": [{"op": "linear"}, {"op": "constant", "value": -4}]}]},
+            {"op": "scalar", "slot": 0}
+        ]
+    });
+    check_index(&valid, &scalars, true).unwrap();
+
+    // where with both branches structurally positive is accepted as a divisor.
+    let where_pos_div = json!({
+        "op": "floor_div",
+        "args": [
+            {"op": "linear"},
+            {
+                "op": "where",
+                "args": [
+                    {"op": "lt", "args": [{"op": "scalar", "slot": 1}, {"op": "constant", "value": 0}]},
+                    {"op": "scalar", "slot": 0},
+                    {"op": "constant", "value": 3}
+                ]
+            }
+        ]
+    });
+    check_index(&where_pos_div, &scalars, true).unwrap();
+
+    // abs and where with a non-positive branch are rejected as structural divisors.
+    let abs_div = json!({
+        "op": "floor_div",
+        "args": [{"op": "linear"}, {"op": "abs", "args": [{"op": "scalar", "slot": 1}]}]
+    });
+    assert!(check_index(&abs_div, &scalars, true).is_err());
+
+    let where_nonpos_div = json!({
+        "op": "mod",
+        "args": [
+            {"op": "linear"},
+            {
+                "op": "where",
+                "args": [
+                    {"op": "bool_constant", "value": true},
+                    {"op": "scalar", "slot": 0},
+                    {"op": "scalar", "slot": 1}
+                ]
+            }
+        ]
+    });
+    assert!(check_index(&where_nonpos_div, &scalars, true).is_err());
+
+    // Inactive where branch with invalid divisor is still rejected (eager validation).
+    let bad_inactive = json!({
+        "op": "where",
+        "args": [
+            {"op": "bool_constant", "value": true},
+            {"op": "constant", "value": 1},
+            {"op": "floor_div", "args": [{"op": "linear"}, {"op": "scalar", "slot": 1}]}
+        ]
+    });
+    assert!(check_index(&bad_inactive, &scalars, true).is_err());
+
+    // Type mismatches, arity errors, and i64::MIN constant are rejected.
+    for bad in [
+        json!({"op": "abs", "args": []}),
+        json!({"op": "abs", "args": [{"op": "constant", "value": 1}, {"op": "constant", "value": 2}]}),
+        json!({"op": "where", "args": [{"op": "constant", "value": 1}, {"op": "constant", "value": 2}, {"op": "constant", "value": 3}]}),
+        json!({"op": "where", "args": [{"op": "bool_constant", "value": true}, {"op": "bool_constant", "value": false}, {"op": "constant", "value": 3}]}),
+        json!({"op": "lt", "args": [{"op": "constant", "value": 1}, {"op": "constant", "value": 2}]}),
+        json!({"op": "constant", "value": i64::MIN}),
+    ] {
+        assert!(check_index(&bad, &scalars, true).is_err());
+    }
+}

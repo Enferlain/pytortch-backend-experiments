@@ -36,18 +36,6 @@ _pass2_collect_active: contextvars.ContextVar[bool] = contextvars.ContextVar(
 _hook_lock = threading.Lock()
 _hook_installed = False
 
-# Reflect-pad ops (4z8.26) that otherwise decompose into prims.iota + Abs().
-_REFLECT_PAD_OP_NAMES = frozenset(
-    (
-        "aten::reflection_pad1d",
-        "aten::reflection_pad1d_backward",
-        "aten::reflection_pad2d",
-        "aten::reflection_pad2d_backward",
-        "aten::reflection_pad3d",
-        "aten::reflection_pad3d_backward",
-    )
-)
-
 # Special math ops (4x9.4) whose Inductor lowerings emit ops.<name> unsupported by CubeCL.
 _UNSUPPORTED_SPECIAL_OP_NAMES = frozenset(
     (
@@ -285,11 +273,11 @@ def _make_fp32_only_rand_like_decomp(orig_decomp):
 def graceful_decompositions(rng_policy: str) -> dict[Any, Any]:
     """Return a per-compile decomposition table copy preserving Pass 1 ATen ops.
 
-    Never mutates PyTorch's global decomposition tables. Removes reflect-pad
-    decompositions (4z8.26). Under ``rng_policy="generated"``, also removes
-    unsupported fast-random RNG decompositions (4x9.5) and keeps ``rand_like``
-    decomposing only for ``float32`` so non-``float32`` ``rand_like`` routes to
-    ``node_fallback`` while ``float32`` ``rand_like`` stays on CubeCL. Under
+    Never mutates PyTorch's global decomposition tables. Under
+    ``rng_policy="generated"``, removes unsupported fast-random RNG
+    decompositions (4x9.5) and keeps ``rand_like`` decomposing only for
+    ``float32`` so non-``float32`` ``rand_like`` routes to ``node_fallback``
+    while ``float32`` ``rand_like`` stays on CubeCL. Under
     ``rng_policy="aten_extern"``, RNG decompositions are left to Inductor's
     native ``fallback_random=True`` path (``inductor_extern``).
     """
@@ -301,17 +289,16 @@ def graceful_decompositions(rng_policy: str) -> dict[Any, Any]:
         else decomposition.fast_random_decomps()
     )
     table = dict(base)
+    if rng_policy == "aten_extern":
+        return table
     for op in list(table):
         if not isinstance(op, torch._ops.OpOverload):
             continue
         base_name = _op_base_name(op)
-        if base_name in _REFLECT_PAD_OP_NAMES:
+        if base_name in _UNSUPPORTED_RNG_BASE_NAMES:
             table.pop(op, None)
-        elif rng_policy != "aten_extern":
-            if base_name in _UNSUPPORTED_RNG_BASE_NAMES:
-                table.pop(op, None)
-            elif base_name == "aten::rand_like":
-                table[op] = _make_fp32_only_rand_like_decomp(table[op])
+        elif base_name == "aten::rand_like":
+            table[op] = _make_fp32_only_rand_like_decomp(table[op])
     return table
 
 
@@ -664,9 +651,7 @@ def classify_pass1_node(
         return None
 
     reason: str | None = None
-    if base_name in _REFLECT_PAD_OP_NAMES:
-        reason = f"4z8.26: reflect-pad Abs indexing ({full_name})"
-    elif base_name in _UNSUPPORTED_SPECIAL_OP_NAMES:
+    if base_name in _UNSUPPORTED_SPECIAL_OP_NAMES:
         reason = f"4x9.4: unsupported special op ({full_name})"
     elif rng_policy != "aten_extern" and base_name in _UNSUPPORTED_RNG_BASE_NAMES:
         reason = f"4x9.5: unsupported RNG op ({full_name})"

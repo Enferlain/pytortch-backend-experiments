@@ -396,3 +396,74 @@ def test_uniform_masked_values_feed_reduction(nested, outer_true, inner_true):
     expected = 7 * 257 if outer_true and (inner_true or not nested) else 0
     assert torch.equal(y, torch.full_like(y, expected))
     assert torch.equal(backing[[0, 4]], torch.full((2,), 123.0, device="cuda"))
+
+
+def test_direct_descriptor_abs_and_where_index_and_layout():
+    # Direct GPU descriptor execution without Inductor:
+    # Reflect-style index using nested abs + where over compound predicate, plus
+    # where in a layout stride rule (always evaluates to 1 for both branches).
+    inner = {
+        "op": "add",
+        "args": [
+            scalar(1),
+            {
+                "op": "mul",
+                "args": [
+                    const(-1),
+                    {
+                        "op": "abs",
+                        "args": [
+                            {
+                                "op": "add",
+                                "args": [
+                                    {"op": "mul", "args": [const(-1), scalar(1)]},
+                                    {
+                                        "op": "abs",
+                                        "args": [
+                                            {"op": "add", "args": [LINEAR, const(-4)]}
+                                        ],
+                                    },
+                                    const(1),
+                                ],
+                            }
+                        ],
+                    },
+                ],
+            },
+            const(-1),
+        ],
+    }
+    reflect_idx = {
+        "op": "where",
+        "args": [
+            {"op": "lt", "args": [inner, const(0)]},
+            {"op": "add", "args": [scalar(1), inner]},
+            inner,
+        ],
+    }
+    layout_stride = {
+        "op": "where",
+        "args": [
+            {"op": "gt", "args": [scalar(1), const(0)]},
+            const(1),
+            const(1),
+        ],
+    }
+    semantic = pointwise(
+        [
+            op("a", "index", dtype="int64", index=reflect_idx),
+            op("b", "cast", ["a"]),
+            store("b"),
+        ],
+        2,
+    )
+    semantic["buffers"][1]["stride"] = [layout_stride]
+    kernel = physical(semantic, "scalar_pointwise_baseline")
+    x = torch.zeros(16, device="cuda")
+    for s1 in (6, 8, 10):
+        y = torch.empty(16, device="cuda")
+        kernel((16, s1), x, y)
+        idx = torch.arange(16, device="cuda", dtype=torch.int64)
+        inn = s1 - torch.abs(-s1 + torch.abs(idx - 4) + 1) - 1
+        expected = torch.where(inn < 0, s1 + inn, inn).float()
+        assert torch.equal(y, expected)

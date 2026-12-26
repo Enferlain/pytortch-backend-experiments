@@ -479,15 +479,9 @@ class CubeCLOps(DefaultHandler):
 
     @staticmethod
     def index_expr(expr, dtype):
-        # Mean emits a floating value of an integer shape expression, not a
-        # floating runtime scalar ABI. Preserve exact i64 until explicit cast.
-        value = V.kernel.emit(
-            "index",
-            dtype=torch.int64,
-            semantic=torch.int64,
-            index=V.kernel.check_index(expr),
-        )
-        return V.kernel.convert(value, get_computation_dtype(dtype), semantic=dtype)
+        # Pure-integer expressions keep the exact single-op int64 index path;
+        # floating/rounding SymPy value expressions lower onto typed semantic SSA.
+        return V.kernel.lower_value_expr(expr, dtype)
 
     value_expr = index_expr
 

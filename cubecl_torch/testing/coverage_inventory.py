@@ -966,7 +966,7 @@ SURFACES = {
     "float64 storage": (
         "dtypes",
         "implemented",
-        "native IEEE binary64 pointwise storage/compute (w<=2 16B vectors with mandatory alignment, bitcast f64<->i64, 64-bit bit-level ops, native LdexpOp, transcendentals, masked, indirect, nondeterministic atomic_add), native cooperative and CubeK reductions (sum/max/min/Welford; uniform accumulator in COMPOSED_REDUCE; mixed f32+f64 native; domain-scoped qualification) (4x9.11.3); float64<->fp8 refused (uaj.3), float constants in index arithmetic separate (4z8.8)",
+        "native IEEE binary64 pointwise storage/compute (w<=2 16B vectors with mandatory alignment, bitcast f64<->i64, 64-bit bit-level ops, native LdexpOp, transcendentals, masked, indirect, nondeterministic atomic_add), native cooperative and CubeK reductions (sum/max/min/Welford; uniform accumulator in COMPOSED_REDUCE; mixed f32+f64 native; domain-scoped qualification) (4x9.11.3); float64<->fp8 refused (uaj.3)",
     ),
     "fp8 storage (e4m3fn, e5m2)": (
         "dtypes",
@@ -1000,8 +1000,16 @@ SURFACES = {
         "implemented",
         "n-ary signed-int64 max/min (arity >= 2) in index and buffer layout expressions across Python compiler/runtime and Rust native compiler/bridge (4z8.18); launch-invariant positive-divisor proving and host-scalar lifting (4z8.22)",
     ),
-    "Abs in index expressions (reflect padding)": ("index", "missing", "4z8.26"),
-    "float constants in index arithmetic": ("index", "missing", "4z8.8"),
+    "Abs in index expressions (reflect padding)": (
+        "index",
+        "implemented",
+        "unary signed-int64 abs (UB-free) and ternary where over typed boolean predicates (lt/le/gt/ge/eq/ne/and/or/not/bool_constant) across Python compiler/runtime and Rust native compiler/bridge; static and dynamic F.pad(reflect) 1D/2D/3D and STFT reflect indexing compile natively in strict and graceful modes (4z8.26)",
+    ),
+    "float constants in index arithmetic": (
+        "index",
+        "implemented",
+        "consumer-separated address vs typed value_expr/index_expr lowering onto existing semantic SSA (IntTrueDiv, FloatTrueDiv, Float, Rational, ToFloat, FloorToInt/floor, CeilToInt/ceiling, TruncToInt, RoundToInt, TruncToFloat, FloatPow, PowByNatural) preserving pure-int64 subtrees and strict int64 memory addresses; dynamic F.interpolate fwd/bwd compiles natively (4z8.8)",
+    ),
     "multi-dimension reductions": ("index", "missing", "4z8.7"),
     "split/cooperative long reductions": (
         "reduce",

@@ -1,7 +1,8 @@
 """Target-neutral direct signed-i64 index trees; no tensor-derived indices."""
 
 import sympy
-from torch.utils._sympy.functions import FloorDiv, Identity, ModularIndexing
+from sympy.logic.boolalg import BooleanFalse, BooleanTrue
+from torch.utils._sympy.functions import FloorDiv, Identity, ModularIndexing, Where
 from torch.utils._sympy.functions import Max as TorchMax
 from torch.utils._sympy.functions import Min as TorchMin
 
@@ -10,6 +11,14 @@ from cubecl_torch.compiler.errors import UnsupportedCubeCL
 
 MAX_TYPES = (sympy.Max, TorchMax)
 MIN_TYPES = (sympy.Min, TorchMin)
+PRED_CMP_TYPES = {
+    sympy.StrictLessThan: "lt",
+    sympy.LessThan: "le",
+    sympy.StrictGreaterThan: "gt",
+    sympy.GreaterThan: "ge",
+    sympy.Equality: "eq",
+    sympy.Unequality: "ne",
+}
 LIMIT = (1 << 63) - 1
 
 
@@ -47,7 +56,67 @@ def is_positive_domain(expr, linear=None):
         return len(expr.args) >= 2 and all(
             is_positive_domain(a, linear) for a in expr.args
         )
+    if isinstance(expr, Where):
+        return (
+            len(expr.args) == 3
+            and is_positive_domain(expr.args[1], linear)
+            and is_positive_domain(expr.args[2], linear)
+        )
     return False
+
+
+def _encode_predicate(expr, symbols, linear, lift_positive_divisor):
+    if expr is True or expr is False or isinstance(expr, (BooleanTrue, BooleanFalse)):
+        return {"op": "bool_constant", "value": bool(expr)}
+    cmp_op = next((v for t, v in PRED_CMP_TYPES.items() if isinstance(expr, t)), None)
+    if cmp_op is not None:
+        if len(expr.args) != 2:
+            raise UnsupportedCubeCL(
+                f"unsupported index predicate: {expr} ({type(expr).__name__})"
+            )
+        return {
+            "op": cmp_op,
+            "args": [
+                encode(
+                    expr.args[0],
+                    symbols,
+                    linear,
+                    lift_positive_divisor=lift_positive_divisor,
+                ),
+                encode(
+                    expr.args[1],
+                    symbols,
+                    linear,
+                    lift_positive_divisor=lift_positive_divisor,
+                ),
+            ],
+        }
+    if isinstance(expr, sympy.Not):
+        if len(expr.args) != 1:
+            raise UnsupportedCubeCL(
+                f"unsupported index predicate: {expr} ({type(expr).__name__})"
+            )
+        return {
+            "op": "not",
+            "args": [
+                _encode_predicate(expr.args[0], symbols, linear, lift_positive_divisor)
+            ],
+        }
+    if isinstance(expr, (sympy.And, sympy.Or)):
+        if len(expr.args) < 2:
+            raise UnsupportedCubeCL(
+                f"unsupported index predicate: {expr} ({type(expr).__name__})"
+            )
+        return {
+            "op": "and" if isinstance(expr, sympy.And) else "or",
+            "args": [
+                _encode_predicate(a, symbols, linear, lift_positive_divisor)
+                for a in expr.args
+            ],
+        }
+    raise UnsupportedCubeCL(
+        f"unsupported index predicate: {expr} ({type(expr).__name__})"
+    )
 
 
 def _encode_divisor(
@@ -114,6 +183,45 @@ def encode(expr, symbols, linear=None, *, lift_positive_divisor=None):
             linear,
             lift_positive_divisor=lift_positive_divisor,
         )
+    if isinstance(expr, sympy.Abs):
+        if len(expr.args) != 1:
+            raise UnsupportedCubeCL(
+                f"unsupported direct index expression: {expr} ({type(expr).__name__})"
+            )
+        return {
+            "op": "abs",
+            "args": [
+                encode(
+                    expr.args[0],
+                    symbols,
+                    linear,
+                    lift_positive_divisor=lift_positive_divisor,
+                )
+            ],
+        }
+    if isinstance(expr, Where):
+        if len(expr.args) != 3:
+            raise UnsupportedCubeCL(
+                f"unsupported direct index expression: {expr} ({type(expr).__name__})"
+            )
+        return {
+            "op": "where",
+            "args": [
+                _encode_predicate(expr.args[0], symbols, linear, lift_positive_divisor),
+                encode(
+                    expr.args[1],
+                    symbols,
+                    linear,
+                    lift_positive_divisor=lift_positive_divisor,
+                ),
+                encode(
+                    expr.args[2],
+                    symbols,
+                    linear,
+                    lift_positive_divisor=lift_positive_divisor,
+                ),
+            ],
+        }
     if isinstance(expr, ModularIndexing):
         a, b, c = expr.args
         return {
@@ -179,14 +287,62 @@ def encode(expr, symbols, linear=None, *, lift_positive_divisor=None):
     )
 
 
+def _evaluate_predicate(tree, scalars, linear=0):
+    op = tree["op"]
+    if op == "bool_constant":
+        val = tree.get("value")
+        if type(val) is not bool:
+            raise ValueError("bool_constant requires a bool value")
+        return val
+    args = tree.get("args")
+    if not isinstance(args, list):
+        raise TypeError(f"predicate {op!r} missing args")
+    if op in ("lt", "le", "gt", "ge", "eq", "ne"):
+        if len(args) != 2:
+            raise ValueError(f"{op} predicate requires exactly 2 operands")
+        a = evaluate(args[0], scalars, linear)
+        b = evaluate(args[1], scalars, linear)
+        if op == "lt":
+            return a < b
+        if op == "le":
+            return a <= b
+        if op == "gt":
+            return a > b
+        if op == "ge":
+            return a >= b
+        if op == "eq":
+            return a == b
+        return a != b
+    if op == "not":
+        if len(args) != 1:
+            raise ValueError("not predicate requires exactly 1 operand")
+        return not _evaluate_predicate(args[0], scalars, linear)
+    if op in ("and", "or"):
+        if len(args) < 2:
+            raise ValueError(f"{op} predicate requires at least 2 operands")
+        vals = [_evaluate_predicate(a, scalars, linear) for a in args]
+        return all(vals) if op == "and" else any(vals)
+    raise ValueError(f"unknown predicate op {op!r}")
+
+
 def evaluate(tree, scalars, linear=0):
     op = tree["op"]
     if op == "constant":
         result = tree["value"]
+        if type(result) is not int:
+            raise ValueError("constant index expression requires an int value")
     elif op == "linear":
         result = linear
     elif op == "scalar":
         result = scalars[tree["slot"]]
+    elif op == "where":
+        raw_args = tree["args"]
+        if len(raw_args) != 3:
+            raise ValueError("where index expression requires exactly 3 operands")
+        cond = _evaluate_predicate(raw_args[0], scalars, linear)
+        then_val = evaluate(raw_args[1], scalars, linear)
+        else_val = evaluate(raw_args[2], scalars, linear)
+        result = then_val if cond else else_val
     else:
         args = [evaluate(a, scalars, linear) for a in tree["args"]]
         if op == "add":
@@ -194,8 +350,12 @@ def evaluate(tree, scalars, linear=0):
         elif op == "mul":
             result = __import__("math").prod(args)
         elif op == "floor_div":
+            if len(args) != 2 or args[1] == 0:
+                raise ValueError("floor_div requires 2 operands with non-zero divisor")
             result = args[0] // args[1]
         elif op == "mod":
+            if len(args) != 2 or args[1] == 0:
+                raise ValueError("mod requires 2 operands with non-zero divisor")
             result = args[0] % args[1]
         elif op == "max":
             if len(args) < 2:
@@ -205,6 +365,10 @@ def evaluate(tree, scalars, linear=0):
             if len(args) < 2:
                 raise ValueError("min index expression requires at least 2 operands")
             result = min(args)
+        elif op == "abs":
+            if len(args) != 1:
+                raise ValueError("abs index expression requires exactly 1 operand")
+            result = abs(args[0])
         else:
             raise ValueError(op)
     if not -LIMIT <= result <= LIMIT:

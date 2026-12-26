@@ -21,6 +21,61 @@ use cubecl_core::ir::{
 use serde_json::Value;
 use std::collections::HashMap;
 
+/// UB-free signed int64 abs: `x < 0 ? (0u64 - x as u64) as i64 : x`.
+pub(crate) fn index_abs(s: &Scope, x: IrValue) -> Result<IrValue, Error> {
+    let zero_i = constant(s, &serde_json::json!(0), "int64")?;
+    let negative = s.register_with_result(&SLessThanOp::new(s.ctx_mut(), x, zero_i));
+    let u64_ty = ElemType::UInt(UIntKind::U64).to_type(s.ctx());
+    let i64_ty = elem("int64")?.to_type(s.ctx());
+    let zero_u = s.register_with_result(&CastOp::new(s.ctx_mut(), u64_ty, zero_i));
+    let x_u = s.register_with_result(&CastOp::new(s.ctx_mut(), u64_ty, x));
+    let neg_u = s.register_with_result(&ISubOp::new(s.ctx_mut(), zero_u, x_u));
+    let neg_i = s.register_with_result(&CastOp::new(s.ctx_mut(), i64_ty, neg_u));
+    Ok(s.register_with_result(&SelectOp::new(s.ctx_mut(), negative, neg_i, x)))
+}
+
+pub(crate) fn emit_predicate_with<F>(s: &Scope, v: &Value, eval_int: &F) -> Result<IrValue, Error>
+where
+    F: Fn(&Scope, &Value) -> Result<IrValue, Error>,
+{
+    Ok(match v["op"].as_str().unwrap() {
+        "bool_constant" => constant(s, &v["value"], "bool")?,
+        op @ ("lt" | "le" | "gt" | "ge" | "eq" | "ne") => {
+            let args = v["args"].as_array().unwrap();
+            let lhs = eval_int(s, &args[0])?;
+            let rhs = eval_int(s, &args[1])?;
+            match op {
+                "lt" => s.register_with_result(&SLessThanOp::new(s.ctx_mut(), lhs, rhs)),
+                "le" => s.register_with_result(&SLessThanOrEqualOp::new(s.ctx_mut(), lhs, rhs)),
+                "gt" => s.register_with_result(&SGreaterThanOp::new(s.ctx_mut(), lhs, rhs)),
+                "ge" => s.register_with_result(&SGreaterThanOrEqualOp::new(s.ctx_mut(), lhs, rhs)),
+                "eq" => s.register_with_result(&IEqualOp::new(s.ctx_mut(), lhs, rhs)),
+                "ne" => s.register_with_result(&INotEqualOp::new(s.ctx_mut(), lhs, rhs)),
+                _ => unreachable!(),
+            }
+        }
+        "not" => {
+            let args = v["args"].as_array().unwrap();
+            let operand = emit_predicate_with(s, &args[0], eval_int)?;
+            s.register_with_result(&BoolNotOp::new(s.ctx_mut(), operand))
+        }
+        op @ ("and" | "or") => {
+            let args = v["args"].as_array().unwrap();
+            let mut result = emit_predicate_with(s, &args[0], eval_int)?;
+            for arg in &args[1..] {
+                let rhs = emit_predicate_with(s, arg, eval_int)?;
+                result = if op == "and" {
+                    s.register_with_result(&BitwiseAndOp::new(s.ctx_mut(), result, rhs))
+                } else {
+                    s.register_with_result(&BitwiseOrOp::new(s.ctx_mut(), result, rhs))
+                };
+            }
+            result
+        }
+        _ => unreachable!(),
+    })
+}
+
 pub(crate) fn index(
     s: &Scope,
     v: &Value,
@@ -31,6 +86,19 @@ pub(crate) fn index(
         "linear" => linear,
         "constant" => constant(s, &v["value"], "int64")?,
         "scalar" => scalars[v["slot"].as_u64().unwrap() as usize],
+        "abs" => {
+            let args = v["args"].as_array().unwrap();
+            let operand = index(s, &args[0], linear, scalars)?;
+            index_abs(s, operand)?
+        }
+        "where" => {
+            let args = v["args"].as_array().unwrap();
+            let cond =
+                emit_predicate_with(s, &args[0], &|s, expr| index(s, expr, linear, scalars))?;
+            let then_v = index(s, &args[1], linear, scalars)?;
+            let else_v = index(s, &args[2], linear, scalars)?;
+            s.register_with_result(&SelectOp::new(s.ctx_mut(), cond, then_v, else_v))
+        }
         op => {
             let args = v["args"].as_array().unwrap();
             let mut result = index(s, &args[0], linear, scalars)?;

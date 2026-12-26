@@ -100,14 +100,55 @@ fn positive_index(v: &Value, scalars: &[Value]) -> bool {
         Some("min") => v["args"]
             .as_array()
             .is_some_and(|a| a.len() >= 2 && a.iter().all(|x| positive_index(x, scalars))),
+        Some("where") => v["args"].as_array().is_some_and(|a| {
+            a.len() == 3 && positive_index(&a[1], scalars) && positive_index(&a[2], scalars)
+        }),
         _ => false,
     }
+}
+pub(crate) fn check_predicate(v: &Value, scalars: &[Value], linear: bool) -> Result<(), Error> {
+    match v["op"].as_str().ok_or("predicate op missing")? {
+        "bool_constant" => {
+            v["value"]
+                .as_bool()
+                .ok_or("predicate bool_constant missing")?;
+        }
+        "lt" | "le" | "gt" | "ge" | "eq" | "ne" => {
+            let a = v["args"].as_array().ok_or("predicate args")?;
+            if a.len() != 2 {
+                return Err("predicate arity".into());
+            }
+            check_index(&a[0], scalars, linear)?;
+            check_index(&a[1], scalars, linear)?;
+        }
+        "not" => {
+            let a = v["args"].as_array().ok_or("predicate args")?;
+            if a.len() != 1 {
+                return Err("predicate arity".into());
+            }
+            check_predicate(&a[0], scalars, linear)?;
+        }
+        "and" | "or" => {
+            let a = v["args"].as_array().ok_or("predicate args")?;
+            if a.len() < 2 {
+                return Err("predicate arity".into());
+            }
+            for x in a {
+                check_predicate(x, scalars, linear)?;
+            }
+        }
+        _ => return Err("unsupported index predicate".into()),
+    }
+    Ok(())
 }
 pub(crate) fn check_index(v: &Value, scalars: &[Value], linear: bool) -> Result<(), Error> {
     match v["op"].as_str().ok_or("index op missing")? {
         "linear" if linear => {}
         "constant" => {
-            v["value"].as_i64().ok_or("index constant missing")?;
+            let val = v["value"].as_i64().ok_or("index constant missing")?;
+            if val == i64::MIN {
+                return Err("index constant outside bounded signed i64".into());
+            }
         }
         "scalar" => {
             let slot = v["slot"].as_u64().ok_or("scalar slot missing")? as usize;
@@ -117,6 +158,22 @@ pub(crate) fn check_index(v: &Value, scalars: &[Value], linear: bool) -> Result<
             if scalars[slot]["dtype"] != "int64" {
                 return Err("index expression references a float scalar value".into());
             }
+        }
+        "abs" => {
+            let a = v["args"].as_array().ok_or("index args")?;
+            if a.len() != 1 {
+                return Err("index arity".into());
+            }
+            check_index(&a[0], scalars, linear)?;
+        }
+        "where" => {
+            let a = v["args"].as_array().ok_or("index args")?;
+            if a.len() != 3 {
+                return Err("index arity".into());
+            }
+            check_predicate(&a[0], scalars, linear)?;
+            check_index(&a[1], scalars, linear)?;
+            check_index(&a[2], scalars, linear)?;
         }
         "add" | "mul" | "floor_div" | "mod" | "max" | "min" => {
             let a = v["args"].as_array().ok_or("index args")?;

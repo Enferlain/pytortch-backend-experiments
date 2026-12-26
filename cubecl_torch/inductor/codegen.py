@@ -16,17 +16,40 @@ import traceback
 
 import sympy
 import torch
+from sympy.logic.boolalg import BooleanFalse, BooleanTrue
 from torch._inductor import config
 from torch._inductor.choices import InductorChoices
 from torch._inductor.codegen.simd import CantSplit, SIMDKernel, SIMDScheduling
 from torch._inductor.virtualized import OpsWrapper, V, ops
 from torch._prims_common import get_computation_dtype
 from torch.utils._ordered_set import OrderedSet
-from torch.utils._sympy.functions import FloorDiv, safe_gcd
+from torch.utils._sympy.functions import (
+    CeilToInt,
+    FloatPow,
+    FloatTrueDiv,
+    FloorDiv,
+    FloorToInt,
+    Identity,
+    IntTrueDiv,
+    ModularIndexing,
+    PowByNatural,
+    RoundToInt,
+    ToFloat,
+    TruncToFloat,
+    TruncToInt,
+    Where,
+    safe_gcd,
+)
 
-from cubecl_torch.compiler.descriptor import MAX_BUFFERS
+from cubecl_torch.compiler.descriptor import MAX_BUFFERS, MAX_RANK
 from cubecl_torch.compiler.errors import UnsupportedCubeCL
-from cubecl_torch.compiler.indexing import encode
+from cubecl_torch.compiler.indexing import (
+    MAX_TYPES,
+    MIN_TYPES,
+    PRED_CMP_TYPES,
+    encode,
+    is_positive_domain,
+)
 from cubecl_torch.compiler.nvrtc import Numerics
 from cubecl_torch.compiler.plan import PhysicalKernelPlan, ReductionPlan
 from cubecl_torch.inductor import diagnostics
@@ -44,6 +67,7 @@ from cubecl_torch.inductor.admission import (
     VALUES,
     WELFORD,
     fusion_allowed,
+    has_value_only_sympy_ops,
     prove_positive_divisor,
     reduction_supported,
     scalar_input,
@@ -458,7 +482,7 @@ class CubeCLKernel(SIMDKernel):
             for i, s in enumerate(self.runtime_symbols)
         ]
 
-    def check_index(self, index):
+    def _expand_range_expr(self, index):
         expanded = self.simplify_indexing(index)
         substitutions = {s: e.expr for s, e in self.range_tree_nodes.items()}
         # Range entries can reference other entries. Resolve until no range symbol remains.
@@ -467,6 +491,9 @@ class CubeCLKernel(SIMDKernel):
             if new == expanded:
                 break
             expanded = new
+        return expanded
+
+    def _encode_expanded_index(self, expanded):
         if self.indirect_values:
             return self.indirect_index(expanded)
         if not self.reduction_kernel:
@@ -500,6 +527,224 @@ class CubeCLKernel(SIMDKernel):
             }
 
         return replace(tree)
+
+    def check_index(self, index):
+        return self._encode_expanded_index(self._expand_range_expr(index))
+
+    def _forbidden_value_symbols(self):
+        forbidden = {self.range_trees[0].index_sym()}
+        if self.reduction_kernel:
+            forbidden.add(self.range_trees[1].index_sym())
+        forbidden.update(self.indirect_values.keys())
+        return frozenset(forbidden)
+
+    def _emit_integer_index_value(self, subexpr):
+        return self.emit(
+            "index",
+            dtype=torch.int64,
+            semantic=torch.int64,
+            index=self._encode_expanded_index(subexpr),
+        )
+
+    def _lower_positive_divisor_value(self, divisor_expr, parent_expr, label):
+        divisor_expr = sympy.sympify(divisor_expr)
+        forbidden = self._forbidden_value_symbols()
+        if not has_value_only_sympy_ops(divisor_expr) and not (
+            divisor_expr.free_symbols & forbidden
+        ):
+            if is_positive_domain(divisor_expr):
+                return self._emit_integer_index_value(divisor_expr)
+            lifted = self.lift_positive_divisor(divisor_expr, forbidden=forbidden)
+            if lifted is not None:
+                return self.emit(
+                    "index",
+                    dtype=torch.int64,
+                    semantic=torch.int64,
+                    index=lifted,
+                )
+        raise UnsupportedCubeCL(
+            f"index {label} must be provably positive: {parent_expr}"
+        )
+
+    def _lower_sympy_predicate(self, expr):
+        if (
+            expr is True
+            or expr is False
+            or isinstance(expr, (BooleanTrue, BooleanFalse))
+        ):
+            return CubeCLOps.constant(bool(expr), torch.bool)
+        cmp_op = next(
+            (v for t, v in PRED_CMP_TYPES.items() if isinstance(expr, t)), None
+        )
+        if cmp_op is not None:
+            if len(expr.args) != 2:
+                raise UnsupportedCubeCL(f"unsupported value predicate: {expr}")
+            lhs = self._lower_sympy_value(expr.args[0])
+            rhs = self._lower_sympy_value(expr.args[1])
+            if lhs.dtype != rhs.dtype:
+                lhs = self.convert(lhs, torch.float64)
+                rhs = self.convert(rhs, torch.float64)
+            return self.operation(cmp_op, lhs, rhs)
+        if isinstance(expr, sympy.Not):
+            if len(expr.args) != 1:
+                raise UnsupportedCubeCL(f"unsupported value predicate: {expr}")
+            return CubeCLOps.logical_not(self._lower_sympy_predicate(expr.args[0]))
+        if isinstance(expr, (sympy.And, sympy.Or)):
+            if len(expr.args) < 2:
+                raise UnsupportedCubeCL(f"unsupported value predicate: {expr}")
+            op_name = "bitwise_and" if isinstance(expr, sympy.And) else "bitwise_or"
+            acc = self._lower_sympy_predicate(expr.args[0])
+            for arg in expr.args[1:]:
+                acc = self.operation(op_name, acc, self._lower_sympy_predicate(arg))
+            return acc
+        raise UnsupportedCubeCL(
+            f"unsupported value predicate: {expr} ({type(expr).__name__})"
+        )
+
+    def _lower_sympy_value(self, expr):
+        expr = sympy.sympify(expr)
+        # Preserve maximal pure-integer subtrees in exact signed int64 without
+        # breaking them up or converting them to float64.
+        if (
+            not has_value_only_sympy_ops(expr)
+            and not isinstance(
+                expr, (BooleanTrue, BooleanFalse, sympy.And, sympy.Or, sympy.Not)
+            )
+            and not any(isinstance(expr, t) for t in PRED_CMP_TYPES)
+        ):
+            return self._emit_integer_index_value(expr)
+        if isinstance(expr, (sympy.Float, sympy.Rational)):
+            return CubeCLOps.constant(float(expr), torch.float64)
+        if isinstance(expr, Identity):
+            return self._lower_sympy_value(expr.args[0])
+        if isinstance(expr, ToFloat):
+            return self.convert(self._lower_sympy_value(expr.args[0]), torch.float64)
+        if isinstance(expr, (IntTrueDiv, FloatTrueDiv)):
+            lhs = self.convert(self._lower_sympy_value(expr.args[0]), torch.float64)
+            rhs = self.convert(self._lower_sympy_value(expr.args[1]), torch.float64)
+            return self.operation("truediv", lhs, rhs)
+        if isinstance(expr, (FloorToInt, sympy.floor)):
+            v = self._lower_sympy_value(expr.args[0])
+            if v.dtype == torch.int64:
+                return v
+            return self.convert(
+                self.operation("floor", self.convert(v, torch.float64)), torch.int64
+            )
+        if isinstance(expr, (CeilToInt, sympy.ceiling)):
+            v = self._lower_sympy_value(expr.args[0])
+            if v.dtype == torch.int64:
+                return v
+            return self.convert(
+                self.operation("ceil", self.convert(v, torch.float64)), torch.int64
+            )
+        if isinstance(expr, TruncToInt):
+            v = self._lower_sympy_value(expr.args[0])
+            if v.dtype == torch.int64:
+                return v
+            return self.convert(
+                self.operation("trunc", self.convert(v, torch.float64)), torch.int64
+            )
+        if isinstance(expr, RoundToInt):
+            v = self._lower_sympy_value(expr.args[0])
+            if v.dtype == torch.int64:
+                return v
+            return self.convert(
+                self.operation("round", self.convert(v, torch.float64)), torch.int64
+            )
+        if isinstance(expr, TruncToFloat):
+            v = self.convert(self._lower_sympy_value(expr.args[0]), torch.float64)
+            truncated = self.operation("trunc", v)
+            # Canonicalize -0.0 -> +0.0 matching TritonPrinter._print_TruncToFloat.
+            return self.operation(
+                "add", truncated, CubeCLOps.constant(0.0, torch.float64)
+            )
+        if isinstance(expr, (FloatPow, PowByNatural)):
+            base = self.convert(self._lower_sympy_value(expr.args[0]), torch.float64)
+            exp = self.convert(self._lower_sympy_value(expr.args[1]), torch.float64)
+            return self.operation("pow", base, exp)
+        if isinstance(expr, sympy.Pow):
+            base = self._lower_sympy_value(expr.args[0])
+            exp_expr = expr.args[1]
+            if (
+                base.dtype == torch.int64
+                and isinstance(exp_expr, sympy.Integer)
+                and 0 <= int(exp_expr) <= MAX_RANK
+            ):
+                k = int(exp_expr)
+                if k == 0:
+                    return CubeCLOps.constant(1, torch.int64)
+                acc = base
+                for _ in range(k - 1):
+                    acc = self.operation("mul", acc, base)
+                return acc
+            return self.operation(
+                "pow",
+                self.convert(base, torch.float64),
+                self.convert(self._lower_sympy_value(exp_expr), torch.float64),
+            )
+        if isinstance(expr, sympy.Abs):
+            return self.operation("abs", self._lower_sympy_value(expr.args[0]))
+        if isinstance(expr, (sympy.Add, sympy.Mul)):
+            op_name = "add" if isinstance(expr, sympy.Add) else "mul"
+            vals = [self._lower_sympy_value(a) for a in expr.args]
+            if any(v.dtype == torch.float64 for v in vals):
+                vals = [self.convert(v, torch.float64) for v in vals]
+            acc = vals[0]
+            for v in vals[1:]:
+                acc = self.operation(op_name, acc, v)
+            return acc
+        if isinstance(expr, (*MAX_TYPES, *MIN_TYPES)):
+            op_name = "maximum" if isinstance(expr, MAX_TYPES) else "minimum"
+            vals = [self._lower_sympy_value(a) for a in expr.args]
+            if any(v.dtype == torch.float64 for v in vals):
+                vals = [self.convert(v, torch.float64) for v in vals]
+            acc = vals[0]
+            for v in vals[1:]:
+                acc = self.operation(op_name, acc, v)
+            return acc
+        if isinstance(expr, Where):
+            cond = self._lower_sympy_predicate(expr.args[0])
+            t_val = self._lower_sympy_value(expr.args[1])
+            e_val = self._lower_sympy_value(expr.args[2])
+            if t_val.dtype != e_val.dtype:
+                t_val = self.convert(t_val, torch.float64)
+                e_val = self.convert(e_val, torch.float64)
+            return self.operation("where", cond, t_val, e_val)
+        if isinstance(expr, (FloorDiv, sympy.Mod)):
+            lhs = self._lower_sympy_value(expr.args[0])
+            if lhs.dtype != torch.int64:
+                raise UnsupportedCubeCL(
+                    f"floating-point floor_div/mod in value expression unsupported: {expr}"
+                )
+            rhs = self._lower_positive_divisor_value(
+                expr.args[1],
+                expr,
+                "divisor" if isinstance(expr, FloorDiv) else "modulus",
+            )
+            if isinstance(expr, FloorDiv):
+                return self.operation("floordiv", lhs, rhs)
+            return CubeCLOps.remainder(lhs, rhs)
+        if isinstance(expr, ModularIndexing):
+            a, b, c = expr.args
+            q = self._lower_sympy_value(FloorDiv(a, b))
+            if q.dtype != torch.int64:
+                raise UnsupportedCubeCL(
+                    f"floating-point modulus in value expression unsupported: {expr}"
+                )
+            mod = self._lower_positive_divisor_value(c, expr, "modulus")
+            return CubeCLOps.remainder(q, mod)
+        raise UnsupportedCubeCL(
+            f"unsupported value expression: {expr} ({type(expr).__name__})"
+        )
+
+    def lower_value_expr(self, expr, dtype):
+        expanded = self._expand_range_expr(expr)
+        if not has_value_only_sympy_ops(expanded):
+            # Preserve exact existing single-op integer path (0 corpus diffs).
+            value = self._emit_integer_index_value(expanded)
+            return self.convert(value, get_computation_dtype(dtype), semantic=dtype)
+        value = self._lower_sympy_value(expanded)
+        return CubeCLOps.to_dtype(value, dtype)
 
     def indirect_index(self, expanded):
         """An index over tensor-derived values: they read as their SSA ids."""

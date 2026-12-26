@@ -6,7 +6,7 @@ use cubecl_core::ir::{
     dialect::{
         bitwise::{BitwiseXorOp, ShiftRightOp},
         cmp::{SMaxOp, SMinOp},
-        general::CastOp,
+        general::{CastOp, SelectOp},
         math::{IAddOp, IMulOp},
     },
     pliron::{attribute::boxed_attr_cast, builtin::ops::ConstantOp, value::Value as IrValue},
@@ -345,6 +345,47 @@ pub fn build(d: &Value) -> Result<cubecl_runtime::kernel::KernelDefinition, Erro
     pointwise::scalar::build_with(d, 4, validate, emit)
 }
 
+fn checked_predicate(
+    v: &Value,
+    scalars: &[Value],
+    values: &HashMap<String, String>,
+    checked: &HashSet<String>,
+) -> Result<(), Error> {
+    match v["op"].as_str().ok_or("predicate op missing")? {
+        "bool_constant" => {
+            v["value"]
+                .as_bool()
+                .ok_or("predicate bool_constant missing")?;
+        }
+        "lt" | "le" | "gt" | "ge" | "eq" | "ne" => {
+            let args = v["args"].as_array().ok_or("predicate operands")?;
+            if args.len() != 2 {
+                return Err("predicate arity".into());
+            }
+            checked_index(&args[0], scalars, values, checked)?;
+            checked_index(&args[1], scalars, values, checked)?;
+        }
+        "not" => {
+            let args = v["args"].as_array().ok_or("predicate operands")?;
+            if args.len() != 1 {
+                return Err("predicate arity".into());
+            }
+            checked_predicate(&args[0], scalars, values, checked)?;
+        }
+        "and" | "or" => {
+            let args = v["args"].as_array().ok_or("predicate operands")?;
+            if args.len() < 2 {
+                return Err("predicate arity".into());
+            }
+            for a in args {
+                checked_predicate(a, scalars, values, checked)?;
+            }
+        }
+        _ => return Err("unsupported address predicate".into()),
+    }
+    Ok(())
+}
+
 fn checked_index(
     v: &Value,
     scalars: &[Value],
@@ -362,6 +403,23 @@ fn checked_index(
         {
             return Err("indirect reference requires i64 SSA".into());
         }
+        return Ok(());
+    }
+    if v["op"] == "abs" {
+        let args = v["args"].as_array().ok_or("address operands")?;
+        if args.len() != 1 {
+            return Err("address arity".into());
+        }
+        return checked_index(&args[0], scalars, values, checked);
+    }
+    if v["op"] == "where" {
+        let args = v["args"].as_array().ok_or("address operands")?;
+        if args.len() != 3 {
+            return Err("address arity".into());
+        }
+        checked_predicate(&args[0], scalars, values, checked)?;
+        checked_index(&args[1], scalars, values, checked)?;
+        checked_index(&args[2], scalars, values, checked)?;
         return Ok(());
     }
     if matches!(
@@ -404,6 +462,20 @@ fn address(
 ) -> Result<IrValue, Error> {
     if v["op"] == "value" {
         return Ok(values[v["id"].as_str().unwrap()]);
+    }
+    if v["op"] == "abs" {
+        let args = v["args"].as_array().unwrap();
+        let operand = address(s, &args[0], linear, scalars, values)?;
+        return semantic::index_abs(s, operand);
+    }
+    if v["op"] == "where" {
+        let args = v["args"].as_array().unwrap();
+        let cond = semantic::emit_predicate_with(s, &args[0], &|s, expr| {
+            address(s, expr, linear, scalars, values)
+        })?;
+        let then_v = address(s, &args[1], linear, scalars, values)?;
+        let else_v = address(s, &args[2], linear, scalars, values)?;
+        return Ok(s.register_with_result(&SelectOp::new(s.ctx_mut(), cond, then_v, else_v)));
     }
     if matches!(v["op"].as_str(), Some("add" | "mul" | "max" | "min")) {
         let args = v["args"].as_array().unwrap();
