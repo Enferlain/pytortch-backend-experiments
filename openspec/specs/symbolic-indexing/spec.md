@@ -68,8 +68,8 @@ positive `int64` runtime scalar slot checked on every launch.
 
 #### Scenario: Dynamic GroupNorm channels-per-group divisor compiles and guards C < groups
 
-- **WHEN** `torch.nn.GroupNorm` is compiled with `dynamic=True` and `fallback="strict"` across valid channel counts and spatial sizes
-- **THEN** the channels-per-group divisor (`s_C // groups`) compiles natively through CubeCL, matches eager outputs and gradients across shapes, and triggers guard failure / recompilation rather than running an invalid kernel if called with `C < groups`
+- **WHEN** `torch.nn.functional.group_norm` / `torch.nn.GroupNorm` is compiled with `dynamic=True` across valid channel counts and spatial sizes
+- **THEN** single-reduction-dimension forward (`N = 1`, square spatial dimensions) compiles and executes strictly (`fallback="strict"`) through CubeCL, matches eager outputs across shapes, and triggers guard failure / recompilation rather than running an invalid kernel if called with `C < groups`; multi-dimensional forward/backward paths remain gated only by multi-dimensional reduction support (`4z8.7`), emitting zero symbolic-indexing rejections under graceful fallback
 
 #### Scenario: Derived positive dynamic divisors in training workloads compile natively
 

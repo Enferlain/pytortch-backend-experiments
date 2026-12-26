@@ -16,6 +16,7 @@ against an eager reference computed in the same process.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import os
 import subprocess
 import sys
@@ -96,6 +97,46 @@ def source_revision(path: Path) -> str:
         ).stdout.strip()
     except (OSError, subprocess.CalledProcessError):
         return "unknown"
+
+
+def source_tree_state(path: Path) -> dict[str, object]:
+    """Record whether ``path``'s git worktree is dirty and, if so, a content digest."""
+    try:
+        status = subprocess.run(
+            ["git", "-C", str(path), "status", "--porcelain", "--untracked-files=all"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.splitlines()
+    except (OSError, subprocess.CalledProcessError):
+        return {"dirty": None}
+    if not status:
+        return {"dirty": False}
+    digest = hashlib.sha256()
+    try:
+        diff = subprocess.run(
+            ["git", "-C", str(path), "diff", "--binary", "HEAD"],
+            capture_output=True,
+            check=True,
+        ).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return {"dirty": True, "changed_files": len(status), "worktree_sha256": None}
+    digest.update(b"DIFF\0")
+    digest.update(diff)
+    for line in sorted(status):
+        if line.startswith("?? "):
+            rel = line[3:]
+            file_path = path / rel
+            digest.update(b"UNTRACKED\0")
+            digest.update(rel.encode("utf-8", errors="surrogateescape"))
+            digest.update(b"\0")
+            if file_path.is_file():
+                digest.update(file_path.read_bytes())
+    return {
+        "dirty": True,
+        "changed_files": len(status),
+        "worktree_sha256": digest.hexdigest(),
+    }
 
 
 def _model_step(model, forward, target, parameters):

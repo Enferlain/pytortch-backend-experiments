@@ -114,7 +114,7 @@ if args.path == "cubecl":
         )
 gil("after_backend_import")
 
-from scoreboard.workloads import WORKLOADS, source_revision
+from scoreboard.workloads import WORKLOADS, source_revision, source_tree_state
 
 workload = WORKLOADS[args.workload]
 device = torch.device(args.device)
@@ -132,6 +132,9 @@ result["environment"].update(
     revisions={
         "experiments": source_revision(ROOT),
         workload.name + "_source": source_revision(workload.source),
+    },
+    worktree={
+        "experiments": source_tree_state(ROOT),
     },
 )
 result["compile_requested"] = dict(workload.compile)
