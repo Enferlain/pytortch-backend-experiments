@@ -59,7 +59,7 @@ pub(crate) fn eval_index_expr(expr: &Value, scalars: &[i64]) -> Result<i64, Stri
                 .copied()
                 .ok_or_else(|| format!("runtime scalar slot {slot} out of range"))
         }
-        "add" | "mul" | "floor_div" | "mod" => {
+        "add" | "mul" | "floor_div" | "mod" | "max" | "min" => {
             let raw_args = expr["args"]
                 .as_array()
                 .ok_or_else(|| format!("{op} missing args"))?;
@@ -95,6 +95,18 @@ pub(crate) fn eval_index_expr(expr: &Value, scalars: &[i64]) -> Result<i64, Stri
                     }
                     a.checked_rem_euclid(*b)
                         .ok_or_else(|| "index mod overflow".to_string())
+                }
+                "max" => {
+                    if args.len() < 2 {
+                        return Err("max expects at least 2 args".into());
+                    }
+                    Ok(args.into_iter().max().unwrap())
+                }
+                "min" => {
+                    if args.len() < 2 {
+                        return Err("min expects at least 2 args".into());
+                    }
+                    Ok(args.into_iter().min().unwrap())
                 }
                 _ => unreachable!(),
             }
@@ -755,5 +767,49 @@ impl ComposedBody {
             self.accumulator_elem,
             self.retention_summary.clone(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::eval_index_expr;
+    use serde_json::json;
+
+    #[test]
+    fn eval_index_expr_max_min_signed_and_arity() {
+        let scalars = [10i64, -5i64, 0i64];
+        let max_expr = json!({
+            "op": "max",
+            "args": [
+                {"op": "constant", "value": 1},
+                {"op": "scalar", "slot": 1},
+                {"op": "scalar", "slot": 0}
+            ]
+        });
+        assert_eq!(eval_index_expr(&max_expr, &scalars).unwrap(), 10);
+
+        let max_neg = json!({
+            "op": "max",
+            "args": [
+                {"op": "constant", "value": -100},
+                {"op": "scalar", "slot": 1}
+            ]
+        });
+        assert_eq!(eval_index_expr(&max_neg, &scalars).unwrap(), -5);
+
+        let min_expr = json!({
+            "op": "min",
+            "args": [
+                {"op": "scalar", "slot": 0},
+                {"op": "scalar", "slot": 1},
+                {"op": "scalar", "slot": 2}
+            ]
+        });
+        assert_eq!(eval_index_expr(&min_expr, &scalars).unwrap(), -5);
+
+        for op in ["max", "min"] {
+            let bad = json!({"op": op, "args": [{"op": "constant", "value": 1}]});
+            assert!(eval_index_expr(&bad, &scalars).is_err());
+        }
     }
 }

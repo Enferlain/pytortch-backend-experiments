@@ -192,9 +192,143 @@ def test_signed_i64_floor_mod_encoding():
         # Rust positive_index rejects FloorDiv and linear divisors even when SymPy says positive.
         (FloorDiv(i, FloorDiv(n, 2)), i),
         (FloorDiv(n, pos_linear), pos_linear),
+        # Min with any non-positive branch is not structurally positive.
+        (FloorDiv(i, sympy.Min(n, unknown)), i),
+        (FloorDiv(i, sympy.Max(0, unknown)), i),
     ):
         with pytest.raises(UnsupportedCubeCL, match="positive"):
             encode(expr, lambda s: 0, lin)
+
+    # Max with a positive branch and Min with all positive branches are structurally positive.
+    for expr in (
+        sympy.Max(1, unknown - 1),
+        sympy.Min(n, 4, n + 2),
+        FloorDiv(i, sympy.Max(1, unknown - 1)),
+        ModularIndexing(i, 1, sympy.Max(1, unknown - 1)),
+        FloorDiv(i, sympy.Min(n, 4)),
+    ):
+        tree = encode(expr, lambda s: 0 if s == n else 1, i)
+        for v in (-9, -1, 0, 5, 257):
+            for unk_val in (-5, 0, 1, 7):
+                expected = int(expr.subs({i: v, n: 16, unknown: unk_val}))
+                assert evaluate(tree, [16, unk_val], v) == expected
+
+    # Optional lift_positive_divisor hook lifts launch-invariant divisors without lifting linear.
+    lifted_seen = []
+
+    def lift_fn(div):
+        lifted_seen.append(div)
+        return {"op": "scalar", "slot": 1}
+
+    lifted_tree = encode(
+        ModularIndexing(i, 1, FloorDiv(n, 2)),
+        lambda s: 0,
+        i,
+        lift_positive_divisor=lift_fn,
+    )
+    assert lifted_tree == {
+        "op": "mod",
+        "args": [
+            {"op": "linear"},
+            {"op": "scalar", "slot": 1},
+        ],
+    }
+    assert lifted_seen == [FloorDiv(n, 2)]
+    # Loop-dependent divisor must never be lifted.
+    with pytest.raises(UnsupportedCubeCL, match="positive"):
+        encode(
+            FloorDiv(n, pos_linear),
+            lambda s: 0,
+            pos_linear,
+            lift_positive_divisor=lift_fn,
+        )
+
+
+def test_max_min_rules_descriptor_and_interval_bounds():
+    from cubecl_torch.compiler.descriptor import validate
+    from cubecl_torch.compiler.errors import MalformedDescriptor
+    from cubecl_torch.runtime import rules, validation
+
+    # rules.evaluate handles n-ary max/min over negative, zero, and boundary i64 values.
+    max_rule = {
+        "op": "max",
+        "args": [
+            {"op": "constant", "value": -100},
+            {"op": "scalar", "slot": 0},
+            {"op": "constant", "value": 1},
+        ],
+    }
+    min_rule = {
+        "op": "min",
+        "args": [
+            {"op": "scalar", "slot": 0},
+            {"op": "scalar", "slot": 1},
+            {"op": "constant", "value": 5},
+        ],
+    }
+    assert rules.evaluate(max_rule, [-7, 2]) == 1
+    assert rules.evaluate(max_rule, [42, 2]) == 42
+    assert rules.evaluate(min_rule, [10, -3]) == -3
+    assert rules.evaluate(min_rule, [10, 20]) == 5
+
+    # Arity < 2 is rejected in rules.evaluate and descriptor.validate.
+    for op_name in ("max", "min"):
+        bad_rule = {"op": op_name, "args": [{"op": "constant", "value": 1}]}
+        with pytest.raises(ValueError, match="at least 2"):
+            rules.evaluate(bad_rule, [])
+        d = copy.deepcopy(captured("add-float32"))
+        d["buffers"][0]["stride"][0] = bad_rule
+        with pytest.raises(MalformedDescriptor, match="at least 2"):
+            validate(d)
+
+    # validation._is_pure_scalar and _index_range compute exact tight bounds for max/min.
+    assert validation._is_pure_scalar(max_rule) is True
+    assert validation._is_pure_scalar(min_rule) is True
+    lin_max = {
+        "op": "max",
+        "args": [{"op": "constant", "value": 3}, {"op": "linear"}],
+    }
+    lin_min = {
+        "op": "min",
+        "args": [{"op": "constant", "value": 5}, {"op": "linear"}],
+    }
+    assert validation._index_range(lin_max, (), 10, None) == (3, 9)
+    assert validation._index_range(lin_min, (), 10, None) == (0, 5)
+    assert validation._index_range(lin_max, (), 2, None) == (3, 3)
+
+    # PyTorch's torch.utils._sympy.functions.Max/Min do not subclass sympy.Max/Min;
+    # compiler.indexing.encode and evaluate must handle both identically.
+    import sympy
+    from torch.utils._sympy.functions import FloorDiv
+    from torch.utils._sympy.functions import Max as TorchMax
+    from torch.utils._sympy.functions import Min as TorchMin
+
+    from cubecl_torch.compiler.indexing import encode, evaluate, is_positive_domain
+
+    s0 = sympy.Symbol("s0", integer=True, positive=True)
+    x = sympy.Symbol("x", integer=True, nonnegative=True)
+    for max_cls, min_cls in ((sympy.Max, sympy.Min), (TorchMax, TorchMin)):
+        m_pos = max_cls(1, s0 - 1)
+        m_min = min_cls(s0, x + 2)
+        assert is_positive_domain(m_pos, x) is True
+        assert is_positive_domain(min_cls(s0, 4), x) is True
+        assert is_positive_domain(min_cls(s0, -1), x) is False
+        slots: dict[sympy.Symbol, int] = {}
+
+        def bind(sym, _slots=slots):
+            return _slots.setdefault(sym, len(_slots))
+
+        enc_max = encode(m_pos, bind, x)
+        assert enc_max["op"] == "max" and len(enc_max["args"]) == 2
+        assert evaluate(enc_max, [5], 0) == 4
+        assert evaluate(enc_max, [1], 0) == 1
+        enc_min = encode(m_min, bind, x)
+        assert enc_min["op"] == "min" and len(enc_min["args"]) == 2
+        assert evaluate(enc_min, [5], 1) == 3
+        assert evaluate(enc_min, [5], 10) == 5
+        enc_div = encode(FloorDiv(x, m_pos), bind, x)
+        assert enc_div["op"] == "floor_div"
+        assert evaluate(enc_div, [5], 11) == 2
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")

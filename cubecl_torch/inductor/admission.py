@@ -25,6 +25,112 @@ from cubecl_torch.inductor import diagnostics, rejections
 from cubecl_torch.inductor.diagnostics import TraceLog
 from cubecl_torch.runtime import dtypes
 
+MAX_SCALARS = 32
+
+
+def prove_positive_divisor(
+    divisor,
+    forbidden_symbols=frozenset(),
+    *,
+    install_guard=False,
+    sizevars=None,
+    _visiting=None,
+):
+    """Return canonical launch-invariant ``raw`` iff ``divisor`` is provably/guardably > 0.
+
+    Resolves ``sizevars.remove_precomputed_replacements``, refuses any expression
+    referencing ``forbidden_symbols`` (iteration/reduction/indirect vars),
+    checks outer positivity eligibility and recursively validates all inner
+    divisors side-effect-free (preferring guard-free ``statically_known_gt``
+    and refusing unprovable unbacked symbols / non-positive hints) before
+    optionally installing Dynamo guards (when ``install_guard=True``), so
+    refused expressions never leak partial ``ShapeEnv`` guards.
+    """
+    from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
+
+    sizevars = getattr(V.graph, "sizevars", None) if sizevars is None else sizevars
+    if sizevars is None:
+        return None
+    raw = sizevars.remove_precomputed_replacements(sympy.sympify(divisor))
+    if raw.free_symbols & forbidden_symbols:
+        return None
+    visiting = set() if _visiting is None else _visiting
+    if raw in visiting:
+        return None
+    visiting.add(raw)
+    try:
+        # Phase 1 (guard-free): verify outer positivity eligibility before
+        # recursing into inner divisors so refused expressions never leak guards.
+        statically_positive = sizevars.statically_known_gt(raw, 0)
+        if not statically_positive:
+            if free_unbacked_symbols(raw):
+                return None
+            try:
+                hint = sizevars.shape_env.guarding_hint_or_throw(raw)
+            except Exception:  # noqa: BLE001 - unbacked/unbound symbol
+                return None
+            if hint <= 0:
+                return None
+
+        # Validate that ``raw`` itself is a valid signed-i64 index/rule AST
+        # and recursively prove any inner divisors side-effect-free first.
+        inner_divs = []
+
+        def _check_inner(inner_div):
+            inner_raw = prove_positive_divisor(
+                inner_div,
+                forbidden_symbols,
+                install_guard=False,
+                sizevars=sizevars,
+                _visiting=visiting,
+            )
+            if inner_raw is None:
+                return None
+            inner_divs.append(inner_div)
+            return {"op": "scalar", "slot": 0}
+
+        try:
+            encode(raw, lambda _s: 0, lift_positive_divisor=_check_inner)
+        except UnsupportedCubeCL:
+            return None
+
+        # Phase 2: install guards only once outer and all inner divisors pass.
+        if install_guard:
+            for inner_div in inner_divs:
+                if (
+                    prove_positive_divisor(
+                        inner_div,
+                        forbidden_symbols,
+                        install_guard=True,
+                        sizevars=sizevars,
+                        _visiting=visiting,
+                    )
+                    is None
+                ):
+                    return None
+            if not statically_positive:
+                try:
+                    if not sizevars.evaluate_expr(raw > 0):
+                        return None
+                except Exception:  # noqa: BLE001 - unguardable expr
+                    return None
+        return raw
+    finally:
+        visiting.discard(raw)
+
+
+def make_admission_positive_lifter(forbidden_symbols=frozenset(), *, sizevars=None):
+    """Side-effect-free ``lift_positive_divisor`` callback for pre-fusion admission."""
+
+    def _lift(divisor):
+        raw = prove_positive_divisor(
+            divisor, forbidden_symbols, install_guard=False, sizevars=sizevars
+        )
+        return None if raw is None else {"op": "scalar", "slot": 0}
+
+    return _lift
+
+
 TRACE = TraceLog()
 FLOATS = tuple(
     dtypes.BY_NAME[name].torch_dtype
@@ -619,6 +725,12 @@ def body_reasons(n, path):
     if len(writes) != 1:
         yield "one output per node required"
     variables = {v: i for i, v in enumerate(body.iter_vars)}
+    forbidden = (
+        frozenset(body.iter_vars)
+        | frozenset(getattr(body, "reduce_vars", ()))
+        | frozenset(body.indirect_vars)
+    )
+    body_lifter = make_admission_positive_lifter(forbidden)
     for expr in [
         *body.indexing_exprs.values(),
         *ranges,
@@ -626,7 +738,11 @@ def body_reasons(n, path):
         sympy.prod(ranges),
     ]:
         try:
-            encode(expr, lambda s: variables.get(s, 0))
+            encode(
+                expr,
+                lambda s: variables.get(s, 0),
+                lift_positive_divisor=body_lifter,
+            )
         except UnsupportedCubeCL as error:
             yield str(error)
     admitted = OPS | frozenset(path.extra_ops)
@@ -849,9 +965,10 @@ def body_reasons(n, path):
         ):
             yield "layout/stride unsupported"
             continue
+        layout_lifter = make_admission_positive_lifter()
         for expr in [*l.size, *l.stride, l.offset]:
             try:
-                encode(expr, lambda symbol: 0)
+                encode(expr, lambda symbol: 0, lift_positive_divisor=layout_lifter)
             except UnsupportedCubeCL as error:
                 yield "layout/index expression unsupported: " + str(error)
                 break

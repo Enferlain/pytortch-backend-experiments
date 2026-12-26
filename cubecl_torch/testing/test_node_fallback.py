@@ -329,9 +329,7 @@ import sys
 from cubecl_torch.inductor import kernels
 from cubecl_torch.inductor.fallback import FallbackRecorder
 
-# 1. Dynamic Max() slice (4z8.18) alongside clean-shape CubeCL ops:
-#    Pass 2 should fallback ONLY the Max()-shaped slice consumer while keeping
-#    the clean-shape CubeCL ops compiled on CubeCL!
+# 1. Dynamic Max() slice (4z8.18) now compiles natively on CubeCL (0 fallbacks!).
 def fn_max_slice(x):
     clean = torch.cos(x) * 2.0 + 0.5
     s = x[1:, 1:]
@@ -357,22 +355,27 @@ max_compiled = kernels.COMPILER_INVOCATIONS - before
 max_cats = [e.category for e in rec_max.accepted_events()]
 max_attempts = rec_max.recovery_attempts()
 
-# 2. Gather-then-reduce (4z8.25): Pass 2 realizes the indirect gather so the reduction compiles on CubeCL.
+# 2. Dynamic gather-then-reduce (4z8.25): Pass 2 realizes the indirect gather so the
+#    reduction and surrounding ops compile on CubeCL across multiple dynamic shapes.
 def fn_gather_reduce(table, idx):
     g = table[idx]
     return (g * 2.0).sum(dim=-1) + 1.0
 
-table = torch.randn(64, 32, device="cuda")
-idx = torch.randint(0, 64, (16, 8), device="cuda")
 rec_g = FallbackRecorder()
 backend_g = functools.partial(
     ci.compile_backend, tuning="baseline", fallback="graceful", provenance=rec_g
 )
+compiled_g = torch.compile(fn_gather_reduce, backend=backend_g, dynamic=True)
 before = kernels.COMPILER_INVOCATIONS
-out_g = torch.compile(fn_gather_reduce, backend=backend_g)(table, idx)
+g_matches = []
+for (n_tbl, d_tbl, r_idx, c_idx) in ((64, 32, 16, 8), (48, 24, 12, 6), (80, 16, 10, 5)):
+    table = torch.randn(n_tbl, d_tbl, device="cuda")
+    idx = torch.randint(0, n_tbl, (r_idx, c_idx), device="cuda")
+    out_g = compiled_g(table, idx)
+    g_matches.append(torch.allclose(out_g, fn_gather_reduce(table, idx), atol=1e-4, rtol=1e-4))
 g_compiled = kernels.COMPILER_INVOCATIONS - before
-g_match = torch.allclose(out_g, fn_gather_reduce(table, idx), atol=1e-4, rtol=1e-4)
 g_cats = [e.category for e in rec_g.accepted_events()]
+g_attempts = [a["outcome"] for a in rec_g.recovery_attempts()]
 g_node_targets = [e.target for e in rec_g.accepted_events() if e.category == "node_fallback"]
 
 # 3. Dynamic GroupNorm (4z8.22 / 4z8.18 pattern) across multiple shapes.
@@ -404,9 +407,10 @@ print(json.dumps({
     "max_compiled": max_compiled,
     "max_cats": max_cats,
     "max_attempts": [a["outcome"] for a in max_attempts],
-    "g_match": g_match,
+    "g_matches": g_matches,
     "g_compiled": g_compiled,
     "g_cats": g_cats,
+    "g_attempts": g_attempts,
     "g_node_targets": g_node_targets,
     "gn_matches": gn_matches,
     "gil": sys._is_gil_enabled(),
@@ -416,14 +420,14 @@ print(json.dumps({
     )
     assert result["max_matches"] == [True, True, True]
     assert result["max_compiled"] > 0
-    assert "node_fallback" in result["max_cats"]
-    assert "inner_graph_fallback" not in result["max_cats"]
-    assert "retrying" in result["max_attempts"]
+    assert result["max_cats"] == []
+    assert result["max_attempts"] == []
 
-    assert result["g_match"] is True
+    assert result["g_matches"] == [True, True, True]
     assert result["g_compiled"] > 0
     assert "node_fallback" in result["g_cats"]
     assert "inner_graph_fallback" not in result["g_cats"]
+    assert "retrying" in result["g_attempts"]
     assert any("index" in t for t in result["g_node_targets"])
 
     assert result["gn_matches"] == [True, True]
@@ -581,18 +585,17 @@ norm_fb.extend(
 )
 norm_4d_match = torch.allclose(out1b, x4d.sum(dim=[0, 1, 2], keepdim=True), atol=1e-2, rtol=1e-2)
 
-# 2. Lifted 0-d CPU float64 scalar cast feeding a Pass 2 Max() node_fallback op under cpu_policy="aten"
+# 2. Lifted 0-d CPU float64 scalar cast feeding a node_fallback op under cpu_policy="aten"
 #    must route the 0-d CPU cast to ATen CPU FallbackKernel instead of CppScheduling.
-def fn_scalar_into_max(x, eps):
+def fn_scalar_into_fallback(x, eps):
     clean = torch.cos(x) + eps
-    s = x[1:, 1:]
-    a = s.float() + eps
+    a = torch.special.digamma(x.float().abs() + 1.0 + eps)
     return a, clean
 
 x_bf16 = torch.randn(8, 16, dtype=torch.bfloat16, device="cuda")
 rec2 = FallbackRecorder()
 compiled2 = torch.compile(
-    fn_scalar_into_max,
+    fn_scalar_into_fallback,
     backend=functools.partial(
         ci.compile_backend,
         tuning="baseline",
@@ -603,7 +606,7 @@ compiled2 = torch.compile(
     dynamic=True,
 )
 ya, yc = compiled2(x_bf16, 1e-6)
-ra, rc = fn_scalar_into_max(x_bf16, 1e-6)
+ra, rc = fn_scalar_into_fallback(x_bf16, 1e-6)
 cats2 = sorted({e.category for e in rec2.accepted_events()})
 
 print(json.dumps({

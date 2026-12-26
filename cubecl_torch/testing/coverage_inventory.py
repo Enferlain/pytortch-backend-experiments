@@ -906,8 +906,8 @@ REDUCTIONS = {
         (
             "float64 and float32 (Inductor upcasts half inputs to float32); one "
             "reduction dimension, extent <= 1048576 per kernel; Triton's two-pass "
-            "on persistent-size rows; every non-sum-only plan, split, dynamic; "
-            "dynamic GroupNorm indexing pending (4z8.22)"
+            "on persistent-size rows; every non-sum-only plan, split, dynamic "
+            "(including dynamic GroupNorm launch-invariant positive divisors, 4z8.22)"
         ),
     ),
     "welford_combine": (
@@ -988,14 +988,18 @@ SURFACES = {
     "dynamic shapes, int64 shape scalars": (
         "core",
         "implemented",
-        "sizes/strides as int64 launch scalars; no Max/Min (4z8.18)",
+        "sizes/strides as int64 launch scalars, including n-ary signed-int64 max/min (4z8.18) and launch-invariant positive-divisor lifting up to 32 scalars (4z8.22)",
     ),
     "lifted Python floats (0-d CPU float64)": (
         "core",
         "implemented",
         "float64 scalar values feeding a cast to float compute",
     ),
-    "Max/Min in layout expressions": ("index", "missing", "4z8.18"),
+    "Max/Min in layout expressions": (
+        "index",
+        "implemented",
+        "n-ary signed-int64 max/min (arity >= 2) in index and buffer layout expressions across Python compiler/runtime and Rust native compiler/bridge (4z8.18); launch-invariant positive-divisor proving and host-scalar lifting (4z8.22)",
+    ),
     "Abs in index expressions (reflect padding)": ("index", "missing", "4z8.26"),
     "float constants in index arithmetic": ("index", "missing", "4z8.8"),
     "multi-dimension reductions": ("index", "missing", "4z8.7"),

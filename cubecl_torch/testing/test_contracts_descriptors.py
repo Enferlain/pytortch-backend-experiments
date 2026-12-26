@@ -240,6 +240,64 @@ def test_positive_runtime_divisor_enforced_at_launch():
         assert native_launches() == before
 
 
+def test_direct_descriptor_max_min_index_and_positive_divisor():
+    # Direct GPU descriptor execution without Inductor:
+    # index = floor_div(min(linear, max(1, s1 - 1)), max(1, s1 - 1)) + max(1, s1 - 1)
+    # tests SMaxOp, SMinOp, and structural positivity of max(1, s1 - 1) as a divisor.
+    max_expr = {
+        "op": "max",
+        "args": [
+            const(1),
+            {"op": "add", "args": [scalar(1), const(-1)]},
+        ],
+    }
+    min_expr = {"op": "min", "args": [LINEAR, max_expr]}
+    index = {
+        "op": "add",
+        "args": [
+            {"op": "floor_div", "args": [min_expr, max_expr]},
+            {"op": "mod", "args": [LINEAR, max_expr]},
+        ],
+    }
+    semantic = pointwise(
+        [
+            op("a", "index", dtype="int64", index=index),
+            op("b", "cast", ["a"]),
+            store("b"),
+        ],
+        2,
+    )
+    # Also exercise max in a buffer layout rule (stride[0] = max(1, s1 - 1) when s1 == 2 -> 1).
+    semantic["buffers"][1]["stride"] = [max_expr]
+    kernel = physical(semantic, "scalar_pointwise_baseline")
+    x = torch.zeros(16, device="cuda")
+    # For s1 = 0 or 1, max(1, s1 - 1) == 1 (stride 1, divisor 1);
+    # for s1 = 2, max(1, 1) == 1; all launch cleanly without Inductor!
+    for s1 in (-3, 0, 1, 2):
+        y = torch.empty(16, device="cuda")
+        kernel((16, s1), x, y)
+        m = max(1, s1 - 1)
+        idx = torch.arange(16, device="cuda", dtype=torch.int64)
+        expected = (
+            torch.minimum(idx, torch.tensor(m, device="cuda")) // m + (idx % m)
+        ).float()
+        assert torch.equal(y, expected)
+
+    # Also test s1 > 2 with contiguous layout (stride = [1]) so max(1, s1 - 1) > 1.
+    semantic_contig = copy.deepcopy(semantic)
+    semantic_contig["buffers"][1]["stride"] = [const(1)]
+    kernel_c = physical(semantic_contig, "scalar_pointwise_baseline")
+    for s1 in (-5, 0, 1, 5, 9):
+        y = torch.empty(16, device="cuda")
+        kernel_c((16, s1), x, y)
+        m = max(1, s1 - 1)
+        idx = torch.arange(16, device="cuda", dtype=torch.int64)
+        expected = (
+            torch.minimum(idx, torch.tensor(m, device="cuda")) // m + (idx % m)
+        ).float()
+        assert torch.equal(y, expected)
+
+
 def reduction(dtype):
     """stage3/components.py descriptor(): flat row sum, outer scalar 0, extent scalar 1."""
     return {

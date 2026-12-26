@@ -29,7 +29,7 @@ Statuses:
 | `reduce-arg` | Argmax/argmin reductions. Value plus index accumulators. | `reduce`, `reduce-extrema`, `int` | 4x9.8 | 6 | 0 | 0 |
 | `reduce-other` | any, prod and xor_sum reductions. any covers GradScaler/isfinite checks. | `reduce`, `int` | 4x9.9 | 3 | 0 | 0 |
 | `reduce-softmax` | Online softmax reductions. Inductor's fused max+sum softmax lowering. | `reduce`, `reduce-extrema`, `transcendental` | 4x9.10 | 0 | 0 | 3 |
-| `index` | Index-expression and reduction-shape completeness. Max/Min and Abs in layouts and indices, provable divisor positivity, float constants in index math, multi-dim reductions. | - | 4z8.18, 4z8.8, 4z8.7, 4z8.22, 4z8.26 | 0 | 0 | 4 |
+| `index` | Index-expression and reduction-shape completeness. Max/Min and Abs in layouts and indices, provable divisor positivity, float constants in index math, multi-dim reductions. | - | 4z8.18, 4z8.8, 4z8.7, 4z8.22, 4z8.26 | 1 | 0 | 3 |
 | `dtypes` | Storage dtypes beyond float32/16/bf16, bool and int64. float64, fp8, int8/16/32, uint8 storage. | `int`, `policy` | 4x9.11 | 3 | 0 | 0 |
 | `effects` | Mutation, in-place buffers and scatter. User-visible mutation, Inductor buffer reuse, masked scatter, determinism. | - | 4z8.9, fm5, 4x9.12 | 0 | 0 | 4 |
 | `scan` | Scan, sort and bucketize kernels. New kernel shapes with their own combine semantics. | `reduce`, `int` | 4x9.13 | 0 | 0 | 7 |
@@ -215,7 +215,7 @@ Statuses:
 | `argmin_value` | `reduce-arg` | implemented | float64/32/16/bf16, int8/16/32/64, uint8, and bool value output; exact finite/inf/signed-zero bits (f16/bf16 NaN canonicalization under ddu); unsplit extent <= 1048576; empty extent == 0 refused |
 | `argmax_with_value` | `reduce-arg` | implemented | single-pass (value, int64 index) for non-bool max(dim) across float64/32/16/bf16, int8/16/32/64, uint8; exact index and finite/inf/signed-zero bits (f16/bf16 NaN canonicalization under ddu); unsplit extent <= 1048576; empty extent == 0 refused |
 | `argmin_with_value` | `reduce-arg` | implemented | single-pass (value, int64 index) for non-bool min(dim) across float64/32/16/bf16, int8/16/32/64, uint8; exact index and finite/inf/signed-zero bits (f16/bf16 NaN canonicalization under ddu); unsplit extent <= 1048576; empty extent == 0 refused |
-| `welford_reduce` | `reduce-welford` | implemented | float64 and float32 (Inductor upcasts half inputs to float32); one reduction dimension, extent <= 1048576 per kernel; Triton's two-pass on persistent-size rows; every non-sum-only plan, split, dynamic; dynamic GroupNorm indexing pending (4z8.22) |
+| `welford_reduce` | `reduce-welford` | implemented | float64 and float32 (Inductor upcasts half inputs to float32); one reduction dimension, extent <= 1048576 per kernel; Triton's two-pass on persistent-size rows; every non-sum-only plan, split, dynamic (including dynamic GroupNorm launch-invariant positive divisors, 4z8.22) |
 | `welford_combine` | `reduce-welford` | implemented | float64 and float32 (mean, m2, weight) partials: split second stages and masked first stages; every non-sum-only plan, split, dynamic |
 | `online_softmax_reduce` | `reduce-softmax` | missing |  |
 | `dot` | `templates` | missing |  |
@@ -248,9 +248,9 @@ Statuses:
 | `complex dtypes` | `n/a` | n/a | Inductor falls back to ATen |
 | `complex graph inputs feeding ATen fallbacks` | `core` | implemented | admitted at backend selection for ATen fallbacks (RoPE tables); generated SchedulerNodes touching complex storage remain rejected at pre-fusion (4z8.24) |
 | `rank 0..25 tensors` | `core` | implemented | MAX_RANK sanity bound |
-| `dynamic shapes, int64 shape scalars` | `core` | implemented | sizes/strides as int64 launch scalars; no Max/Min (4z8.18) |
+| `dynamic shapes, int64 shape scalars` | `core` | implemented | sizes/strides as int64 launch scalars, including n-ary signed-int64 max/min (4z8.18) and launch-invariant positive-divisor lifting up to 32 scalars (4z8.22) |
 | `lifted Python floats (0-d CPU float64)` | `core` | implemented | float64 scalar values feeding a cast to float compute |
-| `Max/Min in layout expressions` | `index` | missing | 4z8.18 |
+| `Max/Min in layout expressions` | `index` | implemented | n-ary signed-int64 max/min (arity >= 2) in index and buffer layout expressions across Python compiler/runtime and Rust native compiler/bridge (4z8.18); launch-invariant positive-divisor proving and host-scalar lifting (4z8.22) |
 | `Abs in index expressions (reflect padding)` | `index` | missing | 4z8.26 |
 | `float constants in index arithmetic` | `index` | missing | 4z8.8 |
 | `multi-dimension reductions` | `index` | missing | 4z8.7 |

@@ -94,6 +94,12 @@ fn positive_index(v: &Value, scalars: &[Value]) -> bool {
         Some("add" | "mul") => v["args"]
             .as_array()
             .is_some_and(|a| !a.is_empty() && a.iter().all(|x| positive_index(x, scalars))),
+        Some("max") => v["args"]
+            .as_array()
+            .is_some_and(|a| a.len() >= 2 && a.iter().any(|x| positive_index(x, scalars))),
+        Some("min") => v["args"]
+            .as_array()
+            .is_some_and(|a| a.len() >= 2 && a.iter().all(|x| positive_index(x, scalars))),
         _ => false,
     }
 }
@@ -112,7 +118,7 @@ pub(crate) fn check_index(v: &Value, scalars: &[Value], linear: bool) -> Result<
                 return Err("index expression references a float scalar value".into());
             }
         }
-        "add" | "mul" | "floor_div" | "mod" => {
+        "add" | "mul" | "floor_div" | "mod" | "max" | "min" => {
             let a = v["args"].as_array().ok_or("index args")?;
             let op = v["op"].as_str().unwrap();
             if a.len() < 2 || ((op == "mod" || op == "floor_div") && a.len() != 2) {

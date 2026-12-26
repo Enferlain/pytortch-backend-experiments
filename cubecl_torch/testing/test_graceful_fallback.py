@@ -234,34 +234,49 @@ print(json.dumps({
 
 
 def test_dynamic_shapes_across_fallback_boundary(cache_dir):
-    """dynamic=True graph with unsupported op and Max() symbolic strides matches eager across shapes."""
+    """dynamic=True graph with Max() symbolic strides across inner_graph_fallback matches eager."""
     result = run_python(
         """
 import functools
+from torch._inductor.virtualized import V
+from cubecl_torch.compiler.errors import UnsupportedCubeCL
+from cubecl_torch.inductor import codegen as cc
 from cubecl_torch.inductor.fallback import FallbackRecorder
 
 def fn(x):
     # Slicing emits Max(1, s - 1) symbolic strides, exercising SymExprPrinter in post_compile.
     s = x[1:, 1:]
-    return torch.special.digamma(s.abs() + 1.0) + s * 0.5
+    return torch.sin(s) + s * 0.5
+
+# Force backward inner_graph_fallback post-pre-fusion so EagerFallbackOutputCode.post_compile
+# exercises SymExprPrinter over Max(1, s - 1) symbolic strides across dynamic shapes.
+orig_codegen = cc.CubeCLScheduling.codegen_node
+def fail_bwd_codegen(self, node):
+    if getattr(V.graph, "is_backward", False):
+        raise UnsupportedCubeCL("simulated backward codegen refusal")
+    return orig_codegen(self, node)
 
 rec = FallbackRecorder()
 backend = functools.partial(
     ci.compile_backend, tuning="baseline", fallback="graceful", provenance=rec
 )
-compiled = torch.compile(fn, backend=backend, dynamic=True)
-matches = []
-for shape in ((8, 16), (13, 29), (4, 64)):
-    x = torch.randn(shape, device="cuda", requires_grad=True)
-    y = compiled(x)
-    y.sum().backward()
-    x_ref = x.detach().clone().requires_grad_(True)
-    y_ref = fn(x_ref)
-    y_ref.sum().backward()
-    matches.append(
-        torch.allclose(y, y_ref, atol=1e-4, rtol=1e-4)
-        and torch.allclose(x.grad, x_ref.grad, atol=1e-4, rtol=1e-4)
-    )
+cc.CubeCLScheduling.codegen_node = fail_bwd_codegen
+try:
+    compiled = torch.compile(fn, backend=backend, dynamic=True)
+    matches = []
+    for shape in ((8, 16), (13, 29), (4, 64)):
+        x = torch.randn(shape, device="cuda", requires_grad=True)
+        y = compiled(x)
+        y.sum().backward()
+        x_ref = x.detach().clone().requires_grad_(True)
+        y_ref = fn(x_ref)
+        y_ref.sum().backward()
+        matches.append(
+            torch.allclose(y, y_ref, atol=1e-4, rtol=1e-4)
+            and torch.allclose(x.grad, x_ref.grad, atol=1e-4, rtol=1e-4)
+        )
+finally:
+    cc.CubeCLScheduling.codegen_node = orig_codegen
 print(json.dumps({
     "matches": matches,
     "cats": sorted(rec.summary()["by_category"].keys()),

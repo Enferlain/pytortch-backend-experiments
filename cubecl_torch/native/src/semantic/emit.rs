@@ -39,6 +39,8 @@ pub(crate) fn index(
                 result = match op {
                     "add" => s.register_with_result(&IAddOp::new(s.ctx_mut(), result, rhs)),
                     "mul" => s.register_with_result(&IMulOp::new(s.ctx_mut(), result, rhs)),
+                    "max" => s.register_with_result(&SMaxOp::new(s.ctx_mut(), result, rhs)),
+                    "min" => s.register_with_result(&SMinOp::new(s.ctx_mut(), result, rhs)),
                     "mod" => s.register_with_result(&SModFloorOp::new(s.ctx_mut(), result, rhs)),
                     "floor_div" => {
                         // Positive divisor: adjust a truncating quotient only for a

@@ -1,0 +1,854 @@
+{
+ "path": "cubecl",
+ "workload": "anima",
+ "on_reject": "fallback",
+ "status": "ok",
+ "environment": {
+  "python": "3.14.5 free-threading build (main, Jun  2 2026, 22:25:39) [Clang 22.1.3 ]",
+  "platform": "Linux-6.18.40.1-microsoft-standard-WSL2-x86_64-with-glibc2.44",
+  "gil": {
+   "start": false,
+   "after_backend_import": false,
+   "after_build": false,
+   "after_first_step": false,
+   "end": false
+  },
+  "torch": "2.14.1+cu130",
+  "device": "NVIDIA GeForce RTX 3080",
+  "cubecl_backend": "cubecl_torch.inductor (native release build)",
+  "revisions": {
+   "experiments": "04a1b491846d100c48be1b950118e0320eaa525f",
+   "anima_source": "65d5cfeee88eaa89c4ac8d5f4fdc3e294dbdd6c7"
+  }
+ },
+ "config_deviations": [],
+ "compile_requested": {
+  "fullgraph": false,
+  "dynamic": true,
+  "mode": "default"
+ },
+ "settings": {
+  "microbatch": 1,
+  "gradient_accumulation": 1,
+  "image": "768x768",
+  "latent_shape": [
+   1,
+   16,
+   1,
+   96,
+   96
+  ],
+  "image_tokens": 2304,
+  "conditioning": {
+   "qwen3_prompt": [
+    1,
+    512,
+    1024
+   ],
+   "t5_ids": [
+    1,
+    512
+   ]
+  },
+  "blocks": 28,
+  "weights": "bf16 (full_bf16 profile) under bf16 autocast; RMSNorm computes in fp32",
+  "attention": "attn_mode=torch, i.e. SDPA (implementation chosen by PyTorch; see attention kernels)",
+  "gradient_checkpointing": false,
+  "llm_adapter": true,
+  "regions": [
+   "Block"
+  ],
+  "trainable": "all DiT and LLM-adapter parameters; Qwen3 text encoder and VAE excluded"
+ },
+ "clocks_before": [
+  "NVIDIA GeForce RTX 3090, 1140 MHz, 5001 MHz, P3, 36.80, 68.34 W",
+  "NVIDIA GeForce RTX 3080, 1905 MHz, 9251 MHz, P2, 43.60, 146.44 W"
+ ],
+ "compile_applied": {
+  "backend": "<function cubecl_backend at 0x3dde5f99480>",
+  "fullgraph": false,
+  "dynamic": true
+ },
+ "first_step_s": 97.06594467398827,
+ "correctness": {
+  "output_rel_l2_max": 0.01252373680472374,
+  "output_rel_l2": {
+   "output": 0.01252373680472374,
+   "loss": 8.97966165211983e-05
+  },
+  "grad_norm_rel_max": 0.0028116318862885237,
+  "grad_norm_rel_median": 0.00015464797616004944,
+  "nonfinite_grads": 0
+ },
+ "steady_gpu_ms": {
+  "median": 689.3899536132812,
+  "min": 688.8180541992188,
+  "max": 717.9723510742188,
+  "p10": 688.8180541992188,
+  "p90": 717.9723510742188,
+  "n": 3
+ },
+ "steady_wall_ms": {
+  "median": 689.6880400017835,
+  "min": 689.2728329985403,
+  "max": 718.4315859922208,
+  "p10": 689.2728329985403,
+  "p90": 718.4315859922208,
+  "n": 3
+ },
+ "fallback_steady_per_step": {},
+ "gpu_kernels": {
+  "total_us": 625757.519,
+  "kernels": 4859,
+  "by_class": {
+   "aten_other": {
+    "calls": 1663,
+    "us": 8094.769000000009
+   },
+   "vendor_library": {
+    "calls": 1368,
+    "us": 441661.8080000009
+   },
+   "attention": {
+    "calls": 260,
+    "us": 107779.19900000001
+   },
+   "cubecl": {
+    "calls": 1568,
+    "us": 68221.74299999994
+   }
+  },
+  "cuda_graph_launches": 0,
+  "attention_kernels": [
+   "fmha_cutlassB_bf16_aligned_64x64_k64_seqaligned_sm80(PyTorchMemEffAttention::AttentionBackwardKernel<cutlass::arch::Sm80, cutlass::bfloat16_t, true, false, true, 64, 64, 64, true>::Params)",
+   "fmha_cutlassF_bf16_aligned_64x64_rf_sm80(PyTorchMemEffAttention::AttentionKernel<cutlass::bfloat16_t, cutlass::arch::Sm80, true, 64, 64, 64, true, true>::Params)",
+   "void pytorch_flash::flash_bwd_convert_dq_kernel<Flash_bwd_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 64, 64, 8, cutlass::bfloat16_t> > >(pytorch_",
+   "void pytorch_flash::flash_bwd_convert_dq_kernel<Flash_bwd_kernel_traits<64, 64, 128, 8, 2, 4, 4, true, false, cutlass::bfloat16_t, Flash_kernel_traits<64, 64, 128, 8, cutlass::bfloat16_t> > >(pytorch_",
+   "void pytorch_flash::flash_bwd_dot_do_o_kernel<true, Flash_bwd_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 64, 64, 8, cutlass::bfloat16_t> > >(pyto",
+   "void pytorch_flash::flash_bwd_dot_do_o_kernel<true, Flash_bwd_kernel_traits<64, 64, 128, 8, 2, 4, 4, true, false, cutlass::bfloat16_t, Flash_kernel_traits<64, 64, 128, 8, cutlass::bfloat16_t> > >(pyto",
+   "void pytorch_flash::flash_bwd_dq_dk_dv_loop_seqk_parallel_kernel<Flash_bwd_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 64, 64, 8, cutlass::bfloat1",
+   "void pytorch_flash::flash_bwd_dq_dk_dv_loop_seqk_parallel_kernel<Flash_bwd_kernel_traits<64, 64, 128, 8, 2, 4, 4, true, false, cutlass::bfloat16_t, Flash_kernel_traits<64, 64, 128, 8, cutlass::bfloat1",
+   "void pytorch_flash::flash_fwd_kernel<Flash_fwd_kernel_traits<128, 128, 32, 4, false, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 128, 32, 4, cutlass::bfloat16_t> >, false, false, false, false",
+   "void pytorch_flash::flash_fwd_kernel<Flash_fwd_kernel_traits<64, 128, 128, 4, false, false, cutlass::bfloat16_t, Flash_kernel_traits<64, 128, 128, 4, cutlass::bfloat16_t> >, false, false, false, false"
+  ],
+  "top_kernels": [
+   {
+    "name": "void cutlass::Kernel2<cutlass_80_tensorop_bf16_s16816gemm_relu_bf16_256x128_32x3_tn_align8>(cutlass_80_tensorop_bf16_s16816gemm_relu_bf16_256x128_32x3_tn_align8::Params)",
+    "class": "vendor_library",
+    "calls": 202,
+    "us": 119950.78499999997
+   },
+   {
+    "name": "ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_nn",
+    "class": "vendor_library",
+    "calls": 197,
+    "us": 94662.053
+   },
+   {
+    "name": "void pytorch_flash::flash_bwd_dq_dk_dv_loop_seqk_parallel_kernel<Flash_bwd_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 64, 64, 8, cutlass::bfloat1",
+    "class": "attention",
+    "calls": 56,
+    "us": 70452.97400000002
+   },
+   {
+    "name": "ampere_bf16_s16816gemm_bf16_256x128_ldg8_f2f_stages_32x3_nt",
+    "class": "vendor_library",
+    "calls": 168,
+    "us": 58151.49600000002
+   },
+   {
+    "name": "void cutlass::Kernel2<cutlass_80_tensorop_bf16_s16816gemm_relu_bf16_128x128_32x6_nt_align8>(cutlass_80_tensorop_bf16_s16816gemm_relu_bf16_128x128_32x6_nt_align8::Params)",
+    "class": "vendor_library",
+    "calls": 28,
+    "us": 39079.16800000001
+   },
+   {
+    "name": "ampere_bf16_s16816gemm_bf16_256x128_ldg8_f2f_stages_32x3_nn",
+    "class": "vendor_library",
+    "calls": 28,
+    "us": 38698.954
+   },
+   {
+    "name": "void cutlass::Kernel2<cutlass_80_tensorop_bf16_s16816gemm_relu_bf16_128x256_32x3_nt_align8>(cutlass_80_tensorop_bf16_s16816gemm_relu_bf16_128x256_32x3_nt_align8::Params)",
+    "class": "vendor_library",
+    "calls": 28,
+    "us": 38638.206000000006
+   },
+   {
+    "name": "ampere_bf16_s16816gemm_bf16_256x128_ldg8_f2f_stages_32x3_tn",
+    "class": "vendor_library",
+    "calls": 28,
+    "us": 36524.441
+   },
+   {
+    "name": "void pytorch_flash::flash_fwd_kernel<Flash_fwd_kernel_traits<128, 128, 32, 4, false, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 128, 32, 4, cutlass::bfloat16_t> >, false, false, false, false",
+    "class": "attention",
+    "calls": 56,
+    "us": 30152.863
+   },
+   {
+    "name": "cubecl5_2847fa0bd64320cc",
+    "class": "cubecl",
+    "calls": 28,
+    "us": 8757.303000000002
+   },
+   {
+    "name": "cubecl5_7742f55b7b14688e",
+    "class": "cubecl",
+    "calls": 56,
+    "us": 4934.521999999999
+   },
+   {
+    "name": "cubecl5_bcbc1d40d22e018f",
+    "class": "cubecl",
+    "calls": 28,
+    "us": 4627.241000000001
+   },
+   {
+    "name": "cubecl5_96989aa519c643f4",
+    "class": "cubecl",
+    "calls": 28,
+    "us": 4458.146
+   },
+   {
+    "name": "cubecl5_51691fa6dccd73c6",
+    "class": "cubecl",
+    "calls": 28,
+    "us": 3773.911
+   },
+   {
+    "name": "cubecl5_b6d8055af505f470",
+    "class": "cubecl",
+    "calls": 28,
+    "us": 3751.702
+   },
+   {
+    "name": "void pytorch_flash::flash_bwd_dot_do_o_kernel<true, Flash_bwd_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 64, 64, 8, cutlass::bfloat16_t> > >(pyto",
+    "class": "attention",
+    "calls": 56,
+    "us": 3156.3270000000007
+   },
+   {
+    "name": "cubecl5_ad459d81b34390c9",
+    "class": "cubecl",
+    "calls": 28,
+    "us": 3079.0150000000003
+   },
+   {
+    "name": "ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_nt",
+    "class": "vendor_library",
+    "calls": 62,
+    "us": 2937.1790000000005
+   },
+   {
+    "name": "cubecl5_c63e4a5f1fe4494f",
+    "class": "cubecl",
+    "calls": 28,
+    "us": 2596.1989999999996
+   },
+   {
+    "name": "cubecl5_19a15c47584dbe60",
+    "class": "cubecl",
+    "calls": 28,
+    "us": 2510.53
+   },
+   {
+    "name": "cubecl5_6d387f5fb3c3326e",
+    "class": "cubecl",
+    "calls": 28,
+    "us": 2506.6589999999997
+   },
+   {
+    "name": "cubecl5_7798afa22a085004",
+    "class": "cubecl",
+    "calls": 28,
+    "us": 2479.387
+   },
+   {
+    "name": "void pytorch_flash::flash_bwd_convert_dq_kernel<Flash_bwd_kernel_traits<128, 64, 64, 8, 4, 2, 2, true, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 64, 64, 8, cutlass::bfloat16_t> > >(pytorch_",
+    "class": "attention",
+    "calls": 56,
+    "us": 2479.2960000000003
+   },
+   {
+    "name": "ampere_bf16_s16816gemm_bf16_128x64_ldg8_f2f_stages_32x6_nn",
+    "class": "vendor_library",
+    "calls": 56,
+    "us": 2370.2980000000002
+   },
+   {
+    "name": "void cutlass::Kernel2<cutlass_80_tensorop_bf16_s16816gemm_relu_bf16_128x128_32x5_tn_align8>(cutlass_80_tensorop_bf16_s16816gemm_relu_bf16_128x128_32x5_tn_align8::Params)",
+    "class": "vendor_library",
+    "calls": 56,
+    "us": 2338.966000000001
+   },
+   {
+    "name": "cube_compose_held_kernel_acc_f32_n_4_72ad85dc",
+    "class": "cubecl",
+    "calls": 28,
+    "us": 2235.788
+   },
+   {
+    "name": "cubecl5_1c7a541f29856cf2",
+    "class": "cubecl",
+    "calls": 28,
+    "us": 2187.0879999999997
+   },
+   {
+    "name": "cubecl5_1c369af66960d0cc",
+    "class": "cubecl",
+    "calls": 28,
+    "us": 2053.349
+   },
+   {
+    "name": "cube_compose_held_kernel_acc_f32_n_8_8a0b5538",
+    "class": "cubecl",
+    "calls": 28,
+    "us": 1917.178
+   },
+   {
+    "name": "cubecl5_0fdb275800c558e5",
+    "class": "cubecl",
+    "calls": 28,
+    "us": 1777.0740000000003
+   },
+   {
+    "name": "cubecl5_972a656dd535b12f",
+    "class": "cubecl",
+    "calls": 56,
+    "us": 1771.414000000001
+   },
+   {
+    "name": "cube_compose_held_kernel_acc_f32_n_8_0d4ac109",
+    "class": "cubecl",
+    "calls": 28,
+    "us": 1635.56
+   },
+   {
+    "name": "cube_compose_held_kernel_acc_f32_n_8_0c42d066",
+    "class": "cubecl",
+    "calls": 28,
+    "us": 1518.1460000000002
+   },
+   {
+    "name": "ampere_bf16_s16816gemm_bf16_128x64_ldg8_f2f_stages_32x6_tn",
+    "class": "vendor_library",
+    "calls": 48,
+    "us": 1322.711
+   },
+   {
+    "name": "cube_groups_compose_held_kernel_acc_f32_n_8_3bfede82",
+    "class": "cubecl",
+    "calls": 56,
+    "us": 1237.7100000000003
+   },
+   {
+    "name": "cubecl5_60149954eeaf95f6",
+    "class": "cubecl",
+    "calls": 28,
+    "us": 1204.595
+   },
+   {
+    "name": "ampere_bf16_s16816gemm_bf16_128x128_ldg8_f2f_stages_32x5_nt",
+    "class": "vendor_library",
+    "calls": 49,
+    "us": 1193.5790000000002
+   },
+   {
+    "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::BinaryFunctor<c10::BFloat16, c10::BFloat16, c10::BFloat16, at::native::binary_internal::MulFunctor<float> > >",
+    "class": "aten_other",
+    "calls": 206,
+    "us": 1098.6339999999998
+   },
+   {
+    "name": "cube_groups_compose_held_kernel_acc_f32_n_8_35f40727",
+    "class": "cubecl",
+    "calls": 56,
+    "us": 1051.1399999999999
+   },
+   {
+    "name": "std::enable_if<!(false), void>::type internal::gemvx::kernel<int, int, __nv_bfloat16, __nv_bfloat16, __nv_bfloat16, float, false, true, false, false, 8, false, cublasGemvParamsEx<int, cublasGemvTensor",
+    "class": "vendor_library",
+    "calls": 85,
+    "us": 1017.8220000000005
+   }
+  ]
+ },
+ "peak_memory_gib": 17.22990083694458,
+ "clocks_after": [
+  "NVIDIA GeForce RTX 3090, 1200 MHz, 5001 MHz, P3, 37.10, 69.98 W",
+  "NVIDIA GeForce RTX 3080, 1905 MHz, 9251 MHz, P2, 63.50, 198.24 W"
+ ],
+ "dynamo": {
+  "unique_graphs": 1,
+  "graph_breaks": {},
+  "inductor_counters": {}
+ },
+ "coverage": {
+  "regions": 2,
+  "by_status": {
+   "restarted": 1,
+   "cubecl": 1
+  },
+  "rejection_reasons": {},
+  "regions_detail": [
+   {
+    "index": 0,
+    "inputs": {
+     "SymInt::": 3,
+     "Tensor:cuda:1:torch.bfloat16": 6,
+     "Parameter:cuda:1:torch.bfloat16": 20,
+     "Tensor:cpu:torch.float64": 8
+    },
+    "ops": {
+     "<function _enter_autocast at 0x3ddda02b400>": 1,
+     "<function silu at 0x3dddbf13e40>": 3,
+     "<built-in function linear>": 16,
+     "<built-in function add>": 18,
+     "chunk": 3,
+     "<built-in function getitem>": 27,
+     "<function _exit_autocast at 0x3ddda02b340>": 1,
+     "item": 8,
+     "<function layer_norm at 0x3dddbf14d40>": 3,
+     "<built-in function mul>": 18,
+     "flatten": 2,
+     "unflatten": 8,
+     "float": 4,
+     "pow": 4,
+     "mean": 4,
+     "<built-in method rsqrt of type object at 0x7c305169f740>": 4,
+     "to": 6,
+     "<built-in function pow>": 1,
+     "transpose": 10,
+     "size": 1,
+     "<built-in method chunk of type object at 0x7c305169f740>": 2,
+     "<built-in function neg>": 2,
+     "<built-in method cat of type object at 0x7c305169f740>": 2,
+     "<built-in function scaled_dot_product_attention>": 2,
+     "reshape": 2,
+     "<built-in function gelu>": 1
+    },
+    "status": "restarted"
+   },
+   {
+    "index": 1,
+    "inputs": {
+     "SymInt::": 3,
+     "Tensor:cuda:1:torch.bfloat16": 6,
+     "Parameter:cuda:1:torch.bfloat16": 20,
+     "Tensor:cpu:torch.float64": 4
+    },
+    "ops": {
+     "<function _enter_autocast at 0x3ddda02b400>": 1,
+     "<function silu at 0x3dddbf13e40>": 3,
+     "<built-in function linear>": 16,
+     "<built-in function add>": 18,
+     "chunk": 3,
+     "<built-in function getitem>": 27,
+     "<function _exit_autocast at 0x3ddda02b340>": 1,
+     "<function layer_norm at 0x3dddbf14d40>": 3,
+     "<built-in function mul>": 18,
+     "flatten": 2,
+     "unflatten": 8,
+     "float": 4,
+     "pow": 4,
+     "mean": 4,
+     "item": 4,
+     "<built-in method rsqrt of type object at 0x7c305169f740>": 4,
+     "to": 6,
+     "<built-in function pow>": 1,
+     "transpose": 10,
+     "size": 1,
+     "<built-in method chunk of type object at 0x7c305169f740>": 2,
+     "<built-in function neg>": 2,
+     "<built-in method cat of type object at 0x7c305169f740>": 2,
+     "<built-in function scaled_dot_product_attention>": 2,
+     "reshape": 2,
+     "<built-in function gelu>": 1
+    },
+    "status": "cubecl"
+   }
+  ]
+ },
+ "fallback_provenance": {
+  "by_category": {
+   "inductor_extern": {
+    "events": 46,
+    "count": 46
+   }
+  },
+  "by_reason": {},
+  "execution": {},
+  "events": [
+   {
+    "category": "inductor_extern",
+    "phase": "fwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "fwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "fwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "fwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "fwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "fwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "fwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "fwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "fwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "fwd",
+    "reason": "inductor_extern",
+    "target": "aten._scaled_dot_product_flash_attention.default",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "fwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "fwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "fwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "fwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "fwd",
+    "reason": "inductor_extern",
+    "target": "aten._scaled_dot_product_flash_attention.default",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "fwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "fwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "fwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "bwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "bwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "bwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "bwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "bwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "bwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "bwd",
+    "reason": "inductor_extern",
+    "target": "aten._scaled_dot_product_flash_attention_backward.default",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "bwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "bwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "bwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "bwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "bwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "bwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "bwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "bwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "bwd",
+    "reason": "inductor_extern",
+    "target": "aten._scaled_dot_product_flash_attention_backward.default",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "bwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "bwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "bwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "bwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "bwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "bwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "bwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "bwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "bwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "bwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "bwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "bwd",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 1
+   }
+  ],
+  "recovery_attempts": []
+ }
+}

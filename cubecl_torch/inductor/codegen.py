@@ -8,7 +8,9 @@ reach this code is decided earlier, in ``admission``.
 
 import contextlib
 import functools
+import itertools
 import json
+import operator
 import time
 import traceback
 
@@ -16,10 +18,11 @@ import sympy
 import torch
 from torch._inductor import config
 from torch._inductor.choices import InductorChoices
-from torch._inductor.codegen.simd import SIMDKernel, SIMDScheduling
+from torch._inductor.codegen.simd import CantSplit, SIMDKernel, SIMDScheduling
 from torch._inductor.virtualized import OpsWrapper, V, ops
 from torch._prims_common import get_computation_dtype
 from torch.utils._ordered_set import OrderedSet
+from torch.utils._sympy.functions import FloorDiv, safe_gcd
 
 from cubecl_torch.compiler.descriptor import MAX_BUFFERS
 from cubecl_torch.compiler.errors import UnsupportedCubeCL
@@ -35,11 +38,13 @@ from cubecl_torch.inductor.admission import (
     FLOATS,
     FP8,
     INTEGERS,
+    MAX_SCALARS,
     OP_RULES,
     STORAGE,
     VALUES,
     WELFORD,
     fusion_allowed,
+    prove_positive_divisor,
     reduction_supported,
     scalar_input,
 )
@@ -64,10 +69,141 @@ from cubecl_torch.inductor.ops_codegen import (  # noqa: F401
 TRACE = TraceLog()
 
 
+def _exact_floordiv(numerator, denominator):
+    """Divide when ``statically_known_multiple_of(numerator, denominator)`` holds.
+
+    PyTorch's ``FloorDiv.eval`` only cancels factors via ``simple_floordiv_gcd``
+    unless ``denominator`` is a ``sympy.Add``, leaving expressions such as
+    ``FloorDiv(2048 * s**2, s)`` unsimplified even after
+    ``SizeVarAllocator.statically_known_multiple_of`` proved exact divisibility
+    via ``safe_gcd``. Cancelling with ``safe_gcd`` keeps the remaining extent in
+    polynomial form for subsequent range splits in 1D flat tiling.
+    """
+    quotient = FloorDiv(numerator, denominator)
+    if isinstance(quotient, FloorDiv):
+        try:
+            gcd = safe_gcd(numerator, denominator)
+        except sympy.PolynomialError:
+            return quotient
+        if gcd != 1 and gcd != 0:
+            return FloorDiv(
+                sympy.simplify(numerator / gcd),
+                sympy.simplify(denominator / gcd),
+            )
+    return quotient
+
+
+def _split_iteration_ranges_exact(groups, lengths):
+    """Fallback to ``SIMDKernel._split_iteration_ranges`` with exact ``safe_gcd`` division."""
+    if all(len(length) == 0 for length in lengths):
+        return [[] for _ in groups], []
+
+    sv = V.graph.sizevars
+    new_ranges = [[] for _ in groups]
+    remaining = [sv.simplify(g) for g in groups]
+    var_count = itertools.count()
+
+    def add_range(i, expr):
+        expr = sv.simplify(expr)
+        if not sv.statically_known_multiple_of(remaining[i], expr):
+            raise CantSplit(remaining[i], expr)
+        remaining[i] = _exact_floordiv(remaining[i], expr)
+        new_ranges[i].append(expr)
+        return next(var_count)
+
+    def make_combined(sizes, idxs):
+        if len(idxs) != len(sizes) + 1:
+            raise AssertionError(
+                f"expected len(idxs) == len(sizes) + 1, "
+                f"got {len(idxs)} and {len(sizes) + 1}"
+            )
+
+        def getter(flat_vars):
+            expr = flat_vars[idxs[0]]
+            for s, idx in zip(sizes, idxs[1:], strict=True):
+                expr = s * expr + flat_vars[idx]
+            return expr
+
+        return getter
+
+    return_getters_groups = []
+    current_group = 0
+    for length_group in lengths:
+        return_getters = []
+        for size in length_group:
+            if sv.statically_known_equals(size, 1):
+                return_getters.append(lambda _: sympy.S.Zero)
+                continue
+
+            while current_group < len(remaining) and sv.statically_known_equals(
+                remaining[current_group], 1
+            ):
+                current_group += 1
+
+            if current_group + 2 < len(remaining) and sv.statically_known_gt(
+                size, remaining[current_group] * remaining[current_group + 1]
+            ):
+                if not sv.statically_known_multiple_of(
+                    size, remaining[current_group] * remaining[current_group + 1]
+                ):
+                    raise CantSplit(
+                        size,
+                        remaining[current_group] * remaining[current_group + 1],
+                    )
+                size1 = remaining[current_group]
+                size2 = remaining[current_group + 1]
+                size3 = _exact_floordiv(size, size1 * size2)
+                return_getters.append(
+                    make_combined(
+                        [size2, size3],
+                        [
+                            add_range(current_group, size1),
+                            add_range(current_group + 1, size2),
+                            add_range(current_group + 2, size3),
+                        ],
+                    )
+                )
+            elif current_group + 1 < len(remaining) and (
+                sv.statically_known_gt(size, remaining[current_group])
+                or sv.statically_known_gt(FloorDiv(size, remaining[current_group]), 1)
+            ):
+                if not sv.statically_known_multiple_of(size, remaining[current_group]):
+                    raise CantSplit(size, remaining[current_group])
+                size1 = remaining[current_group]
+                size2 = _exact_floordiv(size, remaining[current_group])
+                return_getters.append(
+                    make_combined(
+                        [size2],
+                        [
+                            add_range(current_group, size1),
+                            add_range(current_group + 1, size2),
+                        ],
+                    )
+                )
+            else:
+                if current_group >= len(remaining):
+                    raise CantSplit(size, 0)
+                return_getters.append(
+                    operator.itemgetter(add_range(current_group, size))
+                )
+        return_getters_groups.append(return_getters)
+
+    if not all(V.graph.sizevars.guarding_hint_or_throw(s) == 1 for s in remaining):
+        raise CantSplit(remaining, lengths)
+    return new_ranges, return_getters_groups
+
+
 class CubeCLKernel(SIMDKernel):
     overrides = CubeCLOps
     # Inputs beside at least one output, within descriptor.MAX_BUFFERS.
     supported_input_counts = tuple(range(MAX_BUFFERS))
+
+    @staticmethod
+    def _split_iteration_ranges(groups, lengths):
+        try:
+            return SIMDKernel._split_iteration_ranges(groups, lengths)
+        except CantSplit:
+            return _split_iteration_ranges_exact(groups, lengths)
 
     def __init__(self, *args, **kwargs):
         self.indirect_values = {}
@@ -83,6 +219,7 @@ class CubeCLKernel(SIMDKernel):
         self.replay_stack = []
         self.semantic_cache = {}
         self.runtime_symbols = []
+        self.positive_runtime_symbols = set()
         super().__init__(*args, **kwargs)
         # Descriptor/address arithmetic always uses signed i64, independently of
         # the common SIMD feature probe's conservative 32-bit specialization guards.
@@ -262,11 +399,30 @@ class CubeCLKernel(SIMDKernel):
             return self.emit(name, *args, dtype=result, semantic=result)
         return self.emit(name, *args, dtype=dtype, semantic=semantic)
 
+    def _register_runtime_symbol(self, expr):
+        if expr not in self.runtime_symbols:
+            if len(self.runtime_symbols) >= MAX_SCALARS:
+                raise UnsupportedCubeCL(
+                    f"more than {MAX_SCALARS} runtime scalars unsupported"
+                )
+            self.runtime_symbols.append(expr)
+            if isinstance(expr, sympy.Symbol):
+                self.args.size(expr)
+            else:
+                for sym in sorted(expr.free_symbols, key=str):
+                    self.args.size(sym)
+        return self.runtime_symbols.index(expr)
+
     def symbol_slot(self, symbol):
-        if symbol not in self.runtime_symbols:
-            self.runtime_symbols.append(symbol)
-            self.args.size(symbol)
-        return self.runtime_symbols.index(symbol)
+        return self._register_runtime_symbol(symbol)
+
+    def lift_positive_divisor(self, divisor, *, forbidden=frozenset()):
+        raw = prove_positive_divisor(divisor, forbidden, install_guard=True)
+        if raw is None:
+            return None
+        slot = self._register_runtime_symbol(raw)
+        self.positive_runtime_symbols.add(raw)
+        return {"op": "scalar", "slot": slot}
 
     def scalar_value(self, name):
         """A 0-d CPU float64 input read as a runtime scalar (Inductor's unspec arg).
@@ -274,6 +430,10 @@ class CubeCLKernel(SIMDKernel):
         Its slot holds the buffer name; the wrapper passes ``name.item()``.
         """
         if name not in self.runtime_symbols:
+            if len(self.runtime_symbols) >= MAX_SCALARS:
+                raise UnsupportedCubeCL(
+                    f"more than {MAX_SCALARS} runtime scalars unsupported"
+                )
             self.runtime_symbols.append(name)
         return self.emit(
             "scalar_value",
@@ -283,10 +443,18 @@ class CubeCLKernel(SIMDKernel):
         )
 
     def scalar_declarations(self):
+        if len(self.runtime_symbols) > MAX_SCALARS:
+            raise UnsupportedCubeCL(
+                f"more than {MAX_SCALARS} runtime scalars unsupported"
+            )
         return [
             {"dtype": "float64", "id": i, "positive": False}
             if isinstance(s, str)
-            else {"dtype": "int64", "id": i, "positive": s.is_positive is True}
+            else {
+                "dtype": "int64",
+                "id": i,
+                "positive": s.is_positive is True or s in self.positive_runtime_symbols,
+            }
             for i, s in enumerate(self.runtime_symbols)
         ]
 
@@ -302,17 +470,26 @@ class CubeCLKernel(SIMDKernel):
         if self.indirect_values:
             return self.indirect_index(expanded)
         if not self.reduction_kernel:
+            lin = self.range_trees[0].index_sym()
             return encode(
                 sympy.simplify(expanded),
                 self.symbol_slot,
-                self.range_trees[0].index_sym(),
+                lin,
+                lift_positive_divisor=lambda d: self.lift_positive_divisor(
+                    d, forbidden=frozenset((lin,))
+                ),
             )
         outer, reduction = self.range_trees
         marker = sympy.Symbol("cubecl_reduction_coordinate", integer=True)
+        lin = outer.index_sym()
+        forbidden = frozenset((lin, marker))
         tree = encode(
             sympy.simplify(expanded.xreplace({reduction.index_sym(): marker})),
             lambda s: -1 if s == marker else self.symbol_slot(s),
-            outer.index_sym(),
+            lin,
+            lift_positive_divisor=lambda d: self.lift_positive_divisor(
+                d, forbidden=forbidden
+            ),
         )
 
         def replace(v):
@@ -327,10 +504,15 @@ class CubeCLKernel(SIMDKernel):
     def indirect_index(self, expanded):
         """An index over tensor-derived values: they read as their SSA ids."""
         names = list(self.indirect_values)
+        lin = self.range_trees[0].index_sym()
+        forbidden = frozenset((lin, *names))
         tree = encode(
             sympy.simplify(expanded),
             lambda s: -1 - names.index(s) if s in names else self.symbol_slot(s),
-            self.range_trees[0].index_sym(),
+            lin,
+            lift_positive_divisor=lambda d: self.lift_positive_divisor(
+                d, forbidden=forbidden
+            ),
         )
 
         def rewrite(v):
@@ -748,7 +930,12 @@ class CubeCLKernel(SIMDKernel):
             return result
 
         # Capture metadata first so every runtime symbol has a stable slot.
-        numel = encode(self.numels["x"], self.symbol_slot)
+        layout_lifter = self.lift_positive_divisor
+        numel = encode(
+            self.numels["x"],
+            self.symbol_slot,
+            lift_positive_divisor=layout_lifter,
+        )
         buffers = []
         for i, n in enumerate(names):
             l = V.graph.get_buffer(n).get_layout()
@@ -756,9 +943,17 @@ class CubeCLKernel(SIMDKernel):
                 {
                     "access": "read" if i < len(self.input_names) else "write",
                     "dtype": DTYPES[self.check_buffer(n)],
-                    "size": [encode(s, self.symbol_slot) for s in l.size],
-                    "stride": [encode(s, self.symbol_slot) for s in l.stride],
-                    "offset": encode(l.offset, self.symbol_slot),
+                    "size": [
+                        encode(s, self.symbol_slot, lift_positive_divisor=layout_lifter)
+                        for s in l.size
+                    ],
+                    "stride": [
+                        encode(s, self.symbol_slot, lift_positive_divisor=layout_lifter)
+                        for s in l.stride
+                    ],
+                    "offset": encode(
+                        l.offset, self.symbol_slot, lift_positive_divisor=layout_lifter
+                    ),
                 }
             )
         self.descriptor = {
@@ -774,7 +969,11 @@ class CubeCLKernel(SIMDKernel):
             self.descriptor.update(
                 schema=3,
                 outer=self.descriptor["numel"],
-                reduction_extent=encode(self.numels["r0_"], self.symbol_slot),
+                reduction_extent=encode(
+                    self.numels["r0_"],
+                    self.symbol_slot,
+                    lift_positive_divisor=layout_lifter,
+                ),
             )
             self.descriptor["scalars"] = self.scalar_declarations()
             # Extract static/symbolic block layouts strictly read-only against
@@ -789,11 +988,28 @@ class CubeCLKernel(SIMDKernel):
                     raise KeyError(sym)
                 return final_slots[sym]
 
+            def _readonly_positive_lifter(div):
+                raw = V.graph.sizevars.remove_precomputed_replacements(
+                    sympy.sympify(div)
+                )
+                for candidate in (raw, div):
+                    if (
+                        candidate in final_slots
+                        and candidate in self.positive_runtime_symbols
+                    ):
+                        return {"op": "scalar", "slot": final_slots[candidate]}
+                return None
+
             def _safe_layout(idx):
                 if idx is None:
                     return None
                 try:
-                    return symbolic_load_layout(self, idx, symbol_slot=_readonly_slot)
+                    return symbolic_load_layout(
+                        self,
+                        idx,
+                        symbol_slot=_readonly_slot,
+                        lift_positive_divisor=_readonly_positive_lifter,
+                    )
                 except Exception:  # noqa: BLE001 - sympy/matcher/unbound symbol
                     return None
 
@@ -836,6 +1052,10 @@ class CubeCLKernel(SIMDKernel):
         return result
 
     def call_kernel(self, name, node=None, deallocate_ws=True):
+        for s in self.runtime_symbols:
+            if not isinstance(s, str):
+                for sym in sorted(sympy.sympify(s).free_symbols, key=str):
+                    V.graph.wrapper_code.ensure_size_computed(sym)
         scalars = ", ".join(
             f"{s}.item()"
             if isinstance(s, str)

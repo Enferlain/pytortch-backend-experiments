@@ -38,7 +38,7 @@ DTYPES = tuple(
 # native/src/ir.rs DTYPE_FACTS. Values may have these dtypes without their storage.
 INTEGERS = dict(dtypes.INTEGERS)
 SCALAR_DTYPES = tuple(dtypes.BY_NAME[name].name for name in ("int64", "float64"))
-RULE_OPS = ("constant", "scalar", "add", "mul", "floor_div", "mod")
+RULE_OPS = ("constant", "scalar", "add", "mul", "floor_div", "mod", "max", "min")
 # Buffers a kernel may declare, inputs and outputs together.
 MAX_BUFFERS = 16
 # A sanity bound on descriptor size, not a kernel limit: kernels address through
@@ -75,6 +75,10 @@ def _rule(tree, scalars, where):
         args = tree.get("args")
         if not isinstance(args, list) or not args:
             raise MalformedDescriptor(f"{where}: {op} without arguments")
+        if op in ("max", "min") and len(args) < 2:
+            raise MalformedDescriptor(f"{where}: {op} requires at least 2 arguments")
+        if op in ("floor_div", "mod") and len(args) != 2:
+            raise MalformedDescriptor(f"{where}: {op} requires exactly 2 arguments")
         for i, arg in enumerate(args):
             _rule(arg, scalars, f"{where}.args[{i}]")
 

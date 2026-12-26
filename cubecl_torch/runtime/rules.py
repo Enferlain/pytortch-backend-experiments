@@ -3,7 +3,7 @@
 A rule is a JSON tree evaluated with exact signed-i64 arithmetic:
 
 - ``{"op": "constant", "value": int}`` and ``{"op": "scalar", "slot": int}``;
-- ``add``, ``mul``, ``floor_div`` and ``mod`` over ``"args"``;
+- ``add``, ``mul``, ``floor_div``, ``mod``, ``max`` and ``min`` over ``"args"``;
 - ``{"op": "table", "args": [...], "entries": [[[key...], value], ...]}``, a
   finite lookup that fails for keys outside the table.
 
@@ -67,9 +67,15 @@ def evaluate(tree, scalars):
                 if not -LIMIT <= result <= LIMIT:
                     raise RuleDomainError("signed index arithmetic overflow")
         elif op in ("floor_div", "mod"):
+            if len(args) != 2:
+                raise ValueError(f"{op} rule requires exactly 2 operands")
             if args[1] == 0:
                 raise RuleDomainError(f"{op} rule divides by zero")
             result = args[0] // args[1] if op == "floor_div" else args[0] % args[1]
+        elif op in ("max", "min"):
+            if len(args) < 2:
+                raise ValueError(f"{op} rule requires at least 2 operands")
+            result = max(args) if op == "max" else min(args)
         else:
             raise ValueError(f"unknown rule op {op!r}")
     if not -LIMIT <= result <= LIMIT:

@@ -1,8 +1,9 @@
 # cubecl_torch: target architecture
 
-Status: **active reference** (drafted 2026-11-04; updated 2026-12-25 after `narrow-integer-storage`,
+Status: **active reference** (drafted 2026-11-04; updated 2026-12-26 after `narrow-integer-storage`,
 `fp8-storage`, `float64-storage`, CubeCL `77de845e0`/CubeK `c11c732d5` sync,
-`reduction-combiners-coverage`, and `graceful-gil-free-fallback` closure). It settles how we
+`reduction-combiners-coverage`, `graceful-gil-free-fallback`, and `dynamic-symbolic-indexing`
+closure). It settles how we
 approach the project, so that later changes are measured against one statement instead of fragments
 in memories, beads and reviews. Sources: the discussion of 2026-11-04 (bead `zah.11`), the external
 review [`external_pilot_110426.md`](external_pilot_110426.md), and the bd memories
@@ -216,7 +217,7 @@ The full sweep of `inductor/legality.py`, `inductor/reduction_policy.py`, `induc
 | Physical plans | native catalog: 42 plans (`compiler/plan.catalog`), 11 Welford (legacy `tile_row_sum` retired); legality in `inductor/legality.py` and `native/src/plan.rs` | **frozen**: no new strategies; reference and fallback; families retire one at a time |
 | Ecosystem path | runtime bridge (`native/bridge`, `runtime/bridge/`, `inductor/bridged.py`) over CubeK's tile-stack `cubek-reduce` (`TileOperand` + `DestinationLaunch` + coupled `ComposeProgram`, generic `ReduceCandidate`/`ComposeCandidate` + `select.rs` zero-tuning rules, zero project-local routine catalog) and `cubecl-tile` (`Carrier` UB-free wrapping, `Monoid::BitXor`, `Welford`, validity-aware `Indexed`): covers plain float `sum` (`CUBEK_REDUCE`), fused single-reduction unmasked prologue/epilogue reductions (`FUSED_REDUCE` across `sum`/`prod`/`max`/`min`/`any`/`xor_sum`/`argmax`/`argmin` including strided columns), and generic composed reductions (`COMPOSED_REDUCE`, 1–4 reductions, `K >= 1, M_k >= 1`, uniform value-accumulator dtype across `float32`/`float64`/`int8`/`int16`/`int32`/`int64`/`uint8`/`bool`, covering `sum`, `prod`, `max`, `min`, `any`, `xor_sum`, `welford_reduce`/`welford_combine`, and all 6 `arg*` variants with `reduction_component` projections and single-pass `max(dim)`/`min(dim)`). Masked/indirect reductions (`4z8.25`, including masked split Stage-0 producers), mixed-accumulator multi-reductions, strided-column multi-reductions (`layernorm_bwd K1`), and atomic fp32/fp64 remain on the native path | CubeK provides and selects in-band structures itself across all reduction families, matmul, and attention |
 | Selection | plain, fused, and composed reductions across floats, integers, `bool`, Welford, and `arg*` use CubeK's zero-tuning `select.rs` rules (`tuning_bypass`, with dynamic `CUBEK_RULE` resolution); legacy non-covered/pointwise kernels keep first-use tuning (cold first-call gaps tracked on `zah.11`; Python boundary overhead tracked on `eza`) | selection in the ecosystem at Triton's first-call and host floors across all families |
-| Qualification | reproducible qualification harnesses (`stage3_qualify.py`, `composed_qualify.py`) and coverage-family records (`cubecl_torch/testing/results/coverage-families/`: `narrow-integer-storage`, `fp8-storage`, `float64-storage`, `dtype-reduction-perf-zoj-4wn`, `reduction-combiners-coverage`, and `testing/results/graceful-gil-free-fallback.md`) on RTX 3080 and RTX 3090, plus the 336-case corpus manifest (`0` diffs) and 860+ pytest suite (`0` failed; GIL-free 3.14t execution across strict and `--on-reject fallback` scoreboard runs). The scoreboard still tracks remaining operator/index walls (`4z8.7`, `4z8.9`, `4z8.18`, `4z8.22`, `4z8.25`, `4z8.26`, `4x9.4`, `4x9.5`, `4x9.12`). Candidate-level non-selected gaps are tracked on `zah.9`/`zah.11.1`/`zah.14`, hybrid retention on `zah.13`, explicit IR loop-unrolling on `zah.15`, odd-extent masked vectorization on `zah.16`, medium-row multi-row blocks on `4z8.40` | both GPUs, on the current build, gating admission |
+| Qualification | reproducible qualification harnesses (`stage3_qualify.py`, `composed_qualify.py`) and coverage-family records (`cubecl_torch/testing/results/coverage-families/`: `narrow-integer-storage`, `fp8-storage`, `float64-storage`, `dtype-reduction-perf-zoj-4wn`, `reduction-combiners-coverage`; plus `testing/results/graceful-gil-free-fallback.md` and `testing/results/dynamic-symbolic-indexing.md`) on RTX 3080 and RTX 3090, plus the 336-case corpus manifest (`0` diffs) and 860+ pytest suite (`0` failed; GIL-free 3.14t execution across strict and `--on-reject fallback` scoreboard runs). Signed-`int64` `max`/`min` index/layout rules (`4z8.18`) and launch-invariant positive-divisor proving/host-scalar lifting (`4z8.22`) are live (Anima runs 100% natively on CubeCL with 0 fallbacks; SDXL and `kohaku_moss_ops` have 0 `inner_graph_fallback` and 0 `4z8.18`/`4z8.22` rejections). The scoreboard still tracks remaining operator/index walls (`4z8.7`, `4z8.9`, `4z8.25`, `4z8.26`, `4z8.8`, `4x9.4`, `4x9.5`, `4x9.12`). Candidate-level non-selected gaps are tracked on `zah.9`/`zah.11.1`/`zah.14`, hybrid retention on `zah.13`, explicit IR loop-unrolling on `zah.15`, odd-extent masked vectorization on `zah.16`, medium-row multi-row blocks on `4z8.40` | both GPUs, on the current build, gating admission |
 | Ecosystem source | `sources/cubecl` at `77de845e0` (`0.12.0-pre.4`, pushed to `Enferlain/cubecl` `c60f17d51`), `sources/cubek` at `c11c732d5` (`0.4.0-pre.4`, pushed to `Enferlain/cubek` `f69d1ce08`) plus our commits (`sources/NOTES.md`) | grows with every capability we need |
 
 ## Migration
@@ -274,10 +275,10 @@ In order; the corpus manifest, the suite and the Triton band gate each step.
      masked/indirect reductions (`4z8.25`, including masked split Stage-0 producers),
      mixed-accumulator multi-reductions, and strided-column multi-reductions (`layernorm_bwd K1`).
 5. **Classify every rule** (table above), moving remaining physical policy into `sources/`.
-6. **Expand by semantic capability:** index/layout completeness (`4z8.22`, `4z8.7`, `4z8.18`,
-   `4z8.8`, `4z8.26`), online softmax (`4x9.10`), RNG (`4x9.5`), strided-column multi-reductions,
-   masks/indirect reductions (`4z8.25`), and effects (`4x9.12`); CubeCL/CubeK tile-stack and Burn
-   mined for each.
+6. **Expand by semantic capability:** remaining index/layout completeness (`4z8.7`, `4z8.8`,
+   `4z8.26`; `4z8.18` `Max`/`Min` and `4z8.22` launch-invariant positive divisors are done),
+   online softmax (`4x9.10`), RNG (`4x9.5`), strided-column multi-reductions, masks/indirect
+   reductions (`4z8.25`), and effects (`4x9.12`); CubeCL/CubeK tile-stack and Burn mined for each.
 7. **Retire native families** once the ecosystem path covers their cases and meets the gates; the
    native path stays as the differential reference until then.
 8. **Close remaining first-call (`zah.11`), Python boundary (`eza`), per-stream locking (`zah.3`),

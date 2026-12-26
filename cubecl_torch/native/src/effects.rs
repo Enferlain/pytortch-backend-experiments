@@ -5,6 +5,7 @@ use cubecl_core::ir::{
     ConstantValue, ElemType, Scope, UIntKind,
     dialect::{
         bitwise::{BitwiseXorOp, ShiftRightOp},
+        cmp::{SMaxOp, SMinOp},
         general::CastOp,
         math::{IAddOp, IMulOp},
     },
@@ -363,9 +364,14 @@ fn checked_index(
         }
         return Ok(());
     }
-    if matches!(v["op"].as_str(), Some("add" | "mul" | "floor_div" | "mod")) {
+    if matches!(
+        v["op"].as_str(),
+        Some("add" | "mul" | "floor_div" | "mod" | "max" | "min")
+    ) {
         let args = v["args"].as_array().ok_or("address operands")?;
-        if args.len() < 2 {
+        if args.len() < 2
+            || (matches!(v["op"].as_str(), Some("floor_div" | "mod")) && args.len() != 2)
+        {
             return Err("address arity".into());
         }
         if matches!(v["op"].as_str(), Some("floor_div" | "mod")) {
@@ -399,15 +405,17 @@ fn address(
     if v["op"] == "value" {
         return Ok(values[v["id"].as_str().unwrap()]);
     }
-    if matches!(v["op"].as_str(), Some("add" | "mul")) {
+    if matches!(v["op"].as_str(), Some("add" | "mul" | "max" | "min")) {
         let args = v["args"].as_array().unwrap();
         let mut result = address(s, &args[0], linear, scalars, values)?;
         for a in &args[1..] {
             let rhs = address(s, a, linear, scalars, values)?;
-            result = if v["op"] == "add" {
-                s.register_with_result(&IAddOp::new(s.ctx_mut(), result, rhs))
-            } else {
-                s.register_with_result(&IMulOp::new(s.ctx_mut(), result, rhs))
+            result = match v["op"].as_str().unwrap() {
+                "add" => s.register_with_result(&IAddOp::new(s.ctx_mut(), result, rhs)),
+                "mul" => s.register_with_result(&IMulOp::new(s.ctx_mut(), result, rhs)),
+                "max" => s.register_with_result(&SMaxOp::new(s.ctx_mut(), result, rhs)),
+                "min" => s.register_with_result(&SMinOp::new(s.ctx_mut(), result, rhs)),
+                _ => unreachable!(),
             };
         }
         return Ok(result);

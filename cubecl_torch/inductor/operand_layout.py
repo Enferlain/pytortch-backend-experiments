@@ -172,7 +172,9 @@ def load_layout(kernel, index):
     return _extract_layout(kernel, index, encode_fn=None)
 
 
-def symbolic_load_layout(kernel, index, *, symbol_slot=None):
+def symbolic_load_layout(
+    kernel, index, *, symbol_slot=None, lift_positive_divisor=None
+):
     """Static layout when concrete, or a symbolic AST layout over ``kernel``'s
     runtime scalar slots (evaluable via ``resolve_layout``), or ``None``.
 
@@ -182,7 +184,13 @@ def symbolic_load_layout(kernel, index, *, symbol_slot=None):
     from cubecl_torch.compiler.indexing import encode
 
     slot_fn = kernel.symbol_slot if symbol_slot is None else symbol_slot
-    return _extract_layout(kernel, index, encode_fn=lambda expr: encode(expr, slot_fn))
+    return _extract_layout(
+        kernel,
+        index,
+        encode_fn=lambda expr: encode(
+            expr, slot_fn, lift_positive_divisor=lift_positive_divisor
+        ),
+    )
 
 
 def _valid_static_part(part):

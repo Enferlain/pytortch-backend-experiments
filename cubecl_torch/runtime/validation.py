@@ -364,11 +364,13 @@ def _is_pure_scalar(node):
     if op == "scalar":
         slot = node.get("slot")
         return type(slot) is int and slot >= 0
-    if op in ("add", "mul", "floor_div", "mod"):
+    if op in ("add", "mul", "floor_div", "mod", "max", "min"):
         args = node.get("args")
+        min_arity = 2 if op in ("floor_div", "mod", "max", "min") else 1
         return (
             isinstance(args, list)
-            and bool(args)
+            and len(args) >= min_arity
+            and (op not in ("floor_div", "mod") or len(args) == 2)
             and all(_is_pure_scalar(a) for a in args)
         )
     return False
@@ -467,6 +469,15 @@ def _index_range(node, scalars, linear_bound, reduction_bound):
         if lhs[1] < rhs:
             return (lhs[0], lhs[1])
         return (0, rhs - 1)
+    if op in ("max", "min"):
+        if len(args) < 2:
+            return None
+        ranges = [_index_range(a, scalars, linear_bound, reduction_bound) for a in args]
+        if any(r is None for r in ranges):
+            return None
+        if op == "max":
+            return (max(r[0] for r in ranges), max(r[1] for r in ranges))
+        return (min(r[0] for r in ranges), min(r[1] for r in ranges))
     return None
 
 

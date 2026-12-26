@@ -768,8 +768,12 @@ def _node_input_fx_nodes(node: torch.fx.Node) -> set[torch.fx.Node]:
 
 def _has_unencodable_layout(node: torch.fx.Node) -> bool:
     """Return True iff ``node``'s fake-tensor output has a size/stride CubeCL cannot encode."""
-    from cubecl_torch.compiler.indexing import encode
+    from torch._inductor.sizevars import SizeVarAllocator
 
+    from cubecl_torch.compiler.indexing import encode
+    from cubecl_torch.inductor.admission import make_admission_positive_lifter
+
+    lifters: dict[object, object] = {}
     val = node.meta.get("val", node.meta.get("example_value"))
     for leaf in pytree.tree_leaves(val):
         if not isinstance(leaf, torch.Tensor) or leaf.device.type != "cuda":
@@ -777,9 +781,20 @@ def _has_unencodable_layout(node: torch.fx.Node) -> bool:
         for dim_expr in (*leaf.shape, *leaf.stride()):
             if isinstance(dim_expr, int):
                 continue
-            expr = getattr(getattr(dim_expr, "node", None), "expr", dim_expr)
+            sym_node = getattr(dim_expr, "node", None)
+            expr = getattr(sym_node, "expr", dim_expr)
+            shape_env = getattr(sym_node, "shape_env", None)
+            if shape_env is not None:
+                lifter = lifters.get(shape_env)
+                if lifter is None:
+                    lifter = make_admission_positive_lifter(
+                        sizevars=SizeVarAllocator(shape_env)
+                    )
+                    lifters[shape_env] = lifter
+            else:
+                lifter = make_admission_positive_lifter()
             try:
-                encode(expr, lambda _s: 0)
+                encode(expr, lambda _s: 0, lift_positive_divisor=lifter)
             except UnsupportedCubeCL:
                 return True
     return False

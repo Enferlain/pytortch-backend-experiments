@@ -501,3 +501,56 @@ fn float64_ops_bitcast_ldexp_casts_and_fp8_refusal() {
         );
     }
 }
+
+#[test]
+fn max_min_index_validation_and_positivity() {
+    let scalars = vec![
+        json!({"dtype": "int64", "id": 0, "positive": true}),
+        json!({"dtype": "int64", "id": 1, "positive": false}),
+    ];
+    // max with at least one positive branch is accepted as a floor_div / mod divisor.
+    let max_pos = json!({
+        "op": "floor_div",
+        "args": [
+            {"op": "linear"},
+            {"op": "max", "args": [{"op": "constant", "value": 1}, {"op": "add", "args": [{"op": "scalar", "slot": 1}, {"op": "constant", "value": -1}]}]}
+        ]
+    });
+    check_index(&max_pos, &scalars, true).unwrap();
+
+    // min with all positive branches is accepted as a divisor.
+    let min_pos = json!({
+        "op": "mod",
+        "args": [
+            {"op": "linear"},
+            {"op": "min", "args": [{"op": "constant", "value": 4}, {"op": "scalar", "slot": 0}]}
+        ]
+    });
+    check_index(&min_pos, &scalars, true).unwrap();
+
+    // min with any non-positive branch is rejected as a divisor.
+    let min_nonpos = json!({
+        "op": "floor_div",
+        "args": [
+            {"op": "linear"},
+            {"op": "min", "args": [{"op": "constant", "value": 4}, {"op": "scalar", "slot": 1}]}
+        ]
+    });
+    assert!(check_index(&min_nonpos, &scalars, true).is_err());
+
+    // max with no positive branch is rejected as a divisor.
+    let max_nonpos = json!({
+        "op": "floor_div",
+        "args": [
+            {"op": "linear"},
+            {"op": "max", "args": [{"op": "constant", "value": 0}, {"op": "scalar", "slot": 1}]}
+        ]
+    });
+    assert!(check_index(&max_nonpos, &scalars, true).is_err());
+
+    // Arity < 2 is rejected for max and min.
+    for op in ["max", "min"] {
+        let bad_arity = json!({"op": op, "args": [{"op": "constant", "value": 1}]});
+        assert!(check_index(&bad_arity, &scalars, false).is_err());
+    }
+}
