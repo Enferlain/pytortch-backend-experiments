@@ -297,7 +297,7 @@ pub struct BarrierProgramSpec {
     pub held_writes: Vec<RetainedSlot>,
     pub outer_reads_before: Vec<OuterLiveSlot>,
     pub outer_writes: Vec<OuterLiveSlot>,
-    pub elem_buf_vec_widths: Vec<usize>,
+    pub elem_op_vec_plans: Vec<replay::OpVecPlan>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -305,7 +305,7 @@ pub struct FinalProgramSpec {
     pub ops_json: std::sync::Arc<str>,
     pub held_reads: Vec<RetainedSlot>,
     pub outer_reads: Vec<OuterLiveSlot>,
-    pub buf_vec_widths: Vec<usize>,
+    pub op_vec_plans: Vec<replay::OpVecPlan>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -546,7 +546,7 @@ mod recorded_eval_barrier_held {
             &base_scalars,
             r_base,
             lanes,
-            &b_spec.elem_buf_vec_widths,
+            &b_spec.elem_op_vec_plans,
             &per_lane_seeds,
             &requested,
         )
@@ -635,7 +635,7 @@ mod recorded_eval_barrier_streaming {
             &base_scalars,
             r_base,
             lanes,
-            &b_spec.elem_buf_vec_widths,
+            &b_spec.elem_op_vec_plans,
             &per_lane_seeds,
             &requested,
         )
@@ -828,7 +828,7 @@ mod recorded_eval_final_held {
             &base_scalars,
             r_base,
             lanes,
-            &f_spec.buf_vec_widths,
+            &f_spec.op_vec_plans,
             &per_lane_seeds,
             &[],
         )
@@ -880,7 +880,7 @@ mod recorded_eval_final_streaming {
             &base_scalars,
             r_base,
             lanes,
-            &f_spec.buf_vec_widths,
+            &f_spec.op_vec_plans,
             &per_lane_seeds,
             &[],
         )

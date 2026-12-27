@@ -579,3 +579,9 @@ single-barrier 3-trait hook trio to a barrier-indexed, coupled-ready `ComposePro
   - `sources/cubecl` (upstream `77de845e04296b99bc6f560c10af8095b5bdd02e`, tree `ac9ff306bdb0c26ac2f16edb8fd910b1e82a5e93`) → `Enferlain/cubecl` `main` @ `c60f17d510813db1596c37b8a87d6409d2c59d07`
   - `sources/cubek` (upstream `c11c732d5b85884b8183196c86f70532f8a06df0`, tree `1efcb9d497c30b23d75cfababf6228458b0247c8`) → `Enferlain/cubek` `main` @ `f69d1ce086fe41839982e91e3e50261bbf7efffb`
 
+## Multi-axis composed reductions (`multi-dim-reductions`, bead `4z8.7`)
+
+- **`sources/cubek` (`crates/cubek-reduce/src/compose/{problem,candidate}.rs`):**
+  - Generalized `ComposeRoutineProblem` from a single `axis: usize` to ordered multi-axis `reduced_axes: Vec<usize>` via `ComposeRoutineProblem::stated_composed_axes` (keeping `stated_composed` as a single-axis wrapper). Enforces explicit constructor invariants (shape/stride rank agreement, non-empty unique in-range `reduced_axes`, checked `usize` outer/reduced extent products, and singleton-axis handling).
+  - Separated `innermost_reduction_contiguous` (the innermost non-unit reduced axis has stride `1`, or all reduced axes are singletons — required by `compose/candidate.rs::prepare_setting`) from `whole_reduction_contiguous` (all non-unit reduced axes coalesce into one stride-1 run). Coalesces adjacent stride-contiguous active reduced axes before computing `ElemAlignment::new` with the innermost active segment placed last, so contiguous multi-axis reductions (`[H, W]` -> `H*W`) achieve full vector widths while non-contiguous multi-segment reductions (`[N, H*W]` with strides `[C*H*W, 1]`) cap `vector_size` strictly against inner-segment extents and every outer/segment stride.
+

@@ -594,6 +594,218 @@ fn analyzes_softmax_layernorm_dead_slot_reuse_and_refuses_unsupported() {
     );
 }
 
+#[test]
+fn multi_segment_layouts_op_vec_plans_and_equal_extent_revalidation() {
+    use super::launch::build_program_spec;
+    use super::retention::op_vec_plan_compatible;
+
+    let make_seg_desc = |c: usize,
+                         n: usize,
+                         hw: usize,
+                         seg_stride: usize,
+                         outer_stride: usize,
+                         dtype: &str| {
+        let total = n * hw;
+        let idx = json!({
+            "op": "add",
+            "args": [
+                {"op": "mul", "args": [{"op": "constant", "value": outer_stride}, {"op": "linear"}]},
+                {"op": "mul", "args": [
+                    {"op": "constant", "value": seg_stride},
+                    {"op": "floor_div", "args": [{"op": "reduction"}, {"op": "constant", "value": hw}]}
+                ]},
+                {"op": "mod", "args": [{"op": "reduction"}, {"op": "constant", "value": hw}]}
+            ]
+        });
+        let mut ops = vec![
+            json!({"id": "x", "op": "load", "args": [], "buffer": 0, "dtype": dtype, "semantic_dtype": dtype, "index": idx}),
+        ];
+        let red_arg = if dtype == "float32" {
+            "x"
+        } else {
+            ops.push(json!({"id": "xf", "op": "cast", "args": ["x"], "dtype": "float32", "semantic_dtype": "float32"}));
+            "xf"
+        };
+        ops.push(json!({"id": "s", "op": "reduction", "reduction_type": "sum", "dtype": "float32", "semantic_dtype": "float32", "source_dtype": "float32", "accumulator_dtype": "float32", "args": [red_arg]}));
+        ops.push(json!({"op": "store", "buffer": 1, "args": ["s"], "dtype": "float32", "semantic_dtype": "float32", "index": {"op": "linear"}, "iteration_scope": "outer"}));
+        json!({
+            "schema": 3,
+            "index_dtype": "int64",
+            "numel": {"op": "constant", "value": c},
+            "outer": {"op": "constant", "value": c},
+            "reduction_extent": {"op": "constant", "value": total},
+            "buffers": [
+                {"dtype": dtype, "access": "read", "size": [{"op": "constant", "value": n}, {"op": "constant", "value": c}, {"op": "constant", "value": hw}], "stride": [{"op": "constant", "value": seg_stride}, {"op": "constant", "value": outer_stride}, {"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
+                buf_1d(c, "float32", "write"),
+            ],
+            "scalars": [],
+            "ops": ops,
+        })
+    };
+
+    // 1. SDXL Downsample2D bias grad: C=320, [N=2, H*W=4096], strides [1310720, 1].
+    let sdxl_layout = json!({
+        "outer": {"dims": [320], "strides": [4096]},
+        "reduction": {"dims": [2, 4096], "strides": [1310720, 1]}
+    });
+    let sdxl_f32 = ComposedBody::new(
+        &make_seg_desc(320, 2, 4096, 1310720, 4096, "float32"),
+        &sdxl_layout,
+    )
+    .expect("sdxl f32");
+    assert!(sdxl_f32.problem().is_innermost_reduction_contiguous());
+    assert!(!sdxl_f32.problem().is_whole_reduction_contiguous());
+    let spec_f32 = build_program_spec(&sdxl_f32.semantic, false, 4, &[16, 16], &[]);
+    assert_eq!(
+        spec_f32.barriers[0].elem_op_vec_plans,
+        vec![replay::OpVecPlan::SegmentedVector { width: 4 }]
+    );
+
+    let sdxl_bf16 = ComposedBody::new(
+        &make_seg_desc(320, 2, 4096, 1310720, 4096, "bfloat16"),
+        &sdxl_layout,
+    )
+    .expect("sdxl bf16");
+    let spec_bf16 = build_program_spec(&sdxl_bf16.semantic, false, 8, &[16, 16], &[]);
+    assert_eq!(
+        spec_bf16.barriers[0].elem_op_vec_plans,
+        vec![
+            replay::OpVecPlan::SegmentedVector { width: 8 },
+            replay::OpVecPlan::Scalar,
+        ]
+    );
+
+    // 2. Boundary & stride negative controls:
+    //    [2, 6] / [100, 1] -> total extent 12 divisible by 4, capped at width 2!
+    let lay_2_6 = json!({
+        "outer": {"dims": [16], "strides": [6]},
+        "reduction": {"dims": [2, 6], "strides": [100, 1]}
+    });
+    let b_2_6 = ComposedBody::new(&make_seg_desc(16, 2, 6, 100, 6, "float32"), &lay_2_6)
+        .expect("[2,6] body");
+    let spec_2_6 = build_program_spec(&b_2_6.semantic, false, 4, &[16, 16], &[]);
+    assert_eq!(
+        spec_2_6.barriers[0].elem_op_vec_plans,
+        vec![replay::OpVecPlan::SegmentedVector { width: 2 }]
+    );
+
+    //    [2, 4] / [6, 1] -> inner segment 4 divisible by 4, segment stride 6 caps at width 2!
+    let lay_2_4 = json!({
+        "outer": {"dims": [10], "strides": [12]},
+        "reduction": {"dims": [2, 4], "strides": [6, 1]}
+    });
+    let b_2_4 = ComposedBody::new(&make_seg_desc(10, 2, 4, 6, 12, "float32"), &lay_2_4)
+        .expect("[2,4] body");
+    let spec_2_4 = build_program_spec(&b_2_4.semantic, false, 4, &[16, 16], &[]);
+    assert_eq!(
+        spec_2_4.barriers[0].elem_op_vec_plans,
+        vec![replay::OpVecPlan::SegmentedVector { width: 2 }]
+    );
+
+    //    [3, 5] odd inner segment -> Scalar!
+    let lay_3_5 = json!({
+        "outer": {"dims": [8], "strides": [16]},
+        "reduction": {"dims": [3, 5], "strides": [128, 1]}
+    });
+    let b_3_5 = ComposedBody::new(&make_seg_desc(8, 3, 5, 128, 16, "float32"), &lay_3_5)
+        .expect("[3,5] body");
+    let spec_3_5 = build_program_spec(&b_3_5.semantic, false, 4, &[16, 16], &[]);
+    assert_eq!(
+        spec_3_5.barriers[0].elem_op_vec_plans,
+        vec![replay::OpVecPlan::Scalar]
+    );
+
+    //    Non-unit innermost stride refused cleanly!
+    let bad_inner = json!({
+        "outer": {"dims": [8], "strides": [1]},
+        "reduction": {"dims": [2, 4], "strides": [64, 8]}
+    });
+    let err = ComposedBody::new(&make_seg_desc(8, 2, 4, 64, 1, "float32"), &bad_inner)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("non-contiguous reduction layout"),
+        "unexpected non-unit innermost stride error: {err}"
+    );
+
+    // 3. Dynamic equal-extent segment transition ([3, 4] -> [2, 6], both total extent 12)
+    //    and non-specializing cache identity across equal-plan shapes ([2, 4096] == [4, 2048]).
+    //    scalars: [s0 = C, s1 = N, s2 = HW]
+    let dyn_idx = json!({
+        "op": "add",
+        "args": [
+            {"op": "mul", "args": [{"op": "scalar", "slot": 2}, {"op": "linear"}]},
+            {"op": "mul", "args": [
+                {"op": "mul", "args": [{"op": "scalar", "slot": 0}, {"op": "scalar", "slot": 2}]},
+                {"op": "floor_div", "args": [{"op": "reduction"}, {"op": "scalar", "slot": 2}]}
+            ]},
+            {"op": "mod", "args": [{"op": "reduction"}, {"op": "scalar", "slot": 2}]}
+        ]
+    });
+    let dyn_desc = json!({
+        "schema": 3,
+        "index_dtype": "int64",
+        "numel": {"op": "scalar", "slot": 0},
+        "outer": {"op": "scalar", "slot": 0},
+        "reduction_extent": {"op": "mul", "args": [{"op": "scalar", "slot": 1}, {"op": "scalar", "slot": 2}]},
+        "buffers": [
+            {
+                "dtype": "float32",
+                "access": "read",
+                "size": [{"op": "scalar", "slot": 1}, {"op": "scalar", "slot": 0}, {"op": "scalar", "slot": 2}],
+                "stride": [
+                    {"op": "mul", "args": [{"op": "scalar", "slot": 0}, {"op": "scalar", "slot": 2}]},
+                    {"op": "scalar", "slot": 2},
+                    {"op": "constant", "value": 1}
+                ],
+                "offset": {"op": "constant", "value": 0}
+            },
+            {
+                "dtype": "float32",
+                "access": "write",
+                "size": [{"op": "scalar", "slot": 0}],
+                "stride": [{"op": "constant", "value": 1}],
+                "offset": {"op": "constant", "value": 0}
+            },
+        ],
+        "scalars": [
+            {"id": 0, "dtype": "int64", "positive": true},
+            {"id": 1, "dtype": "int64", "positive": true},
+            {"id": 2, "dtype": "int64", "positive": true},
+        ],
+        "ops": [
+            {"id": "x", "op": "load", "args": [], "buffer": 0, "dtype": "float32", "semantic_dtype": "float32", "index": dyn_idx},
+            {"id": "s", "op": "reduction", "reduction_type": "sum", "dtype": "float32", "semantic_dtype": "float32", "source_dtype": "float32", "accumulator_dtype": "float32", "args": ["x"]},
+            {"op": "store", "buffer": 1, "args": ["s"], "dtype": "float32", "semantic_dtype": "float32", "index": {"op": "linear"}, "iteration_scope": "outer"}
+        ]
+    });
+    let sem = ComposedSemantic::new(&dyn_desc, true).expect("dynamic semantic");
+    let spec_3_4 = build_program_spec(&sem, false, 4, &[16, 16], &[16, 3, 4]);
+    let spec_2_6 = build_program_spec(&sem, false, 4, &[16, 16], &[16, 2, 6]);
+    assert_eq!(
+        spec_3_4.barriers[0].elem_op_vec_plans,
+        vec![replay::OpVecPlan::SegmentedVector { width: 4 }]
+    );
+    assert_eq!(
+        spec_2_6.barriers[0].elem_op_vec_plans,
+        vec![replay::OpVecPlan::SegmentedVector { width: 2 }]
+    );
+    assert_ne!(spec_3_4, spec_2_6);
+    assert!(!op_vec_plan_compatible(
+        spec_2_6.barriers[0].elem_op_vec_plans[0],
+        spec_3_4.barriers[0].elem_op_vec_plans[0],
+    ));
+    assert!(op_vec_plan_compatible(
+        spec_3_4.barriers[0].elem_op_vec_plans[0],
+        spec_2_6.barriers[0].elem_op_vec_plans[0],
+    ));
+
+    // Different scalar values with identical proven vector plans produce equal ProgramSpecs!
+    let spec_a = build_program_spec(&sem, false, 4, &[16, 16], &[320, 2, 4096]);
+    let spec_b = build_program_spec(&sem, false, 4, &[16, 16], &[640, 4, 2048]);
+    assert_eq!(spec_a, spec_b);
+}
+
 pub(super) fn f32_to_bf16(v: f32) -> u16 {
     let bits = v.to_bits();
     let round = ((bits >> 16) & 1) + 0x7fff;

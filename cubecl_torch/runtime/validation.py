@@ -957,12 +957,17 @@ def validate_composed_domain(semantic, layout, packed_scalars):
         ZeroDivisionError,
     ) as exc:
         return f"composed_reduce_launch invalid extent or layout: {exc}"
-    if len(red_dims) != 1 or len(red_strides) != 1:
-        return "composed_reduce_launch requires one reduction dimension"
-    if red_strides[0] != 1 and red_dims[0] > 1:
-        return f"composed reduce: non-contiguous reduction layout (stride {red_strides[0]})"
+    if not red_dims or len(red_dims) != len(red_strides):
+        return "composed_reduce_launch requires non-empty matching reduction dimensions and strides"
+    layout_red = math.prod(red_dims)
+    inner_active = next(
+        (i for i in range(len(red_dims) - 1, -1, -1) if red_dims[i] != 1),
+        None,
+    )
+    if layout_red > 1 and inner_active is not None and red_strides[inner_active] != 1:
+        return f"composed reduce: non-contiguous reduction layout (stride {red_strides[inner_active]})"
     if layout_outer != expected_outer:
         return f"layout outer extent {layout_outer} disagrees with descriptor outer {expected_outer}"
-    if red_dims[0] != expected_red:
-        return f"layout reduction extent {red_dims[0]} disagrees with descriptor reduction_extent {expected_red}"
+    if layout_red != expected_red:
+        return f"layout reduction extent {layout_red} disagrees with descriptor reduction_extent {expected_red}"
     return None

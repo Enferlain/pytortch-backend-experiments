@@ -229,10 +229,15 @@ pub(super) fn index_vec_alignment(
     )
 }
 
-/// Computes per-buffer safe vectorization width (a power of two dividing
-/// `lane_count` and fitting within 16-byte transactions and runtime pointer
-/// alignment) for all unit-stride loads/stores in `ops`.
-pub(super) fn compute_stage_vec_widths(
+/// Computes host-proven per-op [`replay::OpVecPlan`] decisions for `ops`
+/// given runtime pointer alignments, runtime index scalars, and the prepared
+/// CubeK `lane_count`.
+///
+/// The resulting `Vec<OpVecPlan>` (`len == ops.len()`) is stored immutably in
+/// `ProgramSpec` so compiled cache identity captures exact vectorization plans
+/// without specializing on concrete scalar values, and `PreparedComposedReduce::launch`
+/// revalidates live compatibility whenever index scalars or rows change.
+pub(super) fn compute_stage_op_vec_plans(
     ops: &[Value],
     total_buffers: usize,
     elems: &[ElemType],
@@ -240,37 +245,80 @@ pub(super) fn compute_stage_vec_widths(
     reduction_slot: usize,
     runtime_scalars: &[i64],
     lane_count: usize,
-) -> Vec<usize> {
+) -> Vec<replay::OpVecPlan> {
     if lane_count <= 1 {
-        return vec![1; total_buffers];
+        return vec![replay::OpVecPlan::Scalar; ops.len()];
     }
-    let mut widths = vec![1usize; total_buffers];
+    let mut buf_caps = vec![1usize; total_buffers];
     for (b, elem) in elems.iter().enumerate().take(total_buffers) {
         let elem_bytes = elem.size();
         let align = buf_aligns.get(b).copied().unwrap_or(1).min(16);
         if elem_bytes > 0 && align >= elem_bytes {
             let max_elems = (align / elem_bytes).min(lane_count);
-            widths[b] = largest_pow2_dividing(lane_count, max_elems);
+            buf_caps[b] = largest_pow2_dividing(lane_count, max_elems);
         }
     }
-    for op in ops {
-        let kind = op["op"].as_str().unwrap_or("");
-        if !matches!(kind, "load" | "store") || op["validate"] == true {
-            continue;
-        }
-        let Some(b) = op["buffer"].as_u64().map(|v| v as usize) else {
-            continue;
-        };
-        if b >= total_buffers {
-            continue;
-        }
-        if replay::reduction_coefficient(&op["index"], Some(reduction_slot)) == Some(1) {
-            let idx_align =
-                index_vec_alignment(&op["index"], reduction_slot, runtime_scalars, lane_count);
-            widths[b] = largest_pow2_dividing(gcd_usize(widths[b], idx_align), widths[b]);
-        }
+    ops.iter()
+        .map(|op| {
+            let kind = op["op"].as_str().unwrap_or("");
+            if !matches!(kind, "load" | "store") || op["validate"] == true {
+                return replay::OpVecPlan::Scalar;
+            }
+            let Some(b) = op["buffer"].as_u64().map(|v| v as usize) else {
+                return replay::OpVecPlan::Scalar;
+            };
+            if b >= total_buffers {
+                return replay::OpVecPlan::Scalar;
+            }
+            let coeff = replay::reduction_coefficient(&op["index"], Some(reduction_slot));
+            if kind == "load" && coeff == Some(0) {
+                return replay::OpVecPlan::Hoisted;
+            }
+            let cap = buf_caps[b];
+            if cap <= 1 {
+                return replay::OpVecPlan::Scalar;
+            }
+            if coeff == Some(1) {
+                let idx_align =
+                    index_vec_alignment(&op["index"], reduction_slot, runtime_scalars, cap);
+                let width = largest_pow2_dividing(gcd_usize(cap, idx_align), cap);
+                if width > 1 {
+                    replay::OpVecPlan::AffineVector { width }
+                } else {
+                    replay::OpVecPlan::Scalar
+                }
+            } else if let Some(width) = replay::segmented_unit_stride_alignment(
+                &op["index"],
+                Some(reduction_slot),
+                runtime_scalars,
+                cap,
+            ) && width > 1
+            {
+                replay::OpVecPlan::SegmentedVector { width }
+            } else {
+                replay::OpVecPlan::Scalar
+            }
+        })
+        .collect()
+}
+
+/// Returns true iff a live host-proven `OpVecPlan` is compatible with a
+/// previously compiled `OpVecPlan` inside a cached [`super::program::ProgramSpec`].
+pub(super) fn op_vec_plan_compatible(live: replay::OpVecPlan, compiled: replay::OpVecPlan) -> bool {
+    match (live, compiled) {
+        (_, replay::OpVecPlan::Scalar) => true,
+        (replay::OpVecPlan::Hoisted, replay::OpVecPlan::Hoisted) => true,
+        (
+            replay::OpVecPlan::AffineVector { width: lw },
+            replay::OpVecPlan::AffineVector { width: cw },
+        ) => lw >= cw && lw.is_multiple_of(cw),
+        (
+            replay::OpVecPlan::SegmentedVector { width: lw }
+            | replay::OpVecPlan::AffineVector { width: lw },
+            replay::OpVecPlan::SegmentedVector { width: cw },
+        ) => lw >= cw && lw.is_multiple_of(cw),
+        _ => false,
     }
-    widths
 }
 
 /// Weighted compute-op cost for comparing `Streaming` recomputation vs `HeldRow`.

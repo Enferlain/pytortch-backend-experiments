@@ -969,9 +969,9 @@ pub(crate) fn prepare_setting(
             why: "composed reduction requires non-empty outer and reduction extents",
         });
     }
-    if !problem.is_contiguous_reduction() {
+    if !problem.is_innermost_reduction_contiguous() {
         return Err(Decline::Unserved {
-            why: "composed reduction currently requires a contiguous reduction axis (stride == 1)",
+            why: "composed reduction requires a contiguous innermost reduction axis (stride == 1)",
         });
     }
     let spec = &problem.spec;

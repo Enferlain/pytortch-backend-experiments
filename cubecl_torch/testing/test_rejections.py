@@ -85,7 +85,6 @@ print(json.dumps({"errors": [[type(e).__name__, getattr(e, "reasons", None)] for
     assert {
         prefix + "semantic operation digamma unsupported",
         prefix + "dtype for to_dtype unsupported: torch.float8_e4m3fnuz",
-        prefix + "one logical reduction dimension required",
         # Only in the backward graph (the float8_e4m3fnuz output's gradient),
         # scanned although the forward was rejected.
         prefix + "tensor storage dtype torch.float8_e4m3fnuz unsupported",

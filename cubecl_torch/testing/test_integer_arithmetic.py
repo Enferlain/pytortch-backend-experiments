@@ -394,11 +394,10 @@ for name, (fn, args) in cases.items():
 print(json.dumps(out))
 """
     result = run_python(code, tmp_path)
+    # Multi-dim integer sum is admitted since multi-dim-reductions (4z8.7).
+    assert result.pop("multi-dim integer sum") == ["accepted"], result
     reasons = {name: row[0] for name, row in result.items()}
     assert all(row[1:] == [True] for row in result.values()), result
-    assert (
-        "one logical reduction dimension required" in reasons["multi-dim integer sum"]
-    )
     assert "storage dtype torch.uint16 unsupported" in reasons["uint16 storage"]
     # Op-level bool add (never emitted by Inductor) is refused by the
     # validator: semantic.rs integer_ops_require_one_operand_dtype.
@@ -409,6 +408,5 @@ print(json.dumps(out))
         for name, text in reasons.items()
     }
     assert {name: families.family(text)[0] for name, text in reason_text.items()} == {
-        "multi-dim integer sum": "index",
         "uint16 storage": "dtypes",
     }

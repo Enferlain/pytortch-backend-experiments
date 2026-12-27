@@ -112,17 +112,58 @@ pub fn reduction_coefficient(index: &Value, bound_slot: Option<usize>) -> Option
     red_vector::reduction_coefficient(index, bound_slot)
 }
 
-/// Emits `ops` across `lanes` contiguous elements starting at `r_base` (binding
-/// `r_base + lane` into scalar slot `base_scalars.len()`), using aligned
-/// `VectorType` `LoadOp`s and `StoreOp`s whenever `buf_vec_widths[buffer]`
-/// admits `per > 1`, `op["validate"] != true`, and
-/// `reduction_coefficient(&op["index"], Some(reduction_slot)) == Some(1)`.
+/// Host-side proof of the largest power-of-two vector width `W <= max_width`
+/// admitted by a segmented or affine unit-stride reduction index over concrete
+/// host `runtime_scalars`. See [`red_vector::segmented_unit_stride_alignment`].
+pub fn segmented_unit_stride_alignment(
+    index: &Value,
+    bound_slot: Option<usize>,
+    runtime_scalars: &[i64],
+    max_width: usize,
+) -> Option<usize> {
+    red_vector::segmented_unit_stride_alignment(index, bound_slot, runtime_scalars, max_width)
+}
+
+/// Host-proven vectorization plan for one top-level op in a replayed stage.
 ///
-/// Reduction-invariant loads (`reduction_coefficient == Some(0)`, unvalidated)
-/// are hoisted once per line. Per-lane arithmetic stays scalar, preserving
-/// exact floating-point and low-precision cast semantics.
+/// Carried immutably in `ProgramSpec` (part of comptime cache identity without
+/// raw-scalar specialization) and consumed directly by [`emit_vector_line`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OpVecPlan {
+    /// Ordinary per-lane scalar replay (non-load/store ops, validated ops, or
+    /// unvectorized/strided accesses).
+    Scalar,
+    /// Reduction-invariant (`reduction_coefficient == Some(0)`, unvalidated)
+    /// load hoisted once before the lane loop.
+    Hoisted,
+    /// Flat affine unit-stride (`reduction_coefficient == Some(1)`, unvalidated)
+    /// load or store vectorized at `width > 1` (`width | lanes`), advancing
+    /// chunk addresses via `base_idx + chunk * width`.
+    AffineVector { width: usize },
+    /// Multi-segment unit-stride (`segmented_unit_stride_alignment` proved
+    /// `width > 1`, `width | lanes`, unvalidated) load or store recomputing
+    /// `semantic::index` at `r_base + chunk * width` for each chunk so chunks
+    /// never cross segment boundaries when `width < lanes`.
+    SegmentedVector { width: usize },
+}
+
+impl OpVecPlan {
+    /// Vector width of this plan (`1` for `Scalar` and `Hoisted`).
+    pub const fn vector_width(self) -> usize {
+        match self {
+            Self::Scalar | Self::Hoisted => 1,
+            Self::AffineVector { width } | Self::SegmentedVector { width } => width,
+        }
+    }
+}
+
+/// Emits `ops` across `lanes` logical elements starting at `r_base` (binding
+/// `r_base + lane` into scalar slot `base_scalars.len()`), driven strictly by
+/// the host-proven per-op [`OpVecPlan`] slice `op_vec_plans` (`op_vec_plans.len() == ops.len()`).
 ///
-/// Returns one `Vec<IrValue>` of length `lanes` for each SSA id in `requested`.
+/// Per-lane arithmetic stays scalar, preserving exact floating-point and
+/// low-precision cast semantics. Returns one `Vec<IrValue>` of length `lanes`
+/// for each SSA id in `requested`.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_vector_line(
     scope: &Scope,
@@ -132,11 +173,12 @@ pub fn emit_vector_line(
     base_scalars: &[IrValue],
     r_base: IrValue,
     lanes: usize,
-    buf_vec_widths: &[usize],
+    op_vec_plans: &[OpVecPlan],
     per_lane_seeds: &[HashMap<String, IrValue>],
     requested: &[String],
 ) -> Result<Vec<Vec<IrValue>>, Error> {
     assert_eq!(per_lane_seeds.len(), lanes);
+    assert_eq!(op_vec_plans.len(), ops.len());
     let reduction_slot = base_scalars.len();
     let mut base_with_r = Vec::with_capacity(reduction_slot + 1);
     base_with_r.extend_from_slice(base_scalars);
@@ -155,9 +197,36 @@ pub fn emit_vector_line(
         return Ok(out.into_iter().map(|v| vec![v]).collect());
     }
 
-    // 1. Pre-load vectorized (`coeff == 1`, `per > 1`) and hoisted (`coeff == 0`) loads.
+    let chunk_coord = |scope: &Scope,
+                       index: &Value,
+                       base_idx: Option<IrValue>,
+                       chunk: usize,
+                       per: usize,
+                       segmented: bool|
+     -> Result<IrValue, Error> {
+        if !segmented {
+            let base = base_idx.expect("affine vector load/store base_idx");
+            if chunk == 0 {
+                Ok(base)
+            } else {
+                let off = crate::ir::constant(scope, &json!(chunk * per), "int64")?;
+                Ok(scope.register_with_result(&IAddOp::new(scope.ctx_mut(), base, off)))
+            }
+        } else if chunk == 0 {
+            semantic::index(scope, index, linear, &base_with_r)
+        } else {
+            let off = crate::ir::constant(scope, &json!(chunk * per), "int64")?;
+            let r_chunk = scope.register_with_result(&IAddOp::new(scope.ctx_mut(), r_base, off));
+            let mut chunk_scalars = Vec::with_capacity(reduction_slot + 1);
+            chunk_scalars.extend_from_slice(base_scalars);
+            chunk_scalars.push(r_chunk);
+            semantic::index(scope, index, linear, &chunk_scalars)
+        }
+    };
+
+    // 1. Pre-load vectorized (`AffineVector` / `SegmentedVector`) and `Hoisted` loads.
     let mut preloaded: HashMap<&str, Vec<IrValue>> = HashMap::new();
-    for op in ops {
+    for (op, &plan) in ops.iter().zip(op_vec_plans) {
         if op["op"].as_str() != Some("load") || op["validate"] == true {
             continue;
         }
@@ -170,75 +239,82 @@ pub fn emit_vector_line(
         let Some(dtype) = op["dtype"].as_str() else {
             continue;
         };
-        let coeff = red_vector::reduction_coefficient(&op["index"], Some(reduction_slot));
-        let per = buf_vec_widths.get(buf).copied().unwrap_or(1);
-        if coeff == Some(1) && per > 1 && lanes.is_multiple_of(per) {
-            let base_idx = semantic::index(scope, &op["index"], linear, &base_with_r)?;
-            let is_bool = dtype == "bool";
-            let vec_dtype = if is_bool { "uint8" } else { dtype };
-            let mut lane_vals = Vec::with_capacity(lanes);
-            for chunk in 0..(lanes / per) {
-                let coord = if chunk == 0 {
-                    base_idx
+        match plan {
+            OpVecPlan::AffineVector { width: per } | OpVecPlan::SegmentedVector { width: per }
+                if per > 1 && lanes.is_multiple_of(per) =>
+            {
+                let segmented = matches!(plan, OpVecPlan::SegmentedVector { .. });
+                let base_idx = if segmented {
+                    None
                 } else {
-                    let off = crate::ir::constant(scope, &json!(chunk * per), "int64")?;
-                    scope.register_with_result(&IAddOp::new(scope.ctx_mut(), base_idx, off))
+                    Some(semantic::index(scope, &op["index"], linear, &base_with_r)?)
                 };
-                let ptr =
-                    vector_pointer(scope, pointer(scope, arrays[buf], coord), vec_dtype, per)?;
+                let is_bool = dtype == "bool";
+                let vec_dtype = if is_bool { "uint8" } else { dtype };
+                let mut lane_vals = Vec::with_capacity(lanes);
+                for chunk in 0..(lanes / per) {
+                    let coord = chunk_coord(scope, &op["index"], base_idx, chunk, per, segmented)?;
+                    let ptr =
+                        vector_pointer(scope, pointer(scope, arrays[buf], coord), vec_dtype, per)?;
+                    let load = LoadOp::new(scope.ctx_mut(), ptr);
+                    if op["streaming"] == true {
+                        load.set_streaming(scope.ctx());
+                    } else if op["retained"] == true {
+                        load.set_retained(scope.ctx());
+                    }
+                    let vec_val = scope.register_with_result(&load);
+                    for k in 0..per {
+                        let mut v = scope.register_with_result(&CompositeExtractOp::new(
+                            scope.ctx_mut(),
+                            vec_val,
+                            k,
+                        ));
+                        if is_bool {
+                            let zero = crate::ir::constant(scope, &json!(0), "uint8")?;
+                            v = scope.register_with_result(&INotEqualOp::new(
+                                scope.ctx_mut(),
+                                v,
+                                zero,
+                            ));
+                        }
+                        lane_vals.push(v);
+                    }
+                }
+                preloaded.insert(id, lane_vals);
+            }
+            OpVecPlan::Hoisted => {
+                let coord = semantic::index(scope, &op["index"], linear, &base_with_r)?;
+                let ptr = pointer(scope, arrays[buf], coord);
                 let load = LoadOp::new(scope.ctx_mut(), ptr);
                 if op["streaming"] == true {
                     load.set_streaming(scope.ctx());
                 } else if op["retained"] == true {
                     load.set_retained(scope.ctx());
                 }
-                let vec_val = scope.register_with_result(&load);
-                for k in 0..per {
-                    let mut v = scope.register_with_result(&CompositeExtractOp::new(
-                        scope.ctx_mut(),
-                        vec_val,
-                        k,
-                    ));
-                    if is_bool {
-                        let zero = crate::ir::constant(scope, &json!(0), "uint8")?;
-                        v = scope.register_with_result(&INotEqualOp::new(scope.ctx_mut(), v, zero));
-                    }
-                    lane_vals.push(v);
-                }
+                let scalar_val = scope.register_with_result(&load);
+                preloaded.insert(id, vec![scalar_val; lanes]);
             }
-            preloaded.insert(id, lane_vals);
-        } else if coeff == Some(0) {
-            let coord = semantic::index(scope, &op["index"], linear, &base_with_r)?;
-            let ptr = pointer(scope, arrays[buf], coord);
-            let load = LoadOp::new(scope.ctx_mut(), ptr);
-            if op["streaming"] == true {
-                load.set_streaming(scope.ctx());
-            } else if op["retained"] == true {
-                load.set_retained(scope.ctx());
-            }
-            let scalar_val = scope.register_with_result(&load);
-            preloaded.insert(id, vec![scalar_val; lanes]);
+            _ => {}
         }
     }
 
-    // Identify vectorizable top-level stores (`coeff == 1`, `per > 1`, unvalidated).
-    let mut vec_stores: Vec<(usize, usize)> = Vec::new();
+    // Identify vectorizable top-level stores (`AffineVector` / `SegmentedVector`).
+    let mut vec_stores: Vec<(usize, usize, bool)> = Vec::new();
     let mut vec_store_map: HashMap<usize, usize> = HashMap::new();
-    for (op_idx, op) in ops.iter().enumerate() {
+    for (op_idx, (op, &plan)) in ops.iter().zip(op_vec_plans).enumerate() {
         if op["op"].as_str() != Some("store") || op["validate"] == true {
             continue;
         }
-        let Some(buf) = op["buffer"].as_u64().map(|v| v as usize) else {
-            continue;
-        };
-        let per = buf_vec_widths.get(buf).copied().unwrap_or(1);
-        if per > 1
-            && lanes.is_multiple_of(per)
-            && red_vector::reduction_coefficient(&op["index"], Some(reduction_slot)) == Some(1)
-        {
-            let pos = vec_stores.len();
-            vec_stores.push((op_idx, per));
-            vec_store_map.insert(op_idx, pos);
+        match plan {
+            OpVecPlan::AffineVector { width: per } | OpVecPlan::SegmentedVector { width: per }
+                if per > 1 && lanes.is_multiple_of(per) =>
+            {
+                let segmented = matches!(plan, OpVecPlan::SegmentedVector { .. });
+                let pos = vec_stores.len();
+                vec_stores.push((op_idx, per, segmented));
+                vec_store_map.insert(op_idx, pos);
+            }
+            _ => {}
         }
     }
     let mut store_lanes: Vec<Vec<IrValue>> = vec![Vec::with_capacity(lanes); vec_stores.len()];
@@ -294,21 +370,20 @@ pub fn emit_vector_line(
     }
 
     // 3. Emit aligned vectorized stores.
-    for (spos, &(op_idx, per)) in vec_stores.iter().enumerate() {
+    for (spos, &(op_idx, per, segmented)) in vec_stores.iter().enumerate() {
         let op = &ops[op_idx];
         let buf = op["buffer"].as_u64().ok_or("store buffer")? as usize;
         let dtype = op["dtype"].as_str().ok_or("store dtype")?;
-        let base_idx = semantic::index(scope, &op["index"], linear, &base_with_r)?;
+        let base_idx = if segmented {
+            None
+        } else {
+            Some(semantic::index(scope, &op["index"], linear, &base_with_r)?)
+        };
         let is_bool = dtype == "bool";
         let vec_dtype = if is_bool { "uint8" } else { dtype };
         let u8_ty = is_bool.then(|| crate::ir::elem("uint8").unwrap().to_type(scope.ctx()));
         for chunk in 0..(lanes / per) {
-            let coord = if chunk == 0 {
-                base_idx
-            } else {
-                let off = crate::ir::constant(scope, &json!(chunk * per), "int64")?;
-                scope.register_with_result(&IAddOp::new(scope.ctx_mut(), base_idx, off))
-            };
+            let coord = chunk_coord(scope, &op["index"], base_idx, chunk, per, segmented)?;
             let ptr = vector_pointer(scope, pointer(scope, arrays[buf], coord), vec_dtype, per)?;
             let chunk_vals: Vec<IrValue> = if let Some(u8_ty) = u8_ty {
                 store_lanes[spos][chunk * per..(chunk + 1) * per]

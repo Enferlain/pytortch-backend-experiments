@@ -1,6 +1,7 @@
 """CubeK plain, fused, and composed reduction bridge legality and candidate enumeration."""
 
 import json
+import math
 import sys
 
 from cubecl_torch.compiler.indexing import evaluate
@@ -353,11 +354,16 @@ def composed_operand(semantic, layouts, scalars=()):
     )
     if reason is not None:
         return refused("composed reduce: " + reason)
-    red_stride = agreed["reduction"]["strides"][0]
-    red_dim = agreed["reduction"]["dims"][0]
-    if red_stride != 1 and red_dim > 1:
+    red_dims = agreed["reduction"]["dims"]
+    red_strides = agreed["reduction"]["strides"]
+    red_total = math.prod(red_dims)
+    inner_active = next(
+        (i for i in range(len(red_dims) - 1, -1, -1) if red_dims[i] != 1),
+        None,
+    )
+    if red_total > 1 and inner_active is not None and red_strides[inner_active] != 1:
         return refused(
-            f"composed reduce: non-contiguous reduction layout (stride {red_stride})"
+            f"composed reduce: non-contiguous reduction layout (stride {red_strides[inner_active]})"
         )
     return agreed, None
 

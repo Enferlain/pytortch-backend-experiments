@@ -74,8 +74,8 @@ pub(crate) fn parsed_composed(
         semantic,
         parts.outer,
         parts.outer_strides,
-        parts.extent,
-        parts.step,
+        parts.reduction_dims,
+        parts.reduction_strides,
     )
     .map_err(|e| e.to_string())?;
     let entry = Arc::new(ParsedComposed { body, elems });

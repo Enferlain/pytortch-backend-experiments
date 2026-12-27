@@ -347,8 +347,8 @@ pub(super) fn eval_buffer_min_lens(
 pub struct LayoutParts {
     pub outer: Vec<usize>,
     pub outer_strides: Vec<usize>,
-    pub extent: usize,
-    pub step: usize,
+    pub reduction_dims: Vec<usize>,
+    pub reduction_strides: Vec<usize>,
     pub has_outer_rows: bool,
 }
 
@@ -369,20 +369,38 @@ pub fn parse_layout_parts(layout: &Value) -> Result<LayoutParts, Error> {
     }
     let (reduction_dims, reduction_strides) =
         (dims("reduction", "dims")?, dims("reduction", "strides")?);
-    let ([extent], [step]) = (&reduction_dims[..], &reduction_strides[..]) else {
-        return Err("composed reduce: one reduction dimension".into());
-    };
-    if *step != 1 && *extent > 1 {
+    if reduction_dims.is_empty() || reduction_dims.len() != reduction_strides.len() {
         return Err(
-            format!("composed reduce: non-contiguous reduction layout (stride {step})").into(),
+            "composed reduce: non-empty matching reduction dims and strides required".into(),
         );
     }
-    let outer_product: usize = outer.iter().product();
+    let outer_product = outer
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or("composed reduce: outer extent overflow")?;
+    let reduction_product = reduction_dims
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or("composed reduce: reduction extent overflow")?;
+    if reduction_product > 1
+        && let Some(inner_idx) = reduction_dims
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(i, &d)| (d != 1).then_some(i))
+        && reduction_strides[inner_idx] != 1
+    {
+        return Err(format!(
+            "composed reduce: non-contiguous reduction layout (innermost stride {})",
+            reduction_strides[inner_idx]
+        )
+        .into());
+    }
     Ok(LayoutParts {
         outer,
         outer_strides,
-        extent: *extent,
-        step: *step,
+        reduction_dims,
+        reduction_strides,
         has_outer_rows: outer_product > 1,
     })
 }
@@ -720,10 +738,10 @@ impl ComposedSemantic {
 #[derive(Clone, Debug)]
 pub struct ComposedBody {
     pub semantic: Arc<ComposedSemantic>,
-    /// Physical input geometry passed to CubeK (`outer` axes + `reduction` axis).
+    /// Physical input geometry passed to CubeK (`outer` axes + `reduction` axes).
     pub input_shape: Vec<usize>,
     pub input_strides: Vec<usize>,
-    pub reduce_axis: usize,
+    pub reduce_axes: Vec<usize>,
 }
 
 impl std::ops::Deref for ComposedBody {
@@ -740,10 +758,25 @@ impl ComposedBody {
         semantic: Arc<ComposedSemantic>,
         outer: Vec<usize>,
         outer_strides: Vec<usize>,
-        extent: usize,
-        step: usize,
+        reduction_dims: Vec<usize>,
+        reduction_strides: Vec<usize>,
     ) -> Result<Self, Error> {
-        let outer_product: usize = outer.iter().product();
+        if outer.len() != outer_strides.len() {
+            return Err("composed reduce: outer dims and strides length mismatch".into());
+        }
+        if reduction_dims.is_empty() || reduction_dims.len() != reduction_strides.len() {
+            return Err(
+                "composed reduce: non-empty matching reduction dims and strides required".into(),
+            );
+        }
+        let outer_product = outer
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .ok_or("composed reduce: outer extent overflow")?;
+        let extent = reduction_dims
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .ok_or("composed reduce: reduction extent overflow")?;
         if (outer_product > 1) != semantic.has_outer_rows {
             return Err(
                 "composed reduce: layout has_outer_rows disagrees with cached semantic analysis"
@@ -766,8 +799,10 @@ impl ComposedBody {
             )
             .into());
         }
-        let input_shape: Vec<usize> = outer.iter().copied().chain([extent]).collect();
-        let input_strides: Vec<usize> = outer_strides.iter().copied().chain([step]).collect();
+        let outer_rank = outer.len();
+        let input_shape: Vec<usize> = outer.into_iter().chain(reduction_dims).collect();
+        let input_strides: Vec<usize> =
+            outer_strides.into_iter().chain(reduction_strides).collect();
         let mut asc: Vec<usize> = (0..input_shape.len()).collect();
         asc.sort_by_key(|&a| input_strides[a]);
         let mut span = 1usize;
@@ -777,12 +812,12 @@ impl ComposedBody {
             }
             span = span.max(input_strides[a].saturating_mul(input_shape[a]));
         }
-        let reduce_axis = outer.len();
+        let reduce_axes: Vec<usize> = (outer_rank..input_shape.len()).collect();
         Ok(Self {
             semantic,
             input_shape,
             input_strides,
-            reduce_axis,
+            reduce_axes,
         })
     }
 
@@ -796,8 +831,8 @@ impl ComposedBody {
             semantic,
             parts.outer,
             parts.outer_strides,
-            parts.extent,
-            parts.step,
+            parts.reduction_dims,
+            parts.reduction_strides,
         )
     }
 
@@ -821,8 +856,16 @@ impl ComposedBody {
         }
         let expected_outer = eval_index_expr(&self.outer_expr, scalars)?;
         let expected_red = eval_index_expr(&self.reduction_extent_expr, scalars)?;
-        let layout_outer: usize = self.input_shape[..self.reduce_axis].iter().product();
-        let layout_red = self.input_shape[self.reduce_axis];
+        let first_red = self.reduce_axes[0];
+        let layout_outer: usize = self.input_shape[..first_red]
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| "composed reduce: outer extent overflow".to_string())?;
+        let layout_red: usize = self
+            .reduce_axes
+            .iter()
+            .try_fold(1usize, |acc, &a| acc.checked_mul(self.input_shape[a]))
+            .ok_or_else(|| "composed reduce: reduction extent overflow".to_string())?;
         if expected_outer < 0 || expected_outer as usize != layout_outer {
             return Err(format!(
                 "composed reduce: layout outer extent {layout_outer} disagrees with descriptor outer {expected_outer}"
@@ -849,9 +892,9 @@ impl ComposedBody {
 
     /// Builds the CubeK [`ComposeRoutineProblem`] for this body.
     pub fn problem(&self) -> ComposeRoutineProblem {
-        ComposeRoutineProblem::stated_composed(
+        ComposeRoutineProblem::stated_composed_axes(
             &self.input_geometry(),
-            self.reduce_axis,
+            &self.reduce_axes,
             self.compose_spec.clone(),
             self.storage_elem,
             self.accumulator_elem,

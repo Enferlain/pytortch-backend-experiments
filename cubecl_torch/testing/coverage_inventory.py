@@ -282,10 +282,13 @@ OPS = {
             "guarantees exact int64 indices, finite/inf values, and signed zeros, "
             "with f16/bf16 NaN canonicalization tracked under ddu; empty-reduction "
             "extent == 0 refused at runtime for max/min/Welford/arg*); uniform "
-            "accumulator in COMPOSED_REDUCE, strided columns on FUSED_REDUCE, mixed "
-            "accumulators on native cooperative emitter; one reduction dimension, "
-            "at most 4 per kernel, unsplit extent <= 1048576 (split for sum/prod/"
-            "max/min/any/xor_sum/Welford; 2-tuple logical-index arg* out of scope, 4z8.7)"
+            "accumulator in COMPOSED_REDUCE (including multi-segment physical "
+            "reduction layouts with inner-segment-proven OpVecPlan vectorization), "
+            "strided columns on FUSED_REDUCE, mixed accumulators on native "
+            "cooperative emitter; up to MAX_RANK logical reduction dimensions "
+            "(flattened row-major r0_), at most 4 reductions per kernel, unsplit "
+            "extent <= 1048576 (split for sum/prod/max/min/any/xor_sum/Welford; "
+            "2-tuple/split logical-index arg* refused)"
         ),
     ),
     "scan": ("scan", "missing", ""),
@@ -849,8 +852,10 @@ REDUCTIONS = {
         "implemented",
         (
             "float64/32/16/bf16, int8/16/32/64, uint8, and bool -> int64 index; "
-            "validity-aware padding, NaN-first, lowest-index ties; unsplit extent "
-            "<= 1048576; empty extent == 0 refused; 2-tuple logical-index refused (4z8.7)"
+            "validity-aware padding, NaN-first, lowest-index ties, row-major "
+            "logical index preservation on multi-dim single-operand reductions; "
+            "unsplit extent <= 1048576; empty extent == 0 refused; 2-tuple/split "
+            "logical-index refused"
         ),
     ),
     "argmin": (
@@ -858,8 +863,10 @@ REDUCTIONS = {
         "implemented",
         (
             "float64/32/16/bf16, int8/16/32/64, uint8, and bool -> int64 index; "
-            "validity-aware padding, NaN-first, lowest-index ties; unsplit extent "
-            "<= 1048576; empty extent == 0 refused; 2-tuple logical-index refused (4z8.7)"
+            "validity-aware padding, NaN-first, lowest-index ties, row-major "
+            "logical index preservation on multi-dim single-operand reductions; "
+            "unsplit extent <= 1048576; empty extent == 0 refused; 2-tuple/split "
+            "logical-index refused"
         ),
     ),
     "argmax_value": (
@@ -1010,7 +1017,23 @@ SURFACES = {
         "implemented",
         "consumer-separated address vs typed value_expr/index_expr lowering onto existing semantic SSA (IntTrueDiv, FloatTrueDiv, Float, Rational, ToFloat, FloorToInt/floor, CeilToInt/ceiling, TruncToInt, RoundToInt, TruncToFloat, FloatPow, PowByNatural) preserving pure-int64 subtrees and strict int64 memory addresses; dynamic F.interpolate fwd/bwd compiles natively (4z8.8)",
     ),
-    "multi-dimension reductions": ("index", "missing", "4z8.7"),
+    "multi-dimension reductions": (
+        "index",
+        "implemented",
+        (
+            "up to MAX_RANK logical reduction dimensions flattened into schema-3 "
+            "r0_ (with row-major logical index preservation for multi-dim "
+            "single-operand arg* via ir.py overlay, retaining <= 1048576 extent "
+            "and 2-tuple/split refusal); multi-segment physical reduction layouts "
+            "(innermost stride == 1) execute via CubeK COMPOSED_REDUCE "
+            "(ComposeRoutineProblem::stated_composed_axes + host-proven "
+            "OpVecPlan inner-segment vectorization with prepared-launch "
+            "revalidation), while strided-innermost multi-segment layouts fall "
+            "back cleanly to native plans; zero fallbacks in graceful mode on "
+            "Conv2d bias grads, dynamic GroupNorm fwd+bwd, BatchNorm, and "
+            "LayerNorm(H, W) (4z8.7)"
+        ),
+    ),
     "split/cooperative long reductions": (
         "reduce",
         "implemented",

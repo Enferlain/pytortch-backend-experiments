@@ -81,15 +81,18 @@ def _tree_layout(expr, tree, *, encode_fn=None):
         # so deferred layout extraction (after outer stores add ``symbol`` to
         # ``tree.nodes``) matches load-time dimensionality.
         sub_nodes = sum(1 for k in tree.nodes if k != symbol)
-        num_dims = max(
-            2,
-            sub_nodes,
-            factored.count(FloorDiv(symbol, denom))
-            + factored.count(ModularIndexing(symbol, denom, modulo)),
+        term_count = factored.count(FloorDiv(symbol, denom)) + factored.count(
+            ModularIndexing(symbol, denom, modulo)
         )
-        match = BlockPatternMatcher.match_mod_div_block_expr(
-            factored, symbol, numel, num_dims
-        )
+        match = None
+        for num_dims in dict.fromkeys(
+            (max(2, term_count), max(2, sub_nodes, term_count))
+        ):
+            match = BlockPatternMatcher.match_mod_div_block_expr(
+                factored, symbol, numel, num_dims
+            )
+            if match is not None:
+                break
         if match is None:
             return None
         raw_dims, raw_strides = list(match[0]), list(match[1])
@@ -377,12 +380,14 @@ def composed_operand_layout(
                 None,
                 f"full-domain loads/stores disagree on layout: {agreed} and {other}",
             )
-    if len(agreed["reduction"]["dims"]) != 1:
-        return None, "the reduction spans several memory dimensions"
+    red_dims = agreed["reduction"]["dims"]
+    red_strides = agreed["reduction"]["strides"]
+    if not red_dims or len(red_dims) != len(red_strides):
+        return None, "the reduction has invalid memory dimensions"
     if _dimensions_overlap(agreed):
         return None, "the agreed layout's dimensions overlap"
     layout_outer = math.prod(agreed["outer"]["dims"])
-    layout_reduction = agreed["reduction"]["dims"][0]
+    layout_reduction = math.prod(red_dims)
     if expected_outer is not None and layout_outer != int(expected_outer):
         return (
             None,

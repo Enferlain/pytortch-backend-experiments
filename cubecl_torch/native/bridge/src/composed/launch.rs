@@ -4,7 +4,7 @@ use super::program::{
     BarrierProgramSpec, FinalProgramSpec, ProgramSpec, RecordedComposeProgram,
     RecordedProgramArgLaunch,
 };
-use super::retention::compute_stage_vec_widths;
+use super::retention::{compute_stage_op_vec_plans, op_vec_plan_compatible};
 use super::semantic::{ComposedBody, ComposedSemantic, eval_buffer_min_lens, eval_index_expr};
 use crate::fusion::RecordedBuffer;
 use cubecl::ir::ElemType;
@@ -67,7 +67,7 @@ pub fn build_program_spec(
             } else {
                 &stage.streaming_ops
             };
-            let elem_buf_vec_widths = compute_stage_vec_widths(
+            let elem_op_vec_plans = compute_stage_op_vec_plans(
                 elem_ops,
                 total_buffers,
                 &semantic.declared_elems,
@@ -96,7 +96,7 @@ pub fn build_program_spec(
                 },
                 outer_reads_before: stage.outer_reads_before.clone(),
                 outer_writes: stage.outer_writes.clone(),
-                elem_buf_vec_widths,
+                elem_op_vec_plans,
             }
         })
         .collect();
@@ -107,7 +107,7 @@ pub fn build_program_spec(
         } else {
             &semantic.retention.final_streaming_ops
         };
-        let buf_vec_widths = compute_stage_vec_widths(
+        let op_vec_plans = compute_stage_op_vec_plans(
             ops,
             total_buffers,
             &semantic.declared_elems,
@@ -139,7 +139,7 @@ pub fn build_program_spec(
                 Vec::new()
             },
             outer_reads: semantic.retention.outer_live_slots.clone(),
-            buf_vec_widths,
+            op_vec_plans,
         })
     } else {
         None
@@ -165,6 +165,7 @@ fn required_buf_aligns(
     semantic: &ComposedSemantic,
     spec: &ProgramSpec,
     active_bufs: &[(usize, bool)],
+    is_held: bool,
 ) -> Vec<usize> {
     let mut required = vec![1usize; semantic.total_buffers];
     for &(desc_idx, _) in active_bufs {
@@ -172,23 +173,33 @@ fn required_buf_aligns(
             required[desc_idx] = elem.size().max(1);
         }
     }
-    for barrier in &spec.barriers {
-        for (b, &w) in barrier.elem_buf_vec_widths.iter().enumerate() {
-            if let Some(elem) = semantic.declared_elems.get(b)
-                && w > 1
+    let mut accumulate = |ops: &[serde_json::Value], plans: &[cubecl_stage0::replay::OpVecPlan]| {
+        for (op, &plan) in ops.iter().zip(plans) {
+            let w = plan.vector_width();
+            if w > 1
+                && let Some(b) = op["buffer"].as_u64().map(|v| v as usize)
+                && let Some(elem) = semantic.declared_elems.get(b)
             {
                 required[b] = required[b].max(w.saturating_mul(elem.size()));
             }
         }
+    };
+    for (k, barrier) in spec.barriers.iter().enumerate() {
+        let stage = &semantic.retention.barriers[k];
+        let ops = if is_held {
+            &stage.held_ops
+        } else {
+            &stage.streaming_ops
+        };
+        accumulate(ops, &barrier.elem_op_vec_plans);
     }
     if let Some(final_stage) = &spec.final_stage {
-        for (b, &w) in final_stage.buf_vec_widths.iter().enumerate() {
-            if let Some(elem) = semantic.declared_elems.get(b)
-                && w > 1
-            {
-                required[b] = required[b].max(w.saturating_mul(elem.size()));
-            }
-        }
+        let ops = if is_held {
+            &semantic.retention.final_held_ops
+        } else {
+            &semantic.retention.final_streaming_ops
+        };
+        accumulate(ops, &final_stage.op_vec_plans);
     }
     required
 }
@@ -299,7 +310,8 @@ impl PreparedComposedReduce {
             .iter()
             .map(|&(desc_idx, writable)| (desc_idx, semantic.declared_elems[desc_idx], writable))
             .collect();
-        let required_buf_aligns = required_buf_aligns(&semantic, &program_spec, active_raw);
+        let required_buf_aligns =
+            required_buf_aligns(&semantic, &program_spec, active_raw, is_held);
         let min_buffer_lens = eval_buffer_min_lens(&semantic.buffer_spans, runtime_scalars)?;
         let index_scalar_values: Vec<(usize, i64)> = semantic
             .index_scalar_slots
@@ -436,7 +448,7 @@ impl PreparedComposedReduce {
                 } else {
                     &stage.streaming_ops
                 };
-                let live_widths = compute_stage_vec_widths(
+                let live_plans = compute_stage_op_vec_plans(
                     elem_ops,
                     total_buffers,
                     &self.semantic.declared_elems,
@@ -445,11 +457,13 @@ impl PreparedComposedReduce {
                     runtime_scalars,
                     lane_count,
                 );
-                let compiled_widths = &self.program_spec.barriers[k].elem_buf_vec_widths;
-                for (b, (&live, &compiled)) in live_widths.iter().zip(compiled_widths).enumerate() {
-                    if live < compiled {
+                let compiled_plans = &self.program_spec.barriers[k].elem_op_vec_plans;
+                for (op_idx, (&live, &compiled)) in
+                    live_plans.iter().zip(compiled_plans).enumerate()
+                {
+                    if !op_vec_plan_compatible(live, compiled) {
                         return Err(format!(
-                            "prepared composed reduce: barrier {k} buffer {b} live vector width {live} < compiled {compiled}"
+                            "prepared composed reduce: barrier {k} op {op_idx} live vector plan {live:?} incompatible with compiled {compiled:?}"
                         ));
                     }
                 }
@@ -460,7 +474,7 @@ impl PreparedComposedReduce {
                 } else {
                     &self.semantic.retention.final_streaming_ops
                 };
-                let live_widths = compute_stage_vec_widths(
+                let live_plans = compute_stage_op_vec_plans(
                     ops,
                     total_buffers,
                     &self.semantic.declared_elems,
@@ -469,14 +483,12 @@ impl PreparedComposedReduce {
                     runtime_scalars,
                     lane_count,
                 );
-                for (b, (&live, &compiled)) in live_widths
-                    .iter()
-                    .zip(&final_spec.buf_vec_widths)
-                    .enumerate()
+                for (op_idx, (&live, &compiled)) in
+                    live_plans.iter().zip(&final_spec.op_vec_plans).enumerate()
                 {
-                    if live < compiled {
+                    if !op_vec_plan_compatible(live, compiled) {
                         return Err(format!(
-                            "prepared composed reduce: final stage buffer {b} live vector width {live} < compiled {compiled}"
+                            "prepared composed reduce: final stage op {op_idx} live vector plan {live:?} incompatible with compiled {compiled:?}"
                         ));
                     }
                 }
@@ -582,7 +594,8 @@ pub fn prepare_with_aligns(
         .iter()
         .map(|&(desc_idx, writable)| (desc_idx, body.declared_elems[desc_idx], writable))
         .collect();
-    let required_buf_aligns = required_buf_aligns(&body.semantic, &program_spec, active_raw);
+    let required_buf_aligns =
+        required_buf_aligns(&body.semantic, &program_spec, active_raw, is_held);
     let index_scalar_values: Vec<(usize, i64)> = body
         .semantic
         .index_scalar_slots
