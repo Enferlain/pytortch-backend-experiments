@@ -732,8 +732,11 @@ out["neg_misaligned_slice"] = run_and_check(
     lambda a: a.sum(dim=(0, 2, 3)), (x_mis,), atol=1e-4, rtol=1e-4
 )
 
-#    (e) Secondary outer-broadcast buffer with per < lanes (primary lanes=4, secondary [4, 2]
-#        with stride [10, 1] and poison sentinels in [2..10] -> per=2 < lanes=4!).
+#    (e) Secondary outer-broadcast buffer beside multi-segment primary (lane_count == 4);
+#        note `.reshape(1, 8)` may materialize contiguous storage in PyTorch, so true
+#        gapped `SegmentedVector { width: 2 }` load+store inside `lane_count == 4` with
+#        poison-gap canaries is directly qualified in Rust bridge GPU test
+#        `gpu_segmented_vector_width2_inside_lane4_poison_gap_load_and_store`.
 sec_storage = torch.full((64,), 1e9, device="cuda", dtype=torch.float32)
 sec_view = sec_storage.as_strided((4, 2), (10, 1))
 sec_view.copy_(torch.randn(4, 2, device="cuda"))

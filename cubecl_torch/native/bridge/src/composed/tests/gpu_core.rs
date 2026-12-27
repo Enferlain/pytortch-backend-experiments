@@ -1235,3 +1235,390 @@ fn gpu_launches_captured_multi_reduction_vertical_slice() {
         }
     }
 }
+
+/// Direct bridge GPU qualification for `OpVecPlan::SegmentedVector { width: 2 }`
+/// loads AND stores inside a `lane_count == 4` kernel where chunk 0 (`r_base + 0`)
+/// and chunk 1 (`r_base + 2`) are separated by a physical poison-filled stride gap.
+#[test]
+fn gpu_segmented_vector_width2_inside_lane4_poison_gap_load_and_store() {
+    use cubecl_stage0::replay::OpVecPlan;
+    use cubek_std::Hardware;
+
+    const POISON: f32 = 1.0e9;
+    let client = test_cuda_client();
+    let hw = Hardware::from_client(&client);
+    let candidates = ComposeCandidate::list(&hw);
+
+    let rows = 8usize;
+    let total_r = 8usize; // [2, 4] for primary buf0, [4, 2] for gapped secondary buf1 & store buf2
+
+    // Primary buf0: outer=[8] stride 4, reduction=[2, 4] strides [80, 1] (len 160, gaps at [32..80], [112..160]).
+    let idx_buf0 = json!({
+        "op": "add",
+        "args": [
+            {"op": "mul", "args": [{"op": "constant", "value": 4}, {"op": "linear"}]},
+            {"op": "mul", "args": [
+                {"op": "constant", "value": 80},
+                {"op": "floor_div", "args": [{"op": "reduction"}, {"op": "constant", "value": 4}]}
+            ]},
+            {"op": "mod", "args": [{"op": "reduction"}, {"op": "constant", "value": 4}]}
+        ]
+    });
+    // Secondary gapped outer-broadcast buf1: reduction=[4, 2] strides [10, 1] (len 40, gaps at [2..10], [12..20], ...).
+    let idx_buf1 = json!({
+        "op": "add",
+        "args": [
+            {"op": "mul", "args": [
+                {"op": "constant", "value": 10},
+                {"op": "floor_div", "args": [{"op": "reduction"}, {"op": "constant", "value": 2}]}
+            ]},
+            {"op": "mod", "args": [{"op": "reduction"}, {"op": "constant", "value": 2}]}
+        ]
+    });
+    // Gapped reduction-scope store buf2: outer=[8] stride 40, reduction=[4, 2] strides [10, 1] (len 320).
+    let idx_buf2 = json!({
+        "op": "add",
+        "args": [
+            {"op": "mul", "args": [{"op": "constant", "value": 40}, {"op": "linear"}]},
+            {"op": "mul", "args": [
+                {"op": "constant", "value": 10},
+                {"op": "floor_div", "args": [{"op": "reduction"}, {"op": "constant", "value": 2}]}
+            ]},
+            {"op": "mod", "args": [{"op": "reduction"}, {"op": "constant", "value": 2}]}
+        ]
+    });
+
+    let desc = json!({
+        "schema": 3,
+        "index_dtype": "int64",
+        "numel": {"op": "constant", "value": rows},
+        "outer": {"op": "constant", "value": rows},
+        "reduction_extent": {"op": "constant", "value": total_r},
+        "buffers": [
+            {
+                "dtype": "float32", "access": "read",
+                "size": [{"op": "constant", "value": 2}, {"op": "constant", "value": rows}, {"op": "constant", "value": 4}],
+                "stride": [{"op": "constant", "value": 80}, {"op": "constant", "value": 4}, {"op": "constant", "value": 1}],
+                "offset": {"op": "constant", "value": 0}
+            },
+            {
+                "dtype": "float32", "access": "read",
+                "size": [{"op": "constant", "value": 4}, {"op": "constant", "value": 2}],
+                "stride": [{"op": "constant", "value": 10}, {"op": "constant", "value": 1}],
+                "offset": {"op": "constant", "value": 0}
+            },
+            {
+                "dtype": "float32", "access": "write",
+                "size": [{"op": "constant", "value": rows}, {"op": "constant", "value": 4}, {"op": "constant", "value": 2}],
+                "stride": [{"op": "constant", "value": 40}, {"op": "constant", "value": 10}, {"op": "constant", "value": 1}],
+                "offset": {"op": "constant", "value": 0}
+            },
+            buf_1d(rows, "float32", "write"),
+        ],
+        "scalars": [],
+        "ops": [
+            {"id": "x", "op": "load", "args": [], "buffer": 0, "dtype": "float32", "semantic_dtype": "float32", "index": idx_buf0},
+            {"id": "w", "op": "load", "args": [], "buffer": 1, "dtype": "float32", "semantic_dtype": "float32", "index": idx_buf1},
+            {"id": "xw", "op": "add", "args": ["x", "w"], "dtype": "float32", "semantic_dtype": "float32"},
+            {"id": "s", "op": "reduction", "reduction_type": "sum", "args": ["xw"], "dtype": "float32", "semantic_dtype": "float32", "source_dtype": "float32", "accumulator_dtype": "float32"},
+            {"op": "store", "buffer": 3, "args": ["s"], "dtype": "float32", "semantic_dtype": "float32", "index": {"op": "linear"}, "iteration_scope": "outer"},
+            {"id": "centered", "op": "sub", "args": ["xw", "s"], "dtype": "float32", "semantic_dtype": "float32"},
+            {"op": "store", "buffer": 2, "args": ["centered"], "dtype": "float32", "semantic_dtype": "float32", "index": idx_buf2, "iteration_scope": "reduction"}
+        ]
+    });
+    let primary_layout = json!({
+        "outer": {"dims": [rows], "strides": [4]},
+        "reduction": {"dims": [2, 4], "strides": [80, 1]}
+    });
+    let body = ComposedBody::new(&desc, &primary_layout).expect("gapped multi-segment body");
+    let problem = body.problem();
+    assert_eq!(
+        problem.vector_size(&hw),
+        4,
+        "primary layout must select lane_count=4"
+    );
+
+    // Verify exact per-op plans in BOTH HeldRow and Streaming ProgramSpecs before GPU launch:
+    // buf0 load -> SegmentedVector { width: 4 }, buf1 load -> SegmentedVector { width: 2 },
+    // buf2 store -> SegmentedVector { width: 2 }!
+    for is_held in [true, false] {
+        let spec = build_program_spec(&body.semantic, is_held, 4, &[16, 16, 16, 16], &[]);
+        let b_plans = &spec.barriers[0].elem_op_vec_plans;
+        assert!(
+            b_plans.contains(&OpVecPlan::SegmentedVector { width: 4 }),
+            "is_held={is_held}: expected primary load SegmentedVector(4), got {b_plans:?}"
+        );
+        assert!(
+            b_plans.contains(&OpVecPlan::SegmentedVector { width: 2 }),
+            "is_held={is_held}: expected secondary gapped load SegmentedVector(2), got {b_plans:?}"
+        );
+        let f_plans = &spec.final_stage.as_ref().expect("final stage").op_vec_plans;
+        assert!(
+            f_plans.contains(&OpVecPlan::SegmentedVector { width: 2 }),
+            "is_held={is_held}: expected gapped store SegmentedVector(2), got {f_plans:?}"
+        );
+    }
+
+    // Populate buf0 and buf1 with finite values in active slots and POISON in every stride gap.
+    let mut buf0 = vec![POISON; 160];
+    for row in 0..rows {
+        for r in 0..total_r {
+            let off = row * 4 + (r / 4) * 80 + (r % 4);
+            buf0[off] = ((row * 13 + r * 7 + 3) % 19) as f32 * 0.25 - 2.0;
+        }
+    }
+    let mut buf1 = vec![POISON; 40];
+    for r in 0..total_r {
+        let off = (r / 2) * 10 + (r % 2);
+        buf1[off] = (r as f32 + 1.0) * 0.5;
+    }
+    let buf0_h = client.create_from_slice(f32::as_bytes(&buf0));
+    let buf1_h = client.create_from_slice(f32::as_bytes(&buf1));
+
+    // Pick both a HeldRow and a Streaming candidate and verify lane_count == 4 on each.
+    let held_cand = candidates
+        .iter()
+        .find(|c| c.is_held() && c.try_prepare_problem(&problem).is_ok())
+        .expect("applicable HeldRow candidate");
+    let stream_cand = candidates
+        .iter()
+        .find(|c| !c.is_held() && c.try_prepare_problem(&problem).is_ok())
+        .expect("applicable Streaming candidate");
+
+    for cand in [held_cand, stream_cand] {
+        let prep = cand.try_prepare_problem(&problem).expect("prepare");
+        assert_eq!(
+            prep.lane_count(),
+            4,
+            "{} must run at lane_count=4",
+            cand.name()
+        );
+
+        // Pre-fill buf2 with POISON so any out-of-segment vector store clobbers a canary!
+        let buf2_init = vec![POISON; rows * 40];
+        let buf2_h = client.create_from_slice(f32::as_bytes(&buf2_init));
+        let buf3_h = client.empty(rows * 4);
+        let bufs = vec![
+            (buf0_h.clone(), ElemType::Float(FloatKind::F32), buf0.len()),
+            (buf1_h.clone(), ElemType::Float(FloatKind::F32), buf1.len()),
+            (
+                buf2_h.clone(),
+                ElemType::Float(FloatKind::F32),
+                buf2_init.len(),
+            ),
+            (buf3_h.clone(), ElemType::Float(FloatKind::F32), rows),
+        ];
+        launch(&client, cand, &body, &bufs, &[]).unwrap();
+
+        let got_out2 = f32::from_bytes(&client.read_one(buf2_h).unwrap()).to_vec();
+        let got_sum = f32::from_bytes(&client.read_one(buf3_h).unwrap()).to_vec();
+
+        let mut active_mask = vec![false; rows * 40];
+        for row in 0..rows {
+            let mut sum_ref = 0.0f64;
+            for r in 0..total_r {
+                let x = buf0[row * 4 + (r / 4) * 80 + (r % 4)] as f64;
+                let w = buf1[(r / 2) * 10 + (r % 2)] as f64;
+                sum_ref += x + w;
+            }
+            assert!(
+                (got_sum[row] as f64 - sum_ref).abs() < 1e-5,
+                "{} outer sum[{row}]: got {} ref {sum_ref}",
+                cand.name(),
+                got_sum[row]
+            );
+            for r in 0..total_r {
+                let x = buf0[row * 4 + (r / 4) * 80 + (r % 4)] as f64;
+                let w = buf1[(r / 2) * 10 + (r % 2)] as f64;
+                let expected = (x + w) - sum_ref;
+                let dst = row * 40 + (r / 2) * 10 + (r % 2);
+                active_mask[dst] = true;
+                assert!(
+                    (got_out2[dst] as f64 - expected).abs() < 1e-5,
+                    "{} gapped store[{row},{r}] (off {dst}): got {} ref {expected}",
+                    cand.name(),
+                    got_out2[dst]
+                );
+            }
+        }
+        for (idx, (&val, &is_active)) in got_out2.iter().zip(&active_mask).enumerate() {
+            if !is_active {
+                assert_eq!(
+                    val.to_bits(),
+                    POISON.to_bits(),
+                    "{} clobbered poison gap canary at buf2[{idx}]: got {val}",
+                    cand.name()
+                );
+            }
+        }
+    }
+}
+
+/// Direct bridge GPU qualification for `PreparedComposedReduce::launch` live
+/// revalidation: a dynamic launcher prepared at width 4 (`[3, 4]`, extent 12)
+/// MUST refuse an equal-total-extent runtime geometry (`[2, 6]`, extent 12,
+/// width 2) BEFORE GPU kernel submission (leaving sentinel output untouched),
+/// while continuing to accept compatible width-4 geometries.
+#[test]
+fn gpu_prepared_width4_refuses_equal_extent_width2_before_submission() {
+    use cubek_std::Hardware;
+
+    const SENTINEL: f32 = -777.0;
+    let client = test_cuda_client();
+    let hw = Hardware::from_client(&client);
+    let candidates = ComposeCandidate::list(&hw);
+
+    // Dynamic 2-segment sum(dim=(0, 2)): scalars [s0 = C, s1 = N, s2 = HW].
+    let dyn_idx = json!({
+        "op": "add",
+        "args": [
+            {"op": "mul", "args": [{"op": "scalar", "slot": 2}, {"op": "linear"}]},
+            {"op": "mul", "args": [
+                {"op": "mul", "args": [{"op": "scalar", "slot": 0}, {"op": "scalar", "slot": 2}]},
+                {"op": "floor_div", "args": [{"op": "reduction"}, {"op": "scalar", "slot": 2}]}
+            ]},
+            {"op": "mod", "args": [{"op": "reduction"}, {"op": "scalar", "slot": 2}]}
+        ]
+    });
+    let dyn_desc = json!({
+        "schema": 3,
+        "index_dtype": "int64",
+        "numel": {"op": "scalar", "slot": 0},
+        "outer": {"op": "scalar", "slot": 0},
+        "reduction_extent": {"op": "mul", "args": [{"op": "scalar", "slot": 1}, {"op": "scalar", "slot": 2}]},
+        "buffers": [
+            {
+                "dtype": "float32", "access": "read",
+                "size": [{"op": "scalar", "slot": 1}, {"op": "scalar", "slot": 0}, {"op": "scalar", "slot": 2}],
+                "stride": [
+                    {"op": "mul", "args": [{"op": "scalar", "slot": 0}, {"op": "scalar", "slot": 2}]},
+                    {"op": "scalar", "slot": 2},
+                    {"op": "constant", "value": 1}
+                ],
+                "offset": {"op": "constant", "value": 0}
+            },
+            {
+                "dtype": "float32", "access": "write",
+                "size": [{"op": "scalar", "slot": 0}],
+                "stride": [{"op": "constant", "value": 1}],
+                "offset": {"op": "constant", "value": 0}
+            },
+        ],
+        "scalars": [
+            {"id": 0, "dtype": "int64", "positive": true},
+            {"id": 1, "dtype": "int64", "positive": true},
+            {"id": 2, "dtype": "int64", "positive": true},
+        ],
+        "ops": [
+            {"id": "x", "op": "load", "args": [], "buffer": 0, "dtype": "float32", "semantic_dtype": "float32", "index": dyn_idx},
+            {"id": "s", "op": "reduction", "reduction_type": "sum", "args": ["x"], "dtype": "float32", "semantic_dtype": "float32", "source_dtype": "float32", "accumulator_dtype": "float32"},
+            {"op": "store", "buffer": 1, "args": ["s"], "dtype": "float32", "semantic_dtype": "float32", "index": {"op": "linear"}, "iteration_scope": "outer"}
+        ]
+    });
+    // Initial geometry: C=8, N=3, HW=4 (total reduction extent = 12, lane_count = 4).
+    let lay_3_4 = json!({
+        "outer": {"dims": [8], "strides": [4]},
+        "reduction": {"dims": [3, 4], "strides": [32, 1]}
+    });
+    let body = ComposedBody::new(&dyn_desc, &lay_3_4).expect("dynamic [3,4] body");
+    let problem = body.problem();
+    assert_eq!(problem.vector_size(&hw), 4);
+    let cand = candidates
+        .iter()
+        .find(|c| c.try_prepare_problem(&problem).is_ok())
+        .expect("applicable composed candidate");
+
+    let x_3_4: Vec<f32> = (0..(3 * 8 * 4)).map(|i| (i as f32) * 0.125 - 4.0).collect();
+    let x_3_4_h = client.create_from_slice(f32::as_bytes(&x_3_4));
+    let out_3_4_h = client.empty(8 * 4);
+    let bufs_3_4 = vec![
+        (
+            x_3_4_h.clone(),
+            ElemType::Float(FloatKind::F32),
+            x_3_4.len(),
+        ),
+        (out_3_4_h.clone(), ElemType::Float(FloatKind::F32), 8),
+    ];
+    let prepared = prepare_with_aligns(
+        &client,
+        cand,
+        &body,
+        &bufs_3_4,
+        &[16, 16],
+        &[8, 3, 4],
+        false, // dynamic (static_sizes == false)
+    )
+    .expect("prepare width-4 dynamic launcher");
+    assert_eq!(prepared.launcher().prepared().lane_count(), 4);
+
+    // 1. Launch at prepared width-4 geometry [8, 3, 4] succeeds and matches host reference.
+    prepared
+        .launch(&client, &bufs_3_4, &[16, 16], &[8, 3, 4])
+        .expect("launch [8, 3, 4]");
+    let got_3_4 = f32::from_bytes(&client.read_one(out_3_4_h).unwrap()).to_vec();
+    for (c, &got_val) in got_3_4.iter().enumerate() {
+        let mut ref_sum = 0.0f64;
+        for n in 0..3 {
+            for k in 0..4 {
+                ref_sum += x_3_4[n * 32 + c * 4 + k] as f64;
+            }
+        }
+        assert!(
+            (got_val as f64 - ref_sum).abs() < 1e-5,
+            "launch [8,3,4] row {c}: got {got_val} ref {ref_sum}"
+        );
+    }
+
+    // 2. Launch the SAME width-4 prepared launcher at equal-total-extent [8, 2, 6]
+    //    (total reduction extent still 12, rows still 8, but inner segment 6 only admits width 2!).
+    //    Must fail BEFORE GPU submission, leaving sentinel output completely untouched!
+    let x_2_6: Vec<f32> = (0..(2 * 8 * 6)).map(|i| (i as f32) * 0.25 + 1.0).collect();
+    let x_2_6_h = client.create_from_slice(f32::as_bytes(&x_2_6));
+    let sentinel_init = vec![SENTINEL; 8];
+    let out_2_6_h = client.create_from_slice(f32::as_bytes(&sentinel_init));
+    let bufs_2_6 = vec![
+        (x_2_6_h, ElemType::Float(FloatKind::F32), x_2_6.len()),
+        (out_2_6_h.clone(), ElemType::Float(FloatKind::F32), 8),
+    ];
+    let err = prepared
+        .launch(&client, &bufs_2_6, &[16, 16], &[8, 2, 6])
+        .expect_err("width-4 prepared launcher MUST refuse equal-extent width-2 geometry");
+    assert!(
+        err.contains("incompatible with compiled")
+            && err.contains("SegmentedVector { width: 2 }")
+            && err.contains("SegmentedVector { width: 4 }"),
+        "unexpected refusal message: {err}"
+    );
+    let after_refusal = f32::from_bytes(&client.read_one(out_2_6_h).unwrap()).to_vec();
+    assert!(
+        after_refusal
+            .iter()
+            .all(|v| v.to_bits() == SENTINEL.to_bits()),
+        "refused launch modified output buffer before rejection: {after_refusal:?}"
+    );
+
+    // 3. Compatible dynamic outer-row change [12, 3, 4] (same extent 12, width 4) still succeeds!
+    let x_12: Vec<f32> = (0..(3 * 12 * 4)).map(|i| (i as f32) * 0.1 - 3.0).collect();
+    let x_12_h = client.create_from_slice(f32::as_bytes(&x_12));
+    let out_12_h = client.empty(12 * 4);
+    let bufs_12 = vec![
+        (x_12_h, ElemType::Float(FloatKind::F32), x_12.len()),
+        (out_12_h.clone(), ElemType::Float(FloatKind::F32), 12),
+    ];
+    prepared
+        .launch(&client, &bufs_12, &[16, 16], &[12, 3, 4])
+        .expect("compatible dynamic [12, 3, 4] launch");
+    let got_12 = f32::from_bytes(&client.read_one(out_12_h).unwrap()).to_vec();
+    for (c, &got_val) in got_12.iter().enumerate() {
+        let mut ref_sum = 0.0f64;
+        for n in 0..3 {
+            for k in 0..4 {
+                ref_sum += x_12[n * 48 + c * 4 + k] as f64;
+            }
+        }
+        assert!(
+            (got_val as f64 - ref_sum).abs() < 1e-5,
+            "launch [12,3,4] row {c}: got {got_val} ref {ref_sum}"
+        );
+    }
+}
