@@ -3,7 +3,9 @@
 A rule is a JSON tree evaluated with exact signed-i64 arithmetic:
 
 - ``{"op": "constant", "value": int}`` and ``{"op": "scalar", "slot": int}``;
-- ``add``, ``mul``, ``floor_div``, ``mod``, ``max`` and ``min`` over ``"args"``;
+- ``add``, ``mul``, ``floor_div``, ``mod``, ``max``, ``min``, ``abs``, and
+  ``where`` (over typed boolean predicates ``bool_constant``, ``lt``, ``le``,
+  ``gt``, ``ge``, ``eq``, ``ne``, ``not``, ``and``, ``or``) over ``"args"``;
 - ``{"op": "table", "args": [...], "entries": [[[key...], value], ...]}``, a
   finite lookup that fails for keys outside the table.
 

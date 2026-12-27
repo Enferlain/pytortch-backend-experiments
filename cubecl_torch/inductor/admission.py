@@ -38,9 +38,6 @@ from cubecl_torch.compiler import descriptor
 from cubecl_torch.compiler.descriptor import MAX_BUFFERS, MAX_RANK
 from cubecl_torch.compiler.errors import UnsupportedCubeCL, UnsupportedPolicyContract
 from cubecl_torch.compiler.indexing import (
-    LIMIT as INDEX_LIMIT,
-)
-from cubecl_torch.compiler.indexing import (
     MAX_TYPES,
     MIN_TYPES,
     PRED_CMP_TYPES,
@@ -164,13 +161,6 @@ def _validate_value_expr_kind(expr, symbols, lift_positive_divisor, forbidden):
     ):
         encode(expr, symbols, lift_positive_divisor=lift_positive_divisor)
         return "int64"
-    if isinstance(expr, sympy.Integer):
-        if not -INDEX_LIMIT <= int(expr) <= INDEX_LIMIT:
-            raise UnsupportedCubeCL("index constant outside bounded signed i64")
-        return "int64"
-    if isinstance(expr, sympy.Symbol):
-        symbols(expr)
-        return "int64"
     if isinstance(expr, (sympy.Float, sympy.Rational)):
         return "float64"
     if isinstance(expr, Identity):
@@ -283,14 +273,19 @@ def _validate_value_expr_kind(expr, symbols, lift_positive_divisor, forbidden):
         return "int64"
     if isinstance(expr, ModularIndexing):
         a, b, c = expr.args
-        _validate_value_expr_kind(
-            FloorDiv(a, b), symbols, lift_positive_divisor, forbidden
-        )
+        ak = _validate_value_expr_kind(a, symbols, lift_positive_divisor, forbidden)
+        bk = _validate_value_expr_kind(b, symbols, lift_positive_divisor, forbidden)
         ck = _validate_value_expr_kind(c, symbols, lift_positive_divisor, forbidden)
-        if ck != "int64":
+        if ak != "int64" or bk != "int64" or ck != "int64":
             raise UnsupportedCubeCL(
-                f"floating-point modulus in value expression unsupported: {expr}"
+                f"floating-point ModularIndexing in value expression unsupported: {expr}"
             )
+        div = sympy.sympify(b)
+        if div != 1 and (div.free_symbols & forbidden or not is_positive_domain(div)):
+            if lift_positive_divisor is None or lift_positive_divisor(div) is None:
+                raise UnsupportedCubeCL(
+                    f"index divisor must be provably positive: {expr}"
+                )
         mod = sympy.sympify(c)
         if mod.free_symbols & forbidden or not is_positive_domain(mod):
             if lift_positive_divisor is None or lift_positive_divisor(mod) is None:

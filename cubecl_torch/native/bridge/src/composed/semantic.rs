@@ -150,11 +150,15 @@ pub(crate) fn eval_index_expr(expr: &Value, scalars: &[i64]) -> Result<i64, Stri
             match op {
                 "add" => args
                     .into_iter()
-                    .try_fold(0i64, |acc, v| acc.checked_add(v))
+                    .try_fold(0i64, |acc, v| {
+                        acc.checked_add(v).filter(|&next| next != i64::MIN)
+                    })
                     .ok_or_else(|| "index add overflow".to_string())?,
                 "mul" => args
                     .into_iter()
-                    .try_fold(1i64, |acc, v| acc.checked_mul(v))
+                    .try_fold(1i64, |acc, v| {
+                        acc.checked_mul(v).filter(|&next| next != i64::MIN)
+                    })
                     .ok_or_else(|| "index mul overflow".to_string())?,
                 "floor_div" => {
                     let [a, b] = args.as_slice() else {
@@ -924,7 +928,7 @@ mod tests {
         });
         assert_eq!(eval_index_expr(&where_expr, &scalars).unwrap(), 5);
 
-        // Inactive branch overflow must still fail (eager evaluation).
+        // Inactive branch overflow (including mid-fold i64::MIN crossing) must fail.
         let eager_overflow = json!({
             "op": "where",
             "args": [
@@ -934,6 +938,23 @@ mod tests {
             ]
         });
         assert!(eval_index_expr(&eager_overflow, &scalars).is_err());
+
+        let mid_fold_min = json!({
+            "op": "where",
+            "args": [
+                {"op": "bool_constant", "value": true},
+                {"op": "constant", "value": 1},
+                {
+                    "op": "add",
+                    "args": [
+                        {"op": "constant", "value": -i64::MAX},
+                        {"op": "constant", "value": -1},
+                        {"op": "constant", "value": 1}
+                    ]
+                }
+            ]
+        });
+        assert!(eval_index_expr(&mid_fold_min, &scalars).is_err());
 
         // Type mismatch (integer as predicate) rejected.
         let bad_pred = json!({

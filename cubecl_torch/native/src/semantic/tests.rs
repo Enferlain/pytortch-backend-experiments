@@ -637,6 +637,31 @@ fn abs_where_predicate_validation_and_positivity() {
         json!({"op": "where", "args": [{"op": "bool_constant", "value": true}, {"op": "bool_constant", "value": false}, {"op": "constant", "value": 3}]}),
         json!({"op": "lt", "args": [{"op": "constant", "value": 1}, {"op": "constant", "value": 2}]}),
         json!({"op": "constant", "value": i64::MIN}),
+        // Statically evaluable constant overflow (including inactive where branches
+        // and intermediate n-ary folds crossing i64::MIN).
+        json!({
+            "op": "where",
+            "args": [
+                {"op": "bool_constant", "value": true},
+                {"op": "constant", "value": 1},
+                {"op": "add", "args": [{"op": "constant", "value": i64::MAX}, {"op": "constant", "value": 1}]}
+            ]
+        }),
+        json!({
+            "op": "where",
+            "args": [
+                {"op": "bool_constant", "value": true},
+                {"op": "constant", "value": 1},
+                {
+                    "op": "add",
+                    "args": [
+                        {"op": "constant", "value": -i64::MAX},
+                        {"op": "constant", "value": -1},
+                        {"op": "constant", "value": 1}
+                    ]
+                }
+            ]
+        }),
     ] {
         assert!(check_index(&bad, &scalars, true).is_err());
     }

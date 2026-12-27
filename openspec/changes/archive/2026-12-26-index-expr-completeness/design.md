@@ -80,7 +80,7 @@ In `CubeCLOps.index_expr(expr, dtype)` / `value_expr(expr, dtype)` (helper in `c
 | --- | --- | --- | --- |
 | `sympy.Float` | scalar float | `constant(float(expr), float64)` (always `float64`, avoiding `Float(0.0).is_integer == True` ambiguity) | `float64` |
 | `sympy.Rational(p, q)` (`q != 1`) | rational | `constant(float(expr), float64)` (exact IEEE binary64 rounding) | `float64` |
-| `IntTrueDiv(a, b)`, `FloatTrueDiv(a, b)` | promote both to `float64` | `ops.truediv(a_f64, b_f64)` (`FDivOp` in IEEE binary64; CUDA `div.rn.f64`) | `float64` |
+| `IntTrueDiv(a, b)`, `FloatTrueDiv(a, b)` | promote both to `float64` | `ops.truediv(a_f64, b_f64)` (`FDivOp` in IEEE binary64; CUDA `div.rn.f64`; intentionally more accurate than Triton's `tl.float32` integer `/` above `2^24`, matching eager Python/ATen `double` division) | `float64` |
 | `ToFloat(x)` | any numeric | `convert(x, float64)` | `float64` |
 | `FloorToInt(x)` / `sympy.floor(x)` | `int64` -> identity; else `float64` | `ops.floor(x_f64)` -> `convert(..., int64)` | `int64` |
 | `CeilToInt(x)` / `sympy.ceiling(x)` | `int64` -> identity; else `float64` | `ops.ceil(x_f64)` -> `convert(..., int64)` | `int64` |
@@ -94,7 +94,7 @@ In `CubeCLOps.index_expr(expr, dtype)` / `value_expr(expr, dtype)` (helper in `c
 | `lt`/`le`/`gt`/`ge`/`eq`/`ne` | common type (`int64` or `float64`) | `ops.{lt,le,gt,ge,eq,ne}` | `bool` |
 | `And`, `Or`, `Not`, `BooleanTrue`/`False` | `bool` | `ops.logical_and` / `logical_or` / `logical_not` / `constant(bool)` | `bool` |
 | `Where(c, a, b)` | `c: bool`; common type for `(a, b)` | `ops.where(c, a_common, b_common)` | common type |
-| `FloorDiv`, `ModularIndexing`, `Identity` | integer operands -> `int64` subtree (via `check_index`); float `FloorDiv` refused | integer `index` or `UnsupportedCubeCL` | `int64` |
+| `FloorDiv`, `Mod`, `ModularIndexing`, `Identity` | integer operands -> `int64` subtree; float `FloorDiv`/`Mod`/`ModularIndexing` refused | `FloorDiv` -> `floordiv` (`div_floor`); `Mod` -> C `mod` (`SRemOp`); `ModularIndexing(a, b, c)` -> `truncdiv` (when `b != 1`) then C `mod` (`SRemOp`), matching `TritonPrinter` | `int64` |
 
 3. **Target conversion:** Convert the resulting SSA value to `get_computation_dtype(dtype)` with `semantic=dtype` (using `CubeCLOps.to_dtype` / `V.kernel.convert`, honoring `float16`/`bfloat16`/`float32`/`float64`/integer target widths identically to the rest of `CubeCLOps`). Note: for `value_expr(expr, dtype)` where `dtype` is an explicit narrow integer (`int8`/`int16`/`int32`/`uint8`), `CubeCLOps.to_dtype` handles float-to-integer wrapping semantics consistently with eager PyTorch.
 4. **Reduction-kernel safety:** Because floating value expressions reuse `CubeCLOps` (`float64` constants/ops), check admission under `PATHS["reduction"]` too: `float64` scalar values are already admitted in reductions (uniform `float64` or mixed-dtype pointwise prologues/epilogues), and `admission.py` already gates reduction-body ops on the same `allowed` op set.

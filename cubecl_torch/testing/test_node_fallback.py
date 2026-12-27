@@ -95,7 +95,7 @@ print(json.dumps({
 
 
 def test_reflect_pad_compiles_natively_with_zero_fallbacks_in_graceful_mode(cache_dir):
-    """4z8.26: reflection_pad1d/2d fwd+bwd now compile natively on CubeCL with zero fallbacks."""
+    """4z8.26: reflection_pad1d fwd+bwd compiles natively on CubeCL with zero fallbacks."""
     result = run_python(
         """
 import functools

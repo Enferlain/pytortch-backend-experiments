@@ -141,6 +141,143 @@ pub(crate) fn check_predicate(v: &Value, scalars: &[Value], linear: bool) -> Res
     }
     Ok(())
 }
+/// Statically evaluates pure-constant index subexpressions (including inactive
+/// `where` branches) to reject guaranteed signed-i64 overflow before device
+/// emission, matching runtime left-to-right `[-i64::MAX, i64::MAX]` checks.
+fn const_eval_predicate(v: &Value) -> Result<Option<bool>, Error> {
+    match v["op"].as_str().ok_or("predicate op missing")? {
+        "bool_constant" => Ok(v["value"].as_bool()),
+        op @ ("lt" | "le" | "gt" | "ge" | "eq" | "ne") => {
+            let a = v["args"].as_array().ok_or("predicate args")?;
+            let lhs = const_eval_index(&a[0])?;
+            let rhs = const_eval_index(&a[1])?;
+            Ok(match (lhs, rhs) {
+                (Some(x), Some(y)) => Some(match op {
+                    "lt" => x < y,
+                    "le" => x <= y,
+                    "gt" => x > y,
+                    "ge" => x >= y,
+                    "eq" => x == y,
+                    "ne" => x != y,
+                    _ => unreachable!(),
+                }),
+                _ => None,
+            })
+        }
+        "not" => {
+            let a = v["args"].as_array().ok_or("predicate args")?;
+            Ok(const_eval_predicate(&a[0])?.map(|b| !b))
+        }
+        op @ ("and" | "or") => {
+            let a = v["args"].as_array().ok_or("predicate args")?;
+            let mut vals = Vec::with_capacity(a.len());
+            for x in a {
+                vals.push(const_eval_predicate(x)?);
+            }
+            if vals.iter().all(Option::is_some) {
+                let res = if op == "and" {
+                    vals.into_iter().all(|b| b.unwrap())
+                } else {
+                    vals.into_iter().any(|b| b.unwrap())
+                };
+                Ok(Some(res))
+            } else {
+                Ok(None)
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+fn const_eval_index(v: &Value) -> Result<Option<i64>, Error> {
+    let val = match v["op"].as_str().ok_or("index op missing")? {
+        "linear" | "scalar" => return Ok(None),
+        "constant" => {
+            let c = v["value"].as_i64().ok_or("index constant missing")?;
+            if c == i64::MIN {
+                return Err("index constant outside bounded signed i64".into());
+            }
+            c
+        }
+        "abs" => {
+            let a = v["args"].as_array().ok_or("index args")?;
+            let Some(x) = const_eval_index(&a[0])? else {
+                return Ok(None);
+            };
+            x.checked_abs().ok_or("signed index arithmetic overflow")?
+        }
+        "where" => {
+            let a = v["args"].as_array().ok_or("index args")?;
+            let cond = const_eval_predicate(&a[0])?;
+            let then_v = const_eval_index(&a[1])?;
+            let else_v = const_eval_index(&a[2])?;
+            match (cond, then_v, else_v) {
+                (Some(c), Some(t), Some(e)) => {
+                    if c {
+                        t
+                    } else {
+                        e
+                    }
+                }
+                _ => return Ok(None),
+            }
+        }
+        op @ ("add" | "mul" | "floor_div" | "mod" | "max" | "min") => {
+            let a = v["args"].as_array().ok_or("index args")?;
+            let mut vals = Vec::with_capacity(a.len());
+            for x in a {
+                vals.push(const_eval_index(x)?);
+            }
+            if !vals.iter().all(Option::is_some) {
+                return Ok(None);
+            }
+            let ints: Vec<i64> = vals.into_iter().map(Option::unwrap).collect();
+            match op {
+                "add" => ints
+                    .into_iter()
+                    .try_fold(0i64, |acc, x| {
+                        acc.checked_add(x).filter(|&next| next != i64::MIN)
+                    })
+                    .ok_or("signed index arithmetic overflow")?,
+                "mul" => ints
+                    .into_iter()
+                    .try_fold(1i64, |acc, x| {
+                        acc.checked_mul(x).filter(|&next| next != i64::MIN)
+                    })
+                    .ok_or("signed index arithmetic overflow")?,
+                "floor_div" => {
+                    let [x, y] = ints.as_slice() else {
+                        return Err("index arity".into());
+                    };
+                    if *y <= 0 {
+                        return Err("index divisor requires positive constant/scalar domain".into());
+                    }
+                    x.checked_div_euclid(*y)
+                        .ok_or("signed index arithmetic overflow")?
+                }
+                "mod" => {
+                    let [x, y] = ints.as_slice() else {
+                        return Err("index arity".into());
+                    };
+                    if *y <= 0 {
+                        return Err("index divisor requires positive constant/scalar domain".into());
+                    }
+                    x.checked_rem_euclid(*y)
+                        .ok_or("signed index arithmetic overflow")?
+                }
+                "max" => ints.into_iter().max().unwrap(),
+                "min" => ints.into_iter().min().unwrap(),
+                _ => unreachable!(),
+            }
+        }
+        _ => return Ok(None),
+    };
+    if val == i64::MIN {
+        return Err("signed index arithmetic overflow".into());
+    }
+    Ok(Some(val))
+}
+
 pub(crate) fn check_index(v: &Value, scalars: &[Value], linear: bool) -> Result<(), Error> {
     match v["op"].as_str().ok_or("index op missing")? {
         "linear" if linear => {}
@@ -190,6 +327,7 @@ pub(crate) fn check_index(v: &Value, scalars: &[Value], linear: bool) -> Result<
         }
         _ => return Err("unsupported index expression".into()),
     };
+    const_eval_index(v)?;
     Ok(())
 }
 /// A value dtype's size in bytes.

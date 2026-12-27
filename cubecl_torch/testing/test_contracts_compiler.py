@@ -414,6 +414,28 @@ def test_abs_where_predicate_encoding_rules_bounds_and_validation():
         rules.evaluate(bad_overflow_where, [])
     assert validation._index_range(bad_overflow_where, (), 4, None) is None
 
+    # Intermediate n-ary fold crossing i64::MIN in an inactive where branch must fail consistently.
+    mid_fold_min_where = {
+        "op": "where",
+        "args": [
+            {"op": "bool_constant", "value": True},
+            {"op": "constant", "value": 1},
+            {
+                "op": "add",
+                "args": [
+                    {"op": "constant", "value": -((1 << 63) - 1)},
+                    {"op": "constant", "value": -1},
+                    {"op": "constant", "value": 1},
+                ],
+            },
+        ],
+    }
+    with pytest.raises(ValueError, match="overflow"):
+        evaluate(mid_fold_min_where, [])
+    with pytest.raises(rules.RuleDomainError, match="overflow"):
+        rules.evaluate(mid_fold_min_where, [])
+    assert validation._index_range(mid_fold_min_where, (), 4, None) is None
+
     # i64::MIN rejected in abs and constant evaluation.
     with pytest.raises(UnsupportedCubeCL, match="outside bounded signed i64"):
         encode(sympy.Integer(-(1 << 63)), bind, x)
@@ -422,8 +444,11 @@ def test_abs_where_predicate_encoding_rules_bounds_and_validation():
             {"op": "abs", "args": [{"op": "scalar", "slot": 0}]}, [-(1 << 63)]
         )
 
-    # 5. Type-mismatch and arity rejections in descriptor.validate.
+    # 5. Type-mismatch, arity, i64::MIN, and divisor-positivity rejections in descriptor.validate.
     for bad_rule in (
+        {"op": "constant", "value": -(1 << 63)},
+        {"op": "add", "args": [{"op": "constant", "value": 1}]},
+        {"op": "mul", "args": [{"op": "constant", "value": 2}]},
         {"op": "abs", "args": []},
         {
             "op": "abs",
@@ -454,6 +479,28 @@ def test_abs_where_predicate_encoding_rules_bounds_and_validation():
             ],
         },
         {
+            "op": "where",
+            "args": [
+                {"op": "bool_constant", "value": True},
+                {"op": "constant", "value": 1},
+                {"op": "constant", "value": -(1 << 63)},
+            ],
+        },
+        {
+            "op": "where",
+            "args": [
+                {"op": "bool_constant", "value": True},
+                {"op": "constant", "value": 1},
+                {
+                    "op": "floor_div",
+                    "args": [
+                        {"op": "constant", "value": 7},
+                        {"op": "constant", "value": -2},
+                    ],
+                },
+            ],
+        },
+        {
             "op": "lt",
             "args": [{"op": "constant", "value": 1}, {"op": "constant", "value": 2}],
         },
@@ -470,6 +517,18 @@ def test_abs_where_predicate_encoding_rules_bounds_and_validation():
         d["buffers"][0]["stride"][0] = bad_rule
         with pytest.raises(MalformedDescriptor):
             validate(d)
+
+    # Non-positive scalar slot rejected as floor_div/mod divisor; positive slot accepted.
+    d_div = copy.deepcopy(captured("add-float32"))
+    d_div["scalars"][0]["positive"] = False
+    d_div["numel"] = {
+        "op": "floor_div",
+        "args": [{"op": "constant", "value": 16}, {"op": "scalar", "slot": 0}],
+    }
+    with pytest.raises(MalformedDescriptor, match="positive"):
+        validate(d_div)
+    d_div["scalars"][0]["positive"] = True
+    validate(d_div)
 
     # 6. _is_pure_scalar and _index_range for abs and where.
     assert validation._is_pure_scalar(enc_pred) is True

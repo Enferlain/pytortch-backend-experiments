@@ -27,10 +27,11 @@ def is_positive_domain(expr, linear=None):
 
     Rust's descriptor validator only accepts divisors structurally proven
     positive from positive constants, positive int64 scalar slots,
-    sums/products/powers thereof, ``Max`` with any positive operand, and
-    ``Min`` with all positive operands. Rejecting expressions outside that
-    structural domain here (when no positive-divisor lifter is provided) raises
-    ``UnsupportedCubeCL`` instead of a physical-compiler error.
+    sums/products/powers thereof, ``Max`` with any positive operand, ``Min``
+    with all positive operands, and ``Where`` with both branches positive
+    (``Abs`` is never structurally positive). Rejecting expressions outside
+    that structural domain here (when no positive-divisor lifter is provided)
+    raises ``UnsupportedCubeCL`` instead of a physical-compiler error.
     """
     expr = sympy.sympify(expr)
     if expr == linear:
@@ -346,9 +347,17 @@ def evaluate(tree, scalars, linear=0):
     else:
         args = [evaluate(a, scalars, linear) for a in tree["args"]]
         if op == "add":
-            result = sum(args)
+            result = 0
+            for a in args:
+                result += a
+                if not -LIMIT <= result <= LIMIT:
+                    raise ValueError("signed index arithmetic overflow")
         elif op == "mul":
-            result = __import__("math").prod(args)
+            result = 1
+            for a in args:
+                result *= a
+                if not -LIMIT <= result <= LIMIT:
+                    raise ValueError("signed index arithmetic overflow")
         elif op == "floor_div":
             if len(args) != 2 or args[1] == 0:
                 raise ValueError("floor_div requires 2 operands with non-zero divisor")

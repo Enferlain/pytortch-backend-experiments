@@ -620,6 +620,9 @@ class CubeCLKernel(SIMDKernel):
         if isinstance(expr, ToFloat):
             return self.convert(self._lower_sympy_value(expr.args[0]), torch.float64)
         if isinstance(expr, (IntTrueDiv, FloatTrueDiv)):
+            # Intentional IEEE float64 precision: matches eager Python/ATen
+            # `int / int` and `UpSample.h` `double` scale math, avoiding
+            # Triton's `tl.float32` truncation of integer operands above 2**24.
             lhs = self.convert(self._lower_sympy_value(expr.args[0]), torch.float64)
             rhs = self.convert(self._lower_sympy_value(expr.args[1]), torch.float64)
             return self.operation("truediv", lhs, rhs)
@@ -723,16 +726,26 @@ class CubeCLKernel(SIMDKernel):
             )
             if isinstance(expr, FloorDiv):
                 return self.operation("floordiv", lhs, rhs)
-            return CubeCLOps.remainder(lhs, rhs)
+            # sympy.Mod lowers as C/truncating remainder (`%` in TritonPrinter
+            # -> Triton `srem`), distinct from PythonMod (`remainder`).
+            return self.operation("mod", lhs, rhs)
         if isinstance(expr, ModularIndexing):
             a, b, c = expr.args
-            q = self._lower_sympy_value(FloorDiv(a, b))
-            if q.dtype != torch.int64:
+            a_val = self._lower_sympy_value(a)
+            if a_val.dtype != torch.int64:
                 raise UnsupportedCubeCL(
-                    f"floating-point modulus in value expression unsupported: {expr}"
+                    f"floating-point ModularIndexing in value expression unsupported: {expr}"
                 )
+            b_sym = sympy.sympify(b)
+            if b_sym == 1:
+                q = a_val
+            else:
+                b_val = self._lower_positive_divisor_value(b_sym, expr, "divisor")
+                # TritonPrinter._print_ModularIndexing emits `(x // div) % mod`
+                # where Triton `//` is truncating `sdiv` and `%` is C `srem`.
+                q = self.operation("truncdiv", a_val, b_val)
             mod = self._lower_positive_divisor_value(c, expr, "modulus")
-            return CubeCLOps.remainder(q, mod)
+            return self.operation("mod", q, mod)
         raise UnsupportedCubeCL(
             f"unsupported value expression: {expr} ({type(expr).__name__})"
         )

@@ -25,12 +25,9 @@ use std::collections::HashMap;
 pub(crate) fn index_abs(s: &Scope, x: IrValue) -> Result<IrValue, Error> {
     let zero_i = constant(s, &serde_json::json!(0), "int64")?;
     let negative = s.register_with_result(&SLessThanOp::new(s.ctx_mut(), x, zero_i));
-    let u64_ty = ElemType::UInt(UIntKind::U64).to_type(s.ctx());
-    let i64_ty = elem("int64")?.to_type(s.ctx());
-    let zero_u = s.register_with_result(&CastOp::new(s.ctx_mut(), u64_ty, zero_i));
-    let x_u = s.register_with_result(&CastOp::new(s.ctx_mut(), u64_ty, x));
-    let neg_u = s.register_with_result(&ISubOp::new(s.ctx_mut(), zero_u, x_u));
-    let neg_i = s.register_with_result(&CastOp::new(s.ctx_mut(), i64_ty, neg_u));
+    let neg_i = wrapping(s, "int64", zero_i, x, |s, a, b| {
+        s.register_with_result(&ISubOp::new(s.ctx_mut(), a, b))
+    })?;
     Ok(s.register_with_result(&SelectOp::new(s.ctx_mut(), negative, neg_i, x)))
 }
 

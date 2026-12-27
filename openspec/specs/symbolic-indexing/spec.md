@@ -160,7 +160,7 @@ existing semantic SSA operations without indiscriminately promoting integer sube
 #### Scenario: Dynamic interpolate forward and backward compile natively across rounding-sensitive boundaries
 
 - **WHEN** `F.interpolate` with dynamic input shapes and explicit target `size` (modes `nearest`, `nearest-exact`, `linear`, `bilinear`, `trilinear`, `bicubic`, and `area`, forward and backward, including odd/non-divisible sizes and rounding-sensitive pixel boundaries) is compiled under `fallback="strict"` or `fallback="graceful"`
-- **THEN** floating/rounding SymPy value expressions (`IntTrueDiv`, `FloatTrueDiv`, `Float`, `Rational`, `ToFloat`, `FloorToInt`/`floor`, `CeilToInt`/`ceiling`, `TruncToInt`, `RoundToInt`, `TruncToFloat`, `FloatPow`, `PowByNatural`) lower onto existing semantic SSA operations with Inductor-matching typing and rounding, compile with zero fallbacks, and match eager PyTorch and Triton
+- **THEN** floating/rounding SymPy value expressions (`IntTrueDiv`, `FloatTrueDiv`, `Float`, `Rational`, `ToFloat`, `FloorToInt`/`floor`, `CeilToInt`/`ceiling`, `TruncToInt`, `RoundToInt`, `TruncToFloat`, `FloatPow`, `PowByNatural`, plus C-quotient/remainder `ModularIndexing` and `Mod`) lower onto existing semantic SSA operations (computing `IntTrueDiv` intentionally in IEEE `float64` to match eager Python/ATen `double` division and avoid Triton's `tl.float32` truncation above `2^24`), compile with zero fallbacks, and match eager PyTorch and Triton within matched float precision
 
 #### Scenario: Floating SymPy operations in memory addresses are rejected
 

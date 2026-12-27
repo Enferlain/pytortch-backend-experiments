@@ -67,6 +67,7 @@ MAX_BUFFERS = 16
 # A sanity bound on descriptor size, not a kernel limit: kernels address through
 # flattened index expressions. Matches eager CUDA's OffsetCalculator MAX_DIMS.
 MAX_RANK = 25
+INDEX_LIMIT = (1 << 63) - 1
 
 
 def canonical(value):
@@ -104,20 +105,56 @@ def _predicate(tree, scalars, where):
             _predicate(arg, scalars, f"{where}.args[{i}]")
 
 
+def _positive_rule(tree, scalars):
+    """Mirror ``native/src/semantic/validate.rs:positive_index`` on layout rules."""
+    if not isinstance(tree, dict):
+        return False
+    op = tree.get("op")
+    if op == "constant":
+        val = tree.get("value")
+        return type(val) is int and 0 < val <= INDEX_LIMIT
+    if op == "scalar":
+        slot = tree.get("slot")
+        return (
+            type(slot) is int
+            and 0 <= slot < len(scalars)
+            and scalars[slot] == ("int64", True)
+        )
+    args = tree.get("args")
+    if not isinstance(args, list):
+        return False
+    if op in ("add", "mul", "min"):
+        return len(args) >= 2 and all(_positive_rule(a, scalars) for a in args)
+    if op == "max":
+        return len(args) >= 2 and any(_positive_rule(a, scalars) for a in args)
+    if op == "where":
+        return (
+            len(args) == 3
+            and _positive_rule(args[1], scalars)
+            and _positive_rule(args[2], scalars)
+        )
+    return False
+
+
 def _rule(tree, scalars, where):
-    """``scalars`` is the declared scalar dtypes, in slot order."""
+    """``scalars`` is a list of ``(dtype, positive)`` tuples in slot order."""
     if not isinstance(tree, dict) or tree.get("op") not in RULE_OPS:
         raise MalformedDescriptor(f"{where}: not a layout expression: {tree!r}")
     op = tree["op"]
     if op == "constant":
-        if type(tree.get("value")) is not int:
+        val = tree.get("value")
+        if type(val) is not int:
             raise MalformedDescriptor(f"{where}: constant without an integer value")
+        if not -INDEX_LIMIT <= val <= INDEX_LIMIT:
+            raise MalformedDescriptor(
+                f"{where}: constant {val} outside bounded signed i64"
+            )
     elif op == "scalar":
         if type(tree.get("slot")) is not int or not 0 <= tree["slot"] < len(scalars):
             raise MalformedDescriptor(
                 f"{where}: scalar slot {tree.get('slot')!r} outside the {len(scalars)} declared scalars"
             )
-        if scalars[tree["slot"]] != "int64":
+        if scalars[tree["slot"]][0] != "int64":
             raise MalformedDescriptor(
                 f"{where}: layout expression references float scalar slot {tree['slot']}"
             )
@@ -134,12 +171,16 @@ def _rule(tree, scalars, where):
             raise MalformedDescriptor(f"{where}: {op} without arguments")
         if op == "abs" and len(args) != 1:
             raise MalformedDescriptor(f"{where}: abs requires exactly 1 argument")
-        if op in ("max", "min") and len(args) < 2:
+        if op in ("add", "mul", "max", "min") and len(args) < 2:
             raise MalformedDescriptor(f"{where}: {op} requires at least 2 arguments")
         if op in ("floor_div", "mod") and len(args) != 2:
             raise MalformedDescriptor(f"{where}: {op} requires exactly 2 arguments")
         for i, arg in enumerate(args):
             _rule(arg, scalars, f"{where}.args[{i}]")
+        if op in ("floor_div", "mod") and not _positive_rule(args[1], scalars):
+            raise MalformedDescriptor(
+                f"{where}: {op} divisor requires positive constant/scalar domain"
+            )
 
 
 def check_buffers(buffers, ops, *, reduction):
@@ -210,7 +251,7 @@ def validate(semantic):
         raise MalformedDescriptor(
             "scalars must be int64 or non-positive-domain float64 declarations with ids 0..n-1"
         )
-    scalars = [s["dtype"] for s in scalars]
+    scalars = [(s["dtype"], s["positive"]) for s in scalars]
     buffers = semantic["buffers"]
     if not isinstance(buffers, list):
         raise MalformedDescriptor("buffers must be a list")
@@ -267,7 +308,7 @@ def validate(semantic):
             if op.get("op") == "scalar_value" and not (
                 type(op.get("slot")) is int
                 and 0 <= op["slot"] < len(scalars)
-                and scalars[op["slot"]] == "float64"
+                and scalars[op["slot"]][0] == "float64"
             ):
                 raise MalformedDescriptor(
                     f"{where}[{i}]: scalar_value slot {op.get('slot')!r} is not a declared float64 scalar"
