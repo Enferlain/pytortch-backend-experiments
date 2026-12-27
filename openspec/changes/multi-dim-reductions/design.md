@@ -33,53 +33,55 @@ Currently:
 
 ## Decisions
 
-### 1. Retain Flattened Logical `r0_` in Schema 3 (No Descriptor Schema Change)
+### 1. Retain Flattened Logical `r0_` in Schema 3 & Guarantee Row-Major Order for Indexed Reductions (F02)
 
 - **Decision:** Keep `CubeCLScheduling.get_tiling_and_scores` flattening `ranges -> x` (`numel = prod(ranges)`) and `reductions -> r0_` (`reduction_extent = prod(reductions)`). Lift `len(reductions) > 1` in `admission.py` to `len(reductions) > MAX_RANK` and validate `sympy.prod(reductions)` encoding alongside `*ranges, *reductions, sympy.prod(ranges)`.
-- **Why:**
-  - `SIMDKernel.split_and_set_ranges` (with our `_split_iteration_ranges_exact` fallback) already splits `r0_index` into `p_j` coordinates via `FloorDiv` and `ModularIndexing` for both static and dynamic shapes.
-  - Single-operand `arg*` reductions (`x.argmax()`, `x.argmin()` on contiguous or transposed multi-dim tensors) require flattened row-major logical indices `0 .. prod(reductions) - 1`, which is identically `r0_index` in both native and CubeK `ComposeProgram` emitters.
-  - Existing single-dim corpus descriptors (`336/336`) stay 100% byte-identical.
+- **Explicit row-major guarantee for `arg*` reductions (F02):**
+  - Live inspection of `.venv/python-deps/torch/_inductor/ir.py:5897` (`ComputedBuffer.simplify_and_reorder`) and `lowering.py:7272` proved a critical subtlety: when `is_triton(x)` is False (as on CubeCL without Triton), Inductor emits a single-operand `arg*` reduction (no 2-tuple `(value, logical_index)`), yet `ComputedBuffer.simplify_and_reorder` STILL calls `_apply_loop_reordering` on `reduce_vars`, permuting e.g. `x.transpose(0, 2)` from logical `[7, 5, 3]` to physical `[3, 5, 7]` — which would silently corrupt flattened `r0_index`!
+  - Fix at the root cause in `cubecl_torch/inductor/overlay.py` (`ir.py:5897`): skip `_apply_loop_reordering` on `reduce_vars` (preserving `order = list(range(len(reduce_size)))`) whenever `self.get_reduction_type()` is in `ARG_REDUCTIONS` and `len(reduce_size) > 1`. Subsequent passes (`loop_body.py:230` `merge_loops` via `index_prevent_reordering`, `scheduler.py:7595` skipping reduction loop reordering, and `CubeCLScheduling` flattening left-to-right) strictly preserve row-major logical order, guaranteeing `r0_index == flat_row_major_logical_index` even on transposed/permuted tensors.
+  - Retain existing `<= 1_048_576` extent limits, empty-reduction refusal, and refusal of 2-tuple `(value, logical_index)` / split `arg*` reductions.
 - **Alternative considered:** Exposing `r0_, r1_, ...` multi-axis reduction loops in schema 3. Rejected because it would require duplicating loop-nest emission across every native and CubeK routine while giving no benefit over flattened logical `r0_` paired with real multi-dim physical layouts in `COMPOSED_REDUCE`.
 
-### 2. Staged Delivery: Native Correctness First, Then CubeK Multi-Segment Layouts & Vectorization
+### 2. Staged Delivery: Native Scalar Correctness First, Then CubeK Multi-Segment Layouts & Vectorization
 
 - **Decision:** Implement and qualify in two distinct stages:
-  1. **Stage 1 (Native correctness & graceful mode):** Lift admission gate, verify dynamic `_split_iteration_ranges` and split-reduction staging, remove Pass 1 `_is_multidim_reduction` from `node_fallback.py`, verify native scalar plans and `coalesced_columns` across all reduction types/dtypes/arg* logical indices/GroupNorm fwd+bwd/SDXL Conv2d bias gradients.
-  2. **Stage 2 (CubeK `COMPOSED_REDUCE` multi-segment physical layouts & inner-segment-proven vectorization):** Extend CubeK `ComposeRoutineProblem`, bridge `ComposedBody`/`retention.rs`/`replay.rs`, and Python `operand_layout.py`/`bridge_legality.py`/`validation.py`.
-- **Why:** Isolating native admission/lowering correctness from physical vectorization ensures any indexing, split-reduction, or `arg*` bug is caught cleanly on the scalar reference path before adding CubeK physical realizations.
+  1. **Stage 1 (Native scalar correctness & graceful mode):** Lift admission gate, apply the `ir.py` `arg*` row-major overlay fix, verify dynamic `_split_iteration_ranges` and split-reduction staging, remove Pass 1 `_is_multidim_reduction` from `node_fallback.py`, and explicitly force native scalar realizations (`tuning="baseline"`, `shared_tree_reduction_baseline`, `vector_width == 1`) during Stage 1 qualification across all admitted reduction types, dtypes, `arg*` logical indices with ties/distinct `NaN`s, GroupNorm fwd+bwd, and SDXL Conv2d bias gradients.
+  2. **Stage 2 (CubeK `COMPOSED_REDUCE` multi-segment physical layouts & inner-segment-proven vectorization):** Extend CubeK `ComposeRoutineProblem`, bridge `ComposedBody`/`ProgramSpec`/`retention.rs`/`launch.rs`/`replay.rs`, and Python `operand_layout.py`/`bridge_legality.py`/`bridged.py`/`validation.py`.
+- **Why:** Forcing native scalar realizations in Stage 1 cleanly isolates admission, range-splitting, split-reduction, and logical `arg*` index correctness from physical vectorization and CubeK layout lowering.
 
-### 3. CubeK Multi-Axis `ComposeRoutineProblem` (`CubeK first`)
+### 3. CubeK Multi-Axis `ComposeRoutineProblem` Contract & Consumer Audit (F03, `CubeK first`)
 
-- **Decision:** Extend `sources/cubek/crates/cubek-reduce/src/compose/problem.rs` (`ComposeRoutineProblem`) directly to store `reduced_axes: Vec<usize>` (retaining `stated_composed(..., axis: usize, ...)` as a thin wrapper calling `stated_composed_axes(..., &[axis], ...)`):
-  - `row_count()`: product of extents of all axes NOT in `reduced_axes`.
-  - `reduced_extent()`: product of extents of all axes IN `reduced_axes`.
-  - `inner = *reduced_axes.last().unwrap()` (the innermost reduced axis in logical order).
-  - `contiguous_reduction = strides[inner] == 1 || reduced_extent() == 1`.
-  - `elem_alignment`: when `contiguous_reduction && shape[inner] > 1`, place all axes except `inner` (both outer axes AND non-innermost reduction axes `R_0 .. R_{k-2}`) before `inner`, and invoke CubeCL's existing `ElemAlignment::new(&ordered_shape, &ordered_strides)`.
-- **Why (`CubeK first`):** CubeCL's `ElemAlignment::new` already computes the exact power-of-two vector width dividing both the innermost axis extent (`shape[inner]`) and every non-unit stride of every outer and intermediate segment axis. Reusing it inside `ComposeRoutineProblem` guarantees CubeK's `vector_size(hw)`, `ComposeCandidate` preparation, and `select_by_rule` automatically cap `lane_count` at the true inner-segment and segment-stride alignment — never at `prod(R_0..R_{k-1})`.
-- **Note on non-contiguous innermost reduction stride (`strides[inner] > 1`):** `bridge_legality.py`, `runtime/validation.py`, and `parse_layout_parts` continue requiring `reduction.strides[-1] == 1` (or `reduced_extent <= 1`) for `COMPOSED_REDUCE`, leaving strided column reductions (`sum(dim=(0, 1))`) on native `coalesced_columns` / scalar plans.
+- **Decision:** Extend `sources/cubek/crates/cubek-reduce/src/compose/problem.rs` (`ComposeRoutineProblem`) directly with `stated_composed_axes(input, reduced_axes, ...)` (keeping `stated_composed(..., axis, ...)` as a single-axis wrapper):
+  - **Constructor contract (validated explicitly):**
+    - `shape.len() == strides.len()` (rank agreement).
+    - `reduced_axes` is non-empty, every axis `< shape.len()`, strictly unique (no duplicates), ordered outermost-to-innermost in logical reduction order.
+    - Checked `usize` products (`try_fold(1usize, usize::checked_mul)`) for both `row_count()` and `reduced_extent()` (no silent overflow).
+    - Singleton axes (`shape[a] == 1`) handled explicitly: identify the innermost *non-unit* reduced axis `inner_active = reduced_axes.iter().rev().copied().find(|&a| shape[a] > 1)`.
+  - **Separated contiguity properties (F03):**
+    - `innermost_reduction_contiguous: bool`: `true` iff `reduced_extent == 1` OR `strides[inner_active] == 1` (admits `COMPOSED_REDUCE` and governs whether `vector_size > 1` is even possible along the innermost segment).
+    - `whole_reduction_contiguous: bool`: `true` iff all non-unit reduced axes merge contiguously into a single stride-1 run (`strides[a_i] == strides[a_{i+1}] * shape[a_{i+1}]` and `strides[inner_active] == 1`, or `reduced_extent <= 1`).
+    - `elem_alignment`: when `innermost_reduction_contiguous` and `inner_active` exists, place all axes except `inner_active` (both outer axes AND non-innermost reduced axes) before `inner_active` and invoke CubeCL's existing `ElemAlignment::new(&ordered_shape, &ordered_strides)`.
+  - **Audited CubeK consumers:** `compose/problem.rs` (`row_count`, `reduced_extent`, `vector_size`, `demand`), `compose/candidate.rs:972` (`prepare_setting` checks `innermost_reduction_contiguous()`), and `compose/select.rs` (consumes only `row_count`, `reduced_extent`, `vector_size`, `lines_per_row`). `kernels/` and `eval/` use the separate 1D `ReduceProblem` and remain untouched.
+- **Note on non-contiguous innermost reduction stride (`strides[inner_active] > 1`):** `bridge_legality.py`, `runtime/validation.py`, and `parse_layout_parts` continue requiring `innermost_reduction_contiguous` (`reduction.strides[-1] == 1` after singleton normalization or `reduced_extent <= 1`) for `COMPOSED_REDUCE`, leaving strided column reductions (`sum(dim=(0, 1))`) on native `coalesced_columns` / scalar plans.
 
-### 4. Mathematical Proof for Segmented Unit-Stride Vector Accesses (`vector.rs`, `retention.rs`, `replay.rs`)
+### 4. Host-Side Segmented Vector Proof, Immutable `ProgramSpec`, and Prepared-Launch Cache Identity (F01)
 
-- **Decision:** Add a single shared proof function `segmented_unit_stride_alignment(index, bound_slot, runtime_scalars, max_width) -> Option<usize>` in `cubecl_torch/native/src/reduction/vector.rs` (re-exported via `replay.rs`) that returns `Some(W)` (the largest power of two dividing `max_width`) when EVERY `W`-element vector access starting at any `r_base` divisible by `W` is provably:
-  1. **Contiguous within a single segment (no boundary crossing):** `index(linear, scalars, r_base + k) == index(linear, scalars, r_base) + k` for all `k in 0..W` and all `linear >= 0`.
-  2. **Element-aligned at every segment start:** `index(linear, scalars, r_base) % W == 0` for all `linear >= 0` and all `r_base % W == 0`.
-- **Soundness rules (additive decomposition of `index`):**
-  - Classify every additive term of `index` (flattening nested `add` nodes):
-    - **Zero `r`-dependence (`linear`, `constant`, non-`r` `scalar`, or products/sums thereof):** does not vary with `k`; contributes `0 mod W` iff its `div_pow2` (exact power-of-two factor dividing every value for all `linear >= 0`) is divisible by `W`.
-    - **Block-constant `r`-term** (a `floor_div(r, M)` where `M` evaluates to positive `m`, or `mod(T_bc, K)` / `floor_div(T_bc, K)` / `mul(C, T_bc)` built from block-constant terms): because `W | r_base` and `W | m`, `(r_base + k) // m == r_base // m` for every `k in 0..W`, so the term is **constant across all `W` lanes**! Its alignment contribution is the `div_pow2` of the scaled term (e.g., `C * floor_div(r, m)` requires `W | m` for constancy AND `W | C` for base alignment).
-    - **Unit-stride inner `r`-term:** either bare `r` (constancy modulus `∞`, base alignment `W`) OR `mod(r, D)` where `D` evaluates to positive `d` (requires `W | d` so `mod(r_base + k, d) == mod(r_base, d) + k` for every `k in 0..W` AND `mod(r_base, d) % W == 0`).
-    - Must have **exactly one** unit-stride inner `r`-term (total coefficient `+1`); any other `r`-dependent construct (`abs`, `where`, `max`, `min`, non-unit coefficient on `mod(r, D)`, product of two `r`-terms) conservatively returns `None` (`W = 1`, scalar fallback).
-  - Return the largest power of two `W | max_width` satisfying ALL constancy moduli AND ALL base alignments simultaneously!
+- **Decision (host-side proof ownership):** `replay::emit_vector_line` runs at IR expansion time with `base_scalars: &[IrValue]` (never concrete host `i64` scalars). Therefore ALL segmented alignment proofs run **host-side** in `build_program_spec` (`composed/launch.rs` / `composed/retention.rs`), calling a shared pure proof function `segmented_unit_stride_alignment(index, bound_slot, runtime_scalars, max_width) -> Option<usize>` in `cubecl_torch/native/src/reduction/vector.rs` (re-exported via `replay.rs`), and recording immutable per-op decisions directly inside `ProgramSpec`:
+  - `enum OpVecPlan { Scalar, Hoisted, AffineVector { width: usize }, SegmentedVector { width: usize } }` (`Clone, Debug, PartialEq, Eq, Hash`) stored per op in `BarrierProgramSpec` and `FinalProgramSpec`.
+  - **Cache identity without raw-scalar over-specialization:** `ProgramSpec` is `#[cube(comptime)]` and keys compiled launcher reuse `(ComposeBlueprint, ProgramSpec, fp, has_outer_rows)`. Two shapes with different concrete scalar values but identical proven `OpVecPlan`s (e.g. `H*W = 4096` vs `H*W = 2048`, both `SegmentedVector { width: 4 }`) reuse the same compiled kernel without specializing on exact scalar values!
+  - **Prepared-launch revalidation across equal-total-extent segment changes (F01):** In `PreparedComposedReduce::launch` (`launch.rs`), whenever `rows != self.expected_rows || index_scalars_changed` (which fires even when `reduced_extent` is unchanged, e.g., `[3, 4]` -> `[2, 6]`, both extent `12`), recompute the live `Vec<OpVecPlan>` against the live `runtime_scalars` and `buf_aligns` and reject if ANY op's live `OpVecPlan` is incompatible with its compiled `OpVecPlan` (e.g. narrower width or `SegmentedVector` downgrading to `Scalar`). In Python `bridged.py`, include the resolved layout's `(dims, strides)` alignment/segment signature in prepared-handle lookup so equal-extent shapes with different inner-segment geometries never collide.
+- **Soundness rules for `segmented_unit_stride_alignment(index, bound_slot, runtime_scalars, max_width)`:**
+  - Flattens additive terms of `index`:
+    - **Zero `r`-dependence (`linear`, `constant`, non-`r` `scalar`, sums/products thereof):** contributes `0 mod W` iff its exact `div_pow2` (for all `linear >= 0`) is divisible by `W`.
+    - **Block-constant `r`-term (`floor_div(r, M)` with positive `m`, or `mod`/`floor_div`/`mul` compositions thereof):** constant across `r_base .. r_base + W - 1` iff `W | m` (since `W | r_base` and `W | m` implies `(r_base + k) // m == r_base // m`); aligned at `r_base` iff its scaled `div_pow2` is divisible by `W`.
+    - **Unit-stride inner `r`-term:** bare `r` (`D = ∞`) OR `mod(r, D)` with positive `d` requiring `W | d` (guaranteeing `mod(r_base + k, d) == mod(r_base, d) + k` and `mod(r_base, d) % W == 0`).
+    - Requires **exactly one** unit-stride inner `r`-term (total coefficient `+1`); any other `r`-dependent node (`abs`, `where`, `max`, `min`, non-unit `mod` coeff, product of two `r`-terms) conservatively returns `None` (`OpVecPlan::Scalar`).
+  - Returns the largest power of two `W | max_width` satisfying ALL constancy moduli AND ALL base alignments simultaneously (combined with buffer pointer alignment `ptr % min(16, W * elem_bytes) == 0`).
 - **Per-chunk address recomputation in `replay::emit_vector_line`:**
-  - When a load or store uses vector width `per > 1` with `per < lanes` (so `lanes / per > 1` chunks) on a segmented index (where `reduction_coefficient != Some(1)`), `emit_vector_line` MUST compute each chunk's address via `semantic::index(scope, &op["index"], linear, &chunk_scalars)` at `r_base + chunk * per` rather than adding `chunk * per` to `chunk 0`'s base address! This prevents a narrower secondary buffer (`per = 2` inside a `lanes = 4` kernel) from reading across a segment boundary between chunk 0 and chunk 1.
-  - On flat affine indices (`reduction_coefficient == Some(1)`), the existing `base_idx + chunk * per` fast path stays unchanged.
-- **Buffer width calculation (`composed/retention.rs:compute_stage_vec_widths`):**
-  - Replace the `reduction_coefficient == Some(1)` guard with `segmented_unit_stride_alignment(&op["index"], reduction_slot, runtime_scalars, lane_count)`:
-    - If `Some(idx_align)`: narrow `widths[b] = largest_pow2_dividing(gcd(widths[b], idx_align), widths[b])`.
-    - If `None` and `index_uses_reduction`: force `widths[b] = 1` (scalar loads/stores for that non-unit-stride buffer in that stage!).
-    - Note: per-op vectorization in `emit_vector_line` ALSO checks `segmented_unit_stride_alignment(&op["index"], ...)` >= `per` so a buffer with one aligned access and one unaligned access in the same stage can never be over-vectorized!
+  - `OpVecPlan::AffineVector { width }`: keeps existing `base_idx + chunk * width` fast path.
+  - `OpVecPlan::SegmentedVector { width }`: evaluates `semantic::index(scope, &op["index"], linear, &chunk_scalars)` at `r_base + chunk * width` for every chunk `0..(lanes / width)` so `width < lanes` never crosses a segment boundary between chunks.
+  - `OpVecPlan::Hoisted`: emits one scalar load hoisted before the lane loop.
+  - `OpVecPlan::Scalar`: emits ordinary per-lane scalar load/store inside the lane loop.
 
 ### 5. Layout Extraction & Validation Across Python and Rust
 

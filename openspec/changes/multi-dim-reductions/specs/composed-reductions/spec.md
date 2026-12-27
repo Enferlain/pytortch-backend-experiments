@@ -18,7 +18,12 @@ reduction extent.
 #### Scenario: Vectorization capped at inner-segment boundary and real segment stride
 
 - **WHEN** a multi-segment reduction has total reduction extent divisible by 4 but an inner segment extent or outer/segment stride not divisible by 4 (such as reduction dims `[2, 6]` with strides `[100, 1]`, dims `[2, 4]` with strides `[6, 1]`, or odd inner segment `3x5 = 15`)
-- **THEN** vector width is strictly bounded by `gcd` of the inner-segment extent, all outer and segment strides, and pointer alignment (never crossing a segment boundary or emitting a misaligned vector load/store), and outputs match eager CUDA exactly
+- **THEN** vector width is strictly bounded by `gcd` of the inner-segment extent, all outer and segment strides, and pointer alignment (never crossing a segment boundary or emitting a misaligned vector load/store), and outputs satisfy the combiner's numerical contract against eager CUDA and Inductor+Triton
+
+#### Scenario: Dynamic equal-extent segment transitions revalidate prepared launches
+
+- **WHEN** a dynamic-shape composed reduction runs on two shapes with identical total `reduction_extent` but different inner-segment geometries (such as `[3, 4]` followed by `[2, 6]`, both extent `12`)
+- **THEN** host-side prepared-launch revalidation detects the incompatible inner-segment vector plan and prepares a safe realization rather than reusing a wider vector kernel across segment boundaries
 
 #### Scenario: Per-chunk address recomputation when buffer vector width is narrower than line lanes
 

@@ -70,6 +70,42 @@ EXPLICIT_CAST_HUNK = """@@ -1084,0 +1097,11 @@
 """
 
 
+# Multi-dim single-operand arg* reductions (4z8.7, F02): keep row-major reduction
+# order in ComputedBuffer.simplify_and_reorder so flattened r0_index matches
+# PyTorch's logical index even on transposed/permuted inputs.
+ARG_REDUCTION_ORDER_HUNK = """@@ -5897,3 +5898,26 @@
+-        reduce_ranges, reduce_reindex, _ = simplify_and_reorder(
+-            reduce_vars, support_vars, reduce_size, should_merge_loops
+-        )
++        if (
++            self.get_reduction_type()
++            in (
++                'argmax',
++                'argmin',
++                'argmax_value',
++                'argmin_value',
++                'argmax_with_value',
++                'argmin_with_value',
++            )
++            and len(reduce_size) > 1
++        ):
++            order = list(range(len(reduce_size)))
++            reduce_ranges = [reduce_size[i] for i in order]
++            reduce_reindex = inverse_reorder(order)
++            if should_merge_loops:
++                reduce_ranges, reindex2, _prune = V.graph.sizevars._simplify_loops(
++                    reduce_vars,
++                    reduce_ranges,
++                    index_prevent_reordering(index_formulas, reduce_vars, reduce_ranges),
++                )
++                reduce_reindex = fuse_reindexing(reduce_reindex, reindex2)
++        else:
++            reduce_ranges, reduce_reindex, _ = simplify_and_reorder(
++                reduce_vars, support_vars, reduce_size, should_merge_loops
++            )
+"""
+
+
 def test_installed_files_untouched_and_patch_extends_stage1(tmp_path):
     code = """
 import hashlib, json, pathlib, sys
@@ -96,4 +132,10 @@ print(json.dumps({"unchanged": before == digests(), "count": len(before),
     )
     stage1 = (REPO / "cubecl_torch/testing/data/stage1_pytorch.patch").read_text()
     assert EXPLICIT_CAST_HUNK in result["patch"]
-    assert result["patch"].replace(EXPLICIT_CAST_HUNK, "") == stage1
+    assert ARG_REDUCTION_ORDER_HUNK in result["patch"]
+    assert (
+        result["patch"]
+        .replace(EXPLICIT_CAST_HUNK, "")
+        .replace(ARG_REDUCTION_ORDER_HUNK, "")
+        == stage1
+    )

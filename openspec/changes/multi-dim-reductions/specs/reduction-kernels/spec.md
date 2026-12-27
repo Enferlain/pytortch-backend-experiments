@@ -45,6 +45,39 @@ other reductions SHALL be rejected.
 - **WHEN** a dynamic or hand-authored reduction with `reduction_extent == 0` is launched for `max`, `min`, `argmax*`, `argmin*`, or `welford_*`
 - **THEN** launch validation refuses the empty reduction with a range error rather than silently writing identity values or sentinel indices, whereas empty `sum`/`prod`/`any`/`xor_sum` produce their exact monoid identities (`0`/`1`/`False`/`0`)
 
+### Requirement: Argmax and argmin reduction semantics
+
+All six `arg*` reduction types SHALL match eager CUDA and `triton_helpers` for single- and
+multi-dimensional non-empty reductions up to `1_048_576` elements: `NaN` ranks first, ties
+(including `-0.0 == +0.0` and `NaN`) pick the lowest row-major logical `int64` index,
+padding/inactive lanes never win, and non-`bool` `max(dim)`/`min(dim)` lower to single-pass
+`arg*`. Split and 2-tuple logical-index `arg*` reductions remain refused.
+
+#### Scenario: NaN-first, lowest-index tie-breaking, signed zeros, and half-NaN reconciliation
+
+- **WHEN** `argmax`, `argmin`, `max(dim=-1)`, and `min(dim=-1)` run on `float32`, `float64`, `float16`, and `bfloat16` rows containing multiple `NaN`s, equal finite values, `[-0.0, +0.0]`, `[+0.0, -0.0]`, and `±inf` across short, medium, long, ragged-tail, and strided-column shapes
+- **THEN** indices match eager CUDA exactly (first `NaN` or lowest tied index wins), finite/infinite values and signed zeros (`-0.0` vs `+0.0`) match bit for bit on all dtypes, `float32`/`float64` NaN bits are preserved, and `float16`/`bfloat16` NaN sign/payload canonicalization through half↔float conversion is recorded under existing open bead `ddu`
+
+#### Scenario: Validity-aware padding on ragged negative-only, positive-only, and type-bound rows
+
+- **WHEN** `argmax`, `argmin`, `max(dim=-1)`, and `min(dim=-1)` run on ragged non-multiple shapes (including `lines_per_unit == 1`, `== 2`, `> 2`, and inactive plane/cube lanes) with all-negative rows (`argmax`), all-positive rows (`argmin`), all-`iN::MIN` rows (`argmax`), all-`iN::MAX` rows (`argmin`), and all-`±inf` rows
+- **THEN** padding/inactive lanes never win regardless of unused value payload, and both returned values and `int64` indices match eager CUDA bit for bit
+
+#### Scenario: Integer argmax and argmin across signed and unsigned bounds
+
+- **WHEN** `argmax`, `argmin`, `max(dim=-1)`, and `min(dim=-1)` run on `int8`, `int16`, `int32`, `int64`, and `uint8` rows containing ties at `min_value`, `max_value`, `0`, and `127`/`128`
+- **THEN** both values and `int64` indices match eager CUDA bit for bit
+
+#### Scenario: Single-pass max(dim) and min(dim) fusion and deduplication
+
+- **WHEN** `v, idx = x.max(dim=-1)` and `v, idx = x.min(dim=-1)` are compiled for a non-`bool` CUDA tensor
+- **THEN** Inductor lowers them to one fused `argmax_with_value` / `argmin_with_value` reduction kernel computing both outputs in a single pass, matching eager CUDA bit for bit
+
+#### Scenario: Multi-dimensional transposed and permuted argmax/argmin preserve logical row-major indices
+
+- **WHEN** `x.argmax()` and `x.argmin()` run on contiguous, transposed, and permuted multi-dimensional CUDA tensors (up to `1_048_576` elements) containing ties whose logical and physical traversal orders differ and distinct `NaN`s at differing logical vs physical positions
+- **THEN** Inductor reduction-loop ordering preserves exact row-major logical coordinates and returned `int64` indices match eager CUDA bit for bit
+
 ## ADDED Requirements
 
 ### Requirement: Multi-dimensional reduction correctness, logical indexing, and graceful compilation
@@ -52,18 +85,14 @@ other reductions SHALL be rejected.
 The backend SHALL compile multi-dimensional reductions (including contiguous multi-axis,
 non-contiguous multi-segment such as `dim=(0, 2, 3)`, strided column `dim=(0, 1)`, full-tensor
 transposed, and split multi-dim reductions) under both `fallback="strict"` and
-`fallback="graceful"` with zero fallbacks. Flattened logical reduction coordinates SHALL preserve
-exact row-major logical indices for single-operand `arg*` reductions regardless of physical layout.
+`fallback="graceful"` without falling back for the multi-dimensional reduction itself. Flattened
+logical reduction coordinates SHALL preserve row-major logical indices for single-operand `arg*`
+reductions.
 
 #### Scenario: Conv2d bias gradients, BatchNorm stats, and LayerNorm over multiple trailing dims
 
 - **WHEN** Conv2d bias gradient (`sum(dim=(0, 2, 3))` across held-out and SDXL Downsample2D shapes), `F.batch_norm` training forward/backward, and `F.layer_norm(x, (H, W))` are compiled statically and dynamically under `fallback="strict"` or `fallback="graceful"`
-- **THEN** they compile natively through CubeCL with zero `node_fallback` or `inner_graph_fallback` events and match eager PyTorch and Inductor+Triton
-
-#### Scenario: Multi-dimensional argmax and argmin preserve logical row-major indices
-
-- **WHEN** `x.argmax()` and `x.argmin()` run on multi-dimensional contiguous and non-contiguous/transposed CUDA tensors (including ties and `NaN`s)
-- **THEN** returned `int64` indices match eager CUDA's flattened row-major logical coordinates bit for bit rather than physical memory offsets
+- **THEN** the multi-dimensional reduction nodes compile natively through CubeCL with zero multi-dim-reduction `node_fallback` or `inner_graph_fallback` events and satisfy each reduction type's numerical contract against eager PyTorch and Inductor+Triton
 
 #### Scenario: Split and non-contiguous multi-dimensional reductions across types
 

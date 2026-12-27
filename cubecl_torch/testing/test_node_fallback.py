@@ -15,8 +15,10 @@ def cache_dir(tmp_path_factory):
     return tmp_path_factory.mktemp("node-fallback-cache")
 
 
-def test_pass1_multidim_reduction_keeps_surrounding_ops_on_cubecl(cache_dir):
-    """4z8.7: Conv2d/NCHW bias-grad multi-dim sum routes to node_fallback; surrounding fwd/bwd stays on CubeCL."""
+def test_multidim_reduction_compiles_natively_with_zero_fallbacks_in_graceful_mode(
+    cache_dir,
+):
+    """4z8.7: Conv2d/NCHW bias-grad multi-dim sum now compiles natively on CubeCL with zero fallbacks."""
     result = run_python(
         """
 import functools
@@ -32,7 +34,7 @@ conv = torch.nn.Conv2d(8, 8, 3, padding=1, bias=True, device="cuda")
 
 def model(x):
     # Forward: conv + relu + mul + single-dim sum (all CubeCL/extern);
-    # Backward: bias grad reduces [0, 2, 3] (4z8.7 -> Pass 1 node_fallback) while relu/mul bwd stay CubeCL!
+    # Backward: bias grad reduces [0, 2, 3] natively on CubeCL (4z8.7 implemented) with 0 fallbacks.
     h = conv(x).relu() * 2.0 + 0.5
     s_1d = h.sum(dim=-1, keepdim=True)
     return h + s_1d * 0.01
@@ -80,8 +82,7 @@ print(json.dumps({
         cache_dir,
     )
     assert result["compiled_count"] > 0
-    assert result["node_fb_count"] >= 1
-    assert any("4z8.7" in r for r in result["node_fb_reasons"])
+    assert result["node_fb_count"] == 0, result["node_fb_reasons"]
     assert result["inner_fb_count"] == 0
     assert result["region_fb_count"] == 0
     assert result["out_match"] is True
@@ -892,17 +893,20 @@ def _run_differential_case(fn, run_steps, *, dynamic=True):
         "eager_match_a": eager_match_a,
     }
 
-# Case 1: Backed dynamic 2D fwd+bwd (Max() dynamic slice + CubeCL pointwise/sum).
+# Case 1: Backed dynamic 2D fwd+bwd (Max() dynamic slice + CubeCL pointwise/sum +
+# Pass 2 gather-in-reduction 4z8.25).
 # Path A reaches the final forced-fallback set via real Pass 2 recovery + ShapeEnv rollback;
 # Path B compiles directly with that final forced set (0 retries / 0 rollbacks).
 torch.manual_seed(0)
 w_base = torch.randn(1, 1, device="cuda")
+tbl_c1 = torch.randn(16, 8, device="cuda")
 
-def fn_backed_2d(x, w):
+def fn_backed_2d(x, w, idx):
     clean = (torch.cos(x) * w + 0.5).sum(dim=-1)
     s = x[1:, 1:]
     a = (s * 2.0 + 0.5).sum(dim=-1)
-    return clean, a
+    g = tbl_c1[idx].sum(dim=-1)
+    return clean, a, g
 
 def run_backed_2d(call_fn):
     out = []
@@ -910,11 +914,13 @@ def run_backed_2d(call_fn):
         torch.manual_seed(sum(shape) + 17)
         x = torch.randn(shape, device="cuda", requires_grad=True)
         w = w_base.detach().clone().requires_grad_(True)
-        y1, y2 = call_fn(x, w)
-        (y1.sum() + y2.sum()).backward()
+        idx = torch.randint(0, 16, (shape[0],), device="cuda")
+        y1, y2, y3 = call_fn(x, w, idx)
+        (y1.sum() + y2.sum() + y3.sum()).backward()
         out.append((
             y1.detach().clone(),
             y2.detach().clone(),
+            y3.detach().clone(),
             x.grad.detach().clone(),
             w.grad.detach().clone(),
         ))
@@ -922,28 +928,33 @@ def run_backed_2d(call_fn):
 
 case1 = _run_differential_case(fn_backed_2d, run_backed_2d, dynamic=True)
 
-# Case 2: Dynamic 4D GroupNorm + Max() slice fwd+bwd (reproduces ShapeEnv._inner_evaluate_expr
-# stale @lru_cache guard-drop hazard if plain @lru_cache methods are not cleared on rollback).
+# Case 2: Dynamic 4D GroupNorm + Max() slice fwd+bwd + Pass 2 gather-in-reduction
+# (reproduces ShapeEnv._inner_evaluate_expr stale @lru_cache guard-drop hazard
+# if plain @lru_cache methods are not cleared on rollback).
 torch.manual_seed(0)
 gn = torch.nn.GroupNorm(4, 16, device="cuda")
+tbl_c2 = torch.randn(16, 8, device="cuda")
 
-def fn_gn_4d(x):
+def fn_gn_4d(x, idx):
     clean = gn(x).relu() * 1.5
     s = x[:, :, 1:, 1:]
     a = (s * 2.0 + 0.5).sum(dim=-1)
-    return clean.sum(dim=-1), a
+    g = tbl_c2[idx].sum(dim=-1)
+    return clean.sum(dim=-1), a, g
 
 def run_gn_4d(call_fn):
     out = []
     for shape in ((2, 16, 7, 9), (3, 16, 11, 13), (4, 16, 10, 14), (2, 16, 8, 8)):
         torch.manual_seed(sum(shape))
         x = torch.randn(shape, device="cuda", requires_grad=True)
+        idx = torch.randint(0, 16, (shape[0],), device="cuda")
         gn.zero_grad()
-        y1, y2 = call_fn(x)
-        (y1.sum() + y2.sum()).backward()
+        y1, y2, y3 = call_fn(x, idx)
+        (y1.sum() + y2.sum() + y3.sum()).backward()
         out.append((
             y1.detach().clone(),
             y2.detach().clone(),
+            y3.detach().clone(),
             x.grad.detach().clone(),
             gn.weight.grad.detach().clone(),
             gn.bias.grad.detach().clone(),

@@ -96,6 +96,39 @@ def _install(precision_casts):
                 "V.choices.reduction_split_factor, device, inner_reduction=False",
                 "V.choices.reduction_split_factor_with_extents, device, inner_reduction=False, reduction_numel=reduction_numel, numel=numel",
             ),
+            (
+                """        reduce_ranges, reduce_reindex, _ = simplify_and_reorder(
+            reduce_vars, support_vars, reduce_size, should_merge_loops
+        )
+""",
+                """        if (
+            self.get_reduction_type()
+            in (
+                'argmax',
+                'argmin',
+                'argmax_value',
+                'argmin_value',
+                'argmax_with_value',
+                'argmin_with_value',
+            )
+            and len(reduce_size) > 1
+        ):
+            order = list(range(len(reduce_size)))
+            reduce_ranges = [reduce_size[i] for i in order]
+            reduce_reindex = inverse_reorder(order)
+            if should_merge_loops:
+                reduce_ranges, reindex2, _prune = V.graph.sizevars._simplify_loops(
+                    reduce_vars,
+                    reduce_ranges,
+                    index_prevent_reordering(index_formulas, reduce_vars, reduce_ranges),
+                )
+                reduce_reindex = fuse_reindexing(reduce_reindex, reindex2)
+        else:
+            reduce_ranges, reduce_reindex, _ = simplify_and_reorder(
+                reduce_vars, support_vars, reduce_size, should_merge_loops
+            )
+""",
+            ),
         ],
         "scheduler.py": [
             (

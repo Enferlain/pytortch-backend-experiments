@@ -989,8 +989,8 @@ def body_reasons(n, path):
     ranges, reductions = n.get_ranges()
     if len(ranges) > MAX_RANK:
         yield f"pointwise rank 0..{MAX_RANK} required"
-    if len(reductions) > 1:
-        yield "one logical reduction dimension required"
+    if len(reductions) > MAX_RANK:
+        yield f"reduction rank 0..{MAX_RANK} required"
     body = n._body
     reads = {
         d.name
@@ -1032,6 +1032,7 @@ def body_reasons(n, path):
         *ranges,
         *reductions,
         sympy.prod(ranges),
+        sympy.prod(reductions),
     ]:
         try:
             encode(

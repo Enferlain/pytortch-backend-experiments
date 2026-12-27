@@ -126,8 +126,7 @@ except (RuntimeError, ValueError) as exc:
     invalid_raised = type(exc).__name__
 
 # 3. Dynamic GroupNorm forward + backward with dynamic N, H, W (1x320x64x64 & SDXL):
-#    forward compiles 100% natively on CubeCL (0 fallbacks); backward's 2D spatial sum
-#    is 4z8.7 (node_fallback), with ZERO 4z8.18/4z8.22 rejections and ZERO inner_graph_fallback.
+#    both forward and backward compile 100% natively on CubeCL with zero fallbacks.
 torch._dynamo.reset()
 from cubecl_torch.inductor.fallback import FallbackRecorder
 gn = torch.nn.GroupNorm(32, 320, device="cuda")
@@ -188,7 +187,7 @@ print(json.dumps({
     )
     assert result["train_matches"] == [True, True]
     assert all(
-        cat not in ("inner_graph_fallback", "region_fallback")
+        cat not in ("node_fallback", "inner_graph_fallback", "region_fallback")
         for cat, _, _ in result["gn_events"]
     )
     assert all(

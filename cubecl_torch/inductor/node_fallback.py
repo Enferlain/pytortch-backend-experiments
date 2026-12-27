@@ -99,33 +99,6 @@ _UNSUPPORTED_RNG_BASE_NAMES = frozenset(
     )
 )
 
-# Reduction ops checked for multi-dim reductions with >=2 non-unit dims (4z8.7).
-_MULTIDIM_REDUCTION_OP_NAMES = frozenset(
-    (
-        "aten::sum",
-        "aten::sum.dim_IntList",
-        "aten::mean",
-        "aten::mean.dim",
-        "aten::prod",
-        "aten::max",
-        "aten::min",
-        "aten::amax",
-        "aten::amin",
-        "aten::any",
-        "aten::any.dims",
-        "aten::all",
-        "aten::all.dims",
-        "aten::var.dim",
-        "aten::var.correction",
-        "aten::var_mean.dim",
-        "aten::var_mean.correction",
-        "aten::std.dim",
-        "aten::std.correction",
-        "aten::std_mean.dim",
-        "aten::std_mean.correction",
-    )
-)
-
 # Ops checked for unsupported atomic/scatter store modes (4x9.12).
 _ATOMIC_SCATTER_OP_NAMES = frozenset(
     (
@@ -568,54 +541,6 @@ def restore_shape_env(shape_env: Any, snap: dict[str, Any] | None) -> None:
                 cache_clear()
 
 
-def _is_static_one(dim_size: Any) -> bool:
-    if isinstance(dim_size, int):
-        return dim_size == 1
-    if isinstance(dim_size, torch.SymInt):
-        expr = getattr(getattr(dim_size, "node", None), "expr", None)
-        return expr == 1
-    return False
-
-
-def _is_multidim_reduction(input_val: Any, raw_dims: Any) -> bool:
-    """Return True iff reducing ``raw_dims`` of ``input_val`` spans non-adjacent dims (4z8.7).
-
-    Non-adjacent multi-dim reductions (such as Conv2d/GroupNorm bias gradients
-    reducing ``[0, 2, 3]`` of NCHW or ``[0, 2]`` of NCL where an unreduced
-    channel dim sits strictly between reduced dims) cannot be collapsed into a
-    single logical reduction range and always fail CubeCL's ``one logical
-    reduction dimension required`` check. Full-tensor and adjacent multi-dim
-    reductions (which Inductor may flatten or split into 1D, as in ``moss_image``
-    and ``optimizer``) are left to CubeCL in Pass 1; any unflattened case is
-    caught cleanly by Pass 2 with zero false fallbacks on supported graphs.
-    """
-    if not isinstance(input_val, torch.Tensor) or input_val.device.type != "cuda":
-        return False
-    ndim = input_val.ndim
-    if ndim < 2:
-        return False
-    if raw_dims is None:
-        return False
-    if isinstance(raw_dims, int):
-        dims = [raw_dims % ndim]
-    elif isinstance(raw_dims, (list, tuple)):
-        if len(raw_dims) == 0:
-            return False
-        if all(isinstance(d, int) for d in raw_dims):
-            dims = sorted({d % ndim for d in raw_dims})
-        else:
-            return False
-    else:
-        return False
-    active_all = [d for d in range(ndim) if not _is_static_one(input_val.shape[d])]
-    active_reduced = [d for d in dims if not _is_static_one(input_val.shape[d])]
-    if len(active_reduced) < 2:
-        return False
-    reduced_set = set(active_reduced)
-    lo, hi = active_reduced[0], active_reduced[-1]
-    return any(lo < u < hi for u in active_all if u not in reduced_set)
-
-
 def _node_input_tensor(node: torch.fx.Node, arg_index: int = 0) -> torch.Tensor | None:
     if len(node.args) <= arg_index:
         return None
@@ -661,11 +586,6 @@ def classify_pass1_node(
             reason = (
                 f"4x9.5: unsupported RNG dtype {out_tensors[0].dtype} ({full_name})"
             )
-    elif full_name in _MULTIDIM_REDUCTION_OP_NAMES:
-        inp = _node_input_tensor(node, 0)
-        dims = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim")
-        if _is_multidim_reduction(inp, dims):
-            reason = f"4z8.7: multi-dimensional reduction ({full_name})"
     elif full_name in _ATOMIC_SCATTER_OP_NAMES:
         inp = _node_input_tensor(node, 0)
         inp_dtype = inp.dtype if inp is not None else None
