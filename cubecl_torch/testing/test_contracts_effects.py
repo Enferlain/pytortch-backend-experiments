@@ -283,9 +283,11 @@ print(json.dumps(rejected))
     result = run(code, cache_dir)
     # Welford (var) is admitted since OpenSpec welford-reductions, int32
     # indexing since narrow-integer-storage, float64 since float64-storage,
-    # prod since reduction-combiners-coverage, and multi-dim reductions
-    # (reduction_rank) since multi-dim-reductions (4z8.7); they stay here as
-    # acceptance counterparts of capabilities still rejected.
+    # prod since reduction-combiners-coverage, multi-dim reductions
+    # (reduction_rank) since multi-dim-reductions (4z8.7), and randn since
+    # rng-coverage (4x9.5); they stay here as acceptance counterparts of
+    # capabilities still rejected.
+    assert result.pop("randn_generated") == "accepted", result
     assert result.pop("welford") == "accepted", result
     assert result.pop("index_int32") == "accepted", result
     assert result.pop("float64") == "accepted", result

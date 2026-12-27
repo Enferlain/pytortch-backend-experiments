@@ -646,14 +646,12 @@ def test_fused_regions_match_tritons_kernel_structure(cache_dir):
     assert outputs["var_mean_split"] == [3, 2]
     assert outputs["layer_norm"] == [3]
     assert outputs["group_norm"] == [3, 3, 1]
-    # The random-number node keeps its own kernel, with one output.
+    # Same-domain unmasked pointwise RNG fusion (4x9.5) now fuses dropout's
+    # random draw with its masked scale+mask outputs into a single 2-output
+    # kernel, matching Triton's kernel structure.
     dropout = result["dropout"]
-    assert any(dropout["rand"]), dropout
-    assert all(
-        n == 1
-        for n, rand in zip(dropout["outputs"], dropout["rand"], strict=True)
-        if rand
-    )
+    assert dropout["rand"] == [True], dropout
+    assert dropout["outputs"] == [2], dropout
     assert result["var_mean_split"]["reductions"] == [["welford_combine"]] * 2
     assert result["layer_norm"]["reductions"] == [["welford_reduce"]]
 

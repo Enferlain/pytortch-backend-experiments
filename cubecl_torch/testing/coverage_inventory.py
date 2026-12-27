@@ -82,7 +82,11 @@ FAMILIES = {
         "Random number generation",
         ("int",),
         ("4x9.5",),
-        "rand and load_seed exist; randn and randint64 do not.",
+        (
+            "32-bit UMulHiOp Philox4x32-10 load_seed, rand, randn, and randint64 "
+            "with width-invariant zero-tuning 16B vectorization; rand_eager is n/a "
+            "(explicit align_random_eager policy refusal)."
+        ),
     ),
     "reduce": (
         "Reduction framework",
@@ -239,11 +243,43 @@ OPS = {
     "rand": (
         "rng",
         "implemented",
-        "philox4x32-10 top-24-bit float32; extent below 2^31; not in reductions or masked regions",
+        (
+            "quad-indexed 32-bit UMulHiOp philox4x32-10 top-24-bit float32 in [0, 1) "
+            "(legacy philox4x32_10_top24 retained for schema-4 descriptors), "
+            "width-invariant zero-tuning 16B vectorization; extent below 2^31; "
+            "not in reductions or masked regions (4x9.5)"
+        ),
     ),
-    "rand_eager": ("rng", "missing", ""),
-    "randn": ("rng", "missing", ""),
-    "randint64": ("rng", "missing", ""),
+    "rand_eager": (
+        "rng",
+        "n/a",
+        (
+            "out of scope: config.align_random_eager is explicitly refused as "
+            "UnsupportedPolicyContract (graceful-fallback spec), and pinned PyTorch "
+            "2.14.1's align_random_eager lowering fails to match eager torch.rand "
+            "and miscompiles torch.randn into ops.rand_eager (4x9.5)"
+        ),
+    ),
+    "randn": (
+        "rng",
+        "implemented",
+        (
+            "quad-indexed 32-bit UMulHiOp philox4x32-10 open-interval (0, 1] "
+            "Box-Muller float32 N(0, 1) (finite for all 2^32 words), "
+            "width-invariant zero-tuning 16B vectorization; extent below 2^31; "
+            "not in reductions or masked regions (4x9.5)"
+        ),
+    ),
+    "randint64": (
+        "rng",
+        "implemented",
+        (
+            "pair-indexed 32-bit UMulHiOp philox4x32-10 64-bit UB-free unsigned "
+            "range/mod/add int64 in [low, high) with zero-range trap guard, "
+            "width-invariant zero-tuning 16B vectorization; extent below 2^31; "
+            "not in reductions or masked regions (4x9.5)"
+        ),
+    ),
     # conversions to integer
     "trunc_to_int": (
         "extrema",

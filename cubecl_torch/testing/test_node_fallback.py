@@ -294,16 +294,16 @@ print(json.dumps({
 
     assert result["rng_shape_ok"] is True
     assert result["rng_compiled"] > 0
-    assert "node_fallback" in result["rng_cats"]
+    # 4x9.5: randn_like and bf16 rand_like now compile natively on CubeCL (0 fallbacks).
+    assert "node_fallback" not in result["rng_cats"], result["rng_node_reasons"]
     assert "inner_graph_fallback" not in result["rng_cats"]
     assert "region_fallback" not in result["rng_cats"]
-    assert any("4x9.5" in r for r in result["rng_node_reasons"])
 
     assert result["rand_f32_compiled"] > 0
     assert result["rand_f32_fb"] == []
     assert result["rand_bf16_shape_ok"] is True
     assert result["rand_bf16_compiled"] > 0
-    assert "node_fallback" in result["rand_bf16_cats"]
+    assert "node_fallback" not in result["rand_bf16_cats"]
     assert "inner_graph_fallback" not in result["rand_bf16_cats"]
     assert "region_fallback" not in result["rand_bf16_cats"]
 

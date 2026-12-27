@@ -187,7 +187,7 @@ impl SemanticStageDag {
             let name = op["op"].as_str().unwrap_or("");
             if matches!(
                 name,
-                "masked" | "indirect" | "atomic_add" | "rand" | "randn" | "load_seed"
+                "masked" | "indirect" | "atomic_add" | "rand" | "randn" | "randint64" | "load_seed"
             ) {
                 return Err(format!("composed reduce: {name} is not covered").into());
             }

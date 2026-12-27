@@ -737,7 +737,7 @@ class Path:
 
 
 PATHS = {
-    "rng": Path(extra_ops=("rand", "load_seed")),
+    "rng": Path(extra_ops=("rand", "randn", "randint64", "load_seed")),
     "indirect": Path(indirect=True, atomic=True),
     "reduction": Path(storage=REDUCTION_STORAGE, allow_fp8=False),
     "pointwise": Path(),
@@ -1124,13 +1124,23 @@ def body_reasons(n, path):
                 if V.graph.get_dtype(operation.args[1]) != torch.int64:
                     raise UnsupportedCubeCL("unsupported RNG seed storage")
                 types[operation] = torch.int64
-            elif target == "rand":
+            elif target in ("rand", "randn"):
                 if (
                     types.get(operation.args[1]) != torch.int64
                     or types.get(operation.args[2]) != torch.int32
                 ):
                     raise UnsupportedCubeCL("unsupported RNG operands")
                 types[operation] = torch.float32
+            elif target == "randint64":
+                if (
+                    len(operation.args) < 5
+                    or types.get(operation.args[1]) != torch.int64
+                    or types.get(operation.args[2]) != torch.int32
+                    or types.get(operation.args[3]) != torch.int64
+                    or types.get(operation.args[4]) != torch.int64
+                ):
+                    raise UnsupportedCubeCL("unsupported RNG operands")
+                types[operation] = torch.int64
             elif target == "load":
                 types[operation] = V.graph.get_dtype(operation.args[1])
             elif target in CONVERSIONS:
@@ -1352,22 +1362,41 @@ def _node_uses_fp8(node):
 
 def fusion_allowed(a, b):
     nodes = [*a.get_nodes(), *b.get_nodes()]
-    # Keep RNG generation separate until effect-aware duplicate replay is proved.
-    if any(
-        isinstance(n, SchedulerNode)
-        and (n._body.indirect_vars or call_methods(n) & {"rand", "load_seed"})
-        for n in nodes
-    ):
+    # Indirect/atomic nodes never fuse until separate effect-safe proof exists.
+    if any(isinstance(n, SchedulerNode) and n._body.indirect_vars for n in nodes):
         TRACE.append(
             {
                 "event": "capability",
                 "boundary": "fusion",
                 "decision": "reject",
                 "nodes": [a.get_name(), b.get_name()],
-                "reason": "RNG/indirect fusion requires separate effect-safe proof",
+                "reason": "indirect fusion requires separate effect-safe proof",
             }
         )
         return False
+    # Pure pointwise RNG nodes may fuse with same-domain pure pointwise nodes
+    # (eliminating materialized f32 RNG intermediates for casts, normal, dropout)
+    # while keeping reductions, masked subblocks, and cross-domain fusions refused.
+    if any(isinstance(n, SchedulerNode) and (call_methods(n) & RNG_OPS) for n in nodes):
+        if (
+            any(
+                not isinstance(n, SchedulerNode)
+                or n.is_reduction()
+                or n._body.subblocks
+                for n in nodes
+            )
+            or len({n.group for n in nodes}) != 1
+        ):
+            TRACE.append(
+                {
+                    "event": "capability",
+                    "boundary": "fusion",
+                    "decision": "reject",
+                    "nodes": [a.get_name(), b.get_name()],
+                    "reason": "RNG fusion requires same-domain unmasked pointwise nodes",
+                }
+            )
+            return False
     reason = next((r for n in nodes if (r := node_reason(n))), None)
     if reason is None and any(n.is_reduction() for n in nodes):
         # The fused kernel is a reduction kernel: its buffer limits hold for every node.
@@ -1401,9 +1430,9 @@ def fusion_allowed(a, b):
                 not u.is_weak and u.node.get_name() not in members for u in buffer.users
             ):
                 outputs.add(buffer.get_name())
-    # Several external outputs share one kernel (multi-output-kernels). RNG
-    # and indirect nodes (the only atomic stores) never fuse, above, so
-    # effect kernels keep one output.
+    # Several external outputs share one kernel (multi-output-kernels). Indirect
+    # nodes (the only atomic stores) never fuse above; same-domain unmasked
+    # pointwise RNG nodes may fuse with pointwise consumers.
     if reason is None and not outputs:
         reason = "at least one external output required"
     if reason is None and not reads - writes:

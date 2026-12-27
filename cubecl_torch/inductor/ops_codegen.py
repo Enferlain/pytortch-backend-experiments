@@ -499,7 +499,40 @@ class CubeCLOps(DefaultHandler):
             counter,
             dtype=torch.float32,
             semantic=torch.float32,
-            algorithm="philox4x32_10_top24",
+            algorithm="philox4x32_10_4x_top24",
+        )
+
+    @staticmethod
+    def randn(seed, counter):
+        if seed.dtype != torch.int64 or counter.dtype != torch.int32:
+            raise UnsupportedCubeCL("unsupported RNG dtype/algorithm contract")
+        return V.kernel.emit(
+            "randn",
+            seed,
+            counter,
+            dtype=torch.float32,
+            semantic=torch.float32,
+            algorithm="philox4x32_10_4x_box_muller",
+        )
+
+    @staticmethod
+    def randint64(seed, counter, low, high):
+        if (
+            seed.dtype != torch.int64
+            or counter.dtype != torch.int32
+            or low.dtype != torch.int64
+            or high.dtype != torch.int64
+        ):
+            raise UnsupportedCubeCL("unsupported RNG dtype/algorithm contract")
+        return V.kernel.emit(
+            "randint64",
+            seed,
+            counter,
+            low,
+            high,
+            dtype=torch.int64,
+            semantic=torch.int64,
+            algorithm="philox4x32_10_2x_mod_u64",
         )
 
     @staticmethod

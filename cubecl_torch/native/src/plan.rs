@@ -280,19 +280,25 @@ pub fn build(d: &Value) -> Result<cubecl_runtime::kernel::KernelDefinition, Erro
     }
     let ops = sem["ops"].as_array().unwrap();
     if width > 1 {
-        if sem["effects"]["rng"] != Value::Null || sem["effects"]["mutation"] != false {
+        if sem["effects"]["mutation"] != false
+            || (!sem["effects"]["rng"].is_null()
+                && sem["effects"]["rng"] != "explicit_seed_counter")
+        {
             return Err("effectful vectors unsupported".into());
         }
         for op in ops {
             if matches!(
                 op["op"].as_str(),
-                Some("masked" | "indirect" | "atomic_add" | "rand" | "load_seed")
+                Some("masked" | "indirect" | "atomic_add")
             ) {
                 return Err("vector lazy/effect region unsupported".into());
             }
             if matches!(op["op"].as_str(), Some("load" | "store")) {
                 let scalar_broadcast = op["op"] == "load" && op["index"]["op"] == "constant";
-                if !scalar_broadcast && op["index"]["op"] != "linear" {
+                if scalar_broadcast {
+                    continue;
+                }
+                if op["index"]["op"] != "linear" {
                     return Err("vector addressing requires proven direct linear access".into());
                 }
                 // 16-byte transactions at most over catalog widths (2, 4, 8):
@@ -634,5 +640,190 @@ mod tests {
             ]
         });
         build(&masked_atomic).unwrap();
+    }
+
+    #[test]
+    fn rng_ops_validate_vectorize_and_compile_to_32bit_umulhi_cuda() {
+        use cubecl_cpp::{
+            shared::{CompilationOptions, CppCompiler},
+            target::Cuda,
+        };
+        use cubecl_runtime::compiler::Compiler;
+
+        let make_plan = |width: u64| {
+            let strategy = if width == 1 {
+                "scalar_pointwise_baseline"
+            } else {
+                "vector_pointwise"
+            };
+            json!({
+                "version": 2, "strategy": strategy, "workgroup": [256, 1, 1],
+                "vector_width": width, "elements_per_unit": 1,
+                "outputs_per_workgroup": 1, "plane_width": 0
+            })
+        };
+
+        let make_rand_like = |op: &str, algo: &str, out_ty: &str, width: u64| {
+            let mut ops = vec![
+                json!({"op": "load", "id": "seed", "args": [], "buffer": 0, "dtype": "int64",
+                       "semantic_dtype": "int64", "index": {"op": "constant", "value": 0}}),
+                json!({"op": "index", "id": "idx", "args": [], "dtype": "int64",
+                       "semantic_dtype": "int64", "index": {"op": "linear"}}),
+                json!({"op": "cast", "id": "ctr", "args": ["idx"], "dtype": "int32",
+                       "semantic_dtype": "int32"}),
+                json!({"op": op, "id": "r", "args": ["seed", "ctr"], "dtype": "float32",
+                       "semantic_dtype": "float32", "algorithm": algo}),
+            ];
+            let store_arg = if out_ty == "float32" {
+                "r"
+            } else {
+                ops.push(
+                    json!({"op": "cast", "id": "rc", "args": ["r"], "dtype": out_ty,
+                                "semantic_dtype": out_ty}),
+                );
+                "rc"
+            };
+            ops.push(
+                json!({"op": "store", "args": [store_arg], "buffer": 1, "dtype": out_ty,
+                            "semantic_dtype": out_ty, "index": {"op": "linear"}}),
+            );
+            json!({
+                "schema": 5, "semantic_schema": 4, "index_dtype": "int64",
+                "entrypoint": format!("cubecl5_rng_{op}_{out_ty}_w{width}"),
+                "physical_plan": make_plan(width),
+                "effects": {"rng": "explicit_seed_counter", "mutation": false},
+                "buffers": [
+                    {"access": "read", "dtype": "int64", "offset": {"op": "constant", "value": 0},
+                     "size": [{"op": "constant", "value": 1}], "stride": [{"op": "constant", "value": 1}]},
+                    {"access": "write", "dtype": out_ty, "offset": {"op": "constant", "value": 0},
+                     "size": [{"op": "scalar", "slot": 0}], "stride": [{"op": "constant", "value": 1}]}
+                ],
+                "numel": {"op": "scalar", "slot": 0},
+                "scalars": [{"dtype": "int64", "id": 0, "positive": true}],
+                "ops": ops
+            })
+        };
+
+        let make_randint = |width: u64| {
+            json!({
+                "schema": 5, "semantic_schema": 4, "index_dtype": "int64",
+                "entrypoint": format!("cubecl5_rng_randint64_w{width}"),
+                "physical_plan": make_plan(width),
+                "effects": {"rng": "explicit_seed_counter", "mutation": false},
+                "buffers": [
+                    {"access": "read", "dtype": "int64", "offset": {"op": "constant", "value": 0},
+                     "size": [{"op": "constant", "value": 1}], "stride": [{"op": "constant", "value": 1}]},
+                    {"access": "write", "dtype": "int64", "offset": {"op": "constant", "value": 0},
+                     "size": [{"op": "scalar", "slot": 0}], "stride": [{"op": "constant", "value": 1}]}
+                ],
+                "numel": {"op": "scalar", "slot": 0},
+                "scalars": [{"dtype": "int64", "id": 0, "positive": true}],
+                "ops": [
+                    {"op": "load", "id": "seed", "args": [], "buffer": 0, "dtype": "int64",
+                     "semantic_dtype": "int64", "index": {"op": "constant", "value": 0}},
+                    {"op": "index", "id": "idx", "args": [], "dtype": "int64",
+                     "semantic_dtype": "int64", "index": {"op": "linear"}},
+                    {"op": "cast", "id": "ctr", "args": ["idx"], "dtype": "int32",
+                     "semantic_dtype": "int32"},
+                    {"op": "constant", "id": "lo", "args": [], "dtype": "int64",
+                     "semantic_dtype": "int64", "value": -100},
+                    {"op": "constant", "id": "hi", "args": [], "dtype": "int64",
+                     "semantic_dtype": "int64", "value": 100},
+                    {"op": "randint64", "id": "r", "args": ["seed", "ctr", "lo", "hi"],
+                     "dtype": "int64", "semantic_dtype": "int64",
+                     "algorithm": "philox4x32_10_2x_mod_u64"},
+                    {"op": "store", "args": ["r"], "buffer": 1, "dtype": "int64",
+                     "semantic_dtype": "int64", "index": {"op": "linear"}}
+                ]
+            })
+        };
+
+        let mut compiler = CppCompiler::<Cuda>::default();
+        let opts = CompilationOptions::default();
+
+        // Legacy philox4x32_10_top24 stays valid.
+        build(&make_rand_like("rand", "philox4x32_10_top24", "float32", 1)).unwrap();
+
+        // Quad-indexed rand & randn compile cleanly across widths 1, 2, 4 (f32), 8 (bf16), 2 (f64).
+        for (op, algo) in [
+            ("rand", "philox4x32_10_4x_top24"),
+            ("randn", "philox4x32_10_4x_box_muller"),
+        ] {
+            for (ty, ok_widths, bad_widths) in [
+                ("float32", &[1u64, 2, 4][..], &[8u64][..]),
+                ("bfloat16", &[1u64, 2, 4, 8][..], &[][..]),
+                ("float64", &[1u64, 2][..], &[4u64, 8][..]),
+            ] {
+                for &w in ok_widths {
+                    let def = build(&make_rand_like(op, algo, ty, w))
+                        .unwrap_or_else(|e| panic!("{op} {ty} w={w}: {e}"));
+                    if ty == "float32" && w == 4 {
+                        let compiled = compiler.compile(def, &opts).unwrap();
+                        let src = compiled.source;
+                        let umulhi_count = src.matches("__umulhi").count();
+                        // Full-vector branch emits 1 Philox (20 __umulhi) + 4-lane scalar tail (80) = 100.
+                        // Unamortized width=4 would emit (4 + 4) * 20 = 160.
+                        assert!(
+                            (20..=110).contains(&umulhi_count),
+                            "{op} w=4 expected amortized __umulhi count, got {umulhi_count}"
+                        );
+                        if op == "randn" {
+                            assert!(src.contains("log(") && src.contains("sqrt("));
+                            assert!(src.contains("cos(") && src.contains("sin("));
+                        }
+                    } else if (ty == "bfloat16" && w == 8) || (ty == "float64" && w == 2) {
+                        let compiled = compiler.compile(def, &opts).unwrap();
+                        let src = compiled.source;
+                        assert!(src.contains("__umulhi"));
+                    }
+                }
+                for &w in bad_widths {
+                    assert!(
+                        build(&make_rand_like(op, algo, ty, w)).is_err(),
+                        "{op} {ty} w={w} must exceed 16B"
+                    );
+                }
+            }
+        }
+
+        // Negative aligned offset (k = -4 for w=8 rand) compiles cleanly with wrapped u32 chunking.
+        let mut neg_off = make_rand_like("rand", "philox4x32_10_4x_top24", "bfloat16", 8);
+        neg_off["ops"][1]["index"] =
+            json!({"op": "add", "args": [{"op": "linear"}, {"op": "constant", "value": -4}]});
+        let neg_def = build(&neg_off).unwrap();
+        let neg_src = compiler.compile(neg_def, &opts).unwrap().source;
+        assert!(neg_src.contains("__umulhi"));
+
+        // Pair-indexed randint64 builds for w=1,2 and rejects w=4 (int64x4 = 32B > 16B).
+        build(&make_randint(1)).unwrap();
+        let def_ri2 = build(&make_randint(2)).unwrap();
+        let compiled_ri2 = compiler.compile(def_ri2, &opts).unwrap();
+        let src_ri2 = compiled_ri2.source;
+        let ri_umulhi = src_ri2.matches("__umulhi").count();
+        // Full-vector branch emits 1 Philox (20 __umulhi) + 2-lane scalar tail (40) = 60.
+        assert!(
+            (20..=70).contains(&ri_umulhi),
+            "randint64 w=2 expected amortized __umulhi count, got {ri_umulhi}"
+        );
+        assert!(src_ri2.contains('%'), "randint64 must emit unsigned modulo");
+        assert!(build(&make_randint(4)).is_err());
+
+        // Malformed RNG contracts are rejected.
+        assert!(
+            build(&make_rand_like(
+                "randn",
+                "philox4x32_10_top24",
+                "float32",
+                1
+            ))
+            .is_err()
+        );
+        assert!(build(&make_rand_like("rand", "bogus_algo", "float32", 1)).is_err());
+        let mut bad_eff = make_randint(1);
+        bad_eff["effects"] = json!({"rng": null, "mutation": false});
+        assert!(build(&bad_eff).is_err());
+        let mut bad_mut = make_randint(2);
+        bad_mut["effects"] = json!({"rng": "explicit_seed_counter", "mutation": true});
+        assert!(build(&bad_mut).is_err());
     }
 }

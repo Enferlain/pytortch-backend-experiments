@@ -136,7 +136,7 @@ def fused_operand(semantic, layouts):
         return refused(
             f"fused reduce: xor_sum requires integer/bool accumulator, got {acc}"
         )
-    if any(op["op"] in ("rand", "load_seed") for op in ops):
+    if any(op["op"] in ("rand", "randn", "randint64", "load_seed") for op in ops):
         # The emitter replays them from the recorded indices, but no test has
         # yet shown a random stream identical under CubeK's mapping.
         return refused("fused reduce: random numbers are not covered yet")
@@ -222,7 +222,15 @@ def composed_operand(semantic, layouts, scalars=()):
     ops = semantic.get("ops") or ()
     for op in ops:
         name = op.get("op")
-        if name in ("masked", "indirect", "atomic_add", "rand", "randn", "load_seed"):
+        if name in (
+            "masked",
+            "indirect",
+            "atomic_add",
+            "rand",
+            "randn",
+            "randint64",
+            "load_seed",
+        ):
             return refused(f"composed reduce: {name} is not covered")
     reductions = [op for op in ops if op.get("op") == "reduction"]
     components = [op for op in ops if op.get("op") == "reduction_component"]

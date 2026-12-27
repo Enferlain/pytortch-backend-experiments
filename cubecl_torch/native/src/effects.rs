@@ -2,12 +2,14 @@
 use crate::ir::{constant, elem, fp8_format, validate_constant};
 use crate::{pointwise, semantic};
 use cubecl_core::ir::{
-    ConstantValue, ElemType, Scope, UIntKind,
+    ConstantValue, ElemType, IntKind, Scope, UIntKind,
     dialect::{
-        bitwise::{BitwiseXorOp, ShiftRightOp},
-        cmp::{SMaxOp, SMinOp},
+        bitwise::{BitwiseAndOp, BitwiseOrOp, BitwiseXorOp, ShiftLeftOp, ShiftRightOp},
+        cmp::{IEqualOp, INotEqualOp, SMaxOp, SMinOp},
         general::{CastOp, SelectOp},
-        math::{IAddOp, IMulOp},
+        math::{
+            CosOp, FAddOp, FMulOp, IAddOp, IMulOp, ISubOp, LogOp, SinOp, SqrtOp, UMulHiOp, URemOp,
+        },
     },
     pliron::{attribute::boxed_attr_cast, builtin::ops::ConstantOp, value::Value as IrValue},
 };
@@ -17,73 +19,286 @@ type Error = Box<dyn std::error::Error>;
 fn cast(s: &Scope, v: IrValue, t: ElemType) -> IrValue {
     s.register_with_result(&CastOp::new(s.ctx_mut(), t.to_type(s.ctx()), v))
 }
-fn uconst(s: &Scope, v: u64) -> IrValue {
+fn u32_const(s: &Scope, v: u32) -> IrValue {
+    let attr = ConstantValue::UInt(v as u64).as_attribute(s.ctx(), ElemType::UInt(UIntKind::U32));
+    s.register_with_result(&ConstantOp::new(
+        s.ctx_mut(),
+        boxed_attr_cast(attr).unwrap(),
+    ))
+}
+fn u64_const(s: &Scope, v: u64) -> IrValue {
     let attr = ConstantValue::UInt(v).as_attribute(s.ctx(), ElemType::UInt(UIntKind::U64));
     s.register_with_result(&ConstantOp::new(
         s.ctx_mut(),
         boxed_attr_cast(attr).unwrap(),
     ))
 }
-fn shift(s: &Scope, v: IrValue, bits: u64) -> IrValue {
-    let n = uconst(s, bits);
+fn shift_right_u32(s: &Scope, v: IrValue, bits: u32) -> IrValue {
+    let n = u32_const(s, bits);
+    s.register_with_result(&ShiftRightOp::new(s.ctx_mut(), v, n))
+}
+fn shift_right_u64(s: &Scope, v: IrValue, bits: u64) -> IrValue {
+    let n = u64_const(s, bits);
     s.register_with_result(&ShiftRightOp::new(s.ctx_mut(), v, n))
 }
 fn xor(s: &Scope, a: IrValue, b: IrValue) -> IrValue {
     s.register_with_result(&BitwiseXorOp::new(s.ctx_mut(), a, b))
 }
-fn low(s: &Scope, v: IrValue) -> IrValue {
-    cast(
-        s,
-        cast(s, v, ElemType::UInt(UIntKind::U32)),
-        ElemType::UInt(UIntKind::U64),
-    )
-}
-// Random123 Philox4x32-10: key=seed bits, counter=(logical counter,0,0,0).
-// Explicit modulo-2^32 operations; float conversion uses the top24 bits, [0,1).
-fn philox(s: &Scope, seed: IrValue, counter: IrValue) -> Result<IrValue, Error> {
-    let seed = cast(s, seed, ElemType::UInt(UIntKind::U64));
-    // Inductor random lowering explicitly requests i32. The backend guards
-    // its logical extent; this bit ABI is separate from signed-i64 addresses.
-    // The replay counter is i32. Preserve its 32 bits before widening; a
-    // negative bit pattern must not sign-extend into a second counter word.
-    let counter = cast(
-        s,
-        cast(s, counter, ElemType::UInt(UIntKind::U32)),
-        ElemType::UInt(UIntKind::U64),
-    );
-    let mut c = [low(s, counter), uconst(s, 0), uconst(s, 0), uconst(s, 0)];
-    let mut k = [low(s, seed), shift(s, seed, 32)];
+
+// Random123 Philox4x32-10 in pure 32-bit unsigned arithmetic using UMulHiOp (__umulhi).
+// Key = (low32(seed), high32(seed)), counter = (counter_u32, 0, 0, 0).
+// Returns the 4 uint32 output words [c0, c1, c2, c3].
+pub(crate) fn philox4x32_10(s: &Scope, seed: IrValue, counter_u32: IrValue) -> [IrValue; 4] {
+    let seed_u64 = cast(s, seed, ElemType::UInt(UIntKind::U64));
+    let mut k = [
+        cast(s, seed_u64, ElemType::UInt(UIntKind::U32)),
+        cast(
+            s,
+            shift_right_u64(s, seed_u64, 32),
+            ElemType::UInt(UIntKind::U32),
+        ),
+    ];
+    let zero = u32_const(s, 0);
+    let mut c = [counter_u32, zero, zero, zero];
+    let m0 = u32_const(s, 0xD251_1F53);
+    let m1 = u32_const(s, 0xCD9E_8D57);
+    let w0 = u32_const(s, 0x9E37_79B9);
+    let w1 = u32_const(s, 0xBB67_AE85);
     for round in 0..10 {
-        let m0 = uconst(s, 0xD2511F53);
-        let m1 = uconst(s, 0xCD9E8D57);
-        let p0 = s.register_with_result(&IMulOp::new(s.ctx_mut(), c[0], m0));
-        let p1 = s.register_with_result(&IMulOp::new(s.ctx_mut(), c[2], m1));
+        let hi0 = s.register_with_result(&UMulHiOp::new(s.ctx_mut(), c[0], m0));
+        let lo0 = s.register_with_result(&IMulOp::new(s.ctx_mut(), c[0], m0));
+        let hi1 = s.register_with_result(&UMulHiOp::new(s.ctx_mut(), c[2], m1));
+        let lo1 = s.register_with_result(&IMulOp::new(s.ctx_mut(), c[2], m1));
         c = [
-            xor(s, xor(s, shift(s, p1, 32), c[1]), k[0]),
-            low(s, p1),
-            xor(s, xor(s, shift(s, p0, 32), c[3]), k[1]),
-            low(s, p0),
+            xor(s, xor(s, hi1, c[1]), k[0]),
+            lo1,
+            xor(s, xor(s, hi0, c[3]), k[1]),
+            lo0,
         ];
         if round < 9 {
-            for (j, w) in [0x9E3779B9, 0xBB67AE85].iter().enumerate() {
-                let w = uconst(s, *w);
-                k[j] = low(
-                    s,
-                    s.register_with_result(&IAddOp::new(s.ctx_mut(), k[j], w)),
-                );
-            }
+            k[0] = s.register_with_result(&IAddOp::new(s.ctx_mut(), k[0], w0));
+            k[1] = s.register_with_result(&IAddOp::new(s.ctx_mut(), k[1], w1));
         }
     }
-    let bits = shift(s, c[0], 8);
+    c
+}
+
+fn word_to_top24_f32(s: &Scope, word_u32: IrValue) -> Result<IrValue, Error> {
+    let bits = shift_right_u32(s, word_u32, 8);
     let f = cast(s, bits, elem("float32")?);
     let scale = constant(s, &json!(1.0 / 16777216.0), "float32")?;
-    Ok(
-        s.register_with_result(&cubecl_core::ir::dialect::math::FMulOp::new(
-            s.ctx_mut(),
-            f,
-            scale,
-        )),
-    )
+    Ok(s.register_with_result(&FMulOp::new(s.ctx_mut(), f, scale)))
+}
+
+// Open-interval (0, 1] mapping matching cuRAND curand_normal:
+// u = f32(word_u32) * 2^-32 + 2^-33. Under no_contraction, u(0) = 2^-33 > 0 and
+// u(u32::MAX) = 1.0f, so log(u) <= 0.0f and sqrt(-2 * log(u)) is always finite.
+fn word_to_open01_f32(s: &Scope, word_u32: IrValue) -> Result<IrValue, Error> {
+    let f = cast(s, word_u32, elem("float32")?);
+    let scale = constant(s, &json!(1.0 / 4294967296.0), "float32")?;
+    let half = constant(s, &json!(0.5 / 4294967296.0), "float32")?;
+    let scaled = s.register_with_result(&FMulOp::new(s.ctx_mut(), f, scale));
+    Ok(s.register_with_result(&FAddOp::new(s.ctx_mut(), scaled, half)))
+}
+
+fn box_muller_pair(s: &Scope, w_a: IrValue, w_b: IrValue) -> Result<(IrValue, IrValue), Error> {
+    let u1 = word_to_open01_f32(s, w_a)?;
+    let u2 = word_to_open01_f32(s, w_b)?;
+    let neg_two = constant(s, &json!(-2.0), "float32")?;
+    let two_pi = constant(s, &json!(std::f64::consts::TAU), "float32")?;
+    let log_u1 = s.register_with_result(&LogOp::new(s.ctx_mut(), u1));
+    let neg_two_log = s.register_with_result(&FMulOp::new(s.ctx_mut(), neg_two, log_u1));
+    let r = s.register_with_result(&SqrtOp::new(s.ctx_mut(), neg_two_log));
+    let th = s.register_with_result(&FMulOp::new(s.ctx_mut(), two_pi, u2));
+    let cos_th = s.register_with_result(&CosOp::new(s.ctx_mut(), th));
+    let sin_th = s.register_with_result(&SinOp::new(s.ctx_mut(), th));
+    let n0 = s.register_with_result(&FMulOp::new(s.ctx_mut(), r, cos_th));
+    let n1 = s.register_with_result(&FMulOp::new(s.ctx_mut(), r, sin_th));
+    Ok((n0, n1))
+}
+
+fn randint64_from_words(
+    s: &Scope,
+    w_lo: IrValue,
+    w_hi: IrValue,
+    low: IrValue,
+    high: IrValue,
+) -> IrValue {
+    let lo64 = cast(s, w_lo, ElemType::UInt(UIntKind::U64));
+    let hi64 = cast(s, w_hi, ElemType::UInt(UIntKind::U64));
+    let hi_shifted = s.register_with_result(&ShiftLeftOp::new(s.ctx_mut(), hi64, u64_const(s, 32)));
+    let bits = s.register_with_result(&BitwiseOrOp::new(s.ctx_mut(), lo64, hi_shifted));
+    let low_u64 = cast(s, low, ElemType::UInt(UIntKind::U64));
+    let high_u64 = cast(s, high, ElemType::UInt(UIntKind::U64));
+    let range = s.register_with_result(&ISubOp::new(s.ctx_mut(), high_u64, low_u64));
+    let is_zero = s.register_with_result(&IEqualOp::new(s.ctx_mut(), range, u64_const(s, 0)));
+    let safe_range =
+        s.register_with_result(&SelectOp::new(s.ctx_mut(), is_zero, u64_const(s, 1), range));
+    let rem = s.register_with_result(&URemOp::new(s.ctx_mut(), bits, safe_range));
+    let sum = s.register_with_result(&IAddOp::new(s.ctx_mut(), low_u64, rem));
+    cast(s, sum, ElemType::Int(IntKind::I64))
+}
+
+fn rand_scalar(
+    s: &Scope,
+    seed: IrValue,
+    counter: IrValue,
+    quad_indexed: bool,
+) -> Result<IrValue, Error> {
+    // The replay counter is i32. Preserve its 32 bits as u32 without sign extension.
+    let ctr_u32 = cast(s, counter, ElemType::UInt(UIntKind::U32));
+    if !quad_indexed {
+        let words = philox4x32_10(s, seed, ctr_u32);
+        return word_to_top24_f32(s, words[0]);
+    }
+    let quad = shift_right_u32(s, ctr_u32, 2);
+    let words = philox4x32_10(s, seed, quad);
+    let bit0 = s.register_with_result(&BitwiseAndOp::new(s.ctx_mut(), ctr_u32, u32_const(s, 1)));
+    let bit1 = s.register_with_result(&BitwiseAndOp::new(s.ctx_mut(), ctr_u32, u32_const(s, 2)));
+    let odd = s.register_with_result(&INotEqualOp::new(s.ctx_mut(), bit0, u32_const(s, 0)));
+    let hi = s.register_with_result(&INotEqualOp::new(s.ctx_mut(), bit1, u32_const(s, 0)));
+    let w01 = s.register_with_result(&SelectOp::new(s.ctx_mut(), odd, words[1], words[0]));
+    let w23 = s.register_with_result(&SelectOp::new(s.ctx_mut(), odd, words[3], words[2]));
+    let word = s.register_with_result(&SelectOp::new(s.ctx_mut(), hi, w23, w01));
+    word_to_top24_f32(s, word)
+}
+
+fn randn_scalar(s: &Scope, seed: IrValue, counter: IrValue) -> Result<IrValue, Error> {
+    let ctr_u32 = cast(s, counter, ElemType::UInt(UIntKind::U32));
+    let quad = shift_right_u32(s, ctr_u32, 2);
+    let words = philox4x32_10(s, seed, quad);
+    let bit0 = s.register_with_result(&BitwiseAndOp::new(s.ctx_mut(), ctr_u32, u32_const(s, 1)));
+    let bit1 = s.register_with_result(&BitwiseAndOp::new(s.ctx_mut(), ctr_u32, u32_const(s, 2)));
+    let odd = s.register_with_result(&INotEqualOp::new(s.ctx_mut(), bit0, u32_const(s, 0)));
+    let hi = s.register_with_result(&INotEqualOp::new(s.ctx_mut(), bit1, u32_const(s, 0)));
+    let w_a = s.register_with_result(&SelectOp::new(s.ctx_mut(), hi, words[2], words[0]));
+    let w_b = s.register_with_result(&SelectOp::new(s.ctx_mut(), hi, words[3], words[1]));
+    let (n0, n1) = box_muller_pair(s, w_a, w_b)?;
+    Ok(s.register_with_result(&SelectOp::new(s.ctx_mut(), odd, n1, n0)))
+}
+
+fn randint64_scalar(
+    s: &Scope,
+    seed: IrValue,
+    counter: IrValue,
+    low: IrValue,
+    high: IrValue,
+) -> IrValue {
+    let ctr_u32 = cast(s, counter, ElemType::UInt(UIntKind::U32));
+    let pair = shift_right_u32(s, ctr_u32, 1);
+    let words = philox4x32_10(s, seed, pair);
+    let bit0 = s.register_with_result(&BitwiseAndOp::new(s.ctx_mut(), ctr_u32, u32_const(s, 1)));
+    let hi = s.register_with_result(&INotEqualOp::new(s.ctx_mut(), bit0, u32_const(s, 0)));
+    let w_lo = s.register_with_result(&SelectOp::new(s.ctx_mut(), hi, words[2], words[0]));
+    let w_hi = s.register_with_result(&SelectOp::new(s.ctx_mut(), hi, words[3], words[1]));
+    randint64_from_words(s, w_lo, w_hi, low, high)
+}
+
+/// Amortized vectorized RNG emission for aligned unit-stride counters in `vector_pointwise`.
+/// Precondition: `counter_lane0` is aligned to `min(width, 4)` for `rand`/`randn`
+/// and to `2` for `randint64`, with `width` in `{2, 4, 8}`.
+pub(crate) fn emit_rand_vec(
+    s: &Scope,
+    seed: IrValue,
+    counter_lane0: IrValue,
+    width: usize,
+) -> Result<Vec<IrValue>, Error> {
+    let ctr0 = cast(s, counter_lane0, ElemType::UInt(UIntKind::U32));
+    if width == 2 {
+        let quad0 = shift_right_u32(s, ctr0, 2);
+        let words = philox4x32_10(s, seed, quad0);
+        let bit1 = s.register_with_result(&BitwiseAndOp::new(s.ctx_mut(), ctr0, u32_const(s, 2)));
+        let hi = s.register_with_result(&INotEqualOp::new(s.ctx_mut(), bit1, u32_const(s, 0)));
+        let w_a = s.register_with_result(&SelectOp::new(s.ctx_mut(), hi, words[2], words[0]));
+        let w_b = s.register_with_result(&SelectOp::new(s.ctx_mut(), hi, words[3], words[1]));
+        return Ok(vec![word_to_top24_f32(s, w_a)?, word_to_top24_f32(s, w_b)?]);
+    }
+    debug_assert!(width == 4 || width == 8);
+    let mut out = Vec::with_capacity(width);
+    for chunk in 0..(width / 4) {
+        let ctr_chunk = if chunk == 0 {
+            ctr0
+        } else {
+            s.register_with_result(&IAddOp::new(
+                s.ctx_mut(),
+                ctr0,
+                u32_const(s, (chunk * 4) as u32),
+            ))
+        };
+        let q = shift_right_u32(s, ctr_chunk, 2);
+        let words = philox4x32_10(s, seed, q);
+        for w in words {
+            out.push(word_to_top24_f32(s, w)?);
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn emit_randn_vec(
+    s: &Scope,
+    seed: IrValue,
+    counter_lane0: IrValue,
+    width: usize,
+) -> Result<Vec<IrValue>, Error> {
+    let ctr0 = cast(s, counter_lane0, ElemType::UInt(UIntKind::U32));
+    if width == 2 {
+        let quad0 = shift_right_u32(s, ctr0, 2);
+        let words = philox4x32_10(s, seed, quad0);
+        let bit1 = s.register_with_result(&BitwiseAndOp::new(s.ctx_mut(), ctr0, u32_const(s, 2)));
+        let hi = s.register_with_result(&INotEqualOp::new(s.ctx_mut(), bit1, u32_const(s, 0)));
+        let w_a = s.register_with_result(&SelectOp::new(s.ctx_mut(), hi, words[2], words[0]));
+        let w_b = s.register_with_result(&SelectOp::new(s.ctx_mut(), hi, words[3], words[1]));
+        let (n0, n1) = box_muller_pair(s, w_a, w_b)?;
+        return Ok(vec![n0, n1]);
+    }
+    debug_assert!(width == 4 || width == 8);
+    let mut out = Vec::with_capacity(width);
+    for chunk in 0..(width / 4) {
+        let ctr_chunk = if chunk == 0 {
+            ctr0
+        } else {
+            s.register_with_result(&IAddOp::new(
+                s.ctx_mut(),
+                ctr0,
+                u32_const(s, (chunk * 4) as u32),
+            ))
+        };
+        let q = shift_right_u32(s, ctr_chunk, 2);
+        let words = philox4x32_10(s, seed, q);
+        let (n0, n1) = box_muller_pair(s, words[0], words[1])?;
+        let (n2, n3) = box_muller_pair(s, words[2], words[3])?;
+        out.extend([n0, n1, n2, n3]);
+    }
+    Ok(out)
+}
+
+pub(crate) fn emit_randint64_vec(
+    s: &Scope,
+    seed: IrValue,
+    counter_lane0: IrValue,
+    low: IrValue,
+    high: IrValue,
+    width: usize,
+) -> Vec<IrValue> {
+    debug_assert!(width.is_multiple_of(2));
+    let ctr0 = cast(s, counter_lane0, ElemType::UInt(UIntKind::U32));
+    let mut out = Vec::with_capacity(width);
+    for chunk in 0..(width / 2) {
+        let ctr_chunk = if chunk == 0 {
+            ctr0
+        } else {
+            s.register_with_result(&IAddOp::new(
+                s.ctx_mut(),
+                ctr0,
+                u32_const(s, (chunk * 2) as u32),
+            ))
+        };
+        let p = shift_right_u32(s, ctr_chunk, 1);
+        let words = philox4x32_10(s, seed, p);
+        out.push(randint64_from_words(s, words[0], words[1], low, high));
+        out.push(randint64_from_words(s, words[2], words[3], low, high));
+    }
+    out
 }
 fn validate(
     ops: &[Value],
@@ -213,12 +428,65 @@ fn validate_region(
                     != Some("int32")
                 || op["dtype"] != "float32"
                 || op["semantic_dtype"] != "float32"
-                || op["algorithm"] != "philox4x32_10_top24"
+                || !matches!(
+                    op["algorithm"].as_str(),
+                    Some("philox4x32_10_top24" | "philox4x32_10_4x_top24")
+                )
             {
                 return Err("unsupported RNG contract".into());
             }
             let id = op["id"].as_str().ok_or("RNG SSA")?;
             if values.insert(id.into(), "float32".into()).is_some() {
+                return Err("duplicate RNG SSA".into());
+            }
+        } else if name == "randn" {
+            let args = op["args"].as_array().ok_or("randn operands")?;
+            if args.len() != 2
+                || values
+                    .get(args[0].as_str().ok_or("seed")?)
+                    .map(String::as_str)
+                    != Some("int64")
+                || values
+                    .get(args[1].as_str().ok_or("counter")?)
+                    .map(String::as_str)
+                    != Some("int32")
+                || op["dtype"] != "float32"
+                || op["semantic_dtype"] != "float32"
+                || op["algorithm"] != "philox4x32_10_4x_box_muller"
+            {
+                return Err("unsupported RNG contract".into());
+            }
+            let id = op["id"].as_str().ok_or("RNG SSA")?;
+            if values.insert(id.into(), "float32".into()).is_some() {
+                return Err("duplicate RNG SSA".into());
+            }
+        } else if name == "randint64" {
+            let args = op["args"].as_array().ok_or("randint64 operands")?;
+            if args.len() != 4
+                || values
+                    .get(args[0].as_str().ok_or("seed")?)
+                    .map(String::as_str)
+                    != Some("int64")
+                || values
+                    .get(args[1].as_str().ok_or("counter")?)
+                    .map(String::as_str)
+                    != Some("int32")
+                || values
+                    .get(args[2].as_str().ok_or("low")?)
+                    .map(String::as_str)
+                    != Some("int64")
+                || values
+                    .get(args[3].as_str().ok_or("high")?)
+                    .map(String::as_str)
+                    != Some("int64")
+                || op["dtype"] != "int64"
+                || op["semantic_dtype"] != "int64"
+                || op["algorithm"] != "philox4x32_10_2x_mod_u64"
+            {
+                return Err("unsupported RNG contract".into());
+            }
+            let id = op["id"].as_str().ok_or("RNG SSA")?;
+            if values.insert(id.into(), "int64".into()).is_some() {
                 return Err("duplicate RNG SSA".into());
             }
         } else {
@@ -289,11 +557,28 @@ pub(crate) fn emit(
             Some(arg)
         } else if op["op"] == "rand" {
             let args = op["args"].as_array().unwrap();
-            Some(philox(
+            Some(rand_scalar(
+                s,
+                values[args[0].as_str().unwrap()],
+                values[args[1].as_str().unwrap()],
+                op["algorithm"] == "philox4x32_10_4x_top24",
+            )?)
+        } else if op["op"] == "randn" {
+            let args = op["args"].as_array().unwrap();
+            Some(randn_scalar(
                 s,
                 values[args[0].as_str().unwrap()],
                 values[args[1].as_str().unwrap()],
             )?)
+        } else if op["op"] == "randint64" {
+            let args = op["args"].as_array().unwrap();
+            Some(randint64_scalar(
+                s,
+                values[args[0].as_str().unwrap()],
+                values[args[1].as_str().unwrap()],
+                values[args[2].as_str().unwrap()],
+                values[args[3].as_str().unwrap()],
+            ))
         } else {
             semantic::emit_with(
                 s,
@@ -322,7 +607,7 @@ pub(crate) fn validate_description(d: &Value) -> Result<(), Error> {
                     .is_some_and(|body| contains(body, name))
         })
     }
-    let rng = contains(ops, "rand");
+    let rng = contains(ops, "rand") || contains(ops, "randn") || contains(ops, "randint64");
     if rng
         && d["numel"]["op"] == "constant"
         && d["numel"]["value"]

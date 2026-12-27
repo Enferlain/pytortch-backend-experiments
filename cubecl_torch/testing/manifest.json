@@ -7980,44 +7980,21 @@
   "dropout_backward-bfloat16-257|baseline": [
    {
     "artifact": {
-     "cubecl.ir": "ab970c72733cc372a3748fd573939e2dd8b06006767e188d06c35c1a281cc3d5",
-     "kernel.cu": "4370445068c7f62f4f80c07578decde6386a867e00617e0a25dcf592b30cb866",
-     "kernel.ptx": "fe7e61dc32638e81d187701210064a1ec2814ca70d4da1408f53ca008a7d473b",
+     "cubecl.ir": "61131ef54574c01b20ced69e29c4bcc5898f0a6dfc0d864fa6a2df088bb7f33c",
+     "kernel.cu": "0f1b67d821dc5099767afa00aeaef7e4da20ca18d1c0f9e37ac6f262f19eff9d",
+     "kernel.ptx": "e5682fd4cc53d05046528fb6e167a0e2e3183d0966742d134197d57e8758628c",
      "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
     },
     "candidates": [],
     "compiled": [
      {
-      "cubecl.ir": "ab970c72733cc372a3748fd573939e2dd8b06006767e188d06c35c1a281cc3d5",
-      "kernel.cu": "4370445068c7f62f4f80c07578decde6386a867e00617e0a25dcf592b30cb866",
-      "kernel.ptx": "fe7e61dc32638e81d187701210064a1ec2814ca70d4da1408f53ca008a7d473b",
+      "cubecl.ir": "61131ef54574c01b20ced69e29c4bcc5898f0a6dfc0d864fa6a2df088bb7f33c",
+      "kernel.cu": "0f1b67d821dc5099767afa00aeaef7e4da20ca18d1c0f9e37ac6f262f19eff9d",
+      "kernel.ptx": "e5682fd4cc53d05046528fb6e167a0e2e3183d0966742d134197d57e8758628c",
       "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
      }
     ],
-    "descriptor": "aedf9625a7ca8fdf1bb15dd4f08a5a75bea229007a272719c52d2ff114e00b05",
-    "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}",
-    "policy": "baseline",
-    "rejected": [],
-    "role": "pointwise",
-    "selections": []
-   },
-   {
-    "artifact": {
-     "cubecl.ir": "ec2cfd6104b2c6f2590e6c28dd916b19b059b4fa5381eb6fd78f49878abef94a",
-     "kernel.cu": "faab848951285d4c97c00888585fb86d41917f9b03585aaa693f6ce20021882e",
-     "kernel.ptx": "6e9e3da08ea123f82f3000cbf97b13172ddb489a00b8399ee610bab3b63698e7",
-     "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
-    },
-    "candidates": [],
-    "compiled": [
-     {
-      "cubecl.ir": "ec2cfd6104b2c6f2590e6c28dd916b19b059b4fa5381eb6fd78f49878abef94a",
-      "kernel.cu": "faab848951285d4c97c00888585fb86d41917f9b03585aaa693f6ce20021882e",
-      "kernel.ptx": "6e9e3da08ea123f82f3000cbf97b13172ddb489a00b8399ee610bab3b63698e7",
-      "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
-     }
-    ],
-    "descriptor": "99fa7e9758ba0fd93dcd4d74b9edd3a37a242d7811befee6a4073d6178ddd011",
+    "descriptor": "b9d7ae4253a131d2a83f4221dd62124b03d37e6c89c63c1b5404ebe78784bfcb",
     "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}",
     "policy": "baseline",
     "rejected": [],
@@ -8051,85 +8028,43 @@
   "dropout_backward-bfloat16-257|first_use": [
    {
     "artifact": {
-     "cubecl.ir": "ab970c72733cc372a3748fd573939e2dd8b06006767e188d06c35c1a281cc3d5",
-     "kernel.cu": "4370445068c7f62f4f80c07578decde6386a867e00617e0a25dcf592b30cb866",
-     "kernel.ptx": "fe7e61dc32638e81d187701210064a1ec2814ca70d4da1408f53ca008a7d473b",
+     "cubecl.ir": "61131ef54574c01b20ced69e29c4bcc5898f0a6dfc0d864fa6a2df088bb7f33c",
+     "kernel.cu": "0f1b67d821dc5099767afa00aeaef7e4da20ca18d1c0f9e37ac6f262f19eff9d",
+     "kernel.ptx": "e5682fd4cc53d05046528fb6e167a0e2e3183d0966742d134197d57e8758628c",
      "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
     },
-    "candidates": [],
-    "compiled": [
-     {
-      "cubecl.ir": "ab970c72733cc372a3748fd573939e2dd8b06006767e188d06c35c1a281cc3d5",
-      "kernel.cu": "4370445068c7f62f4f80c07578decde6386a867e00617e0a25dcf592b30cb866",
-      "kernel.ptx": "fe7e61dc32638e81d187701210064a1ec2814ca70d4da1408f53ca008a7d473b",
-      "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
-     }
-    ],
-    "descriptor": "aedf9625a7ca8fdf1bb15dd4f08a5a75bea229007a272719c52d2ff114e00b05",
-    "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}",
-    "policy": "first_use",
-    "rejected": [],
-    "role": "pointwise",
-    "selections": []
-   },
-   {
-    "artifact": {
-     "cubecl.ir": "de62425b4e0aeb80757106d52aaa843ecc3a44f16a7f7c5ad5e3f0fb135985ec",
-     "kernel.cu": "f1630aba0a55ccfb457cedb3d356bfdef2c561417710c0336181880134a6bd15",
-     "kernel.ptx": "c632041e57ea7baa429ad1c0b830dcd91cf712f3c8be3da04eaee33601fe00a8",
-     "plan": "{\"elements_per_unit\":4,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]}"
-    },
     "candidates": [
-     "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]}",
-     "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[64,1,1]}",
-     "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}",
-     "{\"elements_per_unit\":4,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]}"
+     "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
     ],
     "compiled": [
      {
-      "cubecl.ir": "a74702ce384a99e092f2e55c5a0e63f60f48b45530adf9c28632877e2eb87d3e",
-      "kernel.cu": "7e4a5881a04deb459712165b9e2608081264ff0162f8e39b66d05b6d4a6da527",
-      "kernel.ptx": "cd8304bbc324077cdc1a0c59716b4a2cc35d1048f3dc2f1d98f791ab2f1189fa",
-      "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]}"
-     },
-     {
-      "cubecl.ir": "de62425b4e0aeb80757106d52aaa843ecc3a44f16a7f7c5ad5e3f0fb135985ec",
-      "kernel.cu": "f1630aba0a55ccfb457cedb3d356bfdef2c561417710c0336181880134a6bd15",
-      "kernel.ptx": "c632041e57ea7baa429ad1c0b830dcd91cf712f3c8be3da04eaee33601fe00a8",
-      "plan": "{\"elements_per_unit\":4,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]}"
-     },
-     {
-      "cubecl.ir": "dfea47de0f0165581a9b0de8b499a97c23986c39b2584865992a51e133e1db06",
-      "kernel.cu": "ac82cbf8525e1b7c33b84b1e618f41bd7cf18efcc097236cfd992e4dd24e2b2b",
-      "kernel.ptx": "06da4348dc6ad922833a7897442212548cfb5962d9b045f6621dab48c9031d7b",
-      "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[64,1,1]}"
-     },
-     {
-      "cubecl.ir": "ec2cfd6104b2c6f2590e6c28dd916b19b059b4fa5381eb6fd78f49878abef94a",
-      "kernel.cu": "faab848951285d4c97c00888585fb86d41917f9b03585aaa693f6ce20021882e",
-      "kernel.ptx": "6e9e3da08ea123f82f3000cbf97b13172ddb489a00b8399ee610bab3b63698e7",
+      "cubecl.ir": "61131ef54574c01b20ced69e29c4bcc5898f0a6dfc0d864fa6a2df088bb7f33c",
+      "kernel.cu": "0f1b67d821dc5099767afa00aeaef7e4da20ca18d1c0f9e37ac6f262f19eff9d",
+      "kernel.ptx": "e5682fd4cc53d05046528fb6e167a0e2e3183d0966742d134197d57e8758628c",
       "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
      }
     ],
-    "descriptor": "99fa7e9758ba0fd93dcd4d74b9edd3a37a242d7811befee6a4073d6178ddd011",
-    "plan": "{\"elements_per_unit\":4,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]}",
+    "descriptor": "b9d7ae4253a131d2a83f4221dd62124b03d37e6c89c63c1b5404ebe78784bfcb",
+    "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}",
     "policy": "first_use",
     "rejected": [
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"private_accumulators\":2,\"strategy\":\"shared_tree_multi_accumulator\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"private_accumulators\":4,\"strategy\":\"shared_tree_multi_accumulator\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"bounded_column_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"column requires an exact qualified FP16/BF16 template\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[64,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"shared_tree\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"shared_tree\",\"vector_width\":1,\"version\":2,\"workgroup\":[64,1,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"shared_tree_compensated\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"shared_tree_compensated\",\"vector_width\":1,\"version\":2,\"workgroup\":[512,1,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"shared_tree_reduction_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"wrong semantic family\"}",
-     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":2,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"unsupported storage transaction width\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":2,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":2,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"unsupported storage transaction width\"}",
-     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":2,\"version\":2,\"workgroup\":[64,1,1]},\"reason\":\"unsupported storage transaction width\"}",
-     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":4,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"unsupported storage transaction width\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":2,\"version\":2,\"workgroup\":[64,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":4,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":4,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"unsupported storage transaction width\"}",
-     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":4,\"version\":2,\"workgroup\":[64,1,1]},\"reason\":\"unsupported storage transaction width\"}",
-     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":8,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"unsupported storage transaction width\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":4,\"version\":2,\"workgroup\":[64,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":8,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":8,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"unsupported storage transaction width\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":32,\"private_accumulators\":4,\"private_merge\":\"adjacent\",\"strategy\":\"plane_shared_load_batch\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":32,\"private_accumulators\":4,\"private_merge\":\"adjacent\",\"strategy\":\"plane_shared_reference512\",\"vector_width\":1,\"version\":2,\"workgroup\":[512,1,1]},\"reason\":\"wrong semantic family\"}",
@@ -8149,12 +8084,11 @@
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":32,\"plane_width\":0,\"strategy\":\"coalesced_columns\",\"vector_width\":1,\"version\":2,\"workgroup\":[32,8,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":4,\"plane_width\":32,\"strategy\":\"independent_planes\",\"vector_width\":1,\"version\":2,\"workgroup\":[32,4,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":4,\"plane_width\":32,\"strategy\":\"independent_planes_final9\",\"vector_width\":1,\"version\":2,\"workgroup\":[32,4,1]},\"reason\":\"qualified final requires pure constant9 FP32 sum with scalar outer\"}",
-     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":8,\"plane_width\":32,\"strategy\":\"independent_planes\",\"vector_width\":1,\"version\":2,\"workgroup\":[32,8,1]},\"reason\":\"wrong semantic family\"}"
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":8,\"plane_width\":32,\"strategy\":\"independent_planes\",\"vector_width\":1,\"version\":2,\"workgroup\":[32,8,1]},\"reason\":\"wrong semantic family\"}",
+     "{\"plan\":{\"elements_per_unit\":4,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}"
     ],
     "role": "pointwise",
-    "selections": [
-     "{\"key_data\":{\"bucket\":[3],\"catalog\":[{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[64,1,1]},{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]},{\"elements_per_unit\":4,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]}],\"reduction_context\":null,\"runtime_facts\":[[16,16,16,16]],\"semantic\":{\"buffers\":[{\"access\":\"read\",\"dtype\":\"float32\",\"offset\":{\"op\":\"constant\",\"value\":0},\"size\":[{\"op\":\"scalar\",\"slot\":0}],\"stride\":[{\"op\":\"constant\",\"value\":1}]},{\"access\":\"read\",\"dtype\":\"bfloat16\",\"offset\":{\"op\":\"constant\",\"value\":0},\"size\":[{\"op\":\"scalar\",\"slot\":0}],\"stride\":[{\"op\":\"constant\",\"value\":1}]},{\"access\":\"write\",\"dtype\":\"bool\",\"offset\":{\"op\":\"constant\",\"value\":0},\"size\":[{\"op\":\"scalar\",\"slot\":0}],\"stride\":[{\"op\":\"constant\",\"value\":1}]},{\"access\":\"write\",\"dtype\":\"bfloat16\",\"offset\":{\"op\":\"constant\",\"value\":0},\"size\":[{\"op\":\"scalar\",\"slot\":0}],\"stride\":[{\"op\":\"constant\",\"value\":1}]}],\"effects\":{\"mutation\":false,\"rng\":null},\"index_dtype\":\"int64\",\"numel\":{\"op\":\"scalar\",\"slot\":0},\"ops\":[{\"args\":[],\"buffer\":0,\"dtype\":\"float32\",\"id\":\"tmp0\",\"index\":{\"op\":\"linear\"},\"op\":\"load\",\"semantic_dtype\":\"float32\"},{\"args\":[\"tmp0\"],\"dtype\":\"bfloat16\",\"id\":\"tmp1\",\"op\":\"cast\",\"semantic_dtype\":\"bfloat16\"},{\"args\":[\"tmp1\"],\"dtype\":\"float32\",\"id\":\"tmp2\",\"op\":\"cast\",\"semantic_dtype\":\"bfloat16\"},{\"args\":[],\"dtype\":\"float32\",\"id\":\"tmp3\",\"op\":\"constant\",\"semantic_dtype\":\"bfloat16\",\"value\":0.25},{\"args\":[\"tmp2\",\"tmp3\"],\"dtype\":\"bool\",\"id\":\"tmp4\",\"op\":\"gt\",\"semantic_dtype\":\"bool\"},{\"args\":[\"tmp4\"],\"buffer\":2,\"dtype\":\"bool\",\"index\":{\"op\":\"linear\"},\"op\":\"store\",\"semantic_dtype\":\"bool\"},{\"args\":[\"tmp4\"],\"dtype\":\"float32\",\"id\":\"tmp5\",\"op\":\"cast\",\"semantic_dtype\":\"bfloat16\"},{\"args\":[],\"buffer\":1,\"dtype\":\"bfloat16\",\"id\":\"tmp6\",\"index\":{\"op\":\"linear\"},\"op\":\"load\",\"semantic_dtype\":\"bfloat16\"},{\"args\":[\"tmp6\"],\"dtype\":\"float32\",\"id\":\"tmp7\",\"op\":\"cast\",\"semantic_dtype\":\"bfloat16\"},{\"args\":[\"tmp5\",\"tmp7\"],\"dtype\":\"float32\",\"id\":\"tmp8\",\"op\":\"mul\",\"semantic_dtype\":\"bfloat16\"},{\"args\":[\"tmp8\"],\"dtype\":\"bfloat16\",\"id\":\"tmp9\",\"op\":\"cast\",\"semantic_dtype\":\"bfloat16\"},{\"args\":[\"tmp9\"],\"dtype\":\"float32\",\"id\":\"tmp10\",\"op\":\"cast\",\"semantic_dtype\":\"bfloat16\"},{\"args\":[],\"dtype\":\"float32\",\"id\":\"tmp11\",\"op\":\"constant\",\"semantic_dtype\":\"bfloat16\",\"value\":1.3333333333333333},{\"args\":[\"tmp10\",\"tmp11\"],\"dtype\":\"float32\",\"id\":\"tmp12\",\"op\":\"mul\",\"semantic_dtype\":\"bfloat16\"},{\"args\":[\"tmp12\"],\"dtype\":\"bfloat16\",\"id\":\"tmp13\",\"op\":\"cast\",\"semantic_dtype\":\"bfloat16\"},{\"args\":[\"tmp13\"],\"dtype\":\"float32\",\"id\":\"tmp14\",\"op\":\"cast\",\"semantic_dtype\":\"bfloat16\"},{\"args\":[\"tmp14\"],\"dtype\":\"bfloat16\",\"id\":\"tmp15\",\"op\":\"cast\",\"semantic_dtype\":\"bfloat16\"},{\"args\":[\"tmp15\"],\"buffer\":3,\"dtype\":\"bfloat16\",\"index\":{\"op\":\"linear\"},\"op\":\"store\",\"semantic_dtype\":\"bfloat16\"}],\"scalars\":[{\"dtype\":\"int64\",\"id\":0,\"positive\":true}],\"schema\":4}},\"winner\":\"{\\\"elements_per_unit\\\":4,\\\"outputs_per_workgroup\\\":1,\\\"plane_width\\\":0,\\\"strategy\\\":\\\"scalar_pointwise\\\",\\\"vector_width\\\":1,\\\"version\\\":2,\\\"workgroup\\\":[128,1,1]}\"}"
-    ]
+    "selections": []
    },
    {
     "artifact": {
@@ -8244,44 +8178,21 @@
   "dropout_backward-bfloat16-65539|baseline": [
    {
     "artifact": {
-     "cubecl.ir": "ab970c72733cc372a3748fd573939e2dd8b06006767e188d06c35c1a281cc3d5",
-     "kernel.cu": "4370445068c7f62f4f80c07578decde6386a867e00617e0a25dcf592b30cb866",
-     "kernel.ptx": "fe7e61dc32638e81d187701210064a1ec2814ca70d4da1408f53ca008a7d473b",
+     "cubecl.ir": "61131ef54574c01b20ced69e29c4bcc5898f0a6dfc0d864fa6a2df088bb7f33c",
+     "kernel.cu": "0f1b67d821dc5099767afa00aeaef7e4da20ca18d1c0f9e37ac6f262f19eff9d",
+     "kernel.ptx": "e5682fd4cc53d05046528fb6e167a0e2e3183d0966742d134197d57e8758628c",
      "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
     },
     "candidates": [],
     "compiled": [
      {
-      "cubecl.ir": "ab970c72733cc372a3748fd573939e2dd8b06006767e188d06c35c1a281cc3d5",
-      "kernel.cu": "4370445068c7f62f4f80c07578decde6386a867e00617e0a25dcf592b30cb866",
-      "kernel.ptx": "fe7e61dc32638e81d187701210064a1ec2814ca70d4da1408f53ca008a7d473b",
+      "cubecl.ir": "61131ef54574c01b20ced69e29c4bcc5898f0a6dfc0d864fa6a2df088bb7f33c",
+      "kernel.cu": "0f1b67d821dc5099767afa00aeaef7e4da20ca18d1c0f9e37ac6f262f19eff9d",
+      "kernel.ptx": "e5682fd4cc53d05046528fb6e167a0e2e3183d0966742d134197d57e8758628c",
       "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
      }
     ],
-    "descriptor": "aedf9625a7ca8fdf1bb15dd4f08a5a75bea229007a272719c52d2ff114e00b05",
-    "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}",
-    "policy": "baseline",
-    "rejected": [],
-    "role": "pointwise",
-    "selections": []
-   },
-   {
-    "artifact": {
-     "cubecl.ir": "ec2cfd6104b2c6f2590e6c28dd916b19b059b4fa5381eb6fd78f49878abef94a",
-     "kernel.cu": "faab848951285d4c97c00888585fb86d41917f9b03585aaa693f6ce20021882e",
-     "kernel.ptx": "6e9e3da08ea123f82f3000cbf97b13172ddb489a00b8399ee610bab3b63698e7",
-     "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
-    },
-    "candidates": [],
-    "compiled": [
-     {
-      "cubecl.ir": "ec2cfd6104b2c6f2590e6c28dd916b19b059b4fa5381eb6fd78f49878abef94a",
-      "kernel.cu": "faab848951285d4c97c00888585fb86d41917f9b03585aaa693f6ce20021882e",
-      "kernel.ptx": "6e9e3da08ea123f82f3000cbf97b13172ddb489a00b8399ee610bab3b63698e7",
-      "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
-     }
-    ],
-    "descriptor": "99fa7e9758ba0fd93dcd4d74b9edd3a37a242d7811befee6a4073d6178ddd011",
+    "descriptor": "b9d7ae4253a131d2a83f4221dd62124b03d37e6c89c63c1b5404ebe78784bfcb",
     "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}",
     "policy": "baseline",
     "rejected": [],
@@ -8315,85 +8226,43 @@
   "dropout_backward-bfloat16-65539|first_use": [
    {
     "artifact": {
-     "cubecl.ir": "ab970c72733cc372a3748fd573939e2dd8b06006767e188d06c35c1a281cc3d5",
-     "kernel.cu": "4370445068c7f62f4f80c07578decde6386a867e00617e0a25dcf592b30cb866",
-     "kernel.ptx": "fe7e61dc32638e81d187701210064a1ec2814ca70d4da1408f53ca008a7d473b",
+     "cubecl.ir": "61131ef54574c01b20ced69e29c4bcc5898f0a6dfc0d864fa6a2df088bb7f33c",
+     "kernel.cu": "0f1b67d821dc5099767afa00aeaef7e4da20ca18d1c0f9e37ac6f262f19eff9d",
+     "kernel.ptx": "e5682fd4cc53d05046528fb6e167a0e2e3183d0966742d134197d57e8758628c",
      "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
     },
-    "candidates": [],
-    "compiled": [
-     {
-      "cubecl.ir": "ab970c72733cc372a3748fd573939e2dd8b06006767e188d06c35c1a281cc3d5",
-      "kernel.cu": "4370445068c7f62f4f80c07578decde6386a867e00617e0a25dcf592b30cb866",
-      "kernel.ptx": "fe7e61dc32638e81d187701210064a1ec2814ca70d4da1408f53ca008a7d473b",
-      "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
-     }
-    ],
-    "descriptor": "aedf9625a7ca8fdf1bb15dd4f08a5a75bea229007a272719c52d2ff114e00b05",
-    "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}",
-    "policy": "first_use",
-    "rejected": [],
-    "role": "pointwise",
-    "selections": []
-   },
-   {
-    "artifact": {
-     "cubecl.ir": "de62425b4e0aeb80757106d52aaa843ecc3a44f16a7f7c5ad5e3f0fb135985ec",
-     "kernel.cu": "f1630aba0a55ccfb457cedb3d356bfdef2c561417710c0336181880134a6bd15",
-     "kernel.ptx": "c632041e57ea7baa429ad1c0b830dcd91cf712f3c8be3da04eaee33601fe00a8",
-     "plan": "{\"elements_per_unit\":4,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]}"
-    },
     "candidates": [
-     "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]}",
-     "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[64,1,1]}",
-     "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}",
-     "{\"elements_per_unit\":4,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]}"
+     "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
     ],
     "compiled": [
      {
-      "cubecl.ir": "a74702ce384a99e092f2e55c5a0e63f60f48b45530adf9c28632877e2eb87d3e",
-      "kernel.cu": "7e4a5881a04deb459712165b9e2608081264ff0162f8e39b66d05b6d4a6da527",
-      "kernel.ptx": "cd8304bbc324077cdc1a0c59716b4a2cc35d1048f3dc2f1d98f791ab2f1189fa",
-      "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]}"
-     },
-     {
-      "cubecl.ir": "de62425b4e0aeb80757106d52aaa843ecc3a44f16a7f7c5ad5e3f0fb135985ec",
-      "kernel.cu": "f1630aba0a55ccfb457cedb3d356bfdef2c561417710c0336181880134a6bd15",
-      "kernel.ptx": "c632041e57ea7baa429ad1c0b830dcd91cf712f3c8be3da04eaee33601fe00a8",
-      "plan": "{\"elements_per_unit\":4,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]}"
-     },
-     {
-      "cubecl.ir": "dfea47de0f0165581a9b0de8b499a97c23986c39b2584865992a51e133e1db06",
-      "kernel.cu": "ac82cbf8525e1b7c33b84b1e618f41bd7cf18efcc097236cfd992e4dd24e2b2b",
-      "kernel.ptx": "06da4348dc6ad922833a7897442212548cfb5962d9b045f6621dab48c9031d7b",
-      "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[64,1,1]}"
-     },
-     {
-      "cubecl.ir": "ec2cfd6104b2c6f2590e6c28dd916b19b059b4fa5381eb6fd78f49878abef94a",
-      "kernel.cu": "faab848951285d4c97c00888585fb86d41917f9b03585aaa693f6ce20021882e",
-      "kernel.ptx": "6e9e3da08ea123f82f3000cbf97b13172ddb489a00b8399ee610bab3b63698e7",
+      "cubecl.ir": "61131ef54574c01b20ced69e29c4bcc5898f0a6dfc0d864fa6a2df088bb7f33c",
+      "kernel.cu": "0f1b67d821dc5099767afa00aeaef7e4da20ca18d1c0f9e37ac6f262f19eff9d",
+      "kernel.ptx": "e5682fd4cc53d05046528fb6e167a0e2e3183d0966742d134197d57e8758628c",
       "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
      }
     ],
-    "descriptor": "99fa7e9758ba0fd93dcd4d74b9edd3a37a242d7811befee6a4073d6178ddd011",
-    "plan": "{\"elements_per_unit\":4,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]}",
+    "descriptor": "b9d7ae4253a131d2a83f4221dd62124b03d37e6c89c63c1b5404ebe78784bfcb",
+    "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}",
     "policy": "first_use",
     "rejected": [
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"private_accumulators\":2,\"strategy\":\"shared_tree_multi_accumulator\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"private_accumulators\":4,\"strategy\":\"shared_tree_multi_accumulator\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"bounded_column_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"column requires an exact qualified FP16/BF16 template\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[64,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"shared_tree\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"shared_tree\",\"vector_width\":1,\"version\":2,\"workgroup\":[64,1,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"shared_tree_compensated\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"shared_tree_compensated\",\"vector_width\":1,\"version\":2,\"workgroup\":[512,1,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"shared_tree_reduction_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"wrong semantic family\"}",
-     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":2,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"unsupported storage transaction width\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":2,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":2,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"unsupported storage transaction width\"}",
-     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":2,\"version\":2,\"workgroup\":[64,1,1]},\"reason\":\"unsupported storage transaction width\"}",
-     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":4,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"unsupported storage transaction width\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":2,\"version\":2,\"workgroup\":[64,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":4,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":4,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"unsupported storage transaction width\"}",
-     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":4,\"version\":2,\"workgroup\":[64,1,1]},\"reason\":\"unsupported storage transaction width\"}",
-     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":8,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"unsupported storage transaction width\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":4,\"version\":2,\"workgroup\":[64,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":8,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":8,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"unsupported storage transaction width\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":32,\"private_accumulators\":4,\"private_merge\":\"adjacent\",\"strategy\":\"plane_shared_load_batch\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":32,\"private_accumulators\":4,\"private_merge\":\"adjacent\",\"strategy\":\"plane_shared_reference512\",\"vector_width\":1,\"version\":2,\"workgroup\":[512,1,1]},\"reason\":\"wrong semantic family\"}",
@@ -8413,12 +8282,11 @@
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":32,\"plane_width\":0,\"strategy\":\"coalesced_columns\",\"vector_width\":1,\"version\":2,\"workgroup\":[32,8,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":4,\"plane_width\":32,\"strategy\":\"independent_planes\",\"vector_width\":1,\"version\":2,\"workgroup\":[32,4,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":4,\"plane_width\":32,\"strategy\":\"independent_planes_final9\",\"vector_width\":1,\"version\":2,\"workgroup\":[32,4,1]},\"reason\":\"qualified final requires pure constant9 FP32 sum with scalar outer\"}",
-     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":8,\"plane_width\":32,\"strategy\":\"independent_planes\",\"vector_width\":1,\"version\":2,\"workgroup\":[32,8,1]},\"reason\":\"wrong semantic family\"}"
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":8,\"plane_width\":32,\"strategy\":\"independent_planes\",\"vector_width\":1,\"version\":2,\"workgroup\":[32,8,1]},\"reason\":\"wrong semantic family\"}",
+     "{\"plan\":{\"elements_per_unit\":4,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}"
     ],
     "role": "pointwise",
-    "selections": [
-     "{\"key_data\":{\"bucket\":[5],\"catalog\":[{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[64,1,1]},{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]},{\"elements_per_unit\":4,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]}],\"reduction_context\":null,\"runtime_facts\":[[16,16,16,16]],\"semantic\":{\"buffers\":[{\"access\":\"read\",\"dtype\":\"float32\",\"offset\":{\"op\":\"constant\",\"value\":0},\"size\":[{\"op\":\"scalar\",\"slot\":0}],\"stride\":[{\"op\":\"constant\",\"value\":1}]},{\"access\":\"read\",\"dtype\":\"bfloat16\",\"offset\":{\"op\":\"constant\",\"value\":0},\"size\":[{\"op\":\"scalar\",\"slot\":0}],\"stride\":[{\"op\":\"constant\",\"value\":1}]},{\"access\":\"write\",\"dtype\":\"bool\",\"offset\":{\"op\":\"constant\",\"value\":0},\"size\":[{\"op\":\"scalar\",\"slot\":0}],\"stride\":[{\"op\":\"constant\",\"value\":1}]},{\"access\":\"write\",\"dtype\":\"bfloat16\",\"offset\":{\"op\":\"constant\",\"value\":0},\"size\":[{\"op\":\"scalar\",\"slot\":0}],\"stride\":[{\"op\":\"constant\",\"value\":1}]}],\"effects\":{\"mutation\":false,\"rng\":null},\"index_dtype\":\"int64\",\"numel\":{\"op\":\"scalar\",\"slot\":0},\"ops\":[{\"args\":[],\"buffer\":0,\"dtype\":\"float32\",\"id\":\"tmp0\",\"index\":{\"op\":\"linear\"},\"op\":\"load\",\"semantic_dtype\":\"float32\"},{\"args\":[\"tmp0\"],\"dtype\":\"bfloat16\",\"id\":\"tmp1\",\"op\":\"cast\",\"semantic_dtype\":\"bfloat16\"},{\"args\":[\"tmp1\"],\"dtype\":\"float32\",\"id\":\"tmp2\",\"op\":\"cast\",\"semantic_dtype\":\"bfloat16\"},{\"args\":[],\"dtype\":\"float32\",\"id\":\"tmp3\",\"op\":\"constant\",\"semantic_dtype\":\"bfloat16\",\"value\":0.25},{\"args\":[\"tmp2\",\"tmp3\"],\"dtype\":\"bool\",\"id\":\"tmp4\",\"op\":\"gt\",\"semantic_dtype\":\"bool\"},{\"args\":[\"tmp4\"],\"buffer\":2,\"dtype\":\"bool\",\"index\":{\"op\":\"linear\"},\"op\":\"store\",\"semantic_dtype\":\"bool\"},{\"args\":[\"tmp4\"],\"dtype\":\"float32\",\"id\":\"tmp5\",\"op\":\"cast\",\"semantic_dtype\":\"bfloat16\"},{\"args\":[],\"buffer\":1,\"dtype\":\"bfloat16\",\"id\":\"tmp6\",\"index\":{\"op\":\"linear\"},\"op\":\"load\",\"semantic_dtype\":\"bfloat16\"},{\"args\":[\"tmp6\"],\"dtype\":\"float32\",\"id\":\"tmp7\",\"op\":\"cast\",\"semantic_dtype\":\"bfloat16\"},{\"args\":[\"tmp5\",\"tmp7\"],\"dtype\":\"float32\",\"id\":\"tmp8\",\"op\":\"mul\",\"semantic_dtype\":\"bfloat16\"},{\"args\":[\"tmp8\"],\"dtype\":\"bfloat16\",\"id\":\"tmp9\",\"op\":\"cast\",\"semantic_dtype\":\"bfloat16\"},{\"args\":[\"tmp9\"],\"dtype\":\"float32\",\"id\":\"tmp10\",\"op\":\"cast\",\"semantic_dtype\":\"bfloat16\"},{\"args\":[],\"dtype\":\"float32\",\"id\":\"tmp11\",\"op\":\"constant\",\"semantic_dtype\":\"bfloat16\",\"value\":1.3333333333333333},{\"args\":[\"tmp10\",\"tmp11\"],\"dtype\":\"float32\",\"id\":\"tmp12\",\"op\":\"mul\",\"semantic_dtype\":\"bfloat16\"},{\"args\":[\"tmp12\"],\"dtype\":\"bfloat16\",\"id\":\"tmp13\",\"op\":\"cast\",\"semantic_dtype\":\"bfloat16\"},{\"args\":[\"tmp13\"],\"dtype\":\"float32\",\"id\":\"tmp14\",\"op\":\"cast\",\"semantic_dtype\":\"bfloat16\"},{\"args\":[\"tmp14\"],\"dtype\":\"bfloat16\",\"id\":\"tmp15\",\"op\":\"cast\",\"semantic_dtype\":\"bfloat16\"},{\"args\":[\"tmp15\"],\"buffer\":3,\"dtype\":\"bfloat16\",\"index\":{\"op\":\"linear\"},\"op\":\"store\",\"semantic_dtype\":\"bfloat16\"}],\"scalars\":[{\"dtype\":\"int64\",\"id\":0,\"positive\":true}],\"schema\":4}},\"winner\":\"{\\\"elements_per_unit\\\":4,\\\"outputs_per_workgroup\\\":1,\\\"plane_width\\\":0,\\\"strategy\\\":\\\"scalar_pointwise\\\",\\\"vector_width\\\":1,\\\"version\\\":2,\\\"workgroup\\\":[128,1,1]}\"}"
-    ]
+    "selections": []
    },
    {
     "artifact": {
@@ -8508,44 +8376,21 @@
   "dropout_backward-float16-257|baseline": [
    {
     "artifact": {
-     "cubecl.ir": "ab970c72733cc372a3748fd573939e2dd8b06006767e188d06c35c1a281cc3d5",
-     "kernel.cu": "4370445068c7f62f4f80c07578decde6386a867e00617e0a25dcf592b30cb866",
-     "kernel.ptx": "fe7e61dc32638e81d187701210064a1ec2814ca70d4da1408f53ca008a7d473b",
+     "cubecl.ir": "869c45acc3ae5222f7ef001fec92670957ff221035748e705b93f6b30b9a34d8",
+     "kernel.cu": "8a72bb1b130df99b7b7f53ec14be53fbff84b916ea303d90bcb8f449020e0833",
+     "kernel.ptx": "e5c228b70a808968f83f08640f0aaab167197b4e7b53afde0d7fed450d4cb523",
      "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
     },
     "candidates": [],
     "compiled": [
      {
-      "cubecl.ir": "ab970c72733cc372a3748fd573939e2dd8b06006767e188d06c35c1a281cc3d5",
-      "kernel.cu": "4370445068c7f62f4f80c07578decde6386a867e00617e0a25dcf592b30cb866",
-      "kernel.ptx": "fe7e61dc32638e81d187701210064a1ec2814ca70d4da1408f53ca008a7d473b",
+      "cubecl.ir": "869c45acc3ae5222f7ef001fec92670957ff221035748e705b93f6b30b9a34d8",
+      "kernel.cu": "8a72bb1b130df99b7b7f53ec14be53fbff84b916ea303d90bcb8f449020e0833",
+      "kernel.ptx": "e5c228b70a808968f83f08640f0aaab167197b4e7b53afde0d7fed450d4cb523",
       "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
      }
     ],
-    "descriptor": "aedf9625a7ca8fdf1bb15dd4f08a5a75bea229007a272719c52d2ff114e00b05",
-    "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}",
-    "policy": "baseline",
-    "rejected": [],
-    "role": "pointwise",
-    "selections": []
-   },
-   {
-    "artifact": {
-     "cubecl.ir": "6133f8a0a22636ae6aee86ed125dd313ac8f903cfaff357ad233ab7df9946773",
-     "kernel.cu": "a28ee0a2c785d2065783df1d0484df4481212d34d5f8ed7aba98fb434fff9a6b",
-     "kernel.ptx": "14b53645e1a89b6f4e85611eca9a98e5f0b2da76423813974514b61d903823e0",
-     "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
-    },
-    "candidates": [],
-    "compiled": [
-     {
-      "cubecl.ir": "6133f8a0a22636ae6aee86ed125dd313ac8f903cfaff357ad233ab7df9946773",
-      "kernel.cu": "a28ee0a2c785d2065783df1d0484df4481212d34d5f8ed7aba98fb434fff9a6b",
-      "kernel.ptx": "14b53645e1a89b6f4e85611eca9a98e5f0b2da76423813974514b61d903823e0",
-      "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
-     }
-    ],
-    "descriptor": "90abb9c2a5b028d8a91426a91514e048101be1d46c588ac0701e13468b23e905",
+    "descriptor": "da7da0308d23dbe24d6e4005dcd7873a058c645a4fe841b52b300e0ee33bbef0",
     "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}",
     "policy": "baseline",
     "rejected": [],
@@ -8579,85 +8424,43 @@
   "dropout_backward-float16-257|first_use": [
    {
     "artifact": {
-     "cubecl.ir": "ab970c72733cc372a3748fd573939e2dd8b06006767e188d06c35c1a281cc3d5",
-     "kernel.cu": "4370445068c7f62f4f80c07578decde6386a867e00617e0a25dcf592b30cb866",
-     "kernel.ptx": "fe7e61dc32638e81d187701210064a1ec2814ca70d4da1408f53ca008a7d473b",
+     "cubecl.ir": "869c45acc3ae5222f7ef001fec92670957ff221035748e705b93f6b30b9a34d8",
+     "kernel.cu": "8a72bb1b130df99b7b7f53ec14be53fbff84b916ea303d90bcb8f449020e0833",
+     "kernel.ptx": "e5c228b70a808968f83f08640f0aaab167197b4e7b53afde0d7fed450d4cb523",
      "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
     },
-    "candidates": [],
-    "compiled": [
-     {
-      "cubecl.ir": "ab970c72733cc372a3748fd573939e2dd8b06006767e188d06c35c1a281cc3d5",
-      "kernel.cu": "4370445068c7f62f4f80c07578decde6386a867e00617e0a25dcf592b30cb866",
-      "kernel.ptx": "fe7e61dc32638e81d187701210064a1ec2814ca70d4da1408f53ca008a7d473b",
-      "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
-     }
-    ],
-    "descriptor": "aedf9625a7ca8fdf1bb15dd4f08a5a75bea229007a272719c52d2ff114e00b05",
-    "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}",
-    "policy": "first_use",
-    "rejected": [],
-    "role": "pointwise",
-    "selections": []
-   },
-   {
-    "artifact": {
-     "cubecl.ir": "3bb1ca59eea255c6545dca9f154d1f650e552224760003c713d2e0b0c90b871f",
-     "kernel.cu": "7b6b73c03402cd8b3fa172040b39e3f620d10a9b78a0f462d21d9b44b3519c08",
-     "kernel.ptx": "e9af242dcb5d302d87ec59c62104b89d85bf415ac55444efd917a2ca8428db6b",
-     "plan": "{\"elements_per_unit\":4,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]}"
-    },
     "candidates": [
-     "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]}",
-     "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[64,1,1]}",
-     "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}",
-     "{\"elements_per_unit\":4,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]}"
+     "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
     ],
     "compiled": [
      {
-      "cubecl.ir": "3bb1ca59eea255c6545dca9f154d1f650e552224760003c713d2e0b0c90b871f",
-      "kernel.cu": "7b6b73c03402cd8b3fa172040b39e3f620d10a9b78a0f462d21d9b44b3519c08",
-      "kernel.ptx": "e9af242dcb5d302d87ec59c62104b89d85bf415ac55444efd917a2ca8428db6b",
-      "plan": "{\"elements_per_unit\":4,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]}"
-     },
-     {
-      "cubecl.ir": "4ccf41eb5bdf70f2320c203dedc63b1e1b3fe7ba281040a4c6227d16da05772b",
-      "kernel.cu": "33f0590afb293421569ebccf5b689843e2ddecc9119baf0876fc08d584a3ff43",
-      "kernel.ptx": "f023c4092c2ca8cb020fc6d9679aa2fe606989978517c6083043694f4e9468ed",
-      "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]}"
-     },
-     {
-      "cubecl.ir": "5a2b876a064e1c75360bbceeb3f1e349f09d07fe0884444848be30fbcd62a137",
-      "kernel.cu": "45dd7435762aea64220fd50f61804d1e05edfc1dd43913303daa672c1c4b9db7",
-      "kernel.ptx": "99823c8089a244232ec9cec98adc83411396ba581c6f58bbc998f809f3d39bc1",
-      "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[64,1,1]}"
-     },
-     {
-      "cubecl.ir": "6133f8a0a22636ae6aee86ed125dd313ac8f903cfaff357ad233ab7df9946773",
-      "kernel.cu": "a28ee0a2c785d2065783df1d0484df4481212d34d5f8ed7aba98fb434fff9a6b",
-      "kernel.ptx": "14b53645e1a89b6f4e85611eca9a98e5f0b2da76423813974514b61d903823e0",
+      "cubecl.ir": "869c45acc3ae5222f7ef001fec92670957ff221035748e705b93f6b30b9a34d8",
+      "kernel.cu": "8a72bb1b130df99b7b7f53ec14be53fbff84b916ea303d90bcb8f449020e0833",
+      "kernel.ptx": "e5c228b70a808968f83f08640f0aaab167197b4e7b53afde0d7fed450d4cb523",
       "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
      }
     ],
-    "descriptor": "90abb9c2a5b028d8a91426a91514e048101be1d46c588ac0701e13468b23e905",
-    "plan": "{\"elements_per_unit\":4,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]}",
+    "descriptor": "da7da0308d23dbe24d6e4005dcd7873a058c645a4fe841b52b300e0ee33bbef0",
+    "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}",
     "policy": "first_use",
     "rejected": [
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"private_accumulators\":2,\"strategy\":\"shared_tree_multi_accumulator\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"private_accumulators\":4,\"strategy\":\"shared_tree_multi_accumulator\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"bounded_column_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"column requires an exact qualified FP16/BF16 template\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[64,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"shared_tree\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"shared_tree\",\"vector_width\":1,\"version\":2,\"workgroup\":[64,1,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"shared_tree_compensated\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"shared_tree_compensated\",\"vector_width\":1,\"version\":2,\"workgroup\":[512,1,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"shared_tree_reduction_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"wrong semantic family\"}",
-     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":2,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"unsupported storage transaction width\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":2,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":2,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"unsupported storage transaction width\"}",
-     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":2,\"version\":2,\"workgroup\":[64,1,1]},\"reason\":\"unsupported storage transaction width\"}",
-     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":4,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"unsupported storage transaction width\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":2,\"version\":2,\"workgroup\":[64,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":4,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":4,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"unsupported storage transaction width\"}",
-     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":4,\"version\":2,\"workgroup\":[64,1,1]},\"reason\":\"unsupported storage transaction width\"}",
-     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":8,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"unsupported storage transaction width\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":4,\"version\":2,\"workgroup\":[64,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":8,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":8,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"unsupported storage transaction width\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":32,\"private_accumulators\":4,\"private_merge\":\"adjacent\",\"strategy\":\"plane_shared_load_batch\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":32,\"private_accumulators\":4,\"private_merge\":\"adjacent\",\"strategy\":\"plane_shared_reference512\",\"vector_width\":1,\"version\":2,\"workgroup\":[512,1,1]},\"reason\":\"wrong semantic family\"}",
@@ -8677,12 +8480,11 @@
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":32,\"plane_width\":0,\"strategy\":\"coalesced_columns\",\"vector_width\":1,\"version\":2,\"workgroup\":[32,8,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":4,\"plane_width\":32,\"strategy\":\"independent_planes\",\"vector_width\":1,\"version\":2,\"workgroup\":[32,4,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":4,\"plane_width\":32,\"strategy\":\"independent_planes_final9\",\"vector_width\":1,\"version\":2,\"workgroup\":[32,4,1]},\"reason\":\"qualified final requires pure constant9 FP32 sum with scalar outer\"}",
-     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":8,\"plane_width\":32,\"strategy\":\"independent_planes\",\"vector_width\":1,\"version\":2,\"workgroup\":[32,8,1]},\"reason\":\"wrong semantic family\"}"
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":8,\"plane_width\":32,\"strategy\":\"independent_planes\",\"vector_width\":1,\"version\":2,\"workgroup\":[32,8,1]},\"reason\":\"wrong semantic family\"}",
+     "{\"plan\":{\"elements_per_unit\":4,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}"
     ],
     "role": "pointwise",
-    "selections": [
-     "{\"key_data\":{\"bucket\":[3],\"catalog\":[{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[64,1,1]},{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]},{\"elements_per_unit\":4,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]}],\"reduction_context\":null,\"runtime_facts\":[[16,16,16,16]],\"semantic\":{\"buffers\":[{\"access\":\"read\",\"dtype\":\"float32\",\"offset\":{\"op\":\"constant\",\"value\":0},\"size\":[{\"op\":\"scalar\",\"slot\":0}],\"stride\":[{\"op\":\"constant\",\"value\":1}]},{\"access\":\"read\",\"dtype\":\"float16\",\"offset\":{\"op\":\"constant\",\"value\":0},\"size\":[{\"op\":\"scalar\",\"slot\":0}],\"stride\":[{\"op\":\"constant\",\"value\":1}]},{\"access\":\"write\",\"dtype\":\"bool\",\"offset\":{\"op\":\"constant\",\"value\":0},\"size\":[{\"op\":\"scalar\",\"slot\":0}],\"stride\":[{\"op\":\"constant\",\"value\":1}]},{\"access\":\"write\",\"dtype\":\"float16\",\"offset\":{\"op\":\"constant\",\"value\":0},\"size\":[{\"op\":\"scalar\",\"slot\":0}],\"stride\":[{\"op\":\"constant\",\"value\":1}]}],\"effects\":{\"mutation\":false,\"rng\":null},\"index_dtype\":\"int64\",\"numel\":{\"op\":\"scalar\",\"slot\":0},\"ops\":[{\"args\":[],\"buffer\":0,\"dtype\":\"float32\",\"id\":\"tmp0\",\"index\":{\"op\":\"linear\"},\"op\":\"load\",\"semantic_dtype\":\"float32\"},{\"args\":[\"tmp0\"],\"dtype\":\"float16\",\"id\":\"tmp1\",\"op\":\"cast\",\"semantic_dtype\":\"float16\"},{\"args\":[\"tmp1\"],\"dtype\":\"float32\",\"id\":\"tmp2\",\"op\":\"cast\",\"semantic_dtype\":\"float16\"},{\"args\":[],\"dtype\":\"float32\",\"id\":\"tmp3\",\"op\":\"constant\",\"semantic_dtype\":\"float16\",\"value\":0.25},{\"args\":[\"tmp2\",\"tmp3\"],\"dtype\":\"bool\",\"id\":\"tmp4\",\"op\":\"gt\",\"semantic_dtype\":\"bool\"},{\"args\":[\"tmp4\"],\"buffer\":2,\"dtype\":\"bool\",\"index\":{\"op\":\"linear\"},\"op\":\"store\",\"semantic_dtype\":\"bool\"},{\"args\":[\"tmp4\"],\"dtype\":\"float32\",\"id\":\"tmp5\",\"op\":\"cast\",\"semantic_dtype\":\"float16\"},{\"args\":[],\"buffer\":1,\"dtype\":\"float16\",\"id\":\"tmp6\",\"index\":{\"op\":\"linear\"},\"op\":\"load\",\"semantic_dtype\":\"float16\"},{\"args\":[\"tmp6\"],\"dtype\":\"float32\",\"id\":\"tmp7\",\"op\":\"cast\",\"semantic_dtype\":\"float16\"},{\"args\":[\"tmp5\",\"tmp7\"],\"dtype\":\"float32\",\"id\":\"tmp8\",\"op\":\"mul\",\"semantic_dtype\":\"float16\"},{\"args\":[\"tmp8\"],\"dtype\":\"float16\",\"id\":\"tmp9\",\"op\":\"cast\",\"semantic_dtype\":\"float16\"},{\"args\":[\"tmp9\"],\"dtype\":\"float32\",\"id\":\"tmp10\",\"op\":\"cast\",\"semantic_dtype\":\"float16\"},{\"args\":[],\"dtype\":\"float32\",\"id\":\"tmp11\",\"op\":\"constant\",\"semantic_dtype\":\"float16\",\"value\":1.3333333333333333},{\"args\":[\"tmp10\",\"tmp11\"],\"dtype\":\"float32\",\"id\":\"tmp12\",\"op\":\"mul\",\"semantic_dtype\":\"float16\"},{\"args\":[\"tmp12\"],\"dtype\":\"float16\",\"id\":\"tmp13\",\"op\":\"cast\",\"semantic_dtype\":\"float16\"},{\"args\":[\"tmp13\"],\"dtype\":\"float32\",\"id\":\"tmp14\",\"op\":\"cast\",\"semantic_dtype\":\"float16\"},{\"args\":[\"tmp14\"],\"dtype\":\"float16\",\"id\":\"tmp15\",\"op\":\"cast\",\"semantic_dtype\":\"float16\"},{\"args\":[\"tmp15\"],\"buffer\":3,\"dtype\":\"float16\",\"index\":{\"op\":\"linear\"},\"op\":\"store\",\"semantic_dtype\":\"float16\"}],\"scalars\":[{\"dtype\":\"int64\",\"id\":0,\"positive\":true}],\"schema\":4}},\"winner\":\"{\\\"elements_per_unit\\\":4,\\\"outputs_per_workgroup\\\":1,\\\"plane_width\\\":0,\\\"strategy\\\":\\\"scalar_pointwise\\\",\\\"vector_width\\\":1,\\\"version\\\":2,\\\"workgroup\\\":[128,1,1]}\"}"
-    ]
+    "selections": []
    },
    {
     "artifact": {
@@ -8772,44 +8574,21 @@
   "dropout_backward-float16-65539|baseline": [
    {
     "artifact": {
-     "cubecl.ir": "ab970c72733cc372a3748fd573939e2dd8b06006767e188d06c35c1a281cc3d5",
-     "kernel.cu": "4370445068c7f62f4f80c07578decde6386a867e00617e0a25dcf592b30cb866",
-     "kernel.ptx": "fe7e61dc32638e81d187701210064a1ec2814ca70d4da1408f53ca008a7d473b",
+     "cubecl.ir": "869c45acc3ae5222f7ef001fec92670957ff221035748e705b93f6b30b9a34d8",
+     "kernel.cu": "8a72bb1b130df99b7b7f53ec14be53fbff84b916ea303d90bcb8f449020e0833",
+     "kernel.ptx": "e5c228b70a808968f83f08640f0aaab167197b4e7b53afde0d7fed450d4cb523",
      "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
     },
     "candidates": [],
     "compiled": [
      {
-      "cubecl.ir": "ab970c72733cc372a3748fd573939e2dd8b06006767e188d06c35c1a281cc3d5",
-      "kernel.cu": "4370445068c7f62f4f80c07578decde6386a867e00617e0a25dcf592b30cb866",
-      "kernel.ptx": "fe7e61dc32638e81d187701210064a1ec2814ca70d4da1408f53ca008a7d473b",
+      "cubecl.ir": "869c45acc3ae5222f7ef001fec92670957ff221035748e705b93f6b30b9a34d8",
+      "kernel.cu": "8a72bb1b130df99b7b7f53ec14be53fbff84b916ea303d90bcb8f449020e0833",
+      "kernel.ptx": "e5c228b70a808968f83f08640f0aaab167197b4e7b53afde0d7fed450d4cb523",
       "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
      }
     ],
-    "descriptor": "aedf9625a7ca8fdf1bb15dd4f08a5a75bea229007a272719c52d2ff114e00b05",
-    "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}",
-    "policy": "baseline",
-    "rejected": [],
-    "role": "pointwise",
-    "selections": []
-   },
-   {
-    "artifact": {
-     "cubecl.ir": "6133f8a0a22636ae6aee86ed125dd313ac8f903cfaff357ad233ab7df9946773",
-     "kernel.cu": "a28ee0a2c785d2065783df1d0484df4481212d34d5f8ed7aba98fb434fff9a6b",
-     "kernel.ptx": "14b53645e1a89b6f4e85611eca9a98e5f0b2da76423813974514b61d903823e0",
-     "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
-    },
-    "candidates": [],
-    "compiled": [
-     {
-      "cubecl.ir": "6133f8a0a22636ae6aee86ed125dd313ac8f903cfaff357ad233ab7df9946773",
-      "kernel.cu": "a28ee0a2c785d2065783df1d0484df4481212d34d5f8ed7aba98fb434fff9a6b",
-      "kernel.ptx": "14b53645e1a89b6f4e85611eca9a98e5f0b2da76423813974514b61d903823e0",
-      "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
-     }
-    ],
-    "descriptor": "90abb9c2a5b028d8a91426a91514e048101be1d46c588ac0701e13468b23e905",
+    "descriptor": "da7da0308d23dbe24d6e4005dcd7873a058c645a4fe841b52b300e0ee33bbef0",
     "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}",
     "policy": "baseline",
     "rejected": [],
@@ -8843,85 +8622,43 @@
   "dropout_backward-float16-65539|first_use": [
    {
     "artifact": {
-     "cubecl.ir": "ab970c72733cc372a3748fd573939e2dd8b06006767e188d06c35c1a281cc3d5",
-     "kernel.cu": "4370445068c7f62f4f80c07578decde6386a867e00617e0a25dcf592b30cb866",
-     "kernel.ptx": "fe7e61dc32638e81d187701210064a1ec2814ca70d4da1408f53ca008a7d473b",
+     "cubecl.ir": "869c45acc3ae5222f7ef001fec92670957ff221035748e705b93f6b30b9a34d8",
+     "kernel.cu": "8a72bb1b130df99b7b7f53ec14be53fbff84b916ea303d90bcb8f449020e0833",
+     "kernel.ptx": "e5c228b70a808968f83f08640f0aaab167197b4e7b53afde0d7fed450d4cb523",
      "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
     },
-    "candidates": [],
-    "compiled": [
-     {
-      "cubecl.ir": "ab970c72733cc372a3748fd573939e2dd8b06006767e188d06c35c1a281cc3d5",
-      "kernel.cu": "4370445068c7f62f4f80c07578decde6386a867e00617e0a25dcf592b30cb866",
-      "kernel.ptx": "fe7e61dc32638e81d187701210064a1ec2814ca70d4da1408f53ca008a7d473b",
-      "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
-     }
-    ],
-    "descriptor": "aedf9625a7ca8fdf1bb15dd4f08a5a75bea229007a272719c52d2ff114e00b05",
-    "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}",
-    "policy": "first_use",
-    "rejected": [],
-    "role": "pointwise",
-    "selections": []
-   },
-   {
-    "artifact": {
-     "cubecl.ir": "3bb1ca59eea255c6545dca9f154d1f650e552224760003c713d2e0b0c90b871f",
-     "kernel.cu": "7b6b73c03402cd8b3fa172040b39e3f620d10a9b78a0f462d21d9b44b3519c08",
-     "kernel.ptx": "e9af242dcb5d302d87ec59c62104b89d85bf415ac55444efd917a2ca8428db6b",
-     "plan": "{\"elements_per_unit\":4,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]}"
-    },
     "candidates": [
-     "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]}",
-     "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[64,1,1]}",
-     "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}",
-     "{\"elements_per_unit\":4,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]}"
+     "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
     ],
     "compiled": [
      {
-      "cubecl.ir": "3bb1ca59eea255c6545dca9f154d1f650e552224760003c713d2e0b0c90b871f",
-      "kernel.cu": "7b6b73c03402cd8b3fa172040b39e3f620d10a9b78a0f462d21d9b44b3519c08",
-      "kernel.ptx": "e9af242dcb5d302d87ec59c62104b89d85bf415ac55444efd917a2ca8428db6b",
-      "plan": "{\"elements_per_unit\":4,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]}"
-     },
-     {
-      "cubecl.ir": "4ccf41eb5bdf70f2320c203dedc63b1e1b3fe7ba281040a4c6227d16da05772b",
-      "kernel.cu": "33f0590afb293421569ebccf5b689843e2ddecc9119baf0876fc08d584a3ff43",
-      "kernel.ptx": "f023c4092c2ca8cb020fc6d9679aa2fe606989978517c6083043694f4e9468ed",
-      "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]}"
-     },
-     {
-      "cubecl.ir": "5a2b876a064e1c75360bbceeb3f1e349f09d07fe0884444848be30fbcd62a137",
-      "kernel.cu": "45dd7435762aea64220fd50f61804d1e05edfc1dd43913303daa672c1c4b9db7",
-      "kernel.ptx": "99823c8089a244232ec9cec98adc83411396ba581c6f58bbc998f809f3d39bc1",
-      "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[64,1,1]}"
-     },
-     {
-      "cubecl.ir": "6133f8a0a22636ae6aee86ed125dd313ac8f903cfaff357ad233ab7df9946773",
-      "kernel.cu": "a28ee0a2c785d2065783df1d0484df4481212d34d5f8ed7aba98fb434fff9a6b",
-      "kernel.ptx": "14b53645e1a89b6f4e85611eca9a98e5f0b2da76423813974514b61d903823e0",
+      "cubecl.ir": "869c45acc3ae5222f7ef001fec92670957ff221035748e705b93f6b30b9a34d8",
+      "kernel.cu": "8a72bb1b130df99b7b7f53ec14be53fbff84b916ea303d90bcb8f449020e0833",
+      "kernel.ptx": "e5c228b70a808968f83f08640f0aaab167197b4e7b53afde0d7fed450d4cb523",
       "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
      }
     ],
-    "descriptor": "90abb9c2a5b028d8a91426a91514e048101be1d46c588ac0701e13468b23e905",
-    "plan": "{\"elements_per_unit\":4,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]}",
+    "descriptor": "da7da0308d23dbe24d6e4005dcd7873a058c645a4fe841b52b300e0ee33bbef0",
+    "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}",
     "policy": "first_use",
     "rejected": [
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"private_accumulators\":2,\"strategy\":\"shared_tree_multi_accumulator\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"private_accumulators\":4,\"strategy\":\"shared_tree_multi_accumulator\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"bounded_column_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"column requires an exact qualified FP16/BF16 template\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[64,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"shared_tree\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"shared_tree\",\"vector_width\":1,\"version\":2,\"workgroup\":[64,1,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"shared_tree_compensated\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"shared_tree_compensated\",\"vector_width\":1,\"version\":2,\"workgroup\":[512,1,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"shared_tree_reduction_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"wrong semantic family\"}",
-     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":2,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"unsupported storage transaction width\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":2,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":2,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"unsupported storage transaction width\"}",
-     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":2,\"version\":2,\"workgroup\":[64,1,1]},\"reason\":\"unsupported storage transaction width\"}",
-     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":4,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"unsupported storage transaction width\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":2,\"version\":2,\"workgroup\":[64,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":4,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":4,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"unsupported storage transaction width\"}",
-     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":4,\"version\":2,\"workgroup\":[64,1,1]},\"reason\":\"unsupported storage transaction width\"}",
-     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":8,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"unsupported storage transaction width\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":4,\"version\":2,\"workgroup\":[64,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":8,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":8,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"unsupported storage transaction width\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":32,\"private_accumulators\":4,\"private_merge\":\"adjacent\",\"strategy\":\"plane_shared_load_batch\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":32,\"private_accumulators\":4,\"private_merge\":\"adjacent\",\"strategy\":\"plane_shared_reference512\",\"vector_width\":1,\"version\":2,\"workgroup\":[512,1,1]},\"reason\":\"wrong semantic family\"}",
@@ -8941,12 +8678,11 @@
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":32,\"plane_width\":0,\"strategy\":\"coalesced_columns\",\"vector_width\":1,\"version\":2,\"workgroup\":[32,8,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":4,\"plane_width\":32,\"strategy\":\"independent_planes\",\"vector_width\":1,\"version\":2,\"workgroup\":[32,4,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":4,\"plane_width\":32,\"strategy\":\"independent_planes_final9\",\"vector_width\":1,\"version\":2,\"workgroup\":[32,4,1]},\"reason\":\"qualified final requires pure constant9 FP32 sum with scalar outer\"}",
-     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":8,\"plane_width\":32,\"strategy\":\"independent_planes\",\"vector_width\":1,\"version\":2,\"workgroup\":[32,8,1]},\"reason\":\"wrong semantic family\"}"
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":8,\"plane_width\":32,\"strategy\":\"independent_planes\",\"vector_width\":1,\"version\":2,\"workgroup\":[32,8,1]},\"reason\":\"wrong semantic family\"}",
+     "{\"plan\":{\"elements_per_unit\":4,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}"
     ],
     "role": "pointwise",
-    "selections": [
-     "{\"key_data\":{\"bucket\":[5],\"catalog\":[{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[64,1,1]},{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]},{\"elements_per_unit\":4,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]}],\"reduction_context\":null,\"runtime_facts\":[[16,16,16,16]],\"semantic\":{\"buffers\":[{\"access\":\"read\",\"dtype\":\"float32\",\"offset\":{\"op\":\"constant\",\"value\":0},\"size\":[{\"op\":\"scalar\",\"slot\":0}],\"stride\":[{\"op\":\"constant\",\"value\":1}]},{\"access\":\"read\",\"dtype\":\"float16\",\"offset\":{\"op\":\"constant\",\"value\":0},\"size\":[{\"op\":\"scalar\",\"slot\":0}],\"stride\":[{\"op\":\"constant\",\"value\":1}]},{\"access\":\"write\",\"dtype\":\"bool\",\"offset\":{\"op\":\"constant\",\"value\":0},\"size\":[{\"op\":\"scalar\",\"slot\":0}],\"stride\":[{\"op\":\"constant\",\"value\":1}]},{\"access\":\"write\",\"dtype\":\"float16\",\"offset\":{\"op\":\"constant\",\"value\":0},\"size\":[{\"op\":\"scalar\",\"slot\":0}],\"stride\":[{\"op\":\"constant\",\"value\":1}]}],\"effects\":{\"mutation\":false,\"rng\":null},\"index_dtype\":\"int64\",\"numel\":{\"op\":\"scalar\",\"slot\":0},\"ops\":[{\"args\":[],\"buffer\":0,\"dtype\":\"float32\",\"id\":\"tmp0\",\"index\":{\"op\":\"linear\"},\"op\":\"load\",\"semantic_dtype\":\"float32\"},{\"args\":[\"tmp0\"],\"dtype\":\"float16\",\"id\":\"tmp1\",\"op\":\"cast\",\"semantic_dtype\":\"float16\"},{\"args\":[\"tmp1\"],\"dtype\":\"float32\",\"id\":\"tmp2\",\"op\":\"cast\",\"semantic_dtype\":\"float16\"},{\"args\":[],\"dtype\":\"float32\",\"id\":\"tmp3\",\"op\":\"constant\",\"semantic_dtype\":\"float16\",\"value\":0.25},{\"args\":[\"tmp2\",\"tmp3\"],\"dtype\":\"bool\",\"id\":\"tmp4\",\"op\":\"gt\",\"semantic_dtype\":\"bool\"},{\"args\":[\"tmp4\"],\"buffer\":2,\"dtype\":\"bool\",\"index\":{\"op\":\"linear\"},\"op\":\"store\",\"semantic_dtype\":\"bool\"},{\"args\":[\"tmp4\"],\"dtype\":\"float32\",\"id\":\"tmp5\",\"op\":\"cast\",\"semantic_dtype\":\"float16\"},{\"args\":[],\"buffer\":1,\"dtype\":\"float16\",\"id\":\"tmp6\",\"index\":{\"op\":\"linear\"},\"op\":\"load\",\"semantic_dtype\":\"float16\"},{\"args\":[\"tmp6\"],\"dtype\":\"float32\",\"id\":\"tmp7\",\"op\":\"cast\",\"semantic_dtype\":\"float16\"},{\"args\":[\"tmp5\",\"tmp7\"],\"dtype\":\"float32\",\"id\":\"tmp8\",\"op\":\"mul\",\"semantic_dtype\":\"float16\"},{\"args\":[\"tmp8\"],\"dtype\":\"float16\",\"id\":\"tmp9\",\"op\":\"cast\",\"semantic_dtype\":\"float16\"},{\"args\":[\"tmp9\"],\"dtype\":\"float32\",\"id\":\"tmp10\",\"op\":\"cast\",\"semantic_dtype\":\"float16\"},{\"args\":[],\"dtype\":\"float32\",\"id\":\"tmp11\",\"op\":\"constant\",\"semantic_dtype\":\"float16\",\"value\":1.3333333333333333},{\"args\":[\"tmp10\",\"tmp11\"],\"dtype\":\"float32\",\"id\":\"tmp12\",\"op\":\"mul\",\"semantic_dtype\":\"float16\"},{\"args\":[\"tmp12\"],\"dtype\":\"float16\",\"id\":\"tmp13\",\"op\":\"cast\",\"semantic_dtype\":\"float16\"},{\"args\":[\"tmp13\"],\"dtype\":\"float32\",\"id\":\"tmp14\",\"op\":\"cast\",\"semantic_dtype\":\"float16\"},{\"args\":[\"tmp14\"],\"dtype\":\"float16\",\"id\":\"tmp15\",\"op\":\"cast\",\"semantic_dtype\":\"float16\"},{\"args\":[\"tmp15\"],\"buffer\":3,\"dtype\":\"float16\",\"index\":{\"op\":\"linear\"},\"op\":\"store\",\"semantic_dtype\":\"float16\"}],\"scalars\":[{\"dtype\":\"int64\",\"id\":0,\"positive\":true}],\"schema\":4}},\"winner\":\"{\\\"elements_per_unit\\\":4,\\\"outputs_per_workgroup\\\":1,\\\"plane_width\\\":0,\\\"strategy\\\":\\\"scalar_pointwise\\\",\\\"vector_width\\\":1,\\\"version\\\":2,\\\"workgroup\\\":[128,1,1]}\"}"
-    ]
+    "selections": []
    },
    {
     "artifact": {
@@ -9036,44 +8772,21 @@
   "dropout_backward-float32-257|baseline": [
    {
     "artifact": {
-     "cubecl.ir": "ab970c72733cc372a3748fd573939e2dd8b06006767e188d06c35c1a281cc3d5",
-     "kernel.cu": "4370445068c7f62f4f80c07578decde6386a867e00617e0a25dcf592b30cb866",
-     "kernel.ptx": "fe7e61dc32638e81d187701210064a1ec2814ca70d4da1408f53ca008a7d473b",
+     "cubecl.ir": "eea8e7171f6191736df1f655df828de86de372ad4df2b96c818f9bc5ae01e26c",
+     "kernel.cu": "c55649def47501e9c020ee19f910c0380bdf52a34129ddc2996ccc31b4665d0a",
+     "kernel.ptx": "30b77e6c84f07d9d56d7a7e0d07741854691aa54eba90f2fb38ab1936619a17a",
      "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
     },
     "candidates": [],
     "compiled": [
      {
-      "cubecl.ir": "ab970c72733cc372a3748fd573939e2dd8b06006767e188d06c35c1a281cc3d5",
-      "kernel.cu": "4370445068c7f62f4f80c07578decde6386a867e00617e0a25dcf592b30cb866",
-      "kernel.ptx": "fe7e61dc32638e81d187701210064a1ec2814ca70d4da1408f53ca008a7d473b",
+      "cubecl.ir": "eea8e7171f6191736df1f655df828de86de372ad4df2b96c818f9bc5ae01e26c",
+      "kernel.cu": "c55649def47501e9c020ee19f910c0380bdf52a34129ddc2996ccc31b4665d0a",
+      "kernel.ptx": "30b77e6c84f07d9d56d7a7e0d07741854691aa54eba90f2fb38ab1936619a17a",
       "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
      }
     ],
-    "descriptor": "aedf9625a7ca8fdf1bb15dd4f08a5a75bea229007a272719c52d2ff114e00b05",
-    "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}",
-    "policy": "baseline",
-    "rejected": [],
-    "role": "pointwise",
-    "selections": []
-   },
-   {
-    "artifact": {
-     "cubecl.ir": "e7097cf3a89595461fa1c6526a6b700c2e49d11169deca18af1ce2bd4f931b73",
-     "kernel.cu": "4425df3e0cd60f290c99e0b565afc3469b87ede7a6615711b20ca0c22d86bf65",
-     "kernel.ptx": "5ac9d5f581cd0bceedf4a10ca37eec906e13930aa626a33054db8cf6dcf2e690",
-     "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
-    },
-    "candidates": [],
-    "compiled": [
-     {
-      "cubecl.ir": "e7097cf3a89595461fa1c6526a6b700c2e49d11169deca18af1ce2bd4f931b73",
-      "kernel.cu": "4425df3e0cd60f290c99e0b565afc3469b87ede7a6615711b20ca0c22d86bf65",
-      "kernel.ptx": "5ac9d5f581cd0bceedf4a10ca37eec906e13930aa626a33054db8cf6dcf2e690",
-      "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
-     }
-    ],
-    "descriptor": "b42a62422c6575654c3ae57fdbf0ccfe6be9c1ed72bd01d7707ac6ee3c4cf3ec",
+    "descriptor": "cf034b4582d44a2c4c5a242e50e3b6e9d92efb2a0eb9a03c2015e0dcc63f0fad",
     "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}",
     "policy": "baseline",
     "rejected": [],
@@ -9107,85 +8820,43 @@
   "dropout_backward-float32-257|first_use": [
    {
     "artifact": {
-     "cubecl.ir": "ab970c72733cc372a3748fd573939e2dd8b06006767e188d06c35c1a281cc3d5",
-     "kernel.cu": "4370445068c7f62f4f80c07578decde6386a867e00617e0a25dcf592b30cb866",
-     "kernel.ptx": "fe7e61dc32638e81d187701210064a1ec2814ca70d4da1408f53ca008a7d473b",
+     "cubecl.ir": "eea8e7171f6191736df1f655df828de86de372ad4df2b96c818f9bc5ae01e26c",
+     "kernel.cu": "c55649def47501e9c020ee19f910c0380bdf52a34129ddc2996ccc31b4665d0a",
+     "kernel.ptx": "30b77e6c84f07d9d56d7a7e0d07741854691aa54eba90f2fb38ab1936619a17a",
      "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
     },
-    "candidates": [],
-    "compiled": [
-     {
-      "cubecl.ir": "ab970c72733cc372a3748fd573939e2dd8b06006767e188d06c35c1a281cc3d5",
-      "kernel.cu": "4370445068c7f62f4f80c07578decde6386a867e00617e0a25dcf592b30cb866",
-      "kernel.ptx": "fe7e61dc32638e81d187701210064a1ec2814ca70d4da1408f53ca008a7d473b",
-      "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
-     }
-    ],
-    "descriptor": "aedf9625a7ca8fdf1bb15dd4f08a5a75bea229007a272719c52d2ff114e00b05",
-    "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}",
-    "policy": "first_use",
-    "rejected": [],
-    "role": "pointwise",
-    "selections": []
-   },
-   {
-    "artifact": {
-     "cubecl.ir": "7adcab1a11c3b117f39160b8cd3c4a99fa8db3d3d970df3510e4bfd717ce31bd",
-     "kernel.cu": "0ae470549905b425036bab40f28cd2aaa7211d7d82c667ac6a2b7f73e471c805",
-     "kernel.ptx": "32757b39c9389167d3da4efe1d7a3ec79c31615942ea16f3c948cc63b1392ee1",
-     "plan": "{\"elements_per_unit\":4,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]}"
-    },
     "candidates": [
-     "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]}",
-     "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[64,1,1]}",
-     "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}",
-     "{\"elements_per_unit\":4,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]}"
+     "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
     ],
     "compiled": [
      {
-      "cubecl.ir": "6651ec4f2d25d4f14e6b239b9f72849fcb3717d415326bcffea0044318e86f77",
-      "kernel.cu": "eb42a30978c2b33d0ce174d5686e8f97da6d9dc372a0fef14f80741ac1c75951",
-      "kernel.ptx": "3763e68e0eb985b0f66ff7830907600d7b78d75926f6cf50d3f38490b77de1a0",
-      "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[64,1,1]}"
-     },
-     {
-      "cubecl.ir": "7adcab1a11c3b117f39160b8cd3c4a99fa8db3d3d970df3510e4bfd717ce31bd",
-      "kernel.cu": "0ae470549905b425036bab40f28cd2aaa7211d7d82c667ac6a2b7f73e471c805",
-      "kernel.ptx": "32757b39c9389167d3da4efe1d7a3ec79c31615942ea16f3c948cc63b1392ee1",
-      "plan": "{\"elements_per_unit\":4,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]}"
-     },
-     {
-      "cubecl.ir": "9afc13dea24addc8a2320a1413056de44879e969512ccc35cad377e5130dd63c",
-      "kernel.cu": "10b012af7920f4dc698bf7e2e152ac07b7735a5ff5055e73c43cbba3600a1eda",
-      "kernel.ptx": "253298cf54271df4e12301e6064769595d3cd6b8d31a2ea658bd74ee9da7aa90",
-      "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]}"
-     },
-     {
-      "cubecl.ir": "e7097cf3a89595461fa1c6526a6b700c2e49d11169deca18af1ce2bd4f931b73",
-      "kernel.cu": "4425df3e0cd60f290c99e0b565afc3469b87ede7a6615711b20ca0c22d86bf65",
-      "kernel.ptx": "5ac9d5f581cd0bceedf4a10ca37eec906e13930aa626a33054db8cf6dcf2e690",
+      "cubecl.ir": "eea8e7171f6191736df1f655df828de86de372ad4df2b96c818f9bc5ae01e26c",
+      "kernel.cu": "c55649def47501e9c020ee19f910c0380bdf52a34129ddc2996ccc31b4665d0a",
+      "kernel.ptx": "30b77e6c84f07d9d56d7a7e0d07741854691aa54eba90f2fb38ab1936619a17a",
       "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
      }
     ],
-    "descriptor": "b42a62422c6575654c3ae57fdbf0ccfe6be9c1ed72bd01d7707ac6ee3c4cf3ec",
-    "plan": "{\"elements_per_unit\":4,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]}",
+    "descriptor": "cf034b4582d44a2c4c5a242e50e3b6e9d92efb2a0eb9a03c2015e0dcc63f0fad",
+    "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}",
     "policy": "first_use",
     "rejected": [
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"private_accumulators\":2,\"strategy\":\"shared_tree_multi_accumulator\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"private_accumulators\":4,\"strategy\":\"shared_tree_multi_accumulator\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"bounded_column_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"column requires an exact qualified FP16/BF16 template\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[64,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"shared_tree\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"shared_tree\",\"vector_width\":1,\"version\":2,\"workgroup\":[64,1,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"shared_tree_compensated\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"shared_tree_compensated\",\"vector_width\":1,\"version\":2,\"workgroup\":[512,1,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"shared_tree_reduction_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"wrong semantic family\"}",
-     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":2,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"unsupported storage transaction width\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":2,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":2,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"unsupported storage transaction width\"}",
-     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":2,\"version\":2,\"workgroup\":[64,1,1]},\"reason\":\"unsupported storage transaction width\"}",
-     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":4,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"unsupported storage transaction width\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":2,\"version\":2,\"workgroup\":[64,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":4,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":4,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"unsupported storage transaction width\"}",
-     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":4,\"version\":2,\"workgroup\":[64,1,1]},\"reason\":\"unsupported storage transaction width\"}",
-     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":8,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"unsupported storage transaction width\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":4,\"version\":2,\"workgroup\":[64,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":8,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":8,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"unsupported storage transaction width\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":32,\"private_accumulators\":4,\"private_merge\":\"adjacent\",\"strategy\":\"plane_shared_load_batch\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":32,\"private_accumulators\":4,\"private_merge\":\"adjacent\",\"strategy\":\"plane_shared_reference512\",\"vector_width\":1,\"version\":2,\"workgroup\":[512,1,1]},\"reason\":\"wrong semantic family\"}",
@@ -9205,12 +8876,11 @@
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":32,\"plane_width\":0,\"strategy\":\"coalesced_columns\",\"vector_width\":1,\"version\":2,\"workgroup\":[32,8,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":4,\"plane_width\":32,\"strategy\":\"independent_planes\",\"vector_width\":1,\"version\":2,\"workgroup\":[32,4,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":4,\"plane_width\":32,\"strategy\":\"independent_planes_final9\",\"vector_width\":1,\"version\":2,\"workgroup\":[32,4,1]},\"reason\":\"qualified final requires pure constant9 FP32 sum with scalar outer\"}",
-     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":8,\"plane_width\":32,\"strategy\":\"independent_planes\",\"vector_width\":1,\"version\":2,\"workgroup\":[32,8,1]},\"reason\":\"wrong semantic family\"}"
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":8,\"plane_width\":32,\"strategy\":\"independent_planes\",\"vector_width\":1,\"version\":2,\"workgroup\":[32,8,1]},\"reason\":\"wrong semantic family\"}",
+     "{\"plan\":{\"elements_per_unit\":4,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}"
     ],
     "role": "pointwise",
-    "selections": [
-     "{\"key_data\":{\"bucket\":[3],\"catalog\":[{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[64,1,1]},{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]},{\"elements_per_unit\":4,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]}],\"reduction_context\":null,\"runtime_facts\":[[16,16,16,16]],\"semantic\":{\"buffers\":[{\"access\":\"read\",\"dtype\":\"float32\",\"offset\":{\"op\":\"constant\",\"value\":0},\"size\":[{\"op\":\"scalar\",\"slot\":0}],\"stride\":[{\"op\":\"constant\",\"value\":1}]},{\"access\":\"read\",\"dtype\":\"float32\",\"offset\":{\"op\":\"constant\",\"value\":0},\"size\":[{\"op\":\"scalar\",\"slot\":0}],\"stride\":[{\"op\":\"constant\",\"value\":1}]},{\"access\":\"write\",\"dtype\":\"bool\",\"offset\":{\"op\":\"constant\",\"value\":0},\"size\":[{\"op\":\"scalar\",\"slot\":0}],\"stride\":[{\"op\":\"constant\",\"value\":1}]},{\"access\":\"write\",\"dtype\":\"float32\",\"offset\":{\"op\":\"constant\",\"value\":0},\"size\":[{\"op\":\"scalar\",\"slot\":0}],\"stride\":[{\"op\":\"constant\",\"value\":1}]}],\"effects\":{\"mutation\":false,\"rng\":null},\"index_dtype\":\"int64\",\"numel\":{\"op\":\"scalar\",\"slot\":0},\"ops\":[{\"args\":[],\"buffer\":0,\"dtype\":\"float32\",\"id\":\"tmp0\",\"index\":{\"op\":\"linear\"},\"op\":\"load\",\"semantic_dtype\":\"float32\"},{\"args\":[],\"dtype\":\"float32\",\"id\":\"tmp1\",\"op\":\"constant\",\"semantic_dtype\":\"float32\",\"value\":0.25},{\"args\":[\"tmp0\",\"tmp1\"],\"dtype\":\"bool\",\"id\":\"tmp2\",\"op\":\"gt\",\"semantic_dtype\":\"bool\"},{\"args\":[\"tmp2\"],\"buffer\":2,\"dtype\":\"bool\",\"index\":{\"op\":\"linear\"},\"op\":\"store\",\"semantic_dtype\":\"bool\"},{\"args\":[\"tmp2\"],\"dtype\":\"float32\",\"id\":\"tmp3\",\"op\":\"cast\",\"semantic_dtype\":\"float32\"},{\"args\":[],\"buffer\":1,\"dtype\":\"float32\",\"id\":\"tmp4\",\"index\":{\"op\":\"linear\"},\"op\":\"load\",\"semantic_dtype\":\"float32\"},{\"args\":[\"tmp3\",\"tmp4\"],\"dtype\":\"float32\",\"id\":\"tmp5\",\"op\":\"mul\",\"semantic_dtype\":\"float32\"},{\"args\":[],\"dtype\":\"float32\",\"id\":\"tmp6\",\"op\":\"constant\",\"semantic_dtype\":\"float32\",\"value\":1.3333333333333333},{\"args\":[\"tmp5\",\"tmp6\"],\"dtype\":\"float32\",\"id\":\"tmp7\",\"op\":\"mul\",\"semantic_dtype\":\"float32\"},{\"args\":[\"tmp7\"],\"buffer\":3,\"dtype\":\"float32\",\"index\":{\"op\":\"linear\"},\"op\":\"store\",\"semantic_dtype\":\"float32\"}],\"scalars\":[{\"dtype\":\"int64\",\"id\":0,\"positive\":true}],\"schema\":4}},\"winner\":\"{\\\"elements_per_unit\\\":4,\\\"outputs_per_workgroup\\\":1,\\\"plane_width\\\":0,\\\"strategy\\\":\\\"scalar_pointwise\\\",\\\"vector_width\\\":1,\\\"version\\\":2,\\\"workgroup\\\":[128,1,1]}\"}"
-    ]
+    "selections": []
    },
    {
     "artifact": {
@@ -9300,44 +8970,21 @@
   "dropout_backward-float32-65539|baseline": [
    {
     "artifact": {
-     "cubecl.ir": "ab970c72733cc372a3748fd573939e2dd8b06006767e188d06c35c1a281cc3d5",
-     "kernel.cu": "4370445068c7f62f4f80c07578decde6386a867e00617e0a25dcf592b30cb866",
-     "kernel.ptx": "fe7e61dc32638e81d187701210064a1ec2814ca70d4da1408f53ca008a7d473b",
+     "cubecl.ir": "eea8e7171f6191736df1f655df828de86de372ad4df2b96c818f9bc5ae01e26c",
+     "kernel.cu": "c55649def47501e9c020ee19f910c0380bdf52a34129ddc2996ccc31b4665d0a",
+     "kernel.ptx": "30b77e6c84f07d9d56d7a7e0d07741854691aa54eba90f2fb38ab1936619a17a",
      "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
     },
     "candidates": [],
     "compiled": [
      {
-      "cubecl.ir": "ab970c72733cc372a3748fd573939e2dd8b06006767e188d06c35c1a281cc3d5",
-      "kernel.cu": "4370445068c7f62f4f80c07578decde6386a867e00617e0a25dcf592b30cb866",
-      "kernel.ptx": "fe7e61dc32638e81d187701210064a1ec2814ca70d4da1408f53ca008a7d473b",
+      "cubecl.ir": "eea8e7171f6191736df1f655df828de86de372ad4df2b96c818f9bc5ae01e26c",
+      "kernel.cu": "c55649def47501e9c020ee19f910c0380bdf52a34129ddc2996ccc31b4665d0a",
+      "kernel.ptx": "30b77e6c84f07d9d56d7a7e0d07741854691aa54eba90f2fb38ab1936619a17a",
       "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
      }
     ],
-    "descriptor": "aedf9625a7ca8fdf1bb15dd4f08a5a75bea229007a272719c52d2ff114e00b05",
-    "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}",
-    "policy": "baseline",
-    "rejected": [],
-    "role": "pointwise",
-    "selections": []
-   },
-   {
-    "artifact": {
-     "cubecl.ir": "e7097cf3a89595461fa1c6526a6b700c2e49d11169deca18af1ce2bd4f931b73",
-     "kernel.cu": "4425df3e0cd60f290c99e0b565afc3469b87ede7a6615711b20ca0c22d86bf65",
-     "kernel.ptx": "5ac9d5f581cd0bceedf4a10ca37eec906e13930aa626a33054db8cf6dcf2e690",
-     "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
-    },
-    "candidates": [],
-    "compiled": [
-     {
-      "cubecl.ir": "e7097cf3a89595461fa1c6526a6b700c2e49d11169deca18af1ce2bd4f931b73",
-      "kernel.cu": "4425df3e0cd60f290c99e0b565afc3469b87ede7a6615711b20ca0c22d86bf65",
-      "kernel.ptx": "5ac9d5f581cd0bceedf4a10ca37eec906e13930aa626a33054db8cf6dcf2e690",
-      "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
-     }
-    ],
-    "descriptor": "b42a62422c6575654c3ae57fdbf0ccfe6be9c1ed72bd01d7707ac6ee3c4cf3ec",
+    "descriptor": "cf034b4582d44a2c4c5a242e50e3b6e9d92efb2a0eb9a03c2015e0dcc63f0fad",
     "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}",
     "policy": "baseline",
     "rejected": [],
@@ -9371,85 +9018,43 @@
   "dropout_backward-float32-65539|first_use": [
    {
     "artifact": {
-     "cubecl.ir": "ab970c72733cc372a3748fd573939e2dd8b06006767e188d06c35c1a281cc3d5",
-     "kernel.cu": "4370445068c7f62f4f80c07578decde6386a867e00617e0a25dcf592b30cb866",
-     "kernel.ptx": "fe7e61dc32638e81d187701210064a1ec2814ca70d4da1408f53ca008a7d473b",
+     "cubecl.ir": "eea8e7171f6191736df1f655df828de86de372ad4df2b96c818f9bc5ae01e26c",
+     "kernel.cu": "c55649def47501e9c020ee19f910c0380bdf52a34129ddc2996ccc31b4665d0a",
+     "kernel.ptx": "30b77e6c84f07d9d56d7a7e0d07741854691aa54eba90f2fb38ab1936619a17a",
      "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
     },
-    "candidates": [],
-    "compiled": [
-     {
-      "cubecl.ir": "ab970c72733cc372a3748fd573939e2dd8b06006767e188d06c35c1a281cc3d5",
-      "kernel.cu": "4370445068c7f62f4f80c07578decde6386a867e00617e0a25dcf592b30cb866",
-      "kernel.ptx": "fe7e61dc32638e81d187701210064a1ec2814ca70d4da1408f53ca008a7d473b",
-      "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
-     }
-    ],
-    "descriptor": "aedf9625a7ca8fdf1bb15dd4f08a5a75bea229007a272719c52d2ff114e00b05",
-    "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}",
-    "policy": "first_use",
-    "rejected": [],
-    "role": "pointwise",
-    "selections": []
-   },
-   {
-    "artifact": {
-     "cubecl.ir": "7adcab1a11c3b117f39160b8cd3c4a99fa8db3d3d970df3510e4bfd717ce31bd",
-     "kernel.cu": "0ae470549905b425036bab40f28cd2aaa7211d7d82c667ac6a2b7f73e471c805",
-     "kernel.ptx": "32757b39c9389167d3da4efe1d7a3ec79c31615942ea16f3c948cc63b1392ee1",
-     "plan": "{\"elements_per_unit\":4,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]}"
-    },
     "candidates": [
-     "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]}",
-     "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[64,1,1]}",
-     "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}",
-     "{\"elements_per_unit\":4,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]}"
+     "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
     ],
     "compiled": [
      {
-      "cubecl.ir": "6651ec4f2d25d4f14e6b239b9f72849fcb3717d415326bcffea0044318e86f77",
-      "kernel.cu": "eb42a30978c2b33d0ce174d5686e8f97da6d9dc372a0fef14f80741ac1c75951",
-      "kernel.ptx": "3763e68e0eb985b0f66ff7830907600d7b78d75926f6cf50d3f38490b77de1a0",
-      "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[64,1,1]}"
-     },
-     {
-      "cubecl.ir": "7adcab1a11c3b117f39160b8cd3c4a99fa8db3d3d970df3510e4bfd717ce31bd",
-      "kernel.cu": "0ae470549905b425036bab40f28cd2aaa7211d7d82c667ac6a2b7f73e471c805",
-      "kernel.ptx": "32757b39c9389167d3da4efe1d7a3ec79c31615942ea16f3c948cc63b1392ee1",
-      "plan": "{\"elements_per_unit\":4,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]}"
-     },
-     {
-      "cubecl.ir": "9afc13dea24addc8a2320a1413056de44879e969512ccc35cad377e5130dd63c",
-      "kernel.cu": "10b012af7920f4dc698bf7e2e152ac07b7735a5ff5055e73c43cbba3600a1eda",
-      "kernel.ptx": "253298cf54271df4e12301e6064769595d3cd6b8d31a2ea658bd74ee9da7aa90",
-      "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]}"
-     },
-     {
-      "cubecl.ir": "e7097cf3a89595461fa1c6526a6b700c2e49d11169deca18af1ce2bd4f931b73",
-      "kernel.cu": "4425df3e0cd60f290c99e0b565afc3469b87ede7a6615711b20ca0c22d86bf65",
-      "kernel.ptx": "5ac9d5f581cd0bceedf4a10ca37eec906e13930aa626a33054db8cf6dcf2e690",
+      "cubecl.ir": "eea8e7171f6191736df1f655df828de86de372ad4df2b96c818f9bc5ae01e26c",
+      "kernel.cu": "c55649def47501e9c020ee19f910c0380bdf52a34129ddc2996ccc31b4665d0a",
+      "kernel.ptx": "30b77e6c84f07d9d56d7a7e0d07741854691aa54eba90f2fb38ab1936619a17a",
       "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
      }
     ],
-    "descriptor": "b42a62422c6575654c3ae57fdbf0ccfe6be9c1ed72bd01d7707ac6ee3c4cf3ec",
-    "plan": "{\"elements_per_unit\":4,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]}",
+    "descriptor": "cf034b4582d44a2c4c5a242e50e3b6e9d92efb2a0eb9a03c2015e0dcc63f0fad",
+    "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}",
     "policy": "first_use",
     "rejected": [
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"private_accumulators\":2,\"strategy\":\"shared_tree_multi_accumulator\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"private_accumulators\":4,\"strategy\":\"shared_tree_multi_accumulator\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"bounded_column_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"column requires an exact qualified FP16/BF16 template\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[64,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"shared_tree\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"shared_tree\",\"vector_width\":1,\"version\":2,\"workgroup\":[64,1,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"shared_tree_compensated\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"shared_tree_compensated\",\"vector_width\":1,\"version\":2,\"workgroup\":[512,1,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"shared_tree_reduction_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"wrong semantic family\"}",
-     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":2,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"unsupported storage transaction width\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":2,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":2,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"unsupported storage transaction width\"}",
-     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":2,\"version\":2,\"workgroup\":[64,1,1]},\"reason\":\"unsupported storage transaction width\"}",
-     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":4,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"unsupported storage transaction width\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":2,\"version\":2,\"workgroup\":[64,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":4,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":4,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"unsupported storage transaction width\"}",
-     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":4,\"version\":2,\"workgroup\":[64,1,1]},\"reason\":\"unsupported storage transaction width\"}",
-     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":8,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"unsupported storage transaction width\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":4,\"version\":2,\"workgroup\":[64,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":8,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":8,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"unsupported storage transaction width\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":32,\"private_accumulators\":4,\"private_merge\":\"adjacent\",\"strategy\":\"plane_shared_load_batch\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":32,\"private_accumulators\":4,\"private_merge\":\"adjacent\",\"strategy\":\"plane_shared_reference512\",\"vector_width\":1,\"version\":2,\"workgroup\":[512,1,1]},\"reason\":\"wrong semantic family\"}",
@@ -9469,12 +9074,11 @@
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":32,\"plane_width\":0,\"strategy\":\"coalesced_columns\",\"vector_width\":1,\"version\":2,\"workgroup\":[32,8,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":4,\"plane_width\":32,\"strategy\":\"independent_planes\",\"vector_width\":1,\"version\":2,\"workgroup\":[32,4,1]},\"reason\":\"wrong semantic family\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":4,\"plane_width\":32,\"strategy\":\"independent_planes_final9\",\"vector_width\":1,\"version\":2,\"workgroup\":[32,4,1]},\"reason\":\"qualified final requires pure constant9 FP32 sum with scalar outer\"}",
-     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":8,\"plane_width\":32,\"strategy\":\"independent_planes\",\"vector_width\":1,\"version\":2,\"workgroup\":[32,8,1]},\"reason\":\"wrong semantic family\"}"
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":8,\"plane_width\":32,\"strategy\":\"independent_planes\",\"vector_width\":1,\"version\":2,\"workgroup\":[32,8,1]},\"reason\":\"wrong semantic family\"}",
+     "{\"plan\":{\"elements_per_unit\":4,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}"
     ],
     "role": "pointwise",
-    "selections": [
-     "{\"key_data\":{\"bucket\":[5],\"catalog\":[{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[64,1,1]},{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]},{\"elements_per_unit\":4,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]}],\"reduction_context\":null,\"runtime_facts\":[[16,16,16,16]],\"semantic\":{\"buffers\":[{\"access\":\"read\",\"dtype\":\"float32\",\"offset\":{\"op\":\"constant\",\"value\":0},\"size\":[{\"op\":\"scalar\",\"slot\":0}],\"stride\":[{\"op\":\"constant\",\"value\":1}]},{\"access\":\"read\",\"dtype\":\"float32\",\"offset\":{\"op\":\"constant\",\"value\":0},\"size\":[{\"op\":\"scalar\",\"slot\":0}],\"stride\":[{\"op\":\"constant\",\"value\":1}]},{\"access\":\"write\",\"dtype\":\"bool\",\"offset\":{\"op\":\"constant\",\"value\":0},\"size\":[{\"op\":\"scalar\",\"slot\":0}],\"stride\":[{\"op\":\"constant\",\"value\":1}]},{\"access\":\"write\",\"dtype\":\"float32\",\"offset\":{\"op\":\"constant\",\"value\":0},\"size\":[{\"op\":\"scalar\",\"slot\":0}],\"stride\":[{\"op\":\"constant\",\"value\":1}]}],\"effects\":{\"mutation\":false,\"rng\":null},\"index_dtype\":\"int64\",\"numel\":{\"op\":\"scalar\",\"slot\":0},\"ops\":[{\"args\":[],\"buffer\":0,\"dtype\":\"float32\",\"id\":\"tmp0\",\"index\":{\"op\":\"linear\"},\"op\":\"load\",\"semantic_dtype\":\"float32\"},{\"args\":[],\"dtype\":\"float32\",\"id\":\"tmp1\",\"op\":\"constant\",\"semantic_dtype\":\"float32\",\"value\":0.25},{\"args\":[\"tmp0\",\"tmp1\"],\"dtype\":\"bool\",\"id\":\"tmp2\",\"op\":\"gt\",\"semantic_dtype\":\"bool\"},{\"args\":[\"tmp2\"],\"buffer\":2,\"dtype\":\"bool\",\"index\":{\"op\":\"linear\"},\"op\":\"store\",\"semantic_dtype\":\"bool\"},{\"args\":[\"tmp2\"],\"dtype\":\"float32\",\"id\":\"tmp3\",\"op\":\"cast\",\"semantic_dtype\":\"float32\"},{\"args\":[],\"buffer\":1,\"dtype\":\"float32\",\"id\":\"tmp4\",\"index\":{\"op\":\"linear\"},\"op\":\"load\",\"semantic_dtype\":\"float32\"},{\"args\":[\"tmp3\",\"tmp4\"],\"dtype\":\"float32\",\"id\":\"tmp5\",\"op\":\"mul\",\"semantic_dtype\":\"float32\"},{\"args\":[],\"dtype\":\"float32\",\"id\":\"tmp6\",\"op\":\"constant\",\"semantic_dtype\":\"float32\",\"value\":1.3333333333333333},{\"args\":[\"tmp5\",\"tmp6\"],\"dtype\":\"float32\",\"id\":\"tmp7\",\"op\":\"mul\",\"semantic_dtype\":\"float32\"},{\"args\":[\"tmp7\"],\"buffer\":3,\"dtype\":\"float32\",\"index\":{\"op\":\"linear\"},\"op\":\"store\",\"semantic_dtype\":\"float32\"}],\"scalars\":[{\"dtype\":\"int64\",\"id\":0,\"positive\":true}],\"schema\":4}},\"winner\":\"{\\\"elements_per_unit\\\":4,\\\"outputs_per_workgroup\\\":1,\\\"plane_width\\\":0,\\\"strategy\\\":\\\"scalar_pointwise\\\",\\\"vector_width\\\":1,\\\"version\\\":2,\\\"workgroup\\\":[128,1,1]}\"}"
-    ]
+    "selections": []
    },
    {
     "artifact": {
@@ -23088,6 +22692,29 @@
   "training-float32-5x9|baseline": [
    {
     "artifact": {
+     "cubecl.ir": "e0a65e8370821426f6805e4550b35007d5d637b51d7677b7b2d7bc83e9b1a9b2",
+     "kernel.cu": "3e0890f0e13f2f4f643e140e4dca4d1d616cddaa49dc9b46cdca5ba3af62c3c0",
+     "kernel.ptx": "fe86d7654f75efe917e6402e4d66c1f7797b30e11dc2c07feac9b0744781ba50",
+     "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
+    },
+    "candidates": [],
+    "compiled": [
+     {
+      "cubecl.ir": "e0a65e8370821426f6805e4550b35007d5d637b51d7677b7b2d7bc83e9b1a9b2",
+      "kernel.cu": "3e0890f0e13f2f4f643e140e4dca4d1d616cddaa49dc9b46cdca5ba3af62c3c0",
+      "kernel.ptx": "fe86d7654f75efe917e6402e4d66c1f7797b30e11dc2c07feac9b0744781ba50",
+      "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
+     }
+    ],
+    "descriptor": "7d3076051acd231294872bfd5ee130b452d3e0d9d8ebecf79a41d827c83df7e1",
+    "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}",
+    "policy": "baseline",
+    "rejected": [],
+    "role": "pointwise",
+    "selections": []
+   },
+   {
+    "artifact": {
      "cubecl.ir": "398e111ae313f8e8b337bce01c2e8241b22d2b3bbb4a0dde724bc2ec9b7393a6",
      "kernel.cu": "66e79898890c16e35999ad082e0c42aa259e396758286cf61a14b0005d670996",
      "kernel.ptx": "b999e8092f524136c9d791dee7f2905f24251edcd29907331edd26768986ed7b",
@@ -23134,44 +22761,21 @@
    },
    {
     "artifact": {
-     "cubecl.ir": "0b0e6509beaed133b94b0009bcc158d06e884607532b77c4337adc51dac9cb79",
-     "kernel.cu": "b31d69d7c28befd8d3d6a10543987478de0d9746a0c39d80bc5f5b71c0d98f09",
-     "kernel.ptx": "8c4fdf08aa7c076500883e843339afe9e2b59a489d8b782dcc7f16cc6c537a68",
-     "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
-    },
-    "candidates": [],
-    "compiled": [
-     {
-      "cubecl.ir": "0b0e6509beaed133b94b0009bcc158d06e884607532b77c4337adc51dac9cb79",
-      "kernel.cu": "b31d69d7c28befd8d3d6a10543987478de0d9746a0c39d80bc5f5b71c0d98f09",
-      "kernel.ptx": "8c4fdf08aa7c076500883e843339afe9e2b59a489d8b782dcc7f16cc6c537a68",
-      "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
-     }
-    ],
-    "descriptor": "4c8cd82acc0463b3cc666586bcb2cf842f389cab45343766a4ff32871a78d2ce",
-    "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}",
-    "policy": "baseline",
-    "rejected": [],
-    "role": "pointwise",
-    "selections": []
-   },
-   {
-    "artifact": {
-     "cubecl.ir": "c2205734acd204e51925a0dee67d74da9fcaaa39e9dcf4618aaeab36affe0f57",
-     "kernel.cu": "99224d495e35340c16ba28cfc53e1ddbe7baefa63e925039b3fd4e05ddbcc4b1",
-     "kernel.ptx": "c0041fa270f0be08140c74ce73cc0b5911006f58e54a75e6291556e715246159",
+     "cubecl.ir": "65e7ae7feebecbea05f5400e63907dd7368c6c448e29e47444786b3720c6bd31",
+     "kernel.cu": "4bb466a40b5031f3312bf8613d34cbc2ffb17fdc9b03750e5677739ddd5eb6b4",
+     "kernel.ptx": "192862c3bf135ad25b2777c970837255c6db4fa131a6143a58322b9608f95fe0",
      "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"shared_tree_reduction_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
     },
     "candidates": [],
     "compiled": [
      {
-      "cubecl.ir": "c2205734acd204e51925a0dee67d74da9fcaaa39e9dcf4618aaeab36affe0f57",
-      "kernel.cu": "99224d495e35340c16ba28cfc53e1ddbe7baefa63e925039b3fd4e05ddbcc4b1",
-      "kernel.ptx": "c0041fa270f0be08140c74ce73cc0b5911006f58e54a75e6291556e715246159",
+      "cubecl.ir": "65e7ae7feebecbea05f5400e63907dd7368c6c448e29e47444786b3720c6bd31",
+      "kernel.cu": "4bb466a40b5031f3312bf8613d34cbc2ffb17fdc9b03750e5677739ddd5eb6b4",
+      "kernel.ptx": "192862c3bf135ad25b2777c970837255c6db4fa131a6143a58322b9608f95fe0",
       "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"shared_tree_reduction_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
      }
     ],
-    "descriptor": "e6001fd241357880f0d8547dd5a0e82e6538ab89000e870f2f7310b62807c253",
+    "descriptor": "253a16b6fcffb540b3fb0e1c9a220ccc876b178b8db6bd67f0995801f8224ac8",
     "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"shared_tree_reduction_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}",
     "policy": "baseline",
     "rejected": [],
@@ -23249,6 +22853,70 @@
    }
   ],
   "training-float32-5x9|first_use": [
+   {
+    "artifact": {
+     "cubecl.ir": "e0a65e8370821426f6805e4550b35007d5d637b51d7677b7b2d7bc83e9b1a9b2",
+     "kernel.cu": "3e0890f0e13f2f4f643e140e4dca4d1d616cddaa49dc9b46cdca5ba3af62c3c0",
+     "kernel.ptx": "fe86d7654f75efe917e6402e4d66c1f7797b30e11dc2c07feac9b0744781ba50",
+     "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
+    },
+    "candidates": [
+     "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
+    ],
+    "compiled": [
+     {
+      "cubecl.ir": "e0a65e8370821426f6805e4550b35007d5d637b51d7677b7b2d7bc83e9b1a9b2",
+      "kernel.cu": "3e0890f0e13f2f4f643e140e4dca4d1d616cddaa49dc9b46cdca5ba3af62c3c0",
+      "kernel.ptx": "fe86d7654f75efe917e6402e4d66c1f7797b30e11dc2c07feac9b0744781ba50",
+      "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
+     }
+    ],
+    "descriptor": "7d3076051acd231294872bfd5ee130b452d3e0d9d8ebecf79a41d827c83df7e1",
+    "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}",
+    "policy": "first_use",
+    "rejected": [
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"private_accumulators\":2,\"strategy\":\"shared_tree_multi_accumulator\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"wrong semantic family\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"private_accumulators\":4,\"strategy\":\"shared_tree_multi_accumulator\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"wrong semantic family\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"bounded_column_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"column requires an exact qualified FP16/BF16 template\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[64,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"shared_tree\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"wrong semantic family\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"shared_tree\",\"vector_width\":1,\"version\":2,\"workgroup\":[64,1,1]},\"reason\":\"wrong semantic family\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"shared_tree_compensated\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"wrong semantic family\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"shared_tree_compensated\",\"vector_width\":1,\"version\":2,\"workgroup\":[512,1,1]},\"reason\":\"wrong semantic family\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"shared_tree_reduction_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"wrong semantic family\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":2,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":2,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"unsupported storage transaction width\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":2,\"version\":2,\"workgroup\":[64,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":4,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":4,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"unsupported storage transaction width\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":4,\"version\":2,\"workgroup\":[64,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":8,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"vector_pointwise\",\"vector_width\":8,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"unsupported storage transaction width\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":32,\"private_accumulators\":4,\"private_merge\":\"adjacent\",\"strategy\":\"plane_shared_load_batch\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"wrong semantic family\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":32,\"private_accumulators\":4,\"private_merge\":\"adjacent\",\"strategy\":\"plane_shared_reference512\",\"vector_width\":1,\"version\":2,\"workgroup\":[512,1,1]},\"reason\":\"wrong semantic family\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":32,\"private_accumulators\":4,\"strategy\":\"plane_shared\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"wrong semantic family\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":32,\"private_accumulators\":4,\"strategy\":\"plane_shared_load_batch\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"wrong semantic family\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":32,\"strategy\":\"plane_shared\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"wrong semantic family\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":32,\"strategy\":\"plane_shared\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"wrong semantic family\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":32,\"strategy\":\"plane_shared\",\"vector_width\":1,\"version\":2,\"workgroup\":[512,1,1]},\"reason\":\"wrong semantic family\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":32,\"strategy\":\"plane_shared\",\"vector_width\":1,\"version\":2,\"workgroup\":[64,1,1]},\"reason\":\"wrong semantic family\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":32,\"strategy\":\"plane_shared\",\"vector_width\":2,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"wrong semantic family\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":32,\"strategy\":\"plane_shared\",\"vector_width\":2,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"wrong semantic family\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":32,\"strategy\":\"plane_shared\",\"vector_width\":2,\"version\":2,\"workgroup\":[512,1,1]},\"reason\":\"wrong semantic family\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":32,\"strategy\":\"plane_shared\",\"vector_width\":4,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"wrong semantic family\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":32,\"strategy\":\"plane_shared\",\"vector_width\":4,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"wrong semantic family\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":32,\"strategy\":\"plane_shared\",\"vector_width\":4,\"version\":2,\"workgroup\":[512,1,1]},\"reason\":\"wrong semantic family\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":32,\"plane_width\":0,\"strategy\":\"coalesced_columns\",\"vector_width\":1,\"version\":2,\"workgroup\":[32,4,1]},\"reason\":\"wrong semantic family\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":32,\"plane_width\":0,\"strategy\":\"coalesced_columns\",\"vector_width\":1,\"version\":2,\"workgroup\":[32,8,1]},\"reason\":\"wrong semantic family\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":4,\"plane_width\":32,\"strategy\":\"independent_planes\",\"vector_width\":1,\"version\":2,\"workgroup\":[32,4,1]},\"reason\":\"wrong semantic family\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":4,\"plane_width\":32,\"strategy\":\"independent_planes_final9\",\"vector_width\":1,\"version\":2,\"workgroup\":[32,4,1]},\"reason\":\"qualified final requires pure constant9 FP32 sum with scalar outer\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":8,\"plane_width\":32,\"strategy\":\"independent_planes\",\"vector_width\":1,\"version\":2,\"workgroup\":[32,8,1]},\"reason\":\"wrong semantic family\"}",
+     "{\"plan\":{\"elements_per_unit\":4,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise\",\"vector_width\":1,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"effectful/checked-indirect automatic tuning stays frozen\"}"
+    ],
+    "role": "pointwise",
+    "selections": []
+   },
    {
     "artifact": {
      "cubecl.ir": "398e111ae313f8e8b337bce01c2e8241b22d2b3bbb4a0dde724bc2ec9b7393a6",
@@ -23370,29 +23038,6 @@
    },
    {
     "artifact": {
-     "cubecl.ir": "0b0e6509beaed133b94b0009bcc158d06e884607532b77c4337adc51dac9cb79",
-     "kernel.cu": "b31d69d7c28befd8d3d6a10543987478de0d9746a0c39d80bc5f5b71c0d98f09",
-     "kernel.ptx": "8c4fdf08aa7c076500883e843339afe9e2b59a489d8b782dcc7f16cc6c537a68",
-     "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
-    },
-    "candidates": [],
-    "compiled": [
-     {
-      "cubecl.ir": "0b0e6509beaed133b94b0009bcc158d06e884607532b77c4337adc51dac9cb79",
-      "kernel.cu": "b31d69d7c28befd8d3d6a10543987478de0d9746a0c39d80bc5f5b71c0d98f09",
-      "kernel.ptx": "8c4fdf08aa7c076500883e843339afe9e2b59a489d8b782dcc7f16cc6c537a68",
-      "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
-     }
-    ],
-    "descriptor": "4c8cd82acc0463b3cc666586bcb2cf842f389cab45343766a4ff32871a78d2ce",
-    "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"scalar_pointwise_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}",
-    "policy": "first_use",
-    "rejected": [],
-    "role": "pointwise",
-    "selections": []
-   },
-   {
-    "artifact": {
      "cubecl.ir": null,
      "kernel.cu": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
      "kernel.ptx": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
@@ -23403,9 +23048,9 @@
     ],
     "compiled": [
      {
-      "cubecl.ir": "c2205734acd204e51925a0dee67d74da9fcaaa39e9dcf4618aaeab36affe0f57",
-      "kernel.cu": "99224d495e35340c16ba28cfc53e1ddbe7baefa63e925039b3fd4e05ddbcc4b1",
-      "kernel.ptx": "c0041fa270f0be08140c74ce73cc0b5911006f58e54a75e6291556e715246159",
+      "cubecl.ir": "65e7ae7feebecbea05f5400e63907dd7368c6c448e29e47444786b3720c6bd31",
+      "kernel.cu": "4bb466a40b5031f3312bf8613d34cbc2ffb17fdc9b03750e5677739ddd5eb6b4",
+      "kernel.ptx": "192862c3bf135ad25b2777c970837255c6db4fa131a6143a58322b9608f95fe0",
       "plan": "{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"shared_tree_reduction_baseline\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
      },
      {
@@ -23415,7 +23060,7 @@
       "plan": "{\"candidate\":\"cubek_rule\",\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"cubek_composed_reduce\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}"
      }
     ],
-    "descriptor": "e6001fd241357880f0d8547dd5a0e82e6538ab89000e870f2f7310b62807c253",
+    "descriptor": "253a16b6fcffb540b3fb0e1c9a220ccc876b178b8db6bd67f0995801f8224ac8",
     "plan": "{\"candidate\":\"cubek_rule\",\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":0,\"strategy\":\"cubek_composed_reduce\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]}",
     "policy": "first_use",
     "rejected": [
@@ -23471,12 +23116,12 @@
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":32,\"strategy\":\"plane_shared\",\"vector_width\":1,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"superseded by qualified cubek-reduce rule\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":32,\"strategy\":\"plane_shared\",\"vector_width\":1,\"version\":2,\"workgroup\":[512,1,1]},\"reason\":\"superseded by qualified cubek-reduce rule\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":32,\"strategy\":\"plane_shared\",\"vector_width\":1,\"version\":2,\"workgroup\":[64,1,1]},\"reason\":\"superseded by qualified cubek-reduce rule\"}",
-     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":32,\"strategy\":\"plane_shared\",\"vector_width\":2,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"reduction vector requires a literal zero/one axis coefficient\"}",
-     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":32,\"strategy\":\"plane_shared\",\"vector_width\":2,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"reduction vector requires a literal zero/one axis coefficient\"}",
-     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":32,\"strategy\":\"plane_shared\",\"vector_width\":2,\"version\":2,\"workgroup\":[512,1,1]},\"reason\":\"reduction vector requires a literal zero/one axis coefficient\"}",
-     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":32,\"strategy\":\"plane_shared\",\"vector_width\":4,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"reduction vector requires a literal zero/one axis coefficient\"}",
-     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":32,\"strategy\":\"plane_shared\",\"vector_width\":4,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"reduction vector requires a literal zero/one axis coefficient\"}",
-     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":32,\"strategy\":\"plane_shared\",\"vector_width\":4,\"version\":2,\"workgroup\":[512,1,1]},\"reason\":\"reduction vector requires a literal zero/one axis coefficient\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":32,\"strategy\":\"plane_shared\",\"vector_width\":2,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"unsupported storage transaction width\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":32,\"strategy\":\"plane_shared\",\"vector_width\":2,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"unsupported storage transaction width\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":32,\"strategy\":\"plane_shared\",\"vector_width\":2,\"version\":2,\"workgroup\":[512,1,1]},\"reason\":\"unsupported storage transaction width\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":32,\"strategy\":\"plane_shared\",\"vector_width\":4,\"version\":2,\"workgroup\":[128,1,1]},\"reason\":\"unsupported storage transaction width\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":32,\"strategy\":\"plane_shared\",\"vector_width\":4,\"version\":2,\"workgroup\":[256,1,1]},\"reason\":\"unsupported storage transaction width\"}",
+     "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":1,\"plane_width\":32,\"strategy\":\"plane_shared\",\"vector_width\":4,\"version\":2,\"workgroup\":[512,1,1]},\"reason\":\"unsupported storage transaction width\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":32,\"plane_width\":0,\"strategy\":\"coalesced_columns\",\"vector_width\":1,\"version\":2,\"workgroup\":[32,4,1]},\"reason\":\"column access not proven affine\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":32,\"plane_width\":0,\"strategy\":\"coalesced_columns\",\"vector_width\":1,\"version\":2,\"workgroup\":[32,8,1]},\"reason\":\"column access not proven affine\"}",
      "{\"plan\":{\"elements_per_unit\":1,\"outputs_per_workgroup\":4,\"plane_width\":32,\"strategy\":\"independent_planes\",\"vector_width\":1,\"version\":2,\"workgroup\":[32,4,1]},\"reason\":\"superseded by qualified cubek-reduce rule\"}",

@@ -274,9 +274,12 @@ class AutotunedKernel:
         self.baseline_plan = frozen(semantic)
         effects = semantic.get("effects", {})
         self.effect_bypass = bool(
-            effects.get("rng")
-            or effects.get("mutation")
+            effects.get("mutation")
             or any(o["op"] == "indirect" for o in semantic["ops"])
+            or (effects.get("rng") and effects.get("rng") != "explicit_seed_counter")
+        )
+        self.pure_rng_deterministic = bool(
+            effects.get("rng") == "explicit_seed_counter" and not self.effect_bypass
         )
         self._selection_hits_counter = validation.ShardedCounter()
         scalar_decls = semantic.get("scalars") or ()
@@ -625,6 +628,19 @@ class AutotunedKernel:
                                             "event": "tuning_bypass",
                                             "key": key,
                                             "reason": "one legal physical candidate; numerical policy precedes timing",
+                                            "winner": winner.to_dict(),
+                                        }
+                                    )
+                                elif self.pure_rng_deterministic:
+                                    winner = max(
+                                        plans,
+                                        key=lambda p: (p.vector_width, p.units),
+                                    )
+                                    EVENTS.append(
+                                        {
+                                            "event": "tuning_bypass",
+                                            "key": key,
+                                            "reason": "pure RNG deterministic max-legal 16B vector plan",
                                             "winner": winner.to_dict(),
                                         }
                                     )

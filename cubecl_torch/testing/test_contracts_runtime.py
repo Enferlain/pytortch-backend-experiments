@@ -16,7 +16,7 @@ import torch
 from cubecl_torch.runtime import trace
 from cubecl_torch.runtime.launch import LaunchContractError
 from cubecl_torch.testing.fixtures import captured, native_launches, physical
-from cubecl_torch.testing.philox import uniform
+from cubecl_torch.testing.philox import uniform_scalar as uniform
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 

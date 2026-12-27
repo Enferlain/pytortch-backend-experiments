@@ -121,12 +121,19 @@ def structural_reason(plan, semantic, scalars, tensors, target):
     ):
         return "unsupported queried target topology"
     effects = semantic.get("effects", {})
-    if (
-        effects.get("rng")
-        or effects.get("mutation")
-        or any(op["op"] == "indirect" for op in semantic["ops"])
-    ):
+    has_indirect = any(op["op"] == "indirect" for op in semantic["ops"])
+    if effects.get("mutation") or has_indirect:
         if plan.strategy != "scalar_pointwise_baseline":
+            return "effectful/checked-indirect automatic tuning stays frozen"
+    if effects.get("rng"):
+        if effects.get("rng") != "explicit_seed_counter" or (
+            plan.strategy != "scalar_pointwise_baseline"
+            and not (
+                plan.strategy == "vector_pointwise"
+                and plan.workgroup == (256, 1, 1)
+                and plan.elements_per_unit == 1
+            )
+        ):
             return "effectful/checked-indirect automatic tuning stays frozen"
     if plan.strategy == CUBEK_REDUCE:
         return cubek_reason(semantic, scalars, tensors)
@@ -148,10 +155,7 @@ def structural_reason(plan, semantic, scalars, tensors, target):
     if plan.vector_width == 1:
         return None
     width = plan.vector_width
-    if any(
-        op["op"] in ("masked", "indirect", "atomic_add", "rand", "load_seed")
-        for op in semantic["ops"]
-    ):
+    if any(op["op"] in ("masked", "indirect", "atomic_add") for op in semantic["ops"]):
         return "vector lazy/effect region unsupported"
     for op in semantic["ops"]:
         # Per-row stores stay scalar. The per-element pass stores vectors when
@@ -166,6 +170,8 @@ def structural_reason(plan, semantic, scalars, tensors, target):
                 or not vector_element_stores(semantic)
             )
         ):
+            continue
+        if not reduction and op["op"] == "load" and op["index"]["op"] == "constant":
             continue
         tensor = tensors[op["buffer"]]
         # 16-byte transactions at most; int64 (two lanes, as Triton's 16-byte

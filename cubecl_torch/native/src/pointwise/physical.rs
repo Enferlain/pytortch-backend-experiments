@@ -20,8 +20,92 @@ use cubecl_core::{
     },
 };
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 type Error = Box<dyn std::error::Error>;
+
+fn index_uses_linear(v: &Value) -> bool {
+    if v["op"] == "linear" {
+        return true;
+    }
+    v["args"]
+        .as_array()
+        .is_some_and(|args| args.iter().any(index_uses_linear))
+}
+
+/// If `v` is an index expression of the form `linear` or `linear + const_k` (with
+/// `const_k % align == 0`), returns `true`. Used to prove that consecutive vector
+/// lanes `0..width` in the aligned full-vector branch share aligned Philox quads/pairs.
+fn is_aligned_unit_linear_index(v: &Value, align: i64) -> bool {
+    if v["op"] == "linear" {
+        return true;
+    }
+    if v["op"] == "add"
+        && let Some(args) = v["args"].as_array()
+        && args.len() == 2
+    {
+        let pair = if args[0]["op"] == "linear" && args[1]["op"] == "constant" {
+            args[1]["value"].as_i64()
+        } else if args[1]["op"] == "linear" && args[0]["op"] == "constant" {
+            args[0]["value"].as_i64()
+        } else {
+            None
+        };
+        return pair.is_some_and(|k| k.rem_euclid(align) == 0);
+    }
+    false
+}
+
+/// Compute the set of SSA IDs that are identical across all `width` vector lanes,
+/// plus a lookup map from SSA ID to its op descriptor for counter-pattern matching.
+fn analyze_vector_rng(ops: &[Value]) -> (HashSet<&str>, HashMap<&str, &Value>) {
+    let mut invariant: HashSet<&str> = HashSet::new();
+    let mut defs: HashMap<&str, &Value> = HashMap::with_capacity(ops.len());
+    for op in ops {
+        let Some(id) = op["id"].as_str() else {
+            continue;
+        };
+        defs.insert(id, op);
+        let name = op["op"].as_str().unwrap_or("");
+        let is_inv = match name {
+            "constant" => true,
+            "load" => op["index"]["op"] == "constant",
+            "index" => !index_uses_linear(&op["index"]),
+            "store" | "atomic_add" | "masked" | "indirect" | "rand" | "randn" | "randint64" => {
+                false
+            }
+            _ => op["args"].as_array().is_some_and(|args| {
+                args.iter()
+                    .all(|a| a.as_str().is_some_and(|id| invariant.contains(id)))
+            }),
+        };
+        if is_inv {
+            invariant.insert(id);
+        }
+    }
+    (invariant, defs)
+}
+
+fn is_aligned_i32_counter(counter_id: &str, defs: &HashMap<&str, &Value>, align: i64) -> bool {
+    let Some(op) = defs.get(counter_id) else {
+        return false;
+    };
+    if op["op"] == "cast"
+        && op["dtype"] == "int32"
+        && let Some(src_id) = op["args"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(Value::as_str)
+        && let Some(src) = defs.get(src_id)
+        && src["op"] == "index"
+    {
+        return is_aligned_unit_linear_index(&src["index"], align);
+    }
+    if op["op"] == "index" {
+        return is_aligned_unit_linear_index(&op["index"], align);
+    }
+    false
+}
+
 fn emit(
     s: &Scope,
     ops: &[Value],
@@ -137,6 +221,9 @@ pub(crate) fn build(
         }
         // Lane values per store, keyed by the store's position (stores have no id).
         let mut stored: HashMap<usize, Vec<IrValue>> = HashMap::new();
+        // Amortized Philox4x32-10 outputs shared across vector lanes for pure RNG ops.
+        let (lane_invariant, op_defs) = analyze_vector_rng(ops);
+        let mut amortized_rng: HashMap<usize, Vec<IrValue>> = HashMap::new();
         for lane in 0..width {
             let offset = ir::constant(&s, &json!(lane), "int64")?;
             let linear = s.register_with_result(&IAddOp::new(s.ctx_mut(), base, offset));
@@ -156,6 +243,69 @@ pub(crate) fn build(
                         .entry(position)
                         .or_default()
                         .push(values[v["args"][0].as_str().unwrap()]);
+                } else if let Some(vec_vals) = amortized_rng.get(&position) {
+                    values.insert(id.to_string(), vec_vals[lane]);
+                } else if schema == 4
+                    && lane == 0
+                    && matches!(v["op"].as_str(), Some("rand" | "randn" | "randint64"))
+                {
+                    let args = v["args"].as_array().unwrap();
+                    let seed_id = args[0].as_str().unwrap();
+                    let ctr_id = args[1].as_str().unwrap();
+                    let vec_vals = if v["op"] == "rand"
+                        && v["algorithm"] == "philox4x32_10_4x_top24"
+                        && lane_invariant.contains(seed_id)
+                        && is_aligned_i32_counter(ctr_id, &op_defs, width.min(4) as i64)
+                    {
+                        Some(effects::emit_rand_vec(
+                            &s,
+                            values[seed_id],
+                            values[ctr_id],
+                            width,
+                        )?)
+                    } else if v["op"] == "randn"
+                        && v["algorithm"] == "philox4x32_10_4x_box_muller"
+                        && lane_invariant.contains(seed_id)
+                        && is_aligned_i32_counter(ctr_id, &op_defs, width.min(4) as i64)
+                    {
+                        Some(effects::emit_randn_vec(
+                            &s,
+                            values[seed_id],
+                            values[ctr_id],
+                            width,
+                        )?)
+                    } else if v["op"] == "randint64"
+                        && v["algorithm"] == "philox4x32_10_2x_mod_u64"
+                        && lane_invariant.contains(seed_id)
+                        && lane_invariant.contains(args[2].as_str().unwrap())
+                        && lane_invariant.contains(args[3].as_str().unwrap())
+                        && is_aligned_i32_counter(ctr_id, &op_defs, 2)
+                    {
+                        Some(effects::emit_randint64_vec(
+                            &s,
+                            values[seed_id],
+                            values[ctr_id],
+                            values[args[2].as_str().unwrap()],
+                            values[args[3].as_str().unwrap()],
+                            width,
+                        ))
+                    } else {
+                        None
+                    };
+                    if let Some(vec_vals) = vec_vals {
+                        values.insert(id.to_string(), vec_vals[0]);
+                        amortized_rng.insert(position, vec_vals);
+                    } else {
+                        emit(
+                            &s,
+                            std::slice::from_ref(v),
+                            &arrays,
+                            linear,
+                            &scalars[1..],
+                            &mut values,
+                            schema,
+                        )?;
+                    }
                 } else {
                     emit(
                         &s,

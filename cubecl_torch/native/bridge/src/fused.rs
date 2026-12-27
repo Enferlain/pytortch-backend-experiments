@@ -106,7 +106,15 @@ impl FusedBody {
         if let Some(op) = ops.iter().find(|op| {
             matches!(
                 op["op"].as_str(),
-                Some("masked" | "indirect" | "reduction_component")
+                Some(
+                    "masked"
+                        | "indirect"
+                        | "reduction_component"
+                        | "rand"
+                        | "randn"
+                        | "randint64"
+                        | "load_seed"
+                )
             )
         }) {
             return Err(format!("fused reduce: {} is not covered", op["op"]).into());

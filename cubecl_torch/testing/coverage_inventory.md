@@ -22,7 +22,7 @@ Statuses:
 | `extrema` | Extrema, rounding and remainder. Contracts in openspec/specs float-extrema, float-remainder, float-rounding and float-sign-exponent; eager where Triton is wrong. | `policy` | x3c, njp, ddu | 21 | 0 | 0 |
 | `transcendental` | Transcendental float math. Each op needs a stated accuracy contract against Triton/libdevice. | `policy` | 4x9.3 | 24 | 0 | 0 |
 | `special` | Special functions. Bessel, gamma-family, error-function variants, orthogonal polynomials. | `policy`, `transcendental` | 4x9.4 | 0 | 0 | 39 |
-| `rng` | Random number generation. rand and load_seed exist; randn and randint64 do not. | `int` | 4x9.5 | 2 | 0 | 3 |
+| `rng` | Random number generation. 32-bit UMulHiOp Philox4x32-10 load_seed, rand, randn, and randint64 with width-invariant zero-tuning 16B vectorization; rand_eager is n/a (explicit align_random_eager policy refusal). | `int` | 4x9.5 | 4 | 0 | 0 |
 | `reduce` | Reduction framework. Reduction types as combiners, multi-value accumulators, combine functions for split plans. | `policy` | 4x9.6, 4z8.21, 4x9.18 | 4 | 0 | 0 |
 | `reduce-welford` | Welford mean/variance reductions. var, std, var_mean, every normalization. | `reduce` | 4z8.15 | 2 | 0 | 0 |
 | `reduce-extrema` | Max/min reductions. softmax, cross-entropy, amax scaling. | `reduce`, `extrema` | 4x9.7 | 2 | 0 | 0 |
@@ -57,10 +57,10 @@ Statuses:
 | `partial_accumulate` | `core` | missing |  |
 | `device_assert_async` | `core` | missing |  |
 | `load_seed` | `rng` | implemented | int64 seed buffer |
-| `rand` | `rng` | implemented | philox4x32-10 top-24-bit float32; extent below 2^31; not in reductions or masked regions |
-| `rand_eager` | `rng` | missing |  |
-| `randn` | `rng` | missing |  |
-| `randint64` | `rng` | missing |  |
+| `rand` | `rng` | implemented | quad-indexed 32-bit UMulHiOp philox4x32-10 top-24-bit float32 in [0, 1) (legacy philox4x32_10_top24 retained for schema-4 descriptors), width-invariant zero-tuning 16B vectorization; extent below 2^31; not in reductions or masked regions (4x9.5) |
+| `rand_eager` | `rng` | n/a | out of scope: config.align_random_eager is explicitly refused as UnsupportedPolicyContract (graceful-fallback spec), and pinned PyTorch 2.14.1's align_random_eager lowering fails to match eager torch.rand and miscompiles torch.randn into ops.rand_eager (4x9.5) |
+| `randn` | `rng` | implemented | quad-indexed 32-bit UMulHiOp philox4x32-10 open-interval (0, 1] Box-Muller float32 N(0, 1) (finite for all 2^32 words), width-invariant zero-tuning 16B vectorization; extent below 2^31; not in reductions or masked regions (4x9.5) |
+| `randint64` | `rng` | implemented | pair-indexed 32-bit UMulHiOp philox4x32-10 64-bit UB-free unsigned range/mod/add int64 in [low, high) with zero-range trap guard, width-invariant zero-tuning 16B vectorization; extent below 2^31; not in reductions or masked regions (4x9.5) |
 | `trunc_to_int` | `extrema` | implemented | trunc, then the cast to the requested dtype (Inductor's generic form) |
 | `ceil_to_int` | `extrema` | implemented | ceil, then the cast to the requested dtype (Inductor's generic form) |
 | `floor_to_int` | `extrema` | implemented | floor, then the cast to the requested dtype (Inductor's generic form) |

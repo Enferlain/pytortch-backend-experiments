@@ -1284,7 +1284,9 @@ class CubeCLKernel(SIMDKernel):
             self.descriptor["schema"] = 4
             self.descriptor["effects"] = {
                 "rng": "explicit_seed_counter"
-                if any(op["op"] == "rand" for op in self.operations)
+                if any(
+                    op["op"] in ("rand", "randn", "randint64") for op in self.operations
+                )
                 else None,
                 "mutation": any(op["op"] == "atomic_add" for op in self.operations),
             }

@@ -76,26 +76,44 @@ _UNSUPPORTED_SPECIAL_OP_NAMES = frozenset(
     )
 )
 
-# Unsupported RNG op base names (4x9.5) when rng_policy="generated" (CubeCL only
-# lowers uniform float32 ops.rand). Preserved from fast_random_decomps() so they
-# stay ATen ops instead of decomposing into prims.inductor_random(..., "randn").
-_UNSUPPORTED_RNG_BASE_NAMES = frozenset(
+# RNG ops supported natively by CubeCL under rng_policy="generated" (4x9.5) for
+# all supported storage dtypes; Pass 1 only routes them to FallbackKernel if an
+# output dtype outside CubeCL's storage contract is requested.
+_GENERATED_RNG_FLOAT_BASE_NAMES = frozenset(
     (
+        "aten::rand",
+        "aten::rand_like",
         "aten::randn",
         "aten::randn_like",
         "aten::normal",
         "aten::normal_",
         "aten::normal_functional",
-        "aten::randint",
-        "aten::randint_like",
-        "aten::exponential",
-        "aten::exponential_",
         "aten::cauchy",
         "aten::cauchy_",
         "aten::geometric",
         "aten::geometric_",
         "aten::log_normal",
         "aten::log_normal_",
+        "aten::uniform",
+        "aten::uniform_",
+    )
+)
+_GENERATED_RNG_INT_BASE_NAMES = frozenset(("aten::randint", "aten::randint_like"))
+_RNG_FLOAT_DTYPES = frozenset(
+    (torch.float32, torch.float16, torch.bfloat16, torch.float64)
+)
+_RNG_INT_DTYPES = frozenset(
+    (
+        torch.int64,
+        torch.int32,
+        torch.int16,
+        torch.int8,
+        torch.uint8,
+        torch.bool,
+        torch.float32,
+        torch.float16,
+        torch.bfloat16,
+        torch.float64,
     )
 )
 
@@ -233,26 +251,14 @@ def _op_base_name(op: torch._ops.OpOverload) -> str:
     return op.name().split(".")[0]
 
 
-def _make_fp32_only_rand_like_decomp(orig_decomp):
-    def _rand_like_fp32_only(self, *args, **kwargs):
-        out_dtype = kwargs.get("dtype") or getattr(self, "dtype", None)
-        if out_dtype is not None and out_dtype != torch.float32:
-            return NotImplemented
-        return orig_decomp(self, *args, **kwargs)
-
-    return _rand_like_fp32_only
-
-
 def graceful_decompositions(rng_policy: str) -> dict[Any, Any]:
-    """Return a per-compile decomposition table copy preserving Pass 1 ATen ops.
+    """Return a per-compile decomposition table copy without mutating globals.
 
-    Never mutates PyTorch's global decomposition tables. Under
-    ``rng_policy="generated"``, removes unsupported fast-random RNG
-    decompositions (4x9.5) and keeps ``rand_like`` decomposing only for
-    ``float32`` so non-``float32`` ``rand_like`` routes to ``node_fallback``
-    while ``float32`` ``rand_like`` stays on CubeCL. Under
-    ``rng_policy="aten_extern"``, RNG decompositions are left to Inductor's
-    native ``fallback_random=True`` path (``inductor_extern``).
+    Under ``rng_policy="generated"``, returns Inductor's ``fast_random_decomps``
+    so all supported RNG ops (``rand``, ``randn``, ``normal``, ``randint``,
+    ``cauchy``, ``geometric``, ``log_normal``, ``uniform``, ``dropout``) compile
+    natively on CubeCL. Under ``rng_policy="aten_extern"``, RNG decompositions
+    stay on Inductor's native ``fallback_random=True`` path (``inductor_extern``).
     """
     from torch._inductor import decomposition
 
@@ -261,18 +267,7 @@ def graceful_decompositions(rng_policy: str) -> dict[Any, Any]:
         if rng_policy == "aten_extern"
         else decomposition.fast_random_decomps()
     )
-    table = dict(base)
-    if rng_policy == "aten_extern":
-        return table
-    for op in list(table):
-        if not isinstance(op, torch._ops.OpOverload):
-            continue
-        base_name = _op_base_name(op)
-        if base_name in _UNSUPPORTED_RNG_BASE_NAMES:
-            table.pop(op, None)
-        elif base_name == "aten::rand_like":
-            table[op] = _make_fp32_only_rand_like_decomp(table[op])
-    return table
+    return dict(base)
 
 
 def install_node_fallback_hook() -> None:
@@ -578,11 +573,15 @@ def classify_pass1_node(
     reason: str | None = None
     if base_name in _UNSUPPORTED_SPECIAL_OP_NAMES:
         reason = f"4x9.4: unsupported special op ({full_name})"
-    elif rng_policy != "aten_extern" and base_name in _UNSUPPORTED_RNG_BASE_NAMES:
-        reason = f"4x9.5: unsupported RNG op ({full_name})"
-    elif rng_policy != "aten_extern" and base_name in ("aten::rand", "aten::rand_like"):
+    elif rng_policy != "aten_extern" and base_name in _GENERATED_RNG_FLOAT_BASE_NAMES:
         out_tensors = _node_output_tensors(node)
-        if out_tensors and any(t.dtype != torch.float32 for t in out_tensors):
+        if out_tensors and any(t.dtype not in _RNG_FLOAT_DTYPES for t in out_tensors):
+            reason = (
+                f"4x9.5: unsupported RNG dtype {out_tensors[0].dtype} ({full_name})"
+            )
+    elif rng_policy != "aten_extern" and base_name in _GENERATED_RNG_INT_BASE_NAMES:
+        out_tensors = _node_output_tensors(node)
+        if out_tensors and any(t.dtype not in _RNG_INT_DTYPES for t in out_tensors):
             reason = (
                 f"4x9.5: unsupported RNG dtype {out_tensors[0].dtype} ({full_name})"
             )
