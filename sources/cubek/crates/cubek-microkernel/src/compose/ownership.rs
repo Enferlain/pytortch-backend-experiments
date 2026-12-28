@@ -21,7 +21,7 @@ use crate::compose::{
 use crate::reduce::{ReduceOperation, read_mapped};
 use cubecl::ir::ElemType;
 use cubecl::tile::space::UnitShare;
-use cubecl::tile::{Carrier, Indexed, Monoid, Welford};
+use cubecl::tile::{Carrier, Indexed, Monoid, OnlineSoftmaxPair, Welford};
 use cubecl::{self as cubecl, CubeType, cube, prelude::*};
 use cubek_std::Hardware;
 
@@ -170,6 +170,10 @@ fn init_barrier_accs<Acc: Numeric>(#[comptime] barrier_spec: BarrierSpec) -> Seq
             ReduceItemKind::ArgMin => {
                 accs.push(Monoid::identity::<Acc>(Monoid::Min));
             }
+            ReduceItemKind::OnlineSoftmaxReduce | ReduceItemKind::OnlineSoftmaxCombine => {
+                accs.push(Acc::cast_from(f32::NEG_INFINITY));
+                accs.push(Acc::from_int(0));
+            }
         }
     }
     accs
@@ -242,6 +246,24 @@ fn init_coupled_indexed_vecs<Acc: Numeric, N: Size>(
     accs
 }
 
+/// Allocates scalar [`OnlineSoftmaxPair<Acc, Const<1>>`] accumulators initialized to `(-inf, 0.0)`
+/// for online softmax items in a coupled barrier (vector-max accumulation folds each `N`-element
+/// vector into 2 scalar registers).
+#[cube]
+fn init_coupled_online_softmax_accs<Acc: Numeric>(
+    #[comptime] barrier_spec: BarrierSpec,
+) -> Sequence<OnlineSoftmaxPair<Acc, Const<1>>> {
+    let mut accs = Sequence::<OnlineSoftmaxPair<Acc, Const<1>>>::new();
+    let m_items = comptime!(barrier_spec.items.len());
+    #[unroll]
+    for m in 0usize..m_items {
+        if comptime!(barrier_spec.items[m].is_online_softmax()) {
+            accs.push(OnlineSoftmaxPair::<Acc, Const<1>>::identity());
+        }
+    }
+    accs
+}
+
 /// Builds a validity-aware [`Indexed<Acc, N>`] line from `vals` at `line`, pairing each lane
 /// `pos = line * N + lane < reduced_extent` with `(vals[lane], pos as u32)` and any out-of-bounds
 /// lane with the complete identity pair `(Monoid::identity(monoid), u32::MAX)`.
@@ -270,11 +292,13 @@ fn make_indexed_line<Acc: Numeric, N: Size>(
 /// peel for `WelfordReduce`, `Welford::from_partial` for `WelfordCombine`, validity-aware
 /// [`make_indexed_line`] for `ArgMax`/`ArgMin`, direct mapped vector for co-resident `Scalar`).
 #[cube]
+#[allow(clippy::too_many_arguments)]
 fn accum_coupled_first<Acc: Numeric, N: Size>(
     inputs: &Sequence<Vector<Acc, N>>,
     scalar_accs: &mut Sequence<Vector<Acc, N>>,
     welford_accs: &mut Sequence<Welford<Acc, N>>,
     indexed_accs: &mut Sequence<Indexed<Acc, N>>,
+    online_softmax_accs: &mut Sequence<OnlineSoftmaxPair<Acc, Const<1>>>,
     line: usize,
     reduced_extent: usize,
     #[comptime] barrier_spec: BarrierSpec,
@@ -310,17 +334,33 @@ fn accum_coupled_first<Acc: Numeric, N: Size>(
                 *indexed_accs.index_mut(i_slot) =
                     make_indexed_line::<Acc, N>(x, line, reduced_extent, monoid);
             }
+            ReduceItemKind::OnlineSoftmaxReduce => {
+                let o_slot = comptime!(barrier_spec.online_softmax_slot(m));
+                let x = *inputs.index(in_off);
+                *online_softmax_accs.index_mut(o_slot) =
+                    OnlineSoftmaxPair::<Acc, Const<1>>::identity().accumulate_vector::<N>(x);
+            }
+            ReduceItemKind::OnlineSoftmaxCombine => {
+                let o_slot = comptime!(barrier_spec.online_softmax_slot(m));
+                let m_vec = *inputs.index(in_off);
+                let s_vec = *inputs.index(comptime!(in_off + 1));
+                *online_softmax_accs.index_mut(o_slot) =
+                    OnlineSoftmaxPair::<Acc, Const<1>>::identity()
+                        .accumulate_partial_vector::<N>(m_vec, s_vec);
+            }
         }
     }
 }
 
 /// Updates coupled barrier accumulators with a subsequent active line's inputs.
 #[cube]
+#[allow(clippy::too_many_arguments)]
 fn accum_coupled_next<Acc: Numeric, N: Size>(
     inputs: &Sequence<Vector<Acc, N>>,
     scalar_accs: &mut Sequence<Vector<Acc, N>>,
     welford_accs: &mut Sequence<Welford<Acc, N>>,
     indexed_accs: &mut Sequence<Indexed<Acc, N>>,
+    online_softmax_accs: &mut Sequence<OnlineSoftmaxPair<Acc, Const<1>>>,
     line: usize,
     reduced_extent: usize,
     #[comptime] barrier_spec: BarrierSpec,
@@ -362,6 +402,20 @@ fn accum_coupled_next<Acc: Numeric, N: Size>(
                 *indexed_accs.index_mut(i_slot) =
                     Indexed::<Acc, N>::combine_later(cur, next, monoid);
             }
+            ReduceItemKind::OnlineSoftmaxReduce => {
+                let o_slot = comptime!(barrier_spec.online_softmax_slot(m));
+                let x = *inputs.index(in_off);
+                let cur = *online_softmax_accs.index(o_slot);
+                *online_softmax_accs.index_mut(o_slot) = cur.accumulate_vector::<N>(x);
+            }
+            ReduceItemKind::OnlineSoftmaxCombine => {
+                let o_slot = comptime!(barrier_spec.online_softmax_slot(m));
+                let m_vec = *inputs.index(in_off);
+                let s_vec = *inputs.index(comptime!(in_off + 1));
+                let cur = *online_softmax_accs.index(o_slot);
+                *online_softmax_accs.index_mut(o_slot) =
+                    cur.accumulate_partial_vector::<N>(m_vec, s_vec);
+            }
         }
     }
 }
@@ -370,11 +424,13 @@ fn accum_coupled_next<Acc: Numeric, N: Size>(
 /// (`Welford::combine(cur, Welford::single(x))` for `WelfordReduce`, avoiding online
 /// `b - mean` offset cancellation when `lines_per_unit == 2`).
 #[cube]
+#[allow(clippy::too_many_arguments)]
 fn accum_coupled_combine_line<Acc: Numeric, N: Size>(
     inputs: &Sequence<Vector<Acc, N>>,
     scalar_accs: &mut Sequence<Vector<Acc, N>>,
     welford_accs: &mut Sequence<Welford<Acc, N>>,
     indexed_accs: &mut Sequence<Indexed<Acc, N>>,
+    online_softmax_accs: &mut Sequence<OnlineSoftmaxPair<Acc, Const<1>>>,
     line: usize,
     reduced_extent: usize,
     #[comptime] barrier_spec: BarrierSpec,
@@ -416,6 +472,20 @@ fn accum_coupled_combine_line<Acc: Numeric, N: Size>(
                 let next = make_indexed_line::<Acc, N>(x, line, reduced_extent, monoid);
                 *indexed_accs.index_mut(i_slot) =
                     Indexed::<Acc, N>::combine_later(cur, next, monoid);
+            }
+            ReduceItemKind::OnlineSoftmaxReduce => {
+                let o_slot = comptime!(barrier_spec.online_softmax_slot(m));
+                let x = *inputs.index(in_off);
+                let cur = *online_softmax_accs.index(o_slot);
+                *online_softmax_accs.index_mut(o_slot) = cur.accumulate_vector::<N>(x);
+            }
+            ReduceItemKind::OnlineSoftmaxCombine => {
+                let o_slot = comptime!(barrier_spec.online_softmax_slot(m));
+                let m_vec = *inputs.index(in_off);
+                let s_vec = *inputs.index(comptime!(in_off + 1));
+                let cur = *online_softmax_accs.index(o_slot);
+                *online_softmax_accs.index_mut(o_slot) =
+                    cur.accumulate_partial_vector::<N>(m_vec, s_vec);
             }
         }
     }
@@ -471,6 +541,21 @@ fn pack_coupled_single_line<Acc: Numeric, N: Size>(
                 values.push(folded.scalar_value());
                 indices.push(folded.scalar_index());
             }
+            ReduceItemKind::OnlineSoftmaxReduce => {
+                let x = *inputs.index(in_off);
+                let folded =
+                    OnlineSoftmaxPair::<Acc, Const<1>>::identity().accumulate_vector::<N>(x);
+                values.push(folded.scalar_max());
+                values.push(folded.scalar_sum());
+            }
+            ReduceItemKind::OnlineSoftmaxCombine => {
+                let m_vec = *inputs.index(in_off);
+                let s_vec = *inputs.index(comptime!(in_off + 1));
+                let folded = OnlineSoftmaxPair::<Acc, Const<1>>::identity()
+                    .accumulate_partial_vector::<N>(m_vec, s_vec);
+                values.push(folded.scalar_max());
+                values.push(folded.scalar_sum());
+            }
         }
     }
     BarrierPartials::<Acc> { values, indices }
@@ -502,6 +587,10 @@ fn init_barrier_acc_cells<Acc: Numeric>(
             }
             ReduceItemKind::ArgMin => {
                 cells.push(RuntimeCell::new(Monoid::identity::<Acc>(Monoid::Min)));
+            }
+            ReduceItemKind::OnlineSoftmaxReduce | ReduceItemKind::OnlineSoftmaxCombine => {
+                cells.push(RuntimeCell::new(Acc::cast_from(f32::NEG_INFINITY)));
+                cells.push(RuntimeCell::new(Acc::from_int(0)));
             }
         }
     }
@@ -577,6 +666,21 @@ fn fold_coupled_single_line_into_cells<Acc: Numeric, N: Size>(
                 out.index(res_off).store(folded.scalar_value());
                 out_indices.index(idx_slot).store(folded.scalar_index());
             }
+            ReduceItemKind::OnlineSoftmaxReduce => {
+                let x = *inputs.index(in_off);
+                let folded =
+                    OnlineSoftmaxPair::<Acc, Const<1>>::identity().accumulate_vector::<N>(x);
+                out.index(res_off).store(folded.scalar_max());
+                out.index(comptime!(res_off + 1)).store(folded.scalar_sum());
+            }
+            ReduceItemKind::OnlineSoftmaxCombine => {
+                let m_vec = *inputs.index(in_off);
+                let s_vec = *inputs.index(comptime!(in_off + 1));
+                let folded = OnlineSoftmaxPair::<Acc, Const<1>>::identity()
+                    .accumulate_partial_vector::<N>(m_vec, s_vec);
+                out.index(res_off).store(folded.scalar_max());
+                out.index(comptime!(res_off + 1)).store(folded.scalar_sum());
+            }
         }
     }
 }
@@ -605,13 +709,16 @@ fn read_barrier_cells<Acc: Numeric>(
 
 /// Combines two independent coupled accumulator chains (`dst = combine(dst, src)`).
 #[cube]
+#[allow(clippy::too_many_arguments)]
 fn merge_coupled_chains<Acc: Numeric, N: Size>(
     dst_scalar: &mut Sequence<Vector<Acc, N>>,
     dst_welford: &mut Sequence<Welford<Acc, N>>,
     dst_indexed: &mut Sequence<Indexed<Acc, N>>,
+    dst_online_softmax: &mut Sequence<OnlineSoftmaxPair<Acc, Const<1>>>,
     src_scalar: &Sequence<Vector<Acc, N>>,
     src_welford: &Sequence<Welford<Acc, N>>,
     src_indexed: &Sequence<Indexed<Acc, N>>,
+    src_online_softmax: &Sequence<OnlineSoftmaxPair<Acc, Const<1>>>,
     #[comptime] barrier_spec: BarrierSpec,
 ) {
     let m_items = comptime!(barrier_spec.items.len());
@@ -638,6 +745,13 @@ fn merge_coupled_chains<Acc: Numeric, N: Size>(
                 let b = *src_indexed.index(i_slot);
                 *dst_indexed.index_mut(i_slot) = Indexed::<Acc, N>::combine(a, b, monoid);
             }
+            ReduceItemKind::OnlineSoftmaxReduce | ReduceItemKind::OnlineSoftmaxCombine => {
+                let o_slot = comptime!(barrier_spec.online_softmax_slot(m));
+                let a = *dst_online_softmax.index(o_slot);
+                let b = *src_online_softmax.index(o_slot);
+                *dst_online_softmax.index_mut(o_slot) =
+                    OnlineSoftmaxPair::<Acc, Const<1>>::combine(a, b);
+            }
         }
     }
 }
@@ -649,6 +763,7 @@ fn pack_coupled_partials<Acc: Numeric, N: Size>(
     scalar_accs: &Sequence<Vector<Acc, N>>,
     welford_accs: &Sequence<Welford<Acc, N>>,
     indexed_accs: &Sequence<Indexed<Acc, N>>,
+    online_softmax_accs: &Sequence<OnlineSoftmaxPair<Acc, Const<1>>>,
     #[comptime] barrier_spec: BarrierSpec,
 ) -> BarrierPartials<Acc> {
     let m_items = comptime!(barrier_spec.items.len());
@@ -678,6 +793,12 @@ fn pack_coupled_partials<Acc: Numeric, N: Size>(
                 let folded = indexed_accs.index(i_slot).reduce_lanes(monoid);
                 values.push(folded.scalar_value());
                 indices.push(folded.scalar_index());
+            }
+            ReduceItemKind::OnlineSoftmaxReduce | ReduceItemKind::OnlineSoftmaxCombine => {
+                let o_slot = comptime!(barrier_spec.online_softmax_slot(m));
+                let folded = *online_softmax_accs.index(o_slot);
+                values.push(folded.scalar_max());
+                values.push(folded.scalar_sum());
             }
         }
     }
@@ -749,6 +870,7 @@ fn held_pass_barrier_coupled_active<Acc: Numeric, N: Size, P: ComposeProgram>(
         let mut s0 = init_coupled_scalar_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
         let mut w0 = init_coupled_welford_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
         let mut i0 = init_coupled_indexed_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut o0 = init_coupled_online_softmax_accs::<Acc>(comptime!(barrier_spec.clone()));
         #[unroll]
         for i in 0..n_lines {
             let line = unit + i * units;
@@ -769,6 +891,7 @@ fn held_pass_barrier_coupled_active<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s0,
                         &mut w0,
                         &mut i0,
+                        &mut o0,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -779,6 +902,7 @@ fn held_pass_barrier_coupled_active<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s0,
                         &mut w0,
                         &mut i0,
+                        &mut o0,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -789,6 +913,7 @@ fn held_pass_barrier_coupled_active<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s0,
                         &mut w0,
                         &mut i0,
+                        &mut o0,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -811,6 +936,7 @@ fn held_pass_barrier_coupled_active<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s0,
                         &mut w0,
                         &mut i0,
+                        &mut o0,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -821,6 +947,7 @@ fn held_pass_barrier_coupled_active<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s0,
                         &mut w0,
                         &mut i0,
+                        &mut o0,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -831,6 +958,7 @@ fn held_pass_barrier_coupled_active<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s0,
                         &mut w0,
                         &mut i0,
+                        &mut o0,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -838,14 +966,16 @@ fn held_pass_barrier_coupled_active<Acc: Numeric, N: Size, P: ComposeProgram>(
                 }
             }
         }
-        pack_coupled_partials::<Acc, N>(&s0, &w0, &i0, barrier_spec)
+        pack_coupled_partials::<Acc, N>(&s0, &w0, &i0, &o0, barrier_spec)
     } else if comptime!(n_lines <= 7) {
         let mut s0 = init_coupled_scalar_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
         let mut w0 = init_coupled_welford_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
         let mut i0 = init_coupled_indexed_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut o0 = init_coupled_online_softmax_accs::<Acc>(comptime!(barrier_spec.clone()));
         let mut s1 = init_coupled_scalar_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
         let mut w1 = init_coupled_welford_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
         let mut i1 = init_coupled_indexed_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut o1 = init_coupled_online_softmax_accs::<Acc>(comptime!(barrier_spec.clone()));
         #[unroll]
         for i in 0..n_lines {
             let line = unit + i * units;
@@ -866,6 +996,7 @@ fn held_pass_barrier_coupled_active<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s0,
                         &mut w0,
                         &mut i0,
+                        &mut o0,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -876,6 +1007,7 @@ fn held_pass_barrier_coupled_active<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s1,
                         &mut w1,
                         &mut i1,
+                        &mut o1,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -886,6 +1018,7 @@ fn held_pass_barrier_coupled_active<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s0,
                         &mut w0,
                         &mut i0,
+                        &mut o0,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -896,6 +1029,7 @@ fn held_pass_barrier_coupled_active<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s1,
                         &mut w1,
                         &mut i1,
+                        &mut o1,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -918,6 +1052,7 @@ fn held_pass_barrier_coupled_active<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s0,
                         &mut w0,
                         &mut i0,
+                        &mut o0,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -928,6 +1063,7 @@ fn held_pass_barrier_coupled_active<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s1,
                         &mut w1,
                         &mut i1,
+                        &mut o1,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -938,6 +1074,7 @@ fn held_pass_barrier_coupled_active<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s0,
                         &mut w0,
                         &mut i0,
+                        &mut o0,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -948,6 +1085,7 @@ fn held_pass_barrier_coupled_active<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s1,
                         &mut w1,
                         &mut i1,
+                        &mut o1,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -959,25 +1097,31 @@ fn held_pass_barrier_coupled_active<Acc: Numeric, N: Size, P: ComposeProgram>(
             &mut s0,
             &mut w0,
             &mut i0,
+            &mut o0,
             &s1,
             &w1,
             &i1,
+            &o1,
             comptime!(barrier_spec.clone()),
         );
-        pack_coupled_partials::<Acc, N>(&s0, &w0, &i0, barrier_spec)
+        pack_coupled_partials::<Acc, N>(&s0, &w0, &i0, &o0, barrier_spec)
     } else {
         let mut s0 = init_coupled_scalar_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
         let mut w0 = init_coupled_welford_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
         let mut i0 = init_coupled_indexed_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut o0 = init_coupled_online_softmax_accs::<Acc>(comptime!(barrier_spec.clone()));
         let mut s1 = init_coupled_scalar_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
         let mut w1 = init_coupled_welford_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
         let mut i1 = init_coupled_indexed_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut o1 = init_coupled_online_softmax_accs::<Acc>(comptime!(barrier_spec.clone()));
         let mut s2 = init_coupled_scalar_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
         let mut w2 = init_coupled_welford_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
         let mut i2 = init_coupled_indexed_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut o2 = init_coupled_online_softmax_accs::<Acc>(comptime!(barrier_spec.clone()));
         let mut s3 = init_coupled_scalar_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
         let mut w3 = init_coupled_welford_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
         let mut i3 = init_coupled_indexed_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut o3 = init_coupled_online_softmax_accs::<Acc>(comptime!(barrier_spec.clone()));
         #[unroll]
         for i in 0..n_lines {
             let line = unit + i * units;
@@ -998,6 +1142,7 @@ fn held_pass_barrier_coupled_active<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s0,
                         &mut w0,
                         &mut i0,
+                        &mut o0,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -1008,6 +1153,7 @@ fn held_pass_barrier_coupled_active<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s1,
                         &mut w1,
                         &mut i1,
+                        &mut o1,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -1018,6 +1164,7 @@ fn held_pass_barrier_coupled_active<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s2,
                         &mut w2,
                         &mut i2,
+                        &mut o2,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -1028,6 +1175,7 @@ fn held_pass_barrier_coupled_active<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s3,
                         &mut w3,
                         &mut i3,
+                        &mut o3,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -1038,6 +1186,7 @@ fn held_pass_barrier_coupled_active<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s0,
                         &mut w0,
                         &mut i0,
+                        &mut o0,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -1048,6 +1197,7 @@ fn held_pass_barrier_coupled_active<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s1,
                         &mut w1,
                         &mut i1,
+                        &mut o1,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -1058,6 +1208,7 @@ fn held_pass_barrier_coupled_active<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s2,
                         &mut w2,
                         &mut i2,
+                        &mut o2,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -1068,6 +1219,7 @@ fn held_pass_barrier_coupled_active<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s3,
                         &mut w3,
                         &mut i3,
+                        &mut o3,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -1090,6 +1242,7 @@ fn held_pass_barrier_coupled_active<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s0,
                         &mut w0,
                         &mut i0,
+                        &mut o0,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -1100,6 +1253,7 @@ fn held_pass_barrier_coupled_active<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s1,
                         &mut w1,
                         &mut i1,
+                        &mut o1,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -1110,6 +1264,7 @@ fn held_pass_barrier_coupled_active<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s2,
                         &mut w2,
                         &mut i2,
+                        &mut o2,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -1120,6 +1275,7 @@ fn held_pass_barrier_coupled_active<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s3,
                         &mut w3,
                         &mut i3,
+                        &mut o3,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -1130,6 +1286,7 @@ fn held_pass_barrier_coupled_active<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s0,
                         &mut w0,
                         &mut i0,
+                        &mut o0,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -1140,6 +1297,7 @@ fn held_pass_barrier_coupled_active<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s1,
                         &mut w1,
                         &mut i1,
+                        &mut o1,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -1150,6 +1308,7 @@ fn held_pass_barrier_coupled_active<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s2,
                         &mut w2,
                         &mut i2,
+                        &mut o2,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -1160,6 +1319,7 @@ fn held_pass_barrier_coupled_active<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s3,
                         &mut w3,
                         &mut i3,
+                        &mut o3,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -1171,30 +1331,36 @@ fn held_pass_barrier_coupled_active<Acc: Numeric, N: Size, P: ComposeProgram>(
             &mut s0,
             &mut w0,
             &mut i0,
+            &mut o0,
             &s1,
             &w1,
             &i1,
+            &o1,
             comptime!(barrier_spec.clone()),
         );
         merge_coupled_chains::<Acc, N>(
             &mut s2,
             &mut w2,
             &mut i2,
+            &mut o2,
             &s3,
             &w3,
             &i3,
+            &o3,
             comptime!(barrier_spec.clone()),
         );
         merge_coupled_chains::<Acc, N>(
             &mut s0,
             &mut w0,
             &mut i0,
+            &mut o0,
             &s2,
             &w2,
             &i2,
+            &o2,
             comptime!(barrier_spec.clone()),
         );
-        pack_coupled_partials::<Acc, N>(&s0, &w0, &i0, barrier_spec)
+        pack_coupled_partials::<Acc, N>(&s0, &w0, &i0, &o0, barrier_spec)
     }
 }
 
@@ -1312,11 +1478,13 @@ fn streaming_strided_pass_coupled<Acc: Numeric, N: Size, P: ComposeProgram>(
             }
         }
         let i0 = Sequence::<Indexed<Acc, N>>::new();
-        pack_coupled_partials::<Acc, N>(&s0, &w0, &i0, barrier_spec)
+        let o0 = Sequence::<OnlineSoftmaxPair<Acc, Const<1>>>::new();
+        pack_coupled_partials::<Acc, N>(&s0, &w0, &i0, &o0, barrier_spec)
     } else if comptime!(width > 1) {
         let mut s0 = init_coupled_scalar_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
         let mut w0 = init_coupled_welford_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
         let mut i0 = init_coupled_indexed_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut o0 = init_coupled_online_softmax_accs::<Acc>(comptime!(barrier_spec.clone()));
         if first < lines_per_row {
             let mut inputs = Sequence::<Vector<Acc, N>>::new();
             P::eval_barrier_streaming::<Acc, N>(arg, row, first, outer_words, &mut inputs, barrier);
@@ -1325,6 +1493,7 @@ fn streaming_strided_pass_coupled<Acc: Numeric, N: Size, P: ComposeProgram>(
                 &mut s0,
                 &mut w0,
                 &mut i0,
+                &mut o0,
                 first,
                 reduced_extent,
                 comptime!(barrier_spec.clone()),
@@ -1348,26 +1517,31 @@ fn streaming_strided_pass_coupled<Acc: Numeric, N: Size, P: ComposeProgram>(
                     &mut s0,
                     &mut w0,
                     &mut i0,
+                    &mut o0,
                     line,
                     reduced_extent,
                     comptime!(barrier_spec.clone()),
                 );
             }
         }
-        pack_coupled_partials::<Acc, N>(&s0, &w0, &i0, barrier_spec)
+        pack_coupled_partials::<Acc, N>(&s0, &w0, &i0, &o0, barrier_spec)
     } else {
         let mut s0 = init_coupled_scalar_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
         let mut w0 = init_coupled_welford_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
         let mut i0 = init_coupled_indexed_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut o0 = init_coupled_online_softmax_accs::<Acc>(comptime!(barrier_spec.clone()));
         let mut s1 = init_coupled_scalar_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
         let mut w1 = init_coupled_welford_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
         let mut i1 = init_coupled_indexed_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut o1 = init_coupled_online_softmax_accs::<Acc>(comptime!(barrier_spec.clone()));
         let mut s2 = init_coupled_scalar_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
         let mut w2 = init_coupled_welford_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
         let mut i2 = init_coupled_indexed_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut o2 = init_coupled_online_softmax_accs::<Acc>(comptime!(barrier_spec.clone()));
         let mut s3 = init_coupled_scalar_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
         let mut w3 = init_coupled_welford_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
         let mut i3 = init_coupled_indexed_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut o3 = init_coupled_online_softmax_accs::<Acc>(comptime!(barrier_spec.clone()));
         let quad_stride = comptime!(stride * 4);
 
         if first < lines_per_row {
@@ -1378,6 +1552,7 @@ fn streaming_strided_pass_coupled<Acc: Numeric, N: Size, P: ComposeProgram>(
                 &mut s0,
                 &mut w0,
                 &mut i0,
+                &mut o0,
                 first,
                 reduced_extent,
                 comptime!(barrier_spec.clone()),
@@ -1398,6 +1573,7 @@ fn streaming_strided_pass_coupled<Acc: Numeric, N: Size, P: ComposeProgram>(
                     &mut s1,
                     &mut w1,
                     &mut i1,
+                    &mut o1,
                     l1,
                     reduced_extent,
                     comptime!(barrier_spec.clone()),
@@ -1418,6 +1594,7 @@ fn streaming_strided_pass_coupled<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s2,
                         &mut w2,
                         &mut i2,
+                        &mut o2,
                         l2,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -1438,6 +1615,7 @@ fn streaming_strided_pass_coupled<Acc: Numeric, N: Size, P: ComposeProgram>(
                             &mut s3,
                             &mut w3,
                             &mut i3,
+                            &mut o3,
                             l3,
                             reduced_extent,
                             comptime!(barrier_spec.clone()),
@@ -1460,6 +1638,7 @@ fn streaming_strided_pass_coupled<Acc: Numeric, N: Size, P: ComposeProgram>(
                                 &mut s0,
                                 &mut w0,
                                 &mut i0,
+                                &mut o0,
                                 base,
                                 reduced_extent,
                                 comptime!(barrier_spec.clone()),
@@ -1479,6 +1658,7 @@ fn streaming_strided_pass_coupled<Acc: Numeric, N: Size, P: ComposeProgram>(
                                 &mut s1,
                                 &mut w1,
                                 &mut i1,
+                                &mut o1,
                                 base + stride,
                                 reduced_extent,
                                 comptime!(barrier_spec.clone()),
@@ -1498,6 +1678,7 @@ fn streaming_strided_pass_coupled<Acc: Numeric, N: Size, P: ComposeProgram>(
                                 &mut s2,
                                 &mut w2,
                                 &mut i2,
+                                &mut o2,
                                 base + stride * 2,
                                 reduced_extent,
                                 comptime!(barrier_spec.clone()),
@@ -1517,6 +1698,7 @@ fn streaming_strided_pass_coupled<Acc: Numeric, N: Size, P: ComposeProgram>(
                                 &mut s3,
                                 &mut w3,
                                 &mut i3,
+                                &mut o3,
                                 base + stride * 3,
                                 reduced_extent,
                                 comptime!(barrier_spec.clone()),
@@ -1538,6 +1720,7 @@ fn streaming_strided_pass_coupled<Acc: Numeric, N: Size, P: ComposeProgram>(
                                 &mut s0,
                                 &mut w0,
                                 &mut i0,
+                                &mut o0,
                                 base,
                                 reduced_extent,
                                 comptime!(barrier_spec.clone()),
@@ -1558,6 +1741,7 @@ fn streaming_strided_pass_coupled<Acc: Numeric, N: Size, P: ComposeProgram>(
                                     &mut s1,
                                     &mut w1,
                                     &mut i1,
+                                    &mut o1,
                                     r1,
                                     reduced_extent,
                                     comptime!(barrier_spec.clone()),
@@ -1578,6 +1762,7 @@ fn streaming_strided_pass_coupled<Acc: Numeric, N: Size, P: ComposeProgram>(
                                         &mut s2,
                                         &mut w2,
                                         &mut i2,
+                                        &mut o2,
                                         r2,
                                         reduced_extent,
                                         comptime!(barrier_spec.clone()),
@@ -1593,30 +1778,36 @@ fn streaming_strided_pass_coupled<Acc: Numeric, N: Size, P: ComposeProgram>(
             &mut s0,
             &mut w0,
             &mut i0,
+            &mut o0,
             &s1,
             &w1,
             &i1,
+            &o1,
             comptime!(barrier_spec.clone()),
         );
         merge_coupled_chains::<Acc, N>(
             &mut s2,
             &mut w2,
             &mut i2,
+            &mut o2,
             &s3,
             &w3,
             &i3,
+            &o3,
             comptime!(barrier_spec.clone()),
         );
         merge_coupled_chains::<Acc, N>(
             &mut s0,
             &mut w0,
             &mut i0,
+            &mut o0,
             &s2,
             &w2,
             &i2,
+            &o2,
             comptime!(barrier_spec.clone()),
         );
-        pack_coupled_partials::<Acc, N>(&s0, &w0, &i0, barrier_spec)
+        pack_coupled_partials::<Acc, N>(&s0, &w0, &i0, &o0, barrier_spec)
     }
 }
 
@@ -1690,6 +1881,7 @@ fn held_pass_barrier_coupled<Acc: Numeric, N: Size, P: ComposeProgram>(
         let mut s0 = init_coupled_scalar_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
         let mut w0 = init_coupled_welford_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
         let mut i0 = init_coupled_indexed_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut o0 = init_coupled_online_softmax_accs::<Acc>(comptime!(barrier_spec.clone()));
         #[unroll]
         for i in 0..n_lines {
             let line = unit + i * units;
@@ -1715,6 +1907,7 @@ fn held_pass_barrier_coupled<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s0,
                         &mut w0,
                         &mut i0,
+                        &mut o0,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -1725,6 +1918,7 @@ fn held_pass_barrier_coupled<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s0,
                         &mut w0,
                         &mut i0,
+                        &mut o0,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -1735,6 +1929,7 @@ fn held_pass_barrier_coupled<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s0,
                         &mut w0,
                         &mut i0,
+                        &mut o0,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -1742,14 +1937,16 @@ fn held_pass_barrier_coupled<Acc: Numeric, N: Size, P: ComposeProgram>(
                 }
             }
         }
-        pack_coupled_partials::<Acc, N>(&s0, &w0, &i0, barrier_spec)
+        pack_coupled_partials::<Acc, N>(&s0, &w0, &i0, &o0, barrier_spec)
     } else if comptime!(n_lines <= 7) {
         let mut s0 = init_coupled_scalar_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
         let mut w0 = init_coupled_welford_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
         let mut i0 = init_coupled_indexed_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut o0 = init_coupled_online_softmax_accs::<Acc>(comptime!(barrier_spec.clone()));
         let mut s1 = init_coupled_scalar_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
         let mut w1 = init_coupled_welford_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
         let mut i1 = init_coupled_indexed_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut o1 = init_coupled_online_softmax_accs::<Acc>(comptime!(barrier_spec.clone()));
         #[unroll]
         for i in 0..n_lines {
             let line = unit + i * units;
@@ -1775,6 +1972,7 @@ fn held_pass_barrier_coupled<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s0,
                         &mut w0,
                         &mut i0,
+                        &mut o0,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -1785,6 +1983,7 @@ fn held_pass_barrier_coupled<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s1,
                         &mut w1,
                         &mut i1,
+                        &mut o1,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -1795,6 +1994,7 @@ fn held_pass_barrier_coupled<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s0,
                         &mut w0,
                         &mut i0,
+                        &mut o0,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -1805,6 +2005,7 @@ fn held_pass_barrier_coupled<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s1,
                         &mut w1,
                         &mut i1,
+                        &mut o1,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -1816,25 +2017,31 @@ fn held_pass_barrier_coupled<Acc: Numeric, N: Size, P: ComposeProgram>(
             &mut s0,
             &mut w0,
             &mut i0,
+            &mut o0,
             &s1,
             &w1,
             &i1,
+            &o1,
             comptime!(barrier_spec.clone()),
         );
-        pack_coupled_partials::<Acc, N>(&s0, &w0, &i0, barrier_spec)
+        pack_coupled_partials::<Acc, N>(&s0, &w0, &i0, &o0, barrier_spec)
     } else {
         let mut s0 = init_coupled_scalar_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
         let mut w0 = init_coupled_welford_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
         let mut i0 = init_coupled_indexed_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut o0 = init_coupled_online_softmax_accs::<Acc>(comptime!(barrier_spec.clone()));
         let mut s1 = init_coupled_scalar_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
         let mut w1 = init_coupled_welford_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
         let mut i1 = init_coupled_indexed_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut o1 = init_coupled_online_softmax_accs::<Acc>(comptime!(barrier_spec.clone()));
         let mut s2 = init_coupled_scalar_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
         let mut w2 = init_coupled_welford_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
         let mut i2 = init_coupled_indexed_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut o2 = init_coupled_online_softmax_accs::<Acc>(comptime!(barrier_spec.clone()));
         let mut s3 = init_coupled_scalar_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
         let mut w3 = init_coupled_welford_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
         let mut i3 = init_coupled_indexed_vecs::<Acc, N>(comptime!(barrier_spec.clone()));
+        let mut o3 = init_coupled_online_softmax_accs::<Acc>(comptime!(barrier_spec.clone()));
         #[unroll]
         for i in 0..n_lines {
             let line = unit + i * units;
@@ -1860,6 +2067,7 @@ fn held_pass_barrier_coupled<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s0,
                         &mut w0,
                         &mut i0,
+                        &mut o0,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -1870,6 +2078,7 @@ fn held_pass_barrier_coupled<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s1,
                         &mut w1,
                         &mut i1,
+                        &mut o1,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -1880,6 +2089,7 @@ fn held_pass_barrier_coupled<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s2,
                         &mut w2,
                         &mut i2,
+                        &mut o2,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -1890,6 +2100,7 @@ fn held_pass_barrier_coupled<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s3,
                         &mut w3,
                         &mut i3,
+                        &mut o3,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -1900,6 +2111,7 @@ fn held_pass_barrier_coupled<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s0,
                         &mut w0,
                         &mut i0,
+                        &mut o0,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -1910,6 +2122,7 @@ fn held_pass_barrier_coupled<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s1,
                         &mut w1,
                         &mut i1,
+                        &mut o1,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -1920,6 +2133,7 @@ fn held_pass_barrier_coupled<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s2,
                         &mut w2,
                         &mut i2,
+                        &mut o2,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -1930,6 +2144,7 @@ fn held_pass_barrier_coupled<Acc: Numeric, N: Size, P: ComposeProgram>(
                         &mut s3,
                         &mut w3,
                         &mut i3,
+                        &mut o3,
                         line,
                         reduced_extent,
                         comptime!(barrier_spec.clone()),
@@ -1941,30 +2156,36 @@ fn held_pass_barrier_coupled<Acc: Numeric, N: Size, P: ComposeProgram>(
             &mut s0,
             &mut w0,
             &mut i0,
+            &mut o0,
             &s1,
             &w1,
             &i1,
+            &o1,
             comptime!(barrier_spec.clone()),
         );
         merge_coupled_chains::<Acc, N>(
             &mut s2,
             &mut w2,
             &mut i2,
+            &mut o2,
             &s3,
             &w3,
             &i3,
+            &o3,
             comptime!(barrier_spec.clone()),
         );
         merge_coupled_chains::<Acc, N>(
             &mut s0,
             &mut w0,
             &mut i0,
+            &mut o0,
             &s2,
             &w2,
             &i2,
+            &o2,
             comptime!(barrier_spec.clone()),
         );
-        pack_coupled_partials::<Acc, N>(&s0, &w0, &i0, barrier_spec)
+        pack_coupled_partials::<Acc, N>(&s0, &w0, &i0, &o0, barrier_spec)
     }
 }
 
@@ -3098,6 +3319,10 @@ pub fn unit_compose_held_microkernel<Acc: Numeric, N: Size, P: ComposeProgram>(
                     results.push(*partials.values.index(res_off));
                     indices.push(*partials.indices.index(idx_slot));
                 }
+                ReduceItemKind::OnlineSoftmaxReduce | ReduceItemKind::OnlineSoftmaxCombine => {
+                    results.push(*partials.values.index(res_off));
+                    results.push(*partials.values.index(comptime!(res_off + 1)));
+                }
             }
         }
         P::eval_outer::<Acc>(arg, row, &results, &indices, &mut outer_words, barrier);
@@ -3155,6 +3380,10 @@ pub fn unit_compose_streaming_microkernel<Acc: Numeric, N: Size, P: ComposeProgr
                     let idx_slot = comptime!(barrier_spec.indexed_slot(m));
                     results.push(*partials.values.index(res_off));
                     indices.push(*partials.indices.index(idx_slot));
+                }
+                ReduceItemKind::OnlineSoftmaxReduce | ReduceItemKind::OnlineSoftmaxCombine => {
+                    results.push(*partials.values.index(res_off));
+                    results.push(*partials.values.index(comptime!(res_off + 1)));
                 }
             }
         }
@@ -3226,6 +3455,15 @@ fn plane_barrier_reduce_and_outer<Acc: Numeric, P: ComposeProgram>(
                 let total = Indexed::<Acc, Const<1>>::across(lane_idx, UnitShare::Plane, monoid);
                 results.push(total.scalar_value());
                 indices.push(total.scalar_index());
+            }
+            ReduceItemKind::OnlineSoftmaxReduce | ReduceItemKind::OnlineSoftmaxCombine => {
+                let lane_o = OnlineSoftmaxPair::<Acc, Const<1>>::from_scalars(
+                    *lane_partials.values.index(res_off),
+                    *lane_partials.values.index(comptime!(res_off + 1)),
+                );
+                let total = OnlineSoftmaxPair::<Acc, Const<1>>::across(lane_o, UnitShare::Plane);
+                results.push(total.scalar_max());
+                results.push(total.scalar_sum());
             }
         }
     }
@@ -3413,6 +3651,15 @@ fn group_shuffles_barrier_reduce_and_outer<Acc: Numeric, P: ComposeProgram>(
                 results.push(total.scalar_value());
                 indices.push(total.scalar_index());
             }
+            ReduceItemKind::OnlineSoftmaxReduce | ReduceItemKind::OnlineSoftmaxCombine => {
+                let lane_o = OnlineSoftmaxPair::<Acc, Const<1>>::from_scalars(
+                    *lane_partials.values.index(res_off),
+                    *lane_partials.values.index(comptime!(res_off + 1)),
+                );
+                let total = OnlineSoftmaxPair::<Acc, Const<1>>::across(lane_o, share);
+                results.push(total.scalar_max());
+                results.push(total.scalar_sum());
+            }
         }
     }
     if active && UNIT_POS_X == 0 {
@@ -3517,6 +3764,21 @@ fn group_halving_barrier_reduce_and_outer<Acc: Numeric, P: ComposeProgram>(
                         slots[v_base + unit] = c.scalar_value();
                         index_slots.index_mut(0usize)[i_base + unit] = c.scalar_index();
                     }
+                    ReduceItemKind::OnlineSoftmaxReduce | ReduceItemKind::OnlineSoftmaxCombine => {
+                        let base_m = (group * total_results + res_off) * units;
+                        let base_s = (group * total_results + comptime!(res_off + 1)) * units;
+                        let a = OnlineSoftmaxPair::<Acc, Const<1>>::from_scalars(
+                            slots[base_m + unit],
+                            slots[base_s + unit],
+                        );
+                        let b = OnlineSoftmaxPair::<Acc, Const<1>>::from_scalars(
+                            slots[base_m + unit + half],
+                            slots[base_s + unit + half],
+                        );
+                        let c = OnlineSoftmaxPair::<Acc, Const<1>>::combine(a, b);
+                        slots[base_m + unit] = c.scalar_max();
+                        slots[base_s + unit] = c.scalar_sum();
+                    }
                 }
             }
         }
@@ -3548,6 +3810,12 @@ fn group_halving_barrier_reduce_and_outer<Acc: Numeric, P: ComposeProgram>(
                     let i_base = (group * total_indices + idx_slot) * units;
                     results.push(slots[v_base]);
                     indices.push(index_slots.index(0usize)[i_base]);
+                }
+                ReduceItemKind::OnlineSoftmaxReduce | ReduceItemKind::OnlineSoftmaxCombine => {
+                    let base_m = (group * total_results + res_off) * units;
+                    let base_s = (group * total_results + comptime!(res_off + 1)) * units;
+                    results.push(slots[base_m]);
+                    results.push(slots[base_s]);
                 }
             }
         }
@@ -3889,6 +4157,18 @@ fn cube_barrier_reduce_and_outer<Acc: Numeric, P: ComposeProgram>(
                         plane_idx.scalar_index();
                 }
             }
+            ReduceItemKind::OnlineSoftmaxReduce | ReduceItemKind::OnlineSoftmaxCombine => {
+                let lane_o = OnlineSoftmaxPair::<Acc, Const<1>>::from_scalars(
+                    *lane_partials.values.index(res_off),
+                    *lane_partials.values.index(comptime!(res_off + 1)),
+                );
+                let plane_o = OnlineSoftmaxPair::<Acc, Const<1>>::across(lane_o, UnitShare::Plane);
+                if UNIT_POS_PLANE == 0 {
+                    staged[res_off * planes + PLANE_POS as usize] = plane_o.scalar_max();
+                    staged[comptime!(res_off + 1) * planes + PLANE_POS as usize] =
+                        plane_o.scalar_sum();
+                }
+            }
         }
     }
     sync_cube();
@@ -3943,6 +4223,19 @@ fn cube_barrier_reduce_and_outer<Acc: Numeric, P: ComposeProgram>(
                     let total = Indexed::<Acc, Const<1>>::across(val, share, monoid);
                     results.push(total.scalar_value());
                     indices.push(total.scalar_index());
+                }
+                ReduceItemKind::OnlineSoftmaxReduce | ReduceItemKind::OnlineSoftmaxCombine => {
+                    let val = if lane < planes {
+                        OnlineSoftmaxPair::<Acc, Const<1>>::from_scalars(
+                            staged[res_off * planes + lane],
+                            staged[comptime!(res_off + 1) * planes + lane],
+                        )
+                    } else {
+                        OnlineSoftmaxPair::<Acc, Const<1>>::identity()
+                    };
+                    let total = OnlineSoftmaxPair::<Acc, Const<1>>::across(val, share);
+                    results.push(total.scalar_max());
+                    results.push(total.scalar_sum());
                 }
             }
         }

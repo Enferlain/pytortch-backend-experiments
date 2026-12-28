@@ -20,6 +20,7 @@ pub enum ReduceOperation {
     Prod,
     Mean,
     Max,
+    FMax,
     Min,
     MaxAbs,
     Any,
@@ -146,6 +147,7 @@ impl ReduceOperation {
             Self::Sum | Self::Mean => Monoid::Sum,
             Self::Prod => Monoid::Prod,
             Self::Max | Self::MaxAbs | Self::Any | Self::ArgMax => Monoid::Max,
+            Self::FMax => Monoid::FMax,
             Self::TopK { .. } | Self::ArgTopK { .. } => Monoid::Max,
             Self::Min | Self::All | Self::ArgMin => Monoid::Min,
             Self::BitXor => Monoid::BitXor,
@@ -160,6 +162,7 @@ impl ReduceOperation {
             Self::Sum | Self::Mean | Self::MaxAbs | Self::Any => Monoid::Sum,
             Self::Prod | Self::All => Monoid::Prod,
             Self::Max | Self::ArgMax | Self::TopK { .. } | Self::ArgTopK { .. } => Monoid::Max,
+            Self::FMax => Monoid::FMax,
             Self::Min | Self::ArgMin => Monoid::Min,
             Self::BitXor => Monoid::BitXor,
         }
@@ -240,6 +243,7 @@ impl ReduceOperation {
             Self::Prod => vec![row.iter().product()],
             Self::Mean => vec![row.iter().sum::<f32>() / row.len() as f32],
             Self::Max => vec![ranked(row, Rank::Largest)[0].0],
+            Self::FMax => vec![row.iter().copied().fold(f32::NAN, f32::max)],
             Self::Min => vec![ranked(row, Rank::Smallest)[0].0],
             Self::MaxAbs => vec![ranked(&magnitudes(row), Rank::Largest)[0].0],
             Self::Any => vec![flag_of_holds(row.iter().any(|value| *value != 0.0))],
@@ -375,6 +379,7 @@ mod tests {
     table_row!(prod: ReduceOperation::Prod => Monoid::Prod, ReadMap::AsRead, ReduceCarrier::Values);
     table_row!(mean: ReduceOperation::Mean => Monoid::Sum, ReadMap::AsRead, ReduceCarrier::Values);
     table_row!(max: ReduceOperation::Max => Monoid::Max, ReadMap::AsRead, ReduceCarrier::Values);
+    table_row!(fmax: ReduceOperation::FMax => Monoid::FMax, ReadMap::AsRead, ReduceCarrier::Values);
     table_row!(min: ReduceOperation::Min => Monoid::Min, ReadMap::AsRead, ReduceCarrier::Values);
     table_row!(max_abs: ReduceOperation::MaxAbs => Monoid::Max, ReadMap::Abs, ReduceCarrier::Values);
     table_row!(any: ReduceOperation::Any => Monoid::Max, ReadMap::NonZero, ReduceCarrier::Values);
@@ -402,6 +407,7 @@ mod tests {
     writes!(an_arg_top_k_writes_indices: ReduceOperation::ArgTopK { k: 2 } => ReduceWrites::Indices);
     writes!(a_sum_writes_values: ReduceOperation::Sum => ReduceWrites::Values);
     writes!(a_max_writes_values: ReduceOperation::Max => ReduceWrites::Values);
+    writes!(a_fmax_writes_values: ReduceOperation::FMax => ReduceWrites::Values);
     writes!(a_top_k_writes_values: ReduceOperation::TopK { k: 2 } => ReduceWrites::Values);
     writes!(an_any_writes_values: ReduceOperation::Any => ReduceWrites::Values);
     writes!(a_bit_xor_writes_values: ReduceOperation::BitXor => ReduceWrites::Values);
@@ -448,6 +454,7 @@ mod tests {
     edge_reads!(a_prod_edge_reads_one: ReduceOperation::Prod => Monoid::Prod);
     edge_reads!(an_all_edge_reads_one: ReduceOperation::All => Monoid::Prod);
     edge_reads!(a_max_edge_reads_its_identity: ReduceOperation::Max => Monoid::Max);
+    edge_reads!(a_fmax_edge_reads_its_identity: ReduceOperation::FMax => Monoid::FMax);
     edge_reads!(an_arg_max_edge_reads_its_identity: ReduceOperation::ArgMax => Monoid::Max);
     edge_reads!(a_top_k_edge_reads_its_identity: ReduceOperation::TopK { k: 3 } => Monoid::Max);
     edge_reads!(an_arg_top_k_edge_reads_its_identity: ReduceOperation::ArgTopK { k: 3 } => Monoid::Max);

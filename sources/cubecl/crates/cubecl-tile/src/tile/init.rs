@@ -26,7 +26,9 @@ pub fn zero(this: &mut Tile) {
 pub fn init_identity<S: Numeric>(this: &mut Tile, #[comptime] monoid: Monoid) {
     match monoid {
         Monoid::Sum | Monoid::BitXor => this.zero(),
-        Monoid::Prod | Monoid::Max | Monoid::Min => this.init::<S>(Monoid::identity::<S>(monoid)),
+        Monoid::Prod | Monoid::Max | Monoid::FMax | Monoid::Min => {
+            this.init::<S>(Monoid::identity::<S>(monoid))
+        }
     }
 }
 

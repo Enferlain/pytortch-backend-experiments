@@ -1671,7 +1671,7 @@ impl AccumulationDrain {
         match (write, monoid) {
             (
                 Write::Accumulate | Write::Exclusive(_),
-                Monoid::Prod | Monoid::Max | Monoid::Min | Monoid::BitXor,
+                Monoid::Prod | Monoid::Max | Monoid::FMax | Monoid::Min | Monoid::BitXor,
             ) => {
                 panic!(
                     "{site}: this destination adds ({write:?}), atomically or relayed, so a \

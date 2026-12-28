@@ -409,7 +409,7 @@ fn read_or_identity<In: Numeric, V: Size>(
 ) -> Vector<In, V> {
     match monoid {
         Monoid::Sum | Monoid::BitXor => in_view.read(in_coords),
-        Monoid::Prod | Monoid::Max | Monoid::Min => select(
+        Monoid::Prod | Monoid::Max | Monoid::FMax | Monoid::Min => select(
             in_view.is_in_bounds(in_coords.clone()),
             in_view.read(in_coords),
             Vector::<In, V>::cast_from(Monoid::identity::<In>(monoid)),

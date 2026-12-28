@@ -85,8 +85,8 @@ and exact reductions eager/Triton bit-for-bit (half NaNs per `ddu`).
 
 #### Scenario: Coupled online softmax special values, identity padding, and fmax semantics
 
-- **WHEN** a composed 1-operand or 2-operand `online_softmax_reduce` kernel or an `fmax` kernel runs across all four topologies (`Unit`, `CubeGroups`, `Plane`, `Cube`) in both `HeldRow` and `Streaming` modes on rows containing mixed `-inf` and finite values, all `-inf`, `+inf`, `NaN`, `-0.0`/`+0.0`, ragged tail padding, and empty `(-inf, 0.0)` split partials
-- **THEN** `fmax` returns the non-NaN maximum when one operand is finite/infinite and `NaN` only when every reduced element is `NaN`, coupled `online_softmax_reduce` preserves `(-inf, 0.0)` as an exact two-sided identity, propagates `NaN` into both `max` and `sum`, guards `out_max == -inf` against `-inf - (-inf)` cancellation, and broadcasts the identical `(max, sum)` pair to every unit in the row
+- **WHEN** a composed 1-operand or 2-operand `online_softmax_reduce` kernel or an `fmax` kernel runs across all four topologies (`Unit`, `CubeGroups`, `Plane`, `Cube`) in both `HeldRow` and `Streaming` modes on rows containing mixed `-inf` and finite values, all `-inf`, `+inf`, `NaN` (including singleton `D = 1` and all-`NaN` ragged rows), `-0.0`/`+0.0`, ragged tail padding, and empty `(-inf, 0.0)` split partials
+- **THEN** `fmax` uses `NaN` as its exact identity across initialization, padding, and merges so all-`NaN` rows return `NaN` at every shape while any non-`NaN` value beats `NaN`; coupled `online_softmax_reduce` enforces the topology-invariant truth table (`(-inf, 0.0)` empty identity, `(NaN, NaN)` on any `NaN`, `(+inf, NaN)` on any `+inf`, `(-inf, D)` on all-`-inf`, guarded `out_max == -inf` rescaling) across scalar, vector-max, pairwise, and two-phase merges, and broadcasts the identical `(max, sum)` pair to every unit in the row
 
 #### Scenario: Split Welford stage independence and mixed native-producer / ecosystem-combine execution
 

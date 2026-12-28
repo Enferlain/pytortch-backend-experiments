@@ -20,19 +20,34 @@ When `torch._inductor.config.online_softmax` is enabled (the default), compiling
 - **WHEN** `F.softmax(x, dim=-1)` is compiled with `config.online_softmax = False`
 - **THEN** Inductor does not emit `prepare_softmax_online` or `online_softmax_reduce`, and the graph continues to compile and match eager PyTorch through `max` and `sum`
 
+### Requirement: Fmax reduction algebra and NaN-identity padding
+
+`fmax` SHALL reduce floating-point values (`float32`/`float64` accumulators over `float32`, `float64`, `float16`, `bfloat16` inputs) using non-NaN-propagating `fmaximum` (`FMaxOp`) with `NaN` as its exact two-sided algebraic identity across accumulator initialization, ragged tail padding, plane reductions, and shared-memory merges, so non-NaN values always beat `NaN` and all-`NaN` rows consistently return `NaN` regardless of row length or physical topology.
+
+#### Scenario: Fmax over all-NaN, partial-NaN, -inf, and signed-zero rows across ragged shapes
+
+- **WHEN** an `fmax` reduction runs on all-`NaN`, single-`NaN` plus finite, all-`-inf`, all-`-0.0`, and mixed `-0.0`/`+0.0` rows at both power-of-two (`D = 8, 128`) and ragged non-power-of-two (`D = 1, 13, 37`) lengths across `Unit`, `CubeGroups`, `Plane`, `Cube`, and native plans
+- **THEN** all-`NaN` rows return `NaN` (never `-inf`), rows with any non-`NaN` element return the non-`NaN` maximum, all-`-inf` returns `-inf`, all-`-0.0` returns `-0.0`, and mixed `-0.0`/`+0.0` returns `+0.0`
+
 ### Requirement: Online softmax coupled reduction semantics and special values
 
 `online_softmax_reduce` SHALL compute `(max, sum)` in `float32`/`float64` (for admitted float
-inputs) across both 1-operand unsplit and 2-operand split forms. Identity SHALL be `(-inf, 0.0)`,
-max updates SHALL propagate `NaN`, `(-inf, 0.0)` partials SHALL act as exact two-sided identities,
-and rescaling SHALL guard `out_max == -inf` against `-inf - (-inf)` cancellation.
+inputs) across 1-operand unsplit and 2-operand split forms under one topology-invariant truth table:
+empty partial identity `(-inf, 0.0)`, NaN-propagating max, `sum = NaN` whenever any active element
+is `NaN` or `+inf` (including `D = 1` and padded warps), `(-inf, D)` for all-`-inf` rows, and
+`out_max == -inf` rescaling guards matching pinned Inductor+Triton.
+
+#### Scenario: Raw (max, sum) special-value truth table across all topologies and split stages
+
+- **WHEN** `online_softmax_reduce` (1-operand or 2-operand) runs across scalar `D = 1`, ragged `D = 13`, streaming `D = 2048`/`2049`, and split `D = 65539` on all-finite, all-`NaN`, single-`NaN`, all-`-inf`, mixed causal `-inf` + finite, single-`+inf`, all-`+inf`, `+inf` + `-inf`, all-`-0.0`, and mixed `-0.0`/`+0.0` rows
+- **THEN** scalar accumulation, vector-max accumulation, pairwise combine, two-phase lane/plane/cube merges, and split stages all agree on the exact raw `(max, sum)` pairs: `(m, sum)` for finite/causal-`-inf`, `(NaN, NaN)` for any `NaN`, `(+inf, NaN)` for any `+inf`, `(-inf, D)` for all-`-inf`, `(-0.0, D)` for all-`-0.0`, and `(+0.0, D)` for mixed `-0.0`/`+0.0`
 
 #### Scenario: Causal-mask mixed -inf and finite rows
 
 - **WHEN** `F.softmax(x, dim=-1)` and `F.log_softmax(x, dim=-1)` run on rows mixing finite values with `-inf` (including leading, trailing, and interior `-inf` entries, as in causal attention masks) across persistent, streaming, and split shapes
 - **THEN** `-inf` entries contribute zero mass to the sum and receive `0.0` (softmax) or `-inf` (log-softmax), while finite entries match eager PyTorch and Inductor+Triton within dtype accuracy tolerances
 
-#### Scenario: Nonfinite rows (NaN, +inf, all -inf) and signed zeros
+#### Scenario: Nonfinite rows (NaN, +inf, all -inf) and signed zeros in softmax consumers
 
 - **WHEN** `F.softmax(x, dim=-1)` and `F.log_softmax(x, dim=-1)` run on rows containing `NaN` (in any position, including singleton `D = 1` rows), `+inf`, all `-inf`, and mixed `-0.0` / `+0.0` across `float32`, `float64`, `float16`, and `bfloat16` for persistent, streaming, and split shapes
 - **THEN** rows with `NaN`, `+inf`, or all `-inf` produce all `NaN` outputs matching eager CUDA and Inductor+Triton, and finite signed-zero rows produce uniform `1 / D` probabilities (`-log(D)` for log-softmax) matching eager CUDA
@@ -41,6 +56,11 @@ and rescaling SHALL guard `out_max == -inf` against `-inf - (-inf)` cancellation
 
 - **WHEN** `F.softmax(x, dim=-1)` and `F.log_softmax(x, dim=-1)` are compiled at ragged split extents (such as `8×65539` or `8×131071`, static and dynamic) where Stage-0 masks out-of-bounds lanes to `(-inf, 0.0)` and Stage-1 combines partial `(max, sum)` pairs
 - **THEN** both split stages and the consumer epilogue compile natively (3 kernels total instead of 5), padded lanes contribute zero mass regardless of values, and outputs match eager PyTorch and Inductor+Triton
+
+#### Scenario: Empty-tensor softmax graph vs empty reduction descriptor refusal
+
+- **WHEN** `F.softmax(torch.empty(4, 0, device="cuda"), dim=-1)` or `F.log_softmax(torch.empty(4, 0, device="cuda"), dim=-1)` is compiled as a PyTorch graph versus a dynamic or hand-authored schema-3 descriptor launching `fmax` or `online_softmax_reduce` with `reduction_extent == 0`
+- **THEN** the graph-level empty-tensor softmax/log-softmax succeeds and returns an empty `(4, 0)` tensor matching eager PyTorch, whereas launching a raw `fmax` or `online_softmax_reduce` reduction descriptor with `reduction_extent == 0` is refused at runtime with a range error
 
 ### Requirement: Persistent two-pass softmax fallback via fmax and sum
 
@@ -70,11 +90,15 @@ For non-persistent streaming rows and all 2-operand split `online_softmax_reduce
 - **WHEN** `F.softmax(x, dim=0)` (such as `1024×128` or `64×256` strided columns) and multi-axis fused softmax consumers (such as `F.softmax(x * scale + bias, dim=-1)`) are compiled
 - **THEN** all kernels compile natively without unsupported-capability errors and match eager PyTorch and Inductor+Triton
 
-### Requirement: Online softmax numerical and dual-GPU performance qualification
+### Requirement: Component-aware numerical comparison and dual-GPU qualification
 
-Online softmax reductions (`softmax`, `log_softmax`, `fmax`, `fmaximum`) SHALL be qualified against Inductor with Triton on both RTX 3080 and RTX 3090 across short, medium, long streaming, split, strided column, and `float64` shapes. Accuracy SHALL meet the project numerical policy (Triton as the floor), and GPU kernel durations SHALL match or beat Triton beyond measurement noise (or any real gap SHALL be fixed or investigated with `ncu`/SASS and tracked on a bead).
+Per-output comparison SHALL treat direct `fmax` and `online_softmax_reduce` component `0` (`max`)
+as exact, component `1` (`sum`) as an approximate non-negative sum without inheriting FP32 `sum`'s
+coarse cancellation guard, and computed `softmax`/`log_softmax` outputs under elementwise
+tolerances. Forward and backward workloads SHALL be qualified against high-precision references and
+Inductor+Triton on RTX 3080 and RTX 3090.
 
-#### Scenario: Dual-GPU accuracy and timing qualification
+#### Scenario: Dual-GPU forward and backward accuracy, probability-mass, and timing qualification
 
-- **WHEN** the qualification harness runs `softmax` and `log_softmax` across `float32`, `bfloat16`, `float16`, and `float64` at short (`64×128`, `64×512`), medium (`300×4096`), long streaming (`2048×8192`), split (`8×131072`, `8×65539`), and strided column (`1024×128 dim=0`) shapes on RTX 3080 and RTX 3090
-- **THEN** outputs satisfy the numerical policy against float64 reference and Triton, raw JSON captures and executable harness are preserved under `cubecl_torch/testing/results/online-softmax-reductions/`, and kernel durations match or beat Triton beyond noise (or any remaining gap is investigated and tracked on a bead)
+- **WHEN** the qualification harness runs forward and backward `softmax` and `log_softmax` across `float32`, `bfloat16`, `float16`, and `float64` at short (`64×128`, `64×512`), medium (`300×4096`), long streaming (`2048×8192`), split (`8×131072`, `8×65539`), strided column (`1024×128 dim=0`), and wide-logit-spread small-probability inputs on RTX 3080 and RTX 3090
+- **THEN** outputs satisfy component-aware comparison against independent `float64` / `decimal.Decimal` references and Triton (including probability-mass conservation `sum(p) ≈ 1.0`, non-negativity, and accurate small nonzero probabilities), raw JSON captures and executable harness are preserved under `cubecl_torch/testing/results/online-softmax-reductions/`, and kernel durations match or beat Triton beyond noise (or any remaining gap is investigated with `ncu`/SASS and tracked on a bead)

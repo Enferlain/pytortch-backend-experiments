@@ -1,7 +1,7 @@
 //! What a [`Monoid`] combines: numbers, and the carriers built over them.
 
 use cubecl::ir::dialect::bitwise::BitwiseXorOp;
-use cubecl::ir::dialect::cmp::{FMaxNanOp, FMinNanOp};
+use cubecl::ir::dialect::cmp::{FMaxNanOp, FMaxOp, FMinNanOp};
 use cubecl::ir::dialect::general::ReinterpretCastOp;
 use cubecl::ir::dialect::math::{IAddOp, IMulOp};
 use cubecl::ir::interfaces::TypedExt;
@@ -20,9 +20,10 @@ use super::unit_share::UnitShare;
 ///
 /// # Assumptions
 ///
-/// Every monoid passed is one the carrier combines under: all five for integer numbers and their
-/// vectors (all four non-bitwise monoids for floats), `Max` and `Min` for
-/// [`Indexed`](crate::Indexed), [`TopK`](crate::TopK) and [`TopValues`](crate::TopValues).
+/// Every monoid passed is one the carrier combines under: all five integer monoids (excluding
+/// float-only `FMax`) for integers and their vectors, and all five non-bitwise monoids (`Sum`,
+/// `Prod`, `Max`, `FMax`, `Min`) for floats; `Max` and `Min` for [`Indexed`](crate::Indexed),
+/// [`TopK`](crate::TopK) and [`TopValues`](crate::TopValues).
 ///
 /// # Panics
 ///
@@ -59,6 +60,7 @@ where
             Monoid::Sum => wrapping_add::<T>(lhs, rhs),
             Monoid::Prod => wrapping_mul::<T>(lhs, rhs),
             Monoid::Max => larger::<T>(lhs, rhs),
+            Monoid::FMax => fmax_ignoring_nan::<T>(lhs, rhs),
             Monoid::Min => smaller::<T>(lhs, rhs),
             Monoid::BitXor => bitwise_xor::<T>(lhs, rhs),
         }
@@ -89,6 +91,14 @@ where
                     }
                 }
                 Monoid::Max => plane_keeping_nan::<T>(value, plane_max(value), monoid),
+                Monoid::FMax => {
+                    let elem = elem_type_of::<T>();
+                    comptime!(assert!(
+                        elem.is_float(),
+                        "Monoid::FMax requires a floating-point element type, got {elem:?}"
+                    ));
+                    plane_max(value)
+                }
                 Monoid::Min => plane_keeping_nan::<T>(value, plane_min(value), monoid),
                 Monoid::BitXor => across_plane_butterfly::<T>(value, Monoid::BitXor),
             },
@@ -314,6 +324,22 @@ pub fn max_keeping_nan<T: CubePrimitive>(lhs: T, rhs: T) -> T {
     intrinsic!(|scope| {
         let (lhs, rhs) = (lhs.read_value(scope), rhs.read_value(scope));
         let op = FMaxNanOp::new(scope.ctx_mut(), lhs, rhs);
+        scope.register_with_result(&op).into()
+    })
+}
+
+/// Non-NaN-propagating floating-point maximum (IEEE `maxNum` / CUDA `fmaxf`/`fmax`), whose exact
+/// two-sided algebraic identity is `NaN`. Refuses non-floating-point carriers at expansion.
+#[cube]
+pub fn fmax_ignoring_nan<T: CubePrimitive>(lhs: T, rhs: T) -> T {
+    let elem = elem_type_of::<T>();
+    comptime!(assert!(
+        elem.is_float(),
+        "Monoid::FMax requires a floating-point element type, got {elem:?}"
+    ));
+    intrinsic!(|scope| {
+        let (lhs, rhs) = (lhs.read_value(scope), rhs.read_value(scope));
+        let op = FMaxOp::new(scope.ctx_mut(), lhs, rhs);
         scope.register_with_result(&op).into()
     })
 }
@@ -676,6 +702,171 @@ mod tests {
             }
             let got = u8::from_bytes(&client.read_one_unchecked(out_h)).to_vec();
             assert_eq!(got, vec![want_u8; plane], "u8 odd nonzero wrapping Prod");
+        }
+    }
+
+    #[cube(launch_unchecked)]
+    fn ragged_fmax_kernel<E: Numeric>(
+        input: &[E],
+        out: &mut [E],
+        len: usize,
+        #[define(E)] _e: ElemType,
+    ) {
+        let lane = UNIT_POS_X as usize;
+        let stride = CUBE_DIM_X as usize;
+        let mut acc = Monoid::identity::<E>(Monoid::FMax);
+        let mut idx = lane;
+        while idx < len {
+            acc = Monoid::FMax.combine::<E>(acc, input[idx]);
+            idx += stride;
+        }
+        let plane_total = E::across(acc, UnitShare::Plane, Monoid::FMax);
+        out[lane] = plane_total;
+    }
+
+    #[test]
+    fn fmax_monoid_nan_identity_and_specials() {
+        let client = cubecl_dev::test_device().client();
+        let plane = client.properties().hardware.plane_size_max as usize;
+        if plane < 4 {
+            return;
+        }
+        use cubecl::ir::FloatKind;
+
+        for len in [1usize, 8, 13, 37] {
+            // f32 cases: all_nan, single_nan_with_finite, all_neg_inf, all_neg_zero, neg_pos_zero
+            let cases_f32: [(&str, Vec<f32>, Option<u32>); 5] = [
+                ("all_nan", vec![f32::NAN; len], None),
+                (
+                    "one_nan_finite",
+                    (0..len)
+                        .map(|i| {
+                            if i == 0 {
+                                f32::NAN
+                            } else {
+                                -3.5 + i as f32 * 0.25
+                            }
+                        })
+                        .collect(),
+                    if len == 1 {
+                        None
+                    } else {
+                        Some((-3.5 + (len - 1) as f32 * 0.25).to_bits())
+                    },
+                ),
+                (
+                    "all_ninf",
+                    vec![f32::NEG_INFINITY; len],
+                    Some(f32::NEG_INFINITY.to_bits()),
+                ),
+                (
+                    "all_neg_zero",
+                    vec![-0.0f32; len],
+                    Some((-0.0f32).to_bits()),
+                ),
+                (
+                    "neg_pos_zero",
+                    (0..len)
+                        .map(|i| if i + 1 == len { 0.0f32 } else { -0.0f32 })
+                        .collect(),
+                    Some(0.0f32.to_bits()),
+                ),
+            ];
+            for (name, data, want_bits) in cases_f32 {
+                let in_h = client.create_from_slice(f32::as_bytes(&data));
+                let out_h = client.empty(plane * 4);
+                unsafe {
+                    ragged_fmax_kernel::launch_unchecked(
+                        &client,
+                        CubeCount::new_1d(1),
+                        CubeDim::new_1d(plane as u32),
+                        BufferArg::from_raw_parts(in_h, len),
+                        BufferArg::from_raw_parts(out_h.clone(), plane),
+                        len,
+                        ElemType::Float(FloatKind::F32),
+                    );
+                }
+                let got = f32::from_bytes(&client.read_one_unchecked(out_h)).to_vec();
+                for (lane, &v) in got.iter().enumerate() {
+                    match want_bits {
+                        None => assert!(v.is_nan(), "f32 len={len} {name} lane={lane}: got {v:?}"),
+                        Some(bits) => assert_eq!(
+                            v.to_bits(),
+                            bits,
+                            "f32 len={len} {name} lane={lane}: got {v:?} (0x{:08x}), want 0x{:08x}",
+                            v.to_bits(),
+                            bits
+                        ),
+                    }
+                }
+            }
+
+            // f64 cases
+            let cases_f64: [(&str, Vec<f64>, Option<u64>); 5] = [
+                ("all_nan", vec![f64::NAN; len], None),
+                (
+                    "one_nan_finite",
+                    (0..len)
+                        .map(|i| {
+                            if i == 0 {
+                                f64::NAN
+                            } else {
+                                -3.5 + i as f64 * 0.25
+                            }
+                        })
+                        .collect(),
+                    if len == 1 {
+                        None
+                    } else {
+                        Some((-3.5 + (len - 1) as f64 * 0.25).to_bits())
+                    },
+                ),
+                (
+                    "all_ninf",
+                    vec![f64::NEG_INFINITY; len],
+                    Some(f64::NEG_INFINITY.to_bits()),
+                ),
+                (
+                    "all_neg_zero",
+                    vec![-0.0f64; len],
+                    Some((-0.0f64).to_bits()),
+                ),
+                (
+                    "neg_pos_zero",
+                    (0..len)
+                        .map(|i| if i + 1 == len { 0.0f64 } else { -0.0f64 })
+                        .collect(),
+                    Some(0.0f64.to_bits()),
+                ),
+            ];
+            for (name, data, want_bits) in cases_f64 {
+                let in_h = client.create_from_slice(f64::as_bytes(&data));
+                let out_h = client.empty(plane * 8);
+                unsafe {
+                    ragged_fmax_kernel::launch_unchecked(
+                        &client,
+                        CubeCount::new_1d(1),
+                        CubeDim::new_1d(plane as u32),
+                        BufferArg::from_raw_parts(in_h, len),
+                        BufferArg::from_raw_parts(out_h.clone(), plane),
+                        len,
+                        ElemType::Float(FloatKind::F64),
+                    );
+                }
+                let got = f64::from_bytes(&client.read_one_unchecked(out_h)).to_vec();
+                for (lane, &v) in got.iter().enumerate() {
+                    match want_bits {
+                        None => assert!(v.is_nan(), "f64 len={len} {name} lane={lane}: got {v:?}"),
+                        Some(bits) => assert_eq!(
+                            v.to_bits(),
+                            bits,
+                            "f64 len={len} {name} lane={lane}: got {v:?} (0x{:016x}), want 0x{:016x}",
+                            v.to_bits(),
+                            bits
+                        ),
+                    }
+                }
+            }
         }
     }
 }

@@ -437,6 +437,7 @@ fn check_2d_reduce(depth: usize, m: usize, k: usize, tm: usize, tk: usize, monoi
             Monoid::Sum => values.sum(),
             Monoid::Prod => values.product(),
             Monoid::Max => values.fold(f32::NEG_INFINITY, f32::max),
+            Monoid::FMax => values.fold(f32::NAN, f32::max),
             Monoid::Min => values.fold(f32::INFINITY, f32::min),
             Monoid::BitXor => values.fold(0u32, |a, b| a ^ (b as u32)) as f32,
         };

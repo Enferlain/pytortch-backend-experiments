@@ -117,6 +117,11 @@ impl ReducePlanner {
                 why: "BitXor reduction requires an integer accumulator",
             });
         }
+        if matches!(operation, ReduceOperation::FMax) && !accumulator.is_float() {
+            return Err(Decline::Unserved {
+                why: "FMax reduction requires a floating-point accumulator",
+            });
+        }
         Ok(())
     }
 
@@ -879,6 +884,20 @@ mod tests {
         let mut int_problem = float_problem;
         int_problem.elements = ReduceElements::for_operation(ReduceOperation::BitXor, I32, None);
         assert_eq!(ReducePlanner::plan_admission(&hw, &int_problem), Ok(()));
+    }
+
+    #[test]
+    fn admission_declines_fmax_with_integer_accumulator() {
+        let hw = devices::m2_pro();
+        let float_problem = ReduceRoutineProblem::dense(&[4, 64], 1, ReduceOperation::FMax);
+        assert_eq!(ReducePlanner::plan_admission(&hw, &float_problem), Ok(()));
+
+        let mut int_problem = float_problem;
+        int_problem.elements = ReduceElements::for_operation(ReduceOperation::FMax, I32, None);
+        assert!(matches!(
+            ReducePlanner::plan_admission(&hw, &int_problem),
+            Err(Decline::Unserved { .. })
+        ));
     }
 
     #[test]

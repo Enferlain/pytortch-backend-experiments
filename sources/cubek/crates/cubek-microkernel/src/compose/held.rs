@@ -113,7 +113,7 @@ impl ComposeHeldShape {
         acc_regs_per_lane: u32,
         spec: &ComposeSpec,
     ) -> bool {
-        if !spec.has_welford() && !spec.has_indexed() {
+        if !spec.has_welford() && !spec.has_indexed() && !spec.has_online_softmax() {
             return true;
         }
         let acc_and_temp = spec.max_streaming_acc_and_temp_regs(vector_width, acc_regs_per_lane);
@@ -630,5 +630,68 @@ mod tests {
         assert!(
             ComposeHeldShape::fit_for_spec(&hw, 1024, 512, 512, 4, 1, 1, &welford_reduce).is_some()
         );
+
+        // Coupled OnlineSoftmaxReduce / OnlineSoftmaxCombine scalar vector-max register accounting:
+        let online_reduce = ComposeSpec {
+            barriers: vec![BarrierSpec::new(
+                vec![ReduceItemSpec::online_softmax_reduce()],
+                2,
+            )],
+            total_outer_live_words: 2,
+            has_final_element_stage: true,
+        };
+        let online_combine = ComposeSpec {
+            barriers: vec![BarrierSpec::new(
+                vec![ReduceItemSpec::online_softmax_combine()],
+                0,
+            )],
+            total_outer_live_words: 0,
+            has_final_element_stage: false,
+        };
+        // f32 (N=4): 2 scalar state regs + (1+1)*4 = 8 temp regs = 10 regs
+        assert_eq!(online_reduce.max_streaming_acc_and_temp_regs(4, 1), 10);
+        // f64 (N=2): 2*2 = 4 scalar state regs + (1+1)*2*2 = 8 temp regs = 12 regs
+        assert_eq!(online_reduce.max_streaming_acc_and_temp_regs(2, 2), 12);
+        // bf16 (N=8): 2 scalar state regs + (1+1)*8 = 16 temp regs = 18 <= 36 -> fits 1024-thread streaming
+        assert_eq!(online_reduce.max_streaming_acc_and_temp_regs(8, 1), 18);
+        assert!(ComposeHeldShape::fits_streaming_registers(
+            &hw,
+            1024,
+            8,
+            1,
+            &online_reduce
+        ));
+        // OnlineSoftmaxCombine (input_arity=2, f32 N=4): 2 scalar state + (2+1)*4 = 12 temp = 14 regs
+        assert_eq!(online_combine.max_streaming_acc_and_temp_regs(4, 1), 14);
+        assert_eq!(online_combine.max_result_arity(), 2);
+
+        // Over-budget dual OnlineSoftmaxCombine at N=8 (2*2=4 state + (4+1)*8=40 temp = 44 > 36)
+        // must be rejected at 1024-thread Streaming and admitted at 512-thread (cap 80).
+        let dual_combine = ComposeSpec {
+            barriers: vec![BarrierSpec::new(
+                vec![
+                    ReduceItemSpec::online_softmax_combine(),
+                    ReduceItemSpec::online_softmax_combine(),
+                ],
+                0,
+            )],
+            total_outer_live_words: 0,
+            has_final_element_stage: false,
+        };
+        assert_eq!(dual_combine.max_streaming_acc_and_temp_regs(8, 1), 44);
+        assert!(!ComposeHeldShape::fits_streaming_registers(
+            &hw,
+            1024,
+            8,
+            1,
+            &dual_combine
+        ));
+        assert!(ComposeHeldShape::fits_streaming_registers(
+            &hw,
+            512,
+            8,
+            1,
+            &dual_combine
+        ));
     }
 }

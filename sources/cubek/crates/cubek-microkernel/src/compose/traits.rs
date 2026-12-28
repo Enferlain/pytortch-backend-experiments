@@ -80,6 +80,12 @@ pub enum ReduceItemKind {
     /// `accumulator_state_arity = 2` `[value: Acc, index: u32]`, `result_arity = 1`,
     /// `index_arity = 1`).
     ArgMin,
+    /// Coupled online softmax over scalar values (`input_arity = 1`,
+    /// `accumulator_state_arity = 2` `[max, sum]`, `result_arity = 2`).
+    OnlineSoftmaxReduce,
+    /// Coupled online softmax combine over `(max, sum)` partials (`input_arity = 2`,
+    /// `accumulator_state_arity = 2` `[max, sum]`, `result_arity = 2`).
+    OnlineSoftmaxCombine,
 }
 
 /// Comptime specification of one reduction item inside a [`BarrierSpec`].
@@ -157,6 +163,28 @@ impl ReduceItemSpec {
         }
     }
 
+    /// Constructs a coupled online softmax single-value reduction item (`input_arity = 1`,
+    /// `accumulator_state_arity = 2`, `result_arity = 2`: `[max, sum]`).
+    pub const fn online_softmax_reduce() -> Self {
+        Self {
+            kind: ReduceItemKind::OnlineSoftmaxReduce,
+            input_arity: 1,
+            accumulator_state_arity: 2,
+            result_arity: 2,
+        }
+    }
+
+    /// Constructs a coupled online softmax partial-combine item (`input_arity = 2`,
+    /// `accumulator_state_arity = 2`, `result_arity = 2`: `[max, sum]`).
+    pub const fn online_softmax_combine() -> Self {
+        Self {
+            kind: ReduceItemKind::OnlineSoftmaxCombine,
+            input_arity: 2,
+            accumulator_state_arity: 2,
+            result_arity: 2,
+        }
+    }
+
     /// Returns the scalar [`ReduceOperation`] if this item is [`ReduceItemKind::Scalar`].
     pub const fn scalar_operation(&self) -> Option<ReduceOperation> {
         match self.kind {
@@ -164,7 +192,9 @@ impl ReduceItemSpec {
             ReduceItemKind::WelfordReduce
             | ReduceItemKind::WelfordCombine
             | ReduceItemKind::ArgMax
-            | ReduceItemKind::ArgMin => None,
+            | ReduceItemKind::ArgMin
+            | ReduceItemKind::OnlineSoftmaxReduce
+            | ReduceItemKind::OnlineSoftmaxCombine => None,
         }
     }
 
@@ -180,6 +210,15 @@ impl ReduceItemSpec {
     /// accumulator (`ArgMax` or `ArgMin`).
     pub const fn is_indexed(&self) -> bool {
         matches!(self.kind, ReduceItemKind::ArgMax | ReduceItemKind::ArgMin)
+    }
+
+    /// Whether this item uses the coupled [`OnlineSoftmaxPair`](cubecl::tile::OnlineSoftmaxPair)
+    /// `(max, sum)` accumulator (`OnlineSoftmaxReduce` or `OnlineSoftmaxCombine`).
+    pub const fn is_online_softmax(&self) -> bool {
+        matches!(
+            self.kind,
+            ReduceItemKind::OnlineSoftmaxReduce | ReduceItemKind::OnlineSoftmaxCombine
+        )
     }
 
     /// Number of `u32` winning indices delivered to `eval_outer` for this item (`1` for
@@ -239,6 +278,14 @@ impl ReduceItemSpec {
                 let lanes = if vw > 1 { vw } else { 4 };
                 // Each lane keeps `Acc` (`acc_regs_per_lane`) + `u32` index (`1` reg).
                 lanes.saturating_mul(acc_regs_per_lane.saturating_add(1))
+            }
+            ReduceItemKind::OnlineSoftmaxReduce | ReduceItemKind::OnlineSoftmaxCombine => {
+                // Vector-max accumulation carries scalar `(max, sum)` per chain (`1` chain when
+                // `vw > 1`, `4` scalar chains when `vw == 1`).
+                let chains = if vw > 1 { 1 } else { 4 };
+                arity
+                    .saturating_mul(chains)
+                    .saturating_mul(acc_regs_per_lane)
             }
         }
     }
@@ -304,6 +351,11 @@ impl BarrierSpec {
         self.items.iter().any(ReduceItemSpec::is_indexed)
     }
 
+    /// Whether this barrier contains any coupled online softmax item.
+    pub fn has_online_softmax(&self) -> bool {
+        self.items.iter().any(ReduceItemSpec::is_online_softmax)
+    }
+
     /// Sum of `index_arity` across all items in this barrier.
     pub fn total_index_arity(&self) -> usize {
         self.items.iter().map(ReduceItemSpec::index_arity).sum()
@@ -317,10 +369,13 @@ impl BarrierSpec {
             .all(|it| !it.is_welford() || matches!(it.kind, ReduceItemKind::WelfordReduce))
     }
 
-    /// Whether this barrier has Welford items that are all `WelfordReduce` and no indexed items
-    /// (eligible for the scalar-weight `WelfordReduce` streaming fast path).
+    /// Whether this barrier has Welford items that are all `WelfordReduce` and no indexed or online
+    /// softmax items (eligible for the scalar-weight `WelfordReduce` streaming fast path).
     pub fn has_welford_reduce_only(&self) -> bool {
-        self.has_welford() && self.all_welford_are_reduce() && !self.has_indexed()
+        self.has_welford()
+            && self.all_welford_are_reduce()
+            && !self.has_indexed()
+            && !self.has_online_softmax()
     }
 
     /// Starting offset into `reduced_inputs` for item `item_idx`.
@@ -369,6 +424,15 @@ impl BarrierSpec {
             .count()
     }
 
+    /// Index among coupled online softmax items in `0..item_idx`.
+    pub fn online_softmax_slot(&self, item_idx: usize) -> usize {
+        self.items
+            .iter()
+            .take(item_idx)
+            .filter(|it| it.is_online_softmax())
+            .count()
+    }
+
     /// Per-unit working temporary registers live simultaneously with accumulators inside a
     /// coupled barrier's evaluation step (`total_input_arity` operand vectors + 1 scratch vector
     /// for `delta`/`ratio`, scaled by `acc_regs_per_lane`). Scalar-only barriers return `0`
@@ -410,7 +474,7 @@ impl BarrierSpec {
                 .unwrap_or(u32::MAX)
                 .saturating_mul(acc_scale)
                 .saturating_add(u32::try_from(self.total_index_arity()).unwrap_or(u32::MAX));
-            let combine_extra_inputs = if self.all_welford_are_reduce() {
+            let combine_extra_inputs = if self.items.iter().all(|it| it.input_arity == 1) {
                 0u32
             } else {
                 u32::try_from(
@@ -456,6 +520,14 @@ impl BarrierSpec {
                 .map(|it| {
                     if it.is_indexed() {
                         lanes.saturating_mul(acc_scale.saturating_add(1))
+                    } else if it.is_online_softmax() {
+                        // Vector-max accumulation carries scalar `(max, sum)` per chain (`1` chain
+                        // when `vector_width > 1`, `scalar_chains` when `vector_width == 1`).
+                        let chains = if vector_width > 1 { 1 } else { scalar_chains };
+                        u32::try_from(it.accumulator_state_arity)
+                            .unwrap_or(u32::MAX)
+                            .saturating_mul(chains)
+                            .saturating_mul(acc_scale)
                     } else {
                         let item_regs = if vector_width > 1
                             && matches!(it.kind, ReduceItemKind::WelfordReduce)
@@ -501,6 +573,12 @@ impl BarrierSpec {
                 .map(|it| {
                     if it.is_indexed() {
                         lanes.saturating_mul(acc_scale.saturating_add(1))
+                    } else if it.is_online_softmax() {
+                        let chains = if vector_width > 1 { 1 } else { 4 };
+                        u32::try_from(it.accumulator_state_arity)
+                            .unwrap_or(u32::MAX)
+                            .saturating_mul(chains)
+                            .saturating_mul(acc_scale)
                     } else {
                         let item_regs = if vector_width > 1
                             && welford_reduce_only
@@ -655,6 +733,11 @@ impl ComposeSpec {
     /// Whether any barrier in this spec contains a coupled `ArgMax`/`ArgMin` item.
     pub fn has_indexed(&self) -> bool {
         self.barriers.iter().any(BarrierSpec::has_indexed)
+    }
+
+    /// Whether any barrier in this spec contains a coupled online softmax item.
+    pub fn has_online_softmax(&self) -> bool {
+        self.barriers.iter().any(BarrierSpec::has_online_softmax)
     }
 
     /// Maximum total projected `u32` winning indices in any single barrier.

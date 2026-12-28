@@ -1061,6 +1061,36 @@ pub(crate) fn prepare_setting(
                         });
                     }
                 }
+                ReduceItemKind::OnlineSoftmaxReduce => {
+                    if !problem.accumulator.is_float() {
+                        return Err(Decline::Unserved {
+                            why: "OnlineSoftmaxReduce composed reduction requires a floating-point accumulator",
+                        });
+                    }
+                    if item.input_arity != 1
+                        || item.accumulator_state_arity != 2
+                        || item.result_arity != 2
+                    {
+                        return Err(Decline::Unserved {
+                            why: "OnlineSoftmaxReduce requires input_arity == 1, accumulator_state_arity == 2, and result_arity == 2",
+                        });
+                    }
+                }
+                ReduceItemKind::OnlineSoftmaxCombine => {
+                    if !problem.accumulator.is_float() {
+                        return Err(Decline::Unserved {
+                            why: "OnlineSoftmaxCombine composed reduction requires a floating-point accumulator",
+                        });
+                    }
+                    if item.input_arity != 2
+                        || item.accumulator_state_arity != 2
+                        || item.result_arity != 2
+                    {
+                        return Err(Decline::Unserved {
+                            why: "OnlineSoftmaxCombine requires input_arity == 2, accumulator_state_arity == 2, and result_arity == 2",
+                        });
+                    }
+                }
             }
         }
     }

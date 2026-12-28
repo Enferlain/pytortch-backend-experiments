@@ -5,6 +5,7 @@ pub(crate) mod constant;
 pub(crate) mod division;
 pub(crate) mod indexed;
 pub(crate) mod monoid;
+pub(crate) mod online_softmax;
 pub(crate) mod semiring;
 pub(crate) mod top_k;
 pub(crate) mod top_values;

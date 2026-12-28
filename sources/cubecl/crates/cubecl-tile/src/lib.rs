@@ -106,6 +106,7 @@ pub(crate) use comptime_only::comptime_only;
 pub use algebra::carrier::Carrier;
 pub use algebra::indexed::Indexed;
 pub use algebra::monoid::Monoid;
+pub use algebra::online_softmax::OnlineSoftmaxPair;
 pub use algebra::semiring::Semiring;
 pub use algebra::top_k::{TOP_K_UNROLL_BUDGET, TopK};
 pub use algebra::top_values::TopValues;

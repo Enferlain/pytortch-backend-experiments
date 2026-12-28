@@ -4892,3 +4892,827 @@ fn composed_indexed_argmax_argmin_and_mixed_sum_across_all_topologies() {
     }
     assert_full_topology_coverage(&executed_mixed, "composed mixed Sum+ArgMax corpus");
 }
+
+// ===========================================================================
+// Online softmax (OnlineSoftmaxReduce, OnlineSoftmaxCombine) & FMax compose tests
+// ===========================================================================
+
+#[derive(CubeType, CubeLaunch)]
+struct OnlineSoftmaxArg {
+    x: &'static [f32],
+    max_out: &'static mut [f32],
+    sum_out: &'static mut [f32],
+    prob_out: &'static mut [f32],
+    lines_per_row: usize,
+}
+
+struct OnlineSoftmaxProgram;
+
+#[cube]
+impl ComposeProgram for OnlineSoftmaxProgram {
+    type Arg = OnlineSoftmaxArg;
+    type Held = VectorHeldFamily<f32>;
+
+    fn empty_held<N: Size>(_arg: &Self::Arg) -> Vector<f32, N> {
+        Vector::new(0.0f32)
+    }
+
+    fn eval_barrier_held<Acc: Numeric, N: Size>(
+        arg: &Self::Arg,
+        row: usize,
+        line: usize,
+        held: &mut Vector<f32, N>,
+        _outer_words: &Sequence<u32>,
+        reduced_inputs: &mut Sequence<Vector<Acc, N>>,
+        #[comptime] _barrier: usize,
+    ) {
+        let idx = row * arg.lines_per_row + line;
+        let x = arg.x.as_vectorized().with_vector_size::<N>()[idx];
+        *held = x;
+        reduced_inputs.push(Vector::<Acc, N>::cast_from(x));
+    }
+
+    fn eval_barrier_streaming<Acc: Numeric, N: Size>(
+        arg: &Self::Arg,
+        row: usize,
+        line: usize,
+        _outer_words: &Sequence<u32>,
+        reduced_inputs: &mut Sequence<Vector<Acc, N>>,
+        #[comptime] _barrier: usize,
+    ) {
+        let idx = row * arg.lines_per_row + line;
+        let x = arg.x.as_vectorized().with_vector_size::<N>()[idx];
+        reduced_inputs.push(Vector::<Acc, N>::cast_from(x));
+    }
+
+    fn eval_outer<Acc: Numeric>(
+        arg: &mut Self::Arg,
+        row: usize,
+        reduced_results: &Sequence<Acc>,
+        _reduced_indices: &Sequence<u32>,
+        outer_words: &mut Sequence<u32>,
+        #[comptime] _barrier: usize,
+    ) {
+        let m = f32::cast_from(*reduced_results.index(0usize));
+        let s = f32::cast_from(*reduced_results.index(1usize));
+        arg.max_out[row] = m;
+        arg.sum_out[row] = s;
+        *outer_words.index_mut(0usize) = u32::reinterpret(m);
+        *outer_words.index_mut(1usize) = u32::reinterpret(s);
+    }
+
+    fn eval_final_held<N: Size>(
+        arg: &mut Self::Arg,
+        row: usize,
+        line: usize,
+        held: &Vector<f32, N>,
+        outer_words: &Sequence<u32>,
+    ) {
+        let m = f32::reinterpret(*outer_words.index(0usize));
+        let s = f32::reinterpret(*outer_words.index(1usize));
+        let idx = row * arg.lines_per_row + line;
+        let y = (*held - Vector::<f32, N>::new(m)).exp() / Vector::<f32, N>::new(s);
+        arg.prob_out.as_vectorized_mut().with_vector_size_mut::<N>()[idx] = y;
+    }
+
+    fn eval_final_streaming<N: Size>(
+        arg: &mut Self::Arg,
+        row: usize,
+        line: usize,
+        outer_words: &Sequence<u32>,
+    ) {
+        let m = f32::reinterpret(*outer_words.index(0usize));
+        let s = f32::reinterpret(*outer_words.index(1usize));
+        let idx = row * arg.lines_per_row + line;
+        let x = arg.x.as_vectorized().with_vector_size::<N>()[idx];
+        let y = (x - Vector::<f32, N>::new(m)).exp() / Vector::<f32, N>::new(s);
+        arg.prob_out.as_vectorized_mut().with_vector_size_mut::<N>()[idx] = y;
+    }
+}
+
+#[derive(CubeType, CubeLaunch)]
+struct OnlineSoftmaxCombineArg {
+    in_max: &'static [f32],
+    in_sum: &'static [f32],
+    out_max: &'static mut [f32],
+    out_sum: &'static mut [f32],
+    lines_per_row: usize,
+}
+
+struct OnlineSoftmaxCombineProgram;
+
+#[cube]
+impl ComposeProgram for OnlineSoftmaxCombineProgram {
+    type Arg = OnlineSoftmaxCombineArg;
+    type Held = cubek_reduce::compose::NoHeldFamily;
+
+    fn empty_held<N: Size>(_arg: &Self::Arg) -> u32 {
+        0u32
+    }
+
+    fn eval_barrier_held<Acc: Numeric, N: Size>(
+        arg: &Self::Arg,
+        row: usize,
+        line: usize,
+        _held: &mut u32,
+        _outer_words: &Sequence<u32>,
+        reduced_inputs: &mut Sequence<Vector<Acc, N>>,
+        #[comptime] _barrier: usize,
+    ) {
+        let idx = row * arg.lines_per_row + line;
+        let m = arg.in_max.as_vectorized().with_vector_size::<N>()[idx];
+        let s = arg.in_sum.as_vectorized().with_vector_size::<N>()[idx];
+        reduced_inputs.push(Vector::<Acc, N>::cast_from(m));
+        reduced_inputs.push(Vector::<Acc, N>::cast_from(s));
+    }
+
+    fn eval_barrier_streaming<Acc: Numeric, N: Size>(
+        arg: &Self::Arg,
+        row: usize,
+        line: usize,
+        _outer_words: &Sequence<u32>,
+        reduced_inputs: &mut Sequence<Vector<Acc, N>>,
+        #[comptime] _barrier: usize,
+    ) {
+        let idx = row * arg.lines_per_row + line;
+        let m = arg.in_max.as_vectorized().with_vector_size::<N>()[idx];
+        let s = arg.in_sum.as_vectorized().with_vector_size::<N>()[idx];
+        reduced_inputs.push(Vector::<Acc, N>::cast_from(m));
+        reduced_inputs.push(Vector::<Acc, N>::cast_from(s));
+    }
+
+    fn eval_outer<Acc: Numeric>(
+        arg: &mut Self::Arg,
+        row: usize,
+        reduced_results: &Sequence<Acc>,
+        _reduced_indices: &Sequence<u32>,
+        _outer_words: &mut Sequence<u32>,
+        #[comptime] _barrier: usize,
+    ) {
+        arg.out_max[row] = f32::cast_from(*reduced_results.index(0usize));
+        arg.out_sum[row] = f32::cast_from(*reduced_results.index(1usize));
+    }
+
+    fn eval_final_held<N: Size>(
+        _arg: &mut Self::Arg,
+        _row: usize,
+        _line: usize,
+        _held: &u32,
+        _outer_words: &Sequence<u32>,
+    ) {
+    }
+
+    fn eval_final_streaming<N: Size>(
+        _arg: &mut Self::Arg,
+        _row: usize,
+        _line: usize,
+        _outer_words: &Sequence<u32>,
+    ) {
+    }
+}
+
+#[derive(CubeType, CubeLaunch)]
+struct ScalarOuterOnlyF32Arg {
+    x: &'static [f32],
+    out: &'static mut [f32],
+    lines_per_row: usize,
+}
+
+struct ScalarOuterOnlyF32Program;
+
+#[cube]
+impl ComposeProgram for ScalarOuterOnlyF32Program {
+    type Arg = ScalarOuterOnlyF32Arg;
+    type Held = cubek_reduce::compose::NoHeldFamily;
+
+    fn empty_held<N: Size>(_arg: &Self::Arg) -> u32 {
+        0u32
+    }
+
+    fn eval_barrier_held<Acc: Numeric, N: Size>(
+        arg: &Self::Arg,
+        row: usize,
+        line: usize,
+        _held: &mut u32,
+        _outer_words: &Sequence<u32>,
+        reduced_inputs: &mut Sequence<Vector<Acc, N>>,
+        #[comptime] _barrier: usize,
+    ) {
+        let idx = row * arg.lines_per_row + line;
+        let x = arg.x.as_vectorized().with_vector_size::<N>()[idx];
+        reduced_inputs.push(Vector::<Acc, N>::cast_from(x));
+    }
+
+    fn eval_barrier_streaming<Acc: Numeric, N: Size>(
+        arg: &Self::Arg,
+        row: usize,
+        line: usize,
+        _outer_words: &Sequence<u32>,
+        reduced_inputs: &mut Sequence<Vector<Acc, N>>,
+        #[comptime] _barrier: usize,
+    ) {
+        let idx = row * arg.lines_per_row + line;
+        let x = arg.x.as_vectorized().with_vector_size::<N>()[idx];
+        reduced_inputs.push(Vector::<Acc, N>::cast_from(x));
+    }
+
+    fn eval_outer<Acc: Numeric>(
+        arg: &mut Self::Arg,
+        row: usize,
+        reduced_results: &Sequence<Acc>,
+        _reduced_indices: &Sequence<u32>,
+        _outer_words: &mut Sequence<u32>,
+        #[comptime] _barrier: usize,
+    ) {
+        arg.out[row] = f32::cast_from(*reduced_results.index(0usize));
+    }
+
+    fn eval_final_held<N: Size>(
+        _arg: &mut Self::Arg,
+        _row: usize,
+        _line: usize,
+        _held: &u32,
+        _outer_words: &Sequence<u32>,
+    ) {
+    }
+
+    fn eval_final_streaming<N: Size>(
+        _arg: &mut Self::Arg,
+        _row: usize,
+        _line: usize,
+        _outer_words: &Sequence<u32>,
+    ) {
+    }
+}
+
+#[test]
+fn composed_fmax_and_online_softmax_truth_table_all_topologies() {
+    use std::collections::BTreeSet;
+    let client = cubecl::test_device().client();
+    let hw = Hardware::from_client(&client);
+    let cands = ComposeCandidate::list(&hw);
+
+    // 1. ReduceOperation::FMax: NaN identity preserves all-NaN -> NaN across ragged & aligned rows
+    let mut executed_fmax = BTreeSet::new();
+    for &cols in &[1usize, 13, 128] {
+        let rows = 5usize;
+        let mut x = vec![0.0f32; rows * cols];
+        // row 0: all NaN
+        x[..cols].fill(f32::NAN);
+        // row 1: single NaN at 0, finite elsewhere
+        for c in 0..cols {
+            x[cols + c] = if c == 0 {
+                f32::NAN
+            } else {
+                -2.0 + c as f32 * 0.25
+            };
+        }
+        // row 2: all -inf
+        for c in 0..cols {
+            x[2 * cols + c] = f32::NEG_INFINITY;
+        }
+        // row 3: all -0.0
+        for c in 0..cols {
+            x[3 * cols + c] = -0.0f32;
+        }
+        // row 4: -0.0 with one +0.0 at end
+        for c in 0..cols {
+            x[4 * cols + c] = if c + 1 == cols { 0.0f32 } else { -0.0f32 };
+        }
+        let x_h = client.create_from_slice(f32::as_bytes(&x));
+        let prob = ComposeRoutineProblem::dense_composed(
+            &[rows, cols],
+            1,
+            ComposeSpec {
+                barriers: vec![BarrierSpec::new(
+                    vec![ReduceItemSpec::scalar(ReduceOperation::FMax)],
+                    0,
+                )],
+                total_outer_live_words: 0,
+                has_final_element_stage: false,
+            },
+            F32,
+            F32,
+            RetentionSummary::simple(F32, 0, 4, 0),
+        );
+        for cand in &cands {
+            if cand.try_prepare_problem(&prob).is_err() {
+                continue;
+            }
+            let out_h = client.empty(rows * 4);
+            cand.launch::<ScalarOuterOnlyF32Program>(&client, &prob, |prep| {
+                ScalarOuterOnlyF32ArgLaunch::new(
+                    unsafe { BufferArg::from_raw_parts(x_h.clone(), rows * cols) },
+                    unsafe { BufferArg::from_raw_parts(out_h.clone(), rows) },
+                    prob.lines_per_row(prep.lane_count()),
+                )
+            })
+            .unwrap();
+            let got = f32::from_bytes(&client.read_one_unchecked(out_h)).to_vec();
+            assert!(got[0].is_nan(), "fmax all-NaN cols={cols} {}", cand.name());
+            if cols == 1 {
+                assert!(got[1].is_nan(), "fmax single-NaN D=1 {}", cand.name());
+            } else {
+                let want = -2.0 + (cols - 1) as f32 * 0.25;
+                assert_eq!(
+                    got[1].to_bits(),
+                    want.to_bits(),
+                    "fmax one-NaN cols={cols} {}",
+                    cand.name()
+                );
+            }
+            assert_eq!(
+                got[2].to_bits(),
+                f32::NEG_INFINITY.to_bits(),
+                "fmax all-ninf cols={cols} {}",
+                cand.name()
+            );
+            assert_eq!(
+                got[3].to_bits(),
+                (-0.0f32).to_bits(),
+                "fmax all-neg0 cols={cols} {}",
+                cand.name()
+            );
+            assert_eq!(
+                got[4].to_bits(),
+                0.0f32.to_bits(),
+                "fmax neg+pos0 cols={cols} {}",
+                cand.name()
+            );
+            executed_fmax.insert(topology_family_key(cand.name()));
+        }
+    }
+    assert_full_topology_coverage(&executed_fmax, "composed FMax corpus");
+
+    // 2. OnlineSoftmaxReduce (1-operand) + fused softmax epilogue over truth table
+    let mut executed_reduce = BTreeSet::new();
+    for &cols in &[1usize, 13, 128, 256] {
+        let rows = 9usize;
+        let mut x = vec![0.0f32; rows * cols];
+        // 0: finite constant 1.5
+        x[..cols].fill(1.5);
+        // 1: all NaN
+        for c in 0..cols {
+            x[cols + c] = f32::NAN;
+        }
+        // 2: one NaN at 0, finite elsewhere
+        for c in 0..cols {
+            x[2 * cols + c] = if c == 0 { f32::NAN } else { 1.0 };
+        }
+        // 3: all -inf
+        for c in 0..cols {
+            x[3 * cols + c] = f32::NEG_INFINITY;
+        }
+        // 4: causal -inf (first elem 2.0, rest -inf)
+        for c in 0..cols {
+            x[4 * cols + c] = if c == 0 { 2.0 } else { f32::NEG_INFINITY };
+        }
+        // 5: one +inf at 0, finite elsewhere
+        for c in 0..cols {
+            x[5 * cols + c] = if c == 0 { f32::INFINITY } else { 1.0 };
+        }
+        // 6: +inf and -inf
+        for c in 0..cols {
+            x[6 * cols + c] = if c == 0 {
+                f32::INFINITY
+            } else {
+                f32::NEG_INFINITY
+            };
+        }
+        // 7: all -0.0
+        for c in 0..cols {
+            x[7 * cols + c] = -0.0f32;
+        }
+        // 8: mixed -0.0 / +0.0
+        for c in 0..cols {
+            x[8 * cols + c] = if c + 1 == cols { 0.0f32 } else { -0.0f32 };
+        }
+        let x_h = client.create_from_slice(f32::as_bytes(&x));
+        let prob = ComposeRoutineProblem::dense_composed(
+            &[rows, cols],
+            1,
+            ComposeSpec {
+                barriers: vec![BarrierSpec::new(
+                    vec![ReduceItemSpec::online_softmax_reduce()],
+                    2,
+                )],
+                total_outer_live_words: 2,
+                has_final_element_stage: true,
+            },
+            F32,
+            F32,
+            RetentionSummary::simple(F32, 4, 4, 4),
+        );
+        for cand in &cands {
+            if cand.try_prepare_problem(&prob).is_err() {
+                continue;
+            }
+            let om_h = client.empty(rows * 4);
+            let os_h = client.empty(rows * 4);
+            let op_h = client.empty(rows * cols * 4);
+            cand.launch::<OnlineSoftmaxProgram>(&client, &prob, |prep| {
+                OnlineSoftmaxArgLaunch::new(
+                    unsafe { BufferArg::from_raw_parts(x_h.clone(), rows * cols) },
+                    unsafe { BufferArg::from_raw_parts(om_h.clone(), rows) },
+                    unsafe { BufferArg::from_raw_parts(os_h.clone(), rows) },
+                    unsafe { BufferArg::from_raw_parts(op_h.clone(), rows * cols) },
+                    prob.lines_per_row(prep.lane_count()),
+                )
+            })
+            .unwrap();
+            let om = f32::from_bytes(&client.read_one_unchecked(om_h)).to_vec();
+            let os = f32::from_bytes(&client.read_one_unchecked(os_h)).to_vec();
+            let op = f32::from_bytes(&client.read_one_unchecked(op_h)).to_vec();
+            let tag = format!("cols={cols} {}", cand.name());
+            // 0: finite
+            assert_eq!(om[0].to_bits(), 1.5f32.to_bits(), "finite max {tag}");
+            assert!((os[0] - cols as f32).abs() < 1e-3, "finite sum {tag}");
+            assert!(
+                (op[0] - 1.0 / cols as f32).abs() < 1e-5,
+                "finite prob {tag}"
+            );
+            // 1 & 2: NaN
+            assert!(om[1].is_nan() && os[1].is_nan(), "all_nan {tag}");
+            assert!(om[2].is_nan() && os[2].is_nan(), "one_nan {tag}");
+            assert!(op[2 * cols].is_nan(), "one_nan prob {tag}");
+            // 3: all -inf -> (-inf, D), prob NaN
+            assert_eq!(om[3].to_bits(), f32::NEG_INFINITY.to_bits(), "ninf m {tag}");
+            assert_eq!(os[3].to_bits(), (cols as f32).to_bits(), "ninf s {tag}");
+            assert!(op[3 * cols].is_nan(), "ninf prob {tag}");
+            // 4: causal -inf -> (2.0, 1.0), prob [1.0, 0.0, ...]
+            assert_eq!(om[4].to_bits(), 2.0f32.to_bits(), "causal m {tag}");
+            assert_eq!(os[4].to_bits(), 1.0f32.to_bits(), "causal s {tag}");
+            assert_eq!(op[4 * cols].to_bits(), 1.0f32.to_bits(), "causal p0 {tag}");
+            if cols > 1 {
+                assert_eq!(op[4 * cols + 1], 0.0f32, "causal p1 {tag}");
+            }
+            // 5 & 6: +inf -> (+inf, NaN), prob NaN
+            assert_eq!(om[5].to_bits(), f32::INFINITY.to_bits(), "pinf m {tag}");
+            assert!(os[5].is_nan(), "pinf s {tag}");
+            assert!(op[5 * cols].is_nan(), "pinf prob {tag}");
+            assert_eq!(
+                om[6].to_bits(),
+                f32::INFINITY.to_bits(),
+                "pinf_ninf m {tag}"
+            );
+            assert!(os[6].is_nan(), "pinf_ninf s {tag}");
+            // 7 & 8: signed zeros
+            assert_eq!(om[7].to_bits(), (-0.0f32).to_bits(), "neg0 m {tag}");
+            assert_eq!(os[7].to_bits(), (cols as f32).to_bits(), "neg0 s {tag}");
+            assert_eq!(om[8].to_bits(), 0.0f32.to_bits(), "pos0 m {tag}");
+            assert_eq!(os[8].to_bits(), (cols as f32).to_bits(), "pos0 s {tag}");
+
+            executed_reduce.insert(topology_family_key(cand.name()));
+        }
+    }
+    assert_full_topology_coverage(&executed_reduce, "composed OnlineSoftmaxReduce corpus");
+
+    // 3. OnlineSoftmaxCombine (2-operand split combine with empty (-inf, 0.0) & dirty partials)
+    let mut executed_combine = BTreeSet::new();
+    for &splits in &[13usize, 64] {
+        let rows = 7usize;
+        let mut in_m = vec![f32::NEG_INFINITY; rows * splits];
+        let mut in_s = vec![0.0f32; rows * splits];
+        // row 0: two active finite partials + empty (-inf, 0) slots
+        in_m[0] = 2.0;
+        in_s[0] = 1.5;
+        in_m[3] = 3.0;
+        in_s[3] = 2.0;
+        // row 1: one active (+inf, 1.0) partial + empty (-inf, 0) slots -> (+inf, NaN)
+        in_m[splits + 2] = f32::INFINITY;
+        in_s[splits + 2] = 1.0;
+        // row 2: one active (NaN, 1.0) partial + empty (-inf, 0) slots -> (NaN, NaN)
+        in_m[2 * splits + 1] = f32::NAN;
+        in_s[2 * splits + 1] = 1.0;
+        // row 3: three active (-inf, 2.0) partials + empty (-inf, 0) slots -> (-inf, 6.0)
+        for k in [0, 4, 7] {
+            in_m[3 * splits + k] = f32::NEG_INFINITY;
+            in_s[3 * splits + k] = 2.0;
+        }
+        // row 4: single active (-0.0, 3.0) + empty (-inf, 0) slots -> (-0.0, 3.0)
+        in_m[4 * splits + 5] = -0.0;
+        in_s[4 * splits + 5] = 3.0;
+        // row 5: dirty non-empty (+inf, 0.0) partial + empty (-inf, 0) slots -> (+inf, NaN)
+        in_m[5 * splits + 3] = f32::INFINITY;
+        in_s[5 * splits + 3] = 0.0;
+        // row 6: dirty non-empty (NaN, 0.0) partial + empty (-inf, 0) slots -> (NaN, NaN)
+        in_m[6 * splits + 2] = f32::NAN;
+        in_s[6 * splits + 2] = 0.0;
+
+        let im_h = client.create_from_slice(f32::as_bytes(&in_m));
+        let is_h = client.create_from_slice(f32::as_bytes(&in_s));
+        let prob = ComposeRoutineProblem::dense_composed(
+            &[rows, splits],
+            1,
+            ComposeSpec {
+                barriers: vec![BarrierSpec::new(
+                    vec![ReduceItemSpec::online_softmax_combine()],
+                    0,
+                )],
+                total_outer_live_words: 0,
+                has_final_element_stage: false,
+            },
+            F32,
+            F32,
+            RetentionSummary::simple(F32, 0, 8, 0),
+        );
+        for cand in &cands {
+            if cand.try_prepare_problem(&prob).is_err() {
+                continue;
+            }
+            let om_h = client.empty(rows * 4);
+            let os_h = client.empty(rows * 4);
+            cand.launch::<OnlineSoftmaxCombineProgram>(&client, &prob, |prep| {
+                OnlineSoftmaxCombineArgLaunch::new(
+                    unsafe { BufferArg::from_raw_parts(im_h.clone(), rows * splits) },
+                    unsafe { BufferArg::from_raw_parts(is_h.clone(), rows * splits) },
+                    unsafe { BufferArg::from_raw_parts(om_h.clone(), rows) },
+                    unsafe { BufferArg::from_raw_parts(os_h.clone(), rows) },
+                    prob.lines_per_row(prep.lane_count()),
+                )
+            })
+            .unwrap();
+            let om = f32::from_bytes(&client.read_one_unchecked(om_h)).to_vec();
+            let os = f32::from_bytes(&client.read_one_unchecked(os_h)).to_vec();
+            let tag = format!("splits={splits} {}", cand.name());
+            let want_s0 = 1.5f32 * (-1.0f32).exp() + 2.0f32;
+            assert_eq!(om[0].to_bits(), 3.0f32.to_bits(), "comb finite m {tag}");
+            assert!((os[0] - want_s0).abs() < 1e-5, "comb finite s {tag}");
+            assert_eq!(
+                om[1].to_bits(),
+                f32::INFINITY.to_bits(),
+                "comb pinf m {tag}"
+            );
+            assert!(os[1].is_nan(), "comb pinf s {tag}");
+            assert!(om[2].is_nan() && os[2].is_nan(), "comb nan {tag}");
+            assert_eq!(
+                om[3].to_bits(),
+                f32::NEG_INFINITY.to_bits(),
+                "comb ninf m {tag}"
+            );
+            assert_eq!(os[3].to_bits(), 6.0f32.to_bits(), "comb ninf s {tag}");
+            assert_eq!(om[4].to_bits(), (-0.0f32).to_bits(), "comb neg0 m {tag}");
+            assert_eq!(os[4].to_bits(), 3.0f32.to_bits(), "comb neg0 s {tag}");
+            assert_eq!(
+                om[5].to_bits(),
+                f32::INFINITY.to_bits(),
+                "comb dirty pinf0 m {tag}"
+            );
+            assert!(os[5].is_nan(), "comb dirty pinf0 s {tag}");
+            assert!(om[6].is_nan() && os[6].is_nan(), "comb dirty nan0 {tag}");
+            executed_combine.insert(topology_family_key(cand.name()));
+        }
+    }
+    assert_full_topology_coverage(&executed_combine, "composed OnlineSoftmaxCombine corpus");
+
+    // 4. Portable GroupReduce::Halving (no plane ops) for FMax, OnlineSoftmaxReduce, and
+    //    OnlineSoftmaxCombine across HeldRow and Streaming.
+    {
+        let no_plane_hw = devices::lacking_every_feature(Hardware::from_client(&client));
+        let halving_cands: Vec<ComposeCandidate> = ComposeCandidate::list(&no_plane_hw)
+            .into_iter()
+            .filter(|c| {
+                c.name() == "cube-groups-held units=16"
+                    || c.name() == "cube-groups-streaming units=16"
+            })
+            .collect();
+        assert_eq!(halving_cands.len(), 2);
+
+        let (rows, cols) = (4usize, 32usize);
+        let mut x = vec![1.0f32; rows * cols];
+        // row 0: all NaN; row 1: causal -inf; row 2: +inf; row 3: all -inf
+        for c in 0..cols {
+            x[c] = f32::NAN;
+            x[cols + c] = if c == 0 { 2.0 } else { f32::NEG_INFINITY };
+            x[2 * cols + c] = if c == 0 { f32::INFINITY } else { 1.0 };
+            x[3 * cols + c] = f32::NEG_INFINITY;
+        }
+        let x_h = client.create_from_slice(f32::as_bytes(&x));
+        let fmax_prob = ComposeRoutineProblem::dense_composed(
+            &[rows, cols],
+            1,
+            ComposeSpec {
+                barriers: vec![BarrierSpec::new(
+                    vec![ReduceItemSpec::scalar(ReduceOperation::FMax)],
+                    0,
+                )],
+                total_outer_live_words: 0,
+                has_final_element_stage: false,
+            },
+            F32,
+            F32,
+            RetentionSummary::simple(F32, 0, 4, 0),
+        );
+        let os_prob = ComposeRoutineProblem::dense_composed(
+            &[rows, cols],
+            1,
+            ComposeSpec {
+                barriers: vec![BarrierSpec::new(
+                    vec![ReduceItemSpec::online_softmax_reduce()],
+                    2,
+                )],
+                total_outer_live_words: 2,
+                has_final_element_stage: true,
+            },
+            F32,
+            F32,
+            RetentionSummary::simple(F32, 4, 4, 4),
+        );
+        for cand in &halving_cands {
+            let out_h = client.empty(rows * 4);
+            cand.launch::<ScalarOuterOnlyF32Program>(&client, &fmax_prob, |prep| {
+                ScalarOuterOnlyF32ArgLaunch::new(
+                    unsafe { BufferArg::from_raw_parts(x_h.clone(), rows * cols) },
+                    unsafe { BufferArg::from_raw_parts(out_h.clone(), rows) },
+                    fmax_prob.lines_per_row(prep.lane_count()),
+                )
+            })
+            .unwrap();
+            let fmax_got = f32::from_bytes(&client.read_one_unchecked(out_h)).to_vec();
+            assert!(fmax_got[0].is_nan(), "halving fmax all_nan {}", cand.name());
+            assert_eq!(fmax_got[1].to_bits(), 2.0f32.to_bits());
+            assert_eq!(fmax_got[2].to_bits(), f32::INFINITY.to_bits());
+            assert_eq!(fmax_got[3].to_bits(), f32::NEG_INFINITY.to_bits());
+
+            let om_h = client.empty(rows * 4);
+            let os_h = client.empty(rows * 4);
+            let op_h = client.empty(rows * cols * 4);
+            cand.launch::<OnlineSoftmaxProgram>(&client, &os_prob, |prep| {
+                OnlineSoftmaxArgLaunch::new(
+                    unsafe { BufferArg::from_raw_parts(x_h.clone(), rows * cols) },
+                    unsafe { BufferArg::from_raw_parts(om_h.clone(), rows) },
+                    unsafe { BufferArg::from_raw_parts(os_h.clone(), rows) },
+                    unsafe { BufferArg::from_raw_parts(op_h.clone(), rows * cols) },
+                    os_prob.lines_per_row(prep.lane_count()),
+                )
+            })
+            .unwrap();
+            let om = f32::from_bytes(&client.read_one_unchecked(om_h)).to_vec();
+            let os = f32::from_bytes(&client.read_one_unchecked(os_h)).to_vec();
+            assert!(
+                om[0].is_nan() && os[0].is_nan(),
+                "halving nan {}",
+                cand.name()
+            );
+            assert_eq!(om[1].to_bits(), 2.0f32.to_bits());
+            assert_eq!(os[1].to_bits(), 1.0f32.to_bits());
+            assert_eq!(om[2].to_bits(), f32::INFINITY.to_bits());
+            assert!(os[2].is_nan(), "halving pinf sum {}", cand.name());
+            assert_eq!(om[3].to_bits(), f32::NEG_INFINITY.to_bits());
+            assert_eq!(os[3].to_bits(), (cols as f32).to_bits());
+
+            // Also run OnlineSoftmaxCombine under Halving (with empty (-inf, 0) & dirty (+inf, 0))
+            let mut cm = vec![f32::NEG_INFINITY; rows * cols];
+            let mut cs = vec![0.0f32; rows * cols];
+            cm[0] = 2.0;
+            cs[0] = 1.5;
+            cm[5] = 3.0;
+            cs[5] = 2.0;
+            cm[cols + 3] = f32::INFINITY;
+            cs[cols + 3] = 0.0;
+            cm[2 * cols + 2] = f32::NAN;
+            cs[2 * cols + 2] = 0.0;
+            cm[3 * cols + 1] = f32::NEG_INFINITY;
+            cs[3 * cols + 1] = 4.0;
+            let cm_h = client.create_from_slice(f32::as_bytes(&cm));
+            let cs_h = client.create_from_slice(f32::as_bytes(&cs));
+            let comb_prob = ComposeRoutineProblem::dense_composed(
+                &[rows, cols],
+                1,
+                ComposeSpec {
+                    barriers: vec![BarrierSpec::new(
+                        vec![ReduceItemSpec::online_softmax_combine()],
+                        0,
+                    )],
+                    total_outer_live_words: 0,
+                    has_final_element_stage: false,
+                },
+                F32,
+                F32,
+                RetentionSummary::simple(F32, 0, 8, 0),
+            );
+            let com_h = client.empty(rows * 4);
+            let cos_h = client.empty(rows * 4);
+            cand.launch::<OnlineSoftmaxCombineProgram>(&client, &comb_prob, |prep| {
+                OnlineSoftmaxCombineArgLaunch::new(
+                    unsafe { BufferArg::from_raw_parts(cm_h.clone(), rows * cols) },
+                    unsafe { BufferArg::from_raw_parts(cs_h.clone(), rows * cols) },
+                    unsafe { BufferArg::from_raw_parts(com_h.clone(), rows) },
+                    unsafe { BufferArg::from_raw_parts(cos_h.clone(), rows) },
+                    comb_prob.lines_per_row(prep.lane_count()),
+                )
+            })
+            .unwrap();
+            let com = f32::from_bytes(&client.read_one_unchecked(com_h)).to_vec();
+            let cos = f32::from_bytes(&client.read_one_unchecked(cos_h)).to_vec();
+            let want_cs0 = 1.5f32 * (-1.0f32).exp() + 2.0f32;
+            assert_eq!(com[0].to_bits(), 3.0f32.to_bits(), "halving comb m0");
+            assert!((cos[0] - want_cs0).abs() < 1e-5, "halving comb s0");
+            assert_eq!(com[1].to_bits(), f32::INFINITY.to_bits(), "halving comb m1");
+            assert!(cos[1].is_nan(), "halving comb s1");
+            assert!(com[2].is_nan() && cos[2].is_nan(), "halving comb nan");
+            assert_eq!(
+                com[3].to_bits(),
+                f32::NEG_INFINITY.to_bits(),
+                "halving comb m3"
+            );
+            assert_eq!(cos[3].to_bits(), 4.0f32.to_bits(), "halving comb s3");
+        }
+    }
+
+    // 5. Negative preparation checks for OnlineSoftmax* and FMax with invalid accumulator/arities
+    {
+        use cubecl::ir::IntKind;
+        use cubek_reduce::compose::ReduceItemKind;
+        let i32_ty = ElemType::Int(IntKind::I32);
+        let bad_specs = [
+            (
+                "fmax_int",
+                ComposeSpec {
+                    barriers: vec![BarrierSpec::new(
+                        vec![ReduceItemSpec::scalar(ReduceOperation::FMax)],
+                        0,
+                    )],
+                    total_outer_live_words: 0,
+                    has_final_element_stage: false,
+                },
+                i32_ty,
+            ),
+            (
+                "online_reduce_int",
+                ComposeSpec {
+                    barriers: vec![BarrierSpec::new(
+                        vec![ReduceItemSpec::online_softmax_reduce()],
+                        0,
+                    )],
+                    total_outer_live_words: 0,
+                    has_final_element_stage: false,
+                },
+                i32_ty,
+            ),
+            (
+                "online_combine_int",
+                ComposeSpec {
+                    barriers: vec![BarrierSpec::new(
+                        vec![ReduceItemSpec::online_softmax_combine()],
+                        0,
+                    )],
+                    total_outer_live_words: 0,
+                    has_final_element_stage: false,
+                },
+                i32_ty,
+            ),
+            (
+                "online_reduce_bad_arity",
+                ComposeSpec {
+                    barriers: vec![BarrierSpec::new(
+                        vec![ReduceItemSpec {
+                            kind: ReduceItemKind::OnlineSoftmaxReduce,
+                            input_arity: 2,
+                            accumulator_state_arity: 2,
+                            result_arity: 2,
+                        }],
+                        0,
+                    )],
+                    total_outer_live_words: 0,
+                    has_final_element_stage: false,
+                },
+                F32,
+            ),
+            (
+                "online_combine_bad_arity",
+                ComposeSpec {
+                    barriers: vec![BarrierSpec::new(
+                        vec![ReduceItemSpec {
+                            kind: ReduceItemKind::OnlineSoftmaxCombine,
+                            input_arity: 1,
+                            accumulator_state_arity: 2,
+                            result_arity: 2,
+                        }],
+                        0,
+                    )],
+                    total_outer_live_words: 0,
+                    has_final_element_stage: false,
+                },
+                F32,
+            ),
+        ];
+        for (label, spec, acc) in bad_specs {
+            let prob = ComposeRoutineProblem::dense_composed(
+                &[4, 32],
+                1,
+                spec,
+                acc,
+                acc,
+                RetentionSummary::simple(acc, 0, 4, 0),
+            );
+            for cand in &cands {
+                assert!(
+                    cand.try_prepare_problem(&prob).is_err(),
+                    "expected decline for {label} on {}",
+                    cand.name()
+                );
+            }
+        }
+    }
+}

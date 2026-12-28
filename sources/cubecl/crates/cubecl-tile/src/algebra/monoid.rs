@@ -19,6 +19,8 @@ pub enum Monoid {
     Prod,
     /// `max(acc, val)`, NaN kept; identity `-inf` on floats, the lowest value on integers.
     Max,
+    /// `fmax(acc, val)` on floats, non-NaN preferred (IEEE `maxNum`); identity `NaN`.
+    FMax,
     /// `min(acc, val)`, NaN kept; identity `+inf` on floats, the highest value on integers.
     Min,
     /// `acc ^ val` on integers, identity `0`.
@@ -33,6 +35,14 @@ impl Monoid {
             Monoid::Sum => E::from_int(0),
             Monoid::Prod => E::from_int(1),
             Monoid::Max => lowest::<E>(),
+            Monoid::FMax => {
+                let elem = elem_type_of::<E>();
+                comptime!(assert!(
+                    elem.is_float(),
+                    "Monoid::FMax requires a floating-point element type, got {elem:?}"
+                ));
+                E::cast_from(f32::NAN)
+            }
             Monoid::Min => highest::<E>(),
             Monoid::BitXor => {
                 let elem = elem_type_of::<E>();

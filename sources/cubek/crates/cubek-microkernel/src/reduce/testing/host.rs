@@ -181,6 +181,7 @@ fn edge_identity(operation: ReduceOperation) -> f32 {
         Monoid::Sum | Monoid::BitXor => 0.0,
         Monoid::Prod => 1.0,
         Monoid::Max => f32::NEG_INFINITY,
+        Monoid::FMax => f32::NAN,
         Monoid::Min => f32::INFINITY,
     }
 }

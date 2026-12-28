@@ -104,6 +104,7 @@ impl ReduceDomainValidator {
             ReduceOperation::Prod => Err(unindexed("Prod")),
             ReduceOperation::Mean => Err(unindexed("Mean")),
             ReduceOperation::MaxAbs => Err(unindexed("MaxAbs")),
+            ReduceOperation::FMax => Err(unindexed("FMax")),
             ReduceOperation::Any => Err(unindexed("Any")),
             ReduceOperation::All => Err(unindexed("All")),
             ReduceOperation::BitXor => Err(unindexed("BitXor")),
