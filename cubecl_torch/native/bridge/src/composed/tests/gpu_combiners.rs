@@ -1140,3 +1140,428 @@ fn composed_arg_reductions_gpu_ragged_signed_zero_nan_and_mixed_barrier() {
         assert!(got_s[4].is_nan());
     }
 }
+
+#[test]
+fn gpu_launches_fmax_and_online_softmax_truth_table() {
+    use cubek_std::Hardware;
+
+    let client = test_cuda_client();
+    let hw = Hardware::from_client(&client);
+    let candidates = ComposeCandidate::list(&hw);
+
+    // 1. Composed `fmax` on ragged D = 37 covering all-NaN, single-NaN + finite,
+    //    all -inf, all -0.0 (bit-exact!), mixed -0.0/+0.0, and finite.
+    {
+        let (rows, cols) = (6usize, 37usize);
+        let mut x = vec![0.0f32; rows * cols];
+        // row 0: all NaN -> NaN (never -inf!)
+        x[..cols].fill(f32::NAN);
+        // row 1: single NaN + finite 2.5 -> 2.5
+        x[cols..2 * cols].fill(2.5);
+        x[cols + 7] = f32::NAN;
+        // row 2: all -inf -> -inf
+        x[2 * cols..3 * cols].fill(f32::NEG_INFINITY);
+        // row 3: all -0.0 -> -0.0 bit-exact
+        x[3 * cols..4 * cols].fill(-0.0);
+        // row 4: -0.0 and +0.0 -> +0.0 bit-exact
+        x[4 * cols..5 * cols].fill(-0.0);
+        x[4 * cols + 19] = 0.0;
+        // row 5: finite ramp
+        for c in 0..cols {
+            x[5 * cols + c] = (c as f32) - 12.5;
+        }
+
+        let desc = json!({
+            "schema": 3, "index_dtype": "int64",
+            "numel": {"op": "constant", "value": rows},
+            "outer": {"op": "constant", "value": rows},
+            "reduction_extent": {"op": "constant", "value": cols},
+            "buffers": [
+                buf_2d(rows, cols, "float32", "read"),
+                buf_1d(rows, "float32", "write"),
+            ],
+            "scalars": [],
+            "ops": [
+                {"id": "x", "op": "load", "args": [], "buffer": 0, "dtype": "float32", "semantic_dtype": "float32", "index": idx_2d(cols)},
+                {"id": "m", "op": "reduction", "reduction_type": "fmax", "args": ["x"], "dtype": "float32", "semantic_dtype": "float32", "source_dtype": "float32", "accumulator_dtype": "float32"},
+                {"op": "store", "buffer": 1, "args": ["m"], "dtype": "float32", "semantic_dtype": "float32", "index": {"op": "linear"}, "iteration_scope": "outer"}
+            ]
+        });
+        let body = ComposedBody::new(&desc, &layout_2d(rows, cols)).unwrap();
+        let prob = body.problem();
+        let x_h = client.create_from_slice(f32::as_bytes(&x));
+        for prefix in ["plane-held", "cube-streaming"] {
+            let cand = candidates
+                .iter()
+                .find(|c| c.name().starts_with(prefix) && c.try_prepare_problem(&prob).is_ok())
+                .unwrap_or_else(|| panic!("missing {prefix} for fmax"));
+            let out_h = client.empty(rows * 4);
+            let bufs = vec![
+                (x_h.clone(), ElemType::Float(FloatKind::F32), rows * cols),
+                (out_h.clone(), ElemType::Float(FloatKind::F32), rows),
+            ];
+            launch(&client, cand, &body, &bufs, &[]).unwrap();
+            let got = f32::from_bytes(&client.read_one(out_h).unwrap()).to_vec();
+            assert!(
+                got[0].is_nan(),
+                "{} all-NaN fmax got {}",
+                cand.name(),
+                got[0]
+            );
+            assert_eq!(got[1], 2.5, "{} one-NaN fmax", cand.name());
+            assert_eq!(got[2], f32::NEG_INFINITY, "{} all -inf fmax", cand.name());
+            assert_eq!(
+                got[3].to_bits(),
+                (-0.0f32).to_bits(),
+                "{} all -0.0 fmax",
+                cand.name()
+            );
+            assert_eq!(
+                got[4].to_bits(),
+                (0.0f32).to_bits(),
+                "{} mixed +-0.0 fmax",
+                cand.name()
+            );
+            assert_eq!(
+                got[5],
+                (cols as f32) - 1.0 - 12.5,
+                "{} finite fmax",
+                cand.name()
+            );
+        }
+    }
+
+    // 2. 1-operand `online_softmax_reduce` (streaming & held) across the full raw `(max, sum)` truth table
+    //    on singleton D = 1, ragged D = 137 (f32), and D = 37 (f64), including softmax epilogue `exp(x - m) / s`.
+    for (cols, is_f64) in [(1usize, false), (137usize, false), (37usize, true)] {
+        let rows = 9usize;
+        let ty = if is_f64 { "float64" } else { "float32" };
+        let desc = json!({
+            "schema": 3, "index_dtype": "int64",
+            "numel": {"op": "constant", "value": rows},
+            "outer": {"op": "constant", "value": rows},
+            "reduction_extent": {"op": "constant", "value": cols},
+            "buffers": [
+                buf_2d(rows, cols, ty, "read"),
+                buf_1d(rows, ty, "write"),
+                buf_1d(rows, ty, "write"),
+                buf_2d(rows, cols, ty, "write"),
+            ],
+            "scalars": [],
+            "ops": [
+                {"id": "x", "op": "load", "args": [], "buffer": 0, "dtype": ty, "semantic_dtype": ty, "index": idx_2d(cols)},
+                {"id": "os", "op": "reduction", "reduction_type": "online_softmax_reduce", "args": ["x"], "dtype": ty, "semantic_dtype": ty, "source_dtype": ty, "accumulator_dtype": ty},
+                {"id": "om", "op": "reduction_component", "args": ["os"], "index": 0, "dtype": ty, "semantic_dtype": ty},
+                {"id": "osum", "op": "reduction_component", "args": ["os"], "index": 1, "dtype": ty, "semantic_dtype": ty},
+                {"op": "store", "buffer": 1, "args": ["om"], "dtype": ty, "semantic_dtype": ty, "index": {"op": "linear"}, "iteration_scope": "outer"},
+                {"op": "store", "buffer": 2, "args": ["osum"], "dtype": ty, "semantic_dtype": ty, "index": {"op": "linear"}, "iteration_scope": "outer"},
+                {"id": "d", "op": "sub", "args": ["x", "om"], "dtype": ty, "semantic_dtype": ty},
+                {"id": "e", "op": "exp", "args": ["d"], "dtype": ty, "semantic_dtype": ty},
+                {"id": "p", "op": "truediv", "args": ["e", "osum"], "dtype": ty, "semantic_dtype": ty},
+                {"op": "store", "buffer": 3, "args": ["p"], "dtype": ty, "semantic_dtype": ty, "index": idx_2d(cols), "iteration_scope": "reduction"}
+            ]
+        });
+        let body = ComposedBody::new(&desc, &layout_2d(rows, cols)).unwrap();
+        let prob = body.problem();
+
+        let make_row = |r: usize, c: usize| -> f64 {
+            match r {
+                0 => 1.5,      // constant finite -> (1.5, cols)
+                1 => f64::NAN, // all NaN -> (NaN, NaN)
+                2 => {
+                    if c == (11 % cols) {
+                        f64::NAN
+                    } else {
+                        1.0
+                    }
+                } // one NaN -> (NaN, NaN)
+                3 => {
+                    if c == (5 % cols) {
+                        f64::INFINITY
+                    } else {
+                        -1.0
+                    }
+                } // +inf -> (+inf, NaN)
+                4 => f64::NEG_INFINITY, // all -inf -> (-inf, cols)
+                5 => {
+                    if c.is_multiple_of(3) {
+                        2.0
+                    } else {
+                        f64::NEG_INFINITY
+                    }
+                } // causal -inf + finite
+                6 => -0.0,     // all -0.0 -> (-0.0, cols)
+                7 => {
+                    if c == 0 {
+                        0.0
+                    } else {
+                        -0.0
+                    }
+                } // mixed +-0.0 -> (+0.0, cols)
+                8 => {
+                    if c == 0 {
+                        f64::INFINITY
+                    } else {
+                        f64::NEG_INFINITY
+                    }
+                } // +inf and -inf -> (+inf, NaN)
+                _ => unreachable!(),
+            }
+        };
+        let causal_count = (0..cols).filter(|c| c.is_multiple_of(3)).count() as f64;
+
+        let mut cands = Vec::new();
+        for prefix in ["cube-held", "cube-streaming"] {
+            if let Some(c) = candidates
+                .iter()
+                .find(|c| c.name().starts_with(prefix) && c.try_prepare_problem(&prob).is_ok())
+            {
+                cands.push(c);
+            }
+        }
+        assert!(
+            cands.len() == 2,
+            "expected both cube-held and cube-streaming for online_softmax {ty} D={cols}"
+        );
+
+        if is_f64 {
+            let x: Vec<f64> = (0..rows)
+                .flat_map(|r| (0..cols).map(move |c| make_row(r, c)))
+                .collect();
+            let x_h = client.create_from_slice(f64::as_bytes(&x));
+            for cand in &cands {
+                let m_h = client.empty(rows * 8);
+                let s_h = client.empty(rows * 8);
+                let y_h = client.empty(rows * cols * 8);
+                let bufs = vec![
+                    (x_h.clone(), ElemType::Float(FloatKind::F64), rows * cols),
+                    (m_h.clone(), ElemType::Float(FloatKind::F64), rows),
+                    (s_h.clone(), ElemType::Float(FloatKind::F64), rows),
+                    (y_h.clone(), ElemType::Float(FloatKind::F64), rows * cols),
+                ];
+                launch(&client, cand, &body, &bufs, &[]).unwrap();
+                let m = f64::from_bytes(&client.read_one(m_h).unwrap()).to_vec();
+                let s = f64::from_bytes(&client.read_one(s_h).unwrap()).to_vec();
+                let y = f64::from_bytes(&client.read_one(y_h).unwrap()).to_vec();
+                assert_eq!(m[0], 1.5);
+                assert!((s[0] - cols as f64).abs() < 1e-12);
+                assert!((y[0] - 1.0 / cols as f64).abs() < 1e-12);
+                assert!(m[1].is_nan() && s[1].is_nan());
+                assert!(m[2].is_nan() && s[2].is_nan());
+                assert!(m[3] == f64::INFINITY && s[3].is_nan());
+                assert_eq!(m[4], f64::NEG_INFINITY);
+                assert_eq!(s[4], cols as f64);
+                assert_eq!(m[5], 2.0);
+                assert!((s[5] - causal_count).abs() < 1e-12);
+                if cols > 1 {
+                    assert_eq!(y[5 * cols + 1], 0.0);
+                }
+                assert!(y[3 * cols].is_nan());
+                assert_eq!(m[6].to_bits(), (-0.0f64).to_bits());
+                assert_eq!(s[6], cols as f64);
+                assert_eq!(m[7].to_bits(), (0.0f64).to_bits());
+                assert_eq!(s[7], cols as f64);
+                assert!(m[8] == f64::INFINITY && s[8].is_nan());
+            }
+        } else {
+            let x: Vec<f32> = (0..rows)
+                .flat_map(|r| (0..cols).map(move |c| make_row(r, c) as f32))
+                .collect();
+            let x_h = client.create_from_slice(f32::as_bytes(&x));
+            for cand in &cands {
+                let m_h = client.empty(rows * 4);
+                let s_h = client.empty(rows * 4);
+                let y_h = client.empty(rows * cols * 4);
+                let bufs = vec![
+                    (x_h.clone(), ElemType::Float(FloatKind::F32), rows * cols),
+                    (m_h.clone(), ElemType::Float(FloatKind::F32), rows),
+                    (s_h.clone(), ElemType::Float(FloatKind::F32), rows),
+                    (y_h.clone(), ElemType::Float(FloatKind::F32), rows * cols),
+                ];
+                launch(&client, cand, &body, &bufs, &[]).unwrap();
+                let m = f32::from_bytes(&client.read_one(m_h).unwrap()).to_vec();
+                let s = f32::from_bytes(&client.read_one(s_h).unwrap()).to_vec();
+                let y = f32::from_bytes(&client.read_one(y_h).unwrap()).to_vec();
+                assert_eq!(m[0], 1.5, "{} f32 row 0 max", cand.name());
+                assert!(
+                    (s[0] - cols as f32).abs() < 1e-4,
+                    "{} f32 row 0 sum",
+                    cand.name()
+                );
+                assert!(
+                    (y[0] - 1.0 / cols as f32).abs() < 1e-5,
+                    "{} f32 row 0 y",
+                    cand.name()
+                );
+                assert!(m[1].is_nan() && s[1].is_nan(), "{} all NaN", cand.name());
+                assert!(m[2].is_nan() && s[2].is_nan(), "{} one NaN", cand.name());
+                assert!(
+                    m[3] == f32::INFINITY && s[3].is_nan(),
+                    "{} +inf",
+                    cand.name()
+                );
+                assert_eq!(m[4], f32::NEG_INFINITY, "{} all -inf max", cand.name());
+                assert_eq!(s[4], cols as f32, "{} all -inf sum", cand.name());
+                assert_eq!(m[5], 2.0, "{} causal max", cand.name());
+                assert!(
+                    (s[5] - causal_count as f32).abs() < 1e-4,
+                    "{} causal sum",
+                    cand.name()
+                );
+                if cols > 1 {
+                    assert_eq!(y[5 * cols + 1], 0.0, "{} causal -inf prob", cand.name());
+                }
+                assert!(y[3 * cols].is_nan(), "{} +inf prob NaN", cand.name());
+                assert_eq!(
+                    m[6].to_bits(),
+                    (-0.0f32).to_bits(),
+                    "{} all -0.0 max",
+                    cand.name()
+                );
+                assert_eq!(s[6], cols as f32, "{} all -0.0 sum", cand.name());
+                assert_eq!(
+                    m[7].to_bits(),
+                    (0.0f32).to_bits(),
+                    "{} mixed +-0.0 max",
+                    cand.name()
+                );
+                assert_eq!(s[7], cols as f32, "{} mixed +-0.0 sum", cand.name());
+                assert!(
+                    m[8] == f32::INFINITY && s[8].is_nan(),
+                    "{} +inf/-inf",
+                    cand.name()
+                );
+            }
+        }
+    }
+
+    // 3. 2-operand split `online_softmax_reduce` (Stage-1 combine, 9x37) with empty `(-inf, 0.0)`
+    //    partials, all-empty row, dirty `(+inf, 0.0)` / `(NaN, 0.0)` / `(+inf, 2.0)` / `(NaN, 1.0)`
+    //    partials, all-`-inf`, signed zeros, and finite splits.
+    {
+        let (rows, splits) = (9usize, 37usize);
+        let mut pm = vec![f32::NEG_INFINITY; rows * splits];
+        let mut ps = vec![0.0f32; rows * splits];
+
+        // row 0: one finite partial (3.0, 4.0) + 36 empty (-inf, 0.0) partials -> (3.0, 4.0)
+        pm[5] = 3.0;
+        ps[5] = 4.0;
+        // row 1: one dirty (+inf, 0.0) partial + 36 empty (-inf, 0.0) -> (+inf, NaN)
+        pm[splits + 3] = f32::INFINITY;
+        ps[splits + 3] = 0.0;
+        // row 2: one dirty (NaN, 0.0) partial + 36 empty (-inf, 0.0) -> (NaN, NaN)
+        pm[2 * splits + 17] = f32::NAN;
+        ps[2 * splits + 17] = 0.0;
+        // row 3: 3 valid (-inf, 2.0) partials + 34 empty (-inf, 0.0) -> (-inf, 6.0)
+        for s in [0usize, 10, 36] {
+            pm[3 * splits + s] = f32::NEG_INFINITY;
+            ps[3 * splits + s] = 2.0;
+        }
+        // row 4: one (-0.0, 2.5) partial + 36 empty (-inf, 0.0) -> (-0.0, 2.5) bit-exact
+        pm[4 * splits + 2] = -0.0;
+        ps[4 * splits + 2] = 2.5;
+        // row 5: two finite partials (1.0, 2.0) and (2.0, 3.0) + 35 empty -> (2.0, 2*exp(-1) + 3)
+        pm[5 * splits + 1] = 1.0;
+        ps[5 * splits + 1] = 2.0;
+        pm[5 * splits + 30] = 2.0;
+        ps[5 * splits + 30] = 3.0;
+        // row 6: all-empty row (all (-inf, 0.0)) -> (-inf, 0.0)
+        // row 7: dirty (+inf, 2.0) + (NaN, 1.0) -> (NaN, NaN)
+        pm[7 * splits + 1] = f32::INFINITY;
+        ps[7 * splits + 1] = 2.0;
+        pm[7 * splits + 2] = f32::NAN;
+        ps[7 * splits + 2] = 1.0;
+        // row 8: (-0.0, 1.5) + (+0.0, 2.5) -> (+0.0, 4.0) bit-exact
+        pm[8 * splits] = -0.0;
+        ps[8 * splits] = 1.5;
+        pm[8 * splits + 19] = 0.0;
+        ps[8 * splits + 19] = 2.5;
+
+        let desc = json!({
+            "schema": 3, "index_dtype": "int64",
+            "numel": {"op": "constant", "value": rows},
+            "outer": {"op": "constant", "value": rows},
+            "reduction_extent": {"op": "constant", "value": splits},
+            "buffers": [
+                buf_2d(rows, splits, "float32", "read"),
+                buf_2d(rows, splits, "float32", "read"),
+                buf_1d(rows, "float32", "write"),
+                buf_1d(rows, "float32", "write"),
+            ],
+            "scalars": [],
+            "ops": [
+                {"id": "pm", "op": "load", "args": [], "buffer": 0, "dtype": "float32", "semantic_dtype": "float32", "index": idx_2d(splits)},
+                {"id": "ps", "op": "load", "args": [], "buffer": 1, "dtype": "float32", "semantic_dtype": "float32", "index": idx_2d(splits)},
+                {"id": "os", "op": "reduction", "reduction_type": "online_softmax_reduce", "args": ["pm", "ps"], "dtype": "float32", "semantic_dtype": "float32", "source_dtype": "float32", "accumulator_dtype": "float32"},
+                {"id": "om", "op": "reduction_component", "args": ["os"], "index": 0, "dtype": "float32", "semantic_dtype": "float32"},
+                {"id": "osum", "op": "reduction_component", "args": ["os"], "index": 1, "dtype": "float32", "semantic_dtype": "float32"},
+                {"op": "store", "buffer": 2, "args": ["om"], "dtype": "float32", "semantic_dtype": "float32", "index": {"op": "linear"}, "iteration_scope": "outer"},
+                {"op": "store", "buffer": 3, "args": ["osum"], "dtype": "float32", "semantic_dtype": "float32", "index": {"op": "linear"}, "iteration_scope": "outer"}
+            ]
+        });
+        let body = ComposedBody::new(&desc, &layout_2d(rows, splits)).unwrap();
+        let prob = body.problem();
+        let pm_h = client.create_from_slice(f32::as_bytes(&pm));
+        let ps_h = client.create_from_slice(f32::as_bytes(&ps));
+        for prefix in ["plane-held", "cube-streaming"] {
+            let cand = candidates
+                .iter()
+                .find(|c| c.name().starts_with(prefix) && c.try_prepare_problem(&prob).is_ok())
+                .unwrap_or_else(|| panic!("missing {prefix} for 2-arg online_softmax"));
+            let m_h = client.empty(rows * 4);
+            let s_h = client.empty(rows * 4);
+            let bufs = vec![
+                (pm_h.clone(), ElemType::Float(FloatKind::F32), rows * splits),
+                (ps_h.clone(), ElemType::Float(FloatKind::F32), rows * splits),
+                (m_h.clone(), ElemType::Float(FloatKind::F32), rows),
+                (s_h.clone(), ElemType::Float(FloatKind::F32), rows),
+            ];
+            launch(&client, cand, &body, &bufs, &[]).unwrap();
+            let m = f32::from_bytes(&client.read_one(m_h).unwrap()).to_vec();
+            let s = f32::from_bytes(&client.read_one(s_h).unwrap()).to_vec();
+            assert_eq!(m[0], 3.0, "{} split row 0", cand.name());
+            assert_eq!(s[0], 4.0, "{} split row 0", cand.name());
+            assert!(
+                m[1] == f32::INFINITY && s[1].is_nan(),
+                "{} dirty +inf",
+                cand.name()
+            );
+            assert!(m[2].is_nan() && s[2].is_nan(), "{} dirty NaN", cand.name());
+            assert_eq!(m[3], f32::NEG_INFINITY, "{} split all -inf", cand.name());
+            assert_eq!(s[3], 6.0, "{} split all -inf sum", cand.name());
+            assert_eq!(
+                m[4].to_bits(),
+                (-0.0f32).to_bits(),
+                "{} split -0.0 max",
+                cand.name()
+            );
+            assert_eq!(s[4], 2.5, "{} split -0.0 sum", cand.name());
+            assert_eq!(m[5], 2.0, "{} split finite max", cand.name());
+            let want_s5 = 2.0f64 * (-1.0f64).exp() + 3.0;
+            assert!(
+                (s[5] as f64 - want_s5).abs() < 1e-5,
+                "{} split finite sum",
+                cand.name()
+            );
+            assert_eq!(m[6], f32::NEG_INFINITY, "{} all-empty max", cand.name());
+            assert_eq!(
+                s[6].to_bits(),
+                0.0f32.to_bits(),
+                "{} all-empty sum",
+                cand.name()
+            );
+            assert!(
+                m[7].is_nan() && s[7].is_nan(),
+                "{} dirty +inf+NaN",
+                cand.name()
+            );
+            assert_eq!(
+                m[8].to_bits(),
+                0.0f32.to_bits(),
+                "{} split +-0.0 max",
+                cand.name()
+            );
+            assert_eq!(s[8], 4.0, "{} split +-0.0 sum", cand.name());
+        }
+    }
+}

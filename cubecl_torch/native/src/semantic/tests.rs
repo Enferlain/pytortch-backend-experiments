@@ -990,3 +990,84 @@ fn read_write_pointwise_vector_and_single_buffer_reduction_and_extended_atomics_
         assert_eq!(crate::plan::build(&atomic_desc).is_ok(), expect_ok, "{ty}");
     }
 }
+
+#[test]
+fn fmaximum_takes_floats_only_and_lowers_to_fmax() {
+    use cubecl_cpp::{
+        shared::{CompilationOptions, CppCompiler},
+        target::Cuda,
+    };
+    use cubecl_runtime::compiler::Compiler;
+
+    for ty in ["float32", "float64"] {
+        check(json!([
+            constant_op("a", ty, json!(1.5)),
+            constant_op("b", ty, json!(2.5)),
+            {"id": "r", "op": "fmaximum", "args": ["a", "b"], "dtype": ty, "semantic_dtype": ty},
+        ]))
+        .unwrap();
+    }
+    for (ty, val) in [
+        ("int32", json!(3)),
+        ("int64", json!(3)),
+        ("uint8", json!(3)),
+        ("bool", json!(true)),
+        ("float16", json!(1.5)),
+        ("bfloat16", json!(1.5)),
+    ] {
+        assert!(
+            check(json!([
+                constant_op("a", ty, val.clone()),
+                constant_op("b", ty, val),
+                {"id": "r", "op": "fmaximum", "args": ["a", "b"], "dtype": ty, "semantic_dtype": ty},
+            ]))
+            .is_err(),
+            "fmaximum should reject {ty}"
+        );
+    }
+    assert_eq!(
+        check(json!([
+            constant_op("a", "float32", json!(1.5)),
+            {"id": "r", "op": "fmaximum", "args": ["a"], "dtype": "float32", "semantic_dtype": "float32"},
+        ]))
+        .unwrap_err()
+        .to_string(),
+        "operation arity"
+    );
+
+    let mut compiler = CppCompiler::<Cuda>::default();
+    let opts = CompilationOptions::default();
+    for ty in ["float32", "float64"] {
+        let desc = json!({
+            "semantic_schema": 4,
+            "entrypoint": format!("cubecl5_fmaximum_{ty}_test"),
+            "index_dtype": "int64",
+            "numel": {"op": "constant", "value": 64},
+            "effects": {"rng": null, "mutation": false},
+            "scalars": [],
+            "buffers": [
+                {"access": "read", "dtype": ty, "size": [{"op": "constant", "value": 64}], "stride": [{"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
+                {"access": "read", "dtype": ty, "size": [{"op": "constant", "value": 64}], "stride": [{"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
+                {"access": "write", "dtype": ty, "size": [{"op": "constant", "value": 64}], "stride": [{"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}}
+            ],
+            "ops": [
+                {"id": "a", "op": "load", "args": [], "buffer": 0, "dtype": ty, "semantic_dtype": ty, "index": {"op": "linear"}},
+                {"id": "b", "op": "load", "args": [], "buffer": 1, "dtype": ty, "semantic_dtype": ty, "index": {"op": "linear"}},
+                {"id": "r", "op": "fmaximum", "args": ["a", "b"], "dtype": ty, "semantic_dtype": ty},
+                {"op": "store", "args": ["r"], "buffer": 2, "dtype": ty, "semantic_dtype": ty, "index": {"op": "linear"}}
+            ],
+            "physical_plan": {
+                "version": 2, "strategy": "scalar_pointwise_baseline",
+                "workgroup": [256, 1, 1], "vector_width": 1,
+                "elements_per_unit": 1, "outputs_per_workgroup": 1, "plane_width": 0
+            }
+        });
+        let def = crate::plan::build(&desc).unwrap();
+        let compiled = compiler.compile(def, &opts).unwrap();
+        assert!(
+            !compiled.source.contains("max.NaN") && compiled.source.contains("max("),
+            "fmaximum ({ty}) must lower to non-NaN-propagating FMaxOp (max), not max.NaN:\n{}",
+            compiled.source
+        );
+    }
+}

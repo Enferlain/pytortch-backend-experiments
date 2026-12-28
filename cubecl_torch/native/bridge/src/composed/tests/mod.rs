@@ -530,18 +530,26 @@ fn analyzes_softmax_layernorm_dead_slot_reuse_and_refuses_unsupported() {
         "unexpected strided error: {strided_err}"
     );
 
-    // Coupled welford_reduce and argmax are admitted, while unsupported reduction types
-    // and malformed Welford/arg descriptors are refused with named errors.
+    // Coupled welford_reduce, fmax, online_softmax_reduce, and argmax are admitted,
+    // while unsupported reduction types and malformed descriptors are refused with named errors.
     let mut welford = row_center_desc(8, 64);
     welford["ops"][1]["reduction_type"] = json!("welford_reduce");
     assert!(ComposedBody::new(&welford, &layout_2d(8, 64)).is_ok());
+
+    let mut fmax = row_center_desc(8, 64);
+    fmax["ops"][1]["reduction_type"] = json!("fmax");
+    assert!(ComposedBody::new(&fmax, &layout_2d(8, 64)).is_ok());
+
+    let mut online_sm = row_center_desc(8, 64);
+    online_sm["ops"][1]["reduction_type"] = json!("online_softmax_reduce");
+    assert!(ComposedBody::new(&online_sm, &layout_2d(8, 64)).is_ok());
 
     let mut argmax_bad = row_center_desc(8, 64);
     argmax_bad["ops"][1]["reduction_type"] = json!("argmax");
     assert!(ComposedBody::new(&argmax_bad, &layout_2d(8, 64)).is_err());
 
     let mut bad_rt = row_center_desc(8, 64);
-    bad_rt["ops"][1]["reduction_type"] = json!("online_softmax_reduce");
+    bad_rt["ops"][1]["reduction_type"] = json!("dot");
     let bad_rt_err = ComposedBody::new(&bad_rt, &layout_2d(8, 64))
         .unwrap_err()
         .to_string();
@@ -549,6 +557,65 @@ fn analyzes_softmax_layernorm_dead_slot_reuse_and_refuses_unsupported() {
         bad_rt_err.contains("unsupported reduction"),
         "unexpected unsupported reduction error: {bad_rt_err}"
     );
+
+    let mut bad_os_comp = row_center_desc(8, 64);
+    bad_os_comp["ops"][1]["reduction_type"] = json!("online_softmax_reduce");
+    bad_os_comp["ops"].as_array_mut().unwrap().insert(
+        2,
+        json!({
+            "id": "bad_os_c",
+            "op": "reduction_component",
+            "args": ["s"],
+            "index": 2,
+            "dtype": "float32",
+            "semantic_dtype": "float32"
+        }),
+    );
+    let bad_os_comp_err = ComposedBody::new(&bad_os_comp, &layout_2d(8, 64))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        bad_os_comp_err.contains("has no component 2"),
+        "unexpected bad online_softmax_reduce component error: {bad_os_comp_err}"
+    );
+
+    let mut bad_os_arity = row_center_desc(8, 64);
+    bad_os_arity["ops"][1]["reduction_type"] = json!("online_softmax_reduce");
+    bad_os_arity["ops"][1]["args"] = json!(["x", "x", "x"]);
+    let bad_os_arity_err = ComposedBody::new(&bad_os_arity, &layout_2d(8, 64))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        bad_os_arity_err.contains("takes 1 or 2 operand(s), got 3"),
+        "unexpected bad online_softmax_reduce arity error: {bad_os_arity_err}"
+    );
+
+    let mut bad_os_int = row_center_desc(8, 64);
+    bad_os_int["ops"][1]["reduction_type"] = json!("online_softmax_reduce");
+    bad_os_int["ops"][1]["accumulator_dtype"] = json!("int32");
+    bad_os_int["ops"][1]["dtype"] = json!("int32");
+    assert!(ComposedBody::new(&bad_os_int, &layout_2d(8, 64)).is_err());
+
+    let mut bad_fmax_int = row_center_desc(8, 64);
+    bad_fmax_int["ops"][1]["reduction_type"] = json!("fmax");
+    bad_fmax_int["ops"][1]["accumulator_dtype"] = json!("int32");
+    bad_fmax_int["ops"][1]["dtype"] = json!("int32");
+    assert!(ComposedBody::new(&bad_fmax_int, &layout_2d(8, 64)).is_err());
+
+    let mut bad_fmax_comp = row_center_desc(8, 64);
+    bad_fmax_comp["ops"][1]["reduction_type"] = json!("fmax");
+    bad_fmax_comp["ops"].as_array_mut().unwrap().insert(
+        2,
+        json!({
+            "id": "bad_fc",
+            "op": "reduction_component",
+            "args": ["s"],
+            "index": 0,
+            "dtype": "float32",
+            "semantic_dtype": "float32"
+        }),
+    );
+    assert!(ComposedBody::new(&bad_fmax_comp, &layout_2d(8, 64)).is_err());
 
     let mut bad_combine = row_center_desc(8, 64);
     bad_combine["ops"][1]["reduction_type"] = json!("welford_combine");

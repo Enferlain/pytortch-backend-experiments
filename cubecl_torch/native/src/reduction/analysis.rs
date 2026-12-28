@@ -261,6 +261,14 @@ pub(crate) fn validate_description(d: &Value) -> Result<(), Error> {
                 return Err("multi-value reduction accumulators unsupported".into());
             }
             let operands = op["args"].as_array().ok_or("operand list")?.len();
+            if op["reduction_type"].as_str() == Some("online_softmax_reduce")
+                && !matches!(operands, 1 | 2)
+            {
+                return Err(format!(
+                    "reduction type online_softmax_reduce takes 1 or 2 operand(s), got {operands}"
+                )
+                .into());
+            }
             if operands != combiner.operands() {
                 return Err(format!(
                     "reduction type {} takes {} operand(s), got {}",
@@ -313,7 +321,11 @@ pub(crate) fn validate_description(d: &Value) -> Result<(), Error> {
                 }
             };
             let domain_ok = match combiner.kind {
-                CombinerKind::WelfordReduce | CombinerKind::WelfordCombine => {
+                CombinerKind::FMax
+                | CombinerKind::WelfordReduce
+                | CombinerKind::WelfordCombine
+                | CombinerKind::OnlineSoftmaxReduce
+                | CombinerKind::OnlineSoftmaxCombine => {
                     is_float_name(source_dtype) && is_float_name(semantic_dtype)
                 }
                 CombinerKind::Any => source_dtype == Some("bool") && semantic_dtype == Some("bool"),
@@ -955,5 +967,161 @@ mod tests {
         let mut varying_size = make_indirect();
         varying_size["ops"][1]["size"] = json!({"op": "reduction"});
         assert!(validate_description(&varying_size).is_err());
+    }
+
+    #[test]
+    fn fmax_and_online_softmax_validation_and_malformed_rejection() {
+        // fmax over f32, f64, and bf16->f32.
+        for (src, acc, sem) in [
+            ("float32", "float32", "float32"),
+            ("float64", "float64", "float64"),
+            ("bfloat16", "float32", "bfloat16"),
+            ("float16", "float32", "float16"),
+        ] {
+            let mut d = sum_descriptor();
+            d["buffers"][0]["dtype"] = json!(src);
+            d["buffers"][1]["dtype"] = json!(sem);
+            let mut ops = vec![json!({
+                "op": "load", "id": "tmp0", "args": [], "buffer": 0, "dtype": src,
+                "semantic_dtype": src,
+                "index": {"op": "add", "args": [{"op": "linear"}, {"op": "mul",
+                    "args": [{"op": "reduction"}, {"op": "scalar", "slot": 0}]}]}
+            })];
+            let red_in = if src != acc {
+                ops.push(json!({
+                    "op": "cast", "id": "tmp1", "args": ["tmp0"], "dtype": acc,
+                    "semantic_dtype": src
+                }));
+                "tmp1"
+            } else {
+                "tmp0"
+            };
+            ops.push(json!({
+                "op": "reduction", "id": "tmp2", "args": [red_in], "dtype": acc,
+                "semantic_dtype": sem, "source_dtype": src,
+                "accumulator_dtype": acc, "reduction_type": "fmax"
+            }));
+            let store_in = if acc != sem {
+                ops.push(json!({
+                    "op": "cast", "id": "tmp3", "args": ["tmp2"], "dtype": sem,
+                    "semantic_dtype": sem
+                }));
+                "tmp3"
+            } else {
+                "tmp2"
+            };
+            ops.push(json!({
+                "op": "store", "args": [store_in], "buffer": 1, "dtype": sem,
+                "semantic_dtype": sem, "index": {"op": "linear"},
+                "iteration_scope": "outer"
+            }));
+            d["ops"] = Value::Array(ops);
+            validate_description(&d)
+                .unwrap_or_else(|e| panic!("expected valid fmax {src}/{acc}/{sem}: {e}"));
+        }
+
+        // fmax rejects integer/bool, non-float source/semantic dtype, and reduction_component.
+        for bad_ty in ["int32", "bool"] {
+            let mut bad_fmax = sum_descriptor();
+            bad_fmax["buffers"][0]["dtype"] = json!(bad_ty);
+            bad_fmax["buffers"][1]["dtype"] = json!(bad_ty);
+            bad_fmax["ops"] = json!([
+                {"op": "load", "id": "x", "args": [], "buffer": 0, "dtype": bad_ty, "semantic_dtype": bad_ty,
+                 "index": {"op": "add", "args": [{"op": "linear"}, {"op": "mul", "args": [{"op": "reduction"}, {"op": "scalar", "slot": 0}]}]}},
+                {"op": "reduction", "id": "r", "args": ["x"], "dtype": bad_ty, "semantic_dtype": bad_ty,
+                 "source_dtype": bad_ty, "accumulator_dtype": bad_ty, "reduction_type": "fmax"},
+                {"op": "store", "args": ["r"], "buffer": 1, "dtype": bad_ty, "semantic_dtype": bad_ty,
+                 "index": {"op": "linear"}, "iteration_scope": "outer"}
+            ]);
+            assert!(
+                validate_description(&bad_fmax).is_err(),
+                "fmax should reject {bad_ty}"
+            );
+        }
+        let mut fmax_with_comp = sum_descriptor();
+        fmax_with_comp["ops"][2]["reduction_type"] = json!("fmax");
+        fmax_with_comp["ops"].as_array_mut().unwrap().insert(
+            3,
+            json!({"op": "reduction_component", "id": "c0", "args": ["tmp2"], "index": 0,
+                   "dtype": "float32", "semantic_dtype": "float32"}),
+        );
+        assert!(validate_description(&fmax_with_comp).is_err());
+
+        // Non-float source_dtype or semantic_dtype with float32 accumulator rejected for fmax/online_softmax_reduce.
+        let mut fmax_int_src = sum_descriptor();
+        fmax_int_src["ops"][2]["reduction_type"] = json!("fmax");
+        fmax_int_src["ops"][2]["source_dtype"] = json!("int32");
+        assert!(validate_description(&fmax_int_src).is_err());
+
+        // 1-operand and 2-operand online_softmax_reduce validate for f32 and f64.
+        let make_os = |acc: &str, arity: usize, comp_idx: u64| {
+            let mut d = sum_descriptor();
+            d["buffers"] = json!([
+                {"access": "read", "dtype": acc, "offset": {"op": "constant", "value": 0},
+                 "size": [{"op": "scalar", "slot": 1}, {"op": "scalar", "slot": 0}],
+                 "stride": [{"op": "scalar", "slot": 0}, {"op": "constant", "value": 1}]},
+                {"access": "read", "dtype": acc, "offset": {"op": "constant", "value": 0},
+                 "size": [{"op": "scalar", "slot": 1}, {"op": "scalar", "slot": 0}],
+                 "stride": [{"op": "scalar", "slot": 0}, {"op": "constant", "value": 1}]},
+                {"access": "write", "dtype": acc, "offset": {"op": "constant", "value": 0},
+                 "size": [{"op": "scalar", "slot": 0}], "stride": [{"op": "constant", "value": 1}]},
+                {"access": "write", "dtype": acc, "offset": {"op": "constant", "value": 0},
+                 "size": [{"op": "scalar", "slot": 0}], "stride": [{"op": "constant", "value": 1}]}
+            ]);
+            let idx = json!({"op": "add", "args": [{"op": "linear"}, {"op": "mul",
+                "args": [{"op": "reduction"}, {"op": "scalar", "slot": 0}]}]});
+            let red_args: Vec<Value> = match arity {
+                0 => vec![],
+                1 => vec![json!("m")],
+                2 => vec![json!("m"), json!("s")],
+                _ => vec![json!("m"), json!("s"), json!("m")],
+            };
+            d["ops"] = json!([
+                {"op": "load", "id": "m", "args": [], "buffer": 0, "dtype": acc, "semantic_dtype": acc, "index": idx.clone()},
+                {"op": "load", "id": "s", "args": [], "buffer": 1, "dtype": acc, "semantic_dtype": acc, "index": idx},
+                {"op": "reduction", "id": "os", "args": red_args, "dtype": acc, "semantic_dtype": acc,
+                 "source_dtype": acc, "accumulator_dtype": acc, "reduction_type": "online_softmax_reduce"},
+                {"op": "reduction_component", "id": "om", "args": ["os"], "index": 0, "dtype": acc, "semantic_dtype": acc},
+                {"op": "reduction_component", "id": "os_sum", "args": ["os"], "index": comp_idx, "dtype": acc, "semantic_dtype": acc},
+                {"op": "store", "args": ["om"], "buffer": 2, "dtype": acc, "semantic_dtype": acc,
+                 "index": {"op": "linear"}, "iteration_scope": "outer"},
+                {"op": "store", "args": ["os_sum"], "buffer": 3, "dtype": acc, "semantic_dtype": acc,
+                 "index": {"op": "linear"}, "iteration_scope": "outer"}
+            ]);
+            d
+        };
+        for acc in ["float32", "float64"] {
+            for arity in [1usize, 2] {
+                validate_description(&make_os(acc, arity, 1)).unwrap_or_else(|e| {
+                    panic!("expected valid online_softmax {acc} arity={arity}: {e}")
+                });
+            }
+        }
+        // Reject 0 or 3 operands.
+        for bad_arity in [0usize, 3] {
+            let err = validate_description(&make_os("float32", bad_arity, 1))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("takes 1 or 2 operand(s)"),
+                "unexpected arity error: {err}"
+            );
+        }
+        // Reject component index 2, mismatched component dtype/semantic_dtype, and non-float accumulator.
+        let err = validate_description(&make_os("float32", 1, 2))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("has no component 2"),
+            "unexpected component error: {err}"
+        );
+        let mut bad_comp_dtype = make_os("float32", 1, 1);
+        bad_comp_dtype["ops"][4]["dtype"] = json!("float64");
+        bad_comp_dtype["ops"][4]["semantic_dtype"] = json!("float64");
+        assert!(validate_description(&bad_comp_dtype).is_err());
+        let mut bad_comp_sem = make_os("float32", 1, 1);
+        bad_comp_sem["ops"][4]["semantic_dtype"] = json!("bfloat16");
+        assert!(validate_description(&bad_comp_sem).is_err());
+        assert!(validate_description(&make_os("int32", 1, 1)).is_err());
     }
 }

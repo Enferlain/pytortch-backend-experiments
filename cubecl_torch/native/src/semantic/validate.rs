@@ -689,6 +689,7 @@ const VALUE_OPS: &[(&str, usize, &[&str], Option<&str>)] = &[
     ("div_rn", 2, FLOAT, None),
     ("maximum", 2, ANY, None),
     ("minimum", 2, ANY, None),
+    ("fmaximum", 2, FLOAT, None),
     ("bitwise_and", 2, INTEGER, None),
     ("bitwise_or", 2, INTEGER, None),
     ("bitwise_xor", 2, INTEGER, None),

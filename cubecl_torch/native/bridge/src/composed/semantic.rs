@@ -518,7 +518,11 @@ impl ComposedSemantic {
             let mut res_offset = 0usize;
             let mut idx_offset = 0usize;
             for red in barrier {
-                let item_spec = parse_reduce_item(&red.reduction_type, &red.accumulator_dtype)?;
+                let item_spec = parse_reduce_item(
+                    &red.reduction_type,
+                    &red.accumulator_dtype,
+                    red.operand_ids.len(),
+                )?;
                 let mut operand_elems = Vec::with_capacity(red.operand_ids.len());
                 for op_id in &red.operand_ids {
                     let operand_op = &ops[*index_by_id

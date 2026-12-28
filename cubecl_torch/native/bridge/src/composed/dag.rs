@@ -250,20 +250,27 @@ impl SemanticStageDag {
                     let acc = parent["accumulator_dtype"]
                         .as_str()
                         .ok_or("accumulator_dtype missing")?;
-                    let _ = parse_reduce_item(rt, acc)?;
+                    let operand_count = parent["args"].as_array().map_or(0, Vec::len);
+                    let _ = parse_reduce_item(rt, acc, operand_count)?;
                     let comp_idx = op["index"]
                         .as_u64()
                         .ok_or("reduction_component index missing")?
                         as usize;
                     let exposed = match rt {
                         "welford_reduce" | "welford_combine" => 3,
-                        "argmax_with_value" | "argmin_with_value" => 2,
+                        "online_softmax_reduce" | "argmax_with_value" | "argmin_with_value" => 2,
                         _ => 0,
                     };
                     if comp_idx >= exposed {
                         return Err(
                             format!("reduction type {rt} has no component {comp_idx}").into()
                         );
+                    }
+                    if rt == "online_softmax_reduce"
+                        && (op["dtype"].as_str() != Some(acc)
+                            || op["semantic_dtype"].as_str() != Some(acc))
+                    {
+                        return Err("reduction component dtype".into());
                     }
                     (Domain::Outer, max_arg_depth)
                 }
@@ -700,7 +707,11 @@ impl SemanticStageDag {
                     )
                     .into());
                 }
-                let item = parse_reduce_item(&red.reduction_type, &red.accumulator_dtype)?;
+                let item = parse_reduce_item(
+                    &red.reduction_type,
+                    &red.accumulator_dtype,
+                    red.operand_ids.len(),
+                )?;
                 if red.operand_ids.len() != item.input_arity {
                     return Err(format!(
                         "reduction type {} takes {} operand(s), got {}",
@@ -730,23 +741,35 @@ impl SemanticStageDag {
 pub(super) fn parse_reduce_item(
     reduction_type: &str,
     accumulator_dtype: &str,
+    operand_count: usize,
 ) -> Result<ReduceItemSpec, Error> {
-    match (reduction_type, accumulator_dtype) {
-        ("any" | "sum" | "max", "bool") => Ok(ReduceItemSpec::scalar(ReduceOperation::Any)),
-        ("prod" | "min", "bool") => Ok(ReduceItemSpec::scalar(ReduceOperation::All)),
-        ("xor_sum", "bool") => Ok(ReduceItemSpec::scalar(ReduceOperation::BitXor)),
-        ("sum", acc) if acc != "bool" => Ok(ReduceItemSpec::scalar(ReduceOperation::Sum)),
-        ("max", acc) if acc != "bool" => Ok(ReduceItemSpec::scalar(ReduceOperation::Max)),
-        ("min", acc) if acc != "bool" => Ok(ReduceItemSpec::scalar(ReduceOperation::Min)),
-        ("prod", acc) if acc != "bool" => Ok(ReduceItemSpec::scalar(ReduceOperation::Prod)),
-        ("mean", "float32" | "float64") => Ok(ReduceItemSpec::scalar(ReduceOperation::Mean)),
-        ("xor_sum", "int8" | "int16" | "int32" | "int64" | "uint8") => {
+    match (reduction_type, accumulator_dtype, operand_count) {
+        ("any" | "sum" | "max", "bool", _) => Ok(ReduceItemSpec::scalar(ReduceOperation::Any)),
+        ("prod" | "min", "bool", _) => Ok(ReduceItemSpec::scalar(ReduceOperation::All)),
+        ("xor_sum", "bool", _) => Ok(ReduceItemSpec::scalar(ReduceOperation::BitXor)),
+        ("sum", acc, _) if acc != "bool" => Ok(ReduceItemSpec::scalar(ReduceOperation::Sum)),
+        ("max", acc, _) if acc != "bool" => Ok(ReduceItemSpec::scalar(ReduceOperation::Max)),
+        ("min", acc, _) if acc != "bool" => Ok(ReduceItemSpec::scalar(ReduceOperation::Min)),
+        ("fmax", "float32" | "float64", _) => Ok(ReduceItemSpec::scalar(ReduceOperation::FMax)),
+        ("prod", acc, _) if acc != "bool" => Ok(ReduceItemSpec::scalar(ReduceOperation::Prod)),
+        ("mean", "float32" | "float64", _) => Ok(ReduceItemSpec::scalar(ReduceOperation::Mean)),
+        ("xor_sum", "int8" | "int16" | "int32" | "int64" | "uint8", _) => {
             Ok(ReduceItemSpec::scalar(ReduceOperation::BitXor))
         }
-        ("welford_reduce", "float32" | "float64") => Ok(ReduceItemSpec::welford_reduce()),
-        ("welford_combine", "float32" | "float64") => Ok(ReduceItemSpec::welford_combine()),
-        ("argmax" | "argmax_value" | "argmax_with_value", _) => Ok(ReduceItemSpec::arg_max()),
-        ("argmin" | "argmin_value" | "argmin_with_value", _) => Ok(ReduceItemSpec::arg_min()),
+        ("welford_reduce", "float32" | "float64", _) => Ok(ReduceItemSpec::welford_reduce()),
+        ("welford_combine", "float32" | "float64", _) => Ok(ReduceItemSpec::welford_combine()),
+        ("online_softmax_reduce", "float32" | "float64", 1) => {
+            Ok(ReduceItemSpec::online_softmax_reduce())
+        }
+        ("online_softmax_reduce", "float32" | "float64", 2) => {
+            Ok(ReduceItemSpec::online_softmax_combine())
+        }
+        ("online_softmax_reduce", "float32" | "float64", n) => Err(format!(
+            "reduction type online_softmax_reduce takes 1 or 2 operand(s), got {n}"
+        )
+        .into()),
+        ("argmax" | "argmax_value" | "argmax_with_value", _, _) => Ok(ReduceItemSpec::arg_max()),
+        ("argmin" | "argmin_value" | "argmin_with_value", _, _) => Ok(ReduceItemSpec::arg_min()),
         _ => Err(format!(
             "composed reduce: unsupported reduction {reduction_type}/{accumulator_dtype}"
         )

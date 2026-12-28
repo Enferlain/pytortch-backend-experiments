@@ -541,3 +541,206 @@ fn indirect_reductions_and_masked_indirect_compile_to_cuda_and_reject_vector_wid
         assert!(crate::plan::build(&plan_desc).is_err());
     }
 }
+
+#[test]
+fn fmax_and_online_softmax_build_and_compile_to_cuda() {
+    use cubecl_cpp::{
+        shared::{CompilationOptions, CppCompiler},
+        target::Cuda,
+    };
+    use cubecl_runtime::compiler::Compiler;
+
+    let mut compiler = CppCompiler::<Cuda>::default();
+    let opts = CompilationOptions::default();
+
+    let idx = json!({"op": "add", "args": [
+        {"op": "mul", "args": [{"op": "linear"}, {"op": "scalar", "slot": 1}]},
+        {"op": "reduction"}
+    ]});
+
+    // 1. fmax across f32 and f64 on all non-sum-only strategies.
+    for ty in ["float32", "float64"] {
+        let fmax_desc = json!({
+            "schema": 3, "index_dtype": "int64",
+            "entrypoint": format!("cubecl5_fmax_{ty}_test"),
+            "buffers": [
+                {"access": "read", "dtype": ty, "offset": {"op": "constant", "value": 0},
+                 "size": [{"op": "scalar", "slot": 0}, {"op": "scalar", "slot": 1}],
+                 "stride": [{"op": "scalar", "slot": 1}, {"op": "constant", "value": 1}]},
+                {"access": "write", "dtype": ty, "offset": {"op": "constant", "value": 0},
+                 "size": [{"op": "scalar", "slot": 0}], "stride": [{"op": "constant", "value": 1}]}
+            ],
+            "numel": {"op": "scalar", "slot": 0},
+            "outer": {"op": "scalar", "slot": 0},
+            "reduction_extent": {"op": "scalar", "slot": 1},
+            "scalars": [
+                {"dtype": "int64", "id": 0, "positive": true},
+                {"dtype": "int64", "id": 1, "positive": true}
+            ],
+            "ops": [
+                {"op": "load", "id": "x", "args": [], "buffer": 0, "dtype": ty, "semantic_dtype": ty, "index": idx.clone()},
+                {"op": "reduction", "id": "r", "args": ["x"], "dtype": ty, "semantic_dtype": ty,
+                 "source_dtype": ty, "accumulator_dtype": ty, "reduction_type": "fmax"},
+                {"op": "store", "args": ["r"], "buffer": 1, "dtype": ty, "semantic_dtype": ty,
+                 "index": {"op": "linear"}, "iteration_scope": "outer"}
+            ]
+        });
+        for (wg, strat) in [
+            ([256, 1, 1], "shared_tree"),
+            ([256, 1, 1], "plane_shared"),
+            ([32, 4, 1], "independent_planes"),
+            ([32, 4, 1], "coalesced_columns"),
+        ] {
+            let def = build_physical(&fmax_desc, wg, strat, 1, 1, "halving")
+                .unwrap_or_else(|e| panic!("build fmax {ty} {strat}: {e}"));
+            let compiled = compiler
+                .compile(def, &opts)
+                .unwrap_or_else(|e| panic!("compile fmax {ty} {strat}: {e}"));
+            assert!(
+                !compiled.source.contains("max.NaN")
+                    && (compiled.source.contains("max(") || compiled.source.contains("fmax")),
+                "fmax {ty} {strat} must emit non-NaN-propagating max, not max.NaN"
+            );
+        }
+        // Also verify vector_width > 1, private_accumulators > 1, and plan::build.
+        let vw = if ty == "float64" { 2 } else { 4 };
+        for (strat, wg, width, accs, pwidth) in [
+            ("plane_shared", [256, 1, 1], vw, 1, 32),
+            ("plane_shared_load_batch", [256, 1, 1], 1, 4, 32),
+            ("shared_tree_multi_accumulator", [256, 1, 1], 1, 4, 0),
+        ] {
+            let mut plan_desc = fmax_desc.clone();
+            plan_desc["semantic_schema"] = json!(3);
+            plan_desc["physical_plan"] = json!({
+                "version": 2, "strategy": strat, "workgroup": wg,
+                "vector_width": width, "elements_per_unit": 1,
+                "outputs_per_workgroup": 1, "plane_width": pwidth,
+                "private_accumulators": accs
+            });
+            let def = crate::plan::build(&plan_desc)
+                .unwrap_or_else(|e| panic!("plan::build fmax {ty} {strat}: {e}"));
+            let _ = compiler.compile(def, &opts).unwrap();
+        }
+        // Float-sum-only strategies reject fmax.
+        assert!(
+            build_physical(
+                &fmax_desc,
+                [256, 1, 1],
+                "shared_tree_compensated",
+                1,
+                1,
+                "halving"
+            )
+            .is_err()
+        );
+        assert!(
+            build_physical(
+                &fmax_desc,
+                [512, 1, 1],
+                "plane_shared_reference512",
+                1,
+                4,
+                "adjacent"
+            )
+            .is_err()
+        );
+    }
+
+    // 2. 1-operand and 2-operand online_softmax_reduce across f32 and f64 on all strategies.
+    for ty in ["float32", "float64"] {
+        for arity in [1usize, 2] {
+            let red_args = if arity == 1 {
+                json!(["m"])
+            } else {
+                json!(["m", "s"])
+            };
+            let os_desc = json!({
+                "schema": 3, "index_dtype": "int64",
+                "entrypoint": format!("cubecl5_online_softmax_{arity}_{ty}_test"),
+                "buffers": [
+                    {"access": "read", "dtype": ty, "offset": {"op": "constant", "value": 0},
+                     "size": [{"op": "scalar", "slot": 0}, {"op": "scalar", "slot": 1}],
+                     "stride": [{"op": "scalar", "slot": 1}, {"op": "constant", "value": 1}]},
+                    {"access": "read", "dtype": ty, "offset": {"op": "constant", "value": 0},
+                     "size": [{"op": "scalar", "slot": 0}, {"op": "scalar", "slot": 1}],
+                     "stride": [{"op": "scalar", "slot": 1}, {"op": "constant", "value": 1}]},
+                    {"access": "write", "dtype": ty, "offset": {"op": "constant", "value": 0},
+                     "size": [{"op": "scalar", "slot": 0}], "stride": [{"op": "constant", "value": 1}]},
+                    {"access": "write", "dtype": ty, "offset": {"op": "constant", "value": 0},
+                     "size": [{"op": "scalar", "slot": 0}], "stride": [{"op": "constant", "value": 1}]}
+                ],
+                "numel": {"op": "scalar", "slot": 0},
+                "outer": {"op": "scalar", "slot": 0},
+                "reduction_extent": {"op": "scalar", "slot": 1},
+                "scalars": [
+                    {"dtype": "int64", "id": 0, "positive": true},
+                    {"dtype": "int64", "id": 1, "positive": true}
+                ],
+                "ops": [
+                    {"op": "load", "id": "m", "args": [], "buffer": 0, "dtype": ty, "semantic_dtype": ty, "index": idx.clone()},
+                    {"op": "load", "id": "s", "args": [], "buffer": 1, "dtype": ty, "semantic_dtype": ty, "index": idx.clone()},
+                    {"op": "reduction", "id": "os", "args": red_args, "dtype": ty, "semantic_dtype": ty,
+                     "source_dtype": ty, "accumulator_dtype": ty, "reduction_type": "online_softmax_reduce"},
+                    {"op": "reduction_component", "id": "om", "args": ["os"], "index": 0, "dtype": ty, "semantic_dtype": ty},
+                    {"op": "reduction_component", "id": "osum", "args": ["os"], "index": 1, "dtype": ty, "semantic_dtype": ty},
+                    {"op": "store", "args": ["om"], "buffer": 2, "dtype": ty, "semantic_dtype": ty,
+                     "index": {"op": "linear"}, "iteration_scope": "outer"},
+                    {"op": "store", "args": ["osum"], "buffer": 3, "dtype": ty, "semantic_dtype": ty,
+                     "index": {"op": "linear"}, "iteration_scope": "outer"}
+                ]
+            });
+            for (wg, strat) in [
+                ([256, 1, 1], "shared_tree"),
+                ([256, 1, 1], "plane_shared"),
+                ([32, 4, 1], "independent_planes"),
+                ([32, 4, 1], "coalesced_columns"),
+            ] {
+                let def = build_physical(&os_desc, wg, strat, 1, 1, "halving")
+                    .unwrap_or_else(|e| panic!("build os{arity} {ty} {strat}: {e}"));
+                let _ = compiler
+                    .compile(def, &opts)
+                    .unwrap_or_else(|e| panic!("compile os{arity} {ty} {strat}: {e}"));
+            }
+            let vw = if ty == "float64" { 2 } else { 4 };
+            for (strat, wg, width, accs, pwidth) in [
+                ("plane_shared", [256, 1, 1], vw, 1, 32),
+                ("plane_shared_load_batch", [256, 1, 1], 1, 4, 32),
+                ("shared_tree_multi_accumulator", [256, 1, 1], 1, 4, 0),
+            ] {
+                let mut plan_desc = os_desc.clone();
+                plan_desc["semantic_schema"] = json!(3);
+                plan_desc["physical_plan"] = json!({
+                    "version": 2, "strategy": strat, "workgroup": wg,
+                    "vector_width": width, "elements_per_unit": 1,
+                    "outputs_per_workgroup": 1, "plane_width": pwidth,
+                    "private_accumulators": accs
+                });
+                let def = crate::plan::build(&plan_desc)
+                    .unwrap_or_else(|e| panic!("plan::build os{arity} {ty} {strat}: {e}"));
+                let _ = compiler.compile(def, &opts).unwrap();
+            }
+            assert!(
+                build_physical(
+                    &os_desc,
+                    [256, 1, 1],
+                    "shared_tree_compensated",
+                    1,
+                    1,
+                    "halving"
+                )
+                .is_err()
+            );
+            assert!(
+                build_physical(
+                    &os_desc,
+                    [512, 1, 1],
+                    "plane_shared_reference512",
+                    1,
+                    4,
+                    "adjacent"
+                )
+                .is_err()
+            );
+        }
+    }
+}

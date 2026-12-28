@@ -8,11 +8,11 @@ use cubecl_core::ir::{
         bitwise::{BitwiseAndOp, BitwiseOrOp, BitwiseXorOp},
         cmp::{
             BoolEqualOp, BoolNotEqualOp, FEqualOp, FGreaterThanOp, FLessThanOp, FLessThanOrEqualOp,
-            FMaxNanOp, FMinNanOp, IEqualOp, INotEqualOp, SGreaterThanOp, SLessThanOp, SMaxOp,
-            SMinOp, UGreaterThanOp, ULessThanOp, UMaxOp, UMinOp,
+            FMaxNanOp, FMaxOp, FMinNanOp, IEqualOp, INotEqualOp, SGreaterThanOp, SLessThanOp,
+            SMaxOp, SMinOp, UGreaterThanOp, ULessThanOp, UMaxOp, UMinOp,
         },
         general::{BoolNotOp, CastOp, SelectOp},
-        math::{FAbsOp, FAddOp, FDivOp, FMulOp, FSubOp, IAddOp, IMulOp, IsNanOp},
+        math::{ExpOp, FAbsOp, FAddOp, FDivOp, FMulOp, FSubOp, IAddOp, IMulOp, IsNanOp},
         memory::StoreOp,
     },
     pliron::{
@@ -209,6 +209,8 @@ pub(crate) enum CombinerKind {
     /// NaN-propagating, -0 < +0 for floats; signed/unsigned/bool max otherwise.
     Max,
     Min,
+    /// Non-NaN-propagating float max (`FMaxOp`) with exact `NaN` identity.
+    FMax,
     /// Logical OR over `bool`.
     Any,
     /// Bitwise XOR over integers and `bool`.
@@ -218,6 +220,10 @@ pub(crate) enum CombinerKind {
     /// Welford of (mean, m2, weight) partials: split second stages, and
     /// masked first stages over (x, 0, 1).
     WelfordCombine,
+    /// Coupled online softmax `(max, sum)` over one value per element.
+    OnlineSoftmaxReduce,
+    /// Coupled online softmax `(max, sum)` over `(partial_max, partial_sum)` partials.
+    OnlineSoftmaxCombine,
     /// Value+index extrema: heterogeneous `(val_acc, i64)` accumulator.
     /// `ArgMax`/`ArgMin` return index (component 1); `*Value` return value
     /// (component 0); `*WithValue` expose component 0 (value) and 1 (index).
@@ -257,10 +263,28 @@ impl Combiner {
             "prod" => CombinerKind::Prod,
             "max" => CombinerKind::Max,
             "min" => CombinerKind::Min,
+            "fmax" => CombinerKind::FMax,
             "any" => CombinerKind::Any,
             "xor_sum" => CombinerKind::XorSum,
             "welford_reduce" => CombinerKind::WelfordReduce,
             "welford_combine" => CombinerKind::WelfordCombine,
+            "online_softmax_reduce" => match op.get("args").and_then(Value::as_array).map(Vec::len)
+            {
+                Some(1) => CombinerKind::OnlineSoftmaxReduce,
+                Some(2) => CombinerKind::OnlineSoftmaxCombine,
+                Some(n) => {
+                    return Err(format!(
+                        "reduction type online_softmax_reduce takes 1 or 2 operand(s), got {n}"
+                    )
+                    .into());
+                }
+                None => {
+                    return Err(
+                        "reduction type online_softmax_reduce takes 1 or 2 operand(s), got missing args"
+                            .into(),
+                    );
+                }
+            },
             "argmax" => CombinerKind::ArgMax,
             "argmin" => CombinerKind::ArgMin,
             "argmax_value" => CombinerKind::ArgMaxValue,
@@ -282,7 +306,11 @@ impl Combiner {
             | CombinerKind::ArgMinWithValue => true,
             CombinerKind::Any => acc == AccType::Bool,
             CombinerKind::XorSum => !acc.is_float(),
-            CombinerKind::WelfordReduce | CombinerKind::WelfordCombine => acc.is_float(),
+            CombinerKind::FMax
+            | CombinerKind::WelfordReduce
+            | CombinerKind::WelfordCombine
+            | CombinerKind::OnlineSoftmaxReduce
+            | CombinerKind::OnlineSoftmaxCombine => acc.is_float(),
         };
         if !supported {
             return err();
@@ -322,9 +350,12 @@ impl Combiner {
             | CombinerKind::Prod
             | CombinerKind::Max
             | CombinerKind::Min
+            | CombinerKind::FMax
             | CombinerKind::Any
             | CombinerKind::XorSum => 1,
-            CombinerKind::ArgMax
+            CombinerKind::OnlineSoftmaxReduce
+            | CombinerKind::OnlineSoftmaxCombine
+            | CombinerKind::ArgMax
             | CombinerKind::ArgMin
             | CombinerKind::ArgMaxValue
             | CombinerKind::ArgMinValue
@@ -337,6 +368,9 @@ impl Combiner {
     /// Accumulator component types in component order.
     pub(crate) fn component_types(self) -> Vec<AccType> {
         match self.kind {
+            CombinerKind::OnlineSoftmaxReduce | CombinerKind::OnlineSoftmaxCombine => {
+                vec![self.acc; 2]
+            }
             CombinerKind::ArgMax
             | CombinerKind::ArgMin
             | CombinerKind::ArgMaxValue
@@ -363,6 +397,9 @@ impl Combiner {
             CombinerKind::WelfordReduce | CombinerKind::WelfordCombine if index < 3 => {
                 Some(self.acc)
             }
+            CombinerKind::OnlineSoftmaxReduce | CombinerKind::OnlineSoftmaxCombine if index < 2 => {
+                Some(self.acc)
+            }
             CombinerKind::ArgMaxWithValue | CombinerKind::ArgMinWithValue => match index {
                 0 => Some(self.acc),
                 1 => Some(AccType::I64),
@@ -376,6 +413,7 @@ impl Combiner {
     pub(crate) fn operands(self) -> usize {
         match self.kind {
             CombinerKind::WelfordCombine => 3,
+            CombinerKind::OnlineSoftmaxCombine => 2,
             _ => 1,
         }
     }
@@ -386,10 +424,14 @@ impl Combiner {
             CombinerKind::Prod => "prod",
             CombinerKind::Max => "max",
             CombinerKind::Min => "min",
+            CombinerKind::FMax => "fmax",
             CombinerKind::Any => "any",
             CombinerKind::XorSum => "xor_sum",
             CombinerKind::WelfordReduce => "welford_reduce",
             CombinerKind::WelfordCombine => "welford_combine",
+            CombinerKind::OnlineSoftmaxReduce | CombinerKind::OnlineSoftmaxCombine => {
+                "online_softmax_reduce"
+            }
             CombinerKind::ArgMax => "argmax",
             CombinerKind::ArgMin => "argmin",
             CombinerKind::ArgMaxValue => "argmax_value",
@@ -422,10 +464,15 @@ impl Combiner {
             CombinerKind::Prod => Ok(vec![constant(s, &self.acc.one_json(), ty)?]),
             CombinerKind::Max => Ok(vec![constant(s, &self.acc.min_value_json(), ty)?]),
             CombinerKind::Min => Ok(vec![constant(s, &self.acc.max_value_json(), ty)?]),
+            CombinerKind::FMax => Ok(vec![constant(s, &json!("nan"), ty)?]),
             CombinerKind::WelfordReduce | CombinerKind::WelfordCombine => {
                 let zero = constant(s, &json!(0.0), ty)?;
                 Ok(vec![zero; 3])
             }
+            CombinerKind::OnlineSoftmaxReduce | CombinerKind::OnlineSoftmaxCombine => Ok(vec![
+                constant(s, &json!("-inf"), ty)?,
+                constant(s, &json!(0.0), ty)?,
+            ]),
             CombinerKind::ArgMax | CombinerKind::ArgMaxValue | CombinerKind::ArgMaxWithValue => {
                 // Full (val_identity, i64::MAX) initialization per F02.
                 Ok(vec![
@@ -478,6 +525,7 @@ impl Combiner {
             | CombinerKind::Prod
             | CombinerKind::Max
             | CombinerKind::Min
+            | CombinerKind::FMax
             | CombinerKind::Any
             | CombinerKind::XorSum => vec![values[0]],
             CombinerKind::WelfordReduce => vec![
@@ -486,6 +534,10 @@ impl Combiner {
                 constant(s, &json!(1.0), ty)?,
             ],
             CombinerKind::WelfordCombine => values.to_vec(),
+            CombinerKind::OnlineSoftmaxReduce => online_softmax_single(s, self.acc, values[0])?,
+            CombinerKind::OnlineSoftmaxCombine => {
+                online_softmax_from_partial(s, self.acc, values[0], values[1])?
+            }
             CombinerKind::ArgMax
             | CombinerKind::ArgMin
             | CombinerKind::ArgMaxValue
@@ -580,6 +632,9 @@ impl Combiner {
             (CombinerKind::Min, AccType::U8) => {
                 vec![s.register_with_result(&UMinOp::new(s.ctx_mut(), lhs[0], rhs[0]))]
             }
+            (CombinerKind::FMax, acc) if acc.is_float() => {
+                vec![s.register_with_result(&FMaxOp::new(s.ctx_mut(), lhs[0], rhs[0]))]
+            }
             (CombinerKind::XorSum, AccType::Bool) => {
                 vec![s.register_with_result(&BoolNotEqualOp::new(s.ctx_mut(), lhs[0], rhs[0]))]
             }
@@ -588,6 +643,9 @@ impl Combiner {
             }
             (CombinerKind::WelfordReduce | CombinerKind::WelfordCombine, acc) => {
                 welford_combine(s, acc, lhs, rhs)
+            }
+            (CombinerKind::OnlineSoftmaxReduce | CombinerKind::OnlineSoftmaxCombine, acc) => {
+                online_softmax_combine(s, acc, lhs, rhs)
             }
             (
                 CombinerKind::ArgMax
@@ -618,6 +676,12 @@ impl Combiner {
             (CombinerKind::Sum, acc) if acc.is_float() => Ok(vec![s.register_with_result(
                 &cubecl_core::ir::dialect::plane::FSumOp::new(s.ctx_mut(), value[0]),
             )]),
+            (CombinerKind::FMax, acc) if acc.is_float() => Ok(vec![s.register_with_result(
+                &cubecl_core::ir::dialect::plane::FMaxOp::new(s.ctx_mut(), value[0]),
+            )]),
+            (CombinerKind::OnlineSoftmaxReduce | CombinerKind::OnlineSoftmaxCombine, acc) => {
+                online_softmax_plane(s, acc, value)
+            }
             (CombinerKind::Any | CombinerKind::Sum | CombinerKind::Max, AccType::Bool) => {
                 Ok(vec![s.register_with_result(
                     &cubecl_core::ir::dialect::plane::AnyOp::new(s.ctx_mut(), value[0]),
@@ -841,6 +905,103 @@ fn welford_combine(s: &Scope, acc: AccType, a: &[IrValue], b: &[IrValue]) -> Vec
     vec![mean, m2, weight]
 }
 
+/// Lifts one scalar element `x` into a normalized `OnlineSoftmaxPair(x, s)`
+/// satisfying the carrier invariant: `s = select(x == -inf, 1.0, 1.0 + (x - x))`.
+/// Matches `cubecl_tile::algebra::OnlineSoftmaxPair::single`.
+fn online_softmax_single(s: &Scope, acc: AccType, x: IrValue) -> Result<Vec<IrValue>, Error> {
+    let ty = acc.name();
+    let neg_inf = constant(s, &json!("-inf"), ty)?;
+    let one = constant(s, &json!(1.0), ty)?;
+    let is_neg_inf = s.register_with_result(&FEqualOp::new(s.ctx_mut(), x, neg_inf));
+    let diff = s.register_with_result(&FSubOp::new(s.ctx_mut(), x, x));
+    let poisoned = s.register_with_result(&FAddOp::new(s.ctx_mut(), one, diff));
+    let sum = s.register_with_result(&SelectOp::new(s.ctx_mut(), is_neg_inf, one, poisoned));
+    Ok(vec![x, sum])
+}
+
+/// Normalizes an incoming `(m, sum)` partial so non-empty `+inf`/`NaN` partials
+/// immediately satisfy `sum == NaN` while preserving empty `(-inf, 0.0)`,
+/// all-`-inf` `(-inf, count)`, and finite partials bit-for-bit.
+/// Matches `cubecl_tile::algebra::OnlineSoftmaxPair::from_partial`.
+fn online_softmax_from_partial(
+    s: &Scope,
+    acc: AccType,
+    m: IrValue,
+    sum_in: IrValue,
+) -> Result<Vec<IrValue>, Error> {
+    let ty = acc.name();
+    let neg_inf = constant(s, &json!("-inf"), ty)?;
+    let is_neg_inf = s.register_with_result(&FEqualOp::new(s.ctx_mut(), m, neg_inf));
+    let diff = s.register_with_result(&FSubOp::new(s.ctx_mut(), m, m));
+    let poisoned = s.register_with_result(&FAddOp::new(s.ctx_mut(), sum_in, diff));
+    let sum = s.register_with_result(&SelectOp::new(s.ctx_mut(), is_neg_inf, sum_in, poisoned));
+    Ok(vec![m, sum])
+}
+
+/// Pairwise coupled online-softmax combine with exact two-sided `(-inf, 0.0)`
+/// empty-identity guard and all-`-inf` rescaling guard.
+/// Matches `cubecl_tile::algebra::OnlineSoftmaxPair::combine`.
+fn online_softmax_combine(s: &Scope, acc: AccType, a: &[IrValue], b: &[IrValue]) -> Vec<IrValue> {
+    let ty = acc.name();
+    let neg_inf = constant(s, &json!("-inf"), ty).unwrap();
+    let zero = constant(s, &json!(0.0), ty).unwrap();
+    let one = constant(s, &json!(1.0), ty).unwrap();
+    let (m_a, s_a) = (a[0], a[1]);
+    let (m_b, s_b) = (b[0], b[1]);
+    let a_ninf = s.register_with_result(&FEqualOp::new(s.ctx_mut(), m_a, neg_inf));
+    let a_zero = s.register_with_result(&FEqualOp::new(s.ctx_mut(), s_a, zero));
+    let lhs_empty = s.register_with_result(&BitwiseAndOp::new(s.ctx_mut(), a_ninf, a_zero));
+    let b_ninf = s.register_with_result(&FEqualOp::new(s.ctx_mut(), m_b, neg_inf));
+    let b_zero = s.register_with_result(&FEqualOp::new(s.ctx_mut(), s_b, zero));
+    let rhs_empty = s.register_with_result(&BitwiseAndOp::new(s.ctx_mut(), b_ninf, b_zero));
+    let out_max = s.register_with_result(&FMaxNanOp::new(s.ctx_mut(), m_a, m_b));
+    let all_neg_inf = s.register_with_result(&FEqualOp::new(s.ctx_mut(), out_max, neg_inf));
+    let lhs_diff = s.register_with_result(&FSubOp::new(s.ctx_mut(), m_a, out_max));
+    let rhs_diff = s.register_with_result(&FSubOp::new(s.ctx_mut(), m_b, out_max));
+    let lhs_exp = s.register_with_result(&ExpOp::new(s.ctx_mut(), lhs_diff));
+    let rhs_exp = s.register_with_result(&ExpOp::new(s.ctx_mut(), rhs_diff));
+    let lhs_scale = s.register_with_result(&SelectOp::new(s.ctx_mut(), all_neg_inf, one, lhs_exp));
+    let rhs_scale = s.register_with_result(&SelectOp::new(s.ctx_mut(), all_neg_inf, one, rhs_exp));
+    let lhs_term = s.register_with_result(&FMulOp::new(s.ctx_mut(), s_a, lhs_scale));
+    let rhs_term = s.register_with_result(&FMulOp::new(s.ctx_mut(), s_b, rhs_scale));
+    let comb_sum = s.register_with_result(&FAddOp::new(s.ctx_mut(), lhs_term, rhs_term));
+    let out_m = s.register_with_result(&SelectOp::new(s.ctx_mut(), rhs_empty, m_a, out_max));
+    let out_s = s.register_with_result(&SelectOp::new(s.ctx_mut(), rhs_empty, s_a, comb_sum));
+    let out_m = s.register_with_result(&SelectOp::new(s.ctx_mut(), lhs_empty, m_b, out_m));
+    let out_s = s.register_with_result(&SelectOp::new(s.ctx_mut(), lhs_empty, s_b, out_s));
+    let both_empty = s.register_with_result(&BitwiseAndOp::new(s.ctx_mut(), lhs_empty, rhs_empty));
+    let out_m = s.register_with_result(&SelectOp::new(s.ctx_mut(), both_empty, neg_inf, out_m));
+    let out_s = s.register_with_result(&SelectOp::new(s.ctx_mut(), both_empty, zero, out_s));
+    vec![out_m, out_s]
+}
+
+/// Two-phase single-`exp` plane merge for coupled online softmax plus leader
+/// broadcast: phase 1 finds `m_all = max_nan(m)` across the plane; phase 2
+/// rescales each lane once via `exp(select(m_all == -inf, 0.0, m - m_all))`
+/// and sums via `plane::FSumOp`, then broadcasts `(m_all, s_all)` from lane 0.
+/// Matches `cubecl_tile::algebra::OnlineSoftmaxPair::across(UnitShare::Plane)`.
+fn online_softmax_plane(s: &Scope, acc: AccType, value: &[IrValue]) -> Result<Vec<IrValue>, Error> {
+    let ty = acc.name();
+    let max_comb = Combiner {
+        kind: CombinerKind::Max,
+        acc,
+    };
+    let m_all = max_comb.butterfly(s, vec![value[0]], &[16, 8, 4, 2, 1])?[0];
+    let m_all = broadcast(s, &[m_all])[0];
+    let neg_inf = constant(s, &json!("-inf"), ty)?;
+    let zero = constant(s, &json!(0.0), ty)?;
+    let all_neg_inf = s.register_with_result(&FEqualOp::new(s.ctx_mut(), m_all, neg_inf));
+    let diff = s.register_with_result(&FSubOp::new(s.ctx_mut(), value[0], m_all));
+    let delta = s.register_with_result(&SelectOp::new(s.ctx_mut(), all_neg_inf, zero, diff));
+    let scale = s.register_with_result(&ExpOp::new(s.ctx_mut(), delta));
+    let scaled_sum = s.register_with_result(&FMulOp::new(s.ctx_mut(), value[1], scale));
+    let s_all = s.register_with_result(&cubecl_core::ir::dialect::plane::FSumOp::new(
+        s.ctx_mut(),
+        scaled_sum,
+    ));
+    Ok(broadcast(s, &[m_all, s_all]))
+}
+
 // compensated_add's finite correction bound relies on the <=1,048,576 extent
 // enforced in stage5.artifact.Kernel._layout; this is not arbitrary-length Sum2.
 
@@ -948,8 +1109,23 @@ mod tests {
             assert_eq!(combiner.arity(), 1);
             assert_eq!(combiner.operands(), 1);
         }
-        // Welford is float32 / float64 only.
+        // Welford, FMax, and OnlineSoftmax are float32 / float64 only.
         for acc in [AccType::F32, AccType::F64] {
+            let fmax = Combiner::from_descriptor(&json!({
+                "reduction_type": "fmax", "accumulator_dtype": acc.name()
+            }))
+            .unwrap();
+            assert_eq!(
+                fmax,
+                Combiner {
+                    kind: CombinerKind::FMax,
+                    acc
+                }
+            );
+            assert_eq!(fmax.arity(), 1);
+            assert_eq!(fmax.operands(), 1);
+            assert_eq!(fmax.component_type(0), None);
+
             for (kind, expected_kind, arity, operands) in [
                 ("welford_reduce", CombinerKind::WelfordReduce, 3, 1),
                 ("welford_combine", CombinerKind::WelfordCombine, 3, 3),
@@ -966,6 +1142,46 @@ mod tests {
                 assert_eq!(combiner.arity(), arity);
                 assert_eq!(combiner.operands(), operands);
             }
+
+            let os1 = Combiner::from_descriptor(&json!({
+                "reduction_type": "online_softmax_reduce",
+                "accumulator_dtype": acc.name(),
+                "args": ["x"]
+            }))
+            .unwrap();
+            assert_eq!(
+                os1,
+                Combiner {
+                    kind: CombinerKind::OnlineSoftmaxReduce,
+                    acc
+                }
+            );
+            assert_eq!(os1.arity(), 2);
+            assert_eq!(os1.operands(), 1);
+            assert_eq!(os1.component_types(), vec![acc, acc]);
+            assert_eq!(os1.component_type(0), Some(acc));
+            assert_eq!(os1.component_type(1), Some(acc));
+            assert_eq!(os1.component_type(2), None);
+
+            let os2 = Combiner::from_descriptor(&json!({
+                "reduction_type": "online_softmax_reduce",
+                "accumulator_dtype": acc.name(),
+                "args": ["m", "s"]
+            }))
+            .unwrap();
+            assert_eq!(
+                os2,
+                Combiner {
+                    kind: CombinerKind::OnlineSoftmaxCombine,
+                    acc
+                }
+            );
+            assert_eq!(os2.arity(), 2);
+            assert_eq!(os2.operands(), 2);
+            assert_eq!(os2.component_types(), vec![acc, acc]);
+            assert_eq!(os2.component_type(0), Some(acc));
+            assert_eq!(os2.component_type(1), Some(acc));
+            assert_eq!(os2.component_type(2), None);
         }
         // Invalid pairs are rejected with the named error prefix.
         for op in [
@@ -973,6 +1189,12 @@ mod tests {
             json!({"reduction_type": "xor_sum", "accumulator_dtype": "float64"}),
             json!({"reduction_type": "any", "accumulator_dtype": "int32"}),
             json!({"reduction_type": "any", "accumulator_dtype": "float32"}),
+            json!({"reduction_type": "fmax", "accumulator_dtype": "int32"}),
+            json!({"reduction_type": "fmax", "accumulator_dtype": "bool"}),
+            json!({"reduction_type": "fmax", "accumulator_dtype": "float16"}),
+            json!({"reduction_type": "online_softmax_reduce", "accumulator_dtype": "int32", "args": ["x"]}),
+            json!({"reduction_type": "online_softmax_reduce", "accumulator_dtype": "bool", "args": ["x"]}),
+            json!({"reduction_type": "online_softmax_reduce", "accumulator_dtype": "float16", "args": ["x"]}),
             json!({"reduction_type": "welford_reduce", "accumulator_dtype": "int64"}),
             json!({"reduction_type": "welford_combine", "accumulator_dtype": "bool"}),
             json!({"reduction_type": "argmax", "accumulator_dtype": "float16"}),
@@ -1042,8 +1264,11 @@ mod tests {
                     CombinerKind::Prod,
                     CombinerKind::Max,
                     CombinerKind::Min,
+                    CombinerKind::FMax,
                     CombinerKind::WelfordReduce,
                     CombinerKind::WelfordCombine,
+                    CombinerKind::OnlineSoftmaxReduce,
+                    CombinerKind::OnlineSoftmaxCombine,
                     CombinerKind::ArgMax,
                     CombinerKind::ArgMin,
                     CombinerKind::ArgMaxValue,

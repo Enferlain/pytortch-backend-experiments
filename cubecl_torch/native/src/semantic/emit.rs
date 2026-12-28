@@ -513,6 +513,9 @@ pub(crate) fn emit_with(
                     Kind::Bool => binary!(BitwiseAndOp),
                 }
             }
+            // Non-NaN-propagating float max (`fmaxf`/`fmax`, IEEE maxNum):
+            // matches PyTorch/Inductor `ops.fmaximum`.
+            "fmaximum" => binary!(FMaxOp),
             "bitwise_and" => binary!(BitwiseAndOp),
             "bitwise_or" => binary!(BitwiseOrOp),
             "bitwise_xor" if kind(ty) == Kind::Bool => binary!(BoolNotEqualOp),
