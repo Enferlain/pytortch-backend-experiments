@@ -339,7 +339,7 @@ def check_buffers(buffers, ops, *, reduction):
                         raise MalformedDescriptor(
                             f"indirect store index on buffer {i} in reduction kernel unsupported"
                         )
-                    if b.get("partial_write") is True:
+                    if buffers[i].get("partial_write") is True:
                         idx = op.get("index")
                         if idx is None:
                             raise MalformedDescriptor(

@@ -220,6 +220,32 @@ try:
 except MalformedDescriptor as e:
     assert "multiple distinct store index expressions" in str(e), str(e)
 
+# Multi-output regression where the partial_write buffer is NOT last (buffer 1 of 3,
+# followed by a plain write buffer 2): descriptor.validate must check buffers[i], not last b.
+pw_nonlast_race_desc = {
+    "schema": 4,
+    "index_dtype": "int64",
+    "numel": _c(4),
+    "effects": {"rng": None, "mutation": False},
+    "scalars": [],
+    "buffers": [
+        {"access": "read", "dtype": "float32", "size": [_c(4)], "stride": [_c(1)], "offset": _c(0)},
+        {"access": "write", "partial_write": True, "dtype": "float32", "size": [_c(5)], "stride": [_c(1)], "offset": _c(0)},
+        {"access": "write", "dtype": "float32", "size": [_c(4)], "stride": [_c(1)], "offset": _c(0)},
+    ],
+    "ops": [
+        {"id": "v0", "op": "load", "args": [], "buffer": 0, "dtype": "float32", "semantic_dtype": "float32", "index": lin},
+        {"op": "store", "args": ["v0"], "buffer": 1, "dtype": "float32", "semantic_dtype": "float32", "index": lin},
+        {"op": "store", "args": ["v0"], "buffer": 1, "dtype": "float32", "semantic_dtype": "float32", "index": lin_plus_1},
+        {"op": "store", "args": ["v0"], "buffer": 2, "dtype": "float32", "semantic_dtype": "float32", "index": lin},
+    ],
+}
+try:
+    descriptor.validate(pw_nonlast_race_desc)
+    raise AssertionError("non-last partial_write buffer with distinct store mappings should fail")
+except MalformedDescriptor as e:
+    assert "multiple distinct store index expressions on partial_write buffer 1" in str(e), str(e)
+
 # Even with a hand-constructed artifact bypassing descriptor.validate, LoadedKernel refuses it.
 from dataclasses import replace
 art_pw_race = replace(
