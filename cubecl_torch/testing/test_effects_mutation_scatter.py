@@ -86,6 +86,17 @@ assert validation.write_indices_injective_and_confined(
 assert validation.write_indices_injective_and_confined(
     [{"index": lin, "scope": "linear"}], (4, 4), (8, 1), 0, (), 16
 ) is False
+# Multiple distinct partial_write mappings (linear and linear + 1 over numel=4 into size 5)
+# pass individually but race across threads -> must be rejected (F01); identical mappings ok.
+lin_plus_1 = {"op": "add", "args": [lin, _c(1)]}
+assert validation.write_indices_injective_and_confined(
+    [{"index": lin, "scope": "linear"}, {"index": lin, "scope": "linear"}],
+    (5,), (1,), 0, (), 4,
+) is True
+assert validation.write_indices_injective_and_confined(
+    [{"index": lin, "scope": "linear"}, {"index": lin_plus_1, "scope": "linear"}],
+    (5,), (1,), 0, (), 4,
+) is False
 
 # 2. Direct LoadedKernel GPU contract tests for read_write (vector_pointwise) and partial_write.
 store = artifact_cache.ArtifactCache()
@@ -180,6 +191,56 @@ assert torch.equal(pw_dst[:16], a) and torch.equal(pw_dst[16:], torch.zeros(8, d
 try:
     lk_pw((16, 8), a, small_b)
     raise AssertionError("undersized partial_write target should have raised")
+except LaunchContractError as e:
+    assert e.kind == "layout"
+    assert "injective and confined" in str(e), str(e)
+
+# Descriptor & runtime negative regression (F01): two distinct partial_write store
+# mappings (`linear` and `linear + 1` over numel=4 into 5-element destination) are
+# refused by both descriptor.validate and LoadedKernel runtime validation.
+pw_race_desc = {
+    "schema": 4,
+    "index_dtype": "int64",
+    "numel": _c(4),
+    "effects": {"rng": None, "mutation": False},
+    "scalars": [],
+    "buffers": [
+        {"access": "read", "dtype": "float32", "size": [_c(4)], "stride": [_c(1)], "offset": _c(0)},
+        {"access": "write", "partial_write": True, "dtype": "float32", "size": [_c(5)], "stride": [_c(1)], "offset": _c(0)},
+    ],
+    "ops": [
+        {"id": "v0", "op": "load", "args": [], "buffer": 0, "dtype": "float32", "semantic_dtype": "float32", "index": lin},
+        {"op": "store", "args": ["v0"], "buffer": 1, "dtype": "float32", "semantic_dtype": "float32", "index": lin},
+        {"op": "store", "args": ["v0"], "buffer": 1, "dtype": "float32", "semantic_dtype": "float32", "index": lin_plus_1},
+    ],
+}
+try:
+    descriptor.validate(pw_race_desc)
+    raise AssertionError("distinct partial_write store mappings should fail descriptor.validate")
+except MalformedDescriptor as e:
+    assert "multiple distinct store index expressions" in str(e), str(e)
+
+# Even with a hand-constructed artifact bypassing descriptor.validate, LoadedKernel refuses it.
+from dataclasses import replace
+art_pw_race = replace(
+    compiled_pw.artifact,
+    tensors=(
+        compiled_pw.artifact.tensors[0],
+        replace(
+            compiled_pw.artifact.tensors[1],
+            write_indices=(
+                {"index": lin, "scope": "linear"},
+                {"index": lin_plus_1, "scope": "linear"},
+            ),
+        ),
+    ),
+)
+lk_pw_race = LoadedKernel(art_pw_race, device=0)
+a4 = torch.arange(4, device="cuda", dtype=torch.float32)
+d5 = torch.zeros(5, device="cuda", dtype=torch.float32)
+try:
+    lk_pw_race((4, 5), a4, d5)
+    raise AssertionError("LoadedKernel should refuse multiple distinct partial_write mappings")
 except LaunchContractError as e:
     assert e.kind == "layout"
     assert "injective and confined" in str(e), str(e)

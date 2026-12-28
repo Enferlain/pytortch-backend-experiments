@@ -751,6 +751,45 @@ fn read_write_and_partial_write_buffer_contracts() {
         )
         .is_err()
     );
+    // partial_write allows multiple stores at the exact same direct index (e.g. fill + masked),
+    // but refuses multiple distinct store index expressions (linear vs linear + 1) or indirect indices.
+    check_buffers(
+        &[json!({"access": "write", "partial_write": true})],
+        json!([
+            store(0, lin.clone(), json!(["v0"])),
+            {"op": "masked", "args": ["m"], "body": [store(0, lin.clone(), json!(["v1"]))]}
+        ])
+        .as_array()
+        .unwrap(),
+        false,
+    )
+    .unwrap();
+    let err = check_buffers(
+        &[json!({"access": "write", "partial_write": true})],
+        json!([
+            store(0, lin.clone(), json!(["v0"])),
+            store(0, shifted.clone(), json!(["v1"]))
+        ])
+        .as_array()
+        .unwrap(),
+        false,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("multiple distinct store index expressions"),
+        "{err}"
+    );
+    assert!(
+        check_buffers(
+            &[json!({"access": "write", "partial_write": true})],
+            json!([store(0, indirect.clone(), json!(["v0"]))])
+                .as_array()
+                .unwrap(),
+            false,
+        )
+        .is_err()
+    );
 
     // Missing load on read_write.
     assert!(

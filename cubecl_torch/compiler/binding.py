@@ -159,8 +159,9 @@ def bind(semantic, plan, manifest):
             guards.append(Guard("range", (extent,), EMPTY_REDUCTION_EXTENT, 1, None))
         # One guard per plain direct full-extent write output, by the domain its
         # one store covers: per row (outer) or per element (reduction).
-        # Skip output_numel for read_write, partial_write, and indirect-store
-        # buffers (which are guarded by full layout, byte bounds, and confinement).
+        # Skip output_numel only for read_write and partial_write buffers (schema-3
+        # reductions refuse indirect store addresses separately; pointwise scatter
+        # exemptions apply only in the schema-4 branch below).
         scopes = {
             op["buffer"]: op.get("iteration_scope") for op in ops if op["op"] == "store"
         }
@@ -169,11 +170,7 @@ def bind(semantic, plan, manifest):
             if scopes[buffer] not in ("outer", "reduction"):
                 raise MalformedDescriptor(REDUCTION_DOMAIN)
             b = buffers[buffer]
-            if (
-                b["access"] == "read_write"
-                or b.get("partial_write")
-                or _buffer_has_indirect_store(ops, buffer)
-            ):
+            if b["access"] == "read_write" or b.get("partial_write"):
                 continue
             expected = _mul(outer, extent) if scopes[buffer] == "reduction" else outer
             guards.append(

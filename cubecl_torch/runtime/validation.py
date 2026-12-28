@@ -5,6 +5,7 @@ preserving ``kernel-runtime`` layer independence (no compiler, Inductor, or
 Dynamo imports).
 """
 
+import json
 import math
 import operator
 import os
@@ -602,6 +603,21 @@ def write_indices_injective_and_confined(
             coalesced.append((s, st))
     coalesced.sort(key=lambda pair: pair[1], reverse=True)
 
+    # Multiple stores to one read_write or partial_write buffer are race-free
+    # only when every store targets the exact same coordinate mapping (e.g.
+    # fill-then-masked-store at identical index). Conservatively reject multiple
+    # distinct mappings such as `linear` and `linear + 1` across threads.
+    if len(write_indices) > 1:
+        canonical = None
+        for wi in write_indices:
+            if not isinstance(wi, dict) or "index" not in wi:
+                return False
+            key = (wi.get("scope", "linear"), json.dumps(wi["index"], sort_keys=True))
+            if canonical is None:
+                canonical = key
+            elif key != canonical:
+                return False
+
     for wi in write_indices:
         if not isinstance(wi, dict) or "index" not in wi:
             return False
@@ -1103,6 +1119,21 @@ def store_indices_confined_to_view(
         else:
             coalesced.append((s, st))
     coalesced.sort(key=lambda pair: pair[1], reverse=True)
+
+    # Multiple stores to one read_write or partial_write buffer are race-free
+    # only when every store targets the exact same coordinate mapping (e.g.
+    # fill-then-masked-store at identical index). Conservatively reject multiple
+    # distinct mappings such as `linear` and `linear + 1` across threads.
+    if len(write_indices) > 1:
+        canonical = None
+        for wi in write_indices:
+            if not isinstance(wi, dict) or "index" not in wi:
+                return False
+            key = (wi.get("scope", "linear"), json.dumps(wi["index"], sort_keys=True))
+            if canonical is None:
+                canonical = key
+            elif key != canonical:
+                return False
 
     for wi in write_indices:
         if not isinstance(wi, dict) or "index" not in wi:

@@ -94,14 +94,14 @@ The backend SHALL support non-atomic indirect stores (`index_put_(accumulate=Fal
 
 ### Requirement: Inductor in-place buffer reuse (Checkpoint 2)
 
-When `BackendFeature.INPLACE_BUFFERS` is enabled, the backend SHALL lower Inductor's `InplacedBuffer` assignments (skipping `RemovedArg`, passing `other_names[-1]`, and gating incompatible layout/size-slack reuse) onto unified `"read_write"` buffer slots while preserving aliasing safety, peak-memory reductions on dead intermediates, and performance parity on reductions and pointwise workloads.
+When `BackendFeature.INPLACE_BUFFERS` is enabled, the backend SHALL lower Inductor's `InplacedBuffer` assignments for dead pointwise intermediates onto unified `"read_write"` buffer slots (skipping `RemovedArg`, passing `other_names[-1]`, and gating incompatible reuse). Automatic reduction in-place reuse SHALL stay gated (`self.mutations = None`) to preserve CubeK performance (tracked on bead `7gp`).
 
-#### Scenario: Dead intermediate reused in place
+#### Scenario: Dead pointwise intermediate reused in place
 
-- **WHEN** a multi-step pointwise chain has dead intermediates that Inductor schedules into `self.args.inplace_buffers` (including 3+ chained names and `RemovedArg` entries)
+- **WHEN** a multi-step pointwise chain has dead intermediates that Inductor schedules into `self.args.inplace_buffers` (including 3+ chained names, `RemovedArg` entries, reshapes, and 5% storage slack)
 - **THEN** CubeCL maps each live `InplacedBuffer` onto one `"read_write"` slot using `other_names[-1]` after `ReuseLine`, matches eager PyTorch bit for bit, and reduces intermediate buffer allocations
 
-#### Scenario: In-place reuse preserves reduction parity
+#### Scenario: Automatic reduction reuse gated to preserve CubeK parity
 
-- **WHEN** `INPLACE_BUFFERS` is evaluated across the qualification workload suite (including LayerNorm, Softmax, GroupNorm, `var_mean`, and AdamW)
-- **THEN** every kernel satisfies `"read_write"` race-freedom, confinement, and aliasing invariants, peak memory does not regress, and no CubeK-bridged reduction regresses against Triton
+- **WHEN** `INPLACE_BUFFERS` is enabled across reduction workloads (including LayerNorm, Softmax, GroupNorm, and `var_mean` after matmul)
+- **THEN** reduction kernels gate `decide_inplace_update` (`self.mutations = None`) so CubeK `COMPOSED_REDUCE` plans are never displaced and multi-output reductions never collide stores, while pointwise workloads (such as AdamW and `mlp_chain`) still benefit from `"read_write"` reuse

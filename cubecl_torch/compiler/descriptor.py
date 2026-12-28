@@ -294,6 +294,7 @@ def check_buffers(buffers, ops, *, reduction):
     write_count = [0] * len(buffers)
     stored_rw = set()
     rw_index = [None] * len(buffers)
+    pw_index = [None] * len(buffers)
 
     def walk(ops):
         for op in ops:
@@ -338,6 +339,24 @@ def check_buffers(buffers, ops, *, reduction):
                         raise MalformedDescriptor(
                             f"indirect store index on buffer {i} in reduction kernel unsupported"
                         )
+                    if b.get("partial_write") is True:
+                        idx = op.get("index")
+                        if idx is None:
+                            raise MalformedDescriptor(
+                                f"partial_write buffer {i} store missing index"
+                            )
+                        if _index_has_indirect_value(idx):
+                            raise MalformedDescriptor(
+                                f"indirect index on partial_write buffer {i} unsupported"
+                            )
+                        if pw_index[i] is None:
+                            pw_index[i] = idx
+                        elif json.dumps(pw_index[i], sort_keys=True) != json.dumps(
+                            idx, sort_keys=True
+                        ):
+                            raise MalformedDescriptor(
+                                f"multiple distinct store index expressions on partial_write buffer {i} unsupported"
+                            )
                     if access == "read_write":
                         idx = op.get("index")
                         if idx is None:

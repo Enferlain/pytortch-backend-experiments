@@ -90,6 +90,7 @@ pub(crate) fn check_buffers(
         write_count: &mut [usize],
         stored_rw: &mut std::collections::HashSet<usize>,
         rw_index: &mut [Option<&'a Value>],
+        pw_index: &mut [Option<&'a Value>],
     ) -> Result<(), Error> {
         for op in ops {
             let name = op["op"].as_str().unwrap_or("");
@@ -108,6 +109,27 @@ pub(crate) fn check_buffers(
                     "load" => {
                         if access == "write" {
                             return Err(format!("load from output buffer {i}").into());
+                        }
+                        if b.get("partial_write").and_then(Value::as_bool) == Some(true) {
+                            let idx = op.get("index").ok_or_else(|| {
+                                format!("partial_write buffer {i} store missing index")
+                            })?;
+                            if index_has_indirect_value(idx) {
+                                return Err(format!(
+                                    "indirect index on partial_write buffer {i} unsupported"
+                                )
+                                .into());
+                            }
+                            match pw_index[i] {
+                                None => pw_index[i] = Some(idx),
+                                Some(prev) if prev != idx => {
+                                    return Err(format!(
+                                        "multiple distinct store index expressions on partial_write buffer {i} unsupported"
+                                    )
+                                    .into());
+                                }
+                                Some(_) => {}
+                            }
                         }
                         if access == "read_write" {
                             if stored_rw.contains(&i) {
@@ -148,6 +170,27 @@ pub(crate) fn check_buffers(
                             )
                             .into());
                         }
+                        if b.get("partial_write").and_then(Value::as_bool) == Some(true) {
+                            let idx = op.get("index").ok_or_else(|| {
+                                format!("partial_write buffer {i} store missing index")
+                            })?;
+                            if index_has_indirect_value(idx) {
+                                return Err(format!(
+                                    "indirect index on partial_write buffer {i} unsupported"
+                                )
+                                .into());
+                            }
+                            match pw_index[i] {
+                                None => pw_index[i] = Some(idx),
+                                Some(prev) if prev != idx => {
+                                    return Err(format!(
+                                        "multiple distinct store index expressions on partial_write buffer {i} unsupported"
+                                    )
+                                    .into());
+                                }
+                                Some(_) => {}
+                            }
+                        }
                         if access == "read_write" {
                             let idx = op.get("index").ok_or_else(|| {
                                 format!("read_write buffer {i} store missing index")
@@ -176,6 +219,27 @@ pub(crate) fn check_buffers(
                         if access == "read" {
                             return Err(format!("atomic_add into input buffer {i}").into());
                         }
+                        if b.get("partial_write").and_then(Value::as_bool) == Some(true) {
+                            let idx = op.get("index").ok_or_else(|| {
+                                format!("partial_write buffer {i} store missing index")
+                            })?;
+                            if index_has_indirect_value(idx) {
+                                return Err(format!(
+                                    "indirect index on partial_write buffer {i} unsupported"
+                                )
+                                .into());
+                            }
+                            match pw_index[i] {
+                                None => pw_index[i] = Some(idx),
+                                Some(prev) if prev != idx => {
+                                    return Err(format!(
+                                        "multiple distinct store index expressions on partial_write buffer {i} unsupported"
+                                    )
+                                    .into());
+                                }
+                                Some(_) => {}
+                            }
+                        }
                         if access == "read_write" {
                             return Err(format!(
                                 "atomic_add into read_write buffer {i} unsupported"
@@ -196,6 +260,7 @@ pub(crate) fn check_buffers(
                     write_count,
                     stored_rw,
                     rw_index,
+                    pw_index,
                 )?;
             }
         }
@@ -206,6 +271,7 @@ pub(crate) fn check_buffers(
     let mut write_count = vec![0usize; buffers.len()];
     let mut stored_rw = std::collections::HashSet::new();
     let mut rw_index = vec![None; buffers.len()];
+    let mut pw_index = vec![None; buffers.len()];
     walk(
         ops,
         buffers,
@@ -214,6 +280,7 @@ pub(crate) fn check_buffers(
         &mut write_count,
         &mut stored_rw,
         &mut rw_index,
+        &mut pw_index,
     )?;
 
     for (i, b) in buffers.iter().enumerate() {
