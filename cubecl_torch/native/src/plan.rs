@@ -202,6 +202,9 @@ pub fn build(d: &Value) -> Result<cubecl_runtime::kernel::KernelDefinition, Erro
                 if op["op"] == "masked" {
                     return Err("reduction vector lazy region unsupported".into());
                 }
+                if op["op"] == "indirect" {
+                    return Err("reduction vector indirect addressing unsupported".into());
+                }
                 if op["op"] == "load" {
                     let ty = op["dtype"].as_str().unwrap();
                     if !matches!(

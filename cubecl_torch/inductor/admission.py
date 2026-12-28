@@ -739,6 +739,9 @@ class Path:
 PATHS = {
     "rng": Path(extra_ops=("rand", "randn", "randint64", "load_seed")),
     "indirect": Path(indirect=True, atomic=True),
+    "indirect_reduction": Path(
+        indirect=True, atomic=False, storage=REDUCTION_STORAGE, allow_fp8=False
+    ),
     "reduction": Path(storage=REDUCTION_STORAGE, allow_fp8=False),
     "pointwise": Path(),
 }
@@ -876,7 +879,10 @@ def check_graph(gm, inputs, *, allow_cpu=False):
 
 def call_methods(node):
     return {
-        x.target for x in node._body.root_block.graph.nodes if x.op == "call_method"
+        x.target
+        for block in (node._body.root_block, *node._body.subblocks.values())
+        for x in block.graph.nodes
+        if x.op == "call_method"
     }
 
 
@@ -935,19 +941,35 @@ def indirect_reasons(node):
         ):
             yield "unsupported indirect quotient/modulo/function addressing"
             break
-    if node.is_reduction() or node._body.subblocks:
-        # The body checks would only restate this.
-        yield "indirect reduction/lazy subblock scheduling unsupported"
+    for subblock_name in node._body.subblocks:
+        if not str(subblock_name).startswith("masked_subblock"):
+            yield f"indirect subblock {subblock_name} unsupported"
+            return
+    atomic = any(
+        op.target == "store" and op.args[-1] == "atomic_add"
+        for block in (node._body.root_block, *node._body.subblocks.values())
+        for op in block.graph.nodes
+        if op.op == "call_method"
+    )
+    if node.is_reduction():
+        if atomic:
+            yield "atomic_add inside reduction unsupported"
+            return
+        found = False
+        for reason in body_reasons(node, PATHS["indirect_reduction"]):
+            found = True
+            yield reason
+        if not found:
+            extent = sympy.sympify(sympy.prod(node.get_ranges()[1]))
+            if extent.is_number and extent > 1048576:
+                yield "unsupported physical reduction extent > 1048576; split plan not implemented"
+                return
+            V.graph.sizevars.check_leq(extent, 1048576)
         return
     for d in node.read_writes.writes:
         if hasattr(d, "name") and V.graph.get_dtype(d.name) not in STORAGE:
             yield f"indirect write storage dtype {V.graph.get_dtype(d.name)} unsupported"
             break
-    atomic = any(
-        op.target == "store" and op.args[-1] == "atomic_add"
-        for op in node._body.root_block.graph.nodes
-        if op.op == "call_method"
-    )
     if atomic:
         writes = list(node.read_writes.writes)
         if len(writes) != 1 or not hasattr(writes[0], "name"):

@@ -121,8 +121,8 @@ def structural_reason(plan, semantic, scalars, tensors, target):
     ):
         return "unsupported queried target topology"
     effects = semantic.get("effects", {})
-    has_indirect = any(op["op"] == "indirect" for op in semantic["ops"])
-    if effects.get("mutation") or has_indirect:
+    has_indirect = any(op["op"] == "indirect" for op in _iter_ops(semantic["ops"]))
+    if effects.get("mutation") or (has_indirect and not reduction):
         if plan.strategy != "scalar_pointwise_baseline":
             return "effectful/checked-indirect automatic tuning stays frozen"
     if effects.get("rng"):
@@ -142,6 +142,8 @@ def structural_reason(plan, semantic, scalars, tensors, target):
     if plan.strategy == COMPOSED_REDUCE:
         return "composed reduce structural check requires operand layouts"
     if reduction and plan.strategy == "coalesced_columns":
+        if has_indirect:
+            return "column candidate requires direct affine loads"
         try:
             loads = [
                 affine(op["index"], scalars)
@@ -155,7 +157,10 @@ def structural_reason(plan, semantic, scalars, tensors, target):
     if plan.vector_width == 1:
         return None
     width = plan.vector_width
-    if any(op["op"] in ("masked", "indirect", "atomic_add") for op in semantic["ops"]):
+    if any(
+        op["op"] in ("masked", "indirect", "atomic_add")
+        for op in _iter_ops(semantic["ops"])
+    ):
         return "vector lazy/effect region unsupported"
     for op in semantic["ops"]:
         # Per-row stores stay scalar. The per-element pass stores vectors when
@@ -575,4 +580,7 @@ def signature(semantic, scalars, tensors, *, column_template=None, layouts=None)
     if welford_reduction(semantic):
         # The Welford plan policy compares the extent with plan lane counts.
         facts += (tuple(extent <= n for n in (32, 64, 128, 256, 512, 1024, 2048)),)
+    if any(op["op"] == "indirect" for op in _iter_ops(semantic["ops"])):
+        # Deterministic indirect reduction selection thresholds on extent and outer.
+        facts += (extent <= 128, outer >= 4, extent <= 1024, outer >= 256)
     return facts

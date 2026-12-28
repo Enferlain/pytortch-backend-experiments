@@ -22,6 +22,7 @@ from torch._inductor import config
 from torch._inductor.codecache import PersistentCache
 
 from cubecl_torch.compiler import build, descriptor
+from cubecl_torch.compiler.indexing import evaluate
 from cubecl_torch.compiler.nvrtc import DEFAULT
 from cubecl_torch.compiler.plan import (
     COMPOSED_REDUCE,
@@ -217,6 +218,52 @@ def welford_fallback(semantic, plans):
     return frozen(semantic)
 
 
+def indirect_reduction_plan(semantic, scalars, plans):
+    """Deterministic in-band scalar plan for schema-3 indirect reductions.
+
+    Avoids empirical multi-candidate benchmarking (zero speculative launches
+    on untrusted indices) while selecting warp-shuffle or compensated plans
+    instead of the slow 256-thread shared-tree baseline.
+    """
+    compensated = [p for p in plans if p.strategy == "shared_tree_compensated"]
+    if compensated:
+        return max(compensated, key=lambda p: p.workgroup[0])
+    extent = evaluate(semantic["reduction_extent"], scalars)
+    outer = evaluate(semantic["outer"], scalars)
+    if (extent <= 128 and outer >= 4) or (extent <= 1024 and outer >= 256):
+        indep = [
+            p
+            for p in plans
+            if p.strategy == "independent_planes"
+            and p.workgroup == (32, 4, 1)
+            and p.vector_width == 1
+        ]
+        if indep:
+            return indep[0]
+    plane_shared = [
+        p
+        for p in plans
+        if p.strategy == "plane_shared"
+        and p.vector_width == 1
+        and p.private_accumulators == 1
+        and p.workgroup in ((256, 1, 1), (512, 1, 1))
+    ]
+    if plane_shared:
+        return max(plane_shared, key=lambda p: p.workgroup[0])
+    if welford_reduction(semantic):
+        welford_planes = [
+            p
+            for p in plans
+            if p.strategy == "plane_shared"
+            and p.vector_width == 1
+            and p.private_accumulators == 4
+        ]
+        if welford_planes:
+            return welford_planes[0]
+    baseline = frozen(semantic)
+    return baseline if baseline in plans else plans[0]
+
+
 class AutotunedKernel:
     def __init__(
         self,
@@ -273,13 +320,20 @@ class AutotunedKernel:
         self._bypass_recorded = False
         self.baseline_plan = frozen(semantic)
         effects = semantic.get("effects", {})
+        has_indirect = any(
+            o["op"] == "indirect" for o in _iter_semantic_ops(semantic["ops"])
+        )
+        is_indirect_reduction = semantic.get("schema") == 3 and has_indirect
         self.effect_bypass = bool(
             effects.get("mutation")
-            or any(o["op"] == "indirect" for o in semantic["ops"])
+            or (has_indirect and not is_indirect_reduction)
             or (effects.get("rng") and effects.get("rng") != "explicit_seed_counter")
         )
         self.pure_rng_deterministic = bool(
             effects.get("rng") == "explicit_seed_counter" and not self.effect_bypass
+        )
+        self.indirect_reduction_deterministic = bool(
+            is_indirect_reduction and not self.effect_bypass
         )
         self._selection_hits_counter = validation.ShardedCounter()
         scalar_decls = semantic.get("scalars") or ()
@@ -641,6 +695,18 @@ class AutotunedKernel:
                                             "event": "tuning_bypass",
                                             "key": key,
                                             "reason": "pure RNG deterministic max-legal 16B vector plan",
+                                            "winner": winner.to_dict(),
+                                        }
+                                    )
+                                elif self.indirect_reduction_deterministic:
+                                    winner = indirect_reduction_plan(
+                                        self.semantic, norm_scalars, plans
+                                    )
+                                    EVENTS.append(
+                                        {
+                                            "event": "tuning_bypass",
+                                            "key": key,
+                                            "reason": "indirect reduction deterministic scalar plan",
                                             "winner": winner.to_dict(),
                                         }
                                     )

@@ -724,8 +724,8 @@ def _select_minimal_for_node(
         if matched:
             return matched
 
-    # 2. Indirect-in-reduction / indirect indexing (4z8.25): realize the indirect op
-    #    first so downstream reductions remain on CubeCL.
+    # 2. Remaining indirect rejections (e.g. indirect quotient/modulo or FP8/atomic
+    #    inside reduction): realize the indirect op first so downstream reductions stay on CubeCL.
     if "indirect" in joined:
         ind = [
             c

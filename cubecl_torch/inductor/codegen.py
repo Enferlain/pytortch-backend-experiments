@@ -762,11 +762,41 @@ class CubeCLKernel(SIMDKernel):
     def indirect_index(self, expanded):
         """An index over tensor-derived values: they read as their SSA ids."""
         names = list(self.indirect_values)
-        lin = self.range_trees[0].index_sym()
-        forbidden = frozenset((lin, *names))
+        if not self.reduction_kernel:
+            lin = self.range_trees[0].index_sym()
+            forbidden = frozenset((lin, *names))
+            tree = encode(
+                sympy.simplify(expanded),
+                lambda s: -1 - names.index(s) if s in names else self.symbol_slot(s),
+                lin,
+                lift_positive_divisor=lambda d: self.lift_positive_divisor(
+                    d, forbidden=forbidden
+                ),
+            )
+
+            def rewrite(v):
+                if v.get("op") == "scalar" and v["slot"] < 0:
+                    return {
+                        "op": "value",
+                        "id": self.indirect_values[names[-1 - v["slot"]]],
+                    }
+                return {
+                    k: [rewrite(x) for x in a] if k == "args" else a
+                    for k, a in v.items()
+                }
+
+            return rewrite(tree)
+        outer, reduction = self.range_trees
+        marker = sympy.Symbol("cubecl_reduction_coordinate", integer=True)
+        lin = outer.index_sym()
+        forbidden = frozenset((lin, marker, *names))
         tree = encode(
-            sympy.simplify(expanded),
-            lambda s: -1 - names.index(s) if s in names else self.symbol_slot(s),
+            sympy.simplify(expanded.xreplace({reduction.index_sym(): marker})),
+            lambda s: (
+                -1
+                if s == marker
+                else (-2 - names.index(s) if s in names else self.symbol_slot(s))
+            ),
             lin,
             lift_positive_divisor=lambda d: self.lift_positive_divisor(
                 d, forbidden=forbidden
@@ -775,9 +805,11 @@ class CubeCLKernel(SIMDKernel):
 
         def rewrite(v):
             if v.get("op") == "scalar" and v["slot"] < 0:
+                if v["slot"] == -1:
+                    return {"op": "reduction"}
                 return {
                     "op": "value",
-                    "id": self.indirect_values[names[-1 - v["slot"]]],
+                    "id": self.indirect_values[names[-2 - v["slot"]]],
                 }
             return {
                 k: [rewrite(x) for x in a] if k == "args" else a for k, a in v.items()
@@ -886,24 +918,27 @@ class CubeCLKernel(SIMDKernel):
     def masked(self, mask, body, other):
         if mask.dtype != torch.bool:
             raise UnsupportedCubeCL("masked predicate must be bool")
-        outer_ops, outer_cache, outer_cse = (
+        outer_ops, outer_cache, outer_cse, outer_indirect = (
             self.operations,
             self.semantic_cache,
             self.cse,
+            self.indirect_values,
         )
         self.operations = []
         self.semantic_cache = dict(outer_cache)
         self.cse = outer_cse.scoped_copy()
+        self.indirect_values = dict(outer_indirect)
         try:
             result = body()
             if isinstance(other, CubeCLValue):
                 raise UnsupportedCubeCL("masked fill must be a scalar literal")
             nested = self.operations
         finally:
-            self.operations, self.semantic_cache, self.cse = (
+            self.operations, self.semantic_cache, self.cse, self.indirect_values = (
                 outer_ops,
                 outer_cache,
                 outer_cse,
+                outer_indirect,
             )
         # Fill constants belong outside the branch (their ids are currently in nested).
         # Keep fill construction as a separate else region, never speculate body loads.

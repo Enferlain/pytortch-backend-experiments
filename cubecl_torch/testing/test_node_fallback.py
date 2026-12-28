@@ -320,7 +320,8 @@ print(json.dumps({
 
 
 def test_pass2_dynamic_max_slice_and_gather_reduce_minimal_origin_recovery(cache_dir):
-    """Pass 2 recovers 4z8.18 Max() dynamic slices and 4z8.25 gather-then-reduce with minimal node_fallback."""
+    """4z8.18 Max() dynamic slices and 4z8.25 gather-then-reduce now compile natively (0 fallbacks);
+    Pass 2 recovers indirect FP8 reduction with minimal node_fallback."""
     result = run_python(
         """
 import functools
@@ -354,8 +355,7 @@ max_compiled = kernels.COMPILER_INVOCATIONS - before
 max_cats = [e.category for e in rec_max.accepted_events()]
 max_attempts = rec_max.recovery_attempts()
 
-# 2. Dynamic gather-then-reduce (4z8.25): Pass 2 realizes the indirect gather so the
-#    reduction and surrounding ops compile on CubeCL across multiple dynamic shapes.
+# 2. Dynamic gather-then-reduce (4z8.25): now compiles natively on CubeCL with 0 fallbacks!
 def fn_gather_reduce(table, idx):
     g = table[idx]
     return (g * 2.0).sum(dim=-1) + 1.0
@@ -375,7 +375,31 @@ for (n_tbl, d_tbl, r_idx, c_idx) in ((64, 32, 16, 8), (48, 24, 12, 6), (80, 16, 
 g_compiled = kernels.COMPILER_INVOCATIONS - before
 g_cats = [e.category for e in rec_g.accepted_events()]
 g_attempts = [a["outcome"] for a in rec_g.recovery_attempts()]
-g_node_targets = [e.target for e in rec_g.accepted_events() if e.category == "node_fallback"]
+
+# 2b. FP8 indirect reduction (still unsupported in reductions): Pass 2 realizes the
+#     FP8 gather so the downstream float32 reduction compiles on CubeCL with minimal node_fallback.
+def fn_fp8_gather_reduce(table_fp8, idx):
+    g = table_fp8[idx].float()
+    return (g * 2.0).sum(dim=-1) + 1.0
+
+rec_fp8 = FallbackRecorder()
+backend_fp8 = functools.partial(
+    ci.compile_backend, tuning="baseline", fallback="graceful", provenance=rec_fp8
+)
+compiled_fp8 = torch.compile(fn_fp8_gather_reduce, backend=backend_fp8, dynamic=True)
+before = kernels.COMPILER_INVOCATIONS
+fp8_matches = []
+for (n_tbl, d_tbl, r_idx, c_idx) in ((64, 32, 16, 8), (48, 24, 12, 6)):
+    table_fp8 = torch.randn(n_tbl, d_tbl, device="cuda").to(torch.float8_e4m3fn)
+    idx = torch.randint(0, n_tbl, (r_idx, c_idx), device="cuda")
+    out_fp8 = compiled_fp8(table_fp8, idx)
+    fp8_matches.append(
+        torch.allclose(out_fp8, fn_fp8_gather_reduce(table_fp8, idx), atol=1e-3, rtol=1e-3)
+    )
+fp8_compiled = kernels.COMPILER_INVOCATIONS - before
+fp8_cats = [e.category for e in rec_fp8.accepted_events()]
+fp8_attempts = [a["outcome"] for a in rec_fp8.recovery_attempts()]
+fp8_node_targets = [e.target for e in rec_fp8.accepted_events() if e.category == "node_fallback"]
 
 # 3. Dynamic GroupNorm (4z8.22 / 4z8.18 pattern) across multiple shapes.
 gn = torch.nn.GroupNorm(8, 32, device="cuda")
@@ -410,7 +434,11 @@ print(json.dumps({
     "g_compiled": g_compiled,
     "g_cats": g_cats,
     "g_attempts": g_attempts,
-    "g_node_targets": g_node_targets,
+    "fp8_matches": fp8_matches,
+    "fp8_compiled": fp8_compiled,
+    "fp8_cats": fp8_cats,
+    "fp8_attempts": fp8_attempts,
+    "fp8_node_targets": fp8_node_targets,
     "gn_matches": gn_matches,
     "gil": sys._is_gil_enabled(),
 }))
@@ -424,10 +452,15 @@ print(json.dumps({
 
     assert result["g_matches"] == [True, True, True]
     assert result["g_compiled"] > 0
-    assert "node_fallback" in result["g_cats"]
-    assert "inner_graph_fallback" not in result["g_cats"]
-    assert "retrying" in result["g_attempts"]
-    assert any("index" in t for t in result["g_node_targets"])
+    assert result["g_cats"] == []
+    assert result["g_attempts"] == []
+
+    assert result["fp8_matches"] == [True, True]
+    assert result["fp8_compiled"] > 0
+    assert "node_fallback" in result["fp8_cats"]
+    assert "inner_graph_fallback" not in result["fp8_cats"]
+    assert "retrying" in result["fp8_attempts"]
+    assert result["fp8_node_targets"]
 
     assert result["gn_matches"] == [True, True]
     assert result["gil"] is False
@@ -894,18 +927,18 @@ def _run_differential_case(fn, run_steps, *, dynamic=True):
     }
 
 # Case 1: Backed dynamic 2D fwd+bwd (Max() dynamic slice + CubeCL pointwise/sum +
-# Pass 2 gather-in-reduction 4z8.25).
+# Pass 2 FP8 indirect reduction).
 # Path A reaches the final forced-fallback set via real Pass 2 recovery + ShapeEnv rollback;
 # Path B compiles directly with that final forced set (0 retries / 0 rollbacks).
 torch.manual_seed(0)
 w_base = torch.randn(1, 1, device="cuda")
-tbl_c1 = torch.randn(16, 8, device="cuda")
+tbl_c1 = torch.randn(16, 8, device="cuda").to(torch.float8_e4m3fn)
 
 def fn_backed_2d(x, w, idx):
     clean = (torch.cos(x) * w + 0.5).sum(dim=-1)
     s = x[1:, 1:]
     a = (s * 2.0 + 0.5).sum(dim=-1)
-    g = tbl_c1[idx].sum(dim=-1)
+    g = tbl_c1[idx].float().sum(dim=-1)
     return clean, a, g
 
 def run_backed_2d(call_fn):
@@ -928,18 +961,18 @@ def run_backed_2d(call_fn):
 
 case1 = _run_differential_case(fn_backed_2d, run_backed_2d, dynamic=True)
 
-# Case 2: Dynamic 4D GroupNorm + Max() slice fwd+bwd + Pass 2 gather-in-reduction
+# Case 2: Dynamic 4D GroupNorm + Max() slice fwd+bwd + Pass 2 FP8 indirect reduction
 # (reproduces ShapeEnv._inner_evaluate_expr stale @lru_cache guard-drop hazard
 # if plain @lru_cache methods are not cleared on rollback).
 torch.manual_seed(0)
 gn = torch.nn.GroupNorm(4, 16, device="cuda")
-tbl_c2 = torch.randn(16, 8, device="cuda")
+tbl_c2 = torch.randn(16, 8, device="cuda").to(torch.float8_e4m3fn)
 
 def fn_gn_4d(x, idx):
     clean = gn(x).relu() * 1.5
     s = x[:, :, 1:, 1:]
     a = (s * 2.0 + 0.5).sum(dim=-1)
-    g = tbl_c2[idx].sum(dim=-1)
+    g = tbl_c2[idx].float().sum(dim=-1)
     return clean.sum(dim=-1), a, g
 
 def run_gn_4d(call_fn):
@@ -963,15 +996,15 @@ def run_gn_4d(call_fn):
 
 case2 = _run_differential_case(fn_gn_4d, run_gn_4d, dynamic=True)
 
-# Case 3: Unbacked symbols (mark_unbacked + torch._check) with Pass 2 gather-reduce recovery.
+# Case 3: Unbacked symbols (mark_unbacked + torch._check) with Pass 2 FP8 indirect reduction recovery.
 torch.manual_seed(0)
-table = torch.randn(32, 16, device="cuda")
+table = torch.randn(32, 16, device="cuda").to(torch.float8_e4m3fn)
 
 def fn_unbacked_gather(tbl, idx):
     torch._check(idx.shape[0] >= 2)
     torch._check(idx.shape[1] >= 2)
-    g = tbl[idx]
-    return g.sum(dim=-1), (tbl * 0.5).sin()
+    g = tbl[idx].float()
+    return g.sum(dim=-1), (tbl.float() * 0.5).sin()
 
 def run_unbacked_gather(call_fn):
     out = []

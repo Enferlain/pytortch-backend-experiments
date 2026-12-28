@@ -26,6 +26,7 @@ from cubecl_torch.inductor.reduction_predicates import (
     FLOAT_DTYPES,
     FUSED_REDUCTION_TYPES,
     WELFORD_REDUCTION_TYPES,
+    _iter_ops,
     affine,
     memory_ops,
 )
@@ -43,8 +44,11 @@ def cubek_reason(semantic, scalars, tensors):
     reductions = [op for op in ops if op["op"] == "reduction"]
     if len(reductions) != 1:
         return "cubek_reduce reduces exactly one sum"
-    if any(op["op"] == "masked" for op in ops):
+    all_ops = list(_iter_ops(ops))
+    if any(op["op"] == "masked" for op in all_ops):
         return "cubek_reduce takes no mask region"
+    if any(op["op"] == "indirect" for op in all_ops):
+        return "cubek_reduce takes no indirect region"
     loads = [op for op in ops if op["op"] == "load"]
     stores = [op for op in ops if op["op"] == "store"]
     if len(loads) != 1 or len(stores) != 1:
@@ -112,7 +116,7 @@ def fused_operand(semantic, layouts):
         return refused("fused reduce: random numbers or mutation are not covered")
     if semantic.get("scalars"):
         return refused("fused reduce: runtime scalars are not covered yet")
-    if any(op["op"] in ("masked", "indirect") for op in ops):
+    if any(op["op"] in ("masked", "indirect") for op in _iter_ops(ops)):
         return refused(
             "fused reduce: a mask region or an indirect index is not covered"
         )
@@ -220,7 +224,7 @@ def composed_operand(semantic, layouts, scalars=()):
     if effects.get("rng") or effects.get("mutation"):
         return refused("composed reduce: random numbers or mutation are not covered")
     ops = semantic.get("ops") or ()
-    for op in ops:
+    for op in _iter_ops(ops):
         name = op.get("op")
         if name in (
             "masked",

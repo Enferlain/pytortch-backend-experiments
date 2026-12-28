@@ -2,10 +2,10 @@
 
 use super::{CodegenOptions, Error, Kernel, load_all, store_all, sync, vector_stores};
 use crate::ir::{branch, constant, pointer, vector_pointer, vector_type};
-use crate::reduction::analysis::{closure, operand_ids};
+use crate::reduction::analysis::{closure, index_value_ids, operand_ids};
 use crate::reduction::combiner::{Combiner, broadcast, compensated_add};
 use crate::reduction::vector::{reduction_coefficient, reduction_vector_values, validate_line};
-use crate::semantic::{emit, index};
+use crate::semantic::index;
 use cubecl_core::ir::{
     OpInserter, Scope,
     dialect::{
@@ -245,12 +245,10 @@ impl<'a> Kernel<'a> {
         let &Kernel {
             column,
             unit,
-            outer,
             zero,
             step,
             reduction_extent,
             valid,
-            ref arrays,
             ..
         } = self;
         let group = |per_row: bool| -> Option<Vec<Value>> {
@@ -262,7 +260,14 @@ impl<'a> Kernel<'a> {
             if stores.is_empty() {
                 return None;
             }
-            let ids: Vec<&str> = stores.iter().flat_map(|op| operand_ids(op)).collect();
+            let ids: Vec<&str> = stores
+                .iter()
+                .flat_map(|op| {
+                    operand_ids(op)
+                        .into_iter()
+                        .chain(index_value_ids(&op["index"]))
+                })
+                .collect();
             let mut body = closure(&ids, &self.ops, ready);
             body.extend(stores.into_iter().cloned());
             Some(body)
@@ -273,10 +278,10 @@ impl<'a> Kernel<'a> {
                 let args = self.args(zero);
                 if column {
                     branch(child, valid, |c| {
-                        emit(c, &body, arrays, outer, &args, &mut ready.clone())
+                        self.emit_ops(c, &body, &args, &mut ready.clone())
                     })
                 } else {
-                    emit(child, &body, arrays, outer, &args, &mut ready.clone())
+                    self.emit_ops(child, &body, &args, &mut ready.clone())
                 }
             })?;
         }
@@ -309,10 +314,10 @@ impl<'a> Kernel<'a> {
             let args = self.args(coordinate);
             if column {
                 branch(&child, valid, |c| {
-                    emit(c, &body, arrays, outer, &args, &mut ready.clone())
+                    self.emit_ops(c, &body, &args, &mut ready.clone())
                 })?;
             } else {
-                emit(&child, &body, arrays, outer, &args, &mut ready.clone())?;
+                self.emit_ops(&child, &body, &args, &mut ready.clone())?;
             }
             child.terminate_yield();
             s.register(&loop_op);
@@ -417,7 +422,7 @@ impl<'a> Kernel<'a> {
             branch(&tail, valid, |c| {
                 let mut args = args.clone();
                 args[slot] = r;
-                emit(c, body, arrays, outer, &args, &mut ready.clone())
+                self.emit_ops(c, body, &args, &mut ready.clone())
             })?;
         }
         tail.terminate_yield();

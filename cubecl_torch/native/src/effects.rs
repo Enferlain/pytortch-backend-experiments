@@ -307,8 +307,36 @@ fn validate(
     values: &mut HashMap<String, String>,
     depth: usize,
 ) -> Result<(), Error> {
-    validate_region(ops, buffers, scalars, values, &mut HashSet::new(), depth)
+    validate_region(
+        ops,
+        buffers,
+        scalars,
+        values,
+        &mut HashSet::new(),
+        depth,
+        true,
+        true,
+    )
 }
+pub(crate) fn validate_reduction_op(
+    op: &Value,
+    buffers: &[Value],
+    scalars: &[Value],
+    values: &mut HashMap<String, String>,
+    checked: &mut HashSet<String>,
+) -> Result<(), Error> {
+    validate_region(
+        std::slice::from_ref(op),
+        buffers,
+        scalars,
+        values,
+        checked,
+        0,
+        false,
+        false,
+    )
+}
+#[allow(clippy::too_many_arguments)]
 fn validate_region(
     ops: &[Value],
     buffers: &[Value],
@@ -316,6 +344,8 @@ fn validate_region(
     values: &mut HashMap<String, String>,
     checked: &mut HashSet<String>,
     depth: usize,
+    allow_fp8: bool,
+    allow_atomic_rng: bool,
 ) -> Result<(), Error> {
     if depth > 8 || ops.len() > 4096 {
         return Err("Stage4 region limit".into());
@@ -323,9 +353,15 @@ fn validate_region(
     for op in ops {
         let name = op["op"].as_str().ok_or("operation missing")?;
         if matches!(name, "load" | "store" | "atomic_add") {
+            if name == "atomic_add" && !allow_atomic_rng {
+                return Err("atomic_add unsupported in reduction".into());
+            }
             let buffer = op["buffer"].as_u64().ok_or("memory buffer")? as usize;
             let b = buffers.get(buffer).ok_or("memory buffer out of range")?;
             let ty = op["dtype"].as_str().ok_or("memory dtype")?;
+            if !allow_fp8 && fp8_format(ty).is_some() {
+                return Err("fp8 unsupported in reduction".into());
+            }
             if b["dtype"] != ty
                 || op["semantic_dtype"] != ty
                 || b["access"] != if name == "load" { "read" } else { "write" }
@@ -395,9 +431,14 @@ fn validate_region(
                 &mut inner,
                 &mut inner_checked,
                 depth + 1,
+                allow_fp8,
+                allow_atomic_rng,
             )?;
             let ty = op["dtype"].as_str().ok_or("mask dtype")?;
             let sem_ty = op["semantic_dtype"].as_str().ok_or("mask semantic dtype")?;
+            if !allow_fp8 && (fp8_format(ty).is_some() || fp8_format(sem_ty).is_some()) {
+                return Err("fp8 unsupported in reduction".into());
+            }
             elem(ty)?;
             elem(sem_ty)?;
             if (fp8_format(ty).is_some() || fp8_format(sem_ty).is_some()) && ty != sem_ty {
@@ -416,6 +457,9 @@ fn validate_region(
                 return Err("duplicate SSA".into());
             }
         } else if name == "rand" {
+            if !allow_atomic_rng {
+                return Err("rand unsupported in reduction".into());
+            }
             let args = op["args"].as_array().ok_or("rand operands")?;
             if args.len() != 2
                 || values
@@ -440,6 +484,9 @@ fn validate_region(
                 return Err("duplicate RNG SSA".into());
             }
         } else if name == "randn" {
+            if !allow_atomic_rng {
+                return Err("randn unsupported in reduction".into());
+            }
             let args = op["args"].as_array().ok_or("randn operands")?;
             if args.len() != 2
                 || values
@@ -461,6 +508,9 @@ fn validate_region(
                 return Err("duplicate RNG SSA".into());
             }
         } else if name == "randint64" {
+            if !allow_atomic_rng {
+                return Err("randint64 unsupported in reduction".into());
+            }
             let args = op["args"].as_array().ok_or("randint64 operands")?;
             if args.len() != 4
                 || values
@@ -496,7 +546,7 @@ fn validate_region(
                 scalars,
                 values,
                 depth,
-                true,
+                allow_fp8,
             )?;
         }
     }
@@ -525,6 +575,9 @@ pub(crate) fn emit(
                 IndexType::get(s.ctx()).to_handle(),
                 idx,
             ));
+            if op["validate"] == true {
+                semantic::validate_access(s, op, idx);
+            }
             let ptr = s.register_with_result(&IndexOp::new(
                 s.ctx_mut(),
                 arrays[op["buffer"].as_u64().unwrap() as usize],
@@ -532,7 +585,13 @@ pub(crate) fn emit(
                 None,
             ));
             if op["op"] == "load" {
-                Some(s.register_with_result(&LoadOp::new(s.ctx_mut(), ptr)))
+                let load = LoadOp::new(s.ctx_mut(), ptr);
+                if op["streaming"] == true {
+                    load.set_streaming(s.ctx());
+                } else if op["retained"] == true {
+                    load.set_retained(s.ctx());
+                }
+                Some(s.register_with_result(&load))
             } else {
                 let arg = values[op["args"][0].as_str().unwrap()];
                 if op["op"] == "atomic_add" {

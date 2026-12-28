@@ -5,7 +5,9 @@ mod combine;
 #[cfg(test)]
 mod tests;
 
-use super::analysis::{bind_coordinate, dependencies, operand_ids, validate_description};
+use super::analysis::{
+    bind_coordinate, dependencies, index_value_ids, operand_ids, validate_description,
+};
 use super::combiner::{AccType, Combiner};
 use super::vector::reduction_coefficient;
 use crate::ir::{branch, constant, elem};
@@ -74,6 +76,15 @@ fn vector_stores(body: &[Value], slot: usize) -> bool {
     })
 }
 
+fn ops_have_indirect(ops: &[Value]) -> bool {
+    ops.iter().any(|op| {
+        op["op"] == "indirect"
+            || op["body"]
+                .as_array()
+                .is_some_and(|body| ops_have_indirect(body))
+    })
+}
+
 /// Marks the reduction pass's loads of buffers the per-element pass reads
 /// again as retained (Triton's `evict_last` first loop). Without it a long row
 /// leaves L1 before its second pass: float32 LayerNorm 2048x8192 read 88 MB
@@ -91,6 +102,9 @@ fn retain_reread(mut ops: Vec<Value>) -> Vec<Value> {
         .filter(|op| op["op"] == "store" && op["iteration_scope"] != "outer")
     {
         for id in operand_ids(op) {
+            dependencies(id, &ops, &reductions, &mut direct);
+        }
+        for id in index_value_ids(&op["index"]) {
             dependencies(id, &ops, &reductions, &mut direct);
         }
     }
@@ -284,6 +298,9 @@ fn check_plan(
     }
     validate_description(d)?;
     let ops = d["ops"].as_array().unwrap();
+    if vector_width > 1 && ops_have_indirect(ops) {
+        return Err("reduction vector indirect addressing unsupported".into());
+    }
     let mut shared_arities = SharedArities::default();
     for op in ops.iter().filter(|op| op["op"] == "reduction") {
         let combiner = Combiner::from_descriptor(op)?;
@@ -458,8 +475,10 @@ pub(crate) fn build_physical_codegen(
     } else {
         valid
     };
+    let has_indirect = ops_have_indirect(ops);
     let kernel = Kernel {
         vector_width,
+        has_indirect,
         // Chains beyond the first read past their loop coordinate, so only
         // one-chain plans know every vector lies inside the row.
         exact_vectors: private_accumulators == 1
@@ -562,6 +581,8 @@ pub(crate) fn build_physical_codegen(
 /// fixed before the reduction loop (unit mapping, extents, scratch).
 struct Kernel<'a> {
     vector_width: usize,
+    /// True when the descriptor contains any `"indirect"` op (top-level or inside `masked`).
+    has_indirect: bool,
     /// One chain and an extent that is a constant multiple of the vector
     /// width: every vector lies inside the row, and no ragged tail is emitted.
     exact_vectors: bool,
@@ -658,6 +679,20 @@ impl Kernel<'_> {
         let mut args = self.scalars[1..].to_vec();
         args.push(coordinate);
         args
+    }
+
+    pub(super) fn emit_ops(
+        &self,
+        s: &Scope,
+        ops: &[Value],
+        args: &[IrValue],
+        values: &mut HashMap<String, IrValue>,
+    ) -> Result<(), Error> {
+        if self.has_indirect {
+            crate::effects::emit(s, ops, &self.arrays, self.outer, args, values)
+        } else {
+            crate::semantic::emit(s, ops, &self.arrays, self.outer, args, values)
+        }
     }
 
     fn shared_index(&self, s: &Scope, r: IrValue) -> IrValue {

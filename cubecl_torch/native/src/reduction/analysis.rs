@@ -1,7 +1,8 @@
 //! Schema 3 validation and dataflow: binding the reduction coordinate,
 //! dependency closures and coordinate/effect queries.
 use super::combiner::{AccType, Combiner, CombinerKind};
-use crate::semantic::{MAX_RANK, check_buffers, check_index, validate_ops};
+use crate::effects::validate_reduction_op;
+use crate::semantic::{MAX_RANK, check_buffers, check_index};
 use cubecl_core::ir::pliron::value::Value as IrValue;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -24,6 +25,26 @@ pub(crate) fn bind_coordinate(v: &Value, slot: usize) -> Value {
     }
 }
 
+/// Extracts every `"value"` SSA id referenced inside an index or predicate AST.
+pub(crate) fn index_value_ids(v: &Value) -> Vec<&str> {
+    fn walk<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
+        if v["op"] == "value" {
+            if let Some(id) = v["id"].as_str() {
+                out.push(id);
+            }
+            return;
+        }
+        if let Some(args) = v["args"].as_array() {
+            for arg in args {
+                walk(arg, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(v, &mut out);
+    out
+}
+
 pub(crate) fn dependencies(
     id: &str,
     ops: &[Value],
@@ -37,6 +58,11 @@ pub(crate) fn dependencies(
         for a in op["args"].as_array().unwrap() {
             dependencies(a.as_str().unwrap(), ops, ready, needed);
         }
+        if let Some(index) = op.get("index") {
+            for value_id in index_value_ids(index) {
+                dependencies(value_id, ops, ready, needed);
+            }
+        }
         if let Some(result) = op["result"].as_str() {
             dependencies(result, ops, ready, needed);
         }
@@ -46,6 +72,11 @@ pub(crate) fn dependencies(
             if let Some(a) = v["args"].as_array() {
                 for x in a {
                     dependencies(x.as_str().unwrap(), ops, ready, needed);
+                }
+            }
+            if let Some(index) = v.get("index") {
+                for value_id in index_value_ids(index) {
+                    dependencies(value_id, ops, ready, needed);
                 }
             }
             if let Some(result) = v["result"].as_str() {
@@ -199,6 +230,18 @@ pub(crate) fn validate_description(d: &Value) -> Result<(), Error> {
         Ok(())
     }
     runtime_slots(&d["ops"], defs.len())?;
+    fn indirect_size_invariant(ops: &[Value]) -> Result<(), Error> {
+        for op in ops {
+            if op["op"] == "indirect" && contains_coordinate(&op["size"]) {
+                return Err("indirect size cannot depend on reduction coordinate".into());
+            }
+            if let Some(body) = op["body"].as_array() {
+                indirect_size_invariant(body)?;
+            }
+        }
+        Ok(())
+    }
+    indirect_size_invariant(ops)?;
     let mut bound = bind_coordinate(&Value::Array(ops.clone()), defs.len())
         .as_array()
         .unwrap()
@@ -355,7 +398,8 @@ pub(crate) fn validate_description(d: &Value) -> Result<(), Error> {
         return Err("one to four reductions per cooperative schedule required".into());
     }
     let mut types = HashMap::new();
-    for (original, checked) in ops.iter().zip(&bound) {
+    let mut checked = HashSet::new();
+    for (original, bound_op) in ops.iter().zip(&bound) {
         if original["op"] == "reduction" {
             let acc = original["accumulator_dtype"]
                 .as_str()
@@ -369,14 +413,7 @@ pub(crate) fn validate_description(d: &Value) -> Result<(), Error> {
                 }
             }
         }
-        validate_ops(
-            std::slice::from_ref(checked),
-            buffers,
-            &extended_defs,
-            &mut types,
-            0,
-            false,
-        )?;
+        validate_reduction_op(bound_op, buffers, &extended_defs, &mut types, &mut checked)?;
     }
     let reduced_ids: HashSet<_> = ops
         .iter()
@@ -394,6 +431,9 @@ pub(crate) fn validate_description(d: &Value) -> Result<(), Error> {
             &reduced_ids,
             &mut needed,
         );
+        for value_id in index_value_ids(&store["index"]) {
+            dependencies(value_id, ops, &reduced_ids, &mut needed);
+        }
         if contains_coordinate(&store["index"])
             || ops.iter().any(|op| {
                 op["id"].as_str().is_some_and(|id| needed.contains(id)) && contains_coordinate(op)
@@ -757,5 +797,141 @@ mod tests {
         lossy_with_val["ops"][2]["semantic_dtype"] = json!("float64");
         lossy_with_val["ops"][3]["semantic_dtype"] = json!("float64");
         assert!(validate_description(&lossy_with_val).is_err());
+    }
+
+    #[test]
+    fn indirect_reduction_validation_closure_and_malformed_rejection() {
+        let make_indirect = || {
+            json!({
+                "schema": 3, "index_dtype": "int64",
+                "buffers": [
+                    {"access": "read", "dtype": "int64", "offset": {"op": "constant", "value": 0},
+                     "size": [{"op": "scalar", "slot": 0}, {"op": "scalar", "slot": 1}],
+                     "stride": [{"op": "scalar", "slot": 1}, {"op": "constant", "value": 1}]},
+                    {"access": "read", "dtype": "float32", "offset": {"op": "constant", "value": 0},
+                     "size": [{"op": "scalar", "slot": 2}, {"op": "scalar", "slot": 1}],
+                     "stride": [{"op": "scalar", "slot": 1}, {"op": "constant", "value": 1}]},
+                    {"access": "write", "dtype": "float32", "offset": {"op": "constant", "value": 0},
+                     "size": [{"op": "scalar", "slot": 0}], "stride": [{"op": "constant", "value": 1}]}
+                ],
+                "numel": {"op": "scalar", "slot": 0},
+                "outer": {"op": "scalar", "slot": 0},
+                "reduction_extent": {"op": "scalar", "slot": 1},
+                "scalars": [
+                    {"dtype": "int64", "id": 0, "positive": true},
+                    {"dtype": "int64", "id": 1, "positive": true},
+                    {"dtype": "int64", "id": 2, "positive": true}
+                ],
+                "ops": [
+                    {"op": "load", "id": "idx_raw", "args": [], "buffer": 0, "dtype": "int64",
+                     "semantic_dtype": "int64",
+                     "index": {"op": "add", "args": [
+                         {"op": "mul", "args": [{"op": "linear"}, {"op": "scalar", "slot": 1}]},
+                         {"op": "reduction"}]}},
+                    {"op": "indirect", "id": "idx_chk", "args": ["idx_raw"], "dtype": "int64",
+                     "semantic_dtype": "int64", "bounds": "require_in_range",
+                     "size": {"op": "scalar", "slot": 2}},
+                    {"op": "load", "id": "val", "args": [], "buffer": 1, "dtype": "float32",
+                     "semantic_dtype": "float32",
+                     "index": {"op": "add", "args": [
+                         {"op": "mul", "args": [{"op": "value", "id": "idx_chk"}, {"op": "scalar", "slot": 1}]},
+                         {"op": "reduction"}]}},
+                    {"op": "reduction", "id": "red", "args": ["val"], "dtype": "float32",
+                     "semantic_dtype": "float32", "source_dtype": "float32",
+                     "accumulator_dtype": "float32", "reduction_type": "sum"},
+                    {"op": "store", "args": ["red"], "buffer": 2, "dtype": "float32",
+                     "semantic_dtype": "float32", "index": {"op": "linear"},
+                     "iteration_scope": "outer"}
+                ]
+            })
+        };
+
+        let valid = make_indirect();
+        validate_description(&valid).unwrap();
+
+        // Closure of "val" must include both "idx_chk" and "idx_raw" via op["index"].
+        let ops = valid["ops"].as_array().unwrap();
+        let closed = closure(&["val"], ops, &HashMap::new());
+        let ids: Vec<&str> = closed.iter().filter_map(|op| op["id"].as_str()).collect();
+        assert_eq!(ids, vec!["idx_raw", "idx_chk", "val"]);
+
+        // Indirect inside a masked subblock validates and captures outer index loads.
+        let mut masked = make_indirect();
+        masked["ops"] = json!([
+            {"op": "constant", "id": "pred", "args": [], "dtype": "bool",
+             "semantic_dtype": "bool", "value": true},
+            {"op": "masked", "id": "mval", "args": ["pred"], "dtype": "float32",
+             "semantic_dtype": "float32", "other": 0.0, "result": "val",
+             "body": [
+                 {"op": "load", "id": "idx_raw", "args": [], "buffer": 0, "dtype": "int64",
+                  "semantic_dtype": "int64",
+                  "index": {"op": "add", "args": [
+                      {"op": "mul", "args": [{"op": "linear"}, {"op": "scalar", "slot": 1}]},
+                      {"op": "reduction"}]}},
+                 {"op": "indirect", "id": "idx_chk", "args": ["idx_raw"], "dtype": "int64",
+                  "semantic_dtype": "int64", "bounds": "require_in_range",
+                  "size": {"op": "scalar", "slot": 2}},
+                 {"op": "load", "id": "val", "args": [], "buffer": 1, "dtype": "float32",
+                  "semantic_dtype": "float32",
+                  "index": {"op": "add", "args": [
+                      {"op": "mul", "args": [{"op": "value", "id": "idx_chk"}, {"op": "scalar", "slot": 1}]},
+                      {"op": "reduction"}]}}
+             ]},
+            {"op": "reduction", "id": "red", "args": ["mval"], "dtype": "float32",
+             "semantic_dtype": "float32", "source_dtype": "float32",
+             "accumulator_dtype": "float32", "reduction_type": "sum"},
+            {"op": "store", "args": ["red"], "buffer": 2, "dtype": "float32",
+             "semantic_dtype": "float32", "index": {"op": "linear"},
+             "iteration_scope": "outer"}
+        ]);
+        validate_description(&masked).unwrap();
+
+        // Unchecked SSA in load index rejected.
+        let mut unchecked = make_indirect();
+        unchecked["ops"][2]["index"]["args"][0]["args"][0]["id"] = json!("idx_raw");
+        assert!(validate_description(&unchecked).is_err());
+
+        // Indirect quotient/modulo rejected.
+        let mut div_indirect = make_indirect();
+        div_indirect["ops"][2]["index"] = json!({
+            "op": "floor_div",
+            "args": [{"op": "value", "id": "idx_chk"}, {"op": "constant", "value": 2}]
+        });
+        assert!(validate_description(&div_indirect).is_err());
+
+        // Reduction-varying indirect SSA in an outer store address rejected.
+        let mut varying_outer_store = make_indirect();
+        varying_outer_store["ops"][4]["index"] = json!({"op": "value", "id": "idx_chk"});
+        assert!(validate_description(&varying_outer_store).is_err());
+
+        // atomic_add inside a reduction rejected.
+        let mut atomic = make_indirect();
+        atomic["ops"][4]["op"] = json!("atomic_add");
+        atomic["ops"][4]["effect"] = json!("atomic_rmw");
+        assert!(validate_description(&atomic).is_err());
+
+        // RNG inside a reduction rejected.
+        let mut rng = make_indirect();
+        rng["ops"].as_array_mut().unwrap().insert(
+            0,
+            json!({"op": "constant", "id": "seed", "args": [], "dtype": "int64",
+                   "semantic_dtype": "int64", "value": 1}),
+        );
+        rng["ops"].as_array_mut().unwrap().insert(
+            1,
+            json!({"op": "constant", "id": "ctr", "args": [], "dtype": "int32",
+                   "semantic_dtype": "int32", "value": 0}),
+        );
+        rng["ops"].as_array_mut().unwrap().insert(
+            2,
+            json!({"op": "rand", "id": "r0", "args": ["seed", "ctr"], "dtype": "float32",
+                   "semantic_dtype": "float32", "algorithm": "philox4x32_10_4x_top24"}),
+        );
+        assert!(validate_description(&rng).is_err());
+
+        // Reduction-dependent indirect size rejected.
+        let mut varying_size = make_indirect();
+        varying_size["ops"][1]["size"] = json!({"op": "reduction"});
+        assert!(validate_description(&varying_size).is_err());
     }
 }

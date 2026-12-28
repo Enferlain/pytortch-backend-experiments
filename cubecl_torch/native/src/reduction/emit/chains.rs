@@ -5,7 +5,6 @@ use crate::ir::{branch, constant};
 use crate::reduction::analysis::{closure, operand_ids};
 use crate::reduction::combiner::{Combiner, CombinerKind, compensated_add};
 use crate::reduction::vector::reduction_vector_values;
-use crate::semantic::emit;
 use cubecl_core::ir::{
     OpInserter, Scope,
     dialect::{
@@ -44,11 +43,9 @@ impl<'a> Kernel<'a> {
             cooperation,
             ity,
             unit,
-            outer,
             zero,
             step,
             reduction_extent,
-            ref arrays,
             ..
         } = self;
         let accumulators = (0..private_accumulators)
@@ -125,7 +122,7 @@ impl<'a> Kernel<'a> {
             branch(&child, live, |c| {
                 let args = self.args(coordinate);
                 let mut values = ready.clone();
-                emit(c, &body, arrays, outer, &args, &mut values)?;
+                self.emit_ops(c, &body, &args, &mut values)?;
                 let operands: Vec<_> = value_ids.iter().map(|id| values[*id]).collect();
                 if let Some(ptr) = &pending {
                     let lifted = combiner.lift(c, &operands, Some(coordinate))?;
@@ -323,7 +320,7 @@ impl<'a> Kernel<'a> {
                 reduction_extent,
             ));
             branch(&child, live, |c| {
-                emit(c, &body, arrays, outer, &args, &mut local)?;
+                self.emit_ops(c, &body, &args, &mut local)?;
                 let lifted = combiner.lift(c, &operands(&local), None)?;
                 store_all(c, &pending, &lifted);
                 Ok(())
@@ -332,12 +329,12 @@ impl<'a> Kernel<'a> {
             accumulate(&child, &accumulator, value, None)?;
         } else if column {
             branch(&child, valid, |c| {
-                emit(c, &body, arrays, outer, &args, &mut local)?;
+                self.emit_ops(c, &body, &args, &mut local)?;
                 accumulate(c, &accumulator, operands(&local), Some(coordinate))?;
                 Ok(())
             })?;
         } else if vector_width == 1 {
-            emit(&child, &body, arrays, outer, &args, &mut local)?;
+            self.emit_ops(&child, &body, &args, &mut local)?;
             accumulate(&child, &accumulator, operands(&local), Some(coordinate))?;
         } else if !lane_accumulators.is_empty() {
             self.lane_step(
@@ -457,7 +454,7 @@ impl<'a> Kernel<'a> {
                 let mut args = args.clone();
                 args[slot] = r;
                 let mut values = ready.clone();
-                emit(c, body, arrays, outer, &args, &mut values)?;
+                self.emit_ops(c, body, &args, &mut values)?;
                 accumulate(
                     c,
                     accumulator,
@@ -560,7 +557,7 @@ impl<'a> Kernel<'a> {
                 let mut args = args.clone();
                 args[slot] = r;
                 let mut values = ready.clone();
-                emit(c, body, arrays, outer, &args, &mut values)?;
+                self.emit_ops(c, body, &args, &mut values)?;
                 accumulate(
                     c,
                     accumulator,

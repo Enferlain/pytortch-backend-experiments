@@ -229,7 +229,7 @@ OPS = {
     "indirect_indexing": (
         "core",
         "implemented",
-        "int64 and int32 public indices (internal int8/16/32/uint8 widened to int64 before bounds check), bounds checked on device; not in reductions or masked regions; no indirect quotient/modulo",
+        "int64 and int32 public indices (internal int8/16/32/uint8 widened to int64 before bounds check), bounds checked on device across pointwise, schema-3 reductions (all combiners + split masked Stage-0), and masked subblocks (4z8.25); no atomic_add/RNG/FP8 in reductions and no indirect quotient/modulo",
     ),
     "check_bounds": (
         "core",
@@ -1004,7 +1004,7 @@ SURFACES = {
     "int64 storage": (
         "core",
         "implemented",
-        "load/store (pointwise scalar and 2-lane 16B vector, plus direct non-indirect reduction/CubeK buffers); values feed integer arithmetic and indexing",
+        "load/store (pointwise scalar and 2-lane 16B vector, plus direct and indirect reduction buffers); values feed integer arithmetic and indexing",
     ),
     "float64 storage": (
         "dtypes",
@@ -1080,8 +1080,17 @@ SURFACES = {
     ),
     "indirect indexing inside reductions": (
         "core",
-        "missing",
-        "gather-then-reduce: LM cross-entropy, per-sample modulation in packed batches (4z8.25)",
+        "implemented",
+        (
+            "bounds-checked indirect indexing inside schema-3 reduction kernels "
+            "(all combiners, dynamic shapes, int64/int32 and negative indices, "
+            "multi-dim reductions, and split masked Stage-0) and masked subblocks, "
+            "with zero-tuning deterministic scalar reduction selection "
+            "(F.cross_entropy fwd+bwd, rms_norm_mod fwd+bwd, token_mse fwd+bwd, "
+            "table[idx].sum(-1), x.gather.sum(-1)); vector_width > 1, atomic_add, "
+            "RNG, FP8, and indirect quotient/modulo stay refused (4z8.25; "
+            "follow-up vectorization/fusion tracked on 1gx)"
+        ),
     ),
     "up to 16 buffers per kernel": (
         "core",

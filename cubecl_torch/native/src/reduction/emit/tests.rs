@@ -424,3 +424,120 @@ fn arg_reductions_compile_to_cuda_and_verify_worst_case_56b_shared_accounting() 
     assert_eq!(worst.total_bytes(512), 56 * 512);
     assert!(worst.total_bytes(512) <= 49152);
 }
+
+#[test]
+fn indirect_reductions_and_masked_indirect_compile_to_cuda_and_reject_vector_width() {
+    use cubecl_core::Compiler;
+    use cubecl_cpp::{
+        shared::{CompilationOptions, CppCompiler},
+        target::Cuda,
+    };
+
+    let indirect_desc = json!({
+        "schema": 3, "index_dtype": "int64",
+        "entrypoint": "cubecl5_indirect_red_test",
+        "buffers": [
+            {"access": "read", "dtype": "int64", "offset": {"op": "constant", "value": 0},
+             "size": [{"op": "scalar", "slot": 0}, {"op": "scalar", "slot": 1}],
+             "stride": [{"op": "scalar", "slot": 1}, {"op": "constant", "value": 1}]},
+            {"access": "read", "dtype": "float32", "offset": {"op": "constant", "value": 0},
+             "size": [{"op": "scalar", "slot": 2}, {"op": "scalar", "slot": 1}],
+             "stride": [{"op": "scalar", "slot": 1}, {"op": "constant", "value": 1}]},
+            {"access": "write", "dtype": "float32", "offset": {"op": "constant", "value": 0},
+             "size": [{"op": "scalar", "slot": 0}], "stride": [{"op": "constant", "value": 1}]}
+        ],
+        "numel": {"op": "scalar", "slot": 0},
+        "outer": {"op": "scalar", "slot": 0},
+        "reduction_extent": {"op": "scalar", "slot": 1},
+        "scalars": [
+            {"dtype": "int64", "id": 0, "positive": true},
+            {"dtype": "int64", "id": 1, "positive": true},
+            {"dtype": "int64", "id": 2, "positive": true}
+        ],
+        "ops": [
+            {"op": "load", "id": "idx_raw", "args": [], "buffer": 0, "dtype": "int64",
+             "semantic_dtype": "int64",
+             "index": {"op": "add", "args": [
+                 {"op": "mul", "args": [{"op": "linear"}, {"op": "scalar", "slot": 1}]},
+                 {"op": "reduction"}]}},
+            {"op": "indirect", "id": "idx_chk", "args": ["idx_raw"], "dtype": "int64",
+             "semantic_dtype": "int64", "bounds": "require_in_range",
+             "size": {"op": "scalar", "slot": 2}},
+            {"op": "load", "id": "val", "args": [], "buffer": 1, "dtype": "float32",
+             "semantic_dtype": "float32",
+             "index": {"op": "add", "args": [
+                 {"op": "mul", "args": [{"op": "value", "id": "idx_chk"}, {"op": "scalar", "slot": 1}]},
+                 {"op": "reduction"}]}},
+            {"op": "reduction", "id": "red", "args": ["val"], "dtype": "float32",
+             "semantic_dtype": "float32", "source_dtype": "float32",
+             "accumulator_dtype": "float32", "reduction_type": "sum"},
+            {"op": "store", "args": ["red"], "buffer": 2, "dtype": "float32",
+             "semantic_dtype": "float32", "index": {"op": "linear"},
+             "iteration_scope": "outer"}
+        ]
+    });
+
+    let mut masked_indirect_desc = indirect_desc.clone();
+    masked_indirect_desc["entrypoint"] = json!("cubecl5_masked_indirect_red_test");
+    masked_indirect_desc["ops"] = json!([
+        {"op": "constant", "id": "pred", "args": [], "dtype": "bool",
+         "semantic_dtype": "bool", "value": true},
+        {"op": "masked", "id": "mval", "args": ["pred"], "dtype": "float32",
+         "semantic_dtype": "float32", "other": 0.0, "result": "val",
+         "body": [
+             {"op": "load", "id": "idx_raw", "args": [], "buffer": 0, "dtype": "int64",
+              "semantic_dtype": "int64",
+              "index": {"op": "add", "args": [
+                  {"op": "mul", "args": [{"op": "linear"}, {"op": "scalar", "slot": 1}]},
+                  {"op": "reduction"}]}},
+             {"op": "indirect", "id": "idx_chk", "args": ["idx_raw"], "dtype": "int64",
+              "semantic_dtype": "int64", "bounds": "require_in_range",
+              "size": {"op": "scalar", "slot": 2}},
+             {"op": "load", "id": "val", "args": [], "buffer": 1, "dtype": "float32",
+              "semantic_dtype": "float32",
+              "index": {"op": "add", "args": [
+                  {"op": "mul", "args": [{"op": "value", "id": "idx_chk"}, {"op": "scalar", "slot": 1}]},
+                  {"op": "reduction"}]}}
+         ]},
+        {"op": "reduction", "id": "red", "args": ["mval"], "dtype": "float32",
+         "semantic_dtype": "float32", "source_dtype": "float32",
+         "accumulator_dtype": "float32", "reduction_type": "sum"},
+        {"op": "store", "args": ["red"], "buffer": 2, "dtype": "float32",
+         "semantic_dtype": "float32", "index": {"op": "linear"},
+         "iteration_scope": "outer"}
+    ]);
+
+    let mut compiler = CppCompiler::<Cuda>::default();
+    let opts = CompilationOptions::default();
+
+    for desc in [&indirect_desc, &masked_indirect_desc] {
+        for (wg, strat) in [
+            ([256, 1, 1], "shared_tree"),
+            ([256, 1, 1], "shared_tree_compensated"),
+            ([256, 1, 1], "plane_shared"),
+            ([512, 1, 1], "plane_shared"),
+            ([32, 4, 1], "independent_planes"),
+            ([32, 4, 1], "coalesced_columns"),
+        ] {
+            let def = build_physical(desc, wg, strat, 1, 1, "halving")
+                .unwrap_or_else(|e| panic!("build indirect {strat}: {e}"));
+            let compiled = compiler
+                .compile(def, &opts)
+                .unwrap_or_else(|e| panic!("compile indirect {strat}: {e}"));
+            assert!(
+                compiled.source.contains("__trap"),
+                "expected RequireOp __trap in indirect reduction CUDA source for {strat}"
+            );
+        }
+        // vector_width > 1 must be refused both in emitter and in plan adapter.
+        assert!(build_physical(desc, [256, 1, 1], "plane_shared", 4, 1, "halving").is_err());
+        let mut plan_desc = desc.clone();
+        plan_desc["semantic_schema"] = json!(3);
+        plan_desc["physical_plan"] = json!({
+            "version": 2, "strategy": "plane_shared", "workgroup": [256, 1, 1],
+            "vector_width": 4, "elements_per_unit": 1, "outputs_per_workgroup": 1,
+            "plane_width": 32
+        });
+        assert!(crate::plan::build(&plan_desc).is_err());
+    }
+}
