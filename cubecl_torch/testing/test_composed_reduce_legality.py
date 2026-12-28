@@ -468,15 +468,20 @@ def test_composed_named_rejections():
     plan = PhysicalCandidate(COMPOSED_REDUCE, candidate="cube-held planes=4")
     assert cubek_qualification_reason(plan, multi, ()) is None
 
-    # Frontend-admitted scalar reductions (sum/max/min/prod) are admitted and
-    # qualified, while reduction types outside frontend and shared schema-3
-    # descriptor validation (mean/fmax/online_softmax_reduce) are refused with
-    # a named reason.
-    for scalar_rt in ("max", "min", "prod"):
+    # Frontend-admitted scalar reductions (sum/max/min/fmax/prod) and
+    # online_softmax_reduce are admitted and qualified, while reduction types
+    # outside frontend and shared schema-3 descriptor validation (mean/dot)
+    # are refused with a named reason.
+    for scalar_rt in ("max", "min", "fmax", "prod"):
         rt_d = copy.deepcopy(desc)
         rt_d["ops"][1]["reduction_type"] = scalar_rt
         assert composed_reduce_reason(rt_d, layouts) is None
         assert cubek_qualification_reason(plan, rt_d, ()) is None
+
+    os_d = copy.deepcopy(desc)
+    os_d["ops"][1]["reduction_type"] = "online_softmax_reduce"
+    assert composed_reduce_reason(os_d, layouts) is None
+    assert cubek_qualification_reason(plan, os_d, ()) is None
 
     # Argmax/argmin (index output int64, value accumulator float32) and
     # argmax_value/argmin_value/argmax_with_value/argmin_with_value are admitted
@@ -509,7 +514,7 @@ def test_composed_named_rejections():
         assert composed_reduce_reason(arg_d, layouts) is None
         assert cubek_qualification_reason(plan, arg_d, ()) is None
 
-    for unsupported_rt in ("mean", "fmax", "online_softmax_reduce"):
+    for unsupported_rt in ("mean", "dot"):
         bad_red = copy.deepcopy(desc)
         bad_red["ops"][1]["reduction_type"] = unsupported_rt
         assert f"{unsupported_rt} reduction" in composed_reduce_reason(bad_red, layouts)
@@ -533,7 +538,7 @@ def test_composed_named_rejections():
         },
     )
     assert (
-        "reduction_component requires a Welford or arg*_with_value reduction"
+        "reduction_component requires a Welford, online_softmax_reduce, or arg*_with_value reduction"
         in composed_reduce_reason(welf_bad_comp, layouts)
     )
 
@@ -623,7 +628,7 @@ def test_composed_qualified_in_default_admission_and_supports_rule_and_holdout(
     non_acc["ops"][1]["accumulator_dtype"] = "float16"
     assert cubek_qualification_reason(plan, non_acc, ()) == COMPOSED_UNQUALIFIED_REASON
     bad_red = copy.deepcopy(desc)
-    bad_red["ops"][1]["reduction_type"] = "online_softmax_reduce"
+    bad_red["ops"][1]["reduction_type"] = "dot"
     assert cubek_qualification_reason(plan, bad_red, ()) == COMPOSED_UNQUALIFIED_REASON
     # Milestone 2B coupled Welford reduction with `reduction_component` is qualified in default admission.
     welf_desc = copy.deepcopy(desc)

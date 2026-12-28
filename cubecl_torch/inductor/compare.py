@@ -17,7 +17,10 @@ from cubecl_torch.inductor.reduction_predicates import (
     direct_arg_value_output,
     direct_exact_reduction_output,
     direct_fp_prod_output,
+    direct_online_softmax_max_output,
+    direct_online_softmax_sum_output,
     exact_reduction,
+    online_softmax_reduction,
     prod_reduction,
     welford_reduction,
     welford_weight_output,
@@ -38,6 +41,8 @@ FP64_REDUCTION_GUARD_VERSION = "fp64-elementwise-v1"
 FP_PROD_GUARD_VERSION = "fp-prod-elementwise-v1"
 FP_PROD_CONSUMER_GUARD_VERSION = "fp-prod-consumer-v1"
 EXACT_CONSUMER_GUARD_VERSION = "exact-combiner-consumer-v1"
+ONLINE_SOFTMAX_SUM_GUARD_VERSION = "online-softmax-sum-elementwise-v1"
+ONLINE_SOFTMAX_CONSUMER_GUARD_VERSION = "online-softmax-consumer-v1"
 # Scoped elementwise binary64 Welford guard: preserves condition-aware
 # reassociation on ill-conditioned high-offset rows (e.g. offset/std ~ 1e11)
 # while rejecting small-output corruption hidden behind large-magnitude rows.
@@ -343,7 +348,11 @@ def compare(actual, expected, semantic, plan=None):
             e_c = e if e.is_contiguous() else e.contiguous()
             assert torch.equal(a_c.view(bits_dt), e_c.view(bits_dt))
         return
-    if direct_exact_reduction_output(semantic) or welford_weight_output(semantic):
+    if (
+        direct_exact_reduction_output(semantic)
+        or direct_online_softmax_max_output(semantic)
+        or welford_weight_output(semantic)
+    ):
         # Direct max/min/arg outputs and Welford weights (element counts) are
         # order-independent: a candidate that differs from the baseline beyond
         # NaN payload is a codegen bug, not reassociation. Direct FP32/FP64
@@ -408,6 +417,53 @@ def compare(actual, expected, semantic, plan=None):
                 "plan": plan.to_dict() if plan is not None else None,
                 "finite_max_abs_difference": largest,
                 "corruption_guard": EXACT_CONSUMER_GUARD_VERSION,
+                "sanity_limit": guard,
+            }
+        )
+    elif direct_online_softmax_sum_output(semantic):
+        # Direct non-negative normalization sum from online_softmax_reduce:
+        # compare elementwise (zero additive cancellation; never inherits FP32
+        # sum's coarse 2.0 + 0.01*magnitude cancellation guard).
+        largest, guard = _check_elementwise_reduction(
+            actual,
+            expected,
+            rtol=rtol,
+            atol=atol,
+            check_finite_match=False,
+            label="online-softmax sum",
+        )
+        EVENTS.append(
+            {
+                "event": "reduction_comparison",
+                "policy": NUMERICAL_POLICY,
+                "plan": plan.to_dict() if plan is not None else None,
+                "finite_max_abs_difference": largest,
+                "corruption_guard": ONLINE_SOFTMAX_SUM_GUARD_VERSION,
+                "sanity_limit": guard,
+            }
+        )
+    elif (
+        online_softmax_reduction(semantic)
+        and not welford_reduction(semantic)
+        and not prod_reduction(semantic)
+    ):
+        # Computed consumers of online_softmax_reduce (softmax, log_softmax,
+        # backward gradients): elementwise tolerance without coarse sum guard.
+        largest, guard = _check_elementwise_reduction(
+            actual,
+            expected,
+            rtol=rtol,
+            atol=atol,
+            check_finite_match=False,
+            label="online-softmax consumer",
+        )
+        EVENTS.append(
+            {
+                "event": "reduction_comparison",
+                "policy": NUMERICAL_POLICY,
+                "plan": plan.to_dict() if plan is not None else None,
+                "finite_max_abs_difference": largest,
+                "corruption_guard": ONLINE_SOFTMAX_CONSUMER_GUARD_VERSION,
                 "sanity_limit": guard,
             }
         )
@@ -636,7 +692,9 @@ def exclusion(actual, expected, semantic, error):
         any_finite, largest, magnitude = _max_finite_diff(actual, expected, double=True)
         record["max_abs_difference"] = largest if any_finite else None
         if semantic["schema"] == 3 and not (
-            direct_exact_reduction_output(semantic) or welford_weight_output(semantic)
+            direct_exact_reduction_output(semantic)
+            or direct_online_softmax_max_output(semantic)
+            or welford_weight_output(semantic)
         ):
             if direct_fp_prod_output(semantic):
                 rtol, atol = prod_tolerances(actual.dtype)
@@ -654,6 +712,26 @@ def exclusion(actual, expected, semantic, error):
                 record["offending_abs_difference"] = worst_diff if any_finite else None
                 record["guard"] = worst_bound if any_finite else atol
                 record["guard_version"] = EXACT_CONSUMER_GUARD_VERSION
+            elif direct_online_softmax_sum_output(semantic):
+                rtol, atol = tolerances(actual.dtype, semantic)
+                worst_diff, worst_bound = _f64_elementwise_worst(
+                    actual, expected, rtol=rtol, atol=atol
+                )
+                record["offending_abs_difference"] = worst_diff if any_finite else None
+                record["guard"] = worst_bound if any_finite else atol
+                record["guard_version"] = ONLINE_SOFTMAX_SUM_GUARD_VERSION
+            elif (
+                online_softmax_reduction(semantic)
+                and not welford_reduction(semantic)
+                and not prod_reduction(semantic)
+            ):
+                rtol, atol = tolerances(actual.dtype, semantic)
+                worst_diff, worst_bound = _f64_elementwise_worst(
+                    actual, expected, rtol=rtol, atol=atol
+                )
+                record["offending_abs_difference"] = worst_diff if any_finite else None
+                record["guard"] = worst_bound if any_finite else atol
+                record["guard_version"] = ONLINE_SOFTMAX_CONSUMER_GUARD_VERSION
             elif prod_reduction(semantic):
                 rtol, atol = tolerances(actual.dtype, semantic)
                 worst_diff, worst_bound = _f64_elementwise_worst(

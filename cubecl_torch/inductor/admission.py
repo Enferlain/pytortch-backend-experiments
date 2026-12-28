@@ -422,6 +422,7 @@ FP8 = tuple(
 )
 # Inductor upcasts Welford inputs to float32 before reducing.
 WELFORD = ("welford_reduce", "welford_combine")
+ONLINE_SOFTMAX = ("online_softmax_reduce",)
 ARG_INDEX_REDUCTIONS = ("argmax", "argmin")
 ARG_VALUE_REDUCTIONS = ("argmax_value", "argmin_value")
 ARG_WITH_VALUE = ("argmax_with_value", "argmin_with_value")
@@ -431,9 +432,11 @@ REDUCTIONS = (
     "prod",
     "max",
     "min",
+    "fmax",
     "any",
     "xor_sum",
     *WELFORD,
+    *ONLINE_SOFTMAX,
     *ARG_REDUCTIONS,
 )
 
@@ -449,6 +452,21 @@ def reduction_supported(dtype, src_dtype, reduction_type, value_dtypes=None):
         ):
             return False
         return value_dtypes is None or all(t in FLOATS for t in value_dtypes)
+    if reduction_type in ONLINE_SOFTMAX:
+        if (dtype, src_dtype) not in (
+            (torch.float32, torch.float32),
+            (torch.float64, torch.float64),
+        ):
+            return False
+        return value_dtypes is None or (
+            len(value_dtypes) in (1, 2) and all(t in FLOATS for t in value_dtypes)
+        )
+    if reduction_type == "fmax":
+        if dtype not in FLOATS or src_dtype not in FLOATS:
+            return False
+        return value_dtypes is None or (
+            len(value_dtypes) == 1 and all(t in FLOATS for t in value_dtypes)
+        )
     if reduction_type in ARG_REDUCTIONS:
         if src_dtype not in VALUES:
             return False
@@ -493,6 +511,19 @@ def welford_component(node):
         and source.target == "reduction"
         and source.args[3] in WELFORD
         and node.args[1] in (0, 1, 2)
+    )
+
+
+def online_softmax_component(node):
+    """``getitem(reduction(...), k)``: max (0) or sum (1) of online_softmax_reduce."""
+    source = node.args[0] if node.args else None
+    return (
+        node.target is operator.getitem
+        and getattr(source, "op", None) == "call_method"
+        and source.target == "reduction"
+        and source.args[3] in ONLINE_SOFTMAX
+        and type(node.args[1]) is int
+        and node.args[1] in (0, 1)
     )
 
 
@@ -606,6 +637,7 @@ OP_RULES = {
     **dict.fromkeys(
         ("maximum", "minimum"), (VALUES, "same", "unsupported extrema operands")
     ),
+    "fmaximum": (FLOATS, "same", "fmaximum operands must be floating"),
     **dict.fromkeys(
         ("bitwise_and", "bitwise_or", "bitwise_xor", "bitwise_not"),
         (tuple(INTEGERS), "same", "bitwise operands must be integer or bool values"),
@@ -1139,7 +1171,10 @@ def body_reasons(n, path):
             ):
                 return f"operation subblock {op.target} unsupported"
         elif op.op == "call_function" and (
-            welford_component(op) or arg_component(op) or frexp_component(op)
+            welford_component(op)
+            or online_softmax_component(op)
+            or arg_component(op)
+            or frexp_component(op)
         ):
             pass
         elif op.op not in ("placeholder", "output", "get_attr"):
@@ -1239,11 +1274,17 @@ def body_reasons(n, path):
             elif target == "reduction":
                 reduction_type = operation.args[3]
                 raw_values = operation.args[4]
-                if reduction_type in ARG_REDUCTIONS and isinstance(raw_values, tuple):
+                if reduction_type in ARG_REDUCTIONS and isinstance(
+                    raw_values, (tuple, list)
+                ):
                     raise UnsupportedCubeCL(
                         f"unsupported 2-tuple logical-index {reduction_type} reduction"
                     )
-                values = raw_values if isinstance(raw_values, tuple) else (raw_values,)
+                values = (
+                    raw_values
+                    if isinstance(raw_values, (tuple, list))
+                    else (raw_values,)
+                )
                 if not reduction_supported(
                     operation.args[1],
                     operation.args[2],
@@ -1306,7 +1347,8 @@ def body_reasons(n, path):
             source, index = operation.args
             types[operation] = types.get(source) if index == 0 else torch.int64
         elif operation.op == "call_function":
-            # A Welford component (mean, m2 or weight): inherits the Welford reduction dtype (float32 or float64).
+            # A Welford (mean, m2, weight) or online_softmax_reduce (max, sum)
+            # component: inherits the reduction dtype (float32 or float64).
             source = operation.args[0] if operation.args else None
             types[operation] = types.get(source, torch.float32)
         elif operation.op == "output":

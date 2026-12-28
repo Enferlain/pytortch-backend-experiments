@@ -20,8 +20,10 @@ NON_EMPTY_REDUCTION_TYPES = frozenset(
     {
         "max",
         "min",
+        "fmax",
         "welford_reduce",
         "welford_combine",
+        "online_softmax_reduce",
         "argmax",
         "argmin",
         "argmax_value",

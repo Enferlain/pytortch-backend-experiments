@@ -119,7 +119,7 @@ def test_reductions_not_admitted_name_their_type(tmp_path):
     from cubecl_torch.inductor import admission, legality
 
     # Genuinely unadmitted reduction types are rejected with their type named.
-    for unadmitted in ("fmax", "online_softmax_reduce", "dot"):
+    for unadmitted in ("dot", "mean"):
         assert not admission.reduction_supported(
             torch.float32, torch.float32, unadmitted
         )

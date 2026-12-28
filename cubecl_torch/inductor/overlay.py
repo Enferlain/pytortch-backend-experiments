@@ -61,6 +61,24 @@ def _install(precision_casts):
         return device_scheduling(self)
 """
     edits = {
+        "fx_passes/post_grad.py": [
+            (
+                """    return (
+        config.online_softmax
+        and device_type in ["cuda", "xpu"]
+        and getattr(config, f"{device_type}_backend") == "triton"
+    )""",
+                """    backend = getattr(config, f"{device_type}_backend")
+    return (
+        config.online_softmax
+        and device_type in ["cuda", "xpu"]
+        and (
+            backend == "triton"
+            or (device_type == "cuda" and str(backend).startswith("cubecl_torch_"))
+        )
+    )""",
+            ),
+        ],
         "choices.py": [
             (
                 "    def reduction_split_factor(\n",
@@ -212,7 +230,12 @@ def _install(precision_casts):
         edited[file] = after
         # New precision hunks use zero context so a blank unified-diff context
         # marker is not recorded as trailing whitespace in this tracked artifact.
-        context = 0 if file in precision_files or file in {"choices.py", "ir.py"} else 3
+        context = (
+            0
+            if file in precision_files
+            or file in {"choices.py", "ir.py", "fx_passes/post_grad.py"}
+            else 3
+        )
         patches.extend(
             difflib.unified_diff(
                 before.splitlines(True),

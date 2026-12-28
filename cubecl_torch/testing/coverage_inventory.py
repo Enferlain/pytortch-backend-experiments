@@ -500,8 +500,8 @@ OPS = {
     ),
     "fmaximum": (
         "reduce-softmax",
-        "missing",
-        "combine of the fmax reduction; only producer is the two-pass softmax fallback",
+        "implemented",
+        "float64/32/16/bf16 non-NaN-propagating max (FMaxOp / IEEE maxNum); integers, bool, and FP8 refused",
     ),
     "floor": (
         "extrema",
@@ -885,8 +885,12 @@ REDUCTIONS = {
     ),
     "fmax": (
         "reduce-softmax",
-        "missing",
-        "only producer is Inductor's two-pass softmax fallback",
+        "implemented",
+        (
+            "float64/32/16/bf16 non-NaN-propagating float max (Monoid::FMax with exact "
+            "NaN identity, FMaxOp, plane_max); topology-invariant all-NaN -> NaN and "
+            "bit-exact -0.0 preservation; empty extent == 0 refused at runtime"
+        ),
     ),
     "argmax": (
         "reduce-arg",
@@ -966,7 +970,17 @@ REDUCTIONS = {
             "and masked first stages; every non-sum-only plan, split, dynamic"
         ),
     ),
-    "online_softmax_reduce": ("reduce-softmax", "missing", ""),
+    "online_softmax_reduce": (
+        "reduce-softmax",
+        "implemented",
+        (
+            "float64 and float32 coupled (max, sum) reduction (1-arg streaming/split "
+            "and 2-arg split combine, OnlineSoftmaxPair with vector-max accumulation); "
+            "persistent 1-arg rows lower via two-pass fmax + sum(exp); enabled via "
+            "post_grad prepare_softmax_online overlay (honors config.online_softmax=False); "
+            "empty extent == 0 refused at runtime"
+        ),
+    ),
     "dot": ("templates", "missing", ""),
 }
 

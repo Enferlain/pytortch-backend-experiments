@@ -27,10 +27,12 @@ REDUCTION_TYPES = frozenset(
         "prod",
         "max",
         "min",
+        "fmax",
         "any",
         "xor_sum",
         "welford_reduce",
         "welford_combine",
+        "online_softmax_reduce",
         *ARG_REDUCTION_TYPES,
     }
 )
@@ -39,6 +41,7 @@ REDUCTION_TYPES = frozenset(
 COMPOSED_REDUCTION_TYPES = REDUCTION_TYPES
 COMPOSED_QUALIFIED_REDUCTION_TYPES = COMPOSED_REDUCTION_TYPES
 WELFORD_REDUCTION_TYPES = frozenset({"welford_reduce", "welford_combine"})
+ONLINE_SOFTMAX_REDUCTION_TYPES = frozenset({"online_softmax_reduce"})
 COMPOSED_ACCUMULATOR_DTYPES = frozenset(
     {"float32", "float64", "int8", "int16", "int32", "int64", "uint8", "bool"}
 )
@@ -47,7 +50,7 @@ EXACT_ACCUMULATOR_DTYPES = frozenset(
 )
 FLOAT_DTYPES = frozenset({"float32", "float64", "float16", "bfloat16"})
 EXACT_REDUCTION_TYPES = frozenset(
-    {"max", "min", "any", "xor_sum", *ARG_REDUCTION_TYPES}
+    {"max", "min", "fmax", "any", "xor_sum", *ARG_REDUCTION_TYPES}
 )
 SUM_ONLY_STRATEGIES = frozenset(
     {
@@ -58,7 +61,7 @@ SUM_ONLY_STRATEGIES = frozenset(
     }
 )
 FUSED_REDUCTION_TYPES = frozenset(
-    {"sum", "prod", "max", "min", "any", "xor_sum", "argmax", "argmin"}
+    {"sum", "prod", "max", "min", "fmax", "any", "xor_sum", "argmax", "argmin"}
 )
 # CubeK vectorizes by shape and strides alone (runtime/bridge.py ALIGNMENT).
 CUBEK_ALIGNMENT = 16
@@ -249,6 +252,76 @@ def welford_weight_output(semantic):
     """A Welford kernel storing its weight: an element count, exact in any order."""
     comps = stored_components(semantic)
     return bool(comps) and all(c == 2 for c in comps)
+
+
+def online_softmax_reduction(semantic):
+    """A reduction kernel containing an ``online_softmax_reduce`` op."""
+    return semantic.get("schema") == 3 and any(
+        op.get("op") == "reduction"
+        and op.get("reduction_type") in ONLINE_SOFTMAX_REDUCTION_TYPES
+        for op in semantic.get("ops", ())
+    )
+
+
+def _direct_online_softmax_components(semantic):
+    """Return the component index (`0` = max, `1` = sum) written directly by each
+    store of an ``online_softmax_reduce`` op (allowing only ``cast`` pass-throughs),
+    or ``None`` if there are no stores, any store writes a computed consumer, or
+    any upstream reduction is non-exact."""
+    if semantic.get("schema") != 3:
+        return None
+    all_ops = list(_iter_ops(semantic.get("ops", ())))
+    ops = {op.get("id"): op for op in all_ops if "id" in op}
+    reds = [op for op in all_ops if op.get("op") == "reduction"]
+    if not reds or not all(
+        op.get("reduction_type") in ONLINE_SOFTMAX_REDUCTION_TYPES
+        or combiner_is_exact(op)
+        for op in reds
+    ):
+        return None
+    stores = [op for op in all_ops if op.get("op") == "store"]
+    if not stores:
+        return None
+    found = []
+    for store in stores:
+        args = store.get("args") or ()
+        if not args or not isinstance(args[0], str):
+            return None
+        node = ops.get(args[0])
+        while node is not None and node.get("op") == "cast":
+            nargs = node.get("args") or ()
+            node = ops.get(nargs[0]) if nargs and isinstance(nargs[0], str) else None
+        if node is None:
+            return None
+        if node.get("op") == "reduction_component":
+            nargs = node.get("args") or ()
+            src = ops.get(nargs[0]) if nargs and isinstance(nargs[0], str) else None
+            if (
+                src is None
+                or src.get("reduction_type") not in ONLINE_SOFTMAX_REDUCTION_TYPES
+            ):
+                return None
+            found.append(node.get("index"))
+        elif (
+            node.get("op") == "reduction"
+            and node.get("reduction_type") in ONLINE_SOFTMAX_REDUCTION_TYPES
+        ):
+            found.append(0)
+        else:
+            return None
+    return found
+
+
+def direct_online_softmax_max_output(semantic):
+    """Direct ``online_softmax_reduce`` component 0 (``max``): exact in any order."""
+    comps = _direct_online_softmax_components(semantic)
+    return bool(comps) and all(c == 0 for c in comps)
+
+
+def direct_online_softmax_sum_output(semantic):
+    """Direct ``online_softmax_reduce`` component 1 (non-negative normalization ``sum``)."""
+    comps = _direct_online_softmax_components(semantic)
+    return bool(comps) and all(c == 1 for c in comps)
 
 
 def affine(tree, scalars):

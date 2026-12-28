@@ -995,6 +995,14 @@ class CubeCLKernel(SIMDKernel):
         m2 = ops.reduction(dtype, dtype, "sum", ops.mul(dx, dx))
         return OpsWrapper._unwrap((mean, m2, rnumel))
 
+    def prepare_softmax_twopass_fallback(self, dtype, value):
+        """Inductor's persistent two-pass softmax fallback (fmax + sum(exp(x - vmax)))."""
+        vmax = ops.reduction(dtype, dtype, "fmax", value)
+        sub = ops.sub(value, vmax)
+        exp = ops.exp(sub)
+        vsum = ops.reduction(dtype, dtype, "sum", exp)
+        return OpsWrapper._unwrap((vmax, vsum))
+
     def reduction(self, dtype, src_dtype, reduction_type, value):
         if (
             reduction_type == "welford_reduce"
@@ -1017,6 +1025,32 @@ class CubeCLKernel(SIMDKernel):
                 dtype, src_dtype, reduction_type, values, components=3
             )
             return components
+        if reduction_type == "online_softmax_reduce":
+            if not reduction_supported(dtype, src_dtype, reduction_type):
+                raise UnsupportedCubeCL(
+                    f"unsupported reduction {reduction_type} over {src_dtype} -> {dtype}"
+                )
+            is_tuple = isinstance(value, (tuple, list))
+            if (
+                not is_tuple
+                and dtype == src_dtype
+                and dtype in (torch.float32, torch.float64)
+                and InductorChoices.should_use_persistent_reduction(
+                    self.features, False
+                )
+            ):
+                # Persistent register-held rows mirror Triton's two-pass fallback
+                # (1 exp/elem instead of online rescaling).
+                return self.prepare_softmax_twopass_fallback(dtype, value)
+            values = tuple(value) if is_tuple else (value,)
+            if len(values) not in (1, 2):
+                raise UnsupportedCubeCL(
+                    f"online_softmax_reduce takes 1 or 2 operand(s), got {len(values)}"
+                )
+            _, components = self.emit_reduction(
+                dtype, src_dtype, reduction_type, values, components=2
+            )
+            return components
         if reduction_type in ARG_REDUCTIONS:
             if isinstance(value, tuple):
                 raise UnsupportedCubeCL(
@@ -1032,6 +1066,7 @@ class CubeCLKernel(SIMDKernel):
             "prod",
             "max",
             "min",
+            "fmax",
             "any",
             "xor_sum",
         ) or not reduction_supported(dtype, src_dtype, reduction_type):

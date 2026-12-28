@@ -25,6 +25,7 @@ from cubecl_torch.inductor.reduction_predicates import (
     CUBEK_UNQUALIFIED_REASON,
     FLOAT_DTYPES,
     FUSED_REDUCTION_TYPES,
+    ONLINE_SOFTMAX_REDUCTION_TYPES,
     WELFORD_REDUCTION_TYPES,
     _iter_ops,
     affine,
@@ -151,6 +152,16 @@ def fused_operand(semantic, layouts):
     if rtype == "xor_sum" and acc in FLOAT_DTYPES:
         return refused(
             f"fused reduce: xor_sum requires integer/bool accumulator, got {acc}"
+        )
+    if rtype == "fmax" and (
+        acc not in ("float32", "float64")
+        or (
+            reduction.get("source_dtype") is not None
+            and reduction.get("source_dtype") not in FLOAT_DTYPES
+        )
+    ):
+        return refused(
+            f"fused reduce: fmax requires float32/float64 accumulator and float source, got {acc}"
         )
     if any(op["op"] in ("rand", "randn", "randint64", "load_seed") for op in ops):
         # The emitter replays them from the recorded indices, but no test has
@@ -283,9 +294,19 @@ def composed_operand(semantic, layouts, scalars=()):
             return refused(
                 f"composed reduce: xor_sum requires integer/bool accumulator, got {acc}"
             )
-        if rtype in WELFORD_REDUCTION_TYPES and acc not in ("float32", "float64"):
+        if rtype in (
+            *WELFORD_REDUCTION_TYPES,
+            *ONLINE_SOFTMAX_REDUCTION_TYPES,
+            "fmax",
+        ) and (
+            acc not in ("float32", "float64")
+            or (
+                reduction.get("source_dtype") is not None
+                and reduction.get("source_dtype") not in FLOAT_DTYPES
+            )
+        ):
             return refused(
-                f"composed reduce: {rtype} requires float32/float64 accumulator, got {acc}"
+                f"composed reduce: {rtype} requires float32/float64 accumulator and float source, got {acc}"
             )
         if expected_acc is None:
             expected_acc = acc
@@ -294,12 +315,18 @@ def composed_operand(semantic, layouts, scalars=()):
                 f"composed reduce: uniform accumulator dtype required, found mixed "
                 f"{expected_acc} and {acc}"
             )
-        expected_args = 3 if rtype == "welford_combine" else 1
         actual_args = len(reduction.get("args") or ())
-        if actual_args != expected_args:
-            return refused(
-                f"composed reduce: {rtype} takes {expected_args} operand(s), got {actual_args}"
-            )
+        if rtype in ONLINE_SOFTMAX_REDUCTION_TYPES:
+            if actual_args not in (1, 2):
+                return refused(
+                    f"composed reduce: {rtype} takes 1 or 2 operand(s), got {actual_args}"
+                )
+        else:
+            expected_args = 3 if rtype == "welford_combine" else 1
+            if actual_args != expected_args:
+                return refused(
+                    f"composed reduce: {rtype} takes {expected_args} operand(s), got {actual_args}"
+                )
     for comp in components:
         args = comp.get("args") or ()
         target = reduction_by_id.get(args[0]) if len(args) == 1 else None
@@ -309,6 +336,16 @@ def composed_operand(semantic, layouts, scalars=()):
             if type(idx) is not int or idx not in (0, 1, 2):
                 return refused(
                     f"composed reduce: reduction_component index {idx!r} out of range (expected 0..3)"
+                )
+            if comp.get("dtype") != target.get("accumulator_dtype"):
+                return refused(
+                    f"composed reduce: unsupported reduction_component dtype {comp.get('dtype')}"
+                )
+        elif target_rtype in ONLINE_SOFTMAX_REDUCTION_TYPES:
+            idx = comp.get("index")
+            if type(idx) is not int or idx not in (0, 1):
+                return refused(
+                    f"composed reduce: reduction_component index {idx!r} out of range (expected 0..2)"
                 )
             if comp.get("dtype") != target.get("accumulator_dtype"):
                 return refused(
@@ -329,7 +366,8 @@ def composed_operand(semantic, layouts, scalars=()):
                 )
         else:
             return refused(
-                "composed reduce: reduction_component requires a Welford or arg*_with_value reduction"
+                "composed reduce: reduction_component requires a Welford, "
+                "online_softmax_reduce, or arg*_with_value reduction"
             )
 
     def _index_uses_reduction(node):
@@ -488,6 +526,25 @@ def cubek_qualification_reason(plan, semantic, scalars):
                 rtype not in COMPOSED_QUALIFIED_REDUCTION_TYPES
                 or r.get("dtype") != expected_dtype
                 or r.get("accumulator_dtype") != acc
+                or (
+                    rtype
+                    in (
+                        *WELFORD_REDUCTION_TYPES,
+                        *ONLINE_SOFTMAX_REDUCTION_TYPES,
+                        "fmax",
+                    )
+                    and (
+                        acc not in ("float32", "float64")
+                        or (
+                            r.get("source_dtype") is not None
+                            and r.get("source_dtype") not in FLOAT_DTYPES
+                        )
+                    )
+                )
+                or (
+                    rtype in ONLINE_SOFTMAX_REDUCTION_TYPES
+                    and len(r.get("args") or ()) not in (1, 2)
+                )
             ):
                 return COMPOSED_UNQUALIFIED_REASON
         for c in comp_ops:
@@ -496,10 +553,21 @@ def cubek_qualification_reason(plan, semantic, scalars):
             if target is None:
                 return COMPOSED_UNQUALIFIED_REASON
             target_rtype = target.get("reduction_type")
+            idx = c.get("index")
+            if target_rtype in WELFORD_REDUCTION_TYPES:
+                valid_idx = type(idx) is int and idx in (0, 1, 2)
+            elif target_rtype in (
+                *ONLINE_SOFTMAX_REDUCTION_TYPES,
+                *ARG_WITH_VALUE_REDUCTION_TYPES,
+            ):
+                valid_idx = type(idx) is int and idx in (0, 1)
+            else:
+                valid_idx = False
+            if not valid_idx:
+                return COMPOSED_UNQUALIFIED_REASON
             expected_c_dtype = (
                 "int64"
-                if target_rtype in ARG_WITH_VALUE_REDUCTION_TYPES
-                and c.get("index") == 1
+                if target_rtype in ARG_WITH_VALUE_REDUCTION_TYPES and idx == 1
                 else acc
             )
             if c.get("dtype") != expected_c_dtype:
@@ -517,6 +585,16 @@ def cubek_qualification_reason(plan, semantic, scalars):
             or reductions[0].get("dtype") != expected_red_dtype
             or (rtype == "any" and acc != "bool")
             or (rtype == "xor_sum" and acc in FLOAT_DTYPES)
+            or (
+                rtype == "fmax"
+                and (
+                    acc not in ("float32", "float64")
+                    or (
+                        reductions[0].get("source_dtype") is not None
+                        and reductions[0].get("source_dtype") not in FLOAT_DTYPES
+                    )
+                )
+            )
         ):
             return unqualified
         return None

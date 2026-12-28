@@ -28,7 +28,7 @@ Statuses:
 | `reduce-extrema` | Max/min reductions. softmax, cross-entropy, amax scaling. | `reduce`, `extrema` | 4x9.7 | 2 | 0 | 0 |
 | `reduce-arg` | Argmax/argmin reductions. Value plus index accumulators. | `reduce`, `reduce-extrema`, `int` | 4x9.8 | 6 | 0 | 0 |
 | `reduce-other` | any, prod and xor_sum reductions. any covers GradScaler/isfinite checks. | `reduce`, `int` | 4x9.9 | 3 | 0 | 0 |
-| `reduce-softmax` | Online softmax reductions. Inductor's fused max+sum softmax lowering. | `reduce`, `reduce-extrema`, `transcendental` | 4x9.10 | 0 | 0 | 3 |
+| `reduce-softmax` | Online softmax reductions. Inductor's fused max+sum softmax lowering. | `reduce`, `reduce-extrema`, `transcendental` | 4x9.10 | 3 | 0 | 0 |
 | `index` | Index-expression and reduction-shape completeness. Max/Min and Abs in layouts and indices, provable divisor positivity, float constants in index math, multi-dim reductions. | - | 4z8.18, 4z8.8, 4z8.7, 4z8.22, 4z8.26 | 4 | 0 | 0 |
 | `dtypes` | Storage dtypes beyond float32/16/bf16, bool and int64. float64, fp8, int8/16/32, uint8 storage. | `int`, `policy` | 4x9.11 | 3 | 0 | 0 |
 | `effects` | Mutation, in-place buffers and scatter. Unified read_write/partial_write contract, user-visible & functionalized mutations, pointwise INPLACE_BUFFERS reuse, extended PTX atomic_add (f32/f64/f16/i32/i64 on sm_80+, bf16 on sm_90+), partial-index indirect stores, and MASKED_SCATTER_WITH_INDEX; deterministic scatter backward (fm5) remains open. | - | 4z8.9, 4z8.31, fm5, 4x9.12 | 3 | 0 | 1 |
@@ -104,7 +104,7 @@ Statuses:
 | `logical_xor` | `int` | implemented | bool operands (Inductor converts the aten op's inputs); bool result |
 | `minimum` | `extrema` | implemented | float64/32/16/bf16 compute: NaN-propagating, -0 < +0; integers signed or unsigned by dtype; bool as or/and |
 | `maximum` | `extrema` | implemented | float64/32/16/bf16 compute: NaN-propagating, -0 < +0; integers signed or unsigned by dtype; bool as or/and |
-| `fmaximum` | `reduce-softmax` | missing | combine of the fmax reduction; only producer is the two-pass softmax fallback |
+| `fmaximum` | `reduce-softmax` | implemented | float64/32/16/bf16 non-NaN-propagating max (FMaxOp / IEEE maxNum); integers, bool, and FP8 refused |
 | `floor` | `extrema` | implemented | float64/32/16/bf16; integer operands returned unchanged, as eager; subnormals kept (Triton flushes float32/bf16 ones); float floor division follows Inductor's floor(div_rn(a, b)), as Triton |
 | `ceil` | `extrema` | implemented | float64/32/16/bf16; integer operands returned unchanged, as eager; subnormals kept (Triton flushes float32/bf16 ones) |
 | `trunc` | `extrema` | implemented | float64/32/16/bf16; integer operands returned unchanged, as eager |
@@ -208,7 +208,7 @@ Statuses:
 | `xor_sum` | `reduce-other` | implemented | int8/16/32/64, uint8, and bool (bitwise XOR); split and dynamic; empty extent == 0 returns 0/False |
 | `max` | `reduce-extrema` | implemented | float64/32/16/bf16 (NaN-propagating, -0 < +0), int8/16/32/64, uint8, and bool; every non-sum-only plan, split, dynamic; empty extent == 0 refused at runtime |
 | `min` | `reduce-extrema` | implemented | float64/32/16/bf16 (NaN-propagating, -0 < +0), int8/16/32/64, uint8, and bool (ragged padding with 1); every non-sum-only plan, split, dynamic; empty extent == 0 refused at runtime |
-| `fmax` | `reduce-softmax` | missing | only producer is Inductor's two-pass softmax fallback |
+| `fmax` | `reduce-softmax` | implemented | float64/32/16/bf16 non-NaN-propagating float max (Monoid::FMax with exact NaN identity, FMaxOp, plane_max); topology-invariant all-NaN -> NaN and bit-exact -0.0 preservation; empty extent == 0 refused at runtime |
 | `argmax` | `reduce-arg` | implemented | float64/32/16/bf16, int8/16/32/64, uint8, and bool -> int64 index; validity-aware padding, NaN-first, lowest-index ties, row-major logical index preservation on multi-dim single-operand reductions; unsplit extent <= 1048576; empty extent == 0 refused; 2-tuple/split logical-index refused |
 | `argmin` | `reduce-arg` | implemented | float64/32/16/bf16, int8/16/32/64, uint8, and bool -> int64 index; validity-aware padding, NaN-first, lowest-index ties, row-major logical index preservation on multi-dim single-operand reductions; unsplit extent <= 1048576; empty extent == 0 refused; 2-tuple/split logical-index refused |
 | `argmax_value` | `reduce-arg` | implemented | float64/32/16/bf16, int8/16/32/64, uint8, and bool value output; exact finite/inf/signed-zero bits (f16/bf16 NaN canonicalization under ddu); unsplit extent <= 1048576; empty extent == 0 refused |
@@ -217,7 +217,7 @@ Statuses:
 | `argmin_with_value` | `reduce-arg` | implemented | single-pass (value, int64 index) for non-bool min(dim) across float64/32/16/bf16, int8/16/32/64, uint8; exact index and finite/inf/signed-zero bits (f16/bf16 NaN canonicalization under ddu); unsplit extent <= 1048576; empty extent == 0 refused |
 | `welford_reduce` | `reduce-welford` | implemented | float64 and float32 (Inductor upcasts half inputs to float32); one reduction dimension, extent <= 1048576 per kernel; Triton's two-pass on persistent-size rows; every non-sum-only plan, split, dynamic (including dynamic GroupNorm launch-invariant positive divisors, 4z8.22) |
 | `welford_combine` | `reduce-welford` | implemented | float64 and float32 (mean, m2, weight) partials: split second stages and masked first stages; every non-sum-only plan, split, dynamic |
-| `online_softmax_reduce` | `reduce-softmax` | missing |  |
+| `online_softmax_reduce` | `reduce-softmax` | implemented | float64 and float32 coupled (max, sum) reduction (1-arg streaming/split and 2-arg split combine, OnlineSoftmaxPair with vector-max accumulation); persistent 1-arg rows lower via two-pass fmax + sum(exp); enabled via post_grad prepare_softmax_online overlay (honors config.online_softmax=False); empty extent == 0 refused at runtime |
 | `dot` | `templates` | missing |  |
 
 ## Backend features (`BackendFeature`)
