@@ -23,20 +23,26 @@ or out-of-extent lanes from executing `indirect` checks.
 
 #### Scenario: Split gather-then-reduce and masked indirect subblocks guard out-of-bounds lanes
 
-- **WHEN** a long gather-then-reduce (`D = 65539` triggering guarded split with a `masked` Stage-0 producer) or a masked pointwise/reduction gather (`torch.where(mask, table[idx], fill)`) runs with out-of-range sentinel indices in masked-out positions
+- **WHEN** a long gather-then-reduce (`D = 65539` triggering guarded split with a `masked` Stage-0 producer), `F.cross_entropy(..., ignore_index=...)`, or a direct `ops.masked` gather-then-reduce descriptor runs with out-of-range sentinel indices in masked-out positions
 - **THEN** masked-out and padded lanes never execute `require_in_range` traps and outputs match eager PyTorch
+
+#### Scenario: Active out-of-range index traps in both strict and graceful modes
+
+- **WHEN** an indirect reduction (such as `table[idx].sum(-1)`) executes with an active out-of-range index (for example `999999` on a 32-row table) under `fallback="strict"` or `fallback="graceful"`
+- **THEN** the on-device `require_in_range` guard traps cleanly (`RuntimeError` on synchronization), and `fallback="graceful"` neither swallows the execution-time failure nor falls back
 
 ### Requirement: Native schema-3 indirect dependency closure and safety validation
 
 Native schema-3 validation SHALL verify that every indirect address leaf references an in-scope
 checked `int64` `indirect` SSA value (including inside nested `masked` subblocks), SHALL include
 indirect address dependencies in reduction/store closures and outer-store coordinate-invariance
-checks, and SHALL reject `atomic_add`, RNG ops, FP8 storage/values, indirect quotient/modulo, and
-vectorized (`vector_width > 1`) plans on indirect reductions.
+checks, and SHALL reject indirect store addresses (both `outer`-scope and `reduction`-scope,
+regardless of outer-coordinate invariance), `atomic_add`, RNG ops, FP8 storage/values, indirect
+quotient/modulo, and vectorized (`vector_width > 1`) plans on indirect reductions.
 
 #### Scenario: Malformed indirect reduction descriptors are rejected before IR emission
 
-- **WHEN** a schema-3 descriptor uses an unchecked SSA in an address, places `atomic_add` or RNG in a reduction, attaches an outer-scope store to a reduction-varying indirect SSA, or requests `vector_width > 1` on an indirect reduction
+- **WHEN** a schema-3 descriptor uses an unchecked SSA in an address, stores to a buffer through an indirect SSA address (whether `outer`-scope or `reduction`-scope), places `atomic_add` or RNG in a reduction, or requests `vector_width > 1` on an indirect reduction
 - **THEN** validation fails with a specific error before kernel IR construction
 
 ### Requirement: Zero-tuning scalar reduction selection and graceful zero-fallback alignment

@@ -83,9 +83,12 @@ FAMILIES = {
         ("int",),
         ("4x9.5",),
         (
-            "32-bit UMulHiOp Philox4x32-10 load_seed, rand, randn, and randint64 "
-            "with width-invariant zero-tuning 16B vectorization; rand_eager is n/a "
-            "(explicit align_random_eager policy refusal)."
+            "Generated 32-bit UMulHiOp Philox4x32-10 load_seed, rand/randn "
+            "(float32 draws cast by Inductor to target float dtypes, not "
+            "FP64-native 53-bit precision), and randint64 (pinned eager/Triton "
+            "u64 % range modulo mapping) with width-invariant zero-tuning 16B "
+            "vectorization; eager sequence compatibility (rand_eager / "
+            "align_random_eager) is n/a (explicit UnsupportedPolicyContract)."
         ),
     ),
     "reduce": (
@@ -275,9 +278,11 @@ OPS = {
         "implemented",
         (
             "pair-indexed 32-bit UMulHiOp philox4x32-10 64-bit UB-free unsigned "
-            "range/mod/add int64 in [low, high) with zero-range trap guard, "
-            "width-invariant zero-tuning 16B vectorization; extent below 2^31; "
-            "not in reductions or masked regions (4x9.5)"
+            "range/mod/add int64 in [low, high) matching pinned eager/Triton "
+            "u64 % range modulo mapping (including known modulo bias on wide "
+            "non-power-of-two ranges) with zero-range trap guard, width-invariant "
+            "zero-tuning 16B vectorization; extent below 2^31; not in reductions "
+            "or masked regions (4x9.5)"
         ),
     ),
     # conversions to integer

@@ -4,8 +4,10 @@
 
 Defines native CubeCL lowering, deterministic Random123 Philox4x32-10 semantics, width-invariant
 vectorization, admission boundaries, and Triton accuracy/speed floor contracts for Inductor's
-`rng` `OpsHandler` family (`load_seed`, `rand`, `randn`, `randint64`, and the `rand_eager` policy
-boundary).
+generated `rng` `OpsHandler` family (`load_seed`, `rand`, `randn`, `randint64`). Generated RNG
+coverage (`float32` uniform/normal draws cast by Inductor to target float dtypes, and `int64`
+modulo-mapped draws) is explicitly distinct from eager sequence compatibility (`rand_eager` /
+`align_random_eager`, which remains refused) and from FP64-native 53-bit random precision.
 
 ## Requirements
 
@@ -49,13 +51,15 @@ and open-interval Box-Muller (`u = f32(w) * 2^-32 + 2^-33`, `r = sqrt(-2 * log(u
 `ops.randint64(seed, counter, low, high)` SHALL generate deterministic `int64` values in
 `[low, high)` using pair-indexed Random123 Philox4x32-10 (`pair = u32(counter) >> 1`,
 `half = u32(counter) & 1`, 64-bit word `lo | (hi << 32)`), UB-free unsigned 64-bit range
-subtraction, zero-range trap guard, unsigned 64-bit modulo, and unsigned wrapping addition onto
-`low`.
+subtraction, zero-range trap guard, unsigned 64-bit modulo (`word % range`), and unsigned wrapping
+addition onto `low`. This matches pinned PyTorch eager CUDA and Inductor+Triton
+(`triton_helpers.randint64`) modulo mapping, including the known modulo bias for wide
+non-power-of-two ranges (e.g., `[-2^63, 2^62)` assigns 50% probability to the lowest third).
 
 #### Scenario: Integer outputs cover signed, wide, dynamic, and narrowed ranges
 
 - **WHEN** `torch.randint` or `torch.randint_like` is compiled with `rng_policy="generated"` for positive ranges, negative ranges, full-width signed bounds spanning `int64` overflow (`[-2^62, 2^62)` and `[i64::MIN, i64::MAX)`), dynamic `low`/`high` bounds, and output dtypes `int64`, `int32`, `int16`, `int8`, `uint8`, and `bool`
-- **THEN** every element matches the pair-indexed Philox4x32-10 `int64` reference bit-for-bit after dtype cast, lies in `[low, high)` with near-uniform empirical frequencies, and never traps or triggers signed overflow UB
+- **THEN** every element matches the pair-indexed Philox4x32-10 `int64` reference bit-for-bit after dtype cast, lies in `[low, high)` (with near-uniform empirical frequencies on power-of-two and narrow `range << 2^64` ranges, and the documented pinned eager/Triton `u64 % range` modulo distribution on wide non-power-of-two ranges), and never traps or triggers signed overflow UB
 
 #### Scenario: Malformed zero-range randint64 descriptor never traps on device
 

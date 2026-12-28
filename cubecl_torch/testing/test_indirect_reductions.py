@@ -467,6 +467,70 @@ try:
 except (RuntimeError, ValueError):
     results["div_refused"] = True
 
+# Indirect store addresses in schema-3 reductions (outer-invariant and reduction-scope)
+# are rejected by both Python descriptor validation and Rust native validation (F03).
+from cubecl_torch.compiler import descriptor as desc_mod
+from cubecl_torch.compiler.errors import MalformedDescriptor
+
+for scope_name, store_scope, store_idx in [
+    ("outer_indirect_store", "outer", {"op": "value", "id": "chk_idx"}),
+    (
+        "reduction_indirect_store",
+        "reduction",
+        {
+            "op": "add",
+            "args": [
+                {"op": "mul", "args": [{"op": "value", "id": "chk_idx"}, {"op": "constant", "value": red_n}]},
+                {"op": "reduction"},
+            ],
+        },
+    ),
+]:
+    ind_store_desc = {
+        "schema": 3, "index_dtype": "int64", "entrypoint": f"cubecl5_{scope_name}_refused",
+        "buffers": [
+            {"access": "read", "dtype": "int64", "offset": {"op": "constant", "value": 0},
+             "size": [{"op": "constant", "value": outer_n}], "stride": [{"op": "constant", "value": 1}]},
+            {"access": "read", "dtype": "float32", "offset": {"op": "constant", "value": 0},
+             "size": [{"op": "constant", "value": tbl_rows}, {"op": "constant", "value": red_n}],
+             "stride": [{"op": "constant", "value": red_n}, {"op": "constant", "value": 1}]},
+            {"access": "write", "dtype": "float32", "offset": {"op": "constant", "value": 0},
+             "size": [{"op": "constant", "value": tbl_rows}, {"op": "constant", "value": red_n}],
+             "stride": [{"op": "constant", "value": red_n}, {"op": "constant", "value": 1}]},
+        ],
+        "numel": {"op": "constant", "value": outer_n},
+        "outer": {"op": "constant", "value": outer_n},
+        "reduction_extent": {"op": "constant", "value": red_n},
+        "scalars": [],
+        "ops": [
+            {"op": "load", "id": "raw_idx", "args": [], "buffer": 0, "dtype": "int64",
+             "semantic_dtype": "int64", "index": {"op": "linear"}},
+            {"op": "indirect", "id": "chk_idx", "args": ["raw_idx"], "dtype": "int64",
+             "semantic_dtype": "int64", "bounds": "require_in_range",
+             "size": {"op": "constant", "value": tbl_rows}},
+            {"op": "load", "id": "val", "args": [], "buffer": 1, "dtype": "float32",
+             "semantic_dtype": "float32",
+             "index": {"op": "add", "args": [
+                 {"op": "mul", "args": [{"op": "value", "id": "chk_idx"}, {"op": "constant", "value": red_n}]},
+                 {"op": "reduction"}]}},
+            {"op": "reduction", "id": "red", "args": ["val"], "dtype": "float32",
+             "semantic_dtype": "float32", "source_dtype": "float32",
+             "accumulator_dtype": "float32", "reduction_type": "sum"},
+            {"op": "store", "args": ["red"], "buffer": 2, "dtype": "float32",
+             "semantic_dtype": "float32", "index": store_idx, "iteration_scope": store_scope},
+        ],
+    }
+    try:
+        desc_mod.validate(ind_store_desc)
+        results[f"{scope_name}_py_refused"] = False
+    except MalformedDescriptor as exc:
+        results[f"{scope_name}_py_refused"] = "indirect store index" in str(exc)
+    try:
+        kernels.CompiledKernel(ind_store_desc, DEVICE, plan_dict)
+        results[f"{scope_name}_rs_refused"] = False
+    except (RuntimeError, ValueError, MalformedDescriptor):
+        results[f"{scope_name}_rs_refused"] = True
+
 print(json.dumps(results))
 """
     res = run(code, cache_dir)
@@ -531,3 +595,31 @@ print(json.dumps({
     assert res["fallbacks"] == [[], [], [], []], res
     assert res["gil"] is False
     assert res["triton_loaded"] is False
+
+
+def test_indirect_reduction_active_invalid_index_traps_strict_and_graceful(tmp_path):
+    """F04: An active out-of-range index in an indirect reduction triggers the on-device
+    bounds check trap in both strict and graceful modes, and graceful mode neither falls
+    back nor swallows the execution-time failure (isolated subprocesses per mode)."""
+    for mode in ("strict", "graceful"):
+        code = f"""
+rec = FallbackRecorder()
+be = functools.partial(ci.compile_backend, fallback={mode!r}, tuning="first_use", provenance=rec)
+compiled = torch.compile(lambda t, i: t[i].sum(-1), backend=be, fullgraph=True)
+table = torch.randn(32, 64, device=DEVICE, dtype=torch.float32)
+bad_idx = torch.tensor([0, 999999, 2, 3], device=DEVICE, dtype=torch.int64)
+trapped = False
+try:
+    out = compiled(table, bad_idx)
+    torch.cuda.synchronize(DEVICE)
+except RuntimeError:
+    trapped = True
+cats = [
+    e.category for e in rec.accepted_events()
+    if e.category in ("node_fallback", "inner_graph_fallback", "region_fallback")
+]
+print(json.dumps({{"trapped": trapped, "fallbacks": cats}}))
+"""
+        res = run(code, tmp_path / mode)
+        assert res["trapped"] is True, (mode, res)
+        assert res["fallbacks"] == [], (mode, res)

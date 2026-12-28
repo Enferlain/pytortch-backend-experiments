@@ -85,6 +85,7 @@ pub(crate) fn check_buffers(
     fn walk<'a>(
         ops: &'a [Value],
         buffers: &[Value],
+        reduction: bool,
         load_count: &mut [usize],
         write_count: &mut [usize],
         stored_rw: &mut std::collections::HashSet<usize>,
@@ -141,6 +142,12 @@ pub(crate) fn check_buffers(
                         if access == "read" {
                             return Err(format!("store into input buffer {i}").into());
                         }
+                        if reduction && op.get("index").is_some_and(index_has_indirect_value) {
+                            return Err(format!(
+                                "indirect store index on buffer {i} in reduction kernel unsupported"
+                            )
+                            .into());
+                        }
                         if access == "read_write" {
                             let idx = op.get("index").ok_or_else(|| {
                                 format!("read_write buffer {i} store missing index")
@@ -181,7 +188,15 @@ pub(crate) fn check_buffers(
                 }
             }
             if let Some(body) = op["body"].as_array() {
-                walk(body, buffers, load_count, write_count, stored_rw, rw_index)?;
+                walk(
+                    body,
+                    buffers,
+                    reduction,
+                    load_count,
+                    write_count,
+                    stored_rw,
+                    rw_index,
+                )?;
             }
         }
         Ok(())
@@ -194,6 +209,7 @@ pub(crate) fn check_buffers(
     walk(
         ops,
         buffers,
+        reduction,
         &mut load_count,
         &mut write_count,
         &mut stored_rw,

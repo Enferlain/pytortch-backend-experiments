@@ -334,6 +334,10 @@ def check_buffers(buffers, ops, *, reduction):
                 elif name == "store":
                     if access == "read":
                         raise MalformedDescriptor(f"store into input buffer {i}")
+                    if reduction and _index_has_indirect_value(op.get("index")):
+                        raise MalformedDescriptor(
+                            f"indirect store index on buffer {i} in reduction kernel unsupported"
+                        )
                     if access == "read_write":
                         idx = op.get("index")
                         if idx is None:

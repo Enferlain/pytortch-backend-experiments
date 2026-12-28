@@ -980,6 +980,14 @@ def indirect_reasons(node):
         if atomic:
             yield "atomic_add inside reduction unsupported"
             return
+        indirect_syms = set(node._body.indirect_vars)
+        if indirect_syms and any(
+            getattr(d, "index", None) is not None
+            and (sympy.sympify(d.index).free_symbols & indirect_syms)
+            for d in node.read_writes.writes
+        ):
+            yield "indirect store inside reduction unsupported"
+            return
         found = False
         for reason in body_reasons(node, PATHS["indirect_reduction"]):
             found = True

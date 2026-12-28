@@ -902,10 +902,29 @@ mod tests {
         });
         assert!(validate_description(&div_indirect).is_err());
 
-        // Reduction-varying indirect SSA in an outer store address rejected.
-        let mut varying_outer_store = make_indirect();
-        varying_outer_store["ops"][4]["index"] = json!({"op": "value", "id": "idx_chk"});
-        assert!(validate_description(&varying_outer_store).is_err());
+        // Indirect store addresses in schema-3 reductions are rejected for both outer-scope
+        // (even when outer-coordinate-invariant) and reduction-scope stores.
+        let mut outer_indirect_store = make_indirect();
+        outer_indirect_store["ops"][0]["index"] = json!({"op": "linear"});
+        outer_indirect_store["ops"][4]["index"] = json!({"op": "value", "id": "idx_chk"});
+        let err = validate_description(&outer_indirect_store)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("indirect store index"), "{err}");
+
+        let mut red_indirect_store = make_indirect();
+        red_indirect_store["ops"][4]["iteration_scope"] = json!("reduction");
+        red_indirect_store["ops"][4]["index"] = json!({
+            "op": "add",
+            "args": [
+                {"op": "mul", "args": [{"op": "value", "id": "idx_chk"}, {"op": "scalar", "slot": 1}]},
+                {"op": "reduction"}
+            ]
+        });
+        let err = validate_description(&red_indirect_store)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("indirect store index"), "{err}");
 
         // atomic_add inside a reduction rejected.
         let mut atomic = make_indirect();
