@@ -157,10 +157,13 @@ print(json.dumps({
 
 
 def test_user_visible_mutation_and_aliasing_region_fallback(cache_dir):
-    """User-visible in-place mutation (4z8.9) falls back at region boundary preserving aliasing."""
+    """User-visible in-place mutation (4z8.9) now compiles natively on CubeCL with zero fallbacks
+    while preserving caller storage and view aliasing; an unsupported op inside a mutating region
+    still recovers cleanly while preserving aliasing."""
     result = run_python(
         """
 import functools
+from cubecl_torch.inductor import kernels
 from cubecl_torch.inductor.fallback import FallbackRecorder
 
 def inplace_update(a, b):
@@ -177,25 +180,51 @@ rec = FallbackRecorder()
 backend = functools.partial(
     ci.compile_backend, tuning="baseline", fallback="graceful", provenance=rec
 )
+before = kernels.COMPILER_INVOCATIONS
 out = torch.compile(inplace_update, backend=backend)(base, b)
+compiled_count = kernels.COMPILER_INVOCATIONS - before
 summary = rec.summary()
+
+# Mutating region containing an unsupported special op (lgamma) recovers via
+# node_fallback while still updating caller storage and view alias in place.
+def inplace_with_special(a, b):
+    a.add_(torch.lgamma(b.abs() + 1.0))
+    return a
+
+base2 = torch.randn(16, 16, device="cuda")
+alias2 = base2.view(256)
+expected2 = base2.clone() + torch.lgamma(b.abs() + 1.0)
+rec2 = FallbackRecorder()
+backend2 = functools.partial(
+    ci.compile_backend, tuning="baseline", fallback="graceful", provenance=rec2
+)
+out2 = torch.compile(inplace_with_special, backend=backend2)(base2, b)
+summary2 = rec2.summary()
+
 print(json.dumps({
+    "compiled_count": compiled_count,
     "same_storage": out.data_ptr() == base.data_ptr(),
     "alias_updated": torch.allclose(alias, expected.view(256)),
     "out_match": torch.allclose(out, expected),
     "cats": list(summary["by_category"].keys()),
-    "exec_calls": summary["execution"]["region_fallback"]["calls"],
+    "same_storage_fb": out2.data_ptr() == base2.data_ptr(),
+    "alias_updated_fb": torch.allclose(alias2, expected2.view(256)),
+    "out_match_fb": torch.allclose(out2, expected2, atol=1e-4, rtol=1e-4),
+    "cats_fb": list(summary2["by_category"].keys()),
 }))
 """,
         cache_dir,
     )
-    assert result == {
-        "same_storage": True,
-        "alias_updated": True,
-        "out_match": True,
-        "cats": ["region_fallback"],
-        "exec_calls": 1,
-    }
+    assert result["compiled_count"] > 0
+    assert result["same_storage"] is True
+    assert result["alias_updated"] is True
+    assert result["out_match"] is True
+    assert result["cats"] == []
+    assert result["same_storage_fb"] is True
+    assert result["alias_updated_fb"] is True
+    assert result["out_match_fb"] is True
+    assert "node_fallback" in result["cats_fb"]
+    assert "region_fallback" not in result["cats_fb"]
 
 
 def test_lifted_float64_cpu_scalar_stays_on_cubecl_in_graceful_mode(cache_dir):

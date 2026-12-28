@@ -580,7 +580,11 @@ def signature(semantic, scalars, tensors, *, column_template=None, layouts=None)
     if welford_reduction(semantic):
         # The Welford plan policy compares the extent with plan lane counts.
         facts += (tuple(extent <= n for n in (32, 64, 128, 256, 512, 1024, 2048)),)
-    if any(op["op"] == "indirect" for op in _iter_ops(semantic["ops"])):
-        # Deterministic indirect reduction selection thresholds on extent and outer.
+    if any(op["op"] == "indirect" for op in _iter_ops(semantic["ops"])) or any(
+        b.get("access") == "read_write" or b.get("partial_write")
+        for b in semantic.get("buffers") or ()
+    ):
+        # Deterministic indirect / read_write / partial_write reduction selection
+        # thresholds on extent and outer.
         facts += (extent <= 128, outer >= 4, extent <= 1024, outer >= 256)
     return facts

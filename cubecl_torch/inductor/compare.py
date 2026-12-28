@@ -124,7 +124,7 @@ def output_semantic(semantic, buffer):
     with one output is its own projection. An output of a reduction kernel
     that depends on no reduction (a per-element copy) is compared as a
     pointwise value."""
-    outputs = [b for b in semantic["buffers"] if b["access"] == "write"]
+    outputs = [b for b in semantic["buffers"] if b["access"] in ("write", "read_write")]
     if len(outputs) == 1:
         return semantic
     ops = semantic["ops"]

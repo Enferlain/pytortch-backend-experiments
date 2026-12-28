@@ -6,12 +6,12 @@ use cubecl_core::ir::{Scope, pliron::value::Value as IrValue, types::Fp8Format};
 use serde_json::Value;
 use std::collections::HashMap;
 
-/// The buffer contract: read buffers, then one or more write buffers. A read
-/// buffer is only loaded; each write buffer is written by a store or atomic and
-/// never loaded. A pointwise kernel may store an output several times (each unit
-/// runs them in program order at its own element, as a fill then a predicated
-/// store); a reduction kernel stores each output exactly once, since a per-row
-/// and a per-element store to one buffer would race.
+/// The buffer contract: `read` buffers, then `read_write` buffers, then `write`
+/// buffers, with at least one writable (`read_write` or `write`) buffer and at
+/// most `MAX_BUFFERS` total. Every `read_write` buffer must be loaded before it
+/// is stored, use identical direct non-indirect index expressions on every load
+/// and store, never use `atomic_add`, and (in reductions) never be an `outer`
+/// store whose buffer is also read by a `reduction`-scope store closure.
 pub(crate) fn check_buffers(
     buffers: &[Value],
     ops: &[Value],
@@ -24,21 +24,72 @@ pub(crate) fn check_buffers(
         )
         .into());
     }
-    let first_write = buffers
-        .iter()
-        .position(|b| b["access"] == "write")
-        .ok_or("descriptor declares no output buffer")?;
+    let mut phase = 0u8; // 0 = read, 1 = read_write, 2 = write
+    let mut has_writable = false;
     for (i, b) in buffers.iter().enumerate() {
-        let expected = if i < first_write { "read" } else { "write" };
-        if b["access"] != expected {
+        let access = b["access"].as_str().unwrap_or("missing");
+        let next_phase = match access {
+            "read" => 0,
+            "read_write" => {
+                has_writable = true;
+                1
+            }
+            "write" => {
+                has_writable = true;
+                2
+            }
+            other => {
+                return Err(format!(
+                    "buffer {i} has unsupported access {other}: expected read, read_write, or write"
+                )
+                .into());
+            }
+        };
+        if next_phase < phase {
+            let expected = match phase {
+                1 => "read_write or write",
+                2 => "write",
+                _ => "read",
+            };
             return Err(format!(
-                "buffer {i} has access {}, expected {expected}: inputs precede outputs",
-                b["access"].as_str().unwrap_or("missing")
+                "buffer {i} has access {access}, expected {expected}: inputs precede outputs"
             )
             .into());
         }
+        phase = next_phase;
+        if let Some(pw) = b.get("partial_write") {
+            let Some(flag) = pw.as_bool() else {
+                return Err(format!("buffer {i} partial_write must be a boolean").into());
+            };
+            if flag && access != "write" {
+                return Err(
+                    format!("buffer {i} partial_write is only valid on write buffers").into(),
+                );
+            }
+        }
     }
-    fn writes(ops: &[Value], buffers: &[Value], count: &mut [usize]) -> Result<(), Error> {
+    if !has_writable {
+        return Err("descriptor declares no output buffer".into());
+    }
+
+    fn index_has_indirect_value(v: &Value) -> bool {
+        if v["op"] == "value" {
+            return true;
+        }
+        v["args"]
+            .as_array()
+            .is_some_and(|args| args.iter().any(index_has_indirect_value))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk<'a>(
+        ops: &'a [Value],
+        buffers: &[Value],
+        load_count: &mut [usize],
+        write_count: &mut [usize],
+        stored_rw: &mut std::collections::HashSet<usize>,
+        rw_index: &mut [Option<&'a Value>],
+    ) -> Result<(), Error> {
         for op in ops {
             let name = op["op"].as_str().unwrap_or("");
             if matches!(name, "load" | "store" | "atomic_add") {
@@ -51,31 +102,189 @@ pub(crate) fn check_buffers(
                         buffers.len()
                     )
                 })?;
-                if name == "load" {
-                    if b["access"] != "read" {
-                        return Err(format!("load from output buffer {i}").into());
+                let access = b["access"].as_str().unwrap_or("");
+                match name {
+                    "load" => {
+                        if access == "write" {
+                            return Err(format!("load from output buffer {i}").into());
+                        }
+                        if access == "read_write" {
+                            if stored_rw.contains(&i) {
+                                return Err(format!(
+                                    "load after store on read_write buffer {i} unsupported"
+                                )
+                                .into());
+                            }
+                            let idx = op.get("index").ok_or_else(|| {
+                                format!("read_write buffer {i} load missing index")
+                            })?;
+                            if index_has_indirect_value(idx) {
+                                return Err(format!(
+                                    "indirect index on read_write buffer {i} unsupported"
+                                )
+                                .into());
+                            }
+                            match rw_index[i] {
+                                None => rw_index[i] = Some(idx),
+                                Some(prev) if prev != idx => {
+                                    return Err(format!(
+                                        "mismatched load/store index expressions on read_write buffer {i}"
+                                    )
+                                    .into());
+                                }
+                                Some(_) => {}
+                            }
+                        }
+                        load_count[i] += 1;
                     }
-                } else if b["access"] != "write" {
-                    return Err(format!("{name} into input buffer {i}").into());
-                } else {
-                    count[i] += 1;
+                    "store" => {
+                        if access == "read" {
+                            return Err(format!("store into input buffer {i}").into());
+                        }
+                        if access == "read_write" {
+                            let idx = op.get("index").ok_or_else(|| {
+                                format!("read_write buffer {i} store missing index")
+                            })?;
+                            if index_has_indirect_value(idx) {
+                                return Err(format!(
+                                    "indirect index on read_write buffer {i} unsupported"
+                                )
+                                .into());
+                            }
+                            match rw_index[i] {
+                                None => rw_index[i] = Some(idx),
+                                Some(prev) if prev != idx => {
+                                    return Err(format!(
+                                        "mismatched load/store index expressions on read_write buffer {i}"
+                                    )
+                                    .into());
+                                }
+                                Some(_) => {}
+                            }
+                            stored_rw.insert(i);
+                        }
+                        write_count[i] += 1;
+                    }
+                    "atomic_add" => {
+                        if access == "read" {
+                            return Err(format!("atomic_add into input buffer {i}").into());
+                        }
+                        if access == "read_write" {
+                            return Err(format!(
+                                "atomic_add into read_write buffer {i} unsupported"
+                            )
+                            .into());
+                        }
+                        write_count[i] += 1;
+                    }
+                    _ => unreachable!(),
                 }
             }
             if let Some(body) = op["body"].as_array() {
-                writes(body, buffers, count)?;
+                walk(body, buffers, load_count, write_count, stored_rw, rw_index)?;
             }
         }
         Ok(())
     }
-    let mut count = vec![0; buffers.len()];
-    writes(ops, buffers, &mut count)?;
-    for (i, &n) in count.iter().enumerate().skip(first_write) {
-        match n {
-            0 => return Err(format!("output buffer {i} is never written").into()),
-            n if n > 1 && reduction => {
-                return Err(format!("output buffer {i} is written by {n} stores").into());
+
+    let mut load_count = vec![0usize; buffers.len()];
+    let mut write_count = vec![0usize; buffers.len()];
+    let mut stored_rw = std::collections::HashSet::new();
+    let mut rw_index = vec![None; buffers.len()];
+    walk(
+        ops,
+        buffers,
+        &mut load_count,
+        &mut write_count,
+        &mut stored_rw,
+        &mut rw_index,
+    )?;
+
+    for (i, b) in buffers.iter().enumerate() {
+        let access = b["access"].as_str().unwrap_or("");
+        if access == "read_write" && load_count[i] == 0 {
+            return Err(format!("read_write buffer {i} is never read").into());
+        }
+        if matches!(access, "read_write" | "write") {
+            match write_count[i] {
+                0 => return Err(format!("output buffer {i} is never written").into()),
+                n if n > 1 && reduction => {
+                    return Err(format!("output buffer {i} is written by {n} stores").into());
+                }
+                _ => {}
             }
-            _ => {}
+        }
+    }
+
+    // Schema-3 cross-phase isolation: `outer` stores run on unit 0 before
+    // `reduction`-scope (per-element) stores replay across all threads without
+    // an intervening barrier. Reject any reduction where an `outer`-scope
+    // `read_write` buffer is also read by a `reduction`-scope store closure.
+    if reduction {
+        let outer_rw: std::collections::HashSet<usize> = ops
+            .iter()
+            .filter(|op| op["op"] == "store" && op["iteration_scope"] == "outer")
+            .filter_map(|op| op["buffer"].as_u64().map(|b| b as usize))
+            .filter(|&b| buffers.get(b).is_some_and(|v| v["access"] == "read_write"))
+            .collect();
+        if !outer_rw.is_empty() {
+            let reductions: std::collections::HashSet<String> = ops
+                .iter()
+                .filter(|op| matches!(op["op"].as_str(), Some("reduction" | "reduction_component")))
+                .filter_map(|op| op["id"].as_str().map(String::from))
+                .collect();
+            let mut per_elem_deps = std::collections::HashSet::new();
+            for op in ops
+                .iter()
+                .filter(|op| op["op"] == "store" && op["iteration_scope"] != "outer")
+            {
+                if let Some(args) = op["args"].as_array() {
+                    for a in args {
+                        if let Some(id) = a.as_str() {
+                            crate::reduction::analysis::dependencies(
+                                id,
+                                ops,
+                                &reductions,
+                                &mut per_elem_deps,
+                            );
+                        }
+                    }
+                }
+                for id in crate::reduction::analysis::index_value_ids(&op["index"]) {
+                    crate::reduction::analysis::dependencies(
+                        id,
+                        ops,
+                        &reductions,
+                        &mut per_elem_deps,
+                    );
+                }
+            }
+            fn check_cross_phase(
+                ops: &[Value],
+                outer_rw: &std::collections::HashSet<usize>,
+                deps: &std::collections::HashSet<String>,
+                in_dep_body: bool,
+            ) -> Result<(), Error> {
+                for op in ops {
+                    let active =
+                        in_dep_body || op["id"].as_str().is_some_and(|id| deps.contains(id));
+                    if active
+                        && op["op"] == "load"
+                        && let Some(b) = op["buffer"].as_u64().map(|x| x as usize)
+                        && outer_rw.contains(&b)
+                    {
+                        return Err(format!(
+                            "outer read_write buffer {b} cannot be read by reduction-scope store"
+                        )
+                        .into());
+                    }
+                    if let Some(body) = op["body"].as_array() {
+                        check_cross_phase(body, outer_rw, deps, active)?;
+                    }
+                }
+                Ok(())
+            }
+            check_cross_phase(ops, &outer_rw, &per_elem_deps, false)?;
         }
     }
     Ok(())
@@ -488,8 +697,12 @@ pub(crate) fn validate_ops(
             "load" | "store" => {
                 let index = op["buffer"].as_u64().ok_or("buffer missing")? as usize;
                 let b = buffers.get(index).ok_or("buffer out of range")?;
-                if b["dtype"] != ty || b["access"] != if name == "load" { "read" } else { "write" }
-                {
+                let access_ok = if name == "load" {
+                    matches!(b["access"].as_str(), Some("read" | "read_write"))
+                } else {
+                    matches!(b["access"].as_str(), Some("write" | "read_write"))
+                };
+                if b["dtype"] != ty || !access_ok {
                     return Err("buffer access/type mismatch".into());
                 }
                 check_index(&op["index"], scalars, true)?;

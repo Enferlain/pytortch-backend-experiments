@@ -355,6 +355,335 @@ def collect_write_indices(ops):
     return {buf: tuple(items) for buf, items in by_buf.items()}
 
 
+def index_has_indirect_value(tree):
+    """Return True iff index/predicate AST ``tree`` references an indirect SSA ``value``."""
+    if not isinstance(tree, dict):
+        return False
+    if tree.get("op") == "value":
+        return True
+    args = tree.get("args")
+    return isinstance(args, (list, tuple)) and any(
+        index_has_indirect_value(a) for a in args
+    )
+
+
+def layout_is_injective(size, stride):
+    """Return True iff non-negative strided view ``(size, stride)`` is provably
+    injective (no broadcast ``stride == 0`` on any active dim with ``size > 1``
+    and no internal stride overlap).
+
+    Empty tensors (``0 in size``) address no elements and return True.
+    """
+    if len(size) != len(stride):
+        return False
+    active = []
+    for s, st in zip(size, stride, strict=True):
+        if s < 0 or st < 0:
+            return False
+        if s == 0:
+            return True
+        if s > 1:
+            if st == 0:
+                return False
+            active.append((s, st))
+    active.sort(key=lambda pair: pair[1])
+    span = 0
+    for s, st in active:
+        if span >= st:
+            return False
+        span += (s - 1) * st
+    return True
+
+
+def _extract_radix_digits(node, scalars, linear_bound, reduction_bound):
+    """Decomposes an already overflow-checked direct index AST into
+    ``(const_offset, digits)`` where each digit is
+    ``(axis, div, mod, stride)`` with ``axis in ("linear", "reduction")``,
+    ``div >= 1``, ``mod >= 1``, and ``stride > 0``. Returns ``None`` if the AST
+    cannot be proven as an exact mixed-radix affine sum."""
+    if not isinstance(node, dict):
+        return None
+    if _is_pure_scalar(node):
+        val = _eval_pure_scalar_i64(node, scalars)
+        return None if val is None else (val, [])
+    op = node.get("op")
+    if op == "linear":
+        if type(linear_bound) is not int or linear_bound < 1:
+            return None
+        return (0, [("linear", 1, linear_bound, 1)])
+    if op == "reduction":
+        if type(reduction_bound) is not int or reduction_bound < 1:
+            return None
+        return (0, [("reduction", 1, reduction_bound, 1)])
+    if op == "add":
+        args = node.get("args")
+        if not isinstance(args, list) or not args:
+            return None
+        const_off = 0
+        digits = []
+        for a in args:
+            part = _extract_radix_digits(a, scalars, linear_bound, reduction_bound)
+            if part is None:
+                return None
+            const_off += part[0]
+            if not -I64_LIMIT <= const_off <= I64_LIMIT:
+                return None
+            digits.extend(part[1])
+        return (const_off, digits)
+    if op == "mul":
+        args = node.get("args")
+        if not isinstance(args, list) or not args:
+            return None
+        scale = 1
+        var_args = []
+        for a in args:
+            if _is_pure_scalar(a):
+                val = _eval_pure_scalar_i64(a, scalars)
+                if val is None:
+                    return None
+                scale *= val
+                if not -I64_LIMIT <= scale <= I64_LIMIT:
+                    return None
+            else:
+                var_args.append(a)
+        if scale <= 0 or len(var_args) != 1:
+            return None
+        inner = _extract_radix_digits(
+            var_args[0], scalars, linear_bound, reduction_bound
+        )
+        if inner is None:
+            return None
+        scaled_off = scale * inner[0]
+        if not -I64_LIMIT <= scaled_off <= I64_LIMIT:
+            return None
+        scaled_digits = []
+        for axis, div, mod, st in inner[1]:
+            nst = st * scale
+            if nst > I64_LIMIT or (mod - 1) * nst > I64_LIMIT:
+                return None
+            scaled_digits.append((axis, div, mod, nst))
+        return (scaled_off, scaled_digits)
+    if op == "floor_div":
+        args = node.get("args")
+        if not isinstance(args, list) or len(args) != 2 or not _is_pure_scalar(args[1]):
+            return None
+        d = _eval_pure_scalar_i64(args[1], scalars)
+        if d is None or d <= 0:
+            return None
+        lhs = args[0]
+        if not isinstance(lhs, dict):
+            return None
+        lop = lhs.get("op")
+        if lop in ("linear", "reduction"):
+            bound = linear_bound if lop == "linear" else reduction_bound
+            if type(bound) is not int or bound < 1:
+                return None
+            if bound == 1:
+                return (0, [])
+            if bound % d != 0:
+                return None
+            return (0, [(lop, d, bound // d, 1)])
+        if lop == "mod":
+            margs = lhs.get("args")
+            if (
+                not isinstance(margs, list)
+                or len(margs) != 2
+                or not _is_pure_scalar(margs[1])
+                or not isinstance(margs[0], dict)
+                or margs[0].get("op") not in ("linear", "reduction")
+            ):
+                return None
+            axis = margs[0]["op"]
+            bound = linear_bound if axis == "linear" else reduction_bound
+            m = _eval_pure_scalar_i64(margs[1], scalars)
+            if (
+                type(bound) is not int
+                or bound < 1
+                or m is None
+                or m <= 0
+                or m % d != 0
+                or bound % d != 0
+            ):
+                return None
+            return (0, [(axis, d, min(m // d, bound // d), 1)])
+        return None
+    if op == "mod":
+        args = node.get("args")
+        if not isinstance(args, list) or len(args) != 2 or not _is_pure_scalar(args[1]):
+            return None
+        m = _eval_pure_scalar_i64(args[1], scalars)
+        if m is None or m <= 0:
+            return None
+        lhs = args[0]
+        if not isinstance(lhs, dict):
+            return None
+        lop = lhs.get("op")
+        if lop in ("linear", "reduction"):
+            bound = linear_bound if lop == "linear" else reduction_bound
+            if type(bound) is not int or bound < 1:
+                return None
+            return (0, [(lop, 1, min(m, bound), 1)])
+        if lop == "floor_div":
+            dargs = lhs.get("args")
+            if (
+                not isinstance(dargs, list)
+                or len(dargs) != 2
+                or not _is_pure_scalar(dargs[1])
+                or not isinstance(dargs[0], dict)
+                or dargs[0].get("op") not in ("linear", "reduction")
+            ):
+                return None
+            axis = dargs[0]["op"]
+            bound = linear_bound if axis == "linear" else reduction_bound
+            d = _eval_pure_scalar_i64(dargs[1], scalars)
+            if type(bound) is not int or bound < 1 or d is None or d <= 0:
+                return None
+            if bound == 1:
+                return (0, [])
+            if bound % d != 0:
+                return None
+            return (0, [(axis, d, min(m, bound // d), 1)])
+        return None
+    return None
+
+
+def write_indices_injective_and_confined(
+    write_indices,
+    size,
+    stride,
+    offset,
+    scalars,
+    linear_bound,
+    reduction_bound=None,
+):
+    """Return True iff EVERY write op in ``write_indices`` maps the active
+    iteration domain bijectively (injectively across threads/coordinates) onto
+    element offsets strictly confined inside the buffer's declared strided
+    footprint ``{offset + sum(i_m * stride[m]) | 0 <= i_m < size[m]}`` without
+    signed ``int64`` overflow.
+
+    Fail-closed: rejects colliding indices (e.g. ``constant(0)`` or
+    ``linear % 2`` with ``numel > 2``), undersized targets (e.g. ``numel = 8``
+    on a 4-element buffer), padding-gap writes, indirect indices, and overflow.
+    """
+    if (
+        not write_indices
+        or len(size) != len(stride)
+        or offset < 0
+        or linear_bound is None
+        or linear_bound < 0
+        or (reduction_bound is not None and reduction_bound < 0)
+    ):
+        return False
+    if not layout_is_injective(size, stride):
+        return False
+    empty_buf = False
+    active = []
+    for s, st in zip(size, stride, strict=True):
+        if s < 0 or st < 0:
+            return False
+        if s == 0:
+            empty_buf = True
+        elif s > 1 and st > 0:
+            active.append((s, st))
+    if linear_bound == 0:
+        return True
+    if empty_buf:
+        return False
+
+    # Coalesce exact contiguous dimension chains (set-preserving identity).
+    active.sort(key=lambda pair: pair[1])
+    coalesced = []
+    for s, st in active:
+        if coalesced and coalesced[-1][0] * coalesced[-1][1] == st:
+            prev_s, prev_st = coalesced[-1]
+            coalesced[-1] = (prev_s * s, prev_st)
+        else:
+            coalesced.append((s, st))
+    coalesced.sort(key=lambda pair: pair[1], reverse=True)
+
+    for wi in write_indices:
+        if not isinstance(wi, dict) or "index" not in wi:
+            return False
+        scope = wi.get("scope", "linear")
+        if scope == "reduction":
+            if reduction_bound is None:
+                return False
+            if reduction_bound == 0:
+                continue
+            r_bound = reduction_bound
+        elif scope in ("linear", "outer"):
+            r_bound = None
+        else:
+            return False
+        if _index_range(wi["index"], scalars, linear_bound, r_bound) is None:
+            return False
+        extracted = _extract_radix_digits(wi["index"], scalars, linear_bound, r_bound)
+        if extracted is None:
+            return False
+        const_off, digits = extracted
+        # Every accessed element offset must lie at or above the view base offset.
+        rel_off = const_off - offset
+        if rel_off < 0:
+            return False
+
+        # 1. Prove bijective radix coverage of each active iteration axis.
+        by_axis = {"linear": [], "reduction": []}
+        for axis, div, mod, st in digits:
+            if mod > 1:
+                by_axis[axis].append((div, mod, st))
+        expected_axes = [("linear", linear_bound)]
+        if r_bound is not None:
+            expected_axes.append(("reduction", r_bound))
+        else:
+            if by_axis["reduction"]:
+                return False
+        for axis, bound in expected_axes:
+            axis_digits = sorted(by_axis[axis], key=lambda item: item[0])
+            next_div = 1
+            for div, mod, _st in axis_digits:
+                if div != next_div:
+                    return False
+                next_div *= mod
+            if next_div != bound:
+                return False
+
+        # 2. Prove combined digits across all axes map injectively (strictly nested strides).
+        all_active = [
+            (mod, st) for axis_list in by_axis.values() for _div, mod, st in axis_list
+        ]
+        all_active.sort(key=lambda pair: pair[1])
+        span = 0
+        for mod, st in all_active:
+            if st <= 0 or span >= st:
+                return False
+            span += (mod - 1) * st
+
+        # 3. Prove every written offset lies strictly inside the coalesced strided footprint.
+        used = [0] * len(coalesced)
+        rem = rel_off
+        for idx, (dim_s, dim_st) in enumerate(coalesced):
+            q, rem = divmod(rem, dim_st)
+            if q >= dim_s:
+                return False
+            used[idx] = q
+        if rem != 0:
+            return False
+        for mod, st in all_active:
+            hi = mod - 1
+            matched = False
+            for idx, (dim_s, dim_st) in enumerate(coalesced):
+                if st % dim_st == 0:
+                    step = st // dim_st
+                    if used[idx] + hi * step < dim_s:
+                        used[idx] += hi * step
+                        matched = True
+                        break
+            if not matched:
+                return False
+    return True
+
+
 def _is_pure_scalar_predicate(node):
     if not isinstance(node, dict):
         return False

@@ -567,3 +567,75 @@ fn prepared_composed_welford_and_fused_match_unprepared_and_enforce_abi() {
         "fused prepared launch mismatch vs unprepared"
     );
 }
+
+#[test]
+fn bridge_refuses_read_write_and_partial_write_buffers() {
+    let layout = json!({
+        "outer": {"dims": [8], "strides": [64]},
+        "reduction": {"dims": [64], "strides": [1]}
+    });
+    let r_idx = json!({
+        "op": "add",
+        "args": [
+            {"op": "mul", "args": [{"op": "linear"}, {"op": "constant", "value": 64}]},
+            {"op": "reduction"}
+        ]
+    });
+    let rw_desc = json!({
+        "schema": 3,
+        "index_dtype": "int64",
+        "numel": {"op": "constant", "value": 8},
+        "outer": {"op": "constant", "value": 8},
+        "reduction_extent": {"op": "constant", "value": 64},
+        "scalars": [],
+        "buffers": [{
+            "dtype": "float32", "access": "read_write",
+            "size": [{"op": "constant", "value": 8}, {"op": "constant", "value": 64}],
+            "stride": [{"op": "constant", "value": 64}, {"op": "constant", "value": 1}],
+            "offset": {"op": "constant", "value": 0}
+        }],
+        "ops": [
+            {"id": "x", "op": "load", "args": [], "buffer": 0, "dtype": "float32", "semantic_dtype": "float32", "index": r_idx.clone()},
+            {"id": "s", "op": "reduction", "reduction_type": "sum", "dtype": "float32", "semantic_dtype": "float32", "source_dtype": "float32", "accumulator_dtype": "float32", "args": ["x"]},
+            {"id": "y", "op": "add", "dtype": "float32", "semantic_dtype": "float32", "args": ["x", "s"]},
+            {"op": "store", "buffer": 0, "iteration_scope": "reduction", "dtype": "float32", "semantic_dtype": "float32", "index": r_idx.clone(), "args": ["y"]}
+        ]
+    });
+    let pw_desc = json!({
+        "schema": 3,
+        "index_dtype": "int64",
+        "numel": {"op": "constant", "value": 8},
+        "outer": {"op": "constant", "value": 8},
+        "reduction_extent": {"op": "constant", "value": 64},
+        "scalars": [],
+        "buffers": [
+            {
+                "dtype": "float32", "access": "read",
+                "size": [{"op": "constant", "value": 8}, {"op": "constant", "value": 64}],
+                "stride": [{"op": "constant", "value": 64}, {"op": "constant", "value": 1}],
+                "offset": {"op": "constant", "value": 0}
+            },
+            {
+                "dtype": "float32", "access": "write", "partial_write": true,
+                "size": [{"op": "constant", "value": 16}],
+                "stride": [{"op": "constant", "value": 1}],
+                "offset": {"op": "constant", "value": 0}
+            }
+        ],
+        "ops": [
+            {"id": "x", "op": "load", "args": [], "buffer": 0, "dtype": "float32", "semantic_dtype": "float32", "index": r_idx},
+            {"id": "s", "op": "reduction", "reduction_type": "sum", "dtype": "float32", "semantic_dtype": "float32", "source_dtype": "float32", "accumulator_dtype": "float32", "args": ["x"]},
+            {"op": "store", "buffer": 1, "iteration_scope": "outer", "dtype": "float32", "semantic_dtype": "float32", "index": {"op": "linear"}, "args": ["s"]}
+        ]
+    });
+    for desc in [&rw_desc, &pw_desc] {
+        let err_fused = fused::FusedBody::new(desc, &layout)
+            .unwrap_err()
+            .to_string();
+        assert!(err_fused.contains("read_write"), "{err_fused}");
+        let err_comp = composed::ComposedSemantic::new(desc, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err_comp.contains("read_write"), "{err_comp}");
+    }
+}

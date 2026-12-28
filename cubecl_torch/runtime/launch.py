@@ -273,7 +273,9 @@ class LoadedKernel:
         )
         self._num_tensors = len(self._tensors)
         self._outputs = tuple(
-            i for i, p in enumerate(artifact.tensors) if p.access == "write"
+            i
+            for i, p in enumerate(artifact.tensors)
+            if p.access in ("write", "read_write")
         )
         self._outputs_set = frozenset(self._outputs)
         self._positive = tuple(s.positive for s in artifact.scalars)
@@ -367,10 +369,29 @@ class LoadedKernel:
             size = tuple(evaluate(v, scalars) for v in param.size)
             stride = tuple(evaluate(v, scalars) for v in param.stride)
             offset = evaluate(param.offset, scalars)
-            invalid_layout = (
-                offset < 0 or any(s < 0 for s in size) or any(s < 0 for s in stride)
-            )
-            if invalid_layout:
+            layout_error = None
+            if offset < 0 or any(s < 0 for s in size) or any(s < 0 for s in stride):
+                layout_error = "direct layout has negative offset, size, or stride"
+            elif param.access in (
+                "write",
+                "read_write",
+            ) and not validation.layout_is_injective(size, stride):
+                layout_error = (
+                    "writable tensor layout is non-injective (broadcast or overlapping)"
+                )
+            elif (
+                param.access == "read_write" or param.partial_write
+            ) and not validation.write_indices_injective_and_confined(
+                param.write_indices,
+                size,
+                stride,
+                offset,
+                scalars,
+                linear_bound,
+                reduction_bound,
+            ):
+                layout_error = "read_write or partial_write store indices are not provably injective and confined"
+            if layout_error is not None:
                 s_elems = 0
                 s_bytes = 0
             else:
@@ -385,13 +406,13 @@ class LoadedKernel:
                     s_bytes,
                     dtype,
                     elem_size,
-                    invalid_layout,
+                    layout_error,
                     param.alignment,
                 )
             )
             if (
-                not invalid_layout
-                and param.access == "write"
+                layout_error is None
+                and param.access in ("write", "read_write")
                 and validation.store_indices_confined_to_view(
                     param.write_indices,
                     size,
@@ -486,7 +507,7 @@ class LoadedKernel:
             s_bytes,
             dtype,
             elem_size,
-            invalid_layout,
+            layout_error,
             alignment,
         ) in zip(tensors, layouts, strict=True):
             if tensor.device != target_device:
@@ -512,7 +533,9 @@ class LoadedKernel:
                 )
             storage = tensor.untyped_storage()
             available_bytes = storage.nbytes() - tensor.storage_offset() * elem_size
-            if invalid_layout or s_bytes > available_bytes:
+            if layout_error is not None:
+                raise LaunchContractError("layout", layout_error)
+            if s_bytes > available_bytes:
                 raise LaunchContractError(
                     "layout", "direct layout exceeds original storage"
                 )

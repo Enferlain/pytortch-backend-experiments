@@ -19,6 +19,11 @@ import torch
 from sympy.logic.boolalg import BooleanFalse, BooleanTrue
 from torch._inductor import config
 from torch._inductor.choices import InductorChoices
+from torch._inductor.codegen.common import (
+    BackendFeature,
+    InplacedBuffer,
+    RemovedArg,
+)
 from torch._inductor.codegen.simd import CantSplit, SIMDKernel, SIMDScheduling
 from torch._inductor.virtualized import OpsWrapper, V, ops
 from torch._prims_common import get_computation_dtype
@@ -41,8 +46,9 @@ from torch.utils._sympy.functions import (
     safe_gcd,
 )
 
+from cubecl_torch.compiler import descriptor as descriptor_mod
 from cubecl_torch.compiler.descriptor import MAX_BUFFERS, MAX_RANK
-from cubecl_torch.compiler.errors import UnsupportedCubeCL
+from cubecl_torch.compiler.errors import MalformedDescriptor, UnsupportedCubeCL
 from cubecl_torch.compiler.indexing import (
     MAX_TYPES,
     MIN_TYPES,
@@ -66,6 +72,7 @@ from cubecl_torch.inductor.admission import (
     STORAGE,
     VALUES,
     WELFORD,
+    atomic_add_supported,
     fusion_allowed,
     has_value_only_sympy_ops,
     prove_positive_divisor,
@@ -249,6 +256,13 @@ class CubeCLKernel(SIMDKernel):
         # the common SIMD feature probe's conservative 32-bit specialization guards.
         self._index_dtype = torch.int64
         self.reduction_kernel = self.features.is_reduction()
+        if self.reduction_kernel:
+            # Gate Inductor's decide_inplace_update (scheduler.py:1538) off for
+            # reduction kernels so dead-intermediate reuse never displaces CubeK
+            # bridge plans or merges two stores to one reduction output (4z8.31).
+            # User-visible in-place reductions (4z8.9) still lower via
+            # mutation_real_name into unified read_write slots.
+            self.mutations = None
         expected = {"x", "r0_"} if self.reduction_kernel else {"x"}
         if set(self.numels) != expected:
             raise UnsupportedCubeCL(
@@ -893,10 +907,11 @@ class CubeCLKernel(SIMDKernel):
 
     def atomic_store(self, name, index, value, mode):
         dtype = self.check_buffer(name)
+        device = V.graph.get_current_device_or_throw()
         if (
             mode != "atomic_add"
             or self.reduction_kernel
-            or dtype not in (torch.float32, torch.float64)
+            or not atomic_add_supported(dtype, device)
         ):
             raise UnsupportedCubeCL(
                 "unsupported atomic operation/dtype/physical topology"
@@ -1155,15 +1170,100 @@ class CubeCLKernel(SIMDKernel):
     def codegen_kernel(self):
         began = time.perf_counter()
 
-        # KernelArgs canonicalizes mutation versions to physical storage names.
-        # Match its existing mapping in serialization; CSE retains logical names.
+        # KernelArgs canonicalizes mutation versions to physical storage names,
+        # and InplacedBuffer chains reuse dead intermediate storage (4z8.31).
+        mut_map = V.graph.scheduler.mutation_real_name
+        inplace_alias_to_live = {}
+        live_inplaced_names = []
+        seen_inplaced_ids = set()
+        for val in self.args.inplace_buffers.values():
+            if isinstance(val, RemovedArg) or not isinstance(val, InplacedBuffer):
+                continue
+            key = id(val)
+            if key in seen_inplaced_ids:
+                continue
+            seen_inplaced_ids.add(key)
+            active_others = [
+                n for n in val.other_names if n not in self.removed_buffers
+            ]
+            if not active_others:
+                continue
+            live_name = val.other_names[-1]
+            live_real = mut_map.get(live_name, live_name)
+            if live_real in self.removed_buffers:
+                raise UnsupportedCubeCL(
+                    f"in-place buffer tail {live_real} removed while aliases {active_others} remain active"
+                )
+            live_buf = V.graph.get_buffer(live_real)
+            live_layout = live_buf.get_layout()
+            live_dtype = self.check_buffer(live_real)
+            for other in active_others:
+                other_real = mut_map.get(other, other)
+                if other_real == live_real:
+                    continue
+                other_buf = V.graph.get_buffer(other_real)
+                other_layout = other_buf.get_layout()
+                other_dtype = self.check_buffer(other_real)
+                # Require matching dtype and base offset so buf0 and buf1 share element 0.
+                # When (size, stride) differ, Inductor's make_buffer_reuse reinterprets from
+                # storage offset 0, so require live_layout.offset == 0 too; also verify
+                # numel <= prod(live_layout.size) on pointwise kernels so 5% storage slack
+                # cannot pass compile time only to fail unrecoverably at launch.
+                same_shape_stride = (
+                    len(other_layout.size) == len(live_layout.size)
+                    and len(other_layout.stride) == len(live_layout.stride)
+                    and all(
+                        V.graph.sizevars.statically_known_equals(a, b)
+                        for a, b in zip(
+                            other_layout.size, live_layout.size, strict=True
+                        )
+                    )
+                    and all(
+                        V.graph.sizevars.statically_known_equals(a, b)
+                        for a, b in zip(
+                            other_layout.stride, live_layout.stride, strict=True
+                        )
+                    )
+                )
+                if (
+                    other_dtype != live_dtype
+                    or not V.graph.sizevars.statically_known_equals(
+                        other_layout.offset, live_layout.offset
+                    )
+                    or (
+                        not same_shape_stride
+                        and not V.graph.sizevars.statically_known_equals(
+                            live_layout.offset, 0
+                        )
+                    )
+                ):
+                    raise UnsupportedCubeCL(
+                        f"incompatible in-place buffer reuse layout: "
+                        f"{other_real} ({other_layout}) -> {live_real} ({live_layout})"
+                    )
+            if not self.reduction_kernel and not V.graph.sizevars.statically_known_leq(
+                self.numels["x"], sympy.prod(live_layout.size)
+            ):
+                raise UnsupportedCubeCL(
+                    f"in-place buffer reuse target {live_real} ({live_layout}) "
+                    f"smaller than kernel domain {self.numels['x']}"
+                )
+            for other in val.other_names:
+                inplace_alias_to_live[other] = live_real
+                inplace_alias_to_live[mut_map.get(other, other)] = live_real
+            if live_real not in live_inplaced_names:
+                live_inplaced_names.append(live_real)
+
+        def resolve_name(name):
+            real = mut_map.get(name, name)
+            return inplace_alias_to_live.get(
+                real, inplace_alias_to_live.get(name, real)
+            )
+
         def canonicalize(ops):
             for op in ops:
                 if "buffer_name" in op:
-                    name = op["buffer_name"]
-                    op["buffer_name"] = V.graph.scheduler.mutation_real_name.get(
-                        name, name
-                    )
+                    op["buffer_name"] = resolve_name(op["buffer_name"])
                 if "body" in op:
                     canonicalize(op["body"])
 
@@ -1180,31 +1280,81 @@ class CubeCLKernel(SIMDKernel):
                         k: v if isinstance(v, str) else type(v).__name__
                         for k, v in self.args.output_buffers.items()
                     },
+                    "inplace": {
+                        k: (
+                            v.other_names[-1]
+                            if isinstance(v, InplacedBuffer)
+                            else type(v).__name__
+                        )
+                        for k, v in self.args.inplace_buffers.items()
+                    },
                     "removed": list(self.removed_buffers),
                     "operations": self.operations.copy(),
                 }
             )
-        self.input_names = [
-            n for n in self.args.input_buffers if n not in self.removed_buffers
+        raw_inputs = [
+            n
+            for n, inner in self.args.input_buffers.items()
+            if n not in self.removed_buffers
+            and n not in self.args.inplace_buffers
+            and not isinstance(inner, RemovedArg)
         ]
-        self.output_names = [
-            n for n in self.args.output_buffers if n not in self.removed_buffers
+        raw_outputs = [
+            n
+            for n, inner in self.args.output_buffers.items()
+            if n not in self.removed_buffers
+            and n not in self.args.inplace_buffers
+            and not isinstance(inner, RemovedArg)
         ]
-        if self.args.inplace_buffers:
-            # backend.py sets inplace_buffers=False, so Inductor never makes an
-            # output take over an input's storage (bead 4z8.31).
-            raise UnsupportedCubeCL(
-                f"in-place buffers unexpected with inplace_buffers=False: {self.args.inplace_buffers}"
-            )
+
+        # Classify each live InplacedBuffer by its actual load/store presence in
+        # the canonicalized ops so CSE-removed reads/writes stay well-typed.
+        def collect_access(op_list, loads, stores):
+            for op in op_list:
+                bname = op.get("buffer_name")
+                if bname is not None and bname not in self.removed_buffers:
+                    if op.get("op") == "load":
+                        loads.add(bname)
+                    elif op.get("op") in ("store", "atomic_add"):
+                        stores.add(bname)
+                if isinstance(op.get("body"), list):
+                    collect_access(op["body"], loads, stores)
+
+        op_loads, op_stores = set(), set()
+        collect_access(self.operations, op_loads, op_stores)
+        inplaced_reads = [
+            n for n in live_inplaced_names if n in op_loads and n not in op_stores
+        ]
+        inplaced_rw = [
+            n for n in live_inplaced_names if n in op_loads and n in op_stores
+        ]
+        inplaced_writes = [
+            n for n in live_inplaced_names if n in op_stores and n not in op_loads
+        ]
+
+        raw_output_set = set(raw_outputs)
+        self.read_write_names = list(
+            dict.fromkeys([n for n in raw_inputs if n in raw_output_set] + inplaced_rw)
+        )
+        rw_set = set(self.read_write_names)
+        self.read_names = list(
+            dict.fromkeys([n for n in raw_inputs if n not in rw_set] + inplaced_reads)
+        )
+        self.write_names = list(
+            dict.fromkeys([n for n in raw_outputs if n not in rw_set] + inplaced_writes)
+        )
+        self.input_names = self.read_names + self.read_write_names
+        self.output_names = self.read_write_names + self.write_names
+        self.buffer_names = self.read_names + self.read_write_names + self.write_names
         if (
-            len(self.input_names) not in self.supported_input_counts
-            or not self.output_names
-            or len(self.input_names) + len(self.output_names) > MAX_BUFFERS
+            not (self.read_write_names or self.write_names)
+            or len(self.buffer_names) > MAX_BUFFERS
         ):
             raise UnsupportedCubeCL(
-                f"at most {MAX_BUFFERS} buffers with at least one output required: inputs={self.input_names}, outputs={self.output_names}"
+                f"at most {MAX_BUFFERS} buffers with at least one output required: "
+                f"reads={self.read_names}, read_writes={self.read_write_names}, writes={self.write_names}"
             )
-        names = self.input_names + self.output_names
+        names = self.buffer_names
 
         def rewrite(ops):
             result = []
@@ -1229,33 +1379,86 @@ class CubeCLKernel(SIMDKernel):
             self.symbol_slot,
             lift_positive_divisor=layout_lifter,
         )
+        rewritten_ops = rewrite(self.operations)
+
+        def iter_all_ops(op_list):
+            for op in op_list:
+                yield op
+                if isinstance(op.get("body"), list):
+                    yield from iter_all_ops(op["body"])
+
+        all_ops = list(iter_all_ops(rewritten_ops))
+        mut_reals = set(V.graph.scheduler.mutation_real_name.values())
+        mutated_targets = (
+            set(V.graph.mutated_inputs) | set(V.graph.mutated_buffers) | mut_reals
+        )
+        n_read = len(self.read_names)
+        n_rw = len(self.read_write_names)
         buffers = []
         for i, n in enumerate(names):
             l = V.graph.get_buffer(n).get_layout()
-            buffers.append(
-                {
-                    "access": "read" if i < len(self.input_names) else "write",
-                    "dtype": DTYPES[self.check_buffer(n)],
-                    "size": [
-                        encode(s, self.symbol_slot, lift_positive_divisor=layout_lifter)
-                        for s in l.size
-                    ],
-                    "stride": [
-                        encode(s, self.symbol_slot, lift_positive_divisor=layout_lifter)
-                        for s in l.stride
-                    ],
-                    "offset": encode(
-                        l.offset, self.symbol_slot, lift_positive_divisor=layout_lifter
-                    ),
-                }
+            access = (
+                "read"
+                if i < n_read
+                else ("read_write" if i < n_read + n_rw else "write")
             )
+            buf_desc = {
+                "access": access,
+                "dtype": DTYPES[self.check_buffer(n)],
+                "size": [
+                    encode(s, self.symbol_slot, lift_positive_divisor=layout_lifter)
+                    for s in l.size
+                ],
+                "stride": [
+                    encode(s, self.symbol_slot, lift_positive_divisor=layout_lifter)
+                    for s in l.stride
+                ],
+                "offset": encode(
+                    l.offset, self.symbol_slot, lift_positive_divisor=layout_lifter
+                ),
+            }
+            if access == "write" and n in mutated_targets:
+                buf_ops = [
+                    op
+                    for op in all_ops
+                    if op.get("op") in ("store", "atomic_add") and op.get("buffer") == i
+                ]
+                has_atomic_or_indirect = any(
+                    op.get("op") == "atomic_add"
+                    or descriptor_mod._index_has_indirect_value(op.get("index"))
+                    for op in buf_ops
+                )
+                if buf_ops and not has_atomic_or_indirect:
+                    if self.reduction_kernel:
+                        scope = buf_ops[0].get("iteration_scope")
+                        expected_domain = (
+                            self.numels["x"] * self.numels["r0_"]
+                            if scope == "reduction"
+                            else self.numels["x"]
+                        )
+                    else:
+                        expected_domain = self.numels["x"]
+                    buf_numel = sympy.prod(l.size)
+                    if not V.graph.sizevars.statically_known_equals(
+                        buf_numel, expected_domain
+                    ):
+                        buf_desc["partial_write"] = True
+            buffers.append(buf_desc)
+        # Validate buffer / read_write race-freedom invariants as UnsupportedCubeCL
+        # so graceful fallback can recover unsupported lowered patterns like x[1:].copy_(x[:-1]).
+        try:
+            descriptor_mod.check_buffers(
+                buffers, rewritten_ops, reduction=self.reduction_kernel
+            )
+        except MalformedDescriptor as exc:
+            raise UnsupportedCubeCL(str(exc)) from None
         self.descriptor = {
             "schema": 2,
             "index_dtype": "int64",
             "numel": numel,
             "scalars": self.scalar_declarations(),
             "buffers": buffers,
-            "ops": rewrite(self.operations),
+            "ops": rewritten_ops,
         }
         if self.reduction_kernel:
             # Schema 3: the semantic reduction domain, apart from the physical plan.
@@ -1309,21 +1512,19 @@ class CubeCLKernel(SIMDKernel):
             for ssa, idx in self._raw_load_indices.items():
                 self.load_layouts[ssa] = _safe_layout(idx)
             for raw_name, idx in self._raw_store_indices.items():
-                real_name = V.graph.scheduler.mutation_real_name.get(raw_name, raw_name)
+                real_name = resolve_name(raw_name)
                 if real_name not in self.removed_buffers and real_name in names:
                     self.load_layouts[f"store:{names.index(real_name)}"] = _safe_layout(
                         idx
                     )
         else:
-            # Schema 4: schema 2 plus the kernel's effects.
+            # Schema 4: schema 2 plus the kernel's effects (recursing into masked bodies).
             self.descriptor["schema"] = 4
             self.descriptor["effects"] = {
                 "rng": "explicit_seed_counter"
-                if any(
-                    op["op"] in ("rand", "randn", "randint64") for op in self.operations
-                )
+                if any(op["op"] in ("rand", "randn", "randint64") for op in all_ops)
                 else None,
-                "mutation": any(op["op"] == "atomic_add" for op in self.operations),
+                "mutation": any(op["op"] == "atomic_add" for op in all_ops),
             }
         TRACE.append(
             {
@@ -1358,7 +1559,7 @@ class CubeCLKernel(SIMDKernel):
             for s in self.runtime_symbols
         )
         V.graph.wrapper_code.writeline(
-            f"{name}(({scalars}{',' if len(self.runtime_symbols) == 1 else ''}), {', '.join(self.input_names + self.output_names)})"
+            f"{name}(({scalars}{',' if len(self.runtime_symbols) == 1 else ''}), {', '.join(self.buffer_names)})"
         )
 
 
@@ -1383,7 +1584,12 @@ class CubeCLScheduling(SIMDScheduling):
 
     @classmethod
     def get_backend_features(cls, device):
-        return OrderedSet()
+        return OrderedSet(
+            [
+                BackendFeature.MASKED_SCATTER_WITH_INDEX,
+                BackendFeature.INPLACE_BUFFERS,
+            ]
+        )
 
     def can_fuse(self, a, b):
         return fusion_allowed(a, b) and super().can_fuse(a, b)

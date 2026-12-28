@@ -240,15 +240,31 @@ _ = torch.compile(
 )(x_sp)
 rng_ext_cats = [e.category for e in rec_rng_ext.accepted_events()]
 
-# 3. Unsupported atomic scatter_add on bfloat16 (4x9.12) uses node_fallback; surrounding mul/add stays CubeCL.
-def fn_scatter(src, idx):
+# 3a. bfloat16 scatter_add on cc < 9.0 uses Inductor's native ScatterFallback (inductor_extern),
+#     NOT false Pass 1 node_fallback; surrounding mul/add stays CubeCL.
+def fn_scatter_bf16(src, idx):
     base = torch.zeros(16, 16, dtype=src.dtype, device=src.device)
     acc = base.scatter_add(0, idx, src * 2.0)
     return acc + 1.0
 
-src = torch.randn(16, 16, dtype=torch.bfloat16, device="cuda")
-# Unique row permutation avoids bf16 atomic-add ULP race between compiled and eager runs.
+src_bf16 = torch.randn(16, 16, dtype=torch.bfloat16, device="cuda")
 idx = torch.arange(16, device="cuda").flip(0).unsqueeze(1).expand(16, 16).contiguous()
+rec_bf16 = FallbackRecorder()
+before = kernels.COMPILER_INVOCATIONS
+out_bf16 = torch.compile(
+    fn_scatter_bf16,
+    backend=functools.partial(ci.compile_backend, tuning="baseline", fallback="graceful", provenance=rec_bf16),
+)(src_bf16, idx)
+bf16_sc_compiled = kernels.COMPILER_INVOCATIONS - before
+bf16_sc_cats = [e.category for e in rec_bf16.accepted_events()]
+
+# 3b. Unsupported atomic scatter_add on int8 (4x9.12) uses Pass 1 node_fallback; surrounding mul/add stays CubeCL.
+def fn_scatter(src, idx):
+    base = torch.zeros(16, 16, dtype=src.dtype, device=src.device)
+    acc = base.scatter_add(0, idx, src * 2)
+    return acc + 1
+
+src = torch.randint(-3, 4, (16, 16), dtype=torch.int8, device="cuda")
 rec_sc = FallbackRecorder()
 before = kernels.COMPILER_INVOCATIONS
 out_sc = torch.compile(
@@ -276,7 +292,10 @@ print(json.dumps({
     "rand_bf16_compiled": rand_bf16_compiled,
     "rand_bf16_cats": rand_bf16_cats,
     "rng_ext_cats": rng_ext_cats,
-    "sc_match": torch.allclose(out_sc, fn_scatter(src, idx), atol=1e-2, rtol=1e-2),
+    "bf16_sc_match": torch.allclose(out_bf16, fn_scatter_bf16(src_bf16, idx), atol=1e-2, rtol=1e-2),
+    "bf16_sc_compiled": bf16_sc_compiled,
+    "bf16_sc_cats": bf16_sc_cats,
+    "sc_match": torch.equal(out_sc, fn_scatter(src, idx)),
     "sc_compiled": sc_compiled,
     "sc_cats": sc_cats,
     "sc_node_reasons": sc_node_reasons,
@@ -309,6 +328,11 @@ print(json.dumps({
 
     assert "node_fallback" not in result["rng_ext_cats"]
     assert "inductor_extern" in result["rng_ext_cats"]
+
+    assert result["bf16_sc_match"] is True
+    assert result["bf16_sc_compiled"] > 0
+    assert "node_fallback" not in result["bf16_sc_cats"]
+    assert "region_fallback" not in result["bf16_sc_cats"]
 
     assert result["sc_match"] is True
     assert result["sc_compiled"] > 0
@@ -742,9 +766,9 @@ finally:
     lowering.lowerings[torch.ops.aten.copy_.default] = orig_copy_lowering
 
 # 1b. End-to-end non-contiguous in-place mutation on CUDA:
-#     user-visible scatter_add_ on an input is rejected by admission.check_graph
-#     and cleanly falls back to region_fallback while preserving exact mutation
-#     semantics on the caller's transposed buffer.
+#     user-visible scatter_add_ on a transposed bf16 input now compiles natively
+#     (4z8.9) using Inductor's native bf16 scatter extern + CubeCL pointwise ops,
+#     preserving exact mutation semantics on the caller's transposed buffer.
 def fn_inplace(buf, idx, src):
     buf.scatter_add_(0, idx, src * 2.0)
     return buf + 1.0
@@ -806,7 +830,9 @@ print(json.dumps({
     assert result["copy_active_flags"] == [False]
     assert result["inplace_out_match"] is True
     assert result["inplace_buf_match"] is True
-    assert result["inplace_cats"] == ["region_fallback"]
+    assert "region_fallback" not in result["inplace_cats"]
+    assert "inner_graph_fallback" not in result["inplace_cats"]
+    assert "node_fallback" not in result["inplace_cats"]
     assert result["guards_restored"] is True
     assert result["version_advanced"] is True
     assert result["repl_version_advanced"] is True

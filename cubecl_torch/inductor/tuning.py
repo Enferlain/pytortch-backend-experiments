@@ -264,6 +264,26 @@ def indirect_reduction_plan(semantic, scalars, plans):
     return baseline if baseline in plans else plans[0]
 
 
+def read_write_reduction_plan(semantic, scalars, plans):
+    """Deterministic in-band native plan for schema-3 read_write/partial_write
+    reductions (zero scratch cloning, zero speculative mutation)."""
+    if welford_reduction(semantic):
+        return welford_fallback(semantic, plans)
+    compensated = [p for p in plans if p.strategy == "shared_tree_compensated"]
+    if compensated:
+        return max(compensated, key=lambda p: p.workgroup[0])
+    vec_planes = [
+        p
+        for p in plans
+        if p.strategy == "plane_shared"
+        and p.vector_width > 1
+        and p.private_accumulators == 1
+    ]
+    if vec_planes:
+        return max(vec_planes, key=lambda p: (p.vector_width, p.workgroup[0]))
+    return indirect_reduction_plan(semantic, scalars, plans)
+
+
 class AutotunedKernel:
     def __init__(
         self,
@@ -320,14 +340,27 @@ class AutotunedKernel:
         self._bypass_recorded = False
         self.baseline_plan = frozen(semantic)
         effects = semantic.get("effects", {})
-        has_indirect = any(
-            o["op"] == "indirect" for o in _iter_semantic_ops(semantic["ops"])
+        all_ops = list(_iter_semantic_ops(semantic["ops"]))
+        has_indirect = any(o["op"] == "indirect" for o in all_ops)
+        has_indirect_store = any(
+            o["op"] == "store" and validation.index_has_indirect_value(o.get("index"))
+            for o in all_ops
+        )
+        has_read_write = any(
+            b.get("access") == "read_write" for b in semantic.get("buffers") or ()
+        )
+        has_partial_write = any(
+            b.get("partial_write") for b in semantic.get("buffers") or ()
         )
         is_indirect_reduction = semantic.get("schema") == 3 and has_indirect
         self.effect_bypass = bool(
             effects.get("mutation")
             or (has_indirect and not is_indirect_reduction)
+            or has_indirect_store
             or (effects.get("rng") and effects.get("rng") != "explicit_seed_counter")
+        )
+        self.read_write_deterministic = bool(
+            (has_read_write or has_partial_write) and not self.effect_bypass
         )
         self.pure_rng_deterministic = bool(
             effects.get("rng") == "explicit_seed_counter" and not self.effect_bypass
@@ -682,6 +715,36 @@ class AutotunedKernel:
                                             "event": "tuning_bypass",
                                             "key": key,
                                             "reason": "one legal physical candidate; numerical policy precedes timing",
+                                            "winner": winner.to_dict(),
+                                        }
+                                    )
+                                elif self.read_write_deterministic:
+                                    if self.semantic["schema"] == 3:
+                                        winner = read_write_reduction_plan(
+                                            self.semantic, norm_scalars, plans
+                                        )
+                                        rw_reason = "read_write/partial_write deterministic native reduction plan"
+                                    else:
+                                        rw_plans = [
+                                            p
+                                            for p in plans
+                                            if p.strategy == "scalar_pointwise_baseline"
+                                            or (
+                                                p.strategy == "vector_pointwise"
+                                                and p.workgroup == (256, 1, 1)
+                                                and p.elements_per_unit == 1
+                                            )
+                                        ]
+                                        winner = max(
+                                            rw_plans or plans,
+                                            key=lambda p: (p.vector_width, p.units),
+                                        )
+                                        rw_reason = "read_write/partial_write deterministic max-legal 16B vector plan"
+                                    EVENTS.append(
+                                        {
+                                            "event": "tuning_bypass",
+                                            "key": key,
+                                            "reason": rw_reason,
                                             "winner": winner.to_dict(),
                                         }
                                     )

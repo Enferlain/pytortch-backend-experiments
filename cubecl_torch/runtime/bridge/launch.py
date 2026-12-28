@@ -457,7 +457,7 @@ def _validate_composed_runtime(semantic, layout, tensors, packed_scalars):
         storage_ptrs.append(storage.data_ptr())
         ptrs.append(t.data_ptr())
         views.append((desc_size, desc_stride, t.element_size(), desc_offset))
-        if decl.get("access") == "write":
+        if decl.get("access") in ("write", "read_write"):
             write_indices.append(i)
 
     # Descriptor access declarations do not prove runtime memory independence:

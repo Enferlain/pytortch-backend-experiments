@@ -183,49 +183,242 @@ def _rule(tree, scalars, where):
             )
 
 
+def _index_has_indirect_value(tree):
+    if not isinstance(tree, dict):
+        return False
+    if tree.get("op") == "value":
+        return True
+    args = tree.get("args")
+    return isinstance(args, (list, tuple)) and any(
+        _index_has_indirect_value(a) for a in args
+    )
+
+
+def _iter_ops(ops):
+    for op in ops:
+        yield op
+        if isinstance(op.get("body"), list):
+            yield from _iter_ops(op["body"])
+
+
+def _index_value_ids(tree):
+    out = []
+
+    def walk(v):
+        if not isinstance(v, dict):
+            return
+        if v.get("op") == "value":
+            if isinstance(v.get("id"), str):
+                out.append(v["id"])
+            return
+        args = v.get("args")
+        if isinstance(args, list):
+            for a in args:
+                walk(a)
+
+    walk(tree)
+    return out
+
+
+def _reduction_dependencies(op_id, by_id, ready, needed):
+    if op_id in ready or op_id in needed:
+        return
+    needed.add(op_id)
+    op = by_id.get(op_id)
+    if op is None:
+        return
+    for a in op.get("args") or ():
+        if isinstance(a, str):
+            _reduction_dependencies(a, by_id, ready, needed)
+    if "index" in op:
+        for vid in _index_value_ids(op["index"]):
+            _reduction_dependencies(vid, by_id, ready, needed)
+    if isinstance(op.get("result"), str):
+        _reduction_dependencies(op["result"], by_id, ready, needed)
+    if isinstance(op.get("body"), list):
+
+        def walk_body(body):
+            for inner in body:
+                for a in inner.get("args") or ():
+                    if isinstance(a, str):
+                        _reduction_dependencies(a, by_id, ready, needed)
+                if "index" in inner:
+                    for vid in _index_value_ids(inner["index"]):
+                        _reduction_dependencies(vid, by_id, ready, needed)
+                if isinstance(inner.get("result"), str):
+                    _reduction_dependencies(inner["result"], by_id, ready, needed)
+                if isinstance(inner.get("body"), list):
+                    walk_body(inner["body"])
+
+        walk_body(op["body"])
+
+
 def check_buffers(buffers, ops, *, reduction):
-    """The buffer contract: read buffers, then one or more write buffers. A read
-    buffer is only loaded; each write buffer is written by a store or atomic and
-    never loaded. A pointwise kernel may store an output several times (in
-    program order at each element: a fill, then a predicated store); a reduction
-    kernel stores each output exactly once. Mirrors native semantic.rs
+    """The buffer contract: read buffers, then read_write buffers, then write
+    buffers, with at least one writable buffer. Mirrors native semantic/validate.rs
     ``check_buffers``."""
-    writes = [i for i, b in enumerate(buffers) if b.get("access") == "write"]
-    if not writes:
-        raise MalformedDescriptor("descriptor declares no output buffer")
+    phase = 0  # 0 = read, 1 = read_write, 2 = write
+    has_writable = False
     for i, b in enumerate(buffers):
-        expected = "read" if i < writes[0] else "write"
-        if b.get("access") != expected:
+        access = b.get("access", "missing")
+        if access == "read":
+            next_phase = 0
+        elif access == "read_write":
+            has_writable = True
+            next_phase = 1
+        elif access == "write":
+            has_writable = True
+            next_phase = 2
+        else:
             raise MalformedDescriptor(
-                f"buffer {i} has access {b.get('access', 'missing')}, "
-                f"expected {expected}: inputs precede outputs"
+                f"buffer {i} has unsupported access {access}: expected read, read_write, or write"
             )
-    count = dict.fromkeys(writes, 0)
+        if next_phase < phase:
+            expected = "read_write or write" if phase == 1 else "write"
+            raise MalformedDescriptor(
+                f"buffer {i} has access {access}, expected {expected}: inputs precede outputs"
+            )
+        phase = next_phase
+        if "partial_write" in b:
+            pw = b["partial_write"]
+            if type(pw) is not bool:
+                raise MalformedDescriptor(f"buffer {i} partial_write must be a boolean")
+            if pw and access != "write":
+                raise MalformedDescriptor(
+                    f"buffer {i} partial_write is only valid on write buffers"
+                )
+    if not has_writable:
+        raise MalformedDescriptor("descriptor declares no output buffer")
+
+    load_count = [0] * len(buffers)
+    write_count = [0] * len(buffers)
+    stored_rw = set()
+    rw_index = [None] * len(buffers)
 
     def walk(ops):
         for op in ops:
-            if op.get("op") in ("load", "store", "atomic_add"):
+            name = op.get("op")
+            if name in ("load", "store", "atomic_add"):
                 i = op.get("buffer")
                 if not (type(i) is int and 0 <= i < len(buffers)):
                     raise MalformedDescriptor(
-                        f"{op['op']} references buffer {i!r} outside the {len(buffers)} declared"
+                        f"{name} references buffer {i!r} outside the {len(buffers)} declared"
                     )
-                if op["op"] == "load":
-                    if i in count:
+                access = buffers[i]["access"]
+                if name == "load":
+                    if access == "write":
                         raise MalformedDescriptor(f"load from output buffer {i}")
-                elif i not in count:
-                    raise MalformedDescriptor(f"{op['op']} into input buffer {i}")
+                    if access == "read_write":
+                        if i in stored_rw:
+                            raise MalformedDescriptor(
+                                f"load after store on read_write buffer {i} unsupported"
+                            )
+                        idx = op.get("index")
+                        if idx is None:
+                            raise MalformedDescriptor(
+                                f"read_write buffer {i} load missing index"
+                            )
+                        if _index_has_indirect_value(idx):
+                            raise MalformedDescriptor(
+                                f"indirect index on read_write buffer {i} unsupported"
+                            )
+                        if rw_index[i] is None:
+                            rw_index[i] = idx
+                        elif json.dumps(rw_index[i], sort_keys=True) != json.dumps(
+                            idx, sort_keys=True
+                        ):
+                            raise MalformedDescriptor(
+                                f"mismatched load/store index expressions on read_write buffer {i}"
+                            )
+                    load_count[i] += 1
+                elif name == "store":
+                    if access == "read":
+                        raise MalformedDescriptor(f"store into input buffer {i}")
+                    if access == "read_write":
+                        idx = op.get("index")
+                        if idx is None:
+                            raise MalformedDescriptor(
+                                f"read_write buffer {i} store missing index"
+                            )
+                        if _index_has_indirect_value(idx):
+                            raise MalformedDescriptor(
+                                f"indirect index on read_write buffer {i} unsupported"
+                            )
+                        if rw_index[i] is None:
+                            rw_index[i] = idx
+                        elif json.dumps(rw_index[i], sort_keys=True) != json.dumps(
+                            idx, sort_keys=True
+                        ):
+                            raise MalformedDescriptor(
+                                f"mismatched load/store index expressions on read_write buffer {i}"
+                            )
+                        stored_rw.add(i)
+                    write_count[i] += 1
                 else:
-                    count[i] += 1
+                    if access == "read":
+                        raise MalformedDescriptor(f"atomic_add into input buffer {i}")
+                    if access == "read_write":
+                        raise MalformedDescriptor(
+                            f"atomic_add into read_write buffer {i} unsupported"
+                        )
+                    write_count[i] += 1
             if isinstance(op.get("body"), list):
                 walk(op["body"])
 
     walk(ops)
-    for i, n in count.items():
-        if n == 0:
-            raise MalformedDescriptor(f"output buffer {i} is never written")
-        if n > 1 and reduction:
-            raise MalformedDescriptor(f"output buffer {i} is written by {n} stores")
+    for i, b in enumerate(buffers):
+        access = b["access"]
+        if access == "read_write" and load_count[i] == 0:
+            raise MalformedDescriptor(f"read_write buffer {i} is never read")
+        if access in ("read_write", "write"):
+            n = write_count[i]
+            if n == 0:
+                raise MalformedDescriptor(f"output buffer {i} is never written")
+            if n > 1 and reduction:
+                raise MalformedDescriptor(f"output buffer {i} is written by {n} stores")
+
+    if reduction:
+        outer_rw = {
+            op["buffer"]
+            for op in ops
+            if op.get("op") == "store"
+            and op.get("iteration_scope") == "outer"
+            and buffers[op["buffer"]]["access"] == "read_write"
+        }
+        if outer_rw:
+            by_id = {op["id"]: op for op in ops if isinstance(op.get("id"), str)}
+            ready = {
+                op["id"]
+                for op in ops
+                if op.get("op") in ("reduction", "reduction_component")
+                and isinstance(op.get("id"), str)
+            }
+            per_elem_deps = set()
+            for op in ops:
+                if op.get("op") == "store" and op.get("iteration_scope") != "outer":
+                    for a in op.get("args") or ():
+                        if isinstance(a, str):
+                            _reduction_dependencies(a, by_id, ready, per_elem_deps)
+                    for vid in _index_value_ids(op.get("index")):
+                        _reduction_dependencies(vid, by_id, ready, per_elem_deps)
+
+            def check_cross_phase(op_list, in_dep_body):
+                for op in op_list:
+                    active = in_dep_body or (
+                        isinstance(op.get("id"), str) and op["id"] in per_elem_deps
+                    )
+                    if (
+                        active
+                        and op.get("op") == "load"
+                        and op.get("buffer") in outer_rw
+                    ):
+                        raise MalformedDescriptor(
+                            f"outer read_write buffer {op['buffer']} cannot be read by reduction-scope store"
+                        )
+                    if isinstance(op.get("body"), list):
+                        check_cross_phase(op["body"], active)
+
+            check_cross_phase(ops, False)
 
 
 def validate(semantic):
@@ -318,7 +511,8 @@ def validate(semantic):
 
     scalar_values(ops, "ops")
     check_buffers(buffers, ops, reduction=semantic["schema"] == 3)
-    if not any(op["op"] in ("store", "atomic_add") for op in ops):
+    all_ops = list(_iter_ops(ops))
+    if not any(op["op"] in ("store", "atomic_add") for op in all_ops):
         raise MalformedDescriptor(
             "descriptor writes no buffer (no store or atomic_add)"
         )
@@ -332,9 +526,11 @@ def validate(semantic):
     if not isinstance(effects, dict):
         raise MalformedDescriptor("effects must be an object")
     # Effects decide replay and the counter guard; they must follow the ops.
-    if any(op["op"] == "atomic_add" for op in ops) and not effects.get("mutation"):
+    if any(op["op"] == "atomic_add" for op in all_ops) and not effects.get("mutation"):
         raise MalformedDescriptor("atomic_add descriptor must declare mutation")
-    if any(op["op"] == "rand" for op in ops) and not effects.get("rng"):
+    if any(
+        op["op"] in ("rand", "randn", "randint64") for op in all_ops
+    ) and not effects.get("rng"):
         raise MalformedDescriptor("rand descriptor must declare rng")
 
 

@@ -40,6 +40,13 @@ fn sync(s: &Scope) {
     ));
 }
 
+fn sync_plane(s: &Scope) {
+    s.register(&SyncOp::new(
+        s.ctx_mut(),
+        SyncScopeAttr::new(SyncScope::Plane),
+    ));
+}
+
 fn load_all(s: &Scope, locals: &[IrValue]) -> Vec<IrValue> {
     locals
         .iter()
@@ -568,6 +575,15 @@ pub(crate) fn build_physical_codegen(
             // scratch. The last reduction has no subsequent scratch writer:
             // epilogues only read the reduced SSA values and store to globals.
             if !planes && reduction_index + 1 < reductions.len() {
+                sync(s);
+            }
+        }
+        // Ensure all reduction-pass loads of any read_write buffer complete
+        // before epilogue stores mutate that buffer (zero diff on pure kernels).
+        if buffers.iter().any(|b| b["access"] == "read_write") {
+            if planes {
+                sync_plane(s);
+            } else {
                 sync(s);
             }
         }

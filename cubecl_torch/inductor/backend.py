@@ -563,7 +563,7 @@ def _compile(
                 "fallback_random": rng_policy == "aten_extern",
                 "_pre_fusion_custom_pass": pre_fusion,
                 "triton.cudagraphs": False,
-                "inplace_buffers": False,
+                "inplace_buffers": True,
                 "benchmark_kernel": False,
                 "combo_kernels": False,
                 "triton.coalesce_tiling_analysis": False,

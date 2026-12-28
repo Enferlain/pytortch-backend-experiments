@@ -401,14 +401,16 @@ from cubecl_torch.inductor import backend as cb
 from cubecl_torch.inductor.fallback import FallbackRecorder
 
 # 1. Region fallback mutating a module-owned registered buffer (get_attr) must update the live buffer.
+#    Use an unsupported uint16 input so pre-AOT check_graph triggers region_fallback now that
+#    ordinary user-visible mutations (self.buf.add_(x)) compile natively on CubeCL (4z8.9).
 class StatefulBufferMod(torch.nn.Module):
     def __init__(self):
         super().__init__()
         self.register_buffer("buf", torch.ones(8, device="cuda"))
 
-    def forward(self, x):
+    def forward(self, x, tag):
         self.buf.add_(x)
-        return self.buf * 2.0
+        return self.buf * 2.0 + tag.to(torch.float32)
 
 mod = StatefulBufferMod()
 buf_ptr_before = mod.buf.data_ptr()
@@ -417,7 +419,8 @@ backend = functools.partial(
     ci.compile_backend, tuning="baseline", fallback="graceful", provenance=rec_reg
 )
 x = torch.full((8,), 3.0, device="cuda")
-out = torch.compile(mod, backend=backend)(x)
+tag = torch.zeros(8, device="cuda", dtype=torch.uint16)
+out = torch.compile(mod, backend=backend)(x, tag)
 region_same_ptr = mod.buf.data_ptr() == buf_ptr_before
 region_buf_val = mod.buf.detach().cpu().tolist()
 region_out_val = out.detach().cpu().tolist()

@@ -588,18 +588,30 @@ def classify_pass1_node(
     elif full_name in _ATOMIC_SCATTER_OP_NAMES:
         inp = _node_input_tensor(node, 0)
         inp_dtype = inp.dtype if inp is not None else None
+        # Inductor's utils.needs_fallback_due_to_atomic_add_limitations natively
+        # lowers bfloat16 (on cc < 9.0), int64, bool, and deterministic-mode
+        # atomic scatters to IndexPutFallback/ScatterFallback (inductor_extern);
+        # CubeCL compiles float32/float64/float16/int32 (and sm_90+ bfloat16).
+        # Only pre-lower dtypes Inductor would otherwise generate as atomic_add
+        # that CubeCL refuses (sub-32-bit integers and FP8), plus unsupported
+        # scatter_reduce modes (prod/amax/amin).
+        _unsupported_generated_atomic_dtypes = (
+            torch.int8,
+            torch.int16,
+            torch.uint8,
+            torch.float8_e4m3fn,
+            torch.float8_e5m2,
+        )
         if full_name == "aten::scatter_add":
-            if torch.are_deterministic_algorithms_enabled() or inp_dtype not in (
-                torch.float32,
-                torch.float64,
+            if (
+                not torch.are_deterministic_algorithms_enabled()
+                and inp_dtype in _unsupported_generated_atomic_dtypes
             ):
                 reason = f"4x9.12: unsupported atomic scatter_add ({inp_dtype})"
         elif full_name == "aten::scatter_reduce.two":
             mode = node.args[4] if len(node.args) > 4 else node.kwargs.get("reduce")
-            if (
-                mode != "sum"
-                or torch.are_deterministic_algorithms_enabled()
-                or inp_dtype not in (torch.float32, torch.float64)
+            if not torch.are_deterministic_algorithms_enabled() and (
+                mode != "sum" or inp_dtype in _unsupported_generated_atomic_dtypes
             ):
                 reason = (
                     f"4x9.12: unsupported scatter_reduce mode={mode!r} ({inp_dtype})"
@@ -611,9 +623,10 @@ def classify_pass1_node(
                 if len(node.args) > 3
                 else node.kwargs.get("accumulate", False)
             )
-            if acc and (
-                torch.are_deterministic_algorithms_enabled()
-                or inp_dtype not in (torch.float32, torch.float64)
+            if (
+                acc
+                and not torch.are_deterministic_algorithms_enabled()
+                and inp_dtype in _unsupported_generated_atomic_dtypes
             ):
                 reason = f"4x9.12: unsupported atomic index_put ({inp_dtype})"
 

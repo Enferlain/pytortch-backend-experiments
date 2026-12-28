@@ -112,10 +112,37 @@ def _buffer_alignments(semantic, plan):
     return alignments
 
 
+def _iter_ops(ops):
+    for op in ops:
+        yield op
+        body = op.get("body")
+        if isinstance(body, list):
+            yield from _iter_ops(body)
+
+
+def _buffer_has_indirect_store(ops, buffer_idx):
+    for op in _iter_ops(ops):
+        if (
+            op.get("op") == "store"
+            and op.get("buffer") == buffer_idx
+            and validation.index_has_indirect_value(op.get("index"))
+        ):
+            return True
+    return False
+
+
 def bind(semantic, plan, manifest):
     """Contract fields for ``KernelArtifact`` (everything but PTX, entry, provenance)."""
     effects = semantic.get("effects", {})
     reduction = semantic["schema"] == 3
+    ops = semantic["ops"]
+    buffers = semantic["buffers"]
+    has_read_write = any(b["access"] == "read_write" for b in buffers)
+    has_partial_write = any(b.get("partial_write") for b in buffers)
+    has_indirect_store = any(
+        op.get("op") == "store" and validation.index_has_indirect_value(op.get("index"))
+        for op in _iter_ops(ops)
+    )
     guards = []
     if reduction:
         outer = semantic["outer"]
@@ -127,21 +154,27 @@ def bind(semantic, plan, manifest):
         if any(
             op.get("op") == "reduction"
             and op.get("reduction_type") in NON_EMPTY_REDUCTION_TYPES
-            for op in semantic["ops"]
+            for op in ops
         ):
             guards.append(Guard("range", (extent,), EMPTY_REDUCTION_EXTENT, 1, None))
-        # One guard per output, by the domain its one store covers: per row
-        # (outer) or per element (reduction). The last output's guard keeps
-        # the form single-output artifacts have always had.
+        # One guard per plain direct full-extent write output, by the domain its
+        # one store covers: per row (outer) or per element (reduction).
+        # Skip output_numel for read_write, partial_write, and indirect-store
+        # buffers (which are guarded by full layout, byte bounds, and confinement).
         scopes = {
-            op["buffer"]: op.get("iteration_scope")
-            for op in semantic["ops"]
-            if op["op"] == "store"
+            op["buffer"]: op.get("iteration_scope") for op in ops if op["op"] == "store"
         }
-        last = len(semantic["buffers"]) - 1
+        last = len(buffers) - 1
         for buffer in sorted(scopes):
             if scopes[buffer] not in ("outer", "reduction"):
                 raise MalformedDescriptor(REDUCTION_DOMAIN)
+            b = buffers[buffer]
+            if (
+                b["access"] == "read_write"
+                or b.get("partial_write")
+                or _buffer_has_indirect_store(ops, buffer)
+            ):
+                continue
             expected = _mul(outer, extent) if scopes[buffer] == "reduction" else outer
             guards.append(
                 Guard(
@@ -156,9 +189,13 @@ def bind(semantic, plan, manifest):
     else:
         n = semantic["numel"]
         if not effects.get("mutation"):
-            last = len(semantic["buffers"]) - 1
-            for buffer, b in enumerate(semantic["buffers"]):
-                if b["access"] == "write":
+            last = len(buffers) - 1
+            for buffer, b in enumerate(buffers):
+                if (
+                    b["access"] == "write"
+                    and not b.get("partial_write")
+                    and not _buffer_has_indirect_store(ops, buffer)
+                ):
                     guards.append(
                         Guard(
                             "output_numel",
@@ -205,10 +242,13 @@ def bind(semantic, plan, manifest):
                 tuple(b["stride"]),
                 b["offset"],
                 b["access"],
-                write_by_buf.get(i, ()) if b["access"] == "write" else (),
+                write_by_buf.get(i, ())
+                if b["access"] in ("write", "read_write")
+                else (),
                 alignments[i],
+                bool(b.get("partial_write", False)),
             )
-            for i, b in enumerate(semantic["buffers"])
+            for i, b in enumerate(buffers)
         ),
         "scalars": tuple(
             ScalarParam(s["positive"], s["dtype"]) for s in semantic["scalars"]
@@ -220,6 +260,12 @@ def bind(semantic, plan, manifest):
         "guards": tuple(guards),
         "threads": x * y * z,
         "plane_width": plan["plane_width"],
-        "repeatable": not (effects.get("rng") or effects.get("mutation")),
+        "repeatable": not (
+            effects.get("rng")
+            or effects.get("mutation")
+            or has_read_write
+            or has_partial_write
+            or has_indirect_store
+        ),
         "loop_bounds": loop_bounds,
     }

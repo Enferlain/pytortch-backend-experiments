@@ -92,10 +92,13 @@ impl FusedBody {
     /// bodies.
     pub fn new(descriptor: &Value, layout: &Value) -> Result<Self, Error> {
         replay::validate(descriptor)?;
-        let total_buffers = descriptor["buffers"]
-            .as_array()
-            .ok_or("buffers missing")?
-            .len();
+        let buffers = descriptor["buffers"].as_array().ok_or("buffers missing")?;
+        if buffers.iter().any(|b| {
+            b["access"] == "read_write" || b.get("partial_write") == Some(&Value::Bool(true))
+        }) {
+            return Err("fused reduce: read_write or partial_write buffers are not covered".into());
+        }
+        let total_buffers = buffers.len();
         if descriptor["scalars"]
             .as_array()
             .is_some_and(|s| !s.is_empty())

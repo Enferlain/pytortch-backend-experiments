@@ -251,6 +251,9 @@ cases = [
     ("user_mutation", lambda x: x.add_(1), (torch.ones(257, device="cuda"),), True),
     ("out_mutation", lambda x: torch.add(x, 1, out=x), (torch.ones(257, device="cuda"),), True),
     ("inplace_keyword", lambda x: torch.nn.functional.dropout(x, 0.25, True, inplace=True), (torch.ones(257, device="cuda"),), True),
+    ("shifted_self_copy", lambda x: x[1:].copy_(x[:-1]), (torch.arange(64, device="cuda", dtype=torch.float32),), False),
+    ("atomic_int8", lambda x, i: torch.zeros_like(x).scatter_add(0, i, x), (torch.ones(64, device="cuda", dtype=torch.int8), torch.arange(64, device="cuda")), True),
+    ("atomic_uint8", lambda x, i: torch.zeros_like(x).scatter_add(0, i, x), (torch.ones(64, device="cuda", dtype=torch.uint8), torch.arange(64, device="cuda")), True),
     ("prod", lambda x: x.prod(-1), (torch.randn(3, 257, device="cuda"),), False),
     ("welford", lambda x: torch.var(x, -1), (torch.randn(3, 257, device="cuda"),), False),
     ("float64", row, (torch.randn(3, 257, device="cuda", dtype=torch.float64),), False),
@@ -265,7 +268,8 @@ for name, fn, args, dynamic in cases:
         compiled(fn, dynamic=dynamic)(*args)
         rejected[name] = "accepted"
     except Exception as error:
-        assert "unsupported" in str(error).lower(), str(error)
+        msg = str(error).lower()
+        assert "unsupported" in msg or "mismatched" in msg, str(error)
         assert kernels.COMPILER_INVOCATIONS == before
         assert torch.equal(state, torch.cuda.get_rng_state())
         rejected[name] = "rejected"
@@ -284,15 +288,23 @@ print(json.dumps(rejected))
     # Welford (var) is admitted since OpenSpec welford-reductions, int32
     # indexing since narrow-integer-storage, float64 since float64-storage,
     # prod since reduction-combiners-coverage, multi-dim reductions
-    # (reduction_rank) since multi-dim-reductions (4z8.7), and randn since
-    # rng-coverage (4x9.5); they stay here as acceptance counterparts of
-    # capabilities still rejected.
-    assert result.pop("randn_generated") == "accepted", result
-    assert result.pop("welford") == "accepted", result
-    assert result.pop("index_int32") == "accepted", result
-    assert result.pop("float64") == "accepted", result
-    assert result.pop("prod") == "accepted", result
-    assert result.pop("reduction_rank") == "accepted", result
+    # (reduction_rank) since multi-dim-reductions (4z8.7), randn since
+    # rng-coverage (4x9.5), and float16 atomic_add + user-visible mutations
+    # since effects-mutation-scatter (4z8.9 / 4x9.12); they stay here as
+    # acceptance counterparts of capabilities still rejected.
+    for admitted in (
+        "randn_generated",
+        "welford",
+        "index_int32",
+        "float64",
+        "prod",
+        "reduction_rank",
+        "atomic_half",
+        "user_mutation",
+        "out_mutation",
+        "inplace_keyword",
+    ):
+        assert result.pop(admitted) == "accepted", (admitted, result)
     assert set(result.values()) == {"rejected"}, result
 
 

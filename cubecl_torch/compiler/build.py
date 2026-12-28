@@ -24,6 +24,7 @@ from cubecl_torch.compiler import (
     nvrtc,
     source,
 )
+from cubecl_torch.compiler.errors import UnsupportedCubeCL
 from cubecl_torch.compiler.plan import PhysicalCandidate
 from cubecl_torch.runtime import native
 from cubecl_torch.runtime.artifact import KernelArtifact
@@ -146,6 +147,16 @@ class Compiled:
     plan: PhysicalCandidate
 
 
+def _has_bf16_atomic_add(ops):
+    for op in ops:
+        if op.get("op") == "atomic_add" and op.get("dtype") == "bfloat16":
+            return True
+        body = op.get("body")
+        if isinstance(body, list) and _has_bf16_atomic_add(body):
+            return True
+    return False
+
+
 def compile_descriptor(
     semantic,
     plan,
@@ -180,6 +191,11 @@ def compile_descriptor(
     if isinstance(device, torch.device):
         device = device.index or 0
     record = provenance(device, numerics=numerics)
+    if _has_bf16_atomic_add(semantic["ops"]) and tuple(record["capability"]) < (9, 0):
+        raise UnsupportedCubeCL(
+            f"bfloat16 atomic_add requires compute capability sm_90 or higher "
+            f"(target is sm_{record['capability'][0]}{record['capability'][1]})"
+        )
     key = artifact_key(packet, record)
     store = cache or ArtifactCache()
 

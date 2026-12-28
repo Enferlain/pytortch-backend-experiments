@@ -666,3 +666,288 @@ fn abs_where_predicate_validation_and_positivity() {
         assert!(check_index(&bad, &scalars, true).is_err());
     }
 }
+
+#[test]
+fn read_write_and_partial_write_buffer_contracts() {
+    let lin = json!({"op": "linear"});
+    let shifted = json!({"op": "add", "args": [{"op": "linear"}, {"op": "constant", "value": 1}]});
+    let indirect = json!({"op": "value", "id": "i0"});
+    let load =
+        |id: &str, b: u64, idx: Value| json!({"id": id, "op": "load", "buffer": b, "index": idx});
+    let store = |b: u64, idx: Value, args: Value| json!({"op": "store", "buffer": b, "index": idx, "args": args});
+
+    // Valid read -> read_write -> write order and single read_write buffer.
+    let valid_rw = [
+        json!({"access": "read"}),
+        json!({"access": "read_write"}),
+        json!({"access": "write", "partial_write": true}),
+    ];
+    check_buffers(
+        &valid_rw,
+        json!([
+            load("v0", 0, lin.clone()),
+            load("v1", 1, lin.clone()),
+            store(1, lin.clone(), json!(["v1"])),
+            store(2, lin.clone(), json!(["v0"]))
+        ])
+        .as_array()
+        .unwrap(),
+        false,
+    )
+    .unwrap();
+    check_buffers(
+        &[json!({"access": "read_write"})],
+        json!([
+            load("v0", 0, lin.clone()),
+            store(0, lin.clone(), json!(["v0"]))
+        ])
+        .as_array()
+        .unwrap(),
+        false,
+    )
+    .unwrap();
+
+    // Ordering violations.
+    assert!(
+        check_buffers(
+            &[json!({"access": "read_write"}), json!({"access": "read"})],
+            json!([
+                load("v0", 0, lin.clone()),
+                load("v1", 1, lin.clone()),
+                store(0, lin.clone(), json!(["v0"]))
+            ])
+            .as_array()
+            .unwrap(),
+            false,
+        )
+        .is_err()
+    );
+    assert!(
+        check_buffers(
+            &[json!({"access": "write"}), json!({"access": "read_write"})],
+            json!([
+                load("v0", 1, lin.clone()),
+                store(0, lin.clone(), json!(["v0"])),
+                store(1, lin.clone(), json!(["v0"]))
+            ])
+            .as_array()
+            .unwrap(),
+            false,
+        )
+        .is_err()
+    );
+
+    // partial_write only valid on write buffers.
+    assert!(
+        check_buffers(
+            &[json!({"access": "read_write", "partial_write": true})],
+            json!([
+                load("v0", 0, lin.clone()),
+                store(0, lin.clone(), json!(["v0"]))
+            ])
+            .as_array()
+            .unwrap(),
+            false,
+        )
+        .is_err()
+    );
+
+    // Missing load on read_write.
+    assert!(
+        check_buffers(
+            &[json!({"access": "read_write"})],
+            json!([store(0, lin.clone(), json!(["v0"]))])
+                .as_array()
+                .unwrap(),
+            false,
+        )
+        .is_err()
+    );
+
+    // Store before load on read_write (top-level and across masked block).
+    assert!(
+        check_buffers(
+            &[json!({"access": "read_write"})],
+            json!([
+                load("v0", 0, lin.clone()),
+                store(0, lin.clone(), json!(["v0"])),
+                load("v1", 0, lin.clone())
+            ])
+            .as_array()
+            .unwrap(),
+            false,
+        )
+        .is_err()
+    );
+    assert!(
+        check_buffers(
+            &[json!({"access": "read_write"})],
+            json!([
+                load("v0", 0, lin.clone()),
+                {"op": "masked", "body": [store(0, lin.clone(), json!(["v0"]))]},
+                load("v1", 0, lin.clone())
+            ])
+            .as_array()
+            .unwrap(),
+            false,
+        )
+        .is_err()
+    );
+
+    // Mismatched or indirect index on read_write (catches x[1:].copy_(x[:-1])).
+    assert!(
+        check_buffers(
+            &[json!({"access": "read_write"})],
+            json!([load("v0", 0, lin.clone()), store(0, shifted, json!(["v0"]))])
+                .as_array()
+                .unwrap(),
+            false,
+        )
+        .is_err()
+    );
+    assert!(
+        check_buffers(
+            &[json!({"access": "read_write"})],
+            json!([
+                load("v0", 0, indirect.clone()),
+                store(0, indirect, json!(["v0"]))
+            ])
+            .as_array()
+            .unwrap(),
+            false,
+        )
+        .is_err()
+    );
+
+    // atomic_add forbidden on read_write.
+    assert!(
+        check_buffers(
+            &[json!({"access": "read_write"})],
+            json!([
+                load("v0", 0, lin.clone()),
+                {"op": "atomic_add", "buffer": 0, "index": lin.clone(), "args": ["v0"]}
+            ])
+            .as_array()
+            .unwrap(),
+            false,
+        )
+        .is_err()
+    );
+
+    // Schema-3 cross-phase isolation: outer read_write buffer cannot be read by
+    // a reduction-scope store closure.
+    let cross_phase_bufs = [
+        json!({"access": "read"}),
+        json!({"access": "read_write"}),
+        json!({"access": "write"}),
+    ];
+    let r_idx = json!({"op": "add", "args": [{"op": "mul", "args": [{"op": "linear"}, {"op": "constant", "value": 8}]}, {"op": "reduction"}]});
+    let cross_phase_ops = json!([
+        {"id": "x", "op": "load", "buffer": 0, "index": r_idx.clone(), "args": []},
+        {"id": "y", "op": "load", "buffer": 1, "index": lin.clone(), "args": []},
+        {"id": "s", "op": "reduction", "args": ["x"]},
+        {"id": "y_new", "op": "add", "args": ["y", "s"]},
+        {"op": "store", "buffer": 1, "iteration_scope": "outer", "index": lin.clone(), "args": ["y_new"]},
+        {"id": "z_val", "op": "add", "args": ["y", "x"]},
+        {"op": "store", "buffer": 2, "iteration_scope": "reduction", "index": r_idx, "args": ["z_val"]}
+    ]);
+    assert!(check_buffers(&cross_phase_bufs, cross_phase_ops.as_array().unwrap(), true).is_err());
+}
+
+#[test]
+fn read_write_pointwise_vector_and_single_buffer_reduction_and_extended_atomics_build() {
+    // 1. Vector pointwise over single read_write buffer builds cleanly.
+    let rw_vec = json!({
+        "semantic_schema": 4,
+        "entrypoint": "cubecl5_rw_vec",
+        "index_dtype": "int64",
+        "numel": {"op": "constant", "value": 1024},
+        "effects": {"rng": null, "mutation": false},
+        "scalars": [],
+        "buffers": [{
+            "access": "read_write", "dtype": "float32",
+            "size": [{"op": "constant", "value": 1024}],
+            "stride": [{"op": "constant", "value": 1}],
+            "offset": {"op": "constant", "value": 0}
+        }],
+        "ops": [
+            {"id": "v0", "op": "load", "args": [], "buffer": 0, "dtype": "float32", "semantic_dtype": "float32", "index": {"op": "linear"}},
+            {"id": "c1", "op": "constant", "args": [], "dtype": "float32", "semantic_dtype": "float32", "value": 1.0},
+            {"id": "v1", "op": "add", "args": ["v0", "c1"], "dtype": "float32", "semantic_dtype": "float32"},
+            {"op": "store", "args": ["v1"], "buffer": 0, "dtype": "float32", "semantic_dtype": "float32", "index": {"op": "linear"}}
+        ],
+        "physical_plan": {
+            "version": 2, "strategy": "vector_pointwise",
+            "workgroup": [256, 1, 1], "vector_width": 4,
+            "elements_per_unit": 1, "outputs_per_workgroup": 1, "plane_width": 0
+        }
+    });
+    crate::plan::build(&rw_vec).unwrap();
+
+    // 2. Single-buffer schema-3 read_write reduction builds cleanly across plane_shared and independent_planes.
+    let r_idx = json!({"op": "add", "args": [{"op": "mul", "args": [{"op": "linear"}, {"op": "constant", "value": 64}]}, {"op": "reduction"}]});
+    for (strategy, wg, out_pw) in [
+        ("plane_shared", json!([256, 1, 1]), 1),
+        ("independent_planes", json!([32, 4, 1]), 4),
+    ] {
+        let rw_red = json!({
+            "semantic_schema": 3,
+            "entrypoint": "cubecl5_rw_red",
+            "index_dtype": "int64",
+            "numel": {"op": "constant", "value": 16},
+            "outer": {"op": "constant", "value": 16},
+            "reduction_extent": {"op": "constant", "value": 64},
+            "scalars": [],
+            "buffers": [{
+                "access": "read_write", "dtype": "float32",
+                "size": [{"op": "constant", "value": 16}, {"op": "constant", "value": 64}],
+                "stride": [{"op": "constant", "value": 64}, {"op": "constant", "value": 1}],
+                "offset": {"op": "constant", "value": 0}
+            }],
+            "ops": [
+                {"id": "v0", "op": "load", "args": [], "buffer": 0, "dtype": "float32", "semantic_dtype": "float32", "index": r_idx.clone()},
+                {"id": "s0", "op": "reduction", "reduction_type": "sum", "args": ["v0"], "dtype": "float32", "semantic_dtype": "float32", "source_dtype": "float32", "accumulator_dtype": "float32"},
+                {"id": "v1", "op": "add", "args": ["v0", "s0"], "dtype": "float32", "semantic_dtype": "float32"},
+                {"op": "store", "args": ["v1"], "buffer": 0, "dtype": "float32", "semantic_dtype": "float32", "iteration_scope": "reduction", "index": r_idx.clone()}
+            ],
+            "physical_plan": {
+                "version": 2, "strategy": strategy,
+                "workgroup": wg, "vector_width": 1,
+                "elements_per_unit": 1, "outputs_per_workgroup": out_pw, "plane_width": 32
+            }
+        });
+        crate::plan::build(&rw_red).unwrap();
+    }
+
+    // 3. Extended atomic_add dtypes (f16, bf16, i32, i64) build cleanly; int8 stays rejected.
+    for (ty, expect_ok) in [
+        ("float16", true),
+        ("bfloat16", true),
+        ("int32", true),
+        ("int64", true),
+        ("int8", false),
+    ] {
+        let atomic_desc = json!({
+            "semantic_schema": 4,
+            "entrypoint": "cubecl5_atom_test",
+            "index_dtype": "int64",
+            "numel": {"op": "constant", "value": 64},
+            "effects": {"rng": null, "mutation": true},
+            "scalars": [],
+            "buffers": [
+                {"access": "read", "dtype": ty, "size": [{"op": "constant", "value": 64}], "stride": [{"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
+                {"access": "write", "dtype": ty, "size": [{"op": "constant", "value": 64}], "stride": [{"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}}
+            ],
+            "ops": [
+                {"id": "v0", "op": "load", "args": [], "buffer": 0, "dtype": ty, "semantic_dtype": ty, "index": {"op": "linear"}},
+                {"op": "atomic_add", "args": ["v0"], "buffer": 1, "dtype": ty, "semantic_dtype": ty, "index": {"op": "linear"}, "effect": "atomic_rmw"}
+            ],
+            "physical_plan": {
+                "version": 2, "strategy": "scalar_pointwise_baseline",
+                "workgroup": [256, 1, 1], "vector_width": 1,
+                "elements_per_unit": 1, "outputs_per_workgroup": 1, "plane_width": 0
+            }
+        });
+        assert_eq!(crate::plan::build(&atomic_desc).is_ok(), expect_ok, "{ty}");
+    }
+}

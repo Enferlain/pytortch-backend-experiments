@@ -1,0 +1,196 @@
+{
+  "backend": "triton",
+  "device": 0,
+  "gpu_name": "NVIDIA GeForce RTX 3090",
+  "python": "3.14.5 free-threading build (main, Jun  2 2026, 22:25:39) [Clang 22.1.3 ]",
+  "gil_enabled": true,
+  "iters": 40,
+  "results": {
+    "adamw_4m_f32": {
+      "gen_us": 143.503,
+      "all_us": 143.503,
+      "peak_delta_bytes": 0,
+      "gen_kernels": [
+        [
+          "triton_poi_fused_add_copy__div_fma_mul_sqrt_0",
+          143.503,
+          40
+        ]
+      ]
+    },
+    "add_4m_f32": {
+      "gen_us": 42.776,
+      "all_us": 42.776,
+      "peak_delta_bytes": 0,
+      "gen_kernels": [
+        [
+          "triton_poi_fused_add_copy__0",
+          42.776,
+          40
+        ]
+      ]
+    },
+    "add_4m_f16": {
+      "gen_us": 21.883,
+      "all_us": 21.883,
+      "peak_delta_bytes": 0,
+      "gen_kernels": [
+        [
+          "triton_poi_fused_add_copy__0",
+          21.883,
+          40
+        ]
+      ]
+    },
+    "scatter_1m_f32": {
+      "gen_us": 26.753,
+      "all_us": 26.753,
+      "peak_delta_bytes": 262144,
+      "gen_kernels": [
+        [
+          "triton_poi_fused_scatter_add_0",
+          2.192,
+          40
+        ],
+        [
+          "triton_poi_fused_scatter_add_1",
+          24.561,
+          40
+        ]
+      ]
+    },
+    "scatter_1m_f64": {
+      "gen_us": 9.741,
+      "all_us": 9.741,
+      "peak_delta_bytes": 524288,
+      "gen_kernels": [
+        [
+          "triton_poi_fused_scatter_add_0",
+          1.741,
+          40
+        ],
+        [
+          "triton_poi_fused_scatter_add_1",
+          8.0,
+          40
+        ]
+      ]
+    },
+    "scatter_1m_f16": {
+      "gen_us": 118.181,
+      "all_us": 118.181,
+      "peak_delta_bytes": 131072,
+      "gen_kernels": [
+        [
+          "triton_poi_fused_scatter_add_0",
+          1.921,
+          40
+        ],
+        [
+          "triton_poi_fused_scatter_add_1",
+          116.26,
+          40
+        ]
+      ]
+    },
+    "scatter_1m_i32": {
+      "gen_us": 25.707,
+      "all_us": 25.707,
+      "peak_delta_bytes": 262144,
+      "gen_kernels": [
+        [
+          "triton_poi_fused_scatter_add_0",
+          2.107,
+          40
+        ],
+        [
+          "triton_poi_fused_scatter_add_1",
+          23.6,
+          40
+        ]
+      ]
+    },
+    "masked_scatter_1m_f32": {
+      "gen_us": 40.157,
+      "all_us": 41.825,
+      "peak_delta_bytes": 4292608,
+      "gen_kernels": [
+        [
+          "triton_spl_fused_masked_scatter_0",
+          40.157,
+          40
+        ]
+      ]
+    },
+    "mlp_chain_1024": {
+      "gen_us": 17.385,
+      "all_us": 370.463,
+      "peak_delta_bytes": 8388608,
+      "gen_kernels": [
+        [
+          "triton_poi_fused_add_silu_0",
+          6.511,
+          40
+        ],
+        [
+          "triton_poi_fused_gelu_mul_1",
+          5.504,
+          40
+        ],
+        [
+          "triton_poi_fused_sub_tanh_2",
+          5.37,
+          40
+        ]
+      ]
+    },
+    "layernorm_after_mm": {
+      "gen_us": 5.712,
+      "all_us": 135.603,
+      "peak_delta_bytes": 4194304,
+      "gen_kernels": [
+        [
+          "triton_per_fused_native_layer_norm_0",
+          5.712,
+          40
+        ]
+      ]
+    },
+    "softmax_after_mm": {
+      "gen_us": 5.833,
+      "all_us": 127.497,
+      "peak_delta_bytes": 4194304,
+      "gen_kernels": [
+        [
+          "triton_per_fused__softmax_prepare_softmax_online_0",
+          5.833,
+          40
+        ]
+      ]
+    },
+    "groupnorm_after_act": {
+      "gen_us": 6.844,
+      "all_us": 6.844,
+      "peak_delta_bytes": 2097152,
+      "gen_kernels": [
+        [
+          "triton_red_fused_native_group_norm_silu_0",
+          6.844,
+          40
+        ]
+      ]
+    },
+    "var_mean_after_mm": {
+      "gen_us": 4.158,
+      "all_us": 123.396,
+      "peak_delta_bytes": 4202496,
+      "gen_kernels": [
+        [
+          "triton_per_fused_var_mean_0",
+          4.158,
+          40
+        ]
+      ]
+    }
+  }
+}

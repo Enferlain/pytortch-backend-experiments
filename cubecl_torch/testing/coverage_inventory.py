@@ -142,8 +142,8 @@ FAMILIES = {
     "effects": (
         "Mutation, in-place buffers and scatter",
         (),
-        ("4z8.9", "fm5", "4x9.12"),
-        "User-visible mutation, Inductor buffer reuse, masked scatter, determinism.",
+        ("4z8.9", "4z8.31", "fm5", "4x9.12"),
+        "Unified read_write/partial_write contract, user-visible & functionalized mutations, pointwise INPLACE_BUFFERS reuse, extended PTX atomic_add (f32/f64/f16/i32/i64 on sm_80+, bf16 on sm_90+), partial-index indirect stores, and MASKED_SCATTER_WITH_INDEX; deterministic scatter backward (fm5) remains open.",
     ),
     "scan": (
         "Scan, sort and bucketize kernels",
@@ -194,7 +194,7 @@ OPS = {
     "store": (
         "core",
         "implemented",
-        "plain stores of float64/32/16/bf16, float8_e4m3fn/e5m2 (pointwise/indirect/RNG only), bool, int8/16/32/64, uint8; atomic_add float32 and float64 (nondeterministic); no other store modes",
+        "plain and partial-index indirect stores of float64/32/16/bf16, float8_e4m3fn/e5m2 (pointwise/indirect/RNG only), bool, int8/16/32/64, uint8 (including read_write and partial_write buffers with runtime injectivity/confinement checks); nondeterministic atomic_add for float32/float64/float16/int32/int64 (sm_80+) and bfloat16 (sm_90+, gated before cache lookup); no other store modes",
     ),
     "masked": (
         "core",
@@ -968,8 +968,16 @@ REDUCTIONS = {
 FEATURES = {
     "FOREACH": ("scheduling", "missing", "combo kernels are disabled"),
     "BUCKETIZE": ("scan", "missing", ""),
-    "INPLACE_BUFFERS": ("effects", "missing", "inplace_buffers is disabled (4z8.31)"),
-    "MASKED_SCATTER_WITH_INDEX": ("effects", "missing", ""),
+    "INPLACE_BUFFERS": (
+        "effects",
+        "implemented",
+        "inplace_buffers enabled (4z8.31): dead pointwise intermediates map onto unified read_write slots (including 3+ chains, RemovedArg, reshape and 5% storage slack reuse); reduction kernels gate self.mutations=None to preserve CubeK COMPOSED_REDUCE plans",
+    ),
+    "MASKED_SCATTER_WITH_INDEX": (
+        "effects",
+        "implemented",
+        "masked_scatter / masked_scatter_ with bounds-checked indirect indexing across partial, all-True, all-False empty-source, and dynamic masks (4x9.12); prefix-sum scan fusion belongs to scan (4x9.13)",
+    ),
     "SCAN": ("scan", "missing", ""),
     "SORT": ("scan", "missing", ""),
     "TUPLE_REDUCTION": (
@@ -1117,7 +1125,11 @@ SURFACES = {
             "preserves legacy CUDA-input rejection"
         ),
     ),
-    "user-visible mutation in graphs": ("effects", "missing", "4z8.9"),
+    "user-visible mutation in graphs": (
+        "effects",
+        "implemented",
+        "functionalized intermediates, direct/sliced/partial-write/out=/inplace=True mutations, fused AdamW/SGD (up to 16 read_write buffers, deterministic 16B vector_pointwise with zero VRAM spike), single/multi-buffer in-place reductions (explicit barrier before store), and runtime aliasing/injectivity/confinement enforcement; overlapping self-mutations like x[1:].copy_(x[:-1]) are strictly refused and gracefully recovered (4z8.9)",
+    ),
     "deterministic scatter backward": ("effects", "missing", "fm5"),
     "2-D tiling": ("scheduling", "missing", "every kernel is one flattened range"),
     "CUDA graph capture (reduce-overhead)": ("runtime", "missing", "4z8.10"),

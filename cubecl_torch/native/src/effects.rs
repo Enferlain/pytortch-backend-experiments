@@ -362,10 +362,13 @@ fn validate_region(
             if !allow_fp8 && fp8_format(ty).is_some() {
                 return Err("fp8 unsupported in reduction".into());
             }
-            if b["dtype"] != ty
-                || op["semantic_dtype"] != ty
-                || b["access"] != if name == "load" { "read" } else { "write" }
-            {
+            let access_ok = match name {
+                "load" => matches!(b["access"].as_str(), Some("read" | "read_write")),
+                "store" => matches!(b["access"].as_str(), Some("write" | "read_write")),
+                "atomic_add" => b["access"] == "write",
+                _ => false,
+            };
+            if b["dtype"] != ty || op["semantic_dtype"] != ty || !access_ok {
                 return Err("memory access/type mismatch".into());
             }
             checked_index(&op["index"], scalars, values, checked)?;
@@ -388,7 +391,10 @@ fn validate_region(
                     return Err("store conversion/arity".into());
                 }
                 if name == "atomic_add"
-                    && (!matches!(ty, "float32" | "float64") || op["effect"] != "atomic_rmw")
+                    && (!matches!(
+                        ty,
+                        "float32" | "float64" | "float16" | "bfloat16" | "int32" | "int64"
+                    ) || op["effect"] != "atomic_rmw")
                 {
                     return Err("unsupported atomic dtype/effect".into());
                 }
@@ -564,7 +570,7 @@ pub(crate) fn emit(
         let value = if matches!(op["op"].as_str(), Some("load" | "store" | "atomic_add")) {
             use cubecl_core::ir::{
                 dialect::{
-                    atomic::AtomicFAddOp,
+                    atomic::{AtomicFAddOp, AtomicIAddOp},
                     memory::{IndexOp, LoadOp, StoreOp},
                 },
                 types::scalar::IndexType,
@@ -595,7 +601,11 @@ pub(crate) fn emit(
             } else {
                 let arg = values[op["args"][0].as_str().unwrap()];
                 if op["op"] == "atomic_add" {
-                    s.register_with_result(&AtomicFAddOp::new(s.ctx_mut(), ptr, arg));
+                    if matches!(op["dtype"].as_str(), Some("int32" | "int64")) {
+                        s.register_with_result(&AtomicIAddOp::new(s.ctx_mut(), ptr, arg));
+                    } else {
+                        s.register_with_result(&AtomicFAddOp::new(s.ctx_mut(), ptr, arg));
+                    }
                 } else {
                     s.register(&StoreOp::new(s.ctx_mut(), ptr, arg));
                 }

@@ -31,7 +31,7 @@ Statuses:
 | `reduce-softmax` | Online softmax reductions. Inductor's fused max+sum softmax lowering. | `reduce`, `reduce-extrema`, `transcendental` | 4x9.10 | 0 | 0 | 3 |
 | `index` | Index-expression and reduction-shape completeness. Max/Min and Abs in layouts and indices, provable divisor positivity, float constants in index math, multi-dim reductions. | - | 4z8.18, 4z8.8, 4z8.7, 4z8.22, 4z8.26 | 4 | 0 | 0 |
 | `dtypes` | Storage dtypes beyond float32/16/bf16, bool and int64. float64, fp8, int8/16/32, uint8 storage. | `int`, `policy` | 4x9.11 | 3 | 0 | 0 |
-| `effects` | Mutation, in-place buffers and scatter. User-visible mutation, Inductor buffer reuse, masked scatter, determinism. | - | 4z8.9, fm5, 4x9.12 | 0 | 0 | 4 |
+| `effects` | Mutation, in-place buffers and scatter. Unified read_write/partial_write contract, user-visible & functionalized mutations, pointwise INPLACE_BUFFERS reuse, extended PTX atomic_add (f32/f64/f16/i32/i64 on sm_80+, bf16 on sm_90+), partial-index indirect stores, and MASKED_SCATTER_WITH_INDEX; deterministic scatter backward (fm5) remains open. | - | 4z8.9, 4z8.31, fm5, 4x9.12 | 3 | 0 | 1 |
 | `scan` | Scan, sort and bucketize kernels. New kernel shapes with their own combine semantics. | `reduce`, `int` | 4x9.13 | 0 | 0 | 7 |
 | `templates` | Matmul/convolution templates with fused epilogues. The CubeK path; needs the artifact contract extended. | `reduce` | 4x9.14 | 0 | 0 | 3 |
 | `scheduling` | Scheduling features: foreach/combo kernels, tiling, store loop order. Mostly performance: correct results exist without them. | - | 4x9.15 | 0 | 0 | 3 |
@@ -44,7 +44,7 @@ Statuses:
 |---|---|---|---|
 | `constant` | `core` | implemented | float (finite, nan, inf), sign-preserving fp8 (e4m3fn/e5m2 incl. -nan, -0.0, e5m2 ±inf), bool and integer literals (int8/16/32/64, uint8, range-checked per width) |
 | `load` | `core` | implemented | float64/32/16/bf16, float8_e4m3fn/e5m2 (pointwise/indirect/RNG only), bool, int8/16/32/64, uint8 storage; 0-d CPU float64 inputs as scalar values |
-| `store` | `core` | implemented | plain stores of float64/32/16/bf16, float8_e4m3fn/e5m2 (pointwise/indirect/RNG only), bool, int8/16/32/64, uint8; atomic_add float32 and float64 (nondeterministic); no other store modes |
+| `store` | `core` | implemented | plain and partial-index indirect stores of float64/32/16/bf16, float8_e4m3fn/e5m2 (pointwise/indirect/RNG only), bool, int8/16/32/64, uint8 (including read_write and partial_write buffers with runtime injectivity/confinement checks); nondeterministic atomic_add for float32/float64/float16/int32/int64 (sm_80+) and bfloat16 (sm_90+, gated before cache lookup); no other store modes |
 | `masked` | `core` | implemented | bool mask, scalar-literal fill (float64/32/16/bf16, sign-preserving fp8, bool or integer, range-checked) only; not around reductions or stores |
 | `where` | `core` | implemented | bool predicate; float (float64 native, float32/16/bf16 computed in float32), integer or bool operands promoted as torch.promote_types, plus same-dtype float8_e4m3fn/e5m2 select in pointwise kernels |
 | `index_expr` | `core` | implemented | index values: int64 arithmetic, then cast to the requested integer width or floating dtype |
@@ -226,8 +226,8 @@ Statuses:
 |---|---|---|---|
 | `FOREACH` | `scheduling` | missing | combo kernels are disabled |
 | `BUCKETIZE` | `scan` | missing |  |
-| `INPLACE_BUFFERS` | `effects` | missing | inplace_buffers is disabled (4z8.31) |
-| `MASKED_SCATTER_WITH_INDEX` | `effects` | missing |  |
+| `INPLACE_BUFFERS` | `effects` | implemented | inplace_buffers enabled (4z8.31): dead pointwise intermediates map onto unified read_write slots (including 3+ chains, RemovedArg, reshape and 5% storage slack reuse); reduction kernels gate self.mutations=None to preserve CubeK COMPOSED_REDUCE plans |
+| `MASKED_SCATTER_WITH_INDEX` | `effects` | implemented | masked_scatter / masked_scatter_ with bounds-checked indirect indexing across partial, all-True, all-False empty-source, and dynamic masks (4x9.12); prefix-sum scan fusion belongs to scan (4x9.13) |
 | `SCAN` | `scan` | missing |  |
 | `SORT` | `scan` | missing |  |
 | `TUPLE_REDUCTION` | `scan` | missing | only gates multi-output scans in the pinned Inductor |
@@ -259,7 +259,7 @@ Statuses:
 | `up to 16 buffers per kernel` | `core` | implemented | inputs and outputs together (4z8.23, was 5-6); more are rejected at fusion |
 | `multi-output kernels` | `reduce` | implemented | several external outputs per pointwise or reduction kernel, per-row and per-element stores together, one reduction per value (4z8.21); up to 16 buffers; RNG and atomic kernels keep one output; no outputs aliasing inputs |
 | `CPU-only graphs` | `runtime` | implemented | decoupled cpu_policy ('strict' | 'auto' | 'aten' | 'cpp', 4z8.3): CPU-only and mixed CPU+CUDA graphs dispatch CPU ops and DeviceCopy via Inductor's CPU path (subprocess-probed CppScheduling or ATen FallbackKernel, GIL=off) while CUDA ops stay on CubeCL; 'strict' preserves legacy CUDA-input rejection |
-| `user-visible mutation in graphs` | `effects` | missing | 4z8.9 |
+| `user-visible mutation in graphs` | `effects` | implemented | functionalized intermediates, direct/sliced/partial-write/out=/inplace=True mutations, fused AdamW/SGD (up to 16 read_write buffers, deterministic 16B vector_pointwise with zero VRAM spike), single/multi-buffer in-place reductions (explicit barrier before store), and runtime aliasing/injectivity/confinement enforcement; overlapping self-mutations like x[1:].copy_(x[:-1]) are strictly refused and gracefully recovered (4z8.9) |
 | `deterministic scatter backward` | `effects` | missing | fm5 |
 | `2-D tiling` | `scheduling` | missing | every kernel is one flattened range |
 | `CUDA graph capture (reduce-overhead)` | `runtime` | missing | 4z8.10 |

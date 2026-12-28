@@ -40,6 +40,11 @@ def cubek_reason(semantic, scalars, tensors):
     row, stored as is or cast once; contiguous non-empty rows and an output
     vector from the tensors' addresses, both aligned to CubeK's widest vector.
     CubeK checks its own problem at launch and raises what it refuses."""
+    if any(
+        b.get("access") == "read_write" or b.get("partial_write")
+        for b in semantic.get("buffers") or ()
+    ):
+        return "cubek_reduce does not cover read_write or partial_write buffers"
     ops = semantic["ops"]
     reductions = [op for op in ops if op["op"] == "reduction"]
     if len(reductions) != 1:
@@ -111,6 +116,13 @@ def fused_operand(semantic, layouts):
     ops = semantic["ops"]
     if semantic.get("schema") != 3:
         return refused("fused reduce: not a reduction kernel")
+    if any(
+        b.get("access") == "read_write" or b.get("partial_write")
+        for b in semantic.get("buffers") or ()
+    ):
+        return refused(
+            "fused reduce: read_write or partial_write buffers are not covered"
+        )
     effects = semantic.get("effects", {})
     if effects.get("rng") or effects.get("mutation"):
         return refused("fused reduce: random numbers or mutation are not covered")
@@ -220,6 +232,13 @@ def composed_operand(semantic, layouts, scalars=()):
 
     if semantic.get("schema") != 3:
         return refused("composed reduce: not a reduction kernel")
+    if any(
+        b.get("access") == "read_write" or b.get("partial_write")
+        for b in semantic.get("buffers") or ()
+    ):
+        return refused(
+            "composed reduce: read_write or partial_write buffers are not covered"
+        )
     effects = semantic.get("effects") or {}
     if effects.get("rng") or effects.get("mutation"):
         return refused("composed reduce: random numbers or mutation are not covered")

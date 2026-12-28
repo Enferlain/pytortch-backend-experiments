@@ -152,7 +152,10 @@ pub(crate) fn validate_description(d: &Value) -> Result<(), Error> {
         d["ops"].as_array().ok_or("operations missing")?,
         true,
     )?;
-    if buffers.len() < 2 {
+    if !buffers
+        .iter()
+        .any(|b| matches!(b["access"].as_str(), Some("read" | "read_write")))
+    {
         return Err("a reduction reads at least one buffer".into());
     }
     let defs = d["scalars"]

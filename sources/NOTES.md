@@ -587,3 +587,9 @@ single-barrier 3-trait hook trio to a barrier-indexed, coupled-ready `ComposePro
 - **Fork sync (`multi-dim-reductions`, 2026-12-27):**
   - `sources/cubek` (upstream `c11c732d5b85884b8183196c86f70532f8a06df0`, tree `66c538120f859a4d045ed701cbb27d572407c3cd`) → `Enferlain/cubek` `main` @ `88790066fa56d454dda7e4f0df8c6029d044216c` (`sources/cubecl` unchanged @ `c60f17d510813db1596c37b8a87d6409d2c59d07`).
 
+## Global-space PTX `atomic_add` emission (`effects-mutation-scatter`, bead `4x9.12`)
+
+- **`sources/cubecl` (`crates/cubecl-cpp/src/cuda/atomic.rs`):**
+  - Extended the `atomic_add!` CUDA PTX emission macro to inspect the pointer operand's `AddressSpace`: when `PointerType::address_space` is `AddressSpace::Global(_)`, emits `{ .reg .u64 g; cvta.to.global.u64 g, %0; red.relaxed.gpu.global.add{ftz}{vec}.{ty} [g], %1; }` (or `atom.relaxed.gpu.global.add` when the result is read) instead of generic-space `red.relaxed.gpu.add` / `atom.relaxed.gpu.add`. Eliminates NVRTC/`ptxas` generic-pointer `ISSPACEP.SHARED` branching on every scalar global atomic add (`f32`, `f64`, `f16`, `bf16`, `i32`, `i64`), bringing 1M-element `scatter_add` to Triton parity or faster on RTX 3080 and RTX 3090 (`i32`: `0.968×` / `0.987×`, `f16`: `0.996×` / `0.886×`, `f64`: `1.015×` / `1.012×`, `f32`: `1.072×` / `1.129×`). Shared-memory and generic pointers keep their existing generic-space PTX lowering unchanged.
+  - *Platform counterparts:* CUDA-specific PTX inline-assembly macro (`cuda/atomic.rs`); HIP/Metal/wgpu/LLVM atomic lowerings are untouched.
+

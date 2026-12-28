@@ -60,7 +60,7 @@ Pointwise kernels over contiguous aligned `int8`, `int16`, `int32`, and `uint8` 
 
 ### Requirement: Public int32 indexing operators and internal narrow-integer address expressions
 
-Public indexing ops (`x[idx]`, `index_select`, `F.embedding`, `gather`) SHALL admit `int32` indices preserving per-op negative-index rules (`x[idx]` wraps; `F.embedding`/`gather` trap OOB), and `uint8` advanced indexing SHALL retain PyTorch mask semantics (never misrouted as integer indices). Compiled `index_select` negative wrapping is an upstream PyTorch `torch._decomp` eager-vs-compiled discrepancy matching Triton and SHALL NOT alter backend bounds checks. Internal `indirect_indexing` SHALL widen narrow ints to `int64` before the `[0, size)` check. Direct non-atomic stores SHALL admit all storage dtypes; `atomic_add` admits floating-point types (`float32`, `float64`) and refuses integers.
+Public indexing ops (`x[idx]`, `index_select`, `F.embedding`, `gather`) SHALL admit `int32` indices preserving per-op negative-index rules (`x[idx]` wraps; `F.embedding`/`gather` trap OOB), and `uint8` advanced indexing SHALL retain PyTorch mask semantics. Internal `indirect_indexing` SHALL widen narrow ints to `int64` before the `[0, size)` check. Direct stores SHALL admit all storage dtypes; `atomic_add` SHALL admit `float32`, `float64`, `float16`, `int32`, and `int64` (`sm_80+`, plus `bfloat16` on `sm_90+`) and refuse `int8`, `int16`, `uint8`, and `bool`.
 
 #### Scenario: Public int32 indexing preserves per-operator negative-index semantics
 
@@ -76,6 +76,11 @@ Public indexing ops (`x[idx]`, `index_select`, `F.embedding`, `gather`) SHALL ad
 
 - **WHEN** internal kernel IR or descriptor/codegen paths widen `int8`, `int16`, `int32`, or `uint8` values into indirect or direct address expressions (including `uint8` values `>= 128` and negative signed values)
 - **THEN** signed widths sign-extend and `uint8` zero-extends to `int64` before the `[0, size)` `RequireOp` bounds check, matching exact integer address values and catching out-of-range indices on device
+
+#### Scenario: Int32 and int64 atomic_add admitted while narrow integers stay refused
+
+- **WHEN** non-deterministic `atomic_add` targets `int32` (via Inductor `scatter_add` / `index_put`) or `int64` (via direct descriptor compilation or generated Inductor nodes), versus `int8`, `int16`, `uint8`, or `bool`
+- **THEN** `int32` and `int64` compile and execute bit-exactly matching eager CUDA (with `AtomicIAddOp`), while `int8`, `int16`, `uint8`, and `bool` remain cleanly refused
 
 ### Requirement: Direct non-indirect integer buffers in reduction kernels
 

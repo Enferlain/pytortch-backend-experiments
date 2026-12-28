@@ -413,6 +413,13 @@ impl ComposedSemantic {
         dag.check_milestone2a()?;
         let ops = descriptor["ops"].as_array().ok_or("operations missing")?;
         let buffers = descriptor["buffers"].as_array().ok_or("buffers missing")?;
+        if buffers.iter().any(|b| {
+            b["access"] == "read_write" || b.get("partial_write") == Some(&Value::Bool(true))
+        }) {
+            return Err(
+                "composed reduce: read_write or partial_write buffers are not covered".into(),
+            );
+        }
         let total_buffers = buffers.len();
         let declared_elems: Vec<ElemType> = buffers
             .iter()

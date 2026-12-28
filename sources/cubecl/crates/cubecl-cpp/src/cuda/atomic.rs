@@ -6,11 +6,11 @@
 use cubecl_core::{
     frontend::reinterpret_value,
     ir::{
-        Scope,
+        AddressSpace, Scope,
         dialect::{atomic::*, synchronization::SyncScope},
         interfaces::TypedExt,
         prelude::*,
-        types::VectorType,
+        types::{PointerType, VectorType},
     },
 };
 use pliron::{
@@ -152,16 +152,32 @@ macro_rules! atomic_add {
                 let ty = atom_ty(ctx, value);
                 let unread = result.num_uses(ctx) == 0;
                 let registers = as_registers(scope, value);
+                let is_global = ptr
+                    .get_type(ctx)
+                    .deref(ctx)
+                    .downcast_ref::<PointerType>()
+                    .is_some_and(|p| matches!(p.address_space, AddressSpace::Global(_)));
                 if unread {
-                    let space = if vec.is_empty() { "" } else { ".global" };
-                    let ptx = format!("red.relaxed.gpu{space}.add{ftz}{vec}.{ty} [$0], $1;");
+                    let ptx = if is_global || !vec.is_empty() {
+                        format!(
+                            "{{ .reg .u64 g; cvta.to.global.u64 g, $0; red.relaxed.gpu.global.add{ftz}{vec}.{ty} [g], $1; }}"
+                        )
+                    } else {
+                        format!("red.relaxed.gpu.add{ftz}{vec}.{ty} [$0], $1;")
+                    };
                     let op = InlinePtxOp::new_volatile(ctx, None, ptx, vec![ptr, registers]);
                     op.set_clobbers(ctx, vec!["memory".to_string()]);
                     scope.register(&op);
                     // Nothing reads the result; the value added stands in for it.
                     return vec![value];
                 }
-                let ptx = format!("atom.relaxed.add{ftz}{vec}.{ty} $0, [$1], $2;");
+                let ptx = if is_global {
+                    format!(
+                        "{{ .reg .u64 g; cvta.to.global.u64 g, $1; atom.relaxed.gpu.global.add{ftz}{vec}.{ty} $0, [g], $2; }}"
+                    )
+                } else {
+                    format!("atom.relaxed.add{ftz}{vec}.{ty} $0, [$1], $2;")
+                };
                 let op = InlinePtxOp::new_volatile(
                     ctx,
                     Some(registers.get_type(ctx)),

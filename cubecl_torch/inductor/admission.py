@@ -831,7 +831,7 @@ def check_inputs(
 
 
 def check_graph(gm, inputs, *, allow_cpu=False):
-    """Backend selection: the graph's inputs, mutation and RNG ordering contract."""
+    """Backend selection: the graph's inputs and RNG ordering contract."""
     if diagnostics.tracing():
         TRACE.append(
             {
@@ -855,26 +855,52 @@ def check_graph(gm, inputs, *, allow_cpu=False):
         else:
             raise UnsupportedPolicyContract(msg)
     check_inputs(inputs, allow_cpu=allow_cpu)
-    for n in gm.graph.nodes:
-        schema = getattr(n.target, "_schema", None)
-        if (
-            (n.op == "call_method" and str(n.target).endswith("_"))
-            or (schema and schema.is_mutable)
-            or n.kwargs.get("out") is not None
-            or n.kwargs.get("inplace") is True
-        ):
-            TRACE.append(
-                {
-                    "event": "capability",
-                    "boundary": "backend_selection",
-                    "decision": "reject",
-                    "reason": "unsupported user-visible mutation/alias pattern",
-                }
-            )
-            rejections.reject(
-                "unsupported user-visible mutation/alias pattern; functional atomic destinations only"
-            )
-            break
+
+
+ATOMIC_ADD_SM80_DTYPES = (
+    torch.float32,
+    torch.float64,
+    torch.float16,
+    torch.int32,
+    torch.int64,
+)
+
+
+def atomic_add_supported(dtype, device=None):
+    """Return True iff ``atomic_add`` on ``dtype`` is supported on ``device``."""
+    if dtype in ATOMIC_ADD_SM80_DTYPES:
+        return True
+    if (
+        dtype == torch.bfloat16
+        and device is not None
+        and getattr(device, "type", None) == "cuda"
+    ):
+        return torch.cuda.get_device_capability(device) >= (9, 0)
+    return False
+
+
+def _real_buffer_name(name, node=None):
+    """Resolve Inductor MutationOutput / IndexPutFallback aliases to physical buffer names."""
+    sched = getattr(node, "scheduler", None) or getattr(V.graph, "scheduler", None)
+    mut = getattr(sched, "mutation_real_name", None) or {}
+    seen = set()
+    while name in mut and name not in seen:
+        seen.add(name)
+        name = mut[name]
+    return name
+
+
+def _node_has_atomic_add(node):
+    if not isinstance(node, SchedulerNode):
+        return False
+    return any(
+        op.op == "call_method"
+        and op.target == "store"
+        and len(op.args) >= 4
+        and op.args[-1] == "atomic_add"
+        for block in (node._body.root_block, *node._body.subblocks.values())
+        for op in block.graph.nodes
+    )
 
 
 def call_methods(node):
@@ -908,9 +934,13 @@ def node_reasons(node):
     if device is not None and device.type == "cpu":
         # CPU scheduler nodes are lowered by Inductor's CPU backend, not CubeCL.
         return
+    has_atomic = _node_has_atomic_add(node)
     if call_methods(node) & RNG_OPS:
+        if has_atomic:
+            yield "atomic_add inside RNG unsupported"
+            return
         yield from rng_reasons(node)
-    elif node._body.indirect_vars:
+    elif node._body.indirect_vars or has_atomic:
         yield from indirect_reasons(node)
     elif node.is_reduction():
         yield from reduction_reasons(node)
@@ -945,12 +975,7 @@ def indirect_reasons(node):
         if not str(subblock_name).startswith("masked_subblock"):
             yield f"indirect subblock {subblock_name} unsupported"
             return
-    atomic = any(
-        op.target == "store" and op.args[-1] == "atomic_add"
-        for block in (node._body.root_block, *node._body.subblocks.values())
-        for op in block.graph.nodes
-        if op.op == "call_method"
-    )
+    atomic = _node_has_atomic_add(node)
     if node.is_reduction():
         if atomic:
             yield "atomic_add inside reduction unsupported"
@@ -967,16 +992,19 @@ def indirect_reasons(node):
             V.graph.sizevars.check_leq(extent, 1048576)
         return
     for d in node.read_writes.writes:
-        if hasattr(d, "name") and V.graph.get_dtype(d.name) not in STORAGE:
-            yield f"indirect write storage dtype {V.graph.get_dtype(d.name)} unsupported"
-            break
+        if hasattr(d, "name"):
+            real = _real_buffer_name(d.name, node)
+            if V.graph.get_dtype(real) not in STORAGE:
+                yield f"indirect write storage dtype {V.graph.get_dtype(real)} unsupported"
+                break
     if atomic:
         writes = list(node.read_writes.writes)
         if len(writes) != 1 or not hasattr(writes[0], "name"):
             yield "unsupported atomic destination dependency"
-        elif torch.are_deterministic_algorithms_enabled() or V.graph.get_dtype(
-            writes[0].name
-        ) not in (torch.float32, torch.float64):
+        elif torch.are_deterministic_algorithms_enabled() or not atomic_add_supported(
+            V.graph.get_dtype(_real_buffer_name(writes[0].name, node)),
+            node.get_device(),
+        ):
             yield "unsupported atomic dtype or deterministic-mode incompatibility"
     yield from body_reasons(node, PATHS["indirect"])
 
@@ -1015,13 +1043,14 @@ def body_reasons(n, path):
         yield f"reduction rank 0..{MAX_RANK} required"
     body = n._body
     reads = {
-        d.name
+        _real_buffer_name(d.name, n)
         for d in n.read_writes.reads
         if hasattr(d, "name") and not scalar_input(d.name)
     }
-    writes = {d.name for d in n.read_writes.writes if hasattr(d, "name")}
-    inputs = len(reads - writes)
-    if inputs > path.max_inputs:
+    writes = {
+        _real_buffer_name(d.name, n) for d in n.read_writes.writes if hasattr(d, "name")
+    }
+    if len(reads | writes) > MAX_BUFFERS:
         yield f"more than {path.max_inputs} direct inputs per kernel unsupported"
     if len(writes) != 1:
         yield "one output per node required"
@@ -1164,7 +1193,9 @@ def body_reasons(n, path):
                     raise UnsupportedCubeCL("unsupported RNG operands")
                 types[operation] = torch.int64
             elif target == "load":
-                types[operation] = V.graph.get_dtype(operation.args[1])
+                types[operation] = V.graph.get_dtype(
+                    _real_buffer_name(operation.args[1], n)
+                )
             elif target in CONVERSIONS:
                 if target == "to_dtype_bitcast" and (
                     operation.args[2].itemsize != operation.args[3].itemsize
@@ -1285,7 +1316,8 @@ def body_reasons(n, path):
             elif not scalar_input(dep.name):
                 yield "0-d CPU scalar inputs other than float64 unsupported"
             continue
-        b = V.graph.get_buffer(dep.name)
+        real_name = _real_buffer_name(dep.name, n)
+        b = V.graph.get_buffer(real_name)
         l = b.get_layout()
         if b.get_dtype() not in path.storage:
             yield f"tensor storage dtype {b.get_dtype()} unsupported"
@@ -1371,7 +1403,7 @@ def _node_uses_fp8(node):
         if (
             hasattr(dep, "name")
             and not V.graph.is_unspec_arg(dep.name)
-            and V.graph.get_dtype(dep.name) in FP8
+            and V.graph.get_dtype(_real_buffer_name(dep.name, node)) in FP8
         ):
             return True
     for block in (node._body.root_block, *node._body.subblocks.values()):
@@ -1385,14 +1417,18 @@ def _node_uses_fp8(node):
 def fusion_allowed(a, b):
     nodes = [*a.get_nodes(), *b.get_nodes()]
     # Indirect/atomic nodes never fuse until separate effect-safe proof exists.
-    if any(isinstance(n, SchedulerNode) and n._body.indirect_vars for n in nodes):
+    if any(
+        isinstance(n, SchedulerNode)
+        and (n._body.indirect_vars or _node_has_atomic_add(n))
+        for n in nodes
+    ):
         TRACE.append(
             {
                 "event": "capability",
                 "boundary": "fusion",
                 "decision": "reject",
                 "nodes": [a.get_name(), b.get_name()],
-                "reason": "indirect fusion requires separate effect-safe proof",
+                "reason": "indirect/atomic fusion requires separate effect-safe proof",
             }
         )
         return False
@@ -1429,7 +1465,8 @@ def fusion_allowed(a, b):
                 for n in nodes
                 for d in n.read_writes.reads | n.read_writes.writes
                 if hasattr(d, "name") and not V.graph.is_unspec_arg(d.name)
-                if (dtype := V.graph.get_dtype(d.name)) not in storage
+                if (dtype := V.graph.get_dtype(_real_buffer_name(d.name, n)))
+                not in storage
             ),
             None,
         )
@@ -1437,29 +1474,51 @@ def fusion_allowed(a, b):
             reason = "transient FP8 values unsupported in reduction kernels"
     if any(not isinstance(n, SchedulerNode) for n in nodes):
         reason = "extern fusion unsupported"
-    writes = {d.name for n in nodes for d in n.read_writes.writes if hasattr(d, "name")}
+    sched = (
+        getattr(a, "scheduler", None)
+        or getattr(b, "scheduler", None)
+        or getattr(V.graph, "scheduler", None)
+    )
+    mut = getattr(sched, "mutation_real_name", None) or {}
+    writes = {
+        _real_buffer_name(d.name, n)
+        for n in nodes
+        for d in n.read_writes.writes
+        if hasattr(d, "name")
+    }
+    mutated_reals = {
+        _real_buffer_name(d.name, n)
+        for n in nodes
+        for d in n.read_writes.writes
+        if hasattr(d, "name") and d.name in mut
+    }
     reads = {
-        d.name
+        _real_buffer_name(d.name, n)
         for n in nodes
         for d in n.read_writes.reads
         if hasattr(d, "name") and not scalar_input(d.name)
     }
     members = {n.get_name() for n in nodes} | {a.get_name(), b.get_name()}
-    outputs = (writes - reads) | (writes & set(V.graph.get_output_names()))
+    graph_outputs = {_real_buffer_name(o, a) for o in V.graph.get_output_names()}
+    outputs = (writes - reads) | (writes & graph_outputs) | mutated_reals
     for n in nodes:
         for buffer in n.get_outputs():
             if any(
                 not u.is_weak and u.node.get_name() not in members for u in buffer.users
             ):
-                outputs.add(buffer.get_name())
+                bname = buffer.get_name()
+                outputs.add(_real_buffer_name(bname, n))
+    # Buffers read externally include read-only inputs and read_write outputs,
+    # excluding purely fused internal temporaries (writes - outputs).
+    external_reads = reads - (writes - outputs)
     # Several external outputs share one kernel (multi-output-kernels). Indirect
-    # nodes (the only atomic stores) never fuse above; same-domain unmasked
-    # pointwise RNG nodes may fuse with pointwise consumers.
+    # and atomic nodes never fuse above; same-domain unmasked pointwise RNG
+    # nodes may fuse with pointwise consumers.
     if reason is None and not outputs:
         reason = "at least one external output required"
-    if reason is None and not reads - writes:
+    if reason is None and not external_reads:
         reason = "at least one external input required"
-    if reason is None and len(reads - writes) + len(outputs) > MAX_BUFFERS:
+    if reason is None and len(external_reads | outputs) > MAX_BUFFERS:
         reason = f"more than {MAX_BUFFERS} buffers per kernel unsupported"
     reductions = {n.group[1] for n in nodes if n.is_reduction()}
     if reason is None and len(reductions) > 1:

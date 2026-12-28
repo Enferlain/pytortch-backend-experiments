@@ -1222,18 +1222,22 @@ if got_masked is not None:
     assert torch.equal(got_masked, want_masked), (got_masked, want_masked)
     out["uint8_mask"] = "matched_mask_semantics"
 
-# 4. atomic_add (scatter_add) remains restricted to float32 (integer tables stay refused).
+# 4. atomic_add (scatter_add) admits int32 (4x9.12) while sub-32-bit integer tables stay refused.
 for label, dt in (("i32", torch.int32), ("i8", torch.int8), ("u8", torch.uint8)):
     src = torch.ones(16, device="cuda", dtype=dt)
     idx = torch.arange(16, device="cuda", dtype=torch.int64)
     torch._dynamo.reset()
     before = kernels.COMPILER_INVOCATIONS
     try:
-        torch.compile(
+        got = torch.compile(
             lambda s, i: torch.zeros_like(s).scatter_add(0, i, s),
             backend=ci.compile_backend,
         )(src, idx)
-        out[f"atomic_{label}"] = ["accepted", False]
+        want = torch.zeros_like(src).scatter_add(0, idx, src)
+        out[f"atomic_{label}"] = [
+            "accepted",
+            bool(torch.equal(got, want)) and kernels.COMPILER_INVOCATIONS > before,
+        ]
     except Exception as e:
         out[f"atomic_{label}"] = [str(e), kernels.COMPILER_INVOCATIONS == before]
 
@@ -1270,7 +1274,8 @@ print(json.dumps(out))
         "rejected:TorchRuntimeError",
         "rejected:UnsupportedCubeCL",
     ), result["uint8_mask"]
-    for label in ("i32", "i8", "u8"):
+    assert result["atomic_i32"] == ["accepted", True], result["atomic_i32"]
+    for label in ("i8", "u8"):
         msg, no_compile = result[f"atomic_{label}"]
         assert no_compile and "atomic" in msg.lower(), (label, msg)
 

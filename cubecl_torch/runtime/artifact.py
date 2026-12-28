@@ -47,10 +47,19 @@ class TensorParam:
     access: str = "read"
     write_indices: tuple = ()
     alignment: int = 1
+    partial_write: bool = False
 
     def __post_init__(self):
-        if self.dtype not in DTYPES or self.access not in ("read", "write"):
+        if self.dtype not in DTYPES or self.access not in (
+            "read",
+            "read_write",
+            "write",
+        ):
             raise ValueError(f"unsupported tensor parameter {self.dtype}/{self.access}")
+        if type(self.partial_write) is not bool:
+            raise ValueError(f"unsupported partial_write flag {self.partial_write!r}")
+        if self.partial_write and self.access != "write":
+            raise ValueError("partial_write is only valid on write buffers")
         if len(self.size) != len(self.stride):
             raise ValueError("tensor parameter size and stride ranks differ")
         if (
@@ -152,6 +161,7 @@ class KernelArtifact:
                         else {"write_indices": list(t.write_indices)}
                     ),
                     **({} if t.alignment == 1 else {"alignment": t.alignment}),
+                    **({} if not t.partial_write else {"partial_write": True}),
                 }
                 for t in self.tensors
             ],
@@ -200,6 +210,7 @@ class KernelArtifact:
                     t["access"],
                     tuple(t.get("write_indices", ())),
                     t.get("alignment", 1),
+                    t.get("partial_write", False),
                 )
                 for t in c["tensors"]
             ),
