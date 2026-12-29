@@ -257,6 +257,16 @@ def geometry_scalar_slots(semantic, layouts=None, *, extra_slots=()):
         for op in ops:
             if "index" in op:
                 collect_scalar_slots(op["index"], slots)
+            if op.get("op") == "bucketize":
+                for key in (
+                    "boundaries_size",
+                    "boundaries_storage_size",
+                    "boundaries_stride",
+                    "sorter_storage_size",
+                    "sorter_stride",
+                ):
+                    if key in op:
+                        collect_scalar_slots(op[key], slots)
             body = op.get("body")
             if body:
                 _walk_ops(body)

@@ -250,6 +250,29 @@ pub(crate) fn check_buffers(
                     }
                     _ => unreachable!(),
                 }
+            } else if name == "bucketize" {
+                for field in ["boundaries_buffer", "sorter_buffer"] {
+                    let Some(val) = op.get(field) else {
+                        continue;
+                    };
+                    if val.is_null() {
+                        continue;
+                    }
+                    let i = val
+                        .as_u64()
+                        .ok_or_else(|| format!("bucketize {field} missing"))?
+                        as usize;
+                    let b = buffers.get(i).ok_or_else(|| {
+                        format!(
+                            "bucketize {field} {i} outside the {} declared",
+                            buffers.len()
+                        )
+                    })?;
+                    if b["access"].as_str() != Some("read") {
+                        return Err(format!("bucketize {field} {i} must be read-only").into());
+                    }
+                    load_count[i] += 1;
+                }
             }
             if let Some(body) = op["body"].as_array() {
                 walk(
@@ -771,6 +794,13 @@ pub(crate) fn validate_ops(
             ("load" | "constant" | "index" | "scalar_value", _) => 0,
             ("store" | "cast" | "bitcast" | "masked", _) => 1,
             ("ldexp", _) => 2,
+            ("bucketize", _) => {
+                if op.get("sorter_buffer").is_some_and(|v| !v.is_null()) {
+                    3
+                } else {
+                    2
+                }
+            }
             ("where", _) => 3,
             _ => return Err(format!("unsupported semantic op {name}").into()),
         };
@@ -828,6 +858,76 @@ pub(crate) fn validate_ops(
             "where" => {
                 if types[0] != "bool" || types[1] != ty || types[2] != ty {
                     return Err("select operand type".into());
+                }
+            }
+            "bucketize" => {
+                if !matches!(ty, "int32" | "int64") || sem_ty != ty {
+                    return Err("bucketize output dtype must be int32 or int64".into());
+                }
+                let cmp_ty = op["compare_dtype"]
+                    .as_str()
+                    .ok_or("bucketize compare_dtype missing")?;
+                if fp8_format(cmp_ty).is_some()
+                    || (!matches!(cmp_ty, "float32" | "float64") && integer(cmp_ty).is_none())
+                {
+                    return Err("unsupported bucketize compare_dtype".into());
+                }
+                elem(cmp_ty)?;
+                if types[0] != cmp_ty || types[1] != "int64" {
+                    return Err("bucketize operand types mismatch".into());
+                }
+                if op["right"].as_bool().is_none() {
+                    return Err("bucketize right flag must be bool".into());
+                }
+                let b_idx = op["boundaries_buffer"]
+                    .as_u64()
+                    .ok_or("bucketize boundaries_buffer missing")?
+                    as usize;
+                let b_buf = buffers
+                    .get(b_idx)
+                    .ok_or("bucketize boundaries_buffer out of range")?;
+                let b_ty = b_buf["dtype"]
+                    .as_str()
+                    .ok_or("bucketize boundaries dtype missing")?;
+                if b_buf["access"].as_str() != Some("read") || fp8_format(b_ty).is_some() {
+                    return Err("bucketize boundaries buffer must be non-FP8 read-only".into());
+                }
+                elem(b_ty)?;
+                check_index(&op["boundaries_size"], scalars, false)?;
+                check_index(&op["boundaries_storage_size"], scalars, false)?;
+                check_index(&op["boundaries_stride"], scalars, false)?;
+                if ty == "int32"
+                    && op["boundaries_size"]["op"] == "constant"
+                    && op["boundaries_size"]["value"]
+                        .as_i64()
+                        .is_some_and(|n| n > i32::MAX as i64 || n < 0)
+                {
+                    return Err("bucketize boundaries_size exceeds int32 output range".into());
+                }
+                if op.get("sorter_buffer").is_some_and(|v| !v.is_null()) {
+                    if types[2] != "int64" {
+                        return Err("bucketize sorter_indices must be int64".into());
+                    }
+                    let s_idx = op["sorter_buffer"]
+                        .as_u64()
+                        .ok_or("bucketize sorter_buffer missing")?
+                        as usize;
+                    let s_buf = buffers
+                        .get(s_idx)
+                        .ok_or("bucketize sorter_buffer out of range")?;
+                    let s_ty = s_buf["dtype"]
+                        .as_str()
+                        .ok_or("bucketize sorter dtype missing")?;
+                    if s_buf["access"].as_str() != Some("read")
+                        || !integer(s_ty).is_some_and(|(_, bits)| bits > 1)
+                    {
+                        return Err(
+                            "bucketize sorter buffer must be non-bool integer read-only".into()
+                        );
+                    }
+                    elem(s_ty)?;
+                    check_index(&op["sorter_storage_size"], scalars, false)?;
+                    check_index(&op["sorter_stride"], scalars, false)?;
                 }
             }
             "scalar_value" => {

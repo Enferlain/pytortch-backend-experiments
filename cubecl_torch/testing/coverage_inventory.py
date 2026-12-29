@@ -334,7 +334,11 @@ OPS = {
     ),
     "scan": ("scan", "missing", ""),
     "sort": ("scan", "missing", ""),
-    "bucketize": ("scan", "missing", ""),
+    "bucketize": (
+        "scan",
+        "implemented",
+        "1-D and N-D boundaries with optional integer sorter, right=False/True, int32/int64 outputs, mixed-dtype promotion, NaN-to-end, wrapping signed 64-bit internal index math with logical sorter and host/device INT32 output range guards, dynamic shapes, and CUDA graph capture (4x9.13)",
+    ),
     "dot": ("templates", "missing", "native matmul lowering"),
     # basic float arithmetic
     "add": (
@@ -986,7 +990,11 @@ REDUCTIONS = {
 
 FEATURES = {
     "FOREACH": ("scheduling", "missing", "combo kernels are disabled"),
-    "BUCKETIZE": ("scan", "missing", ""),
+    "BUCKETIZE": (
+        "scan",
+        "implemented",
+        "advertised in CubeCLScheduling; lowers torch.bucketize and torch.searchsorted natively into pointwise lockstep binary-search kernels (4x9.13)",
+    ),
     "INPLACE_BUFFERS": (
         "effects",
         "implemented",

@@ -121,7 +121,9 @@ def structural_reason(plan, semantic, scalars, tensors, target):
     ):
         return "unsupported queried target topology"
     effects = semantic.get("effects", {})
-    has_indirect = any(op["op"] == "indirect" for op in _iter_ops(semantic["ops"]))
+    has_indirect = any(
+        op["op"] in ("indirect", "bucketize") for op in _iter_ops(semantic["ops"])
+    )
     if effects.get("mutation") or (has_indirect and not reduction):
         if plan.strategy != "scalar_pointwise_baseline":
             return "effectful/checked-indirect automatic tuning stays frozen"
@@ -158,7 +160,7 @@ def structural_reason(plan, semantic, scalars, tensors, target):
         return None
     width = plan.vector_width
     if any(
-        op["op"] in ("masked", "indirect", "atomic_add")
+        op["op"] in ("masked", "indirect", "atomic_add", "bucketize")
         for op in _iter_ops(semantic["ops"])
     ):
         return "vector lazy/effect region unsupported"

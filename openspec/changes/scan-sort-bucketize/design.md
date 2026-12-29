@@ -87,8 +87,10 @@ established four architectural facts:
     so all lanes execute `ceil(log2(N + 1))` iterations with zero warp divergence; returns `0` when
     `boundaries_size == 0`.
   - Compute `mid`, `low`, `high`, and `mid * stride + boundary_indices` in **signed `int64`**
-    internally (preventing `int32` overflow when `out_int32=True` on large strided views), casting
-    final `low` to `indexing_dtype` (`int32` or `int64`).
+    internally (with wrapping 64-bit address arithmetic preventing signed-overflow UB and `int32`
+    overflow in `mid * stride` when `out_int32=True`; note Inductor itself passes
+    `boundary_indices`/`sorter_indices` in `index_dtype`), casting final `low` to `indexing_dtype`
+    (`int32` or `int64`).
   - Guard every load with `0 <= mid < boundaries_size` and `0 <= addr < underlying_numel`. For
     `sorter`: first guard the `sorter` read (`0 <= mid < boundaries_size` and
     `0 <= sorter_addr < sorter_storage_numel`), then check the logical sorter index bounds

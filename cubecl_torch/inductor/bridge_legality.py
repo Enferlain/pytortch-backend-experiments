@@ -53,8 +53,8 @@ def cubek_reason(semantic, scalars, tensors):
     all_ops = list(_iter_ops(ops))
     if any(op["op"] == "masked" for op in all_ops):
         return "cubek_reduce takes no mask region"
-    if any(op["op"] == "indirect" for op in all_ops):
-        return "cubek_reduce takes no indirect region"
+    if any(op["op"] in ("indirect", "bucketize") for op in all_ops):
+        return "cubek_reduce takes no indirect/bucketize region"
     loads = [op for op in ops if op["op"] == "load"]
     stores = [op for op in ops if op["op"] == "store"]
     if len(loads) != 1 or len(stores) != 1:
@@ -129,9 +129,9 @@ def fused_operand(semantic, layouts):
         return refused("fused reduce: random numbers or mutation are not covered")
     if semantic.get("scalars"):
         return refused("fused reduce: runtime scalars are not covered yet")
-    if any(op["op"] in ("masked", "indirect") for op in _iter_ops(ops)):
+    if any(op["op"] in ("masked", "indirect", "bucketize") for op in _iter_ops(ops)):
         return refused(
-            "fused reduce: a mask region or an indirect index is not covered"
+            "fused reduce: a mask region, indirect index, or bucketize is not covered"
         )
     reductions = [op for op in ops if op["op"] in ("reduction", "reduction_component")]
     if len(reductions) != 1 or reductions[0]["op"] != "reduction":
@@ -259,6 +259,7 @@ def composed_operand(semantic, layouts, scalars=()):
         if name in (
             "masked",
             "indirect",
+            "bucketize",
             "atomic_add",
             "rand",
             "randn",

@@ -273,14 +273,85 @@ class CubeCLKernel(SIMDKernel):
         )
 
     def _reject_advanced(self, *args, **kwargs):
-        raise UnsupportedCubeCL(
-            "scan, sort, bucketize and partial reduction kernels unsupported"
-        )
+        raise UnsupportedCubeCL("scan, sort, and partial reduction kernels unsupported")
 
     partial_accumulate = _reject_advanced
     scan = _reject_advanced
     sort = _reject_advanced
-    bucketize = _reject_advanced
+
+    def bucketize(
+        self,
+        values,
+        boundaries,
+        boundary_indices,
+        indexing_dtype,
+        right,
+        sorter=None,
+        sorter_indices=None,
+    ):
+        if indexing_dtype not in (torch.int32, torch.int64):
+            raise UnsupportedCubeCL(
+                f"bucketize indexing_dtype unsupported: {indexing_dtype}"
+            )
+        if not isinstance(values, CubeCLValue) or values.semantic_dtype not in VALUES:
+            raise UnsupportedCubeCL(
+                f"bucketize values dtype unsupported: {getattr(values, 'semantic_dtype', values)}"
+            )
+        b_name, b_size, b_stor, b_stride = boundaries
+        b_dtype = self.check_buffer(b_name)
+        if b_dtype not in VALUES:
+            raise UnsupportedCubeCL(
+                f"bucketize boundaries dtype unsupported: {b_dtype}"
+            )
+        if indexing_dtype == torch.int32 and V.graph.sizevars.statically_known_gt(
+            sympy.sympify(b_size), (1 << 31) - 1
+        ):
+            raise UnsupportedCubeCL(
+                "bucketize boundaries_size exceeds int32 output range"
+            )
+        self.args.input(b_name)
+        cmp_semantic = torch.promote_types(values.semantic_dtype, b_dtype)
+        cmp_dtype = get_computation_dtype(cmp_semantic)
+        val_cmp = self.convert(values, cmp_dtype, semantic=cmp_semantic)
+        if isinstance(boundary_indices, (int, sympy.Integer)):
+            b_idx_val = CubeCLOps.constant(int(boundary_indices), torch.int64)
+        else:
+            b_idx_val = self.convert(boundary_indices, torch.int64)
+        op_args = [val_cmp, b_idx_val]
+        fields = {
+            "compare_dtype": DTYPES[cmp_dtype],
+            "right": bool(right),
+            "boundaries_buffer_name": b_name,
+            "boundaries_size": self.check_index(sympy.sympify(b_size)),
+            "boundaries_storage_size": self.check_index(sympy.sympify(b_stor)),
+            "boundaries_stride": self.check_index(sympy.sympify(b_stride)),
+        }
+        if sorter is not None:
+            s_name, s_stride = sorter
+            s_dtype = self.check_buffer(s_name)
+            if s_dtype not in INTEGERS or s_dtype == torch.bool:
+                raise UnsupportedCubeCL(
+                    f"bucketize sorter dtype unsupported: {s_dtype}"
+                )
+            self.args.input(s_name)
+            s_stor = V.graph.get_buffer(s_name).get_layout().storage_size()
+            if isinstance(sorter_indices, (int, sympy.Integer)):
+                s_idx_val = CubeCLOps.constant(int(sorter_indices), torch.int64)
+            else:
+                s_idx_val = self.convert(sorter_indices, torch.int64)
+            op_args.append(s_idx_val)
+            fields.update(
+                sorter_buffer_name=s_name,
+                sorter_storage_size=self.check_index(sympy.sympify(s_stor)),
+                sorter_stride=self.check_index(sympy.sympify(s_stride)),
+            )
+        return self.emit(
+            "bucketize",
+            *op_args,
+            dtype=indexing_dtype,
+            semantic=indexing_dtype,
+            **fields,
+        )
 
     def dtype_to_str(self, dtype):
         if dtype in (torch.int32, torch.int64):
@@ -1299,6 +1370,9 @@ class CubeCLKernel(SIMDKernel):
             for op in ops:
                 if "buffer_name" in op:
                     op["buffer_name"] = resolve_name(op["buffer_name"])
+                for key in ("boundaries_buffer_name", "sorter_buffer_name"):
+                    if op.get(key) is not None:
+                        op[key] = resolve_name(op[key])
                 if "body" in op:
                     canonicalize(op["body"])
 
@@ -1352,6 +1426,11 @@ class CubeCLKernel(SIMDKernel):
                         loads.add(bname)
                     elif op.get("op") in ("store", "atomic_add"):
                         stores.add(bname)
+                if op.get("op") == "bucketize":
+                    for key in ("boundaries_buffer_name", "sorter_buffer_name"):
+                        ref = op.get(key)
+                        if ref is not None and ref not in self.removed_buffers:
+                            loads.add(ref)
                 if isinstance(op.get("body"), list):
                     collect_access(op["body"], loads, stores)
 
@@ -1402,6 +1481,18 @@ class CubeCLKernel(SIMDKernel):
                             continue
                         raise UnsupportedCubeCL("unresolved fused temporary load")
                     op["buffer"] = names.index(name)
+                if op.get("op") == "bucketize":
+                    for src_key, dst_key in (
+                        ("boundaries_buffer_name", "boundaries_buffer"),
+                        ("sorter_buffer_name", "sorter_buffer"),
+                    ):
+                        if src_key in op:
+                            ref = op.pop(src_key)
+                            if ref in self.removed_buffers:
+                                raise UnsupportedCubeCL(
+                                    "unresolved fused temporary bucketize buffer"
+                                )
+                            op[dst_key] = names.index(ref)
                 if "body" in op:
                     op["body"] = rewrite(op["body"])
                 result.append(op)
@@ -1621,6 +1712,7 @@ class CubeCLScheduling(SIMDScheduling):
     def get_backend_features(cls, device):
         return OrderedSet(
             [
+                BackendFeature.BUCKETIZE,
                 BackendFeature.MASKED_SCATTER_WITH_INDEX,
                 BackendFeature.INPLACE_BUFFERS,
             ]

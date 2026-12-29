@@ -365,7 +365,7 @@ class AutotunedKernel:
         self.baseline_plan = frozen(semantic)
         effects = semantic.get("effects", {})
         all_ops = list(_iter_semantic_ops(semantic["ops"]))
-        has_indirect = any(o["op"] == "indirect" for o in all_ops)
+        has_indirect = any(o["op"] in ("indirect", "bucketize") for o in all_ops)
         has_indirect_store = any(
             o["op"] == "store" and validation.index_has_indirect_value(o.get("index"))
             for o in all_ops

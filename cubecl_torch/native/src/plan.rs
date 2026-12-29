@@ -205,6 +205,9 @@ pub fn build(d: &Value) -> Result<cubecl_runtime::kernel::KernelDefinition, Erro
                 if op["op"] == "indirect" {
                     return Err("reduction vector indirect addressing unsupported".into());
                 }
+                if op["op"] == "bucketize" {
+                    return Err("reduction vector bucketize unsupported".into());
+                }
                 if op["op"] == "load" {
                     let ty = op["dtype"].as_str().unwrap();
                     if !matches!(
@@ -292,7 +295,7 @@ pub fn build(d: &Value) -> Result<cubecl_runtime::kernel::KernelDefinition, Erro
         for op in ops {
             if matches!(
                 op["op"].as_str(),
-                Some("masked" | "indirect" | "atomic_add")
+                Some("masked" | "indirect" | "atomic_add" | "bucketize")
             ) {
                 return Err("vector lazy/effect region unsupported".into());
             }

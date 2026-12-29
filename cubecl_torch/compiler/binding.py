@@ -35,6 +35,7 @@ NON_EMPTY_REDUCTION_TYPES = frozenset(
 REDUCTION_DOMAIN = "reduction output logical domain mismatch"
 POINTWISE_EXTENT = "pointwise output extent mismatch"
 RNG_EXTENT = "unsupported RNG physical extent: signed-i32 logical counter domain"
+BUCKETIZE_I32_EXTENT = "bucketize boundaries_size exceeds int32 output range"
 COLUMN_EXTENT = "unsupported column physical contract: column extents outside initial qualified shapes"
 
 
@@ -208,6 +209,17 @@ def bind(semantic, plan, manifest):
         grid = rules.ceil_div(n, span)
     if effects.get("rng") and not effects.get("mutation"):
         guards.append(Guard("range", (n,), RNG_EXTENT, maximum=(1 << 31) - 1))
+    for op in _iter_ops(ops):
+        if op.get("op") == "bucketize" and op.get("dtype") == "int32":
+            guards.append(
+                Guard(
+                    "range",
+                    (op["boundaries_size"],),
+                    BUCKETIZE_I32_EXTENT,
+                    0,
+                    (1 << 31) - 1,
+                )
+            )
     count = len(semantic["scalars"])
     info = [n, *(rules.scalar(i) for i in range(count))]
     if plan["strategy"] == column_plan.STRATEGY:

@@ -742,6 +742,7 @@ STRUCTURAL = (
     "store",
     "where",
     "masked",
+    "bucketize",
     "reduction",
     "store_reduction",
 )
@@ -1328,6 +1329,97 @@ def body_reasons(n, path):
                         f"unsupported identity operand (identity over {src_ty})"
                     )
                 types[operation] = src_ty
+            elif target == "bucketize":
+                val_ty = types.get(operation.args[1])
+                boundaries = operation.args[2]
+                b_indices = operation.args[3]
+                indexing_dtype = operation.args[4]
+                sorter = (
+                    operation.args[6]
+                    if len(operation.args) > 6
+                    else operation.kwargs.get("sorter")
+                )
+                s_indices = (
+                    operation.args[7]
+                    if len(operation.args) > 7
+                    else operation.kwargs.get("sorter_indices")
+                )
+                if indexing_dtype not in (torch.int32, torch.int64):
+                    raise UnsupportedCubeCL(
+                        f"bucketize indexing_dtype unsupported: {indexing_dtype}"
+                    )
+                if val_ty not in VALUES:
+                    raise UnsupportedCubeCL(
+                        f"bucketize values dtype unsupported: {val_ty}"
+                    )
+                if not isinstance(boundaries, tuple) or len(boundaries) != 4:
+                    raise UnsupportedCubeCL("bucketize boundaries descriptor malformed")
+                b_name, b_size, b_stor, b_stride = boundaries
+                b_real = _real_buffer_name(b_name, n)
+                b_ty = V.graph.get_dtype(b_real)
+                if b_ty not in VALUES:
+                    raise UnsupportedCubeCL(
+                        f"bucketize boundaries dtype unsupported: {b_ty}"
+                    )
+                if not isinstance(b_indices, (int, sympy.Integer)):
+                    bi_ty = types.get(b_indices)
+                    if bi_ty not in INTEGERS or bi_ty == torch.bool:
+                        raise UnsupportedCubeCL(
+                            f"bucketize boundary_indices dtype unsupported: {bi_ty}"
+                        )
+
+                def _resolve_idx_expr(arg):
+                    if (
+                        hasattr(arg, "op")
+                        and arg.op == "call_module"
+                        and arg.target == "get_index"
+                    ):
+                        return sympy.sympify(body.indexing_exprs[arg.args[0]])
+                    return sympy.sympify(arg)
+
+                b_size_expr = _resolve_idx_expr(b_size)
+                b_stor_expr = _resolve_idx_expr(b_stor)
+                b_stride_expr = _resolve_idx_expr(b_stride)
+                if (
+                    indexing_dtype == torch.int32
+                    and V.graph.sizevars.statically_known_gt(b_size_expr, (1 << 31) - 1)
+                ):
+                    raise UnsupportedCubeCL(
+                        "bucketize boundaries_size exceeds int32 output range"
+                    )
+                for expr in (b_size_expr, b_stor_expr, b_stride_expr):
+                    encode(
+                        expr,
+                        lambda s: variables.get(s, 0),
+                        lift_positive_divisor=body_lifter,
+                    )
+                if sorter is not None:
+                    if not isinstance(sorter, tuple) or len(sorter) != 2:
+                        raise UnsupportedCubeCL("bucketize sorter descriptor malformed")
+                    s_name, s_stride = sorter
+                    s_real = _real_buffer_name(s_name, n)
+                    s_ty = V.graph.get_dtype(s_real)
+                    if s_ty not in INTEGERS or s_ty == torch.bool:
+                        raise UnsupportedCubeCL(
+                            f"bucketize sorter dtype unsupported: {s_ty}"
+                        )
+                    if not isinstance(s_indices, (int, sympy.Integer)):
+                        si_ty = types.get(s_indices)
+                        if si_ty not in INTEGERS or si_ty == torch.bool:
+                            raise UnsupportedCubeCL(
+                                f"bucketize sorter_indices dtype unsupported: {si_ty}"
+                            )
+                    s_stor = sympy.sympify(
+                        V.graph.get_buffer(s_real).get_layout().storage_size()
+                    )
+                    s_stride_expr = _resolve_idx_expr(s_stride)
+                    for expr in (s_stor, s_stride_expr):
+                        encode(
+                            expr,
+                            lambda s: variables.get(s, 0),
+                            lift_positive_divisor=body_lifter,
+                        )
+                types[operation] = indexing_dtype
             elif target not in ("store", "store_reduction", "check_bounds"):
                 allowed, result, reason = OP_RULES.get(target, ARITHMETIC)
                 operands = [types.get(a) for a in operation.args[1:]]

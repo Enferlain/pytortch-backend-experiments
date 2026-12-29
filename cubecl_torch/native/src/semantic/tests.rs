@@ -1071,3 +1071,117 @@ fn fmaximum_takes_floats_only_and_lowers_to_fmax() {
         );
     }
 }
+
+#[test]
+fn bucketize_validation_range_bounds_and_cuda_codegen() {
+    use cubecl_cpp::{
+        shared::{CompilationOptions, CppCompiler},
+        target::Cuda,
+    };
+    use cubecl_runtime::compiler::Compiler;
+
+    let make_desc = |out_ty: &str, b_size: i64, with_sorter: bool, width: u64| {
+        let mut buffers = vec![
+            json!({"access": "read", "dtype": "float32", "offset": {"op": "constant", "value": 0},
+                   "size": [{"op": "constant", "value": 16}], "stride": [{"op": "constant", "value": 1}]}),
+            json!({"access": "read", "dtype": "float32", "offset": {"op": "constant", "value": 0},
+                   "size": [{"op": "constant", "value": b_size}], "stride": [{"op": "constant", "value": 1}]}),
+        ];
+        let mut ops = vec![
+            json!({"id": "v0", "op": "load", "args": [], "buffer": 0, "dtype": "float32",
+                   "semantic_dtype": "float32", "index": {"op": "linear"}}),
+            json!({"id": "b0", "op": "constant", "args": [], "dtype": "int64",
+                   "semantic_dtype": "int64", "value": 0}),
+        ];
+        let out_buf = if with_sorter {
+            buffers.push(json!({"access": "read", "dtype": "int64", "offset": {"op": "constant", "value": 0},
+                                "size": [{"op": "constant", "value": b_size}], "stride": [{"op": "constant", "value": 1}]}));
+            ops.push(
+                json!({"id": "s0", "op": "constant", "args": [], "dtype": "int64",
+                            "semantic_dtype": "int64", "value": 0}),
+            );
+            3
+        } else {
+            2
+        };
+        buffers.push(json!({"access": "write", "dtype": out_ty, "offset": {"op": "constant", "value": 0},
+                            "size": [{"op": "constant", "value": 16}], "stride": [{"op": "constant", "value": 1}]}));
+        let mut b_op = json!({
+            "id": "r",
+            "op": "bucketize",
+            "args": if with_sorter { json!(["v0", "b0", "s0"]) } else { json!(["v0", "b0"]) },
+            "dtype": out_ty,
+            "semantic_dtype": out_ty,
+            "compare_dtype": "float32",
+            "right": true,
+            "boundaries_buffer": 1,
+            "boundaries_size": {"op": "constant", "value": b_size},
+            "boundaries_storage_size": {"op": "constant", "value": b_size},
+            "boundaries_stride": {"op": "constant", "value": 1}
+        });
+        if with_sorter {
+            b_op["sorter_buffer"] = json!(2);
+            b_op["sorter_storage_size"] = json!({"op": "constant", "value": b_size});
+            b_op["sorter_stride"] = json!({"op": "constant", "value": 1});
+        }
+        ops.push(b_op);
+        ops.push(
+            json!({"op": "store", "args": ["r"], "buffer": out_buf, "dtype": out_ty,
+                        "semantic_dtype": out_ty, "index": {"op": "linear"}}),
+        );
+        json!({
+            "schema": 5,
+            "semantic_schema": 4,
+            "index_dtype": "int64",
+            "entrypoint": "cubecl5_bucketize_test",
+            "physical_plan": {
+                "version": 2,
+                "strategy": if width == 1 { "scalar_pointwise_baseline" } else { "vector_pointwise" },
+                "workgroup": [256, 1, 1],
+                "vector_width": width,
+                "elements_per_unit": 1,
+                "outputs_per_workgroup": 1,
+                "plane_width": 0
+            },
+            "effects": {"rng": null, "mutation": false},
+            "buffers": buffers,
+            "numel": {"op": "constant", "value": 16},
+            "scalars": [],
+            "ops": ops
+        })
+    };
+
+    let mut compiler = CppCompiler::<Cuda>::default();
+    let opts = CompilationOptions::default();
+
+    // Valid int64 and int32 (with and without sorter) compile to CUDA while-loop code.
+    for (ty, sorter) in [
+        ("int64", false),
+        ("int32", false),
+        ("int64", true),
+        ("int32", true),
+    ] {
+        let def = crate::plan::build(&make_desc(ty, 8, sorter, 1)).unwrap();
+        let src = compiler.compile(def, &opts).unwrap().source;
+        assert!(
+            src.contains("while"),
+            "expected binary-search while loop in {src}"
+        );
+    }
+
+    // Vector width > 1 is refused.
+    assert!(crate::plan::build(&make_desc("int64", 8, false, 4)).is_err());
+
+    // Static boundaries_size > i32::MAX with int32 output is refused.
+    assert!(crate::plan::build(&make_desc("int32", (i32::MAX as i64) + 1, false, 1)).is_err());
+
+    // Non-read-only boundaries buffer is refused.
+    let mut rw_b = make_desc("int64", 8, false, 1);
+    rw_b["buffers"][1]["access"] = json!("read_write");
+    assert!(crate::plan::build(&rw_b).is_err());
+
+    // Bool sorter buffer is refused.
+    let mut bool_s = make_desc("int64", 8, true, 1);
+    bool_s["buffers"][2]["dtype"] = json!("bool");
+    assert!(crate::plan::build(&bool_s).is_err());
+}

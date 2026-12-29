@@ -385,6 +385,22 @@ def check_buffers(buffers, ops, *, reduction):
                             f"atomic_add into read_write buffer {i} unsupported"
                         )
                     write_count[i] += 1
+            elif name == "bucketize":
+                if "boundaries_buffer" not in op or op["boundaries_buffer"] is None:
+                    raise MalformedDescriptor("bucketize missing boundaries_buffer")
+                for field in ("boundaries_buffer", "sorter_buffer"):
+                    if field not in op or op[field] is None:
+                        continue
+                    i = op[field]
+                    if not (type(i) is int and 0 <= i < len(buffers)):
+                        raise MalformedDescriptor(
+                            f"bucketize {field} {i!r} outside the {len(buffers)} declared"
+                        )
+                    if buffers[i]["access"] != "read":
+                        raise MalformedDescriptor(
+                            f"bucketize {field} {i} must be read-only"
+                        )
+                    load_count[i] += 1
             if isinstance(op.get("body"), list):
                 walk(op["body"])
 
@@ -511,13 +527,31 @@ def validate(semantic):
         or any(not isinstance(o, dict) or "op" not in o for o in ops)
     ):
         raise MalformedDescriptor("ops must be a non-empty list of operations")
-    for i, op in enumerate(ops):
-        if op["op"] in ("load", "store", "atomic_add") and not (
-            type(op.get("buffer")) is int and 0 <= op["buffer"] < len(buffers)
-        ):
-            raise MalformedDescriptor(
-                f"ops[{i}]: {op['op']} references buffer {op.get('buffer')!r} outside the {len(buffers)} declared"
-            )
+
+    def check_op_buffers(op_list, where):
+        for i, op in enumerate(op_list):
+            if op["op"] in ("load", "store", "atomic_add") and not (
+                type(op.get("buffer")) is int and 0 <= op["buffer"] < len(buffers)
+            ):
+                raise MalformedDescriptor(
+                    f"{where}[{i}]: {op['op']} references buffer {op.get('buffer')!r} outside the {len(buffers)} declared"
+                )
+            if op["op"] == "bucketize":
+                if "boundaries_buffer" not in op or op["boundaries_buffer"] is None:
+                    raise MalformedDescriptor(
+                        f"{where}[{i}]: bucketize missing boundaries_buffer"
+                    )
+                for field in ("boundaries_buffer", "sorter_buffer"):
+                    if field in op and op[field] is not None:
+                        b_idx = op[field]
+                        if not (type(b_idx) is int and 0 <= b_idx < len(buffers)):
+                            raise MalformedDescriptor(
+                                f"{where}[{i}]: bucketize {field} {b_idx!r} outside the {len(buffers)} declared"
+                            )
+            if isinstance(op.get("body"), list):
+                check_op_buffers(op["body"], f"{where}[{i}].body")
+
+    check_op_buffers(ops, "ops")
 
     def scalar_values(ops, where):
         for i, op in enumerate(ops):

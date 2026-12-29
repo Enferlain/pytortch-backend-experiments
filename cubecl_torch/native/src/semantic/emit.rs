@@ -9,7 +9,7 @@ use cubecl_core::ir::{
         bitwise::{
             BitwiseAndOp, BitwiseNotOp, BitwiseOrOp, BitwiseXorOp, ShiftLeftOp, ShiftRightOp,
         },
-        branch::IfOp,
+        branch::{ConditionOp, IfOp, WhileOp},
         cmp::*,
         general::{BoolNotOp, BufferLenOp, CastOp, FpCastOp, ReinterpretCastOp, SelectOp},
         math::*,
@@ -544,6 +544,7 @@ pub(crate) fn emit_with(
             "where" => {
                 s.register_with_result(&SelectOp::new(s.ctx_mut(), args[0], args[1], args[2]))
             }
+            "bucketize" => emit_bucketize(s, op, &args, arrays, linear, scalars)?,
             "masked" => {
                 let local = s.create_local_mut(elem(ty)?.to_type(s.ctx()), None);
                 let branch = IfOp::new(s.ctx_mut(), args[0]);
@@ -581,4 +582,292 @@ pub(crate) fn emit_with(
         values.insert(op["id"].as_str().unwrap().into(), out);
     }
     Ok(())
+}
+
+/// Lockstep binary search in signed 64-bit address arithmetic matching pinned
+/// PyTorch Inductor ``triton_helpers.bucketize_binary_search`` with explicit
+/// logical sorter bounds, storage bounds, and INT32 output range safety.
+fn emit_bucketize(
+    s: &Scope,
+    op: &Value,
+    args: &[IrValue],
+    arrays: &[IrValue],
+    linear: IrValue,
+    scalars: &[IrValue],
+) -> Result<IrValue, Error> {
+    let out_ty = dtype(op)?;
+    let cmp_ty = op["compare_dtype"].as_str().unwrap();
+    let cmp_kind = kind(cmp_ty);
+    let cmp_ir_ty = elem(cmp_ty)?.to_type(s.ctx());
+    let right = op["right"].as_bool().unwrap();
+    let val = args[0];
+    let b_idx = args[1];
+    let b_buf = op["boundaries_buffer"].as_u64().unwrap() as usize;
+    let b_size = index(s, &op["boundaries_size"], linear, scalars)?;
+    let b_stor = index(s, &op["boundaries_storage_size"], linear, scalars)?;
+    let b_stride = index(s, &op["boundaries_stride"], linear, scalars)?;
+    let has_sorter = op.get("sorter_buffer").is_some_and(|v| !v.is_null());
+    let (s_idx, s_buf, s_stor, s_stride) = if has_sorter {
+        (
+            Some(args[2]),
+            Some(op["sorter_buffer"].as_u64().unwrap() as usize),
+            Some(index(s, &op["sorter_storage_size"], linear, scalars)?),
+            Some(index(s, &op["sorter_stride"], linear, scalars)?),
+        )
+    } else {
+        (None, None, None, None)
+    };
+
+    let i64_ty = elem("int64")?.to_type(s.ctx());
+    let u64_ty = ElemType::UInt(UIntKind::U64).to_type(s.ctx());
+    let zero_i64 = constant(s, &serde_json::json!(0), "int64")?;
+    let one_i64 = constant(s, &serde_json::json!(1), "int64")?;
+    let one_u64 = s.register_with_result(&CastOp::new(s.ctx_mut(), u64_ty, one_i64));
+
+    if out_ty == "int32" {
+        let i32_max = constant(s, &serde_json::json!(i32::MAX as i64), "int64")?;
+        let nonneg =
+            s.register_with_result(&SGreaterThanOrEqualOp::new(s.ctx_mut(), b_size, zero_i64));
+        let in_i32 = s.register_with_result(&SLessThanOrEqualOp::new(s.ctx_mut(), b_size, i32_max));
+        let valid_range = s.register_with_result(&BitwiseAndOp::new(s.ctx_mut(), nonneg, in_i32));
+        s.register(&crate::require::RequireOp::new(s.ctx_mut(), valid_range));
+    }
+
+    let val_is_nan = if cmp_kind == Kind::Float {
+        Some(s.register_with_result(&IsNanOp::new(s.ctx_mut(), val)))
+    } else {
+        None
+    };
+
+    let low_var = s.create_local_mut(i64_ty, None);
+    let high_var = s.create_local_mut(i64_ty, None);
+    let range_var = s.create_local_mut(i64_ty, None);
+    s.register(&StoreOp::new(s.ctx_mut(), low_var, zero_i64));
+    s.register(&StoreOp::new(s.ctx_mut(), high_var, b_size));
+    let init_range = wrapping(s, "int64", b_size, one_i64, |s, x, y| {
+        s.register_with_result(&IAddOp::new(s.ctx_mut(), x, y))
+    })?;
+    s.register(&StoreOp::new(s.ctx_mut(), range_var, init_range));
+
+    let while_op = WhileOp::new(s.ctx_mut());
+    {
+        let cond_scope =
+            s.branch_child(OpInserter::new_at_block_end(while_op.before_block(s.ctx())));
+        let cur_range =
+            cond_scope.register_with_result(&LoadOp::new(cond_scope.ctx_mut(), range_var));
+        let keep_going = cond_scope.register_with_result(&SGreaterThanOp::new(
+            cond_scope.ctx_mut(),
+            cur_range,
+            one_i64,
+        ));
+        cond_scope.register(&ConditionOp::new(cond_scope.ctx_mut(), keep_going));
+    }
+    {
+        let body = s.branch_child(OpInserter::new_at_block_end(while_op.after_block(s.ctx())));
+        let low = body.register_with_result(&LoadOp::new(body.ctx_mut(), low_var));
+        let high = body.register_with_result(&LoadOp::new(body.ctx_mut(), high_var));
+        let cur_range = body.register_with_result(&LoadOp::new(body.ctx_mut(), range_var));
+
+        // mid = low + ((u64)(high - low) >> 1): overflow-safe for all 0 <= low <= high.
+        let diff = wrapping(&body, "int64", high, low, |s, x, y| {
+            s.register_with_result(&ISubOp::new(s.ctx_mut(), x, y))
+        })?;
+        let diff_u = body.register_with_result(&CastOp::new(body.ctx_mut(), u64_ty, diff));
+        let half_u = body.register_with_result(&ShiftRightOp::new(body.ctx_mut(), diff_u, one_u64));
+        let half = body.register_with_result(&CastOp::new(body.ctx_mut(), i64_ty, half_u));
+        let mid = wrapping(&body, "int64", low, half, |s, x, y| {
+            s.register_with_result(&IAddOp::new(s.ctx_mut(), x, y))
+        })?;
+
+        let mid_ge0 =
+            body.register_with_result(&SGreaterThanOrEqualOp::new(body.ctx_mut(), mid, zero_i64));
+        let mid_lt_n = body.register_with_result(&SLessThanOp::new(body.ctx_mut(), mid, b_size));
+        let mid_valid =
+            body.register_with_result(&BitwiseAndOp::new(body.ctx_mut(), mid_ge0, mid_lt_n));
+
+        let (b_addr, mask) = if let (Some(si), Some(sb), Some(ss), Some(sst)) =
+            (s_idx, s_buf, s_stor, s_stride)
+        {
+            let s_off = wrapping(&body, "int64", mid, sst, |s, x, y| {
+                s.register_with_result(&IMulOp::new(s.ctx_mut(), x, y))
+            })?;
+            let s_addr = wrapping(&body, "int64", si, s_off, |s, x, y| {
+                s.register_with_result(&IAddOp::new(s.ctx_mut(), x, y))
+            })?;
+            let s_ge0 = body.register_with_result(&SGreaterThanOrEqualOp::new(
+                body.ctx_mut(),
+                s_addr,
+                zero_i64,
+            ));
+            let s_lt = body.register_with_result(&SLessThanOp::new(body.ctx_mut(), s_addr, ss));
+            let s_in = body.register_with_result(&BitwiseAndOp::new(body.ctx_mut(), s_ge0, s_lt));
+            let s_mask =
+                body.register_with_result(&BitwiseAndOp::new(body.ctx_mut(), mid_valid, s_in));
+
+            let mid_elem_var = body.create_local_mut(i64_ty, None);
+            let s_if = IfOp::new(body.ctx_mut(), s_mask);
+            {
+                let then_s =
+                    body.branch_child(OpInserter::new_at_block_end(s_if.then_block(body.ctx())));
+                let s_idx_cast = then_s.register_with_result(&CastOp::new(
+                    then_s.ctx_mut(),
+                    IndexType::get(then_s.ctx()).to_handle(),
+                    s_addr,
+                ));
+                let s_ptr = then_s.register_with_result(&IndexOp::new(
+                    then_s.ctx_mut(),
+                    arrays[sb],
+                    s_idx_cast,
+                    None,
+                ));
+                let s_raw = then_s.register_with_result(&LoadOp::new(then_s.ctx_mut(), s_ptr));
+                let s_i64 = if s_raw.get_type(then_s.ctx()) == i64_ty {
+                    s_raw
+                } else {
+                    then_s.register_with_result(&CastOp::new(then_s.ctx_mut(), i64_ty, s_raw))
+                };
+                then_s.register(&StoreOp::new(then_s.ctx_mut(), mid_elem_var, s_i64));
+                then_s.terminate_yield();
+            }
+            {
+                let else_s =
+                    body.branch_child(OpInserter::new_at_block_end(s_if.else_block(body.ctx())));
+                else_s.register(&StoreOp::new(else_s.ctx_mut(), mid_elem_var, zero_i64));
+                else_s.terminate_yield();
+            }
+            body.register(&s_if);
+            let mid_elem = body.register_with_result(&LoadOp::new(body.ctx_mut(), mid_elem_var));
+
+            // Logical sorter bounds check (0 <= mid_elem < b_size) AND storage bounds check.
+            // Use wrapping 64-bit arithmetic so malformed extreme sorter entries (e.g. i64::MAX)
+            // never cause signed-overflow UB before bounds checks execute.
+            let me_ge0 = body.register_with_result(&SGreaterThanOrEqualOp::new(
+                body.ctx_mut(),
+                mid_elem,
+                zero_i64,
+            ));
+            let me_lt =
+                body.register_with_result(&SLessThanOp::new(body.ctx_mut(), mid_elem, b_size));
+            let me_ok =
+                body.register_with_result(&BitwiseAndOp::new(body.ctx_mut(), me_ge0, me_lt));
+
+            let b_off = wrapping(&body, "int64", mid_elem, b_stride, |s, x, y| {
+                s.register_with_result(&IMulOp::new(s.ctx_mut(), x, y))
+            })?;
+            let b_addr = wrapping(&body, "int64", b_idx, b_off, |s, x, y| {
+                s.register_with_result(&IAddOp::new(s.ctx_mut(), x, y))
+            })?;
+            let b_ge0 = body.register_with_result(&SGreaterThanOrEqualOp::new(
+                body.ctx_mut(),
+                b_addr,
+                zero_i64,
+            ));
+            let b_lt = body.register_with_result(&SLessThanOp::new(body.ctx_mut(), b_addr, b_stor));
+            let b_in = body.register_with_result(&BitwiseAndOp::new(body.ctx_mut(), b_ge0, b_lt));
+            let m0 = body.register_with_result(&BitwiseAndOp::new(body.ctx_mut(), s_mask, me_ok));
+            let mask = body.register_with_result(&BitwiseAndOp::new(body.ctx_mut(), m0, b_in));
+            (b_addr, mask)
+        } else {
+            let b_off = wrapping(&body, "int64", mid, b_stride, |s, x, y| {
+                s.register_with_result(&IMulOp::new(s.ctx_mut(), x, y))
+            })?;
+            let b_addr = wrapping(&body, "int64", b_idx, b_off, |s, x, y| {
+                s.register_with_result(&IAddOp::new(s.ctx_mut(), x, y))
+            })?;
+            let b_ge0 = body.register_with_result(&SGreaterThanOrEqualOp::new(
+                body.ctx_mut(),
+                b_addr,
+                zero_i64,
+            ));
+            let b_lt = body.register_with_result(&SLessThanOp::new(body.ctx_mut(), b_addr, b_stor));
+            let b_in = body.register_with_result(&BitwiseAndOp::new(body.ctx_mut(), b_ge0, b_lt));
+            let mask =
+                body.register_with_result(&BitwiseAndOp::new(body.ctx_mut(), mid_valid, b_in));
+            (b_addr, mask)
+        };
+
+        let bound_var = body.create_local_mut(cmp_ir_ty, None);
+        let b_if = IfOp::new(body.ctx_mut(), mask);
+        {
+            let then_b =
+                body.branch_child(OpInserter::new_at_block_end(b_if.then_block(body.ctx())));
+            let b_idx_cast = then_b.register_with_result(&CastOp::new(
+                then_b.ctx_mut(),
+                IndexType::get(then_b.ctx()).to_handle(),
+                b_addr,
+            ));
+            let b_ptr = then_b.register_with_result(&IndexOp::new(
+                then_b.ctx_mut(),
+                arrays[b_buf],
+                b_idx_cast,
+                None,
+            ));
+            let b_raw = then_b.register_with_result(&LoadOp::new(then_b.ctx_mut(), b_ptr));
+            let b_cmp = if b_raw.get_type(then_b.ctx()) == cmp_ir_ty {
+                b_raw
+            } else {
+                then_b.register_with_result(&CastOp::new(then_b.ctx_mut(), cmp_ir_ty, b_raw))
+            };
+            then_b.register(&StoreOp::new(then_b.ctx_mut(), bound_var, b_cmp));
+            then_b.terminate_yield();
+        }
+        {
+            let else_b =
+                body.branch_child(OpInserter::new_at_block_end(b_if.else_block(body.ctx())));
+            let zero_cmp = if cmp_kind == Kind::Bool {
+                constant(&else_b, &serde_json::json!(false), "bool")?
+            } else {
+                constant(&else_b, &serde_json::json!(0), cmp_ty)?
+            };
+            else_b.register(&StoreOp::new(else_b.ctx_mut(), bound_var, zero_cmp));
+            else_b.terminate_yield();
+        }
+        body.register(&b_if);
+        let bound_val = body.register_with_result(&LoadOp::new(body.ctx_mut(), bound_var));
+
+        let cmp_op = if right { "ge" } else { "gt" };
+        let cmp = compare(&body, cmp_op, cmp_kind, val, bound_val)?;
+        let is_above = if let Some(nan_flag) = val_is_nan {
+            body.register_with_result(&BitwiseOrOp::new(body.ctx_mut(), cmp, nan_flag))
+        } else {
+            cmp
+        };
+        let go_right =
+            body.register_with_result(&BitwiseAndOp::new(body.ctx_mut(), is_above, mask));
+        let mid_plus_1 = wrapping(&body, "int64", mid, one_i64, |s, x, y| {
+            s.register_with_result(&IAddOp::new(s.ctx_mut(), x, y))
+        })?;
+        // Match pinned triton_helpers.bucketize_binary_search:
+        // low = where(is_above & mask, mid + 1, low), high = where(is_above, high, mid).
+        let next_low =
+            body.register_with_result(&SelectOp::new(body.ctx_mut(), go_right, mid_plus_1, low));
+        let next_high =
+            body.register_with_result(&SelectOp::new(body.ctx_mut(), is_above, high, mid));
+        // full_range = (full_range + 1) >> 1 (unsigned shift; cur_range > 1).
+        let rp1 = wrapping(&body, "int64", cur_range, one_i64, |s, x, y| {
+            s.register_with_result(&IAddOp::new(s.ctx_mut(), x, y))
+        })?;
+        let rp1_u = body.register_with_result(&CastOp::new(body.ctx_mut(), u64_ty, rp1));
+        let next_range_u =
+            body.register_with_result(&ShiftRightOp::new(body.ctx_mut(), rp1_u, one_u64));
+        let next_range =
+            body.register_with_result(&CastOp::new(body.ctx_mut(), i64_ty, next_range_u));
+
+        body.register(&StoreOp::new(body.ctx_mut(), low_var, next_low));
+        body.register(&StoreOp::new(body.ctx_mut(), high_var, next_high));
+        body.register(&StoreOp::new(body.ctx_mut(), range_var, next_range));
+        body.terminate_yield();
+    }
+    s.register(&while_op);
+
+    let result_i64 = s.register_with_result(&LoadOp::new(s.ctx_mut(), low_var));
+    if out_ty == "int32" {
+        Ok(s.register_with_result(&CastOp::new(
+            s.ctx_mut(),
+            elem("int32")?.to_type(s.ctx()),
+            result_i64,
+        )))
+    } else {
+        Ok(result_i64)
+    }
 }

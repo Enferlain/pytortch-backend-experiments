@@ -32,7 +32,7 @@ Statuses:
 | `index` | Index-expression and reduction-shape completeness. Max/Min and Abs in layouts and indices, provable divisor positivity, float constants in index math, multi-dim reductions. | - | 4z8.18, 4z8.8, 4z8.7, 4z8.22, 4z8.26 | 4 | 0 | 0 |
 | `dtypes` | Storage dtypes beyond float32/16/bf16, bool and int64. float64, fp8, int8/16/32, uint8 storage. | `int`, `policy` | 4x9.11 | 3 | 0 | 0 |
 | `effects` | Mutation, in-place buffers and scatter. Unified read_write/partial_write contract, user-visible & functionalized mutations, pointwise INPLACE_BUFFERS reuse, extended PTX atomic_add (f32/f64/f16/i32/i64 on sm_80+, bf16 on sm_90+), partial-index indirect stores, and MASKED_SCATTER_WITH_INDEX; deterministic scatter backward (fm5) remains open. | - | 4z8.9, 4z8.31, fm5, 4x9.12 | 3 | 0 | 1 |
-| `scan` | Scan, sort and bucketize kernels. New kernel shapes with their own combine semantics. | `reduce`, `int` | 4x9.13 | 0 | 0 | 7 |
+| `scan` | Scan, sort and bucketize kernels. New kernel shapes with their own combine semantics. | `reduce`, `int` | 4x9.13 | 2 | 0 | 5 |
 | `templates` | Matmul/convolution templates with fused epilogues. The CubeK path; needs the artifact contract extended. | `reduce` | 4x9.14 | 0 | 0 | 3 |
 | `scheduling` | Scheduling features: foreach/combo kernels, tiling, store loop order. Mostly performance: correct results exist without them. | - | 4x9.15 | 0 | 0 | 3 |
 | `runtime` | Runtime: CUDA graphs, fallback, platforms, compile-time behaviour. Cross-cutting; fallback has no prerequisite and decides how gaps surface. | - | 4z8.10, 4z8.3, s2m, 9zp, dm4 | 3 | 0 | 3 |
@@ -69,7 +69,7 @@ Statuses:
 | `reduction` | `reduce` | implemented | sum, prod, max, min, any, xor_sum, argmax/argmin (all 6 variants), and Welford across float64/32/16/bf16, int8/16/32/64, uint8, and bool (integer/bool sum/prod wrap modulo 2^width UB-free; float prod uses independent elementwise relative/exceptional qualification; arg* guarantees exact int64 indices, finite/inf values, and signed zeros, with f16/bf16 NaN canonicalization tracked under ddu; empty-reduction extent == 0 refused at runtime for max/min/Welford/arg*); uniform accumulator in COMPOSED_REDUCE (including multi-segment physical reduction layouts with inner-segment-proven OpVecPlan vectorization), strided columns on FUSED_REDUCE, mixed accumulators on native cooperative emitter; up to MAX_RANK logical reduction dimensions (flattened row-major r0_), at most 4 reductions per kernel, unsplit extent <= 1048576 (split for sum/prod/max/min/any/xor_sum/Welford; 2-tuple/split logical-index arg* refused) |
 | `scan` | `scan` | missing |  |
 | `sort` | `scan` | missing |  |
-| `bucketize` | `scan` | missing |  |
+| `bucketize` | `scan` | implemented | 1-D and N-D boundaries with optional integer sorter, right=False/True, int32/int64 outputs, mixed-dtype promotion, NaN-to-end, wrapping signed 64-bit internal index math with logical sorter and host/device INT32 output range guards, dynamic shapes, and CUDA graph capture (4x9.13) |
 | `dot` | `templates` | missing | native matmul lowering |
 | `add` | `basic` | implemented | float64 native and float32/float16/bfloat16 values computed in float32; may contract with a product (FMA) unless precision emulation; integers (int8/16/32/64, uint8) at their own width, wrapping modulo 2**width; not bool |
 | `sub` | `basic` | implemented | float64 native and float32/float16/bfloat16 values computed in float32; may contract with a product (FMA) unless precision emulation; integers (int8/16/32/64, uint8) at their own width, wrapping modulo 2**width; not bool |
@@ -225,7 +225,7 @@ Statuses:
 | Item | Family | Status | Note |
 |---|---|---|---|
 | `FOREACH` | `scheduling` | missing | combo kernels are disabled |
-| `BUCKETIZE` | `scan` | missing |  |
+| `BUCKETIZE` | `scan` | implemented | advertised in CubeCLScheduling; lowers torch.bucketize and torch.searchsorted natively into pointwise lockstep binary-search kernels (4x9.13) |
 | `INPLACE_BUFFERS` | `effects` | implemented | inplace_buffers enabled (4z8.31): dead pointwise intermediates map onto unified read_write slots (including 3+ chains, RemovedArg, reshape and 5% storage slack reuse); reduction kernels gate self.mutations=None to preserve CubeK COMPOSED_REDUCE plans |
 | `MASKED_SCATTER_WITH_INDEX` | `effects` | implemented | masked_scatter / masked_scatter_ with bounds-checked indirect indexing across partial, all-True, all-False empty-source, and dynamic masks (4x9.12); prefix-sum scan fusion belongs to scan (4x9.13) |
 | `SCAN` | `scan` | missing |  |
