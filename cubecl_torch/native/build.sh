@@ -18,4 +18,4 @@ export CUBECL_TORCH_CUBECL_UPSTREAM
 
 cargo build --manifest-path "$NATIVE/Cargo.toml" --locked --release "$@"
 cargo build --manifest-path "$NATIVE/bridge/Cargo.toml" --locked --release
-cc -std=c11 -Wall -Wextra -Werror -fPIC -shared "$NATIVE/launcher.c" -ldl -o "$NATIVE/libcubecl_torch_launcher.so"
+cc -std=c11 -Wall -Wextra -Werror -pthread -fPIC -shared "$NATIVE/launcher.c" -ldl -o "$NATIVE/libcubecl_torch_launcher.so"

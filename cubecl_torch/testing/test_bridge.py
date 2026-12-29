@@ -429,8 +429,9 @@ def test_workspace_allocator_accounting():
 
 
 def test_workspace_cuda_graph_repeated_replay():
-    """A workspace-requiring candidate captures into a PyTorch CUDA graph and
-    produces exact results across repeated replays with overwritten inputs."""
+    """A workspace-requiring candidate captures into a PyTorch CUDA graph,
+    resets arrival counters cleanly across >=10 replays, supports interleaved
+    two-graph replay, and skips record_stream safely during capture."""
     rows, cols = 4, 32768
     _, chosen = _pick_candidates(
         (rows, cols),
@@ -444,23 +445,48 @@ def test_workspace_cuda_graph_repeated_replay():
     )
     assert chosen
     cname = chosen[0]["name"]
-    a = torch.ones(rows, cols, device="cuda")
-    out = torch.empty(rows, device="cuda")
+    a1 = torch.ones(rows, cols, device="cuda")
+    out1 = torch.empty(rows, device="cuda")
+    a2 = torch.ones(rows, cols, device="cuda")
+    out2 = torch.empty(rows, device="cuda")
     capture = torch.cuda.Stream()
     capture.wait_stream(torch.cuda.current_stream())
     # Warm compile before capture.
     with torch.cuda.stream(capture):
-        bridge.sum_rows(a, out, cname)
+        bridge.sum_rows(a1, out1, cname)
     capture.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=capture):
-        bridge.sum_rows(a, out, cname)
-    for k in range(1, 7):
-        a.fill_(float(k))
-        out.zero_()
-        graph.replay()
+    g1 = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g1, stream=capture):
+        bridge.sum_rows(a1, out1, cname, record_stream=True)
+    g2 = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g2, stream=capture):
+        bridge.sum_rows(a2, out2, cname, record_stream=True)
+    for k in range(1, 13):
+        a1.fill_(float(k))
+        out1.zero_()
+        a2.fill_(float(-k))
+        out2.zero_()
+        g1.replay()
+        g2.replay()
         torch.cuda.synchronize()
-        assert torch.equal(out, torch.full((rows,), float(k * cols), device="cuda"))
+        assert torch.equal(out1, torch.full((rows,), float(k * cols), device="cuda"))
+        assert torch.equal(out2, torch.full((rows,), float(-k * cols), device="cuda"))
+    # Verify bridge skips Tensor.record_stream during capture even when requested.
+    called = []
+    orig_rs = torch.Tensor.record_stream
+
+    def spy_rs(self, stream):
+        called.append(self.data_ptr())
+        return orig_rs(self, stream)
+
+    torch.Tensor.record_stream = spy_rs
+    try:
+        g_spy = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_spy, stream=capture):
+            bridge.sum_rows(a1, out1, cname, record_stream=True)
+    finally:
+        torch.Tensor.record_stream = orig_rs
+    assert called == []
 
 
 def test_workspace_validation_refuses_invalid_tensors():

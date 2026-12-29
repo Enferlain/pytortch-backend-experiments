@@ -8,7 +8,8 @@ cross-stream handoffs). Opt-in recording of caller tensors is enabled via
 ``CUBECL_TORCH_BRIDGE_RECORD_STREAM=1`` at module load. Internally owned
 metadata buffers are always recorded on the launching stream so they remain
 valid across ``LoadedKernel`` destruction and metadata cache eviction while GPU
-work is queued. CUDA graph capture is refused.
+work is queued. CUDA graph capture is supported via capture-pool metadata
+allocation and parameter-only device writes (``stage5_write_words``).
 """
 
 import ctypes as C
@@ -211,8 +212,10 @@ class LoadedKernel:
         error = C.create_string_buffer(2048)
         with torch.cuda.device(self.device):
             torch.cuda.init()
-            # Establish PyTorch's primary context using its native allocation path.
-            torch.empty(1, device=self.device)
+            # Establish PyTorch's primary context using its native allocation path
+            # (already active when called inside CUDA graph capture).
+            if not torch._C._cuda_isCurrentStreamCapturing():
+                torch.empty(1, device=self.device)
             started = time.perf_counter()
             if self.native.stage0_load(
                 artifact.ptx,
@@ -593,13 +596,17 @@ class LoadedKernel:
             torch._C._cuda_setDevice(dev_idx)
             bound.add(dev_idx)
         try:
-            if torch._C._cuda_isCurrentStreamCapturing():
-                raise NotImplementedError("CubeCL CUDA graph capture unsupported")
+            capturing = torch._C._cuda_isCurrentStreamCapturing()
             key, n, pointers, grid = self._validate(scalars, tensors)
             if self.launch_check is not None:
                 self.launch_check(scalars, tensors)
             result = self._enqueue(
-                tensors, key, pointers, grid, record_stream=record_stream
+                tensors,
+                key,
+                pointers,
+                grid,
+                record_stream=record_stream,
+                capturing=capturing,
             )
             if n:
                 self._launch_counter.inc()
@@ -652,9 +659,42 @@ class LoadedKernel:
         entry = self._info_entry(key)
         return entry.tensor, entry.ready
 
-    def _enqueue(self, tensors, key, pointers, grid, *, record_stream=None):
-        entry = self._info_entry(key)
+    def _enqueue(
+        self, tensors, key, pointers, grid, *, record_stream=None, capturing=False
+    ):
         stream, raw_stream = _tls_current_stream(self._device_index)
+        error = _tls_error_buf()
+        if capturing:
+            if grid == 0:
+                return tensors[-1]
+            # Inside CUDA graph capture, allocate metadata from the active
+            # capture's private memory pool and populate it via parameter-only
+            # kernel writes (never cache in _metadata, never touch host memory,
+            # external events, or record_stream).
+            words = native.metadata_words_array(*key)
+            if len(words) != self.artifact.metadata_words:
+                raise RuntimeError("InfoBuilder metadata ABI mismatch")
+            meta = torch.empty(len(words), dtype=torch.uint64, device=self.device)
+            if self.native.stage5_write_words(
+                meta.data_ptr(), words, len(words), raw_stream, error, len(error)
+            ):
+                raise RuntimeError(error.value.decode())
+            args = self._pointer_type(*pointers, meta.data_ptr())
+            if self.native.stage5_launch(
+                self.handle,
+                args,
+                len(args),
+                grid,
+                self._dimensions,
+                self._shared,
+                1,
+                raw_stream,
+                error,
+                len(error),
+            ):
+                raise RuntimeError(error.value.decode())
+            return tensors[-1]
+        entry = self._info_entry(key)
         # Completion is a property of immutable metadata, not a stream ID.
         if not entry.complete:
             if entry.ready.query():
@@ -672,7 +712,6 @@ class LoadedKernel:
         if self._for_batch_tid and self._for_batch_tid == threading.get_ident():
             # Kept alive explicitly for prepared timing on the owning thread only.
             self._prepared = (tensors, entry.tensor, args, grid, stream)
-        error = _tls_error_buf()
         if self.native.stage5_launch(
             self.handle,
             args,
@@ -694,6 +733,10 @@ class LoadedKernel:
         if not self.artifact.repeatable:
             raise ValueError("prepared repeated launch only permits pure kernels")
         with self._lock, torch.cuda.device(self.device):
+            if torch._C._cuda_isCurrentStreamCapturing():
+                raise RuntimeError(
+                    "prepared timing scope is unsupported during CUDA graph capture"
+                )
             if self._in_prepared:
                 raise ValueError("nested prepared timing scope")
             self._in_prepared = True
@@ -711,6 +754,10 @@ class LoadedKernel:
     def batch(self, repeat=1):
         if not self.artifact.repeatable:
             raise ValueError("prepared repeated launch only permits pure kernels")
+        if _capturing(self.device):
+            raise RuntimeError(
+                "prepared batch launch is unsupported during CUDA graph capture"
+            )
         if not isinstance(repeat, int) or not 1 <= repeat <= 10000:
             raise ValueError("invalid prepared batch repeat")
         if self._prepared is None:

@@ -95,6 +95,15 @@ def launcher():
             C.c_size_t,
         ]
         lib.stage5_launch.restype = C.c_int
+        lib.stage5_write_words.argtypes = [
+            C.c_uint64,
+            C.POINTER(C.c_uint64),
+            C.c_size_t,
+            C.c_void_p,
+            C.c_void_p,
+            C.c_size_t,
+        ]
+        lib.stage5_write_words.restype = C.c_int
         lib.stage5_resources.argtypes = [
             C.c_void_p,
             C.c_uint,
@@ -148,8 +157,8 @@ def dtype_facts():
     return json.loads(bytes(buf).decode("utf-8"))
 
 
-def metadata_words(lengths, scalars):
-    """CubeCL InfoBuilder words: signed scalars, then per-buffer lengths."""
+def metadata_words_array(lengths, scalars):
+    """CubeCL InfoBuilder words as a contiguous ctypes ``c_uint64`` array."""
     lib = metadata_library()
     ns = (C.c_uint64 * len(lengths))(*lengths)
     ss = (C.c_int64 * len(scalars))(*scalars)
@@ -159,4 +168,9 @@ def metadata_words(lengths, scalars):
     words = (C.c_uint64 * count)()
     if lib.cubecl_torch_metadata(ns, len(ns), ss, len(ss), words, count) != count:
         raise RuntimeError("metadata serialization failed")
-    return list(words)
+    return words
+
+
+def metadata_words(lengths, scalars):
+    """CubeCL InfoBuilder words: signed scalars, then per-buffer lengths."""
+    return list(metadata_words_array(lengths, scalars))

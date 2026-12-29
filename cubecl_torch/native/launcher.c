@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <dlfcn.h>
+#include <pthread.h>
 #include <stdatomic.h>
 
 static _Atomic uint64_t launcher_calls = 0, kernel_launches = 0;
@@ -123,6 +124,178 @@ int stage5_launch(void *handle, const uint64_t *pointers, size_t count,
     for (unsigned i = 0; i < repeat; ++i) {
         int rc = launch_grid(handle, args, grid, block, shared, stream, error, cap);
         if (rc) return rc;
+    }
+    return 0;
+}
+
+/* Parameter-only metadata word writer (mirrors CubeCL's WordWriter in
+   cubecl-cuda/src/compute/words.rs): writes up to 256 u64 words per launch
+   from by-value kernel parameters so CUDA graph capture never touches host
+   memory or cross-stream events. Process-lifetime per-context module cache
+   (dynamically grown, mutex-protected for multi-GPU / free-threaded safety). */
+#define STAGE5_WORD_CHUNK 256
+
+static const char STAGE5_WRITE_WORDS_PTX[] =
+    ".version 7.0\n"
+    ".target sm_70\n"
+    ".address_size 64\n"
+    ".visible .entry cubecl_stage5_write_words(\n"
+    "    .param .u64 dst,\n"
+    "    .param .align 8 .b8 words[2048],\n"
+    "    .param .u32 count\n"
+    ")\n"
+    "{\n"
+    "    .reg .pred %p<2>;\n"
+    "    .reg .b32 %r<2>;\n"
+    "    .reg .b64 %rd<5>;\n"
+    "    mov.u32 %r0, %tid.x;\n"
+    "    ld.param.u32 %r1, [count];\n"
+    "    setp.ge.u32 %p1, %r0, %r1;\n"
+    "    @%p1 bra DONE;\n"
+    "    ld.param.u64 %rd0, [dst];\n"
+    "    cvt.u64.u32 %rd1, %r0;\n"
+    "    shl.b64 %rd2, %rd1, 3;\n"
+    "    add.u64 %rd3, %rd0, %rd2;\n"
+    "    mov.u64 %rd4, words;\n"
+    "    add.u64 %rd4, %rd4, %rd2;\n"
+    "    ld.param.u64 %rd1, [%rd4];\n"
+    "    st.global.u64 [%rd3], %rd1;\n"
+    "DONE:\n"
+    "    ret;\n"
+    "}\n";
+
+typedef struct {
+    void *context;
+    void *module;
+    void *function;
+} WordWriterEntry;
+
+static pthread_mutex_t word_writer_lock = PTHREAD_MUTEX_INITIALIZER;
+static void *word_writer_lib = NULL;
+static int (*ww_get_context)(void **) = NULL;
+static int (*ww_load_data)(void **, const void *) = NULL;
+static int (*ww_get_function)(void **, void *, const char *) = NULL;
+static int (*ww_unload)(void *) = NULL;
+static int (*ww_launch)(void *, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned,
+                        unsigned, void *, void **, void **) = NULL;
+static int (*ww_error_string)(int, const char **) = NULL;
+static WordWriterEntry *word_writers = NULL;
+static size_t word_writer_len = 0;
+static size_t word_writer_cap = 0;
+
+static int ww_fail(int code, const char *where, char *error, size_t cap) {
+    const char *detail = "CUDA driver failure";
+    if (ww_error_string) ww_error_string(code, &detail);
+    if (!detail) detail = "unrecognized CUDA error";
+    snprintf(error, cap, "%s: %d (%s)", where, code, detail);
+    return code ? code : -1;
+}
+
+static int ww_resolve_driver(char *error, size_t cap) {
+    if (word_writer_lib) return 0;
+    void *lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!lib) {
+        const char *msg = dlerror();
+        snprintf(error, cap, "%s", msg ? msg : "dlopen(libcuda.so.1) failed");
+        return -1;
+    }
+#define WW_RESOLVE(dst, name) do { *(void **)(&(dst)) = dlsym(lib, name); \
+    if (!(dst)) { snprintf(error, cap, "missing %s", name); dlclose(lib); return -1; } } while (0)
+    WW_RESOLVE(ww_get_context, "cuCtxGetCurrent");
+    WW_RESOLVE(ww_load_data, "cuModuleLoadData");
+    WW_RESOLVE(ww_get_function, "cuModuleGetFunction");
+    WW_RESOLVE(ww_unload, "cuModuleUnload");
+    WW_RESOLVE(ww_launch, "cuLaunchKernel");
+    WW_RESOLVE(ww_error_string, "cuGetErrorString");
+#undef WW_RESOLVE
+    word_writer_lib = lib;
+    return 0;
+}
+
+int stage5_write_words(uint64_t dst, const uint64_t *words, size_t count,
+                       void *stream, char *error, size_t cap) {
+    if (count == 0) return 0;
+    if (!dst || !words) {
+        snprintf(error, cap, "null word-writer destination or source");
+        return -1;
+    }
+    if (dst & 7u) {
+        snprintf(error, cap, "unaligned word-writer destination");
+        return -1;
+    }
+    void *fn = NULL;
+    int (*launch_fn)(void *, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned,
+                     unsigned, void *, void **, void **) = NULL;
+
+    pthread_mutex_lock(&word_writer_lock);
+    int rc = ww_resolve_driver(error, cap);
+    if (rc) {
+        pthread_mutex_unlock(&word_writer_lock);
+        return rc;
+    }
+    void *ctx = NULL;
+    rc = ww_get_context(&ctx);
+    if (rc) {
+        rc = ww_fail(rc, "cuCtxGetCurrent", error, cap);
+        pthread_mutex_unlock(&word_writer_lock);
+        return rc;
+    }
+    if (!ctx) {
+        snprintf(error, cap, "no current CUDA context");
+        pthread_mutex_unlock(&word_writer_lock);
+        return -1;
+    }
+    for (size_t i = 0; i < word_writer_len; ++i) {
+        if (word_writers[i].context == ctx) {
+            fn = word_writers[i].function;
+            break;
+        }
+    }
+    if (!fn) {
+        void *mod = NULL;
+        rc = ww_load_data(&mod, STAGE5_WRITE_WORDS_PTX);
+        if (rc) {
+            rc = ww_fail(rc, "cuModuleLoadData(stage5_write_words)", error, cap);
+            pthread_mutex_unlock(&word_writer_lock);
+            return rc;
+        }
+        rc = ww_get_function(&fn, mod, "cubecl_stage5_write_words");
+        if (rc) {
+            ww_unload(mod);
+            rc = ww_fail(rc, "cuModuleGetFunction(stage5_write_words)", error, cap);
+            pthread_mutex_unlock(&word_writer_lock);
+            return rc;
+        }
+        if (word_writer_len == word_writer_cap) {
+            size_t new_cap = word_writer_cap ? word_writer_cap * 2 : 8;
+            WordWriterEntry *grown = realloc(word_writers, new_cap * sizeof(*grown));
+            if (!grown) {
+                ww_unload(mod);
+                snprintf(error, cap, "word-writer context cache allocation failed");
+                pthread_mutex_unlock(&word_writer_lock);
+                return -1;
+            }
+            word_writers = grown;
+            word_writer_cap = new_cap;
+        }
+        /* Deliberately process-lifetime modules, matching stage0_load. */
+        word_writers[word_writer_len++] = (WordWriterEntry){ctx, mod, fn};
+    }
+    launch_fn = ww_launch;
+    pthread_mutex_unlock(&word_writer_lock);
+
+    for (size_t offset = 0;;) {
+        size_t rem = count - offset;
+        unsigned chunk_count = (unsigned)(rem > STAGE5_WORD_CHUNK ? STAGE5_WORD_CHUNK : rem);
+        uint64_t chunk_dst = dst + (uint64_t)offset * sizeof(uint64_t);
+        uint64_t chunk_words[STAGE5_WORD_CHUNK];
+        memset(chunk_words, 0, sizeof(chunk_words));
+        memcpy(chunk_words, words + offset, (size_t)chunk_count * sizeof(uint64_t));
+        void *params[3] = { &chunk_dst, chunk_words, &chunk_count };
+        rc = launch_fn(fn, 1, 1, 1, STAGE5_WORD_CHUNK, 1, 1, 0, stream, params, NULL);
+        if (rc) return ww_fail(rc, "cuLaunchKernel(stage5_write_words)", error, cap);
+        if (rem <= STAGE5_WORD_CHUNK) break;
+        offset += STAGE5_WORD_CHUNK;
     }
     return 0;
 }

@@ -308,16 +308,36 @@ def launch_count():
     return _LAUNCH_COUNTER.value
 
 
+def _stream_is_capturing(stream):
+    """Whether ``stream.device``'s current stream is capturing without creating a
+    Python context manager on the common same-device path."""
+    dev_idx = stream.device.index
+    prev = torch._C._cuda_getDevice()
+    if prev != dev_idx:
+        torch._C._cuda_setDevice(dev_idx)
+        try:
+            return torch._C._cuda_isCurrentStreamCapturing()
+        finally:
+            torch._C._cuda_maybeExchangeDevice(prev)
+    return torch._C._cuda_isCurrentStreamCapturing()
+
+
 def _launch(code, lib, stream, tensors, record_stream):
     """Raises the bridge's error for a failed call and, if ``record_stream``
     (``None``: ``RECORD_STREAM``), records the tensors on the stream the call
-    ran on."""
+    ran on (skipped during CUDA graph capture, where capture-pool tensors are
+    graph-owned and external storage lifetime is managed by the caller/Inductor)."""
     # Recorded whether or not the call failed: a launch that failed its check
-    # may still have been enqueued.
+    # may still have been enqueued. Never let a sticky CUDA error mask BridgeError.
     if _bridge_pkg().RECORD_STREAM if record_stream is None else record_stream:
-        for tensor in tensors:
-            if tensor is not None:
-                tensor.record_stream(stream)
+        try:
+            capturing = _stream_is_capturing(stream)
+        except RuntimeError:
+            capturing = bool(code)
+        if not capturing:
+            for tensor in tensors:
+                if tensor is not None:
+                    tensor.record_stream(stream)
     if code:
         raise BridgeError(lib.bridge_last_error().decode(errors="replace"))
     _LAUNCH_COUNTER.inc()

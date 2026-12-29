@@ -12,7 +12,7 @@ test under `cubecl_torch/testing/`, or **historical**, with the reason below.
 - **H-ABI**: Checks a superseded per-stage native entry or Python wrapper (stage0_launch..stage4_launch, Stage 0 Kernel._enqueue, Stage 2 prepare(), Stage 3 ReductionPlan). The live runtime has one contract-driven launch path.
 - **H-COUNTERS**: Cross-checks per-stage native counters (Stage 3/4 launch and shared-byte counters) against per-stage Python counters: bookkeeping of the superseded runtimes. Launch-count parity for the live runtime is covered by test_contracts_runtime.py::test_trace_scopes_and_counters.
 - **H-LLVM**: LLVM route: an offline comparison compiler route, not the production C++/NVRTC route.
-- **H-CAPTURE**: CUDA graph capture through the Stage 0 ABI. Every later stage and the live runtime refuse capture (test_contracts_runtime.py::test_capture_refused).
+- **H-CAPTURE**: CUDA graph capture through the superseded Stage 0 ABI. Live native CUDA graph capture is covered by test_contracts_runtime.py::test_native_cuda_graph_capture_and_replay.
 - **H-HARNESS**: Script-level aggregation or precondition (exit status after failures, dynamo error suppression off); not a behaviour contract.
 - **H-EVIDENCE**: Profiler naming evidence for a one-off audit kernel; generated kernel census for the live path is covered by test_contracts_effects.py::test_profiler_census_generated_kernels_only.
 - **H-STAGE1-PLAN**: Stage 1 schema-1 wire plan (bridge_description); schema 1 is not produced or accepted by the live compiler.
