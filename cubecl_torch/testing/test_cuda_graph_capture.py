@@ -315,6 +315,53 @@ except Exception as err:
     direct_compile_err = str(err)
 assert "active CUDA graph capture" in direct_compile_err, direct_compile_err
 
+# 1b. Boundary 1 (lazy AOT backward): forward compiled outside capture, then
+# FIRST lazy backward invoked inside manual capture must be refused upfront
+# at inner_compile in both strict and graceful modes; once both forward and
+# backward are warmed outside capture, manual capture + replay succeeds.
+for fb_mode in ("strict", "graceful"):
+    torch._dynamo.reset()
+    b_lazy = ci.configure_backend(fallback=fb_mode)
+    lazy_fn = torch.compile(lambda t: (torch.sin(t) * 2.0 + 1.0).sum(), backend=b_lazy)
+    x_lazy = torch.randn(256, device="cuda", requires_grad=True)
+    with torch.cuda.stream(cap):
+        y_warm = lazy_fn(x_lazy)
+    del y_warm
+    torch.cuda.synchronize()
+    g_lazy_bad = torch.cuda.CUDAGraph()
+    lazy_bwd_err = ""
+    try:
+        with torch.cuda.graph(g_lazy_bad, stream=cap):
+            y_cap = lazy_fn(x_lazy)
+            y_cap.backward()
+    except RuntimeError as err:
+        lazy_bwd_err = str(err)
+    assert "lazy AOT backward" in lazy_bwd_err and "active CUDA graph capture" in lazy_bwd_err, (
+        fb_mode,
+        lazy_bwd_err,
+    )
+
+# Warmed forward + backward captures and replays cleanly in manual capture.
+torch._dynamo.reset()
+warm_bwd_fn = torch.compile(lambda t: (torch.sin(t) * 2.0 + 1.0).sum(), backend=ci.compile_backend)
+x_wb = torch.randn(256, device="cuda", requires_grad=True)
+with torch.cuda.stream(cap):
+    warm_bwd_fn(x_wb).backward()
+x_wb.grad.zero_()
+torch.cuda.synchronize()
+g_wb = torch.cuda.CUDAGraph()
+with torch.cuda.graph(g_wb, stream=cap):
+    y_wb = warm_bwd_fn(x_wb)
+    y_wb.backward()
+for val in (0.25, -0.75):
+    with torch.no_grad():
+        x_wb.fill_(val)
+        x_wb.grad.zero_()
+    g_wb.replay()
+    torch.cuda.synchronize()
+    expected_grad = torch.cos(x_wb.detach()) * 2.0
+    torch.testing.assert_close(x_wb.grad, expected_grad, rtol=1e-5, atol=1e-5)
+
 # 2. Boundary 3: Cold legacy first_use selection on an already-compiled graph
 # inside capture preserves numerical policy and does NOT pollute _selections.
 # Use an offset long float32 sum with a consumer/mask so it stays on legacy

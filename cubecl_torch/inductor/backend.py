@@ -677,6 +677,18 @@ def _compile(
             cpu_policy=cpu_policy,
             rng_policy=rng_policy,
         )
+    base_inner = compile_options.get("inner_compile", compile_fx_inner)
+
+    def _capture_guarded_inner(sub_gm, example_inputs, *args, **kwargs):
+        if _any_cuda_stream_capturing(example_inputs):
+            raise RuntimeError(
+                "cannot compile a graph (including lazy AOT backward) inside an "
+                "active CUDA graph capture; compile or warm up forward and "
+                "backward before capture"
+            )
+        return base_inner(sub_gm, example_inputs, *args, **kwargs)
+
+    compile_options["inner_compile"] = _capture_guarded_inner
     try:
         return compile_fx(
             gm,

@@ -13,7 +13,14 @@ Measures four axes separately per workload and mode:
   1. Host dispatch overhead (`host_enqueue_us` back-to-back CPU enqueue time & `wall_minus_gpu_us`)
   2. Steady-state GPU latency (`steady_gpu_us`, CUDA-event median after clock warmup)
   3. Capture cost (`call1_compile_warmup_ms`, `call2_capture_or_warm_ms`)
-  4. Graph-private peak memory (`peak_alloc_mib`, `peak_reserved_mib`, and delta vs `mode="default"`)
+  4. Incremental peak memory (`peak_alloc_mib`, `peak_reserved_mib`, and delta vs `mode="default"`;
+     measures total incremental peak allocation above pre-case baseline rather than isolated
+     graph-private pool memory alone)
+
+Note: `error_rel_l2` is computed from call 1 (post-compile warmup output `out1`); captured-replay
+correctness is covered by `test_cuda_graph_capture.py` / `test_contracts_runtime.py`. Future
+qualification captures should also compare steady-state replay outputs against step-matched
+references and separate graph-private pool memory from total incremental peak allocation.
 
 Plus a non-capturing `LoadedKernel` warm-dispatch regression check on CubeCL.
 
