@@ -2,9 +2,11 @@
 
 Call ``install()`` before anything imports ``torch._inductor`` (it copies and
 edits Inductor into the cache root, pinned to one PyTorch wheel), then pass
-``compile_backend`` to ``torch.compile``. Importing this package imports
-neither Inductor nor the overlay.
+``compile_backend`` (or ``configure_backend(...)``) to ``torch.compile``.
+Importing this package imports neither Inductor nor the overlay.
 """
+
+import sys
 
 from cubecl_torch.compiler.errors import UnsupportedCubeCL, UnsupportedPolicyContract
 
@@ -19,15 +21,20 @@ POLICIES = (
 )
 FALLBACK_POLICIES = ("strict", "graceful")
 CPU_POLICIES = ("strict", "auto", "aten", "cpp")
+MODES = ("default", "reduce-overhead")
 
 __all__ = [
     "CPU_POLICIES",
     "FALLBACK_POLICIES",
+    "MODES",
     "POLICIES",
+    "ConfiguredBackend",
     "UnsupportedCubeCL",
     "UnsupportedPolicyContract",
     "compile_backend",
+    "configure_backend",
     "install",
+    "reset_cudagraphs",
 ]
 
 
@@ -36,6 +43,13 @@ def install(*, precision_casts=True):
     from cubecl_torch.inductor import overlay
 
     overlay.install(precision_casts=precision_casts)
+
+
+def reset_cudagraphs():
+    """Reset Inductor CUDA graph trees if loaded, without importing Inductor eagerly."""
+    mod = sys.modules.get("torch._inductor.cudagraph_trees")
+    if mod is not None:
+        mod.reset_cudagraph_trees()
 
 
 def compile_backend(
@@ -50,6 +64,8 @@ def compile_backend(
     cpu_policy=None,
     provenance=None,
     region_index=None,
+    mode=None,
+    options=None,
 ):
     """``torch.compile`` backend.
 
@@ -73,6 +89,10 @@ def compile_backend(
     controls CPU/mixed-device dispatch independently (``"strict"``, ``"auto"``,
     ``"aten"``, or ``"cpp"``; defaults to ``"strict"`` under strict fallback
     and ``"auto"`` under graceful fallback).
+
+    ``mode`` (``None``, ``"default"``, ``"reduce-overhead"``) and ``options``
+    (supported CUDA-graph Inductor options such as ``{"triton.cudagraphs": True}``)
+    are forwarded by ``torch.compile``.
     """
     install()
     from cubecl_torch.inductor.backend import compile_backend as compile_cubecl
@@ -88,4 +108,86 @@ def compile_backend(
         cpu_policy=cpu_policy,
         provenance=provenance,
         region_index=region_index,
+        mode=mode,
+        options=options,
     )
+
+
+compile_backend.reset = reset_cudagraphs
+
+
+_CONFIGURABLE_KEYS = frozenset(
+    {
+        "tuning",
+        "rng_policy",
+        "split_policy",
+        "rejections",
+        "fallback",
+        "cpu_policy",
+        "provenance",
+        "region_index",
+        "mode",
+        "options",
+    }
+)
+
+
+class ConfiguredBackend:
+    """Configured ``torch.compile`` backend callable preserving ``.reset()``
+    and value equality for ``torch._dynamo`` / ``_TorchCompileWrapper``."""
+
+    __name__ = "cubecl_configured_backend"
+
+    def __init__(self, **kwargs):
+        unknown = set(kwargs) - _CONFIGURABLE_KEYS
+        if unknown:
+            raise TypeError(
+                f"unexpected configure_backend argument(s): {', '.join(sorted(unknown))}"
+            )
+        if kwargs.get("mode") is not None and kwargs.get("options") is not None:
+            raise ValueError(
+                "Either mode or options can be specified, but both cannot be specified at the same time."
+            )
+        if kwargs.get("options") is not None:
+            if not isinstance(kwargs["options"], dict):
+                raise TypeError("options must be a dict")
+            kwargs["options"] = dict(kwargs["options"])
+        self._kwargs = dict(kwargs)
+
+    def __call__(self, gm, inputs, *, mode=None, options=None):
+        call_kwargs = dict(self._kwargs)
+        if mode is not None:
+            if (
+                call_kwargs.get("mode") is not None
+                or call_kwargs.get("options") is not None
+            ):
+                raise ValueError(
+                    "mode/options cannot be specified both in configure_backend and torch.compile"
+                )
+            call_kwargs["mode"] = mode
+        if options is not None:
+            if (
+                call_kwargs.get("mode") is not None
+                or call_kwargs.get("options") is not None
+            ):
+                raise ValueError(
+                    "mode/options cannot be specified both in configure_backend and torch.compile"
+                )
+            call_kwargs["options"] = options
+        return compile_backend(gm, inputs, **call_kwargs)
+
+    def reset(self):
+        reset_cudagraphs()
+
+    def __eq__(self, other):
+        return isinstance(other, ConfiguredBackend) and self._kwargs == other._kwargs
+
+    def __repr__(self):
+        args = ", ".join(f"{k}={v!r}" for k, v in sorted(self._kwargs.items()))
+        return f"ConfiguredBackend({args})"
+
+
+def configure_backend(**kwargs):
+    """Return a configured ``compile_backend`` callable that preserves ``.reset()``
+    for ``torch._dynamo.reset()`` (unlike bare ``functools.partial``)."""
+    return ConfiguredBackend(**kwargs)

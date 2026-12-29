@@ -35,7 +35,7 @@ Statuses:
 | `scan` | Scan, sort and bucketize kernels. New kernel shapes with their own combine semantics. | `reduce`, `int` | 4x9.13 | 0 | 0 | 7 |
 | `templates` | Matmul/convolution templates with fused epilogues. The CubeK path; needs the artifact contract extended. | `reduce` | 4x9.14 | 0 | 0 | 3 |
 | `scheduling` | Scheduling features: foreach/combo kernels, tiling, store loop order. Mostly performance: correct results exist without them. | - | 4x9.15 | 0 | 0 | 3 |
-| `runtime` | Runtime: CUDA graphs, fallback, platforms, compile-time behaviour. Cross-cutting; fallback has no prerequisite and decides how gaps surface. | - | 4z8.10, 4z8.3, s2m, 9zp, dm4 | 2 | 0 | 4 |
+| `runtime` | Runtime: CUDA graphs, fallback, platforms, compile-time behaviour. Cross-cutting; fallback has no prerequisite and decides how gaps surface. | - | 4z8.10, 4z8.3, s2m, 9zp, dm4 | 3 | 0 | 3 |
 | `n/a` | Not applicable to this backend. Backend-specific hooks of other code generators, or FX plumbing. | - | - | 0 | 0 | 0 |
 
 ## Ops (`OpsHandler`)
@@ -262,7 +262,7 @@ Statuses:
 | `user-visible mutation in graphs` | `effects` | implemented | functionalized intermediates, direct/sliced/partial-write/out=/inplace=True mutations, fused AdamW/SGD (up to 16 read_write buffers, deterministic 16B vector_pointwise with zero VRAM spike), single/multi-buffer in-place reductions (explicit barrier before store), and runtime aliasing/injectivity/confinement enforcement; overlapping self-mutations like x[1:].copy_(x[:-1]) are strictly refused and gracefully recovered (4z8.9) |
 | `deterministic scatter backward` | `effects` | missing | fm5 |
 | `2-D tiling` | `scheduling` | missing | every kernel is one flattened range |
-| `CUDA graph capture (reduce-overhead)` | `runtime` | missing | 4z8.10 |
+| `CUDA graph capture (reduce-overhead)` | `runtime` | implemented | torch.compile mode='reduce-overhead', options={'triton.cudagraphs': True, ...}, and config.patch({'triton.cudagraphs': True}) via Inductor cudagraph_trees with compile_backend.reset() and configure_backend(...) (4z8.10); native LoadedKernel capture-pool metadata via per-context parameter-only stage5_write_words (zero host memory/events, eviction & GC safe), audited bridged CubeK capture (including HypercubeLastArrival workspace reset), capture-safe policy-preserving TunedKernel cold-selection bypass, upfront refusal of cold compile_backend or manual-capture eager fallback, static-input in-place mutations, and generator-boundary Philox RNG replay (GIL=off, triton-free) |
 | `graceful fallback for unsupported kernels` | `runtime` | implemented | opt-in fallback='graceful' (4z8.3, default 'strict' fail-fast for qualification): Gate A capability-only exception filter + Gate B device-aware Triton-free replacement verification; Pass 1 targeted pre-lowering and Pass 2 bounded (max_retries=2) isolated origin-guided ATen FallbackKernel recovery; independent AOT fwd/bwd/inference EagerFallbackOutputCode with proactive saved-tensor layout constraints and AOT cache bypass; Dynamo region fallback preserving live module state; zero execution-time retry; thread-safe 5-way FallbackRecorder provenance (inductor_extern, cpu_execution, node_fallback, inner_graph_fallback, region_fallback) and GIL=off |
 | `native Windows` | `runtime` | missing | s2m |
 | `compilation during training` | `runtime` | missing | 9zp |

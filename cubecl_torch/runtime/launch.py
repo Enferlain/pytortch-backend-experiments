@@ -64,6 +64,33 @@ RECORD_STREAM = validation.RECORD_STREAM
 
 # Thread-local scratch: zero shared mutable buffers across free-threaded calls.
 _TLS = threading.local()
+_METADATA_POOLS: dict[int, tuple[torch.cuda.MemPool, threading.Lock]] = {}
+_METADATA_POOLS_LOCK = threading.Lock()
+
+
+def _metadata_pool(device_index):
+    """Process-lifetime private MemPool + per-device lock for cached metadata.
+
+    Isolates ``LoadedKernel._metadata`` entries from any active caller or
+    Inductor ``cudagraph_trees`` private memory pool (e.g. during
+    ``CUDAWarmupNode.run()``), preventing ``check_memory_pool`` untracked-tensor
+    failures while keeping full ``CUDACachingAllocator`` / ``record_stream``
+    semantics. The per-device lock serializes ``torch.cuda.use_mem_pool``
+    entry/exit across concurrent free-threaded 3.14t callers on the same device
+    because PyTorch's ``CUDACachingAllocator::beginAllocateToPool`` rejects
+    re-entering the same ``mempool_id`` on the same device concurrently.
+    """
+    entry = _METADATA_POOLS.get(device_index)
+    if entry is not None:
+        return entry
+    with _METADATA_POOLS_LOCK:
+        entry = _METADATA_POOLS.get(device_index)
+        if entry is None:
+            with torch.cuda.device(device_index):
+                pool = torch.cuda.MemPool()
+            entry = (pool, threading.Lock())
+            _METADATA_POOLS[device_index] = entry
+        return entry
 
 
 def _tls_error_buf():
@@ -213,9 +240,16 @@ class LoadedKernel:
         with torch.cuda.device(self.device):
             torch.cuda.init()
             # Establish PyTorch's primary context using its native allocation path
-            # (already active when called inside CUDA graph capture).
+            # (already active when called inside CUDA graph capture). Route through
+            # _metadata_pool so lazy loading during cudagraph_trees warmup does not
+            # touch the graph's private memory pool.
             if not torch._C._cuda_isCurrentStreamCapturing():
-                torch.empty(1, device=self.device)
+                pool, pool_lock = _metadata_pool(self._device_index)
+                with (
+                    pool_lock,
+                    torch.cuda.use_mem_pool(pool, device=self._device_index),
+                ):
+                    torch.empty(1, device=self.device)
             started = time.perf_counter()
             if self.native.stage0_load(
                 artifact.ptx,
@@ -642,7 +676,9 @@ class LoadedKernel:
             words = native.metadata_words(*key)
             if len(words) != self.artifact.metadata_words:
                 raise RuntimeError("InfoBuilder metadata ABI mismatch")
-            tensor = torch.tensor(words, dtype=torch.uint64, device=self.device)
+            pool, pool_lock = _metadata_pool(self._device_index)
+            with pool_lock, torch.cuda.use_mem_pool(pool, device=self._device_index):
+                tensor = torch.tensor(words, dtype=torch.uint64, device=self.device)
             ready = torch.cuda.Event()
             stream, _ = _tls_current_stream(self._device_index)
             ready.record(stream)

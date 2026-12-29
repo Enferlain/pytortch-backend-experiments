@@ -965,6 +965,53 @@ def _extract_output_strides(gm: torch.fx.GraphModule) -> list[tuple[str, ...] | 
     return strides
 
 
+def _refuse_eager_fallback_in_manual_capture(args: Any, kwargs: Any = None) -> None:
+    """Conservatively refuse graceful eager fallback execution inside an active
+    caller-owned CUDA graph capture.
+
+    Automatic Inductor capture (``mode="reduce-overhead"``) disables CUDA graphs
+    for inner-graph fallbacks via ``BoxedBool.disable`` and never wraps region
+    fallbacks, so they execute outside capture. Inside a caller-opened
+    ``torch.cuda.graph(...)``, normal eager fallback eligibility does not imply
+    capture compatibility, so refuse upfront before partially recording a graph.
+    """
+    if not (torch.cuda.is_available() and torch.cuda.is_initialized()):
+        return
+    if torch._C._cuda_isCurrentStreamCapturing():
+        raise RuntimeError(
+            "CubeCL graceful eager fallback is refused inside an active manual "
+            "CUDA graph capture; capture only CubeCL-supported graphs or disable "
+            "capture around fallback regions"
+        )
+    from cubecl_torch.runtime.launch import _capturing
+
+    checked = {torch._C._cuda_getDevice()}
+
+    def _scan(obj: Any) -> None:
+        if isinstance(obj, torch.Tensor):
+            if obj.device.type == "cuda" and obj.device.index is not None:
+                idx = obj.device.index
+                if idx not in checked:
+                    checked.add(idx)
+                    if _capturing(idx):
+                        raise RuntimeError(
+                            "CubeCL graceful eager fallback is refused inside an "
+                            "active manual CUDA graph capture; capture only "
+                            "CubeCL-supported graphs or disable capture around "
+                            "fallback regions"
+                        )
+        elif isinstance(obj, (list, tuple)):
+            for item in obj:
+                _scan(item)
+        elif isinstance(obj, dict):
+            for item in obj.values():
+                _scan(item)
+
+    _scan(args)
+    if kwargs:
+        _scan(kwargs)
+
+
 def _make_output_code_class():
     """Construct ``EagerFallbackOutputCode`` lazily after Inductor overlay installation."""
     from torch._functorch._aot_autograd.autograd_cache import BypassAOTAutogradCache
@@ -1004,6 +1051,7 @@ def _make_output_code_class():
             self._nvtx_label = f"cubecl_fallback:inner_graph:{phase}"
 
         def __call__(self, inputs: list[Any]) -> Any:
+            _refuse_eager_fallback_in_manual_capture(inputs)
             recorder = self.recorder
             if recorder is None:
                 return self._boxed_fn(inputs)
@@ -1102,6 +1150,7 @@ class RegionEagerWrapper:
         self._nvtx_label = "cubecl_fallback:region"
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        _refuse_eager_fallback_in_manual_capture(args, kwargs)
         recorder = self.recorder
         if recorder is None:
             return self._forward(*args, **kwargs)

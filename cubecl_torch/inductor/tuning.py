@@ -77,6 +77,7 @@ from cubecl_torch.inductor.timing import KernelBenchmarker
 from cubecl_torch.runtime import cache as artifact_cache
 from cubecl_torch.runtime import validation
 from cubecl_torch.runtime.bridge import BridgeError
+from cubecl_torch.runtime.launch import _capturing
 from cubecl_torch.runtime.validation import ALIGN_CLASS, I64_LIMIT
 
 # A candidate failing its comparison is excluded and the selection continues
@@ -282,6 +283,29 @@ def read_write_reduction_plan(semantic, scalars, plans):
     if vec_planes:
         return max(vec_planes, key=lambda p: (p.vector_width, p.workgroup[0]))
     return indirect_reduction_plan(semantic, scalars, plans)
+
+
+def _policy_fallback_plan(semantic, plans):
+    """Numerical-policy-preserving deterministic fallback plan from ``plans``.
+
+    Shared by ``AutotunedKernel.select`` and capture-time cold-selection bypass
+    so capture-only selection obeys the exact same accuracy policy (e.g.
+    choosing ``shared_tree_compensated`` on long float32 sums where
+    uncompensated plans are excluded).
+    """
+    compensated = PhysicalCandidate("shared_tree_compensated")
+    fallback = (
+        compensated
+        if any(p.strategy == "plane_shared_reference512" for p in plans)
+        else welford_fallback(semantic, plans)
+    )
+    if fallback not in plans and compensated in plans:
+        # Long-row sums admit only compensated plans (256 and 512
+        # units, wide-reduction-workgroups 3.3): the frozen one.
+        fallback = compensated
+    if fallback not in plans:
+        raise ValueError("physical selection has no qualified fallback candidate")
+    return fallback
 
 
 class AutotunedKernel:
@@ -707,6 +731,7 @@ class AutotunedKernel:
                                 self._local_keys[local_key] = key
                             else:
                                 key_data = None
+                            store_selection = True
                             if key not in self._selections:
                                 if len(plans) == 1:
                                     winner = plans[0]
@@ -773,6 +798,21 @@ class AutotunedKernel:
                                             "winner": winner.to_dict(),
                                         }
                                     )
+                                elif _capturing(self.device):
+                                    # Never run GPU benchmarking, host sync, or
+                                    # .item() reads inside CUDA graph capture;
+                                    # run the policy-preserving fallback plan
+                                    # without polluting _selections/_fast_dispatch.
+                                    winner = _policy_fallback_plan(self.semantic, plans)
+                                    store_selection = False
+                                    EVENTS.append(
+                                        {
+                                            "event": "tuning_bypass",
+                                            "key": key,
+                                            "reason": "cuda_graph_capture_without_warmup",
+                                            "winner": winner.to_dict(),
+                                        }
+                                    )
                                 else:
                                     with torch.cuda.device(self.device):
                                         winner = self.select(
@@ -784,7 +824,8 @@ class AutotunedKernel:
                                             tensors,
                                             baseline,
                                         )
-                                self._selections._set_new_internal(key, winner)
+                                if store_selection:
+                                    self._selections._set_new_internal(key, winner)
                             else:
                                 winner = self._selections[key]
                                 self._selection_hits_counter.inc()
@@ -793,7 +834,7 @@ class AutotunedKernel:
                                         {"event": "selection_hit", "key": key}
                                     )
                             compiled_winner = self.compile(winner)
-                            if fast_key is not None:
+                            if store_selection and fast_key is not None:
                                 self._publish_fast(
                                     version, fast_key, (compiled_winner, key)
                                 )
@@ -809,21 +850,8 @@ class AutotunedKernel:
         cache = TimingCache(directory / "timings.json", self.identity)
         with artifact_cache.file_lock(directory / ".lock"):
             rows = None
-            compensated = PhysicalCandidate("shared_tree_compensated")
-            fallback = (
-                compensated
-                if any(p.strategy == "plane_shared_reference512" for p in plans)
-                else welford_fallback(self.semantic, plans)
-            )
-            if fallback not in plans and compensated in plans:
-                # Long-row sums admit only compensated plans (256 and 512
-                # units, wide-reduction-workgroups 3.3): the frozen one.
-                fallback = compensated
+            fallback = _policy_fallback_plan(self.semantic, plans)
             winner = fallback
-            if fallback not in plans:
-                raise ValueError(
-                    "physical selection has no qualified fallback candidate"
-                )
             began = time.perf_counter()
 
             def benchmark(items):

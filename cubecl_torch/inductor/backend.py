@@ -5,16 +5,124 @@ import contextvars
 import threading
 from functools import partial
 
+import torch
 from torch._inductor import config
 from torch._inductor.codegen.common import device_codegens, register_backend_for_device
 from torch._inductor.virtualized import V
 
 from cubecl_torch.compiler.errors import UnsupportedCubeCL, UnsupportedPolicyContract
-from cubecl_torch.inductor import POLICIES, admission, diagnostics
+from cubecl_torch.inductor import (
+    POLICIES,
+    admission,
+    configure_backend,
+    diagnostics,
+    reset_cudagraphs,
+)
 from cubecl_torch.inductor import fallback as _fallback
 from cubecl_torch.inductor import node_fallback as _node_fallback
 from cubecl_torch.inductor import rejections as _rejections
 from cubecl_torch.inductor.codegen import CubeCLScheduling
+from cubecl_torch.runtime.launch import _capturing
+
+_SUPPORTED_CUDAGRAPH_BOOL_OPTIONS = frozenset(
+    {
+        "triton.cudagraphs",
+        "triton.cudagraph_trees",
+        "triton.cudagraph_skip_dynamic_graphs",
+        "triton.skip_cudagraph_warmup",
+        "triton.cudagraph_or_error",
+    }
+)
+_SUPPORTED_CUDAGRAPH_OPTIONS = _SUPPORTED_CUDAGRAPH_BOOL_OPTIONS | frozenset(
+    {
+        "triton.cudagraph_dynamic_shape_warn_limit",
+        "triton.cudagraph_capture_sizes",
+    }
+)
+
+
+def _any_cuda_stream_capturing(inputs):
+    """True if the active CUDA device or any CUDA device referenced by ``inputs``
+    is currently capturing a CUDA graph."""
+    if not (torch.cuda.is_available() and torch.cuda.is_initialized()):
+        return False
+    if torch._C._cuda_isCurrentStreamCapturing():
+        return True
+    checked = {torch._C._cuda_getDevice()}
+    for item in inputs:
+        if isinstance(item, torch.Tensor) and item.device.type == "cuda":
+            idx = item.device.index
+            if idx is not None and idx not in checked:
+                checked.add(idx)
+                if _capturing(idx):
+                    return True
+    return False
+
+
+def _validate_cudagraph_option_value(key, attr_name, val):
+    if attr_name in _SUPPORTED_CUDAGRAPH_BOOL_OPTIONS:
+        if not isinstance(val, bool):
+            raise ValueError(f"option {key!r} expects bool, got {type(val).__name__}")
+        return
+    if attr_name == "triton.cudagraph_dynamic_shape_warn_limit":
+        if val is not None and (isinstance(val, bool) or not isinstance(val, int)):
+            raise ValueError(
+                f"option {key!r} expects int or None, got {type(val).__name__}"
+            )
+        return
+    if attr_name == "triton.cudagraph_capture_sizes":
+        if val is None:
+            return
+        if not isinstance(val, tuple) or not all(
+            (not isinstance(item, bool) and isinstance(item, int))
+            or (
+                isinstance(item, tuple)
+                and bool(item)
+                and all(not isinstance(x, bool) and isinstance(x, int) for x in item)
+            )
+            for item in val
+        ):
+            raise ValueError(
+                f"option {key!r} expects tuple[int | tuple[int, ...], ...] or None, "
+                f"got {type(val).__name__}"
+            )
+
+
+def _resolve_mode_options(mode, options):
+    """Validate ``mode`` and ``options`` forwarded from ``torch.compile`` and
+    return the corresponding Inductor config patches."""
+    if mode is not None and options is not None:
+        raise ValueError(
+            "Either mode or options can be specified, but both cannot be specified at the same time."
+        )
+    if mode is not None:
+        if mode == "default":
+            return {}
+        if mode == "reduce-overhead":
+            return {"triton.cudagraphs": True}
+        raise UnsupportedPolicyContract(
+            f"unsupported torch.compile mode {mode!r}; CubeCL supports 'default' and 'reduce-overhead'"
+        )
+    if options is None:
+        return {}
+    if not isinstance(options, dict):
+        raise TypeError("options must be a dict")
+    current_config = config.get_config_copy()
+    patches = {}
+    for key, val in options.items():
+        if not isinstance(key, str):
+            raise TypeError(f"option keys must be str, got {type(key).__name__}")
+        attr_name = key.replace("-", "_")
+        if attr_name not in current_config:
+            raise ValueError(f"unexpected optimization option {key!r}")
+        if attr_name not in _SUPPORTED_CUDAGRAPH_OPTIONS:
+            raise UnsupportedPolicyContract(
+                f"unsupported CubeCL backend option {key!r}"
+            )
+        _validate_cudagraph_option_value(key, attr_name, val)
+        patches[attr_name] = val
+    return patches
+
 
 TRACE = admission.TRACE
 _registered = False
@@ -43,6 +151,8 @@ def compile_backend(
     cpu_policy=None,
     provenance=None,
     region_index=None,
+    mode=None,
+    options=None,
 ):
     """Compile ``gm``; ``rejections="all"`` rejects once with every reason found."""
     if tuning not in POLICIES:
@@ -53,10 +163,16 @@ def compile_backend(
         raise ValueError(
             f"unsupported split policy {split_policy!r}; expected guarded or inherited"
         )
+    mode_patches = _resolve_mode_options(mode, options)
     fallback, resolved_cpu_policy = _fallback.resolve_policies(
         fallback=fallback, cpu_policy=cpu_policy, rejections=rejections
     )
-    options = {
+    if _any_cuda_stream_capturing(inputs):
+        raise RuntimeError(
+            "cannot compile a new graph inside an active CUDA graph capture; "
+            "compile or warm up before capture"
+        )
+    compile_opts = {
         "tuning": tuning,
         "rng_policy": rng_policy,
         "split_policy": split_policy,
@@ -64,16 +180,21 @@ def compile_backend(
         "cpu_policy": resolved_cpu_policy,
         "provenance": provenance,
         "region_index": region_index,
+        "mode_patches": mode_patches,
     }
     if rejections == "first":
-        return _compile_with_policy(gm, inputs, **options)
+        return _compile_with_policy(gm, inputs, **compile_opts)
     compiled = None
     # Stop: a boundary the scan cannot pass; ``reasons`` say why.
     with _rejections.collecting() as reasons, contextlib.suppress(_rejections.Stop):
-        compiled = _compile(gm, inputs, **options)
+        compiled = _compile(gm, inputs, **compile_opts)
     if reasons:
         raise _rejections.rejected(reasons)
     return compiled
+
+
+compile_backend.reset = reset_cudagraphs
+__all__ = ["compile_backend", "configure_backend", "reset_cudagraphs"]
 
 
 def _compile_with_policy(gm, inputs, **options):
@@ -456,9 +577,15 @@ def _compile(
     region_index=None,
     escalation_box=None,
     staged_recorder=None,
+    mode_patches=None,
 ):
     if rng_policy not in ("generated", "aten_extern"):
         raise UnsupportedPolicyContract("unsupported explicit RNG execution policy")
+    if _any_cuda_stream_capturing(inputs):
+        raise RuntimeError(
+            "cannot compile a new graph inside an active CUDA graph capture; "
+            "compile or warm up before capture"
+        )
     from cubecl_torch.inductor.choices import CubeCLChoices
     from cubecl_torch.inductor.index_masks import widen_mask_indices
 
@@ -557,12 +684,12 @@ def _compile(
             **compile_options,
             config_patches={
                 **extra_patches,
+                **(mode_patches or {}),
                 "cuda_backend": backend_name,
                 "compile_threads": 1,
                 "fx_graph_cache": False,
                 "fallback_random": rng_policy == "aten_extern",
                 "_pre_fusion_custom_pass": pre_fusion,
-                "triton.cudagraphs": False,
                 "inplace_buffers": True,
                 "benchmark_kernel": False,
                 "combo_kernels": False,

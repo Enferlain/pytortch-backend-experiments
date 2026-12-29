@@ -1151,7 +1151,21 @@ SURFACES = {
     ),
     "deterministic scatter backward": ("effects", "missing", "fm5"),
     "2-D tiling": ("scheduling", "missing", "every kernel is one flattened range"),
-    "CUDA graph capture (reduce-overhead)": ("runtime", "missing", "4z8.10"),
+    "CUDA graph capture (reduce-overhead)": (
+        "runtime",
+        "implemented",
+        (
+            "torch.compile mode='reduce-overhead', options={'triton.cudagraphs': True, ...}, "
+            "and config.patch({'triton.cudagraphs': True}) via Inductor cudagraph_trees "
+            "with compile_backend.reset() and configure_backend(...) (4z8.10); native "
+            "LoadedKernel capture-pool metadata via per-context parameter-only "
+            "stage5_write_words (zero host memory/events, eviction & GC safe), audited "
+            "bridged CubeK capture (including HypercubeLastArrival workspace reset), "
+            "capture-safe policy-preserving TunedKernel cold-selection bypass, upfront "
+            "refusal of cold compile_backend or manual-capture eager fallback, static-input "
+            "in-place mutations, and generator-boundary Philox RNG replay (GIL=off, triton-free)"
+        ),
+    ),
     "graceful fallback for unsupported kernels": (
         "runtime",
         "implemented",
