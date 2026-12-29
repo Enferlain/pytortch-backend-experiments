@@ -254,20 +254,85 @@ def welford_weight_output(semantic):
     return bool(comps) and all(c == 2 for c in comps)
 
 
+def _is_persistent_online_softmax_sum(op, ops):
+    """True when ``op`` is the normalization ``sum(exp(x - fmax(x)))`` emitted
+    by ``prepare_softmax_twopass_fallback`` for a persistent 1-operand
+    ``online_softmax_reduce``.
+
+    Narrowly requires the exact ``fmax -> sub -> exp -> sum`` chain over the
+    same input SSA value and matching float32/float64 accumulator dtype so
+    unrelated sums (such as ordinary sums, ``sum(exp(x))``, or ``max``-based
+    sums) are never reclassified.
+    """
+    if (
+        op.get("op") != "reduction"
+        or op.get("reduction_type") != "sum"
+        or op.get("accumulator_dtype") not in ("float32", "float64")
+    ):
+        return False
+    args = op.get("args") or ()
+    if len(args) != 1 or not isinstance(args[0], str):
+        return False
+    exp_op = ops.get(args[0])
+    if exp_op is None or exp_op.get("op") != "exp":
+        return False
+    exp_args = exp_op.get("args") or ()
+    if len(exp_args) != 1 or not isinstance(exp_args[0], str):
+        return False
+    sub_op = ops.get(exp_args[0])
+    if sub_op is None or sub_op.get("op") != "sub":
+        return False
+    sub_args = sub_op.get("args") or ()
+    if (
+        len(sub_args) != 2
+        or not isinstance(sub_args[0], str)
+        or not isinstance(sub_args[1], str)
+    ):
+        return False
+    vmax_op = ops.get(sub_args[1])
+    if (
+        vmax_op is None
+        or vmax_op.get("op") != "reduction"
+        or vmax_op.get("reduction_type") != "fmax"
+        or vmax_op.get("accumulator_dtype") != op.get("accumulator_dtype")
+    ):
+        return False
+    vmax_args = vmax_op.get("args") or ()
+    return len(vmax_args) == 1 and vmax_args[0] == sub_args[0]
+
+
 def online_softmax_reduction(semantic):
-    """A reduction kernel containing an ``online_softmax_reduce`` op."""
-    return semantic.get("schema") == 3 and any(
-        op.get("op") == "reduction"
-        and op.get("reduction_type") in ONLINE_SOFTMAX_REDUCTION_TYPES
-        for op in semantic.get("ops", ())
+    """A reduction kernel (or output projection) whose approximate reductions
+    are exclusively ``online_softmax_reduce`` or its persistent two-pass
+    ``fmax + sum(exp(x - fmax))`` realization (plus optional exact reductions)."""
+    if semantic.get("schema") != 3:
+        return False
+    all_ops = list(_iter_ops(semantic.get("ops", ())))
+    ops = {op.get("id"): op for op in all_ops if "id" in op}
+    reds = [op for op in all_ops if op.get("op") == "reduction"]
+    if not reds:
+        return False
+    has_online_softmax = any(
+        op.get("reduction_type") in ONLINE_SOFTMAX_REDUCTION_TYPES
+        or _is_persistent_online_softmax_sum(op, ops)
+        for op in reds
+    )
+    if not has_online_softmax:
+        return False
+    return all(
+        op.get("reduction_type") in ONLINE_SOFTMAX_REDUCTION_TYPES
+        or _is_persistent_online_softmax_sum(op, ops)
+        or combiner_is_exact(op)
+        for op in reds
     )
 
 
 def _direct_online_softmax_components(semantic):
     """Return the component index (`0` = max, `1` = sum) written directly by each
-    store of an ``online_softmax_reduce`` op (allowing only ``cast`` pass-throughs),
-    or ``None`` if there are no stores, any store writes a computed consumer, or
-    any upstream reduction is non-exact."""
+    store of an ``online_softmax_reduce`` op or persistent two-pass
+    ``sum(exp(x - fmax(x)))`` normalization sum (allowing only ``cast``
+    pass-throughs), or ``None`` if there are no stores, any store writes a
+    computed consumer, or any upstream reduction is unrelated non-exact."""
     if semantic.get("schema") != 3:
         return None
     all_ops = list(_iter_ops(semantic.get("ops", ())))
@@ -275,6 +340,7 @@ def _direct_online_softmax_components(semantic):
     reds = [op for op in all_ops if op.get("op") == "reduction"]
     if not reds or not all(
         op.get("reduction_type") in ONLINE_SOFTMAX_REDUCTION_TYPES
+        or _is_persistent_online_softmax_sum(op, ops)
         or combiner_is_exact(op)
         for op in reds
     ):
@@ -307,6 +373,8 @@ def _direct_online_softmax_components(semantic):
             and node.get("reduction_type") in ONLINE_SOFTMAX_REDUCTION_TYPES
         ):
             found.append(0)
+        elif _is_persistent_online_softmax_sum(node, ops):
+            found.append(1)
         else:
             return None
     return found
@@ -319,7 +387,8 @@ def direct_online_softmax_max_output(semantic):
 
 
 def direct_online_softmax_sum_output(semantic):
-    """Direct ``online_softmax_reduce`` component 1 (non-negative normalization ``sum``)."""
+    """Direct ``online_softmax_reduce`` component 1 or persistent two-pass
+    ``sum(exp(x - fmax(x)))`` (non-negative normalization ``sum``)."""
     comps = _direct_online_softmax_components(semantic)
     return bool(comps) and all(c == 1 for c in comps)
 

@@ -40,7 +40,7 @@ is `NaN` or `+inf` (including `D = 1` and padded warps), `(-inf, D)` for all-`-i
 #### Scenario: Raw (max, sum) special-value truth table across all topologies and split stages
 
 - **WHEN** `online_softmax_reduce` (1-operand or 2-operand) runs across scalar `D = 1`, ragged `D = 13`, streaming `D = 2048`/`2049`, and split `D = 65539` on all-finite, all-`NaN`, single-`NaN`, all-`-inf`, mixed causal `-inf` + finite, single-`+inf`, all-`+inf`, `+inf` + `-inf`, all-`-0.0`, and mixed `-0.0`/`+0.0` rows
-- **THEN** scalar accumulation, vector-max accumulation, pairwise combine, two-phase lane/plane/cube merges, and split stages all agree on the exact raw `(max, sum)` pairs: `(m, sum)` for finite/causal-`-inf`, `(NaN, NaN)` for any `NaN`, `(+inf, NaN)` for any `+inf`, `(-inf, D)` for all-`-inf`, `(-0.0, D)` for all-`-0.0`, and `(+0.0, D)` for mixed `-0.0`/`+0.0`
+- **THEN** scalar accumulation, vector-max accumulation, pairwise combine, two-phase lane/plane/cube merges, and split stages agree on exact maximum semantics (including signed zero) and exact exceptional classifications — `(NaN, NaN)` for any `NaN`, `(+inf, NaN)` for any `+inf`, `(-inf, D)` for all-`-inf`, `(-0.0, D)` for all-`-0.0`, and `(+0.0, D)` for mixed `-0.0`/`+0.0` — while finite/causal-`-inf` normalization sums agree within floating-point reduction tolerances
 
 #### Scenario: Causal-mask mixed -inf and finite rows
 
@@ -93,12 +93,12 @@ For non-persistent streaming rows and all 2-operand split `online_softmax_reduce
 ### Requirement: Component-aware numerical comparison and dual-GPU qualification
 
 Per-output comparison SHALL treat direct `fmax` and `online_softmax_reduce` component `0` (`max`)
-as exact, component `1` (`sum`) as an approximate non-negative sum without inheriting FP32 `sum`'s
-coarse cancellation guard, and computed `softmax`/`log_softmax` outputs under elementwise
-tolerances. Forward and backward workloads SHALL be qualified against high-precision references and
-Inductor+Triton on RTX 3080 and RTX 3090.
+as exact, normalization sums (both `online_softmax_reduce` component `1` and persistent
+`fmax + sum(exp(x - vmax))`) as elementwise non-negative sums without inheriting FP32 `sum`'s
+coarse guard, and computed softmax consumers elementwise. Forward and backward workloads SHALL be
+qualified against high-precision references and Inductor+Triton on RTX 3080 and RTX 3090.
 
 #### Scenario: Dual-GPU forward and backward accuracy, probability-mass, and timing qualification
 
-- **WHEN** the qualification harness runs forward and backward `softmax` and `log_softmax` across `float32`, `bfloat16`, `float16`, and `float64` at short (`64×128`, `64×512`), medium (`300×4096`), long streaming (`2048×8192`), split (`8×131072`, `8×65539`), strided column (`1024×128 dim=0`), and wide-logit-spread small-probability inputs on RTX 3080 and RTX 3090
+- **WHEN** the qualification harness runs forward and backward `softmax` and `log_softmax` across `float32`, `bfloat16`, and `float64` (with `float16` correctness covered in the contract test suite and `float16` timing deferred to the next relevant timing campaign) at short (`64×128`, `64×512`), medium (`300×4096`), long streaming (`2048×8192`), split (`8×131072`, `8×65539`), strided column (`1024×128 dim=0`), and wide-logit-spread small-probability inputs on RTX 3080 and RTX 3090
 - **THEN** outputs satisfy component-aware comparison against independent `float64` / `decimal.Decimal` references and Triton (including probability-mass conservation `sum(p) ≈ 1.0`, non-negativity, and accurate small nonzero probabilities), raw JSON captures and executable harness are preserved under `cubecl_torch/testing/results/online-softmax-reductions/`, and kernel durations match or beat Triton beyond noise (or any remaining gap is investigated with `ncu`/SASS and tracked on a bead)

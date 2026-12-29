@@ -421,9 +421,10 @@ def compare(actual, expected, semantic, plan=None):
             }
         )
     elif direct_online_softmax_sum_output(semantic):
-        # Direct non-negative normalization sum from online_softmax_reduce:
-        # compare elementwise (zero additive cancellation; never inherits FP32
-        # sum's coarse 2.0 + 0.01*magnitude cancellation guard).
+        # Direct non-negative normalization sum from online_softmax_reduce or
+        # its persistent fmax + sum(exp(x - vmax)) realization: compare
+        # elementwise (zero additive cancellation; never inherits FP32 sum's
+        # coarse global-magnitude cancellation guard).
         largest, guard = _check_elementwise_reduction(
             actual,
             expected,
@@ -447,7 +448,8 @@ def compare(actual, expected, semantic, plan=None):
         and not welford_reduction(semantic)
         and not prod_reduction(semantic)
     ):
-        # Computed consumers of online_softmax_reduce (softmax, log_softmax,
+        # Computed consumers of online_softmax_reduce or its persistent
+        # fmax + sum(exp(x - vmax)) realization (softmax, log_softmax,
         # backward gradients): elementwise tolerance without coarse sum guard.
         largest, guard = _check_elementwise_reduction(
             actual,

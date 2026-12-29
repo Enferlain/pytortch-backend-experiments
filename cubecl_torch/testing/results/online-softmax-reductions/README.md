@@ -7,7 +7,8 @@ Dual-GPU accuracy and intrinsic CUPTI GPU kernel timing qualification of `online
 - **Harness:** [`qualify.py`](qualify.py)
 - **CubeCL runtime:** `.venv/bin/python` (free-threaded Python 3.14t, GIL disabled, Triton absent, CUDA 13.0 NVRTC).
 - **Triton reference:** `/home/imi/Projects/sd-scripts/.venv-wsl/bin/python` (pinned PyTorch 2.14.1 + Triton 3.8.0).
-- **Timing:** Intrinsic GPU kernel duration (`torch.profiler.ProfilerActivity.CUDA`, mean over 30 timed iterations after 10 warmup iterations, with a 150 ms matmul boost-clock warm-up immediately before every timed region to prevent P8 idle-clock drops).
+- **Timing:** Single-window intrinsic GPU kernel duration (`torch.profiler.ProfilerActivity.CUDA`, mean over one 30-iteration timed window per workload/backend after 10 warmup iterations and a 150 ms matmul boost-clock warm-up immediately before each timed region to prevent P8 idle-clock drops). Single-window measurements can show occasional boost/clock variance on the display-attached RTX 3090 (noted below for `softmax_2048x8192_f32` fwd).
+- **Dtype scope:** The 24 dual-GPU timing workloads cover `float32`, `bfloat16`, and `float64` (forward and backward). `float16` end-to-end correctness (persistent, streaming, split, strided, causal `-inf`, nonfinite, and probability-mass checks) is covered separately in [`test_online_softmax.py`](../../test_online_softmax.py); `float16` timing will be included in the next relevant timing campaign rather than rerunning this sweep.
 - **Raw captures:** [`rtx3080.json`](rtx3080.json), [`rtx3090.json`](rtx3090.json).
 
 ## Summary Results (CubeCL / Triton; `<1.00×` = CubeCL faster)

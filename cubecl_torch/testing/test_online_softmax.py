@@ -597,6 +597,235 @@ def test_empty_malformed_and_component_aware_compare(tmp_path):
         == compare.ONLINE_SOFTMAX_CONSUMER_GUARD_VERSION
     )
 
+    # 1b. Persistent two-pass realization (fmax + sum(exp(x - vmax))) preserves
+    # the same component-aware numerical contract without broadly reclassifying
+    # unrelated sums.
+    twopass_desc = {
+        "schema": 3,
+        "index_dtype": "int64",
+        "numel": {"op": "constant", "value": 2},
+        "outer": {"op": "constant", "value": 2},
+        "reduction_extent": {"op": "constant", "value": 512},
+        "scalars": [],
+        "buffers": [
+            {
+                "access": "read",
+                "dtype": "float32",
+                "size": [
+                    {"op": "constant", "value": 2},
+                    {"op": "constant", "value": 512},
+                ],
+                "stride": [
+                    {"op": "constant", "value": 512},
+                    {"op": "constant", "value": 1},
+                ],
+                "offset": {"op": "constant", "value": 0},
+            },
+            {
+                "access": "write",
+                "dtype": "float32",
+                "size": [{"op": "constant", "value": 2}],
+                "stride": [{"op": "constant", "value": 1}],
+                "offset": {"op": "constant", "value": 0},
+            },
+            {
+                "access": "write",
+                "dtype": "float32",
+                "size": [{"op": "constant", "value": 2}],
+                "stride": [{"op": "constant", "value": 1}],
+                "offset": {"op": "constant", "value": 0},
+            },
+        ],
+        "ops": [
+            {
+                "id": "x",
+                "op": "load",
+                "args": [],
+                "buffer": 0,
+                "dtype": "float32",
+                "semantic_dtype": "float32",
+                "index": {
+                    "op": "add",
+                    "args": [
+                        {
+                            "op": "mul",
+                            "args": [
+                                {"op": "linear"},
+                                {"op": "constant", "value": 512},
+                            ],
+                        },
+                        {"op": "reduction"},
+                    ],
+                },
+            },
+            {
+                "id": "vmax",
+                "op": "reduction",
+                "reduction_type": "fmax",
+                "args": ["x"],
+                "dtype": "float32",
+                "semantic_dtype": "float32",
+                "source_dtype": "float32",
+                "accumulator_dtype": "float32",
+            },
+            {
+                "id": "sub",
+                "op": "sub",
+                "args": ["x", "vmax"],
+                "dtype": "float32",
+                "semantic_dtype": "float32",
+            },
+            {
+                "id": "ex",
+                "op": "exp",
+                "args": ["sub"],
+                "dtype": "float32",
+                "semantic_dtype": "float32",
+            },
+            {
+                "id": "vsum",
+                "op": "reduction",
+                "reduction_type": "sum",
+                "args": ["ex"],
+                "dtype": "float32",
+                "semantic_dtype": "float32",
+                "source_dtype": "float32",
+                "accumulator_dtype": "float32",
+            },
+            {
+                "op": "store",
+                "args": ["vmax"],
+                "buffer": 1,
+                "dtype": "float32",
+                "semantic_dtype": "float32",
+                "index": {"op": "linear"},
+                "iteration_scope": "outer",
+            },
+            {
+                "op": "store",
+                "args": ["vsum"],
+                "buffer": 2,
+                "dtype": "float32",
+                "semantic_dtype": "float32",
+                "index": {"op": "linear"},
+                "iteration_scope": "outer",
+            },
+        ],
+    }
+    tp_max_sem = compare.output_semantic(twopass_desc, 1)
+    tp_sum_sem = compare.output_semantic(twopass_desc, 2)
+    assert reduction_predicates.direct_exact_reduction_output(tp_max_sem)
+    assert not reduction_predicates.direct_online_softmax_sum_output(tp_max_sem)
+    assert reduction_predicates.direct_online_softmax_sum_output(tp_sum_sem)
+    assert reduction_predicates.online_softmax_reduction(tp_sum_sem)
+
+    # Focused F01 regression check: [512, 1] vs [512, 1.005] would pass FP32
+    # global-magnitude sum_guard (0.005 <= 2e-5 + 2e-5*512 = 0.01026), so the
+    # persistent normalization sum MUST reject it under the elementwise guard.
+    ref_tp_s = torch.tensor([512.0, 1.0], dtype=torch.float32)
+    bad_tp_s = torch.tensor([512.0, 1.005], dtype=torch.float32)
+    with pytest.raises(AssertionError, match="online-softmax sum") as exc_tp_s:
+        compare.compare(bad_tp_s, ref_tp_s, tp_sum_sem)
+    assert (
+        compare.exclusion(bad_tp_s, ref_tp_s, tp_sum_sem, exc_tp_s.value)[
+            "guard_version"
+        ]
+        == compare.ONLINE_SOFTMAX_SUM_GUARD_VERSION
+    )
+
+    # Persistent two-pass consumer (e.g. softmax output exp(x - vmax) / vsum)
+    # also stays on ONLINE_SOFTMAX_CONSUMER_GUARD_VERSION.
+    tp_cons_sem = copy.deepcopy(twopass_desc)
+    tp_cons_sem["buffers"] = [twopass_desc["buffers"][0], twopass_desc["buffers"][1]]
+    tp_cons_sem["ops"] = [
+        *twopass_desc["ops"][:5],
+        {
+            "id": "prob",
+            "op": "truediv",
+            "args": ["ex", "vsum"],
+            "dtype": "float32",
+            "semantic_dtype": "float32",
+        },
+        {
+            "op": "store",
+            "args": ["prob"],
+            "buffer": 1,
+            "dtype": "float32",
+            "semantic_dtype": "float32",
+            "index": {"op": "linear"},
+            "iteration_scope": "outer",
+        },
+    ]
+    assert not reduction_predicates.direct_online_softmax_sum_output(tp_cons_sem)
+    assert reduction_predicates.online_softmax_reduction(tp_cons_sem)
+    with pytest.raises(AssertionError, match="online-softmax consumer") as exc_tp_p:
+        compare.compare(bad_p, ref_p, tp_cons_sem)
+    assert (
+        compare.exclusion(bad_p, ref_p, tp_cons_sem, exc_tp_p.value)["guard_version"]
+        == compare.ONLINE_SOFTMAX_CONSUMER_GUARD_VERSION
+    )
+
+    # Negative controls: unrelated sums (ordinary sum, sum(exp(x)), and
+    # non-fmax max -> sub -> exp -> sum) must NOT be reclassified.
+    plain_sum_sem = copy.deepcopy(tp_sum_sem)
+    plain_sum_sem["ops"] = [
+        twopass_desc["ops"][0],
+        {
+            "id": "s",
+            "op": "reduction",
+            "reduction_type": "sum",
+            "args": ["x"],
+            "dtype": "float32",
+            "semantic_dtype": "float32",
+            "source_dtype": "float32",
+            "accumulator_dtype": "float32",
+        },
+        {
+            "op": "store",
+            "args": ["s"],
+            "buffer": 2,
+            "dtype": "float32",
+            "semantic_dtype": "float32",
+            "index": {"op": "linear"},
+            "iteration_scope": "outer",
+        },
+    ]
+    assert not reduction_predicates.direct_online_softmax_sum_output(plain_sum_sem)
+    assert not reduction_predicates.online_softmax_reduction(plain_sum_sem)
+    compare.compare(bad_tp_s, ref_tp_s, plain_sum_sem)
+
+    max_sum_sem = copy.deepcopy(tp_sum_sem)
+    max_sum_sem["ops"][1]["reduction_type"] = "max"
+    assert not reduction_predicates.direct_online_softmax_sum_output(max_sum_sem)
+    assert not reduction_predicates.online_softmax_reduction(max_sum_sem)
+    compare.compare(bad_tp_s, ref_tp_s, max_sum_sem)
+
+    exp_sum_sem = copy.deepcopy(tp_sum_sem)
+    exp_sum_sem["ops"] = [
+        twopass_desc["ops"][0],
+        {
+            "id": "ex",
+            "op": "exp",
+            "args": ["x"],
+            "dtype": "float32",
+            "semantic_dtype": "float32",
+        },
+        {
+            "id": "vsum",
+            "op": "reduction",
+            "reduction_type": "sum",
+            "args": ["ex"],
+            "dtype": "float32",
+            "semantic_dtype": "float32",
+            "source_dtype": "float32",
+            "accumulator_dtype": "float32",
+        },
+        twopass_desc["ops"][6],
+    ]
+    assert not reduction_predicates.direct_online_softmax_sum_output(exp_sum_sem)
+    assert not reduction_predicates.online_softmax_reduction(exp_sum_sem)
+    compare.compare(bad_tp_s, ref_tp_s, exp_sum_sem)
+
     # 2. Malformed descriptors & ops.fmaximum non-float dtypes refused across admission & bridge_legality.
     assert admission.OP_RULES["fmaximum"][0] == admission.FLOATS
     for bad_dt in (torch.int32, torch.int64, torch.bool, torch.float8_e4m3fn):
