@@ -20,39 +20,41 @@ kernels across 1-D and N-D `boundaries`, optional `sorter`, `right=False` and `r
 - **WHEN** `torch.bucketize` (1-D boundaries, `right=False`/`True`, `out_int32=False`/`True`) and `torch.searchsorted` (1-D and N-D `sorted_sequence`, optional `sorter`, scalar and tensor queries) compile on CubeCL
 - **THEN** outputs match eager PyTorch and Inductor+Triton bit-for-bit across float, integer, mixed-dtype, empty-boundary, out-of-range, and dynamic-shape inputs
 
-#### Scenario: NaN, signed-zero, and bounds-safe binary search
+#### Scenario: NaN, signed-zero, logical sorter bounds, and INT32 output range safety
 
-- **WHEN** `ops.bucketize` receives floating-point `NaN`, `-0.0`, `+0.0`, `±inf`, or non-contiguous strided `boundaries`/`sorter` buffers (including `out_int32=True` on large strides)
-- **THEN** `NaN` queries map to the end (`boundaries_size`), `-0.0` and `+0.0` map identically, address arithmetic runs in signed 64-bit without `int32` overflow, and all boundary/sorter loads remain bounds-checked
+- **WHEN** `ops.bucketize` receives floating-point `NaN`, `-0.0`, `+0.0`, `±inf`, non-contiguous strided `boundaries`/`sorter` buffers (including malformed out-of-range sorter values or `out_int32=True` on large strides), or `boundaries_size > 2^31 - 1` with `indexing_dtype == int32`
+- **THEN** `NaN` queries map to the end (`boundaries_size`), `-0.0` and `+0.0` map identically, address arithmetic runs in signed 64-bit without `int32` overflow, logical `sorter` indices (`0 <= mid_idx < boundaries_size`) and storage bounds are checked before dereferencing `boundaries`, and unrepresentable `int32` output sizes are refused cleanly
 
 ### Requirement: Single-cube cooperative scan and tuple scan execution
 
 The backend SHALL advertise `BackendFeature.SCAN` and `BackendFeature.TUPLE_REDUCTION` and execute
-single-cube cooperative inclusive scans (`ops.scan`) for arbitrary associative `combine_fn`
-subgraphs over `K >= 1` tuple elements, arbitrary row lengths (persistent single-tile and looped
-multi-tile carry), and fused pointwise prologues/epilogues.
+single-cube cooperative inclusive scans (`ops.scan`) for pure side-effect-free associative
+`combine_fn` subgraphs over `K in 1..=4` heterogeneous-dtype tuple elements (refusing `K > 4`
+cleanly), preserving UB-free integer modular wrapping, arbitrary row lengths (persistent and
+looped multi-tile carry), and fused pointwise prologues/epilogues.
 
 #### Scenario: Core scalar and tuple scan operations
 
 - **WHEN** `cumsum`, `cumprod`, `logcumsumexp`, `cummax`, `cummin`, and multi-tensor `associative_scan` compile on CubeCL across short, medium, long, and dynamic shapes (including `float16`/`bfloat16` upcast to `float32`, `float32`, `float64`, signed/unsigned integers, and `bool`)
 - **THEN** outputs match eager PyTorch and Inductor+Triton within each combiner's numerical band, `logcumsumexp` guards `(±inf) - (±inf)` without spurious `NaN`, and `cummax`/`cummin` break ties to the rightmost index with `NaN` beating non-`NaN`
 
-#### Scenario: Non-commutative combine order and zero-side-effect looped carry
+#### Scenario: Non-commutative combine order, preceding-thread prefix, and inter-tile reuse
 
-- **WHEN** a non-commutative associative scan or multi-tile looped scan (`num_splits == 1`, extent exceeding one tile) runs across multiple warps and tiles
-- **THEN** every element combines strictly in left-to-right order and tile `0` never mixes uninitialized carry state into outputs
+- **WHEN** a non-commutative associative scan or multi-tile looped scan (`num_splits == 1`, extent exceeding one tile across multiple elements per thread and multiple planes) runs across multiple warps and tiles
+- **THEN** every element composes previous-tile carry, preceding-plane prefix, preceding-thread exclusive prefix, and local scanned value strictly left-to-right, barriers guard shared-memory reuse between tiles, and tile `0` never mixes uninitialized carry state into outputs
 
 ### Requirement: Multi-block split scan and fused masked_scatter
 
 The backend SHALL execute Inductor's single-output 2-D `SplitScan` (`K == 1`, `(x, r)`) using a
-decoupled-lookback multi-block scan over a PyTorch-allocated workspace, fusing prologues and
-epilogues (including `masked_scatter`'s prefix-sum index and gather-select) into one kernel without
-materializing an intermediate prefix-sum tensor.
+forward-progress-safe multi-block scan (dynamic logical tile ID assignment with verified
+device-scoped release/acquire workspace ordering on CUDA `sm_70+`, or a safe multi-pass fallback
+on targets lacking those guarantees), fusing prologues and lazy epilogues (including
+`masked_scatter`) into one kernel without materializing an intermediate prefix-sum tensor.
 
 #### Scenario: Long 1-D scans and fused masked_scatter
 
-- **WHEN** long 1-D `cumsum`, `cumprod`, `logcumsumexp`, and `masked_scatter` (`numel` up to `>= 1M`, static and dynamic, with partial, all-True, and all-False masks) compile on CubeCL
-- **THEN** `SplitScan` executes in a single fused kernel with device-scoped release/acquire synchronization, matches eager PyTorch and Triton outputs, eliminates the intermediate `int64` cumsum allocation in `masked_scatter`, and meets Triton's latency and peak-memory floor on both GPUs
+- **WHEN** long 1-D `cumsum`, `cumprod`, `logcumsumexp`, and `masked_scatter` (`numel` up to `>= 1M`, static and dynamic, with partial, all-True, all-False empty-source, and insufficient-source trapping masks) compile on CubeCL
+- **THEN** `SplitScan` executes in a single fused kernel with forward-progress-safe dynamic tile assignment and verified release/acquire workspace ordering, preserves lazy `_unsafe_masked_index` loads and write safety, matches eager PyTorch and Triton outputs, eliminates the intermediate `int64` cumsum allocation in `masked_scatter`, and meets Triton's latency and peak-memory floor on both GPUs
 
 #### Scenario: CUDA graph capture and repeated replay of SplitScan
 
@@ -83,7 +85,7 @@ All seven `scan`-family items (`bucketize`, `BUCKETIZE`, `scan`, `SCAN`, `TUPLE_
 disabled and Triton unimported, with reproducible artifacts preserved and `coverage_inventory`
 updated.
 
-#### Scenario: Dual-GPU accuracy, latency, and memory qualification
+#### Scenario: Dual-GPU accuracy, latency, backward, and memory qualification
 
-- **WHEN** the qualification harness runs representative `bucketize`, `searchsorted`, `cumsum`, `cumprod`, `logcumsumexp`, `cummax`, `cummin`, fused `masked_scatter`, `sort`, and `topk` workloads on RTX 3080 and RTX 3090 under GIL-free CPython 3.14t
-- **THEN** numerical accuracy matches the pinned Inductor+Triton floor, steady-state latency and `masked_scatter` peak memory meet Triton parity without unexplained regressions, and raw JSON + summary live under `cubecl_torch/testing/results/scan-sort-bucketize/`
+- **WHEN** the qualification harness runs representative forward and backward `bucketize`, `searchsorted`, `cumsum`, `cumprod`, `logcumsumexp`, `cummax`, `cummin`, fused `masked_scatter`, `sort`, and `topk` workloads on RTX 3080 and RTX 3090 under GIL-free CPython 3.14t
+- **THEN** numerical accuracy (including gradients for differentiable scan/sort ops) matches the pinned Inductor+Triton floor, steady-state latency and `masked_scatter` peak memory meet Triton parity without unexplained regressions, and raw JSON + summary live under `cubecl_torch/testing/results/scan-sort-bucketize/`

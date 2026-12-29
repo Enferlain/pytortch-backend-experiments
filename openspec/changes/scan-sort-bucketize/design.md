@@ -49,7 +49,11 @@ established four architectural facts:
   handles reverse via flip-scan-flip in Python before `ops.scan`).
 - Multi-block global radix sort (Inductor's `ops.sort` is strictly single-block persistent, falling
   back to ATen CUB radix sort for larger non-persistent sorts).
-- `partial_accumulate` and `device_assert_async` (separate `core` stragglers).
+- **Platform & synchronization requirements:** `cubek-scan`'s decoupled-lookback `SplitScan`
+  relies on dynamic logical tile ID assignment (for guaranteed forward progress) and explicit
+  device-scoped release/acquire ordering for 64-bit split status words. Targets lacking guaranteed
+  resident CTA forward progress or device-scoped release/acquire atomics are explicitly gated off
+  from decoupled lookback and routed to a safe multi-pass scan realization (or refused cleanly).
 
 ## Decisions
 
@@ -85,9 +89,14 @@ established four architectural facts:
   - Compute `mid`, `low`, `high`, and `mid * stride + boundary_indices` in **signed `int64`**
     internally (preventing `int32` overflow when `out_int32=True` on large strided views), casting
     final `low` to `indexing_dtype` (`int32` or `int64`).
-  - Guard every load with `0 <= mid < boundaries_size` and `0 <= addr < underlying_numel` (and for
-    `sorter`: guard both the `sorter` read and the subsequent `boundaries` read at
-    `boundary_indices + boundaries_stride * mid_idx`).
+  - Guard every load with `0 <= mid < boundaries_size` and `0 <= addr < underlying_numel`. For
+    `sorter`: first guard the `sorter` read (`0 <= mid < boundaries_size` and
+    `0 <= sorter_addr < sorter_storage_numel`), then check the logical sorter index bounds
+    `0 <= mid_idx < boundaries_size` AND `0 <= bound_addr < boundaries_storage_numel` before
+    loading `boundaries` (preventing OOB reads on malformed `sorter` inputs).
+  - Enforce `INT32` output range safety when `indexing_dtype == torch.int32`: refuse (or guard at
+    launch) `boundaries_size > 2^31 - 1`, since the returned bucket index lies in `[0, boundaries_size]`
+    and must be representable in signed `int32`.
   - Promote `(values, bucket_upper_bound)` using PyTorch's `promote_types` rule before comparing
     (`right=True`: `>=`; `right=False`: `>`). If `values` is floating-point, set
     `is_above = is_above | (values != values)` so `NaN` queries always map to `boundaries_size`,
@@ -96,83 +105,138 @@ established four architectural facts:
   and deterministic `scalar_pointwise` selection (`workgroup=(256, 1, 1)` or zero-tuning
   indirect-pointwise fast path), matching Triton's `AutotuneHint.ONE_ELEMENT_PER_THREAD`.
 
-### Decision 3: `cubek-scan` algorithm, combine DAG replay, and decoupled-lookback `SplitScan`
+### Decision 3: `cubek-scan` algorithm, exact prefix composition (F03), dynamic tile forward progress (F01), and memory model (F02)
 - **Choice — Single-cube cooperative scan (`ScanMode::SingleCube`):**
-  - Supports arbitrary tuple arity `K >= 1` (`K <= 4` initially, covering `cumsum`, `cumprod`,
-    `logcumsumexp`, `cummax`/`cummin` `K=2`, and multi-tensor `associative_scan`), any supported
-    dtype (`f16`/`bf16` upcast to `f32` when `codegen_upcast_to_fp32`, `f64`, signed/unsigned ints,
-    `bool`), and arbitrary recorded pointwise `combine_fn` SSA DAG `(lhs_0..lhs_{K-1}, rhs_0..rhs_{K-1}) -> (out_0..out_{K-1})`.
-  - Three-stage cooperative scan per tile (`TILE = cube_dim_x * elements_per_unit`, e.g. `256 * 4 = 1024`):
+  - Supports tuple arity `K in 1..=4` with **heterogeneous component dtypes** `(T_0, ..., T_{K-1})`
+    (covering `cumsum`, `cumprod`, `logcumsumexp`, heterogeneous `(val, int64)` `cummax`/`cummin`,
+    and up to 4-tensor `associative_scan`; `K > 4` is refused cleanly with `UnsupportedCubeCL`).
+  - `combine_fn` must be a **pure, side-effect-free pointwise SSA DAG** over `(lhs_0..lhs_{K-1}, rhs_0..rhs_{K-1}) -> (out_0..out_{K-1})`
+    (refusing RNG, atomics, stores, or indirect loads inside `combine_fn`). Integer combine ops
+    (`add`, `mul`, `sub`, etc.) preserve existing UB-free `2^width` modular wrapping semantics.
+  - Define left-to-right optional-validity combine helper `combine_opt((va, a), (vb, b))`: returns
+    `(true, combine(a, b))` if `va && vb`, `(true, a)` if `va && !vb`, `(true, b)` if `!va && vb`,
+    and `(false, undef)` if `!va && !vb`.
+  - Exact four-stage cooperative scan per tile (`TILE = cube_dim_x * E`, hardware plane width `W`,
+    `num_planes = cube_dim_x / W`):
     1. **Prologue & thread-local sequential scan:** Each thread loads its `E` contiguous elements
        (`r = tile_base + tid * E + e`, guarded by `r < r_numel`), evaluates any fused prologue ops,
-       and scans sequentially `acc = combine(acc, elem[e])` in registers (tracking `has_valid` so
-       out-of-bounds lanes never poison the combine!).
-    2. **Intra-plane Hillis-Steele inclusive scan:** For `delta in [1, 2, 4, 8, 16]`, shuffle up
-       `(peer_valid, peer_vals)` via `plane::ShuffleUpOp`; when `lane >= delta && peer_valid`,
-       combine strictly left-to-right `val = combine(peer_val, val)` (preserving non-commutative
-       combine order!).
-    3. **Cross-plane shared-memory prefix + tile carry:** Last lane of each plane writes
-       `(plane_valid, plane_total)` to shared memory -> `sync_cube()` -> warp 0 scans the
-       `num_planes` (`<= 32`) plane totals in-register via `ShuffleUpOp` and writes exclusive plane
-       prefixes back -> `sync_cube()` -> each lane adds `(carry_prefix, plane_exclusive_prefix)`
-       to its `E` local scanned elements, runs any fused epilogue ops (including `store`,
-       `indirect_load`, `where`), and writes outputs!
+       and scans sequentially `local[e] = combine_opt(local[e - 1], elem[e])` in registers
+       (tracking validity so out-of-bounds lanes never poison the combine). Thread total is
+       `thread_total = local[E - 1]`.
+    2. **Intra-plane Hillis-Steele inclusive scan & preceding-thread exclusive prefix (F03):**
+       Starting from `plane_incl = thread_total`, for `delta = 1, 2, ..., W / 2`, shuffle up
+       `peer = plane_shuffle_up(plane_incl, delta)` and update when `lane >= delta`:
+       `plane_incl = combine_opt(peer, plane_incl)` (strictly left-to-right order). Then compute
+       the **exclusive prefix of preceding threads within the same plane**:
+       `thread_excl = plane_shuffle_up(plane_incl, 1)` with `thread_excl.valid = (lane > 0) && thread_excl.valid`.
+    3. **Cross-plane shared-memory prefix & explicit inter-tile reuse barriers (F03):**
+       - Last lane of each plane (`lane == W - 1`) writes `plane_incl` to `plane_totals_smem[plane_id]`.
+       - **Barrier 1 (`sync_cube()`):** ensures all `plane_totals_smem` writes are visible to plane 0.
+       - Plane 0 (`plane_id == 0`, `lane < num_planes`) loads `plane_totals_smem[lane]`, runs an
+         intra-plane Hillis-Steele inclusive scan across `0..num_planes-1`, writes the exclusive
+         plane prefix (`plane_excl_smem[lane]`, invalid for `lane == 0`) AND (from lane
+         `num_planes - 1`) writes `tile_total_smem` for the next tile's carry.
+       - **Barrier 2 (`sync_cube()`):** ensures `plane_excl_smem` and `tile_total_smem` are visible
+         to all threads.
+       - Every thread reads `plane_excl = plane_excl_smem[plane_id]` and (when looping to another
+         tile) reads `tile_total = tile_total_smem`.
+       - **Barrier 3 (`sync_cube()`, before any next-tile loop iteration):** ensures all threads
+         have finished reading `plane_excl_smem` / `tile_total_smem` before the next tile overwrites
+         shared memory.
+    4. **Ordered final composition & fused epilogue (F03):**
+       For every valid local element `e in 0..E-1`:
+       - `row_prefix = combine_opt(prev_tile_carry, plane_excl)`
+       - `full_thread_prefix = combine_opt(row_prefix, thread_excl)`
+       - `out[e] = combine_opt(full_thread_prefix, local[e])`
+       Then evaluate any fused epilogue ops (preserving lazy `masked` / `_unsafe_masked_index`
+       predication and existing write/aliasing/confinement safety) and store outputs.
   - **Looped multi-tile carry (`r_numel > TILE` and `num_splits == 1`):** Loops
-    `tile_base = 0, TILE, 2*TILE, ...` maintaining `(carry_valid, carry_state)` in registers
-    broadcast from the last valid plane total of the previous tile; `tile_base == 0` has
-    `carry_valid = false` so uninitialized carry is never mixed in (no `NaN` carry poisoning).
-- **Choice — Multi-block decoupled-lookback `SplitScan` (`ScanMode::SplitDecoupledLookback`):**
+    `tile_base = 0, TILE, 2*TILE, ...` updating `prev_tile_carry = combine_opt(prev_tile_carry, tile_total)`
+    after Barrier 3; `tile_base == 0` starts with `prev_tile_carry.valid = false` so uninitialized
+    carry is never mixed in.
+- **Choice — Multi-block `SplitScan` with dynamic logical tile assignment (F01) & explicit memory model (F02):**
   - Used when Inductor emits `ir.SplitScan` (`K == 1`, 2-D `(x, r)`, `not deterministic`).
-  - Matches Merrill & Garland / Triton's `TritonSplitScanKernel` (`triton_split_scan.py`):
-    - Grid: `(ceil_div(r_numel, TILE), x_numel)` (`TILE = 1024`, `cube_dim = 256`, `E = 4`).
-    - PyTorch-allocated zero-filled workspace on the launch stream (automatically zeroed by a
-      recorded `torch.zeros` node on every CUDA graph replay!):
-      - `<= 32-bit` payload: 1 `u64` per block packing `(flag: u32 in low 32b, payload_bits: u32 in high 32b)`
-        — single atomic word (`flag: 0 = EMPTY, 1 = AGGREGATE, 2 = INCLUSIVE_PREFIX`).
-      - `64-bit` payload (`f64`, `i64`): 3 `u64` words per block `[flag, aggregate_bits, inclusive_bits]`.
-    - Synchronization protocol (correct on CUDA & HIP without relaxed-data races):
-      - Compute block aggregate via tile scan's last valid element (identical left-to-right tree
-        order per block!).
-      - Thread 0 of block `b`:
-        - If `b == 0`: write `inclusive_bits`, `sync_storage()` (`__threadfence()`), publish
-          `atomicExch(&flag[0], 2)`.
-        - If `b > 0`: write `aggregate_bits`, `sync_storage()`, publish `atomicExch(&flag[b], 1)`.
-          Then look back `prev = b - 1` down to `0`: spin on `AtomicLoadOp(&flag[prev])` until
-          `!= 0`, execute `sync_storage()` (acquire fence before reading payload for 64-bit),
-          read `aggregate_bits` (if `flag == 1`) or `inclusive_bits` (if `flag == 2`), combine
-          strictly left-to-right `exclusive_prefix = combine(prev_val, exclusive_prefix)` (with
-          `prefix_valid` guard), stopping on the first `flag == 2`. Then compute
-          `my_inclusive = combine(exclusive_prefix, my_aggregate)`, store `inclusive_bits`,
-          `sync_storage()`, publish `atomicExch(&flag[b], 2)`.
-      - Broadcast `exclusive_prefix` via shared memory + `sync_cube()` to all threads in block `b`,
-        combine `(exclusive_prefix, local_scan[e])` when `b > 0`, and run fused epilogue
-        (e.g. `masked_scatter`: `prefix - 1` -> bounds-checked `_unsafe_masked_index` -> `where` -> store)!
-  - **Alternative considered:** Three-pass block-reduce / block-scan / block-add. Rejected as the
-    primary `SplitScan` path because it requires 2–3 kernel launches + global intermediate traffic,
-    cannot fuse `masked_scatter` into one pass, and loses 1.5–2× to Triton's single-pass decoupled
-    lookback on memory-bound 1-D `cumsum` and `masked_scatter`.
+  - **Forward-progress mechanism (F01 — Merrill & Garland / CUB dynamic logical tile ID):**
+    Static `blockIdx.x` lookback is **NOT** used because CUDA does not guarantee lower `blockIdx.x`
+    CTAs are scheduled before higher ones, allowing resident successors to deadlock waiting on
+    unscheduled predecessors. Instead, the PyTorch-allocated zero-filled workspace includes one
+    `u32` atomic tile counter `tile_counter[row]` per outer row:
+    - On CTA entry, thread 0 executes `tile_id = atomicAdd(&tile_counter[row], 1u)` and broadcasts
+      `tile_id` to all threads in the CTA via shared memory + `sync_cube()`.
+    - Because logical tile IDs `0, 1, 2, ...` are assigned strictly in resident-arrival order,
+      every logical predecessor `0 .. tile_id - 1` is already resident on an SM before `tile_id`
+      begins lookback, establishing forward progress under CUDA/HIP independent thread scheduling
+      without relying on CTA scheduling order or occupancy heuristics.
+    - **Safe multi-pass fallback (`ScanMode::MultiPass`):** Targets lacking guaranteed resident-CTA
+      forward progress or verified device-scoped release/acquire atomics (e.g., Metal/wgpu or
+      non-CUDA/HIP targets) are explicitly gated off from `SplitDecoupledLookback` and use a
+      deadlock-free 3-pass block-reduce -> block-scan -> block-add realization (or refuse cleanly
+      if fused epilogue cannot be split).
+  - **Explicit memory-model contract for workspace publication (F02):**
+    - **`<= 32-bit` packed single-word format:** One `Atomic<u64>` word per logical tile packs
+      `(flag: u32 in low 32b, payload_bits: u32 in high 32b)` (`flag: 0 = EMPTY, 1 = AGGREGATE, 2 = INCLUSIVE`).
+      Both publication and observation access this **single 64-bit word atomically** so flag and
+      payload are always observed consistently from the same atomic load with zero tearing and no
+      cross-word ordering dependency.
+    - **`64-bit` split-word format (`f64`, `i64`):** Three `u64` words per logical tile
+      `[flag: Atomic<u64>, aggregate_bits: u64, inclusive_bits: u64]`. Because payload and flag
+      occupy separate words, publication MUST use **device-scoped release** semantics (payload
+      store ordered before flag publication) and observation MUST use **device-scoped acquire**
+      semantics (flag load ordered before payload load) at compatible GPU scope.
+    - **CubeCL ecosystem lowering verification (F02):** Current `sources/cubecl` `AtomicLoadOp`
+      emits `volatile` (`ld.relaxed.sys` on CUDA, `__hip_atomic_load(__ATOMIC_RELAXED)` on HIP)
+      and `AtomicExchangeOp` emits relaxed `atomicExch`. For Checkpoint 2 we will explicitly extend
+      CubeCL's CUDA/HIP atomic/memory-order support (or emit verified `sm_70+` device-scoped
+      `st.release.gpu.u64` / `ld.acquire.gpu.u64` on CUDA and `__hip_atomic_store(..., __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT)`
+      / `__hip_atomic_load(..., __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT)` on HIP, plus a PTX
+      unit test asserting the exact acquire/release instructions!) and gate `SplitDecoupledLookback`
+      strictly to CUDA `sm_70+` (and HIP once verified) rather than assuming portable release/acquire
+      from relaxed `volatile` loads.
+  - **Workspace CUDA-graph safety & lazy `masked_scatter` preservation:**
+    - Both `tile_counter[row]` and the per-tile status descriptors live in one PyTorch-allocated
+      zero-filled workspace (`torch.zeros` on the launch stream, recording a zero-fill node into
+      any captured CUDA graph on every replay).
+    - Inside fused `masked_scatter` epilogues, `_unsafe_masked_index` remains strictly lazy
+      (predicated on `mask == true`, preserving all-False empty-source safety and insufficient-source
+      device traps from `4x9.12`) and all writable buffers preserve existing `read_write` /
+      `partial_write` aliasing, injectivity, and confinement checks.
 - **Upcasting & `combine_fn` fidelity:**
   - Record `combine_fn` inside `CubeCLKernel.scan()` by invoking `combine_fn(lhs_vars, rhs_vars)`
-    in a scoped sub-recorder (reusing `CubeCLKernel.emit()` SSA ops!). Upcast `fp16`/`bf16` inputs
+    in a scoped sub-recorder (reusing `CubeCLKernel.emit()` SSA ops). Upcast `fp16`/`bf16` inputs
     to `fp32` when `config.triton.codegen_upcast_to_fp32` is True, matching Triton.
   - Refuse `ops.scan` inside `ops.masked` (`UnsupportedCubeCL`), matching Triton's assertion.
   - Preserve `SplitScan` non-fusion with reductions (already enforced by `simd.py:2077-2085`).
 
-### Decision 4: `cubek-sort` warp-shuffle + shared-memory bitonic `(value, index)` sort
-- **Choice:** Persistent single-cube cooperative bitonic merge-sort over power-of-two `P = next_pow2(r_numel)`:
-  - **Regime A (`P <= 32`):** 1 warp (`cube_dim = 32`), 100% in registers using `plane::ShuffleXorOp`
-    for all stages `stride = 1, 2, 4, 8, 16` — zero shared memory, zero `sync_cube()`!
-  - **Regime B (`32 < P <= 1024`, covers 100% of default `max_rblock = 512`):** `cube_dim = P / 2`
-    (or `min(P, 512)` with `2` elements/thread):
-    - Stages with `stride < 32` execute in registers via `plane::ShuffleXorOp` (no shared memory,
-      no barrier between sub-warp stages!).
-    - Stages with `stride >= 32` exchange via shared memory (`vals_smem[P]`, `idxs_smem[P]`) with
-      `sync_cube()`.
-  - **Regime C (`1024 < P <= 16384`, under `decompose_sort_ops = True`):** `cube_dim = 256` or `512`,
-    `E = P / cube_dim` elements per thread in shared memory (`vals_smem[P]`, `idxs_smem[P]`), checked
-    against the device's `max_shared_memory_bytes` (refusing cleanly with `UnsupportedCubeCL` if
-    `P * (sizeof(val) + sizeof(idx))` exceeds device shared-memory limit, e.g. `f64` at `P = 16384`
-    needs `192 KiB` > Ampere's `48 KiB` static / `99 KiB` dynamic limit!).
+### Decision 4: `cubek-sort` ownership-derived bitonic `(value, index)` sort (F04)
+- **Choice:** Persistent single-cube cooperative bitonic merge-sort over power-of-two
+  `P = next_pow2(r_numel)`, parameterized by hardware plane width `W` (`plane_dim`, e.g. `32` on
+  NVIDIA, `32`/`64` on AMD) and power-of-two per-thread ownership `E = P / cube_dim`:
+  - **Explicit logical-position-to-thread/register ownership (F04):**
+    Use contiguous blocked per-thread ownership: logical position `pos(tid, e) = tid * E + e`
+    for `tid in 0..cube_dim-1`, `e in 0..E-1` (where `E = 2^m >= 1` and `W = 2^w`). Because
+    `P`, `cube_dim`, `E`, and `W` are all powers of two, bitonic XOR partner `pos ^ stride`
+    partitions cleanly into three exact regimes derived directly from `(E, W)`:
+    1. **Register-local (`stride < E`):** `(tid * E + e) ^ stride == tid * E + (e ^ stride)`. Both
+       partners live in the **same thread's registers** -> pure register-local compare-exchange
+       over pairs `(e, e ^ stride)` (zero shuffles, zero shared memory, zero barriers).
+    2. **Intra-plane (`E <= stride < E * W`):** `lane_xor = stride / E` (`1 <= lane_xor < W`), so
+       `(tid * E + e) ^ stride == (tid ^ lane_xor) * E + e`. Partner lives in thread
+       `tid ^ lane_xor` within the **same plane** at the **same register index `e`** ->
+       `plane::ShuffleXorOp(reg[e], lane_xor)` for each `e in 0..E-1` (zero shared memory, zero
+       barriers).
+    3. **Cross-plane (`stride >= E * W`):** Partner lives in a different plane (`tid ^ (stride / E)`
+       crosses plane boundary) -> store to shared memory (`vals_smem[P]`, `idxs_smem[P]`,
+       `valid_smem[P]`), `sync_cube()`, compare-exchange across `(pos, pos ^ stride)`, `sync_cube()`.
+  - **Blueprint sizing across regimes:**
+    - `P <= W`: `cube_dim = P` (or `W` with `P` active), `E = 1` -> 100% intra-plane `ShuffleXorOp`,
+      zero shared memory, zero barriers.
+    - `W < P <= 1024` (covers 100% of default `max_rblock = 512`): `cube_dim = min(P, 256)` (or
+      `512`), `E = P / cube_dim` (`1..4`) -> register-local for `stride < E`, `ShuffleXorOp` for
+      `E <= stride < E * W`, shared memory only for `stride >= E * W`.
+    - `1024 < P <= 16384` (`decompose_sort_ops = True`): `cube_dim = 256` or `512`, `E = P / cube_dim`,
+      gated at legality/prepare time against `device.max_shared_memory_bytes` (refusing cleanly
+      with `UnsupportedCubeCL` when `P * (sizeof(val_storage) + sizeof(idx) + padding)` exceeds
+      the device shared-memory limit).
 - **Exact pinned Inductor/PyTorch comparator (matching `triton_helpers.sort_with_index`):**
   - Each lane holds `(val_bits, idx, valid)` where `valid = (pos < r_numel)` (no reliance on sentinel
     `idx >= r_numel` overflowing `int16`!).
@@ -230,12 +294,14 @@ established four architectural facts:
 
 ## Risks / Trade-offs
 
-- **[Risk] Decoupled-lookback `SplitScan` deadlock on pathological occupancy or missing memory fence** →
-  Mitigation: Always emit explicit `sync_storage()` (`__threadfence()`) between payload store and
-  atomic flag publish (release) AND after spinning on `AtomicLoadOp` before reading 64-bit payload
-  (acquire), keep register/smem footprint lean (`256` threads, minimal smem) so blocks stay
-  resident, and stress-test under Compute Sanitizer (`memcheck`/`racecheck`), multi-million-element
-  `masked_scatter`, and 20-replay CUDA graph capture on both RTX 3080 and RTX 3090.
+- **[Risk] Decoupled-lookback `SplitScan` forward progress & memory ordering (F01, F02)** →
+  Mitigation: Use Merrill & Garland dynamic logical tile ID assignment (`atomicAdd(&tile_counter[row], 1u)`)
+  so predecessors are guaranteed resident before successors enter lookback; use single-word 64-bit
+  atomic packing for `<= 32-bit` payloads and verified device-scoped `release`/`acquire` atomics
+  in CubeCL for 64-bit split words (PTX-tested on `sm_70+`); gate targets without verified
+  forward progress/acquire-release onto a safe multi-pass fallback; verify under Compute Sanitizer
+  (`memcheck`/`racecheck`), multi-million-element `masked_scatter`, and 20-replay CUDA graph
+  capture on both RTX 3080 and RTX 3090.
 - **[Risk] `SplitScan` `f32` accumulation order differs from sequential `cumsum` on very long rows** →
   Mitigation: Match Triton's `SplitScan` block-level tree order and validate against both eager
   high-precision reference and Inductor+Triton (`welford`/scan-appropriate error bands, checking
