@@ -9,11 +9,11 @@ plans, and how adding a reduction type leaves existing kernels unchanged.
 
 ### Requirement: Admitted reduction types
 
-The backend SHALL compile single- and multi-dimensional reductions (up to `MAX_RANK` reduction
-dims) in the admitted set: `sum`, `max`, `min`, `prod` (floats/ints/`bool`); `any` (`bool`);
-`xor_sum` (ints/`bool`); single-operand `argmax*`/`argmin*` (floats/ints); and `welford_*`
-(`float32`/`float64`). Empty `max`/`min`/`arg*`/`welford_*`, 2-tuple logical-index `arg*`, and
-other reductions SHALL be rejected.
+The backend SHALL compile 1- to `MAX_RANK`-dim reductions in the admitted set: `sum`, `max`, `min`,
+`prod` (floats/ints/`bool`); `fmax` (floats); `any` (`bool`); `xor_sum` (ints/`bool`);
+single-operand `arg*` (floats/ints); `welford_*` and 1-/2-operand `online_softmax_reduce`
+(`float32`/`float64`). Empty `max`/`min`/`fmax`/`arg*`/`welford_*`/`online_softmax_reduce`,
+2-tuple `arg*`, and other reductions SHALL be rejected.
 
 #### Scenario: Admitted max reduction
 
@@ -25,9 +25,14 @@ other reductions SHALL be rejected.
 - **WHEN** `torch.compile` compiles `torch.var_mean(x, -1)`, `F.group_norm` or `F.layer_norm` for a float32, float64, float16 or bfloat16 CUDA tensor
 - **THEN** the Welford reductions run as CubeCL kernels and no unsupported-capability error is raised
 
+#### Scenario: Admitted online softmax and fmax reductions
+
+- **WHEN** `torch.compile` compiles `F.softmax(x, dim=-1)`, `F.log_softmax(x, dim=-1)`, or `inductor_prims.prepare_softmax_online(x, -1)` for a float32, float64, float16, or bfloat16 CUDA tensor across persistent, streaming, and split shapes
+- **THEN** the resulting `fmax` or `online_softmax_reduce` reductions run as CubeCL kernels and no unsupported-capability error is raised
+
 #### Scenario: Reduction type not yet admitted
 
-- **WHEN** a graph needs a `fmax`, `online_softmax_reduce`, or `dot` reduction, a floating-point `xor_sum`, or an FP8 reduction
+- **WHEN** a graph needs a `dot` reduction, a floating-point `xor_sum`, an integer or boolean `fmax` or `online_softmax_reduce`, or an FP8 reduction
 - **THEN** compilation fails with the unsupported-capability error, and its message names that reduction type or dtype
 
 #### Scenario: Integer max
@@ -47,7 +52,7 @@ other reductions SHALL be rejected.
 
 #### Scenario: Empty reduction boundary enforced at static and dynamic runtime
 
-- **WHEN** a dynamic or hand-authored reduction with `reduction_extent == 0` is launched for `max`, `min`, `argmax*`, `argmin*`, or `welford_*`
+- **WHEN** a dynamic or hand-authored reduction with `reduction_extent == 0` is launched for `max`, `min`, `fmax`, `argmax*`, `argmin*`, `welford_*`, or `online_softmax_reduce`
 - **THEN** launch validation refuses the empty reduction with a range error rather than silently writing identity values or sentinel indices, whereas empty `sum`/`prod`/`any`/`xor_sum` produce their exact monoid identities (`0`/`1`/`False`/`0`)
 
 ### Requirement: Existing sum kernels unchanged
@@ -103,6 +108,11 @@ by a second kernel. Static and dynamic shapes are both covered.
 - **WHEN** integer `sum`/`max`/`min`, `any`, `prod`, `xor_sum`, `argmax`/`argmin`, and `max(dim)`/`min(dim)` are compiled with pointwise prologues/epilogues, multi-output consumers, and both contiguous row (`dim=-1`) and strided column (`dim=0`) layouts under static and dynamic shapes
 - **THEN** every configuration compiles and produces results matching its semantic contract
 
+#### Scenario: Unfused, fused, strided, and split online softmax and fmax reductions
+
+- **WHEN** `fmax` and `online_softmax_reduce` are compiled across unfused (`prepare_softmax_online`), fused prologue/epilogue (`F.softmax`, `F.log_softmax`), strided column (`dim=0`), and even/ragged split extents (`8×131072`, `8×65539`), statically and dynamically
+- **THEN** every configuration compiles cleanly and produces results matching eager PyTorch and Inductor+Triton
+
 ### Requirement: Strategy eligibility per reduction type
 
 A physical plan strategy SHALL be eligible only when it supports the reduction type, accumulator
@@ -142,13 +152,18 @@ without producing an artifact.
 
 #### Scenario: Hand-authored descriptor with an ineligible plan
 
-- **WHEN** a max, prod, any, xor_sum, argmax, or integer sum descriptor is compiled with the compensated strategy
+- **WHEN** a max, fmax, prod, any, xor_sum, argmax, online_softmax_reduce, or integer sum descriptor is compiled with the compensated strategy
 - **THEN** compilation fails with an error naming the strategy and reduction type, and nothing is written to the cache
 
 #### Scenario: Welford operand and component mismatch
 
-- **WHEN** a hand-authored descriptor gives `welford_combine` one operand, gives `welford_reduce` three, or selects component 3 of a Welford reduction or any component of a single-output reduction (`sum`, `max`, `min`, `prod`, `any`, `xor_sum`, `argmax`, `argmin`, `argmax_value`, `argmin_value`)
+- **WHEN** a hand-authored descriptor gives `welford_combine` one operand, gives `welford_reduce` three, or selects component 3 of a Welford reduction or any component of a single-output reduction (`sum`, `max`, `min`, `fmax`, `prod`, `any`, `xor_sum`, `argmax`, `argmin`, `argmax_value`, `argmin_value`)
 - **THEN** compilation fails with an error naming the reduction type and the mismatch, and nothing is written to the cache
+
+#### Scenario: Online softmax operand, accumulator, and component mismatch
+
+- **WHEN** a hand-authored descriptor gives `online_softmax_reduce` zero or three operands, selects component 2, requests a component dtype that differs from the reduction's `accumulator_dtype`, or specifies a non-float32/float64 accumulator (such as `int32` or `bfloat16`)
+- **THEN** compilation fails with an error naming the reduction type and mismatch, and nothing is written to the cache
 
 #### Scenario: Arg-with-value operand, accumulator mapping, and component mismatch
 
@@ -157,7 +172,7 @@ without producing an artifact.
 
 #### Scenario: Incompatible reduction type and accumulator dtype
 
-- **WHEN** a hand-authored descriptor specifies `xor_sum` with `float32` accumulator, `any` with `float32` or `int32` accumulator, or `welford_reduce` with `int32` accumulator
+- **WHEN** a hand-authored descriptor specifies `xor_sum` with `float32` accumulator, `any` with `float32` or `int32` accumulator, `fmax` with `int32` or `bool` accumulator, `online_softmax_reduce` with `int32` accumulator, or `welford_reduce` with `int32` accumulator
 - **THEN** compilation fails with an error naming the reduction type and accumulator dtype, and nothing is written to the cache
 
 ### Requirement: Performance floor for new reduction types

@@ -11,10 +11,10 @@ ecosystem path is offered for, what it must compute, and the Triton floor it is 
 ### Requirement: Fused body offered to the ecosystem reduce
 
 For a single-reduction unmasked kernel whose reduction type is in `FUSED_REDUCTION_TYPES` (`sum`,
-`prod`, `max`, `min`, `any`, `xor_sum`, `argmax`, `argmin`) and whose body feeds that reduction
-followed by per-output ops and stores under per-operation applicability rules, the backend SHALL
-offer an ecosystem reduce candidate running in one kernel launch without intermediate memory.
-(`CUBEK_REDUCE` remains float-storage `sum`-only.)
+`prod`, `max`, `min`, `fmax`, `any`, `xor_sum`, `argmax`, `argmin`) and whose body feeds that
+reduction followed by per-output ops and stores under per-operation applicability rules, the
+backend SHALL offer an ecosystem reduce candidate running in one kernel launch without
+intermediate memory. (`CUBEK_REDUCE` remains float-storage `sum`-only.)
 
 #### Scenario: Split weight gradient
 
@@ -28,8 +28,8 @@ offer an ecosystem reduce candidate running in one kernel launch without interme
 
 #### Scenario: Non-sum, integer, and indexed strided column reductions
 
-- **WHEN** a single-reduction unmasked strided column kernel (`dim=0`) computes `sum`, `prod`, `max`, `min`, `any`, `xor_sum`, `argmax`, or `argmin` over admitted float, integer, or `bool` dtypes
-- **THEN** the candidate set includes the fused ecosystem reduce subject to per-operation and planner applicability rules (including `Decline::Unserved` for invalid operation/accumulator combinations such as floating-point `xor_sum`)
+- **WHEN** a single-reduction unmasked strided column kernel (`dim=0`) computes `sum`, `prod`, `max`, `min`, `fmax`, `any`, `xor_sum`, `argmax`, or `argmin` over admitted float, integer, or `bool` dtypes
+- **THEN** the candidate set includes the fused ecosystem reduce subject to per-operation and planner applicability rules (including `Decline::Unserved` for invalid operation/accumulator combinations such as floating-point `xor_sum` or integer `fmax`)
 
 ### Requirement: Same result as the recorded body
 
@@ -75,8 +75,9 @@ the actual memory order. The backend SHALL NOT impose a blueprint of its own on 
 A kernel the fused ecosystem reduce cannot run exactly SHALL get no such candidate, and the
 rejection SHALL name the part of the body or index that is not covered. Examples are per-element
 stores in the reduction scope, several reductions, reduction types outside `FUSED_REDUCTION_TYPES`
-(such as `welford_*`, `argmax_value`, `argmin_value`, `argmax_with_value`, `argmin_with_value`, or
-unsupported operations), masked regions, and indices that cannot be decoded.
+(such as `welford_*`, `online_softmax_reduce`, `argmax_value`, `argmin_value`,
+`argmax_with_value`, `argmin_with_value`, or unsupported operations), masked regions, and indices
+that cannot be decoded.
 
 #### Scenario: Per-element pass over the row
 
