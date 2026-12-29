@@ -4,11 +4,11 @@
 
 ### Requirement: torch.compile backend entry point
 
-The package SHALL expose a backend callable accepted by `torch.compile(backend=...)`, supporting
-physical-plan policies (`first_use`, `baseline`, diagnostics), fallback policies (`strict` default,
-`graceful`), `cpu_policy`, `mode` (`"default"`, `"reduce-overhead"`), and supported `options` (such
-as `triton.cudagraphs`), plus a `reset()` hook for CUDA graph trees. Unsupported modes or options
-SHALL raise an explicit policy error rather than being silently ignored.
+The package SHALL expose a `torch.compile(backend=...)` callable and `configure_backend(...)`
+helper supporting physical-plan policies (`first_use`, `baseline`, diagnostics), fallback policies
+(`strict` default, `graceful`), `cpu_policy`, `mode` (`"default"`, `"reduce-overhead"`), supported
+`options` (`triton.cudagraphs`, etc.), and a `reset()` hook for CUDA graph trees. Unsupported modes
+or options SHALL raise an explicit policy error rather than being silently ignored.
 
 #### Scenario: Compile with the default policy
 

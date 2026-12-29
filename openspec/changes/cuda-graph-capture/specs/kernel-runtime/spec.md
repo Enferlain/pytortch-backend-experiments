@@ -8,10 +8,10 @@ Native `LoadedKernel` launches SHALL be capturable into a PyTorch CUDA graph and
 accurately against captured storage without host-memory copies, cross-stream event waits, or
 dependence on cached metadata entries surviving eviction or wrapper destruction.
 
-#### Scenario: Direct native capture, in-place input overwrite, and replay
+#### Scenario: Direct native capture, record_stream audit, and interleaved replay
 
-- **WHEN** one or more native `LoadedKernel` instances (pointwise, reduction, RNG, or `read_write` kernels) are launched inside `with torch.cuda.graph(g):`, inputs are overwritten in place, and `g.replay()` is called repeatedly
-- **THEN** capture succeeds on both `cuda:0` and `cuda:1` (multi-context safe), each replay reads updated inputs and produces exact outputs, and non-capturing launches continue using the cached metadata fast path
+- **WHEN** native `LoadedKernel` instances (pointwise, reduction, RNG, or `read_write` kernels) and bridged kernels (including workspace-requiring `HypercubeLastArrival` with `>= 10` replays and `record_stream=True`) are captured into one or two separate PyTorch CUDA graphs, external inputs are overwritten in place, and graphs are replayed in interleaved order
+- **THEN** capture succeeds on both `cuda:0` and `cuda:1` without cross-pool `record_stream` side effects, workspace arrival counters reset cleanly on every replay, interleaved graphs show zero cross-talk, and non-capturing launches continue using the cached metadata fast path
 
 #### Scenario: Replay survives metadata cache eviction and LoadedKernel destruction
 
