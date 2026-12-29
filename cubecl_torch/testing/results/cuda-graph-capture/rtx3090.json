@@ -1,0 +1,481 @@
+{
+  "gpu_filter": "3090",
+  "backends": {
+    "cubecl": {
+      "backend": "cubecl",
+      "device_name": "NVIDIA GeForce RTX 3090",
+      "device_index": 0,
+      "python": "3.14.5 free-threading build (main, Jun  2 2026, 22:25:39) [Clang 22.1.3 ]",
+      "torch": "2.14.1+cu130",
+      "gil_enabled": false,
+      "triton_imported": false,
+      "clocks_before": [
+        "NVIDIA GeForce RTX 3090, 1710 MHz, 9501 MHz, P2, 38.50, 94.87 W",
+        "NVIDIA GeForce RTX 3080, 210 MHz, 810 MHz, P5, 63.40, 58.69 W"
+      ],
+      "clocks_after": [
+        "NVIDIA GeForce RTX 3090, 1905 MHz, 9501 MHz, P2, 42.70, 124.79 W",
+        "NVIDIA GeForce RTX 3080, 210 MHz, 405 MHz, P8, 50.80, 9.44 W"
+      ],
+      "cases": {
+        "small_pointwise_chain": {
+          "default": {
+            "name": "small_pointwise_chain",
+            "mode": "default",
+            "cuda_graph_launches": 0,
+            "gpu_kernel_us": 18.516,
+            "error_rel_l2": 6.28353831189088e-08,
+            "host_enqueue_us": 548.7363200154505,
+            "steady_gpu_us": 635.424017906189,
+            "steady_wall_us": 708.4775006660493,
+            "wall_minus_gpu_us": 73.05348275986034,
+            "steady_gpu_p10_us": 481.2160134315491,
+            "steady_gpu_p90_us": 983.0399751663208,
+            "call1_compile_warmup_ms": 2786.884376000671,
+            "call2_capture_or_warm_ms": 1.2677369995799381,
+            "peak_alloc_mib": 8.0625,
+            "peak_reserved_mib": 4.0
+          },
+          "reduce_overhead": {
+            "name": "small_pointwise_chain",
+            "mode": "reduce-overhead",
+            "cuda_graph_launches": 1,
+            "gpu_kernel_us": 19.451999999999998,
+            "error_rel_l2": 5.9127909679546065e-08,
+            "host_enqueue_us": 233.3581399943796,
+            "steady_gpu_us": 322.08000123500824,
+            "steady_wall_us": 431.1580014473293,
+            "wall_minus_gpu_us": 109.07800021232106,
+            "steady_gpu_p10_us": 197.82400131225586,
+            "steady_gpu_p90_us": 572.160005569458,
+            "call1_compile_warmup_ms": 1318.9832360003493,
+            "call2_capture_or_warm_ms": 47.236071000952506,
+            "peak_alloc_mib": 8.0625,
+            "peak_reserved_mib": 4.0,
+            "delta_alloc_vs_default_mib": 0.0,
+            "delta_reserved_vs_default_mib": 0.0,
+            "host_enqueue_speedup_vs_default": 2.351477090229922
+          }
+        },
+        "small_reduction_layernorm": {
+          "default": {
+            "name": "small_reduction_layernorm",
+            "mode": "default",
+            "cuda_graph_launches": 0,
+            "gpu_kernel_us": 2.976,
+            "error_rel_l2": 9.062080863486699e-08,
+            "host_enqueue_us": 201.43484998698113,
+            "steady_gpu_us": 250.2720057964325,
+            "steady_wall_us": 360.34450022270903,
+            "wall_minus_gpu_us": 110.07249442627653,
+            "steady_gpu_p10_us": 47.200001776218414,
+            "steady_gpu_p90_us": 457.0559859275818,
+            "call1_compile_warmup_ms": 340.9180970011221,
+            "call2_capture_or_warm_ms": 0.5988209995848592,
+            "peak_alloc_mib": 8.0673828125,
+            "peak_reserved_mib": 2.0
+          },
+          "reduce_overhead": {
+            "name": "small_reduction_layernorm",
+            "mode": "reduce-overhead",
+            "cuda_graph_launches": 1,
+            "gpu_kernel_us": 8.124,
+            "error_rel_l2": 5.97077800534862e-08,
+            "host_enqueue_us": 193.8584000163246,
+            "steady_gpu_us": 252.01600790023804,
+            "steady_wall_us": 335.3930023877183,
+            "wall_minus_gpu_us": 83.37699448748026,
+            "steady_gpu_p10_us": 140.9599930047989,
+            "steady_gpu_p90_us": 484.22399163246155,
+            "call1_compile_warmup_ms": 290.98375200192095,
+            "call2_capture_or_warm_ms": 4.788595000718487,
+            "peak_alloc_mib": 8.0673828125,
+            "peak_reserved_mib": 4.0,
+            "delta_alloc_vs_default_mib": 0.0,
+            "delta_reserved_vs_default_mib": 2.0,
+            "host_enqueue_speedup_vs_default": 1.0390823919418428
+          }
+        },
+        "adamw_static_step": {
+          "default": {
+            "name": "adamw_static_step",
+            "mode": "default",
+            "cuda_graph_launches": 0,
+            "gpu_kernel_us": 3.685,
+            "error_rel_l2": 1.3773914231407502e-09,
+            "host_enqueue_us": 196.6305300084059,
+            "steady_gpu_us": 259.21599566936493,
+            "steady_wall_us": 342.41300090798177,
+            "wall_minus_gpu_us": 83.19700523861684,
+            "steady_gpu_p10_us": 211.2320065498352,
+            "steady_gpu_p90_us": 419.1040098667145,
+            "call1_compile_warmup_ms": 349.6592029987369,
+            "call2_capture_or_warm_ms": 0.8551550017728005,
+            "peak_alloc_mib": 10.25048828125,
+            "peak_reserved_mib": 4.0
+          },
+          "reduce_overhead": {
+            "name": "adamw_static_step",
+            "mode": "reduce-overhead",
+            "cuda_graph_launches": 1,
+            "gpu_kernel_us": 5.343,
+            "error_rel_l2": 6.114598272155547e-10,
+            "host_enqueue_us": 202.44056002411526,
+            "steady_gpu_us": 256.6880136728287,
+            "steady_wall_us": 369.5244995469693,
+            "wall_minus_gpu_us": 112.83648587414064,
+            "steady_gpu_p10_us": 79.19999957084656,
+            "steady_gpu_p90_us": 549.5679974555969,
+            "call1_compile_warmup_ms": 280.00721399803297,
+            "call2_capture_or_warm_ms": 7.831786999304313,
+            "peak_alloc_mib": 10.25,
+            "peak_reserved_mib": 6.0,
+            "delta_alloc_vs_default_mib": -0.00048828125,
+            "delta_reserved_vs_default_mib": 2.0,
+            "host_enqueue_speedup_vs_default": 0.9713000694375808
+          }
+        },
+        "softmax_streaming": {
+          "default": {
+            "name": "softmax_streaming",
+            "mode": "default",
+            "cuda_graph_launches": 0,
+            "gpu_kernel_us": 4.092,
+            "error_rel_l2": 7.535952306625404e-08,
+            "host_enqueue_us": 183.4430400049314,
+            "steady_gpu_us": 251.80798768997192,
+            "steady_wall_us": 324.47300145577174,
+            "wall_minus_gpu_us": 72.66501376579981,
+            "steady_gpu_p10_us": 196.28800451755524,
+            "steady_gpu_p90_us": 475.3279983997345,
+            "call1_compile_warmup_ms": 295.00304099929053,
+            "call2_capture_or_warm_ms": 0.6209630009834655,
+            "peak_alloc_mib": 9.5,
+            "peak_reserved_mib": 2.0
+          },
+          "reduce_overhead": {
+            "name": "softmax_streaming",
+            "mode": "reduce-overhead",
+            "cuda_graph_launches": 1,
+            "gpu_kernel_us": 17.203,
+            "error_rel_l2": 7.605889607020799e-08,
+            "host_enqueue_us": 205.52190999296727,
+            "steady_gpu_us": 225.16799718141556,
+            "steady_wall_us": 302.1510001417482,
+            "wall_minus_gpu_us": 76.98300296033267,
+            "steady_gpu_p10_us": 91.20000153779984,
+            "steady_gpu_p90_us": 433.53599309921265,
+            "call1_compile_warmup_ms": 224.60205599782057,
+            "call2_capture_or_warm_ms": 6.985219999478431,
+            "peak_alloc_mib": 9.5,
+            "peak_reserved_mib": 4.0,
+            "delta_alloc_vs_default_mib": 0.0,
+            "delta_reserved_vs_default_mib": 2.0,
+            "host_enqueue_speedup_vs_default": 0.8925716971548611
+          }
+        },
+        "optimizer_workload": {
+          "default": {
+            "name": "optimizer_workload",
+            "mode": "default",
+            "cuda_graph_launches": 0,
+            "gpu_kernel_us": 68560.914,
+            "error_rel_l2": 0.004391008988022804,
+            "host_enqueue_us": 61164.6078999911,
+            "steady_gpu_us": 74264.25552368164,
+            "steady_wall_us": 74611.6605005227,
+            "wall_minus_gpu_us": 347.4049768410623,
+            "steady_gpu_p10_us": 70954.26940917969,
+            "steady_gpu_p90_us": 87248.09265136719,
+            "call1_compile_warmup_ms": 95297.77809100051,
+            "call2_capture_or_warm_ms": 70.43525699918973,
+            "peak_alloc_mib": 657.92041015625,
+            "peak_reserved_mib": 662.0
+          },
+          "reduce_overhead": {
+            "name": "optimizer_workload",
+            "mode": "reduce-overhead",
+            "cuda_graph_launches": 14,
+            "gpu_kernel_us": 67621.417,
+            "error_rel_l2": 0.004391008988022804,
+            "host_enqueue_us": 50760.9077001689,
+            "steady_gpu_us": 80191.34521484375,
+            "steady_wall_us": 80481.54249991057,
+            "wall_minus_gpu_us": 290.1972850668244,
+            "steady_gpu_p10_us": 72231.201171875,
+            "steady_gpu_p90_us": 89282.53173828125,
+            "call1_compile_warmup_ms": 4238.340823998442,
+            "call2_capture_or_warm_ms": 244.42178100071033,
+            "peak_alloc_mib": 356.3544921875,
+            "peak_reserved_mib": 500.0,
+            "delta_alloc_vs_default_mib": -301.56591796875,
+            "delta_reserved_vs_default_mib": -162.0,
+            "host_enqueue_speedup_vs_default": 1.2049549677337148
+          }
+        }
+      },
+      "non_capturing_warm_dispatch": {
+        "compiled_pointwise_4096_enqueue_us": 192.678415995033,
+        "direct_loaded_kernel_4096_enqueue_us": 60.4742220020853,
+        "iters": 500
+      }
+    },
+    "triton": {
+      "backend": "triton",
+      "device_name": "NVIDIA GeForce RTX 3090",
+      "device_index": 0,
+      "python": "3.14.5 free-threading build (main, Jun  2 2026, 22:25:39) [Clang 22.1.3 ]",
+      "torch": "2.14.1+cu130",
+      "gil_enabled": true,
+      "triton_imported": true,
+      "clocks_before": [
+        "NVIDIA GeForce RTX 3090, 1710 MHz, 9501 MHz, P2, 42.20, 116.78 W",
+        "NVIDIA GeForce RTX 3080, 210 MHz, 405 MHz, P8, 50.90, 15.31 W"
+      ],
+      "clocks_after": [
+        "NVIDIA GeForce RTX 3090, 1890 MHz, 9501 MHz, P2, 45.40, 227.27 W",
+        "NVIDIA GeForce RTX 3080, 210 MHz, 405 MHz, P8, 48.50, 9.82 W"
+      ],
+      "cases": {
+        "small_pointwise_chain": {
+          "default": {
+            "name": "small_pointwise_chain",
+            "mode": "default",
+            "cuda_graph_launches": 0,
+            "gpu_kernel_us": 13.207,
+            "error_rel_l2": 6.47412576881834e-08,
+            "host_enqueue_us": 256.1908300049254,
+            "steady_gpu_us": 345.5999940633774,
+            "steady_wall_us": 544.4304988486692,
+            "wall_minus_gpu_us": 198.83050478529185,
+            "steady_gpu_p10_us": 93.18400174379349,
+            "steady_gpu_p90_us": 1119.2320585250854,
+            "call1_compile_warmup_ms": 4729.13459800111,
+            "call2_capture_or_warm_ms": 0.9933759974956047,
+            "peak_alloc_mib": 8.0625,
+            "peak_reserved_mib": 2.0
+          },
+          "reduce_overhead": {
+            "name": "small_pointwise_chain",
+            "mode": "reduce-overhead",
+            "cuda_graph_launches": 1,
+            "gpu_kernel_us": 16.79,
+            "error_rel_l2": 7.812206348489781e-08,
+            "host_enqueue_us": 285.7705299902591,
+            "steady_gpu_us": 426.6880005598068,
+            "steady_wall_us": 623.3554995560553,
+            "wall_minus_gpu_us": 196.66749899624847,
+            "steady_gpu_p10_us": 89.88799899816513,
+            "steady_gpu_p90_us": 873.7599849700928,
+            "call1_compile_warmup_ms": 1296.0112660002778,
+            "call2_capture_or_warm_ms": 57.010922999324976,
+            "peak_alloc_mib": 8.0625,
+            "peak_reserved_mib": 4.0,
+            "delta_alloc_vs_default_mib": 0.0,
+            "delta_reserved_vs_default_mib": 2.0,
+            "host_enqueue_speedup_vs_default": 0.896491426228093
+          }
+        },
+        "small_reduction_layernorm": {
+          "default": {
+            "name": "small_reduction_layernorm",
+            "mode": "default",
+            "cuda_graph_launches": 0,
+            "gpu_kernel_us": 2.405,
+            "error_rel_l2": 6.836290822320734e-08,
+            "host_enqueue_us": 110.00414000591263,
+            "steady_gpu_us": 160.43199598789215,
+            "steady_wall_us": 249.39899958553724,
+            "wall_minus_gpu_us": 88.96700359764509,
+            "steady_gpu_p10_us": 8.191999979317188,
+            "steady_gpu_p90_us": 227.29599475860596,
+            "call1_compile_warmup_ms": 477.89730099975714,
+            "call2_capture_or_warm_ms": 0.48552799853496253,
+            "peak_alloc_mib": 8.0673828125,
+            "peak_reserved_mib": 2.0
+          },
+          "reduce_overhead": {
+            "name": "small_reduction_layernorm",
+            "mode": "reduce-overhead",
+            "cuda_graph_launches": 1,
+            "gpu_kernel_us": 7.253,
+            "error_rel_l2": 8.488148495189307e-08,
+            "host_enqueue_us": 224.3318500040914,
+            "steady_gpu_us": 325.76000690460205,
+            "steady_wall_us": 474.49049998249393,
+            "wall_minus_gpu_us": 148.73049307789188,
+            "steady_gpu_p10_us": 20.320000126957893,
+            "steady_gpu_p90_us": 625.7280111312866,
+            "call1_compile_warmup_ms": 284.8398969981645,
+            "call2_capture_or_warm_ms": 5.081211002107011,
+            "peak_alloc_mib": 8.0673828125,
+            "peak_reserved_mib": 4.0,
+            "delta_alloc_vs_default_mib": 0.0,
+            "delta_reserved_vs_default_mib": 2.0,
+            "host_enqueue_speedup_vs_default": 0.4903634504146708
+          }
+        },
+        "adamw_static_step": {
+          "default": {
+            "name": "adamw_static_step",
+            "mode": "default",
+            "cuda_graph_launches": 0,
+            "gpu_kernel_us": 3.554,
+            "error_rel_l2": 4.036759537751067e-10,
+            "host_enqueue_us": 108.33487001946196,
+            "steady_gpu_us": 145.79199999570847,
+            "steady_wall_us": 256.41399952291977,
+            "wall_minus_gpu_us": 110.6219995272113,
+            "steady_gpu_p10_us": 8.608000352978706,
+            "steady_gpu_p90_us": 387.03998923301697,
+            "call1_compile_warmup_ms": 628.2436129986309,
+            "call2_capture_or_warm_ms": 0.5675899992638733,
+            "peak_alloc_mib": 10.25,
+            "peak_reserved_mib": 4.0
+          },
+          "reduce_overhead": {
+            "name": "adamw_static_step",
+            "mode": "reduce-overhead",
+            "cuda_graph_launches": 1,
+            "gpu_kernel_us": 3.458,
+            "error_rel_l2": 5.050866946909593e-10,
+            "host_enqueue_us": 164.25465000793338,
+            "steady_gpu_us": 214.976005256176,
+            "steady_wall_us": 368.4144994622329,
+            "wall_minus_gpu_us": 153.43849420605693,
+            "steady_gpu_p10_us": 11.19999960064888,
+            "steady_gpu_p90_us": 566.6880011558533,
+            "call1_compile_warmup_ms": 350.5992460013658,
+            "call2_capture_or_warm_ms": 6.476662001659861,
+            "peak_alloc_mib": 10.25,
+            "peak_reserved_mib": 4.0,
+            "delta_alloc_vs_default_mib": 0.0,
+            "delta_reserved_vs_default_mib": 0.0,
+            "host_enqueue_speedup_vs_default": 0.6595543566908423
+          }
+        },
+        "softmax_streaming": {
+          "default": {
+            "name": "softmax_streaming",
+            "mode": "default",
+            "cuda_graph_launches": 0,
+            "gpu_kernel_us": 3.971,
+            "error_rel_l2": 6.449613465520088e-08,
+            "host_enqueue_us": 99.36680002283538,
+            "steady_gpu_us": 144.46400105953217,
+            "steady_wall_us": 205.0655002676649,
+            "wall_minus_gpu_us": 60.601499208132736,
+            "steady_gpu_p10_us": 129.7599971294403,
+            "steady_gpu_p90_us": 181.60000443458557,
+            "call1_compile_warmup_ms": 787.6196109973534,
+            "call2_capture_or_warm_ms": 0.4513140011113137,
+            "peak_alloc_mib": 9.5,
+            "peak_reserved_mib": 2.0
+          },
+          "reduce_overhead": {
+            "name": "softmax_streaming",
+            "mode": "reduce-overhead",
+            "cuda_graph_launches": 1,
+            "gpu_kernel_us": 17.179000000000002,
+            "error_rel_l2": 5.8675489356119215e-08,
+            "host_enqueue_us": 181.2469599826727,
+            "steady_gpu_us": 237.71199584007263,
+            "steady_wall_us": 309.3959985562833,
+            "wall_minus_gpu_us": 71.68400271621067,
+            "steady_gpu_p10_us": 209.50399339199066,
+            "steady_gpu_p90_us": 463.9360010623932,
+            "call1_compile_warmup_ms": 206.8427000012889,
+            "call2_capture_or_warm_ms": 5.5042169988155365,
+            "peak_alloc_mib": 9.5,
+            "peak_reserved_mib": 4.0,
+            "delta_alloc_vs_default_mib": 0.0,
+            "delta_reserved_vs_default_mib": 2.0,
+            "host_enqueue_speedup_vs_default": 0.5482398161731092
+          }
+        },
+        "optimizer_workload": {
+          "default": {
+            "name": "optimizer_workload",
+            "mode": "default",
+            "cuda_graph_launches": 0,
+            "gpu_kernel_us": 89525.845,
+            "error_rel_l2": 0.004391008988022804,
+            "host_enqueue_us": 79888.02960026078,
+            "steady_gpu_us": 99085.00671386719,
+            "steady_wall_us": 99436.54599919682,
+            "wall_minus_gpu_us": 351.5392853296362,
+            "steady_gpu_p10_us": 87025.91705322266,
+            "steady_gpu_p90_us": 100775.32958984375,
+            "call1_compile_warmup_ms": 10025.475716000074,
+            "call2_capture_or_warm_ms": 96.24455200173543,
+            "peak_alloc_mib": 356.3544921875,
+            "peak_reserved_mib": 378.0
+          },
+          "reduce_overhead": {
+            "name": "optimizer_workload",
+            "mode": "reduce-overhead",
+            "cuda_graph_launches": 14,
+            "gpu_kernel_us": 88472.423,
+            "error_rel_l2": 0.004391008988022804,
+            "host_enqueue_us": 48139.74500029872,
+            "steady_gpu_us": 97321.58279418945,
+            "steady_wall_us": 97939.51350002317,
+            "wall_minus_gpu_us": 617.9307058337145,
+            "steady_gpu_p10_us": 95664.60418701172,
+            "steady_gpu_p90_us": 110096.61102294922,
+            "call1_compile_warmup_ms": 4460.648973999923,
+            "call2_capture_or_warm_ms": 142.37949499874958,
+            "peak_alloc_mib": 356.3544921875,
+            "peak_reserved_mib": 500.0,
+            "delta_alloc_vs_default_mib": 0.0,
+            "delta_reserved_vs_default_mib": 122.0,
+            "host_enqueue_speedup_vs_default": 1.6595025503306065
+          }
+        }
+      },
+      "non_capturing_warm_dispatch": null
+    }
+  },
+  "comparison_reduce_overhead": {
+    "small_pointwise_chain": {
+      "host_enqueue_ratio_cubecl_over_triton": 0.8165927396444062,
+      "gpu_kernel_ratio_cubecl_over_triton": 1.15854675402025,
+      "steady_gpu_ratio_cubecl_over_triton": 0.7548372600411664,
+      "steady_wall_ratio_cubecl_over_triton": 0.6916727320997308,
+      "call2_capture_ratio_cubecl_over_triton": 0.8285442247884988,
+      "peak_alloc_diff_mib_cubecl_minus_triton": 0.0
+    },
+    "small_reduction_layernorm": {
+      "host_enqueue_ratio_cubecl_over_triton": 0.8641590572751439,
+      "gpu_kernel_ratio_cubecl_over_triton": 1.1200882393492348,
+      "steady_gpu_ratio_cubecl_over_triton": 0.7736247622748862,
+      "steady_wall_ratio_cubecl_over_triton": 0.7068487196268259,
+      "call2_capture_ratio_cubecl_over_triton": 0.9424121530739059,
+      "peak_alloc_diff_mib_cubecl_minus_triton": 0.0
+    },
+    "adamw_static_step": {
+      "host_enqueue_ratio_cubecl_over_triton": 1.2324799329232843,
+      "gpu_kernel_ratio_cubecl_over_triton": 1.545112781954887,
+      "steady_gpu_ratio_cubecl_over_triton": 1.1940309960032358,
+      "steady_wall_ratio_cubecl_over_triton": 1.0030129109640273,
+      "call2_capture_ratio_cubecl_over_triton": 1.2092320082933394,
+      "peak_alloc_diff_mib_cubecl_minus_triton": 0.0
+    },
+    "softmax_streaming": {
+      "host_enqueue_ratio_cubecl_over_triton": 1.1339330050700727,
+      "gpu_kernel_ratio_cubecl_over_triton": 1.0013970545433377,
+      "steady_gpu_ratio_cubecl_over_triton": 0.9472302665487004,
+      "steady_wall_ratio_cubecl_over_triton": 0.9765834126868415,
+      "call2_capture_ratio_cubecl_over_triton": 1.2690669719201833,
+      "peak_alloc_diff_mib_cubecl_minus_triton": 0.0
+    },
+    "optimizer_workload": {
+      "host_enqueue_ratio_cubecl_over_triton": 1.054449035819652,
+      "gpu_kernel_ratio_cubecl_over_triton": 0.764321974091294,
+      "steady_gpu_ratio_cubecl_over_triton": 0.8239831588480037,
+      "steady_wall_ratio_cubecl_over_triton": 0.8217474196447947,
+      "call2_capture_ratio_cubecl_over_triton": 1.7166922877683821,
+      "peak_alloc_diff_mib_cubecl_minus_triton": 0.0
+    }
+  }
+}

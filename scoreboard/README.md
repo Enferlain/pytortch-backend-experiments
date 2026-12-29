@@ -96,7 +96,9 @@ Deviations from the trainer, deliberately recorded:
 - `torch._functorch.config.force_non_lazy_backward_lowering = True` on both compiled paths, so
   backward compilation happens inside the backend call and CubeCL rejections are attributed to a
   region.
-- The CubeCL backend cannot honour `mode="reduce-overhead"`; each result records this.
+- Unsupported modes such as `max-autotune` are dropped and recorded in `config_deviations`;
+  `mode="reduce-overhead"` is passed directly to the CubeCL backend (CUDA graph capture is
+  supported and verified via `cuda_graph_launches`).
 
 ## Running
 

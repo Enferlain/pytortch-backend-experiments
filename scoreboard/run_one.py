@@ -178,7 +178,7 @@ def region_ops(gm):
     )
 
 
-def cubecl_backend(gm, inputs):
+def cubecl_backend(gm, inputs, **kwargs):
     kinds = Counter(
         f"{type(x).__name__}:{getattr(x, 'device', '')}:{getattr(x, 'dtype', '')}"
         for x in inputs
@@ -192,9 +192,11 @@ def cubecl_backend(gm, inputs):
     REGIONS.append(region)
     try:
         if args.on_reject == "fallback":
-            compiled = cubecl_compile(gm, inputs, region_index=region["index"])
+            compiled = cubecl_compile(
+                gm, inputs, region_index=region["index"], **kwargs
+            )
         else:
-            compiled = cubecl_compile(gm, inputs)
+            compiled = cubecl_compile(gm, inputs, **kwargs)
     except torch._dynamo.exc.RestartAnalysis:
         # Dynamo control flow (e.g. specializing a float the tensorify pass
         # cannot keep symbolic), not a rejection: Dynamo retraces the region.
@@ -240,15 +242,19 @@ def cubecl_backend(gm, inputs):
     return compiled
 
 
+if args.path == "cubecl":
+    cubecl_backend.reset = cubecl_torch.inductor.reset_cudagraphs
+
+
 def compile_kwargs():
     requested = dict(workload.compile)
     if args.path == "triton":
         return {"backend": "inductor", **requested}
-    mode = requested.pop("mode", None)
-    if mode not in (None, "default"):
+    mode = requested.get("mode")
+    if mode not in (None, "default", "reduce-overhead"):
+        requested.pop("mode", None)
         result["config_deviations"].append(
-            f"mode={mode!r} dropped: the CubeCL backend does not support it "
-            "(the backend forces triton.cudagraphs=False; CUDA graph capture unsupported)"
+            f"mode={mode!r} dropped: the CubeCL backend does not support it"
         )
     return {"backend": cubecl_backend, **requested}
 
