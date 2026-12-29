@@ -1,0 +1,2975 @@
+{
+  "device": "NVIDIA GeForce RTX 3090",
+  "cubecl_torch_version": "2.14.1+cu130",
+  "triton_torch_version": "2.14.1+cu130",
+  "comparison": [
+    {
+      "name": "softmax_64x128_f32",
+      "dtype": "float32",
+      "shape": [
+        64,
+        128
+      ],
+      "dim": -1,
+      "cubecl_fwd_us": 1.85,
+      "triton_fwd_us": 1.64,
+      "fwd_ratio_c_over_t": 1.128,
+      "cubecl_fwd_bwd_us": 3.42,
+      "triton_fwd_bwd_us": 3.13,
+      "fwd_bwd_ratio_c_over_t": 1.093,
+      "cubecl_fwd_kernels": 1,
+      "triton_fwd_kernels": 1,
+      "cubecl_fwd_err": 6.334545454844687e-08,
+      "triton_fwd_err": 9.931512656713437e-08,
+      "cubecl_bwd_err": 8.249214597522148e-08,
+      "triton_bwd_err": 7.736641285949197e-08,
+      "cubecl_mass_err": 1.4145047799729582e-07,
+      "triton_mass_err": 1.227397916636619e-07,
+      "cubecl_dec_rel": null,
+      "triton_dec_rel": null
+    },
+    {
+      "name": "softmax_64x128_bf16",
+      "dtype": "bfloat16",
+      "shape": [
+        64,
+        128
+      ],
+      "dim": -1,
+      "cubecl_fwd_us": 1.94,
+      "triton_fwd_us": 1.77,
+      "fwd_ratio_c_over_t": 1.096,
+      "cubecl_fwd_bwd_us": 3.48,
+      "triton_fwd_bwd_us": 3.15,
+      "fwd_bwd_ratio_c_over_t": 1.105,
+      "cubecl_fwd_kernels": 1,
+      "triton_fwd_kernels": 1,
+      "cubecl_fwd_err": 0.0019239288841113034,
+      "triton_fwd_err": 0.0019239288841113034,
+      "cubecl_bwd_err": 0.0017850989780857363,
+      "triton_bwd_err": 0.0017850989780857363,
+      "cubecl_mass_err": 0.002046616980805993,
+      "triton_mass_err": 0.002046616980805993,
+      "cubecl_dec_rel": null,
+      "triton_dec_rel": null
+    },
+    {
+      "name": "log_softmax_64x128_f32",
+      "dtype": "float32",
+      "shape": [
+        64,
+        128
+      ],
+      "dim": -1,
+      "cubecl_fwd_us": 2.12,
+      "triton_fwd_us": 1.81,
+      "fwd_ratio_c_over_t": 1.171,
+      "cubecl_fwd_bwd_us": 3.69,
+      "triton_fwd_bwd_us": 3.19,
+      "fwd_bwd_ratio_c_over_t": 1.157,
+      "cubecl_fwd_kernels": 1,
+      "triton_fwd_kernels": 1,
+      "cubecl_fwd_err": 1.627553167793394e-06,
+      "triton_fwd_err": 1.8918343087648282e-06,
+      "cubecl_bwd_err": 2.034002275053126e-06,
+      "triton_bwd_err": 1.7806949905718739e-06,
+      "cubecl_mass_err": null,
+      "triton_mass_err": null,
+      "cubecl_dec_rel": null,
+      "triton_dec_rel": null
+    },
+    {
+      "name": "softmax_64x512_f32",
+      "dtype": "float32",
+      "shape": [
+        64,
+        512
+      ],
+      "dim": -1,
+      "cubecl_fwd_us": 2.07,
+      "triton_fwd_us": 1.93,
+      "fwd_ratio_c_over_t": 1.073,
+      "cubecl_fwd_bwd_us": 3.83,
+      "triton_fwd_bwd_us": 3.46,
+      "fwd_bwd_ratio_c_over_t": 1.107,
+      "cubecl_fwd_kernels": 1,
+      "triton_fwd_kernels": 1,
+      "cubecl_fwd_err": 1.4388208835480754e-07,
+      "triton_fwd_err": 1.08341587035099e-07,
+      "cubecl_bwd_err": 3.063715364459707e-07,
+      "triton_bwd_err": 1.4584100366255015e-07,
+      "cubecl_mass_err": 1.6992639961799227e-07,
+      "triton_mass_err": 1.7702935561914046e-07,
+      "cubecl_dec_rel": null,
+      "triton_dec_rel": null
+    },
+    {
+      "name": "softmax_64x512_bf16",
+      "dtype": "bfloat16",
+      "shape": [
+        64,
+        512
+      ],
+      "dim": -1,
+      "cubecl_fwd_us": 2.12,
+      "triton_fwd_us": 1.89,
+      "fwd_ratio_c_over_t": 1.122,
+      "cubecl_fwd_bwd_us": 3.82,
+      "triton_fwd_bwd_us": 3.42,
+      "fwd_bwd_ratio_c_over_t": 1.117,
+      "cubecl_fwd_kernels": 1,
+      "triton_fwd_kernels": 1,
+      "cubecl_fwd_err": 0.0016685141694792183,
+      "triton_fwd_err": 0.0016685141694792183,
+      "cubecl_bwd_err": 0.0024237343771308373,
+      "triton_bwd_err": 0.0024237343771308373,
+      "cubecl_mass_err": 0.0016851167856657412,
+      "triton_mass_err": 0.0016851167856657412,
+      "cubecl_dec_rel": null,
+      "triton_dec_rel": null
+    },
+    {
+      "name": "log_softmax_64x512_f32",
+      "dtype": "float32",
+      "shape": [
+        64,
+        512
+      ],
+      "dim": -1,
+      "cubecl_fwd_us": 2.23,
+      "triton_fwd_us": 1.98,
+      "fwd_ratio_c_over_t": 1.126,
+      "cubecl_fwd_bwd_us": 3.87,
+      "triton_fwd_bwd_us": 3.68,
+      "fwd_bwd_ratio_c_over_t": 1.052,
+      "cubecl_fwd_kernels": 1,
+      "triton_fwd_kernels": 1,
+      "cubecl_fwd_err": 1.90997446125607e-06,
+      "triton_fwd_err": 1.90997446125607e-06,
+      "cubecl_bwd_err": 2.8987314308892564e-06,
+      "triton_bwd_err": 4.249566057268339e-06,
+      "cubecl_mass_err": null,
+      "triton_mass_err": null,
+      "cubecl_dec_rel": null,
+      "triton_dec_rel": null
+    },
+    {
+      "name": "softmax_300x4096_f32",
+      "dtype": "float32",
+      "shape": [
+        300,
+        4096
+      ],
+      "dim": -1,
+      "cubecl_fwd_us": 11.88,
+      "triton_fwd_us": 13.9,
+      "fwd_ratio_c_over_t": 0.855,
+      "cubecl_fwd_bwd_us": 24.79,
+      "triton_fwd_bwd_us": 28.62,
+      "fwd_bwd_ratio_c_over_t": 0.866,
+      "cubecl_fwd_kernels": 1,
+      "triton_fwd_kernels": 1,
+      "cubecl_fwd_err": 1.8789866440549474e-07,
+      "triton_fwd_err": 1.8789866440549474e-07,
+      "cubecl_bwd_err": 1.2503323962298474e-07,
+      "triton_bwd_err": 6.551072589955353e-08,
+      "cubecl_mass_err": 2.1020581431052676e-07,
+      "triton_mass_err": 2.1020581431052676e-07,
+      "cubecl_dec_rel": null,
+      "triton_dec_rel": null
+    },
+    {
+      "name": "softmax_300x4096_bf16",
+      "dtype": "bfloat16",
+      "shape": [
+        300,
+        4096
+      ],
+      "dim": -1,
+      "cubecl_fwd_us": 7.01,
+      "triton_fwd_us": 8.42,
+      "fwd_ratio_c_over_t": 0.833,
+      "cubecl_fwd_bwd_us": 14.09,
+      "triton_fwd_bwd_us": 15.26,
+      "fwd_bwd_ratio_c_over_t": 0.923,
+      "cubecl_fwd_kernels": 1,
+      "triton_fwd_kernels": 1,
+      "cubecl_fwd_err": 0.001932720553835976,
+      "triton_fwd_err": 0.001932720553835976,
+      "cubecl_bwd_err": 0.0012370236152863534,
+      "triton_bwd_err": 0.0012370236152863534,
+      "cubecl_mass_err": 0.002010090089399341,
+      "triton_mass_err": 0.002010090089399341,
+      "cubecl_dec_rel": null,
+      "triton_dec_rel": null
+    },
+    {
+      "name": "log_softmax_300x4096_f32",
+      "dtype": "float32",
+      "shape": [
+        300,
+        4096
+      ],
+      "dim": -1,
+      "cubecl_fwd_us": 11.66,
+      "triton_fwd_us": 12.47,
+      "fwd_ratio_c_over_t": 0.935,
+      "cubecl_fwd_bwd_us": 25.68,
+      "triton_fwd_bwd_us": 30.25,
+      "fwd_bwd_ratio_c_over_t": 0.849,
+      "cubecl_fwd_kernels": 1,
+      "triton_fwd_kernels": 1,
+      "cubecl_fwd_err": 2.0390757597965603e-06,
+      "triton_fwd_err": 2.0390757597965603e-06,
+      "cubecl_bwd_err": 1.3662340293763009e-05,
+      "triton_bwd_err": 1.0242652237479888e-05,
+      "cubecl_mass_err": null,
+      "triton_mass_err": null,
+      "cubecl_dec_rel": null,
+      "triton_dec_rel": null
+    },
+    {
+      "name": "softmax_2048x8192_f32",
+      "dtype": "float32",
+      "shape": [
+        2048,
+        8192
+      ],
+      "dim": -1,
+      "cubecl_fwd_us": 181.46,
+      "triton_fwd_us": 173.49,
+      "fwd_ratio_c_over_t": 1.046,
+      "cubecl_fwd_bwd_us": 408.16,
+      "triton_fwd_bwd_us": 495.37,
+      "fwd_bwd_ratio_c_over_t": 0.824,
+      "cubecl_fwd_kernels": 1,
+      "triton_fwd_kernels": 1,
+      "cubecl_fwd_err": 1.6579482065015583e-07,
+      "triton_fwd_err": 1.2155530015878213e-07,
+      "cubecl_bwd_err": 2.661649308177694e-07,
+      "triton_bwd_err": 8.919548766250784e-08,
+      "cubecl_mass_err": 2.1445200859560032e-07,
+      "triton_mass_err": 1.9632526404578243e-07,
+      "cubecl_dec_rel": null,
+      "triton_dec_rel": null
+    },
+    {
+      "name": "softmax_2048x8192_bf16",
+      "dtype": "bfloat16",
+      "shape": [
+        2048,
+        8192
+      ],
+      "dim": -1,
+      "cubecl_fwd_us": 86.36,
+      "triton_fwd_us": 87.33,
+      "fwd_ratio_c_over_t": 0.989,
+      "cubecl_fwd_bwd_us": 210.46,
+      "triton_fwd_bwd_us": 217.55,
+      "fwd_bwd_ratio_c_over_t": 0.967,
+      "cubecl_fwd_kernels": 1,
+      "triton_fwd_kernels": 1,
+      "cubecl_fwd_err": 0.0018934285791930572,
+      "triton_fwd_err": 0.0018934285791930572,
+      "cubecl_bwd_err": 0.0023703583249031768,
+      "triton_bwd_err": 0.0023703583249031768,
+      "cubecl_mass_err": 0.0019311359087907931,
+      "triton_mass_err": 0.0019311359087907931,
+      "cubecl_dec_rel": null,
+      "triton_dec_rel": null
+    },
+    {
+      "name": "log_softmax_2048x8192_f32",
+      "dtype": "float32",
+      "shape": [
+        2048,
+        8192
+      ],
+      "dim": -1,
+      "cubecl_fwd_us": 164.85,
+      "triton_fwd_us": 173.5,
+      "fwd_ratio_c_over_t": 0.95,
+      "cubecl_fwd_bwd_us": 406.43,
+      "triton_fwd_bwd_us": 424.48,
+      "fwd_bwd_ratio_c_over_t": 0.957,
+      "cubecl_fwd_kernels": 1,
+      "triton_fwd_kernels": 1,
+      "cubecl_fwd_err": 2.1165494565877907e-06,
+      "triton_fwd_err": 2.1165494565877907e-06,
+      "cubecl_bwd_err": 2.6760556380622802e-05,
+      "triton_bwd_err": 2.0708993304197065e-05,
+      "cubecl_mass_err": null,
+      "triton_mass_err": null,
+      "cubecl_dec_rel": null,
+      "triton_dec_rel": null
+    },
+    {
+      "name": "softmax_8x131072_f32",
+      "dtype": "float32",
+      "shape": [
+        8,
+        131072
+      ],
+      "dim": -1,
+      "cubecl_fwd_us": 18.9,
+      "triton_fwd_us": 15.78,
+      "fwd_ratio_c_over_t": 1.198,
+      "cubecl_fwd_bwd_us": 47.04,
+      "triton_fwd_bwd_us": 42.75,
+      "fwd_bwd_ratio_c_over_t": 1.1,
+      "cubecl_fwd_kernels": 3,
+      "triton_fwd_kernels": 3,
+      "cubecl_fwd_err": 3.6625980998072905e-09,
+      "triton_fwd_err": 8.778916621432487e-09,
+      "cubecl_bwd_err": 9.418327284738126e-09,
+      "triton_bwd_err": 9.418327284738126e-09,
+      "cubecl_mass_err": 8.794178607551828e-08,
+      "triton_mass_err": 1.1347190076449465e-07,
+      "cubecl_dec_rel": null,
+      "triton_dec_rel": null
+    },
+    {
+      "name": "softmax_8x131072_bf16",
+      "dtype": "bfloat16",
+      "shape": [
+        8,
+        131072
+      ],
+      "dim": -1,
+      "cubecl_fwd_us": 12.55,
+      "triton_fwd_us": 11.31,
+      "fwd_ratio_c_over_t": 1.11,
+      "cubecl_fwd_bwd_us": 26.2,
+      "triton_fwd_bwd_us": 24.08,
+      "fwd_bwd_ratio_c_over_t": 1.088,
+      "cubecl_fwd_kernels": 3,
+      "triton_fwd_kernels": 3,
+      "cubecl_fwd_err": 0.00010561898645940204,
+      "triton_fwd_err": 0.00010561898645940204,
+      "cubecl_bwd_err": 0.0004443358713871193,
+      "triton_bwd_err": 0.0004443358713871193,
+      "cubecl_mass_err": 0.00034858921755831496,
+      "triton_mass_err": 0.00034858921755831496,
+      "cubecl_dec_rel": null,
+      "triton_dec_rel": null
+    },
+    {
+      "name": "log_softmax_8x131072_f32",
+      "dtype": "float32",
+      "shape": [
+        8,
+        131072
+      ],
+      "dim": -1,
+      "cubecl_fwd_us": 19.03,
+      "triton_fwd_us": 15.88,
+      "fwd_ratio_c_over_t": 1.198,
+      "cubecl_fwd_bwd_us": 44.61,
+      "triton_fwd_bwd_us": 41.3,
+      "fwd_bwd_ratio_c_over_t": 1.08,
+      "cubecl_fwd_kernels": 3,
+      "triton_fwd_kernels": 3,
+      "cubecl_fwd_err": 2.214162051927815e-06,
+      "triton_fwd_err": 1.6745036539589364e-06,
+      "cubecl_bwd_err": 4.059407153533812e-06,
+      "triton_bwd_err": 5.750940953674899e-06,
+      "cubecl_mass_err": null,
+      "triton_mass_err": null,
+      "cubecl_dec_rel": null,
+      "triton_dec_rel": null
+    },
+    {
+      "name": "softmax_8x65539_f32",
+      "dtype": "float32",
+      "shape": [
+        8,
+        65539
+      ],
+      "dim": -1,
+      "cubecl_fwd_us": 12.78,
+      "triton_fwd_us": 10.08,
+      "fwd_ratio_c_over_t": 1.268,
+      "cubecl_fwd_bwd_us": 27.33,
+      "triton_fwd_bwd_us": 23.53,
+      "fwd_bwd_ratio_c_over_t": 1.161,
+      "cubecl_fwd_kernels": 3,
+      "triton_fwd_kernels": 3,
+      "cubecl_fwd_err": 4.787731100464043e-09,
+      "triton_fwd_err": 3.0949504903343694e-09,
+      "cubecl_bwd_err": 9.478379719984886e-09,
+      "triton_bwd_err": 9.478379719984886e-09,
+      "cubecl_mass_err": 8.374759552509659e-08,
+      "triton_mass_err": 5.6192529296339444e-08,
+      "cubecl_dec_rel": null,
+      "triton_dec_rel": null
+    },
+    {
+      "name": "softmax_8x65539_bf16",
+      "dtype": "bfloat16",
+      "shape": [
+        8,
+        65539
+      ],
+      "dim": -1,
+      "cubecl_fwd_us": 12.56,
+      "triton_fwd_us": 9.32,
+      "fwd_ratio_c_over_t": 1.348,
+      "cubecl_fwd_bwd_us": 20.73,
+      "triton_fwd_bwd_us": 17.0,
+      "fwd_bwd_ratio_c_over_t": 1.219,
+      "cubecl_fwd_kernels": 3,
+      "triton_fwd_kernels": 3,
+      "cubecl_fwd_err": 0.000813403606466645,
+      "triton_fwd_err": 0.000813403606466645,
+      "cubecl_bwd_err": 0.00036398252066079106,
+      "triton_bwd_err": 0.00036398252066079106,
+      "cubecl_mass_err": 0.0008131692524777634,
+      "triton_mass_err": 0.0008131692524777634,
+      "cubecl_dec_rel": null,
+      "triton_dec_rel": null
+    },
+    {
+      "name": "log_softmax_8x65539_f32",
+      "dtype": "float32",
+      "shape": [
+        8,
+        65539
+      ],
+      "dim": -1,
+      "cubecl_fwd_us": 13.29,
+      "triton_fwd_us": 9.93,
+      "fwd_ratio_c_over_t": 1.338,
+      "cubecl_fwd_bwd_us": 28.44,
+      "triton_fwd_bwd_us": 24.12,
+      "fwd_bwd_ratio_c_over_t": 1.179,
+      "cubecl_fwd_kernels": 3,
+      "triton_fwd_kernels": 3,
+      "cubecl_fwd_err": 1.7073321210148151e-06,
+      "triton_fwd_err": 1.7073321210148151e-06,
+      "cubecl_bwd_err": 4.482751762679982e-06,
+      "triton_bwd_err": 2.3337529668765455e-06,
+      "cubecl_mass_err": null,
+      "triton_mass_err": null,
+      "cubecl_dec_rel": null,
+      "triton_dec_rel": null
+    },
+    {
+      "name": "softmax_col_1024x128_f32",
+      "dtype": "float32",
+      "shape": [
+        1024,
+        128
+      ],
+      "dim": 0,
+      "cubecl_fwd_us": 7.97,
+      "triton_fwd_us": 7.49,
+      "fwd_ratio_c_over_t": 1.064,
+      "cubecl_fwd_bwd_us": 14.49,
+      "triton_fwd_bwd_us": 12.5,
+      "fwd_bwd_ratio_c_over_t": 1.159,
+      "cubecl_fwd_kernels": 3,
+      "triton_fwd_kernels": 3,
+      "cubecl_fwd_err": 1.671630515120981e-07,
+      "triton_fwd_err": 1.671630515120981e-07,
+      "cubecl_bwd_err": 1.5972661621121986e-07,
+      "triton_bwd_err": 1.0849428527803795e-07,
+      "cubecl_mass_err": 1.6928254564785306e-07,
+      "triton_mass_err": 1.6928254564785306e-07,
+      "cubecl_dec_rel": null,
+      "triton_dec_rel": null
+    },
+    {
+      "name": "log_softmax_col_1024x128_f32",
+      "dtype": "float32",
+      "shape": [
+        1024,
+        128
+      ],
+      "dim": 0,
+      "cubecl_fwd_us": 7.47,
+      "triton_fwd_us": 7.09,
+      "fwd_ratio_c_over_t": 1.054,
+      "cubecl_fwd_bwd_us": 13.25,
+      "triton_fwd_bwd_us": 12.39,
+      "fwd_bwd_ratio_c_over_t": 1.069,
+      "cubecl_fwd_kernels": 3,
+      "triton_fwd_kernels": 3,
+      "cubecl_fwd_err": 2.013591640093182e-06,
+      "triton_fwd_err": 2.013591640093182e-06,
+      "cubecl_bwd_err": 3.570882917358631e-06,
+      "triton_bwd_err": 3.570882917358631e-06,
+      "cubecl_mass_err": null,
+      "triton_mass_err": null,
+      "cubecl_dec_rel": null,
+      "triton_dec_rel": null
+    },
+    {
+      "name": "softmax_1024x4096_f64",
+      "dtype": "float64",
+      "shape": [
+        1024,
+        4096
+      ],
+      "dim": -1,
+      "cubecl_fwd_us": 986.99,
+      "triton_fwd_us": 1284.18,
+      "fwd_ratio_c_over_t": 0.769,
+      "cubecl_fwd_bwd_us": 1114.55,
+      "triton_fwd_bwd_us": 1408.37,
+      "fwd_bwd_ratio_c_over_t": 0.791,
+      "cubecl_fwd_kernels": 1,
+      "triton_fwd_kernels": 1,
+      "cubecl_fwd_err": 3.3306690738754696e-16,
+      "triton_fwd_err": 4.440892098500626e-16,
+      "cubecl_bwd_err": 2.220446049250313e-16,
+      "triton_bwd_err": 2.7755575615628914e-16,
+      "cubecl_mass_err": 6.661338147750939e-16,
+      "triton_mass_err": 6.661338147750939e-16,
+      "cubecl_dec_rel": null,
+      "triton_dec_rel": null
+    },
+    {
+      "name": "log_softmax_1024x4096_f64",
+      "dtype": "float64",
+      "shape": [
+        1024,
+        4096
+      ],
+      "dim": -1,
+      "cubecl_fwd_us": 618.96,
+      "triton_fwd_us": 977.95,
+      "fwd_ratio_c_over_t": 0.633,
+      "cubecl_fwd_bwd_us": 937.88,
+      "triton_fwd_bwd_us": 1259.25,
+      "fwd_bwd_ratio_c_over_t": 0.745,
+      "cubecl_fwd_kernels": 1,
+      "triton_fwd_kernels": 1,
+      "cubecl_fwd_err": 3.552713678800501e-15,
+      "triton_fwd_err": 3.552713678800501e-15,
+      "cubecl_bwd_err": 4.263256414560601e-14,
+      "triton_bwd_err": 5.684341886080802e-14,
+      "cubecl_mass_err": null,
+      "triton_mass_err": null,
+      "cubecl_dec_rel": null,
+      "triton_dec_rel": null
+    },
+    {
+      "name": "softmax_wide_16x4096_f32",
+      "dtype": "float32",
+      "shape": [
+        16,
+        4096
+      ],
+      "dim": -1,
+      "cubecl_fwd_us": 3.82,
+      "triton_fwd_us": 3.53,
+      "fwd_ratio_c_over_t": 1.082,
+      "cubecl_fwd_bwd_us": 6.38,
+      "triton_fwd_bwd_us": 5.96,
+      "fwd_bwd_ratio_c_over_t": 1.07,
+      "cubecl_fwd_kernels": 1,
+      "triton_fwd_kernels": 1,
+      "cubecl_fwd_err": 9.079158319255654e-10,
+      "triton_fwd_err": 4.422545446178261e-10,
+      "cubecl_bwd_err": 1.932312436794814e-09,
+      "triton_bwd_err": 1.1653050364934803e-09,
+      "cubecl_mass_err": 9.318006455316663e-08,
+      "triton_mass_err": 8.923406458194449e-10,
+      "cubecl_dec_rel": 2.3069648654296014e-07,
+      "triton_dec_rel": 1.4901613095270072e-07
+    },
+    {
+      "name": "softmax_wide_16x4096_f64",
+      "dtype": "float64",
+      "shape": [
+        16,
+        4096
+      ],
+      "dim": -1,
+      "cubecl_fwd_us": 86.67,
+      "triton_fwd_us": 115.02,
+      "fwd_ratio_c_over_t": 0.754,
+      "cubecl_fwd_bwd_us": 85.32,
+      "triton_fwd_bwd_us": 118.55,
+      "fwd_bwd_ratio_c_over_t": 0.72,
+      "cubecl_fwd_kernels": 1,
+      "triton_fwd_kernels": 1,
+      "cubecl_fwd_err": 5.204170427930421e-18,
+      "triton_fwd_err": 3.469446951953614e-18,
+      "cubecl_bwd_err": 1.3877787807814457e-17,
+      "triton_bwd_err": 1.3877787807814457e-17,
+      "cubecl_mass_err": 2.220446049250313e-16,
+      "triton_mass_err": 1.1102230246251565e-16,
+      "cubecl_dec_rel": 3.843144562089615e-16,
+      "triton_dec_rel": 2.5279176815827473e-16
+    }
+  ],
+  "raw": {
+    "cubecl": {
+      "backend": "cubecl",
+      "device": "NVIDIA GeForce RTX 3090",
+      "torch_version": "2.14.1+cu130",
+      "workloads": [
+        {
+          "name": "softmax_64x128_f32",
+          "op": "softmax",
+          "shape": [
+            64,
+            128
+          ],
+          "dim": -1,
+          "dtype": "float32",
+          "kind": "normal",
+          "fwd_us": 1.85,
+          "fwd_bwd_us": 3.42,
+          "fwd_kernels": [
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_4_d2a852ce",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.85
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_4_d2a852ce",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.86
+            },
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_4_708a9f57",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.57
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 6.334545454844687e-08,
+          "fwd_max_rel_vs_fp64": 1.111523891642128e-06,
+          "bwd_max_abs_vs_fp64": 8.249214597522148e-08,
+          "mass_err": 1.4145047799729582e-07,
+          "min_prob": 1.8635077925210908e-09,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "softmax_64x128_bf16",
+          "op": "softmax",
+          "shape": [
+            64,
+            128
+          ],
+          "dim": -1,
+          "dtype": "bfloat16",
+          "kind": "normal",
+          "fwd_us": 1.94,
+          "fwd_bwd_us": 3.48,
+          "fwd_kernels": [
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_8_828dd4bb",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.94
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_8_828dd4bb",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.9
+            },
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_8_d97e7156",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.58
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 0.0019239288841113034,
+          "fwd_max_rel_vs_fp64": 0.0038713026349538886,
+          "bwd_max_abs_vs_fp64": 0.0017850989780857363,
+          "mass_err": 0.002046616980805993,
+          "min_prob": 1.82626536116004e-09,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "log_softmax_64x128_f32",
+          "op": "log_softmax",
+          "shape": [
+            64,
+            128
+          ],
+          "dim": -1,
+          "dtype": "float32",
+          "kind": "normal",
+          "fwd_us": 2.12,
+          "fwd_bwd_us": 3.69,
+          "fwd_kernels": [
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_4_4acf73a6",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 2.12
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_4_4acf73a6",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.94
+            },
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_4_bb76260f",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.75
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 1.627553167793394e-06,
+          "fwd_max_rel_vs_fp64": 4.969508309869215e-07,
+          "bwd_max_abs_vs_fp64": 2.034002275053126e-06,
+          "mass_err": null,
+          "min_prob": null,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "softmax_64x512_f32",
+          "op": "softmax",
+          "shape": [
+            64,
+            512
+          ],
+          "dim": -1,
+          "dtype": "float32",
+          "kind": "normal",
+          "fwd_us": 2.07,
+          "fwd_bwd_us": 3.83,
+          "fwd_kernels": [
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_4_c6527450",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 2.07
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_4_c6527450",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 2.08
+            },
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_4_9d0b8d12",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.75
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 1.4388208835480754e-07,
+          "fwd_max_rel_vs_fp64": 1.1888991117887834e-06,
+          "bwd_max_abs_vs_fp64": 3.063715364459707e-07,
+          "mass_err": 1.6992639961799227e-07,
+          "min_prob": 4.943160464287999e-11,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "softmax_64x512_bf16",
+          "op": "softmax",
+          "shape": [
+            64,
+            512
+          ],
+          "dim": -1,
+          "dtype": "bfloat16",
+          "kind": "normal",
+          "fwd_us": 2.12,
+          "fwd_bwd_us": 3.82,
+          "fwd_kernels": [
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_8_2c0b8851",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 2.12
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_8_2c0b8851",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 2.11
+            },
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_8_bf01e144",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.71
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 0.0016685141694792183,
+          "fwd_max_rel_vs_fp64": 0.0038643579971346887,
+          "bwd_max_abs_vs_fp64": 0.0024237343771308373,
+          "mass_err": 0.0016851167856657412,
+          "min_prob": 4.865796654485166e-11,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "log_softmax_64x512_f32",
+          "op": "log_softmax",
+          "shape": [
+            64,
+            512
+          ],
+          "dim": -1,
+          "dtype": "float32",
+          "kind": "normal",
+          "fwd_us": 2.23,
+          "fwd_bwd_us": 3.87,
+          "fwd_kernels": [
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_4_d4404d64",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 2.23
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_4_d4404d64",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 2.08
+            },
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_4_92520df5",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.79
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 1.90997446125607e-06,
+          "fwd_max_rel_vs_fp64": 1.4477885381234354e-06,
+          "bwd_max_abs_vs_fp64": 2.8987314308892564e-06,
+          "mass_err": null,
+          "min_prob": null,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "softmax_300x4096_f32",
+          "op": "softmax",
+          "shape": [
+            300,
+            4096
+          ],
+          "dim": -1,
+          "dtype": "float32",
+          "kind": "normal",
+          "fwd_us": 11.88,
+          "fwd_bwd_us": 24.79,
+          "fwd_kernels": [
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_4_bb77c9bf",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 11.88
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_4_bfc966a6",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 12.86
+            },
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_4_bb77c9bf",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 11.93
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 1.8789866440549474e-07,
+          "fwd_max_rel_vs_fp64": 1.29645241542615e-06,
+          "bwd_max_abs_vs_fp64": 1.2503323962298474e-07,
+          "mass_err": 2.1020581431052676e-07,
+          "min_prob": 1.4128904209792514e-12,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "softmax_300x4096_bf16",
+          "op": "softmax",
+          "shape": [
+            300,
+            4096
+          ],
+          "dim": -1,
+          "dtype": "bfloat16",
+          "kind": "normal",
+          "fwd_us": 7.01,
+          "fwd_bwd_us": 14.09,
+          "fwd_kernels": [
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_8_bf990234",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 7.01
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_8_bf990234",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 7.84
+            },
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_8_2d6c617f",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 6.25
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 0.001932720553835976,
+          "fwd_max_rel_vs_fp64": 0.003890764884981463,
+          "bwd_max_abs_vs_fp64": 0.0012370236152863534,
+          "mass_err": 0.002010090089399341,
+          "min_prob": 1.4352963262354024e-12,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "log_softmax_300x4096_f32",
+          "op": "log_softmax",
+          "shape": [
+            300,
+            4096
+          ],
+          "dim": -1,
+          "dtype": "float32",
+          "kind": "normal",
+          "fwd_us": 11.66,
+          "fwd_bwd_us": 25.68,
+          "fwd_kernels": [
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_4_1a973e88",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 11.66
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_4_b4686e2f",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 13.71
+            },
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_4_1a973e88",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 11.97
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 2.0390757597965603e-06,
+          "fwd_max_rel_vs_fp64": 1.6515219404617856e-06,
+          "bwd_max_abs_vs_fp64": 1.3662340293763009e-05,
+          "mass_err": null,
+          "min_prob": null,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "softmax_2048x8192_f32",
+          "op": "softmax",
+          "shape": [
+            2048,
+            8192
+          ],
+          "dim": -1,
+          "dtype": "float32",
+          "kind": "normal",
+          "fwd_us": 181.46,
+          "fwd_bwd_us": 408.16,
+          "fwd_kernels": [
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_4_e7dfcad0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 181.46
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_4_be4fae80",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 243.59
+            },
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_4_e7dfcad0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 164.57
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 1.6579482065015583e-07,
+          "fwd_max_rel_vs_fp64": 1.2998308996105416e-06,
+          "bwd_max_abs_vs_fp64": 2.661649308177694e-07,
+          "mass_err": 2.1445200859560032e-07,
+          "min_prob": 8.12220367460599e-14,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "softmax_2048x8192_bf16",
+          "op": "softmax",
+          "shape": [
+            2048,
+            8192
+          ],
+          "dim": -1,
+          "dtype": "bfloat16",
+          "kind": "normal",
+          "fwd_us": 86.36,
+          "fwd_bwd_us": 210.46,
+          "fwd_kernels": [
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_8_034d9398",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 86.36
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_8_89f19cb0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 124.59
+            },
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_8_034d9398",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 85.87
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 0.0018934285791930572,
+          "fwd_max_rel_vs_fp64": 0.0038909132025258383,
+          "bwd_max_abs_vs_fp64": 0.0023703583249031768,
+          "mass_err": 0.0019311359087907931,
+          "min_prob": 8.748557434046234e-14,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "log_softmax_2048x8192_f32",
+          "op": "log_softmax",
+          "shape": [
+            2048,
+            8192
+          ],
+          "dim": -1,
+          "dtype": "float32",
+          "kind": "normal",
+          "fwd_us": 164.85,
+          "fwd_bwd_us": 406.43,
+          "fwd_kernels": [
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_4_0113d96a",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 164.85
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_4_32614a92",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 243.34
+            },
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_4_0113d96a",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 163.09
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 2.1165494565877907e-06,
+          "fwd_max_rel_vs_fp64": 1.0866528383466736e-06,
+          "bwd_max_abs_vs_fp64": 2.6760556380622802e-05,
+          "mass_err": null,
+          "min_prob": null,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "softmax_8x131072_f32",
+          "op": "softmax",
+          "shape": [
+            8,
+            131072
+          ],
+          "dim": -1,
+          "dtype": "float32",
+          "kind": "normal",
+          "fwd_us": 18.9,
+          "fwd_bwd_us": 47.04,
+          "fwd_kernels": [
+            {
+              "name": "cubecl5_bfcaa94944e0f21e",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 9.7
+            },
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_4_368720e7",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 6.88
+            },
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_4_84feda57",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 2.33
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "cubecl5_13d18c3fcafeb528",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 12.26
+            },
+            {
+              "name": "cube_staged_reduce_kernel_in_f32_acc_f32_out_f32_idx_f32_n_4_k_1_out_v_1_bedcac92",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 10.98
+            },
+            {
+              "name": "cubecl5_bfcaa94944e0f21e",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 10.9
+            },
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_4_368720e7",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 9.24
+            },
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_4_84feda57",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 2.1
+            },
+            {
+              "name": "cube_staged_reduce_kernel_in_f32_acc_f32_out_f32_idx_f32_n_4_k_1_out_v_1_ccefc5fe",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.57
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 3.6625980998072905e-09,
+          "fwd_max_rel_vs_fp64": 1.1892429672380437e-06,
+          "bwd_max_abs_vs_fp64": 9.418327284738126e-09,
+          "mass_err": 8.794178607551828e-08,
+          "min_prob": 4.7416477482690317e-14,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "softmax_8x131072_bf16",
+          "op": "softmax",
+          "shape": [
+            8,
+            131072
+          ],
+          "dim": -1,
+          "dtype": "bfloat16",
+          "kind": "normal",
+          "fwd_us": 12.55,
+          "fwd_bwd_us": 26.2,
+          "fwd_kernels": [
+            {
+              "name": "cubecl5_dc5b3808ebc344ae",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 5.3
+            },
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_8_104b9c33",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 5.06
+            },
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_4_84feda57",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 2.19
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "cubecl5_dc5b3808ebc344ae",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 6.56
+            },
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_8_104b9c33",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 6.43
+            },
+            {
+              "name": "cube_staged_reduce_kernel_in_f32_acc_f32_out_f32_idx_f32_n_4_k_1_out_v_1_f84098c3",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 5.12
+            },
+            {
+              "name": "cubecl5_9809b95094abbd56",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 4.56
+            },
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_4_84feda57",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 2.06
+            },
+            {
+              "name": "cube_staged_reduce_kernel_in_f32_acc_f32_out_f32_idx_f32_n_4_k_1_out_v_1_ccefc5fe",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.47
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 0.00010561898645940204,
+          "fwd_max_rel_vs_fp64": 0.0038888327722994046,
+          "bwd_max_abs_vs_fp64": 0.0004443358713871193,
+          "mass_err": 0.00034858921755831496,
+          "min_prob": 4.773959005888173e-14,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "log_softmax_8x131072_f32",
+          "op": "log_softmax",
+          "shape": [
+            8,
+            131072
+          ],
+          "dim": -1,
+          "dtype": "float32",
+          "kind": "normal",
+          "fwd_us": 19.03,
+          "fwd_bwd_us": 44.61,
+          "fwd_kernels": [
+            {
+              "name": "cubecl5_12cf7add9cad4cdc",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 9.99
+            },
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_4_368720e7",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 6.7
+            },
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_4_84feda57",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 2.33
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "cubecl5_43f2b61d3c754fb1",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 12.99
+            },
+            {
+              "name": "cubecl5_12cf7add9cad4cdc",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 11.24
+            },
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_4_368720e7",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 8.73
+            },
+            {
+              "name": "cube_staged_reduce_kernel_in_f32_acc_f32_out_f32_idx_f32_n_4_k_1_out_v_1_2b561cef",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 8.14
+            },
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_4_84feda57",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 2.06
+            },
+            {
+              "name": "cube_staged_reduce_kernel_in_f32_acc_f32_out_f32_idx_f32_n_4_k_1_out_v_1_ccefc5fe",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.46
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 2.214162051927815e-06,
+          "fwd_max_rel_vs_fp64": 1.1024163252078339e-07,
+          "bwd_max_abs_vs_fp64": 4.059407153533812e-06,
+          "mass_err": null,
+          "min_prob": null,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "softmax_8x65539_f32",
+          "op": "softmax",
+          "shape": [
+            8,
+            65539
+          ],
+          "dim": -1,
+          "dtype": "float32",
+          "kind": "normal",
+          "fwd_us": 12.78,
+          "fwd_bwd_us": 27.33,
+          "fwd_kernels": [
+            {
+              "name": "cubecl5_9dccbefb1a58ccc4",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 6.47
+            },
+            {
+              "name": "cubecl5_df7ca87658cd43ed",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 4.1
+            },
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_1_a70f4afa",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 2.21
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "cubecl5_9dccbefb1a58ccc4",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 9.04
+            },
+            {
+              "name": "cubecl5_d790b975cf01ec0e",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 6.35
+            },
+            {
+              "name": "cubecl5_2552804eda1a928b",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 4.32
+            },
+            {
+              "name": "cubecl5_df7ca87658cd43ed",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 4.05
+            },
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_1_a70f4afa",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 2.08
+            },
+            {
+              "name": "cube_staged_reduce_kernel_in_f32_acc_f32_out_f32_idx_f32_n_1_k_1_out_v_1_eb86c8e8",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.49
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 4.787731100464043e-09,
+          "fwd_max_rel_vs_fp64": 1.1886133119072215e-06,
+          "bwd_max_abs_vs_fp64": 9.478379719984886e-09,
+          "mass_err": 8.374759552509659e-08,
+          "min_prob": 1.008569042084545e-13,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "softmax_8x65539_bf16",
+          "op": "softmax",
+          "shape": [
+            8,
+            65539
+          ],
+          "dim": -1,
+          "dtype": "bfloat16",
+          "kind": "normal",
+          "fwd_us": 12.56,
+          "fwd_bwd_us": 20.73,
+          "fwd_kernels": [
+            {
+              "name": "cubecl5_52f285def89ab9a1",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 6.37
+            },
+            {
+              "name": "cubecl5_c456921848ba0912",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 4.02
+            },
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_1_a70f4afa",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 2.17
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "cubecl5_52f285def89ab9a1",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 6.26
+            },
+            {
+              "name": "cubecl5_c69fb66e4c71fb68",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 4.01
+            },
+            {
+              "name": "cubecl5_c456921848ba0912",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 3.79
+            },
+            {
+              "name": "cubecl5_9fb3a31c282e7891",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 3.24
+            },
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_1_a70f4afa",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 2.0
+            },
+            {
+              "name": "cube_staged_reduce_kernel_in_f32_acc_f32_out_f32_idx_f32_n_1_k_1_out_v_1_eb86c8e8",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.43
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 0.000813403606466645,
+          "fwd_max_rel_vs_fp64": 0.0038761073148668845,
+          "bwd_max_abs_vs_fp64": 0.00036398252066079106,
+          "mass_err": 0.0008131692524777634,
+          "min_prob": 1.0169642905566434e-13,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "log_softmax_8x65539_f32",
+          "op": "log_softmax",
+          "shape": [
+            8,
+            65539
+          ],
+          "dim": -1,
+          "dtype": "float32",
+          "kind": "normal",
+          "fwd_us": 13.29,
+          "fwd_bwd_us": 28.44,
+          "fwd_kernels": [
+            {
+              "name": "cubecl5_9dccbefb1a58ccc4",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 6.56
+            },
+            {
+              "name": "cubecl5_4bc7f1d6920224e2",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 4.56
+            },
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_1_a70f4afa",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 2.17
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "cubecl5_9dccbefb1a58ccc4",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 9.29
+            },
+            {
+              "name": "cubecl5_bfb14e7171c1ede9",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 5.61
+            },
+            {
+              "name": "cubecl5_3daffea6991515eb",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 5.51
+            },
+            {
+              "name": "cubecl5_4bc7f1d6920224e2",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 4.54
+            },
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_1_a70f4afa",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 2.04
+            },
+            {
+              "name": "cube_staged_reduce_kernel_in_f32_acc_f32_out_f32_idx_f32_n_1_k_1_out_v_1_eb86c8e8",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.46
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 1.7073321210148151e-06,
+          "fwd_max_rel_vs_fp64": 9.971338045948555e-08,
+          "bwd_max_abs_vs_fp64": 4.482751762679982e-06,
+          "mass_err": null,
+          "min_prob": null,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "softmax_col_1024x128_f32",
+          "op": "softmax",
+          "shape": [
+            1024,
+            128
+          ],
+          "dim": 0,
+          "dtype": "float32",
+          "kind": "normal",
+          "fwd_us": 7.97,
+          "fwd_bwd_us": 14.49,
+          "fwd_kernels": [
+            {
+              "name": "cubecl5_e88ed60dd18b6a53",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 3.36
+            },
+            {
+              "name": "cubecl5_68e74fb8f6df3f45",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 2.95
+            },
+            {
+              "name": "cubecl5_3e132d5d35e4be66",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.66
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "cubecl5_e88ed60dd18b6a53",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 3.22
+            },
+            {
+              "name": "cube_staged_reduce_kernel_in_f32_acc_f32_out_f32_idx_f32_n_4_k_1_out_v_4_6acd693d",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 3.18
+            },
+            {
+              "name": "cubecl5_68e74fb8f6df3f45",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 2.46
+            },
+            {
+              "name": "cubecl5_d8a4c84e4e7f9eef",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 2.3
+            },
+            {
+              "name": "cube_staged_reduce_kernel_in_f32_acc_f32_out_f32_idx_f32_n_4_k_1_out_v_4_9237b24b",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.8
+            },
+            {
+              "name": "cubecl5_3e132d5d35e4be66",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.54
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 1.671630515120981e-07,
+          "fwd_max_rel_vs_fp64": 1.2390585757726005e-06,
+          "bwd_max_abs_vs_fp64": 1.5972661621121986e-07,
+          "mass_err": 1.6928254564785306e-07,
+          "min_prob": 3.2426155944370594e-12,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "log_softmax_col_1024x128_f32",
+          "op": "log_softmax",
+          "shape": [
+            1024,
+            128
+          ],
+          "dim": 0,
+          "dtype": "float32",
+          "kind": "normal",
+          "fwd_us": 7.47,
+          "fwd_bwd_us": 13.25,
+          "fwd_kernels": [
+            {
+              "name": "cubecl5_e88ed60dd18b6a53",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 3.44
+            },
+            {
+              "name": "cubecl5_c5ede589d18c0906",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 2.35
+            },
+            {
+              "name": "cubecl5_3e132d5d35e4be66",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.68
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "cubecl5_e88ed60dd18b6a53",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 3.09
+            },
+            {
+              "name": "cube_staged_reduce_kernel_in_f32_acc_f32_out_f32_idx_f32_n_4_k_1_out_v_4_ef0a7472",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 2.71
+            },
+            {
+              "name": "cubecl5_a741d135c4058d3b",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 2.18
+            },
+            {
+              "name": "cubecl5_c5ede589d18c0906",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 2.07
+            },
+            {
+              "name": "cube_staged_reduce_kernel_in_f32_acc_f32_out_f32_idx_f32_n_4_k_1_out_v_4_9237b24b",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.73
+            },
+            {
+              "name": "cubecl5_3e132d5d35e4be66",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.48
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 2.013591640093182e-06,
+          "fwd_max_rel_vs_fp64": 9.430984030719847e-06,
+          "bwd_max_abs_vs_fp64": 3.570882917358631e-06,
+          "mass_err": null,
+          "min_prob": null,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "softmax_1024x4096_f64",
+          "op": "softmax",
+          "shape": [
+            1024,
+            4096
+          ],
+          "dim": -1,
+          "dtype": "float64",
+          "kind": "normal",
+          "fwd_us": 986.99,
+          "fwd_bwd_us": 1114.55,
+          "fwd_kernels": [
+            {
+              "name": "cube_compose_held_kernel_acc_f64_n_2_585ebf84",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 986.99
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "cube_compose_held_kernel_acc_f64_n_2_585ebf84",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 987.59
+            },
+            {
+              "name": "cube_compose_held_kernel_acc_f64_n_2_e77d74cc",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 126.95
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 3.3306690738754696e-16,
+          "fwd_max_rel_vs_fp64": 6.833529882494673e-16,
+          "bwd_max_abs_vs_fp64": 2.220446049250313e-16,
+          "mass_err": 6.661338147750939e-16,
+          "min_prob": 1.5388402168363716e-12,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "log_softmax_1024x4096_f64",
+          "op": "log_softmax",
+          "shape": [
+            1024,
+            4096
+          ],
+          "dim": -1,
+          "dtype": "float64",
+          "kind": "normal",
+          "fwd_us": 618.96,
+          "fwd_bwd_us": 937.88,
+          "fwd_kernels": [
+            {
+              "name": "cube_compose_held_kernel_acc_f64_n_2_9bebad95",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 618.96
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "cube_compose_held_kernel_acc_f64_n_2_9bebad95",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 612.78
+            },
+            {
+              "name": "cube_compose_held_kernel_acc_f64_n_2_d476b364",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 325.1
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 3.552713678800501e-15,
+          "fwd_max_rel_vs_fp64": 1.835778658768602e-15,
+          "bwd_max_abs_vs_fp64": 4.263256414560601e-14,
+          "mass_err": null,
+          "min_prob": null,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "softmax_wide_16x4096_f32",
+          "op": "softmax",
+          "shape": [
+            16,
+            4096
+          ],
+          "dim": -1,
+          "dtype": "float32",
+          "kind": "wide_f32",
+          "fwd_us": 3.82,
+          "fwd_bwd_us": 6.38,
+          "fwd_kernels": [
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_4_f5b08ab8",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 3.82
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_4_f5b08ab8",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 3.68
+            },
+            {
+              "name": "cube_compose_held_kernel_acc_f32_n_4_2adc09f1",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 2.7
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 9.079158319255654e-10,
+          "fwd_max_rel_vs_fp64": 2.3069648656103003e-07,
+          "bwd_max_abs_vs_fp64": 1.932312436794814e-09,
+          "mass_err": 9.318006455316663e-08,
+          "min_prob": 1.0042141597443877e-11,
+          "decimal_max_rel": 2.3069648654296014e-07,
+          "finite": true
+        },
+        {
+          "name": "softmax_wide_16x4096_f64",
+          "op": "softmax",
+          "shape": [
+            16,
+            4096
+          ],
+          "dim": -1,
+          "dtype": "float64",
+          "kind": "wide_f64",
+          "fwd_us": 86.67,
+          "fwd_bwd_us": 85.32,
+          "fwd_kernels": [
+            {
+              "name": "cube_compose_held_kernel_acc_f64_n_2_102d8059",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 86.67
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "cube_compose_held_kernel_acc_f64_n_2_102d8059",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 78.41
+            },
+            {
+              "name": "cube_compose_held_kernel_acc_f64_n_2_1cd4e702",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 6.91
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 5.204170427930421e-18,
+          "fwd_max_rel_vs_fp64": 4.433900085862516e-16,
+          "bwd_max_abs_vs_fp64": 1.3877787807814457e-17,
+          "mass_err": 2.220446049250313e-16,
+          "min_prob": 6.737887720456816e-33,
+          "decimal_max_rel": 3.843144562089615e-16,
+          "finite": true
+        }
+      ]
+    },
+    "triton": {
+      "backend": "triton",
+      "device": "NVIDIA GeForce RTX 3090",
+      "torch_version": "2.14.1+cu130",
+      "workloads": [
+        {
+          "name": "softmax_64x128_f32",
+          "op": "softmax",
+          "shape": [
+            64,
+            128
+          ],
+          "dim": -1,
+          "dtype": "float32",
+          "kind": "normal",
+          "fwd_us": 1.64,
+          "fwd_bwd_us": 3.13,
+          "fwd_kernels": [
+            {
+              "name": "triton_per_fused__softmax_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.64
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "triton_per_fused__softmax_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.65
+            },
+            {
+              "name": "triton_per_fused__softmax_backward_data_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.48
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 9.931512656713437e-08,
+          "fwd_max_rel_vs_fp64": 1.1389202479178268e-06,
+          "bwd_max_abs_vs_fp64": 7.736641285949197e-08,
+          "mass_err": 1.227397916636619e-07,
+          "min_prob": 1.8635077925210908e-09,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "softmax_64x128_bf16",
+          "op": "softmax",
+          "shape": [
+            64,
+            128
+          ],
+          "dim": -1,
+          "dtype": "bfloat16",
+          "kind": "normal",
+          "fwd_us": 1.77,
+          "fwd_bwd_us": 3.15,
+          "fwd_kernels": [
+            {
+              "name": "triton_per_fused__softmax_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.77
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "triton_per_fused__softmax_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.66
+            },
+            {
+              "name": "triton_per_fused__softmax_backward_data_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.49
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 0.0019239288841113034,
+          "fwd_max_rel_vs_fp64": 0.0038713026349538886,
+          "bwd_max_abs_vs_fp64": 0.0017850989780857363,
+          "mass_err": 0.002046616980805993,
+          "min_prob": 1.82626536116004e-09,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "log_softmax_64x128_f32",
+          "op": "log_softmax",
+          "shape": [
+            64,
+            128
+          ],
+          "dim": -1,
+          "dtype": "float32",
+          "kind": "normal",
+          "fwd_us": 1.81,
+          "fwd_bwd_us": 3.19,
+          "fwd_kernels": [
+            {
+              "name": "triton_per_fused__log_softmax_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.81
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "triton_per_fused__log_softmax_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.71
+            },
+            {
+              "name": "triton_per_fused__log_softmax_backward_data_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.48
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 1.8918343087648282e-06,
+          "fwd_max_rel_vs_fp64": 8.309339565572076e-07,
+          "bwd_max_abs_vs_fp64": 1.7806949905718739e-06,
+          "mass_err": null,
+          "min_prob": null,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "softmax_64x512_f32",
+          "op": "softmax",
+          "shape": [
+            64,
+            512
+          ],
+          "dim": -1,
+          "dtype": "float32",
+          "kind": "normal",
+          "fwd_us": 1.93,
+          "fwd_bwd_us": 3.46,
+          "fwd_kernels": [
+            {
+              "name": "triton_per_fused__softmax_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.93
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "triton_per_fused__softmax_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.84
+            },
+            {
+              "name": "triton_per_fused__softmax_backward_data_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.62
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 1.08341587035099e-07,
+          "fwd_max_rel_vs_fp64": 1.1455960125557083e-06,
+          "bwd_max_abs_vs_fp64": 1.4584100366255015e-07,
+          "mass_err": 1.7702935561914046e-07,
+          "min_prob": 4.943160464287999e-11,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "softmax_64x512_bf16",
+          "op": "softmax",
+          "shape": [
+            64,
+            512
+          ],
+          "dim": -1,
+          "dtype": "bfloat16",
+          "kind": "normal",
+          "fwd_us": 1.89,
+          "fwd_bwd_us": 3.42,
+          "fwd_kernels": [
+            {
+              "name": "triton_per_fused__softmax_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.89
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "triton_per_fused__softmax_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.82
+            },
+            {
+              "name": "triton_per_fused__softmax_backward_data_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.6
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 0.0016685141694792183,
+          "fwd_max_rel_vs_fp64": 0.0038643579971346887,
+          "bwd_max_abs_vs_fp64": 0.0024237343771308373,
+          "mass_err": 0.0016851167856657412,
+          "min_prob": 4.865796654485166e-11,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "log_softmax_64x512_f32",
+          "op": "log_softmax",
+          "shape": [
+            64,
+            512
+          ],
+          "dim": -1,
+          "dtype": "float32",
+          "kind": "normal",
+          "fwd_us": 1.98,
+          "fwd_bwd_us": 3.68,
+          "fwd_kernels": [
+            {
+              "name": "triton_per_fused__log_softmax_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.98
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "triton_per_fused__log_softmax_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.97
+            },
+            {
+              "name": "triton_per_fused__log_softmax_backward_data_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.72
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 1.90997446125607e-06,
+          "fwd_max_rel_vs_fp64": 9.905511214460358e-07,
+          "bwd_max_abs_vs_fp64": 4.249566057268339e-06,
+          "mass_err": null,
+          "min_prob": null,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "softmax_300x4096_f32",
+          "op": "softmax",
+          "shape": [
+            300,
+            4096
+          ],
+          "dim": -1,
+          "dtype": "float32",
+          "kind": "normal",
+          "fwd_us": 13.9,
+          "fwd_bwd_us": 28.62,
+          "fwd_kernels": [
+            {
+              "name": "triton_red_fused__softmax_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 13.9
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "triton_red_fused__softmax_backward_data_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 15.19
+            },
+            {
+              "name": "triton_red_fused__softmax_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 13.42
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 1.8789866440549474e-07,
+          "fwd_max_rel_vs_fp64": 1.29645241542615e-06,
+          "bwd_max_abs_vs_fp64": 6.551072589955353e-08,
+          "mass_err": 2.1020581431052676e-07,
+          "min_prob": 1.4128904209792514e-12,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "softmax_300x4096_bf16",
+          "op": "softmax",
+          "shape": [
+            300,
+            4096
+          ],
+          "dim": -1,
+          "dtype": "bfloat16",
+          "kind": "normal",
+          "fwd_us": 8.42,
+          "fwd_bwd_us": 15.26,
+          "fwd_kernels": [
+            {
+              "name": "triton_red_fused__softmax_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 8.42
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "triton_red_fused__softmax_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 9.1
+            },
+            {
+              "name": "triton_red_fused__softmax_backward_data_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 6.15
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 0.001932720553835976,
+          "fwd_max_rel_vs_fp64": 0.003890764884981463,
+          "bwd_max_abs_vs_fp64": 0.0012370236152863534,
+          "mass_err": 0.002010090089399341,
+          "min_prob": 1.4352963262354024e-12,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "log_softmax_300x4096_f32",
+          "op": "log_softmax",
+          "shape": [
+            300,
+            4096
+          ],
+          "dim": -1,
+          "dtype": "float32",
+          "kind": "normal",
+          "fwd_us": 12.47,
+          "fwd_bwd_us": 30.25,
+          "fwd_kernels": [
+            {
+              "name": "triton_red_fused__log_softmax_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 12.47
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "triton_red_fused__log_softmax_backward_data_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 17.27
+            },
+            {
+              "name": "triton_red_fused__log_softmax_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 12.99
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 2.0390757597965603e-06,
+          "fwd_max_rel_vs_fp64": 7.640329768050997e-07,
+          "bwd_max_abs_vs_fp64": 1.0242652237479888e-05,
+          "mass_err": null,
+          "min_prob": null,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "softmax_2048x8192_f32",
+          "op": "softmax",
+          "shape": [
+            2048,
+            8192
+          ],
+          "dim": -1,
+          "dtype": "float32",
+          "kind": "normal",
+          "fwd_us": 173.49,
+          "fwd_bwd_us": 495.37,
+          "fwd_kernels": [
+            {
+              "name": "triton_red_fused__softmax_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 173.49
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "triton_red_fused__softmax_backward_data_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 322.35
+            },
+            {
+              "name": "triton_red_fused__softmax_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 173.02
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 1.2155530015878213e-07,
+          "fwd_max_rel_vs_fp64": 1.277976276203522e-06,
+          "bwd_max_abs_vs_fp64": 8.919548766250784e-08,
+          "mass_err": 1.9632526404578243e-07,
+          "min_prob": 8.122202996979633e-14,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "softmax_2048x8192_bf16",
+          "op": "softmax",
+          "shape": [
+            2048,
+            8192
+          ],
+          "dim": -1,
+          "dtype": "bfloat16",
+          "kind": "normal",
+          "fwd_us": 87.33,
+          "fwd_bwd_us": 217.55,
+          "fwd_kernels": [
+            {
+              "name": "triton_red_fused__softmax_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 87.33
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "triton_red_fused__softmax_backward_data_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 129.65
+            },
+            {
+              "name": "triton_red_fused__softmax_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 87.9
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 0.0018934285791930572,
+          "fwd_max_rel_vs_fp64": 0.0038909132025258383,
+          "bwd_max_abs_vs_fp64": 0.0023703583249031768,
+          "mass_err": 0.0019311359087907931,
+          "min_prob": 8.748557434046234e-14,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "log_softmax_2048x8192_f32",
+          "op": "log_softmax",
+          "shape": [
+            2048,
+            8192
+          ],
+          "dim": -1,
+          "dtype": "float32",
+          "kind": "normal",
+          "fwd_us": 173.5,
+          "fwd_bwd_us": 424.48,
+          "fwd_kernels": [
+            {
+              "name": "triton_red_fused__log_softmax_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 173.5
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "triton_red_fused__log_softmax_backward_data_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 252.45
+            },
+            {
+              "name": "triton_red_fused__log_softmax_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 172.03
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 2.1165494565877907e-06,
+          "fwd_max_rel_vs_fp64": 6.327146582095178e-07,
+          "bwd_max_abs_vs_fp64": 2.0708993304197065e-05,
+          "mass_err": null,
+          "min_prob": null,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "softmax_8x131072_f32",
+          "op": "softmax",
+          "shape": [
+            8,
+            131072
+          ],
+          "dim": -1,
+          "dtype": "float32",
+          "kind": "normal",
+          "fwd_us": 15.78,
+          "fwd_bwd_us": 42.75,
+          "fwd_kernels": [
+            {
+              "name": "triton_poi_fused__softmax_2",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 7.81
+            },
+            {
+              "name": "triton_red_fused_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 6.48
+            },
+            {
+              "name": "triton_per_fused_prepare_softmax_online_1",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.49
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "triton_poi_fused__softmax_backward_data_2",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 12.49
+            },
+            {
+              "name": "triton_poi_fused__softmax_2",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 10.57
+            },
+            {
+              "name": "triton_red_fused__softmax_backward_data_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 8.86
+            },
+            {
+              "name": "triton_red_fused_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 8.03
+            },
+            {
+              "name": "triton_per_fused_prepare_softmax_online_1",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.41
+            },
+            {
+              "name": "triton_per_fused__softmax_backward_data_1",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.38
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 8.778916621432487e-09,
+          "fwd_max_rel_vs_fp64": 1.2195331328299193e-06,
+          "bwd_max_abs_vs_fp64": 9.418327284738126e-09,
+          "mass_err": 1.1347190076449465e-07,
+          "min_prob": 4.7416484258953895e-14,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "softmax_8x131072_bf16",
+          "op": "softmax",
+          "shape": [
+            8,
+            131072
+          ],
+          "dim": -1,
+          "dtype": "bfloat16",
+          "kind": "normal",
+          "fwd_us": 11.31,
+          "fwd_bwd_us": 24.08,
+          "fwd_kernels": [
+            {
+              "name": "triton_red_fused__softmax_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 5.97
+            },
+            {
+              "name": "triton_poi_fused__softmax_2",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 3.8
+            },
+            {
+              "name": "triton_per_fused__softmax_prepare_softmax_online_1",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.53
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "triton_red_fused__softmax_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 6.33
+            },
+            {
+              "name": "triton_poi_fused__softmax_2",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 5.15
+            },
+            {
+              "name": "triton_poi_fused__softmax_backward_data_2",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 5.03
+            },
+            {
+              "name": "triton_red_fused__softmax_backward_data_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 4.79
+            },
+            {
+              "name": "triton_per_fused__softmax_prepare_softmax_online_1",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.43
+            },
+            {
+              "name": "triton_per_fused__softmax_backward_data_1",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.36
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 0.00010561898645940204,
+          "fwd_max_rel_vs_fp64": 0.0038888327722994046,
+          "bwd_max_abs_vs_fp64": 0.0004443358713871193,
+          "mass_err": 0.00034858921755831496,
+          "min_prob": 4.773959005888173e-14,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "log_softmax_8x131072_f32",
+          "op": "log_softmax",
+          "shape": [
+            8,
+            131072
+          ],
+          "dim": -1,
+          "dtype": "float32",
+          "kind": "normal",
+          "fwd_us": 15.88,
+          "fwd_bwd_us": 41.3,
+          "fwd_kernels": [
+            {
+              "name": "triton_poi_fused__log_softmax_2",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 7.81
+            },
+            {
+              "name": "triton_red_fused_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 6.58
+            },
+            {
+              "name": "triton_per_fused_prepare_softmax_online_1",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.49
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "triton_poi_fused__log_softmax_backward_data_2",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 12.45
+            },
+            {
+              "name": "triton_poi_fused__log_softmax_2",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 10.72
+            },
+            {
+              "name": "triton_red_fused_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 7.97
+            },
+            {
+              "name": "triton_red_fused__log_softmax_backward_data_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 7.46
+            },
+            {
+              "name": "triton_per_fused_prepare_softmax_online_1",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.37
+            },
+            {
+              "name": "triton_per_fused__log_softmax_backward_data_1",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.33
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 1.6745036539589364e-06,
+          "fwd_max_rel_vs_fp64": 9.299648029331102e-08,
+          "bwd_max_abs_vs_fp64": 5.750940953674899e-06,
+          "mass_err": null,
+          "min_prob": null,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "softmax_8x65539_f32",
+          "op": "softmax",
+          "shape": [
+            8,
+            65539
+          ],
+          "dim": -1,
+          "dtype": "float32",
+          "kind": "normal",
+          "fwd_us": 10.08,
+          "fwd_bwd_us": 23.53,
+          "fwd_kernels": [
+            {
+              "name": "triton_red_fused_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 4.92
+            },
+            {
+              "name": "triton_poi_fused__softmax_2",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 3.63
+            },
+            {
+              "name": "triton_per_fused_prepare_softmax_online_1",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.52
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "triton_red_fused_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 6.09
+            },
+            {
+              "name": "triton_poi_fused__softmax_backward_data_2",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 5.18
+            },
+            {
+              "name": "triton_poi_fused__softmax_2",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 4.9
+            },
+            {
+              "name": "triton_red_fused__softmax_backward_data_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 4.75
+            },
+            {
+              "name": "triton_per_fused_prepare_softmax_online_1",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.34
+            },
+            {
+              "name": "triton_per_fused__softmax_backward_data_1",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.28
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 3.0949504903343694e-09,
+          "fwd_max_rel_vs_fp64": 1.1537676159198128e-06,
+          "bwd_max_abs_vs_fp64": 9.478379719984886e-09,
+          "mass_err": 5.6192529296339444e-08,
+          "min_prob": 1.008569042084545e-13,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "softmax_8x65539_bf16",
+          "op": "softmax",
+          "shape": [
+            8,
+            65539
+          ],
+          "dim": -1,
+          "dtype": "bfloat16",
+          "kind": "normal",
+          "fwd_us": 9.32,
+          "fwd_bwd_us": 17.0,
+          "fwd_kernels": [
+            {
+              "name": "triton_red_fused__softmax_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 4.67
+            },
+            {
+              "name": "triton_poi_fused__softmax_2",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 3.21
+            },
+            {
+              "name": "triton_per_fused__softmax_prepare_softmax_online_1",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.44
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "triton_red_fused__softmax_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 4.65
+            },
+            {
+              "name": "triton_red_fused__softmax_backward_data_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 3.48
+            },
+            {
+              "name": "triton_poi_fused__softmax_2",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 3.33
+            },
+            {
+              "name": "triton_poi_fused__softmax_backward_data_2",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 2.82
+            },
+            {
+              "name": "triton_per_fused__softmax_prepare_softmax_online_1",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.39
+            },
+            {
+              "name": "triton_per_fused__softmax_backward_data_1",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.33
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 0.000813403606466645,
+          "fwd_max_rel_vs_fp64": 0.0038761073148668845,
+          "bwd_max_abs_vs_fp64": 0.00036398252066079106,
+          "mass_err": 0.0008131692524777634,
+          "min_prob": 1.0169642905566434e-13,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "log_softmax_8x65539_f32",
+          "op": "log_softmax",
+          "shape": [
+            8,
+            65539
+          ],
+          "dim": -1,
+          "dtype": "float32",
+          "kind": "normal",
+          "fwd_us": 9.93,
+          "fwd_bwd_us": 24.12,
+          "fwd_kernels": [
+            {
+              "name": "triton_red_fused_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 4.82
+            },
+            {
+              "name": "triton_poi_fused__log_softmax_2",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 3.62
+            },
+            {
+              "name": "triton_per_fused_prepare_softmax_online_1",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.49
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "triton_red_fused_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 6.34
+            },
+            {
+              "name": "triton_poi_fused__log_softmax_2",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 5.39
+            },
+            {
+              "name": "triton_red_fused__log_softmax_backward_data_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 4.83
+            },
+            {
+              "name": "triton_poi_fused__log_softmax_backward_data_2",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 4.79
+            },
+            {
+              "name": "triton_per_fused_prepare_softmax_online_1",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.42
+            },
+            {
+              "name": "triton_per_fused__log_softmax_backward_data_1",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.35
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 1.7073321210148151e-06,
+          "fwd_max_rel_vs_fp64": 9.971338045948555e-08,
+          "bwd_max_abs_vs_fp64": 2.3337529668765455e-06,
+          "mass_err": null,
+          "min_prob": null,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "softmax_col_1024x128_f32",
+          "op": "softmax",
+          "shape": [
+            1024,
+            128
+          ],
+          "dim": 0,
+          "dtype": "float32",
+          "kind": "normal",
+          "fwd_us": 7.49,
+          "fwd_bwd_us": 12.5,
+          "fwd_kernels": [
+            {
+              "name": "triton_red_fused_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 2.84
+            },
+            {
+              "name": "triton_poi_fused__softmax_2",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 2.75
+            },
+            {
+              "name": "triton_per_fused_prepare_softmax_online_1",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.9
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "triton_red_fused_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 2.59
+            },
+            {
+              "name": "triton_poi_fused__softmax_2",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 2.42
+            },
+            {
+              "name": "triton_poi_fused__softmax_backward_data_2",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 2.17
+            },
+            {
+              "name": "triton_red_fused__softmax_backward_data_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 2.14
+            },
+            {
+              "name": "triton_per_fused_prepare_softmax_online_1",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.7
+            },
+            {
+              "name": "triton_per_fused__softmax_backward_data_1",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.46
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 1.671630515120981e-07,
+          "fwd_max_rel_vs_fp64": 1.2238687109983506e-06,
+          "bwd_max_abs_vs_fp64": 1.0849428527803795e-07,
+          "mass_err": 1.6928254564785306e-07,
+          "min_prob": 3.2426155944370594e-12,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "log_softmax_col_1024x128_f32",
+          "op": "log_softmax",
+          "shape": [
+            1024,
+            128
+          ],
+          "dim": 0,
+          "dtype": "float32",
+          "kind": "normal",
+          "fwd_us": 7.09,
+          "fwd_bwd_us": 12.39,
+          "fwd_kernels": [
+            {
+              "name": "triton_red_fused_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 2.79
+            },
+            {
+              "name": "triton_poi_fused__log_softmax_2",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 2.44
+            },
+            {
+              "name": "triton_per_fused_prepare_softmax_online_1",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.86
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "triton_red_fused_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 2.67
+            },
+            {
+              "name": "triton_poi_fused__log_softmax_2",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 2.27
+            },
+            {
+              "name": "triton_poi_fused__log_softmax_backward_data_2",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 2.25
+            },
+            {
+              "name": "triton_red_fused__log_softmax_backward_data_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.96
+            },
+            {
+              "name": "triton_per_fused_prepare_softmax_online_1",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.75
+            },
+            {
+              "name": "triton_per_fused__log_softmax_backward_data_1",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1.49
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 2.013591640093182e-06,
+          "fwd_max_rel_vs_fp64": 9.430984030719847e-06,
+          "bwd_max_abs_vs_fp64": 3.570882917358631e-06,
+          "mass_err": null,
+          "min_prob": null,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "softmax_1024x4096_f64",
+          "op": "softmax",
+          "shape": [
+            1024,
+            4096
+          ],
+          "dim": -1,
+          "dtype": "float64",
+          "kind": "normal",
+          "fwd_us": 1284.18,
+          "fwd_bwd_us": 1408.37,
+          "fwd_kernels": [
+            {
+              "name": "triton_red_fused__softmax_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1284.18
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "triton_red_fused__softmax_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 1239.65
+            },
+            {
+              "name": "triton_red_fused__softmax_backward_data_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 168.72
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 4.440892098500626e-16,
+          "fwd_max_rel_vs_fp64": 7.281640052445992e-16,
+          "bwd_max_abs_vs_fp64": 2.7755575615628914e-16,
+          "mass_err": 6.661338147750939e-16,
+          "min_prob": 1.5388402168363716e-12,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "log_softmax_1024x4096_f64",
+          "op": "log_softmax",
+          "shape": [
+            1024,
+            4096
+          ],
+          "dim": -1,
+          "dtype": "float64",
+          "kind": "normal",
+          "fwd_us": 977.95,
+          "fwd_bwd_us": 1259.25,
+          "fwd_kernels": [
+            {
+              "name": "triton_red_fused__log_softmax_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 977.95
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "triton_red_fused__log_softmax_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 919.06
+            },
+            {
+              "name": "triton_red_fused__log_softmax_backward_data_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 340.19
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 3.552713678800501e-15,
+          "fwd_max_rel_vs_fp64": 3.2060999904390143e-15,
+          "bwd_max_abs_vs_fp64": 5.684341886080802e-14,
+          "mass_err": null,
+          "min_prob": null,
+          "decimal_max_rel": null,
+          "finite": true
+        },
+        {
+          "name": "softmax_wide_16x4096_f32",
+          "op": "softmax",
+          "shape": [
+            16,
+            4096
+          ],
+          "dim": -1,
+          "dtype": "float32",
+          "kind": "wide_f32",
+          "fwd_us": 3.53,
+          "fwd_bwd_us": 5.96,
+          "fwd_kernels": [
+            {
+              "name": "triton_red_fused__softmax_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 3.53
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "triton_red_fused__softmax_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 3.35
+            },
+            {
+              "name": "triton_red_fused__softmax_backward_data_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 2.61
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 4.422545446178261e-10,
+          "fwd_max_rel_vs_fp64": 1.490161308730218e-07,
+          "bwd_max_abs_vs_fp64": 1.1653050364934803e-09,
+          "mass_err": 8.923406458194449e-10,
+          "min_prob": 1.0042140730082139e-11,
+          "decimal_max_rel": 1.4901613095270072e-07,
+          "finite": true
+        },
+        {
+          "name": "softmax_wide_16x4096_f64",
+          "op": "softmax",
+          "shape": [
+            16,
+            4096
+          ],
+          "dim": -1,
+          "dtype": "float64",
+          "kind": "wide_f64",
+          "fwd_us": 115.02,
+          "fwd_bwd_us": 118.55,
+          "fwd_kernels": [
+            {
+              "name": "triton_red_fused__softmax_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 115.02
+            }
+          ],
+          "fwd_bwd_kernels": [
+            {
+              "name": "triton_red_fused__softmax_prepare_softmax_online_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 110.5
+            },
+            {
+              "name": "triton_red_fused__softmax_backward_data_0",
+              "calls_per_iter": 1.0,
+              "us_per_iter": 8.05
+            }
+          ],
+          "fwd_max_abs_vs_fp64": 3.469446951953614e-18,
+          "fwd_max_rel_vs_fp64": 2.3962259095245815e-16,
+          "bwd_max_abs_vs_fp64": 1.3877787807814457e-17,
+          "mass_err": 1.1102230246251565e-16,
+          "min_prob": 6.737887720456818e-33,
+          "decimal_max_rel": 2.5279176815827473e-16,
+          "finite": true
+        }
+      ]
+    }
+  }
+}

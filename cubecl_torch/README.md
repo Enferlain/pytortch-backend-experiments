@@ -28,7 +28,7 @@ versions; `main.rs` dispatches on them.
 | `semantic/` | the semantic op layer every schema shares: index expressions, op validation (`validate.rs`), scalar replay into IR (`emit.rs`) |
 | `ir.rs` | IR helpers: storage dtypes, constants, guarded branches, indexed and vector pointers |
 | `pointwise/` | `physical` (schema-5 scalar/vector plans), `column` (bounded column plan), `scalar` (frozen scalar256, schemas 2 and 4), `minimal` (schema 1) |
-| `reduction/` | `combiner` (`sum`, `prod`, `max`/`min`, `any`, `xor_sum`, Welford, and 6 `arg*` variants across floats, integers, and `bool`), `analysis` (schema-3 validation, dependency closures), `emit/` (the cooperative emitter for every strategy: `mod.rs`, `chains.rs`, `combine.rs`, `CodegenOptions` probes), `vector` (vector loads, unit-stride proof) |
+| `reduction/` | `combiner` (`sum`, `prod`, `max`/`min`, `fmax`, `any`, `xor_sum`, Welford, 1-/2-operand `online_softmax_reduce`, and 6 `arg*` variants across floats, integers, and `bool`), `analysis` (schema-3 validation, dependency closures), `emit/` (the cooperative emitter for every strategy: `mod.rs`, `chains.rs`, `combine.rs`, `CodegenOptions` probes), `vector` (vector loads, unit-stride proof) |
 | `effects.rs` | schema 4: Philox RNG, checked indirect addressing, atomics |
 | `require.rs` | the device-trap precondition op used by indirect addressing |
 | `lib.rs` | C ABI metadata serialization used by the launcher |

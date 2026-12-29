@@ -106,6 +106,21 @@ ARG_REDUCTION_ORDER_HUNK = """@@ -5897,3 +5898,26 @@
 """
 
 
+# Online softmax (4x9.10): enable prepare_softmax_online in post_grad for
+# CubeCL CUDA backends when config.online_softmax is True.
+ONLINE_SOFTMAX_HUNK = """--- a/torch/_inductor/fx_passes/post_grad.py
++++ b/torch/_inductor/fx_passes/post_grad.py
+@@ -515,0 +516 @@
++    backend = getattr(config, f"{device_type}_backend")
+@@ -519 +520,4 @@
+-        and getattr(config, f"{device_type}_backend") == "triton"
++        and (
++            backend == "triton"
++            or (device_type == "cuda" and str(backend).startswith("cubecl_torch_"))
++        )
+"""
+
+
 def test_installed_files_untouched_and_patch_extends_stage1(tmp_path):
     code = """
 import hashlib, json, pathlib, sys
@@ -133,9 +148,11 @@ print(json.dumps({"unchanged": before == digests(), "count": len(before),
     stage1 = (REPO / "cubecl_torch/testing/data/stage1_pytorch.patch").read_text()
     assert EXPLICIT_CAST_HUNK in result["patch"]
     assert ARG_REDUCTION_ORDER_HUNK in result["patch"]
+    assert ONLINE_SOFTMAX_HUNK in result["patch"]
     assert (
         result["patch"]
         .replace(EXPLICIT_CAST_HUNK, "")
         .replace(ARG_REDUCTION_ORDER_HUNK, "")
+        .replace(ONLINE_SOFTMAX_HUNK, "")
         == stage1
     )
