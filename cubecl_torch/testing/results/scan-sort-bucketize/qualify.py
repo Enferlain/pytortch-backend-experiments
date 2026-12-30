@@ -229,15 +229,71 @@ def _run_worker(backend_kind: str, gpu_substr: str, out_json: Path) -> None:
                 1024 * 1024
             )
 
-            # Verify steady-state output against eager reference.
+            # Verify steady-state output against eager reference (all tuple components,
+            # exact integer equality without FP32 precision loss, stable index ordering,
+            # and unstable value/index gather + permutation correspondence).
             ref = fn()
             if isinstance(out_steady, tuple):
-                g0 = out_steady[0]
-                r0 = ref[0]
-                max_abs = float((g0.float() - r0.float()).abs().max().item())
-                exact = bool(torch.equal(g0, r0))
+                g_val, g_idx = out_steady[0], out_steady[1]
+                r_val, r_idx = ref[0], ref[1]
+                if g_val.is_floating_point():
+                    max_abs = float(
+                        (g_val.double() - r_val.double()).abs().max().item()
+                    )
+                else:
+                    max_abs = float(
+                        (g_val.to(torch.int64) - r_val.to(torch.int64))
+                        .abs()
+                        .max()
+                        .item()
+                    )
+                    assert torch.equal(g_val, r_val), (
+                        f"{name} exact integer value mismatch"
+                    )
+                if name == "sort_1024x512_f32_unstable":
+                    # Unstable sort: values must match exactly, indices must be a valid
+                    # permutation whose gather reproduces the sorted values.
+                    assert torch.equal(g_val, r_val), f"{name} sorted value mismatch"
+                    assert torch.equal(torch.gather(x_1024x512, -1, g_idx), g_val), (
+                        f"{name} unstable gather correspondence failed"
+                    )
+                    arange_ref = torch.arange(
+                        x_1024x512.shape[-1], device=dev, dtype=g_idx.dtype
+                    ).expand_as(g_idx)
+                    assert torch.equal(g_idx.sort(dim=-1).values, arange_ref), (
+                        f"{name} unstable indices not a valid permutation"
+                    )
+                    exact = True
+                elif name == "topk_1024x512_k16_decomp":
+                    # topk: values must match; gathered values from returned indices must match.
+                    assert torch.equal(g_val, r_val), f"{name} topk value mismatch"
+                    assert torch.equal(torch.gather(x_1024x512, -1, g_idx), g_val), (
+                        f"{name} topk index correspondence failed"
+                    )
+                    exact = bool(
+                        torch.equal(g_val, r_val) and torch.equal(g_idx, r_idx)
+                    )
+                else:
+                    # Stable sort, cummax, cummin: both values and indices must match exactly.
+                    assert torch.equal(g_idx, r_idx), f"{name} exact index mismatch"
+                    exact = bool(
+                        torch.equal(g_val, r_val) and torch.equal(g_idx, r_idx)
+                    )
             else:
-                max_abs = float((out_steady.float() - ref.float()).abs().max().item())
+                if out_steady.is_floating_point():
+                    max_abs = float(
+                        (out_steady.double() - ref.double()).abs().max().item()
+                    )
+                else:
+                    max_abs = float(
+                        (out_steady.to(torch.int64) - ref.to(torch.int64))
+                        .abs()
+                        .max()
+                        .item()
+                    )
+                    assert torch.equal(out_steady, ref), (
+                        f"{name} exact integer mismatch"
+                    )
                 exact = bool(torch.equal(out_steady, ref))
             assert max_abs <= 1e-3, f"{name} accuracy failure: max_abs={max_abs}"
             del out_steady, ref

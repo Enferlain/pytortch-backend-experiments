@@ -1250,13 +1250,46 @@ def scan_reasons(node):
     yield from body_reasons(node, PATHS["scan"])
 
 
-def _sort_shared_memory_reason(node, val_dt, idx_dt, extent_expr):
+def _max_supported_sort_extent(device, val_dt, idx_dt):
+    """Return the largest power-of-two sort extent ``<= 16384`` fitting ``device``'s
+    opt-in shared-memory budget for ``(val_dt, idx_dt)``, matching
+    ``cubek_sort::select_blueprint``."""
+    val_words = (val_dt.itemsize + 3) // 4
+    idx_words = (idx_dt.itemsize + 3) // 4
+    props = torch.cuda.get_device_properties(device)
+    plane_dim = getattr(props, "warp_size", 32) or 32
+    budget = (
+        getattr(
+            props,
+            "shared_memory_per_block_optin",
+            props.shared_memory_per_block,
+        )
+        or props.shared_memory_per_block
+    )
+    max_p = min(16384, 4 * plane_dim)
+    p = max_p * 2
+    while p <= 16384:
+        req_bytes = p * (val_words * 4 + idx_words * 4) + ((p + 3) // 4 * 4)
+        if req_bytes <= budget:
+            max_p = p
+            p *= 2
+        else:
+            break
+    return max_p, budget, val_words, idx_words, plane_dim
+
+
+def _sort_shared_memory_reason(node, val_dt, idx_dt, extent_expr, *, allow_guard=False):
     """Check persistent cubek-sort extent and shared-memory budget at admission time.
 
-    Uses ``shared_memory_per_block_optin`` when exposed by PyTorch to match
-    ``cubecl-cuda``'s ``CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN``
-    budget used by ``cubek_sort::select_blueprint``.
+    For symbolic extents, installs a resource-aware upper-bound ShapeEnv guard
+    ``extent_expr <= max_p`` (when ``allow_guard=True`` and all other admission
+    checks succeeded) so dynamic transitions past the hardware/dtype shared-memory
+    limit trigger clean Dynamo recompilation/fallback rather than a runtime
+    ``BridgeError``.
     """
+    max_p, budget, val_words, idx_words, plane_dim = _max_supported_sort_extent(
+        node.get_device(), val_dt, idx_dt
+    )
     if extent_expr.is_number:
         extent_i = int(extent_expr)
         if extent_i > 16384:
@@ -1264,30 +1297,30 @@ def _sort_shared_memory_reason(node, val_dt, idx_dt, extent_expr):
         padded = 1 if extent_i <= 1 else (1 << (extent_i - 1).bit_length())
         if padded > 16384:
             return f"sort padded extent {padded} exceeds persistent maximum 16384"
-        val_words = (val_dt.itemsize + 3) // 4
-        idx_words = (idx_dt.itemsize + 3) // 4
-        device = node.get_device()
-        props = torch.cuda.get_device_properties(device)
-        plane_dim = getattr(props, "warp_size", 32) or 32
         if padded > 4 * plane_dim:
             req_bytes = padded * (val_words * 4 + idx_words * 4) + (
                 (padded + 3) // 4 * 4
-            )
-            budget = (
-                getattr(
-                    props,
-                    "shared_memory_per_block_optin",
-                    props.shared_memory_per_block,
-                )
-                or props.shared_memory_per_block
             )
             if req_bytes > budget:
                 return (
                     f"sort extent {extent_i} (padded {padded}) requires "
                     f"{req_bytes}B shared memory > {budget}B"
                 )
-    elif V.graph.sizevars.statically_known_gt(extent_expr, 16384):
-        return "sort extent statically exceeds persistent maximum 16384"
+        return None
+    if V.graph.sizevars.statically_known_gt(extent_expr, max_p):
+        return (
+            f"sort extent statically exceeds hardware/dtype shared-memory "
+            f"maximum {max_p} (budget {budget}B)"
+        )
+    if V.graph.sizevars.statically_known_leq(extent_expr, max_p):
+        return None
+    if allow_guard and not V.graph.sizevars.guard_or_false(
+        sympy.Le(extent_expr, max_p)
+    ):
+        return (
+            f"sort extent {extent_expr} exceeds or cannot be guarded within "
+            f"hardware/dtype shared-memory maximum {max_p} (budget {budget}B)"
+        )
     return None
 
 
@@ -1313,7 +1346,9 @@ def sort_reasons(node):
         return
     extent_expr = sympy.sympify(reductions[0])
     if (
-        smem_reason := _sort_shared_memory_reason(node, val_dt, idx_dt, extent_expr)
+        smem_reason := _sort_shared_memory_reason(
+            node, val_dt, idx_dt, extent_expr, allow_guard=False
+        )
     ) is not None:
         yield smem_reason
         return
@@ -1333,7 +1368,17 @@ def sort_reasons(node):
     ):
         yield "indirect store inside sort unsupported"
         return
-    yield from body_reasons(node, PATHS["sort"])
+    had_body_reason = False
+    for reason in body_reasons(node, PATHS["sort"]):
+        had_body_reason = True
+        yield reason
+    if not had_body_reason:
+        if (
+            guard_reason := _sort_shared_memory_reason(
+                node, val_dt, idx_dt, extent_expr, allow_guard=True
+            )
+        ) is not None:
+            yield guard_reason
 
 
 def reduction_reasons(node):

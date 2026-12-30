@@ -375,6 +375,116 @@ with config.patch({"triton.decompose_sort_ops": True}):
     assert refused_strict, "strict mode must refuse oversized sort"
 assert len(rec_fb.accepted_events()) >= 2, "expected graceful fallback on oversized sorts"
 
+# 5b. F02: Dynamic transitions across hardware/dtype shared-memory boundary
+# Resource-aware ShapeEnv upper-bound guards (<= 8192 for f32+i32, <= 4096 for
+# f64+i32 on Ampere) ensure crossing the boundary under dynamic=True / mark_dynamic
+# triggers clean Dynamo guard-miss + recompilation + graceful fallback (or compile-time
+# refusal in strict mode) rather than a runtime BridgeError!
+rec_dyn_bd = FallbackRecorder()
+backend_dyn_bd = ci.configure_backend(fallback="graceful", provenance=rec_dyn_bd)
+with config.patch({"triton.decompose_sort_ops": True}):
+    for dt_bd, in_bounds_sizes, over_size in (
+        (torch.float32, (256, 4096), 10000),
+        (torch.float64, (256, 2048), 6000),
+    ):
+        fb_before_bd = len(rec_dyn_bd.accepted_events())
+        torch._dynamo.reset()
+        fn_dyn_bd = torch.compile(
+            lambda t: torch.sort(t, dim=-1, stable=True),
+            backend=backend_dyn_bd,
+            dynamic=True,
+        )
+        for sz in in_bounds_sizes:
+            x_bd = torch.randn((2, sz), device="cuda", dtype=dt_bd)
+            gv_bd, gi_bd = fn_dyn_bd(x_bd)
+            rv_bd, ri_bd = torch.sort(x_bd, dim=-1, stable=True)
+            assert torch.equal(gv_bd, rv_bd) and torch.equal(gi_bd, ri_bd), (dt_bd, sz)
+        # In-bounds dynamic calls must run on CubeCL with zero fallbacks:
+        assert len(rec_dyn_bd.accepted_events()) == fb_before_bd, (dt_bd, "unexpected fallback in bounds")
+        # Crossing the hardware/dtype shared-memory boundary must NOT raise BridgeError;
+        # it must guard-miss, recompile, and gracefully fall back with exact outputs!
+        x_over = torch.randn((2, over_size), device="cuda", dtype=dt_bd)
+        gv_ov, gi_ov = fn_dyn_bd(x_over)
+        rv_ov, ri_ov = torch.sort(x_over, dim=-1, stable=True)
+        assert torch.equal(gv_ov, rv_ov) and torch.equal(gi_ov, ri_ov), (dt_bd, over_size)
+        assert len(rec_dyn_bd.accepted_events()) > fb_before_bd, (dt_bd, "expected graceful fallback past boundary")
+
+    # Strict mode crossing the boundary must refuse at recompile time, not BridgeError!
+    torch._dynamo.reset()
+    fn_dyn_strict = torch.compile(
+        lambda t: torch.sort(t, dim=-1, stable=True),
+        backend=backend_strict,
+        dynamic=True,
+    )
+    x_st_ok = torch.randn((2, 256), device="cuda", dtype=torch.float32)
+    _ = fn_dyn_strict(x_st_ok)
+    x_st_over = torch.randn((2, 10000), device="cuda", dtype=torch.float32)
+    strict_over_err = None
+    try:
+        _ = fn_dyn_strict(x_st_over)
+    except Exception as exc:
+        strict_over_err = exc
+    assert strict_over_err is not None, "strict mode must refuse crossing sort smem boundary"
+    assert not isinstance(strict_over_err, bridge.BridgeError), (
+        f"expected compile-time refusal, got runtime BridgeError: {strict_over_err}"
+    )
+
+    # Bounded mark_dynamic within hardware/dtype max (<= 8192 f32, <= 4096 f64) compiles cleanly:
+    for dt_b, max_b, test_sz in ((torch.float32, 8192, 4096), (torch.float64, 4096, 2048)):
+        torch._dynamo.reset()
+        fn_mb = torch.compile(lambda t: torch.sort(t, dim=-1, stable=True), backend=backend)
+        x_m0 = torch.randn((2, 256), device="cuda", dtype=dt_b)
+        torch._dynamo.mark_dynamic(x_m0, 1, min=2, max=max_b)
+        gv0, gi0 = fn_mb(x_m0)
+        rv0, ri0 = torch.sort(x_m0, dim=-1, stable=True)
+        assert torch.equal(gv0, rv0) and torch.equal(gi0, ri0)
+        x_m1 = torch.randn((2, test_sz), device="cuda", dtype=dt_b)
+        gv1, gi1 = fn_mb(x_m1)
+        rv1, ri1 = torch.sort(x_m1, dim=-1, stable=True)
+        assert torch.equal(gv1, rv1) and torch.equal(gi1, ri1)
+
+# 5c. F01: Direct bridge.sort_launch & ParsedSort write-safety negative regressions
+for bad_call, why in [
+    (lambda: bridge.sort_launch(desc_direct, [s_in.double(), s_out_v, s_out_i], [], 4, 128), "wrong dtype"),
+    (lambda: bridge.sort_launch(desc_direct, [s_in, s_in, s_out_i], [], 4, 128), "input-output alias"),
+    (lambda: bridge.sort_launch(desc_direct, [s_in, torch.empty((1, 128), device="cuda").expand(4, 128), s_out_i], [], 4, 128), "non-injective broadcast output"),
+    (lambda: bridge.sort_launch(desc_direct, [s_in, s_out_v], [], 4, 128), "wrong buffer count"),
+]:
+    try:
+        bad_call()
+        raise AssertionError(f"bridge.sort_launch must refuse {why}")
+    except bridge.BridgeError:
+        pass
+
+for bad_own_desc, label in [
+    (
+        {
+            **desc_direct,
+            "ops": [
+                desc_direct["ops"][0],
+                {"op": "store", "args": ["v"], "buffer": 1, "dtype": "float32", "semantic_dtype": "float32", "index": {"op": "reduction"}},
+                *desc_direct["ops"][1:],
+            ],
+        },
+        "prologue store",
+    ),
+    (
+        {
+            **desc_direct,
+            "ops": [
+                *desc_direct["ops"],
+                {"op": "store", "args": ["sv"], "buffer": 0, "dtype": "float32", "semantic_dtype": "float32", "index": {"op": "reduction"}},
+            ],
+        },
+        "store to read-only buffer",
+    ),
+]:
+    try:
+        bridge.sort_check(s_in.device, bad_own_desc, 4, 128)
+        raise AssertionError(f"ParsedSort must refuse {label}")
+    except bridge.BridgeError:
+        pass
+
 # 6. Bridge refuses ops.sort / disallowed ops nested inside masked subblock and unsupported dtypes
 for bad_desc, label in [
     (

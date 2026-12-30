@@ -446,6 +446,172 @@ pub(crate) fn validate_buffer_ownership(
     Ok(())
 }
 
+fn index_has_indirect_value(tree: &Value) -> bool {
+    let Some(obj) = tree.as_object() else {
+        return false;
+    };
+    if obj.get("op").and_then(Value::as_str) == Some("value") {
+        return true;
+    }
+    obj.get("args")
+        .and_then(Value::as_array)
+        .is_some_and(|args| args.iter().any(index_has_indirect_value))
+}
+
+pub(crate) fn validate_buffer_ownership(
+    buffers: &[Value],
+    prologue_ops: &[Value],
+    epilogue_ops: &[Value],
+) -> Result<(), String> {
+    let n = buffers.len();
+    let mut rw_index: Vec<Option<&Value>> = vec![None; n];
+    let mut pw_index: Vec<Option<&Value>> = vec![None; n];
+    let mut write_counts: Vec<usize> = vec![0; n];
+
+    fn walk<'a>(
+        ops: &'a [Value],
+        allow_store: bool,
+        buffers: &[Value],
+        rw_index: &mut [Option<&'a Value>],
+        pw_index: &mut [Option<&'a Value>],
+        write_counts: &mut [usize],
+    ) -> Result<(), String> {
+        for op in ops {
+            let name = op.get("op").and_then(Value::as_str).unwrap_or("");
+            match name {
+                "load" => {
+                    let i = op
+                        .get("buffer")
+                        .and_then(Value::as_u64)
+                        .ok_or("load missing buffer index")? as usize;
+                    let b = buffers
+                        .get(i)
+                        .ok_or_else(|| format!("load buffer {i} out of range"))?;
+                    let access = b.get("access").and_then(Value::as_str).unwrap_or("");
+                    if access == "write" {
+                        return Err(format!("load from write-only buffer {i}"));
+                    }
+                    if access == "read_write" {
+                        let idx = op
+                            .get("index")
+                            .ok_or_else(|| format!("read_write buffer {i} load missing index"))?;
+                        if index_has_indirect_value(idx) {
+                            return Err(format!(
+                                "indirect load index on read_write buffer {i} unsupported"
+                            ));
+                        }
+                        match rw_index[i] {
+                            None => rw_index[i] = Some(idx),
+                            Some(prev) if prev != idx => {
+                                return Err(format!(
+                                    "mismatched load/store index expressions on read_write buffer {i}"
+                                ));
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                }
+                "store" => {
+                    if !allow_store {
+                        return Err(
+                            "store inside scan/sort prologue is unsupported".into(),
+                        );
+                    }
+                    let i = op
+                        .get("buffer")
+                        .and_then(Value::as_u64)
+                        .ok_or("store missing buffer index")? as usize;
+                    let b = buffers
+                        .get(i)
+                        .ok_or_else(|| format!("store buffer {i} out of range"))?;
+                    let access = b.get("access").and_then(Value::as_str).unwrap_or("");
+                    if access == "read" {
+                        return Err(format!("store into read-only input buffer {i}"));
+                    }
+                    if b.get("partial_write").and_then(Value::as_bool) == Some(true) {
+                        let idx = op.get("index").ok_or_else(|| {
+                            format!("partial_write buffer {i} store missing index")
+                        })?;
+                        if index_has_indirect_value(idx) {
+                            return Err(format!(
+                                "indirect store index on partial_write buffer {i} unsupported"
+                            ));
+                        }
+                        match pw_index[i] {
+                            None => pw_index[i] = Some(idx),
+                            Some(prev) if prev != idx => {
+                                return Err(format!(
+                                    "multiple distinct store index expressions on partial_write buffer {i} unsupported"
+                                ));
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                    if access == "read_write" {
+                        let idx = op.get("index").ok_or_else(|| {
+                            format!("read_write buffer {i} store missing index")
+                        })?;
+                        if index_has_indirect_value(idx) {
+                            return Err(format!(
+                                "indirect store index on read_write buffer {i} unsupported"
+                            ));
+                        }
+                        match rw_index[i] {
+                            None => rw_index[i] = Some(idx),
+                            Some(prev) if prev != idx => {
+                                return Err(format!(
+                                    "mismatched load/store index expressions on read_write buffer {i}"
+                                ));
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                    write_counts[i] += 1;
+                }
+                _ => {}
+            }
+            if let Some(body) = op.get("body").and_then(Value::as_array) {
+                walk(body, allow_store, buffers, rw_index, pw_index, write_counts)?;
+            }
+        }
+        Ok(())
+    }
+
+    walk(
+        prologue_ops,
+        false,
+        buffers,
+        &mut rw_index,
+        &mut pw_index,
+        &mut write_counts,
+    )?;
+    walk(
+        epilogue_ops,
+        true,
+        buffers,
+        &mut rw_index,
+        &mut pw_index,
+        &mut write_counts,
+    )?;
+
+    let mut any_writable = false;
+    for (i, b) in buffers.iter().enumerate() {
+        let access = b.get("access").and_then(Value::as_str).unwrap_or("");
+        if access != "read" {
+            any_writable = true;
+            if write_counts[i] == 0 {
+                return Err(format!(
+                    "writable buffer {i} ({access}) has no store in epilogue"
+                ));
+            }
+        }
+    }
+    if !any_writable {
+        return Err("descriptor writes no buffer".into());
+    }
+    Ok(())
+}
+
 fn validate_outer_op(op: &Value) -> Result<(), String> {
     let name = op["op"].as_str().ok_or("op missing 'op' name")?;
     if matches!(
