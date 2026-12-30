@@ -1,8 +1,13 @@
 use super::tensors::ConvOperands;
-use super::{ConvPhasing, ConvPlacement, ConvProblem, ConvRoutine};
-use cubecl::tile::kind::Boundary;
-use cubecl::tile::launch::{BoundaryPolicy, Decline};
-use cubecl::tile::{Launcher, TileTensorLaunch};
+use super::{ConvPhasing, ConvProblem, ConvTensors};
+use cubecl::ir::{ElemType, FloatKind, UIntKind};
+use cubecl::tile::kind::{Boundary, Write};
+use cubecl::tile::launch::{Arg, Bound, BoundaryPolicy, Buffered, Decline, Labelled};
+use cubecl::tile::{Launcher, Partitioning, TileTensorLaunch};
+use cubek_compose::{
+    ContractMicrokernel, KernelOperandsLaunch, LaunchOperands, MicrokernelNode, PreparedLaunch,
+};
+use cubek_microkernel::matmul::MatmulOperands;
 
 /// The arguments of one launch, its operands bound under its launcher. Its `Debug` names the type
 /// only: the tile DSL's `Launcher` has none.
@@ -10,45 +15,38 @@ pub struct ConvBinding {
     pub launcher: Launcher,
     pub input: TileTensorLaunch,
     pub rhs: TileTensorLaunch,
-    pub out: TileTensorLaunch,
+    pub out: Bound,
     pub bias: Option<TileTensorLaunch>,
 }
 
-/// One launch ready to dispatch: operands bound for a blueprint, which is the one the kernel
-/// compiles.
-///
-/// # Guarantees
-///
-/// The binding was bound for the blueprint the value holds: it binds them together.
-#[derive(Debug)]
-pub struct ConvLaunch<B> {
-    binding: ConvBinding,
-    blueprint: B,
+/// The element an input's buffer is bound in.
+#[derive(Debug, Clone, Copy)]
+enum InputElement {
+    Stored(ElemType),
+    /// Words of values of this kind, which a stage's fill converts.
+    Words(FloatKind),
 }
 
-impl<B> ConvLaunch<B> {
-    /// `operands` of `problem` bound under `launcher` for `blueprint`, the routine `R`'s.
-    ///
-    /// # Assumptions
-    ///
-    /// As [`ConvBinding::bind`], for the placement of `blueprint`.
-    ///
-    /// # Errors
-    ///
-    /// As [`ConvBinding::bind`].
-    pub fn bind<R: ConvRoutine<Blueprint = B> + ?Sized>(
-        launcher: Launcher,
-        operands: ConvOperands,
-        problem: &ConvProblem,
-        blueprint: B,
-    ) -> Result<Self, Decline> {
-        let binding = ConvBinding::bind(launcher, operands, problem, R::placement(&blueprint))?;
-        Ok(Self { binding, blueprint })
+impl InputElement {
+    fn of(stored: ElemType, converts: bool) -> Self {
+        match (stored, converts) {
+            (ElemType::Float(kind), true) => Self::Words(kind),
+            _ => Self::Stored(stored),
+        }
     }
 
-    /// The binding and the blueprint it was bound for.
-    pub fn into_parts(self) -> (ConvBinding, B) {
-        (self.binding, self.blueprint)
+    fn bound(self) -> ElemType {
+        match self {
+            Self::Stored(element) => element,
+            Self::Words(_) => ElemType::UInt(UIntKind::U32),
+        }
+    }
+
+    fn read(self, input: Arg<'_, Labelled>) -> Arg<'_, Labelled> {
+        match self {
+            Self::Stored(_) => input,
+            Self::Words(kind) => input.packed(kind),
+        }
     }
 }
 
@@ -58,49 +56,129 @@ impl core::fmt::Debug for ConvBinding {
     }
 }
 
+fn bounded_extents_for(prepared: &PreparedLaunch) -> Vec<u32> {
+    let Some(MicrokernelNode::Contract(ContractMicrokernel::PlaneWindow(node))) =
+        prepared.blueprint().node_at(0)
+    else {
+        return Vec::new();
+    };
+    let space = prepared.concrete_space();
+    node.bounded_dims
+        .iter()
+        .map(|&dim| space.extent(dim) as u32)
+        .collect()
+}
+
 impl ConvBinding {
-    /// The `operands` of `problem` bound under `launcher`, each masked where a box of `placement`
-    /// overhangs it.
-    ///
-    /// # Assumptions
-    ///
-    /// `launcher` was built by the grid prepared for `problem` and `placement`, over the
-    /// partitioning and space of `placement`, on the client of `operands`, and `problem` is the
-    /// one `operands` state, flattened as `placement` was prepared.
+    /// Whether `prepared`'s stage fill converts both inputs on the fly (e.g. `f32` to `tf32`).
+    pub fn converts_inputs(prepared: &PreparedLaunch) -> bool {
+        match prepared.blueprint().node_at(0) {
+            Some(MicrokernelNode::Contract(ContractMicrokernel::CubeStagedEpilogue(node))) => {
+                node.walk.reads() != MatmulOperands::AS_BOUND
+            }
+            _ => false,
+        }
+    }
+
+    /// Binds `tensors` against `prepared` for `problem` and executes the composed contraction
+    /// kernel.
     ///
     /// # Errors
     ///
-    /// A width the binding cannot serve one of the operands at. It is the binding's own refusal:
-    /// the problem holds the output's strides only, so strides of the input or the rhs that
-    /// preparation never saw can refuse a width for real.
+    /// Returns [`Decline`] if the launcher refuses `tensors`' client, if operand binding refuses a
+    /// settled width, or if execution preconditions fail.
+    pub fn execute_conv_launch(
+        prepared: &PreparedLaunch,
+        problem: &ConvProblem,
+        tensors: ConvTensors,
+    ) -> Result<(), Decline> {
+        let operands = tensors.into_operands();
+        let client = operands.client.clone();
+        let launcher = prepared.launcher(&client)?;
+        let binding = Self::bind(launcher, operands, problem, prepared)?;
+        let widths = prepared
+            .operand_widths()
+            .expect("contraction launch states operand widths");
+        let bounded_extents = bounded_extents_for(prepared);
+        let kernel_operands = KernelOperandsLaunch::three_inputs_with_u32_scalars(
+            binding.input,
+            binding.rhs,
+            binding.bias,
+            &bounded_extents,
+        );
+        prepared.execute::<Buffered>(
+            &client,
+            LaunchOperands {
+                partitioning: binding.launcher.partitioning_arg(),
+                operands: kernel_operands,
+                elements: [
+                    problem.sum,
+                    problem.elements.lhs,
+                    problem.elements.rhs,
+                    problem.elements.out,
+                ],
+                output_width_count: widths[2],
+            },
+            (binding.out, Write::Replace),
+            None,
+        )
+    }
+
+    /// The `operands` of `problem` bound under `launcher` for `prepared`, each masked where a box
+    /// overhangs it, both inputs as words when `prepared` converts inputs on stage fill.
+    ///
+    /// # Assumptions
+    ///
+    /// `launcher` was built by `prepared.launcher(&operands.client)`, and `problem` is the one
+    /// `operands` state, flattened as `prepared` was prepared.
+    ///
+    /// # Errors
+    ///
+    /// A width the binding cannot serve one of the operands at.
     pub fn bind(
         launcher: Launcher,
         operands: ConvOperands,
         problem: &ConvProblem,
-        placement: &ConvPlacement,
+        prepared: &PreparedLaunch,
     ) -> Result<Self, Decline> {
-        let partitioning = &placement.partitioning;
+        let concrete_partitioning = Partitioning::new(
+            prepared.concrete_space().clone(),
+            prepared.blueprint().partitioning().levels().to_vec(),
+        );
         let roles = problem.roles();
-        let widths = placement.widths;
+        let [lhs_width, rhs_width, out_width] = prepared
+            .operand_widths()
+            .expect("contraction launch states operand widths");
+        let converts = Self::converts_inputs(prepared);
+        let [lhs, rhs] = [problem.elements.lhs, problem.elements.rhs]
+            .map(|stored| InputElement::of(stored, converts));
         let input = launcher
-            .arg(operands.input, problem.elements.lhs)
-            .gathered(problem.input_projection())
-            .vectorize(widths.lhs);
+            .arg(operands.input, lhs.bound())
+            .gathered(problem.input_projection());
+        let input = lhs.read(input).vectorize(lhs_width);
         // A box that overhangs a gathered dimension reads past the input even where every real
         // output position reads inside it.
-        let inside = problem.reads_inside() && !partitioning.overhangs_gathered(&roles);
+        let overhangs_gathered = roles
+            .gathered()
+            .any(|dim| concrete_partitioning.overhangs(dim));
+        let inside = problem.reads_inside() && !overhangs_gathered;
         let input = match inside {
             true => input,
             false => input.boundary(BoundaryPolicy::Every(Boundary::Zero)),
+        }
+        .build()?;
+        let input = match problem.reads_inside() {
+            true => input,
+            false => input.with_boundaries(&problem.input_edges())?,
         };
         let phased = roles.phasing != ConvPhasing::Whole;
         let rhs_axes = roles.rhs_axes();
-        let rhs = launcher.arg(operands.rhs, problem.elements.rhs);
-        let rhs = match phased {
-            true => rhs.gathered(problem.phased_weight_projection()),
-            false => rhs.dimensions(&rhs_axes),
-        }
-        .vectorize(widths.rhs);
+        let weight = launcher.arg(operands.rhs, rhs.bound());
+        let weight = match phased {
+            true => weight.gathered(problem.phased_weight_projection()),
+            false => weight.dimensions(&rhs_axes),
+        };
+        let rhs = rhs.read(weight).vectorize(rhs_width);
         // A tap past the weight's end reads zero, which only a checked axis does.
         let rhs = match problem.phased_tap_strides().next().is_none() {
             true => rhs,
@@ -112,17 +190,17 @@ impl ConvBinding {
             true => out.gathered(problem.phased_output_projection()),
             false => out.dimensions(&out_axes),
         }
-        .vectorize(widths.out)
+        .vectorize(out_width)
         .build()?;
         let masked: Vec<_> = roles
             .out_coordinates()
             .map(|dimension| (dimension == roles.dimensions().m).then_some(Boundary::Zero))
             .collect();
-        out = match placement.masks_out && !out.spec().is_checked() {
+        out = match prepared.masks_out() && !out.spec().is_checked() {
             true => out.with_boundaries(&masked)?,
             false => out,
         };
-        let (input, rhs) = (input.build()?, rhs.build()?);
+        let rhs = rhs.build()?;
         let bias = operands
             .bias
             .map(|bias| {
@@ -139,7 +217,7 @@ impl ConvBinding {
             rhs: rhs
                 .arg()
                 .runtime_map(problem.phased_tap_strides().collect(), Vec::new()),
-            out: out.arg(),
+            out,
             bias: bias.map(|bias| bias.arg()),
         })
     }

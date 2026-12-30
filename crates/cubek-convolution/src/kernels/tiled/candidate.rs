@@ -79,9 +79,9 @@ impl CubeStagedConvCandidate {
     ///
     /// Where it is `None`, [`launch`](Self::launch) declines before compiling anything. The launch
     /// is the one [`launch`](Self::launch) compiles for a convolution `key` keys only where its
-    /// batch is exact (or not contracted) and its output is dense: the key rounds a contracted
-    /// batch up to a power of two, which sets the stage walk, and omits the output's layout, which
-    /// sets the masking.
+    /// batch is exact (or not contracted) and its output is dense from its buffer's start: the key
+    /// rounds a contracted batch up to a power of two, which sets the stage walk, and omits the
+    /// output's layout, which sets the masking and the width it is written at.
     pub fn prepared(&self, key: &CubeStagedConvTuneKey) -> Option<CubeStagedConvPrepared> {
         self.preparer.prepare_keyed(key)
     }
@@ -102,14 +102,17 @@ impl CubeStagedConvCandidate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::components::ConvolutionOperation;
     use crate::eval::benchmarks::{Conv2dElement, Conv2dProblem, settings};
-    use crate::kernels::tiled::ConvProblem;
-    use crate::kernels::tiled::routines::test_support::{cmma_8x32_only, dense, nvidia};
-    use crate::kernels::tiled::{ConvRoutine, CubeStagedConvRoutine};
+    use crate::kernels::tiled::routines::test_support::{
+        cmma_8x32_only, dense, nvidia, nvidia_tf32,
+    };
+    use crate::kernels::tiled::{ConvBias, ConvProblem};
+    use cubek_compose::PreparedLaunch;
+    use cubek_matmul::kernels::MatmulReading;
     use cubek_microkernel::matmul::cube::MatmulPlaneLayout;
     use cubek_microkernel::matmul::plane::PlaneFragmentMatmulMicrokernelSettings as Fragments;
     use cubek_std::devices::topology;
-    use cubek_std::routine::Routine;
 
     const ROW_COUNT: usize = 8;
     const FRAGMENT_COUNT: usize = 16;
@@ -254,19 +257,48 @@ mod tests {
         let aligned = ConvProblem::from(&dense());
         let mut shifted = aligned.clone();
         shifted.start_bytes.lhs = 2;
-        for problem in [aligned, shifted] {
+        let biased = ConvProblem::from(&Conv2dProblem {
+            bias: ConvBias::PerChannel,
+            ..dense()
+        });
+        let data_grad = ConvProblem::from(&Conv2dProblem {
+            operation: ConvolutionOperation::BackwardData,
+            ..dense()
+        });
+        for problem in [aligned, shifted, biased, data_grad] {
             let key = CubeStagedConvTuneKey::of_problem(&problem, &hw);
             for candidate in CubeStagedConvCandidate::list(&hw) {
                 let settings = candidate.settings();
-                let problem = CubeStagedConvRoutine::flatten_problem(problem.clone(), settings);
-                let real = CubeStagedConvRoutine::prepare(&hw, &problem, settings)
+                let problem = problem.clone().with_flatten(settings.flatten);
+                let scope_settings = settings.to_scope_settings();
+                let real = PreparedLaunch::prepare_composable(&hw, &problem, &scope_settings)
                     .ok()
-                    .map(|(blueprint, grid)| {
-                        CubeStagedConvPrepared::new(&problem, blueprint, grid.launch.cube_dim)
-                    });
+                    .map(|prepared| CubeStagedConvPrepared::new(&problem, &prepared));
                 assert_eq!(real, candidate.prepared(&key), "{settings}");
             }
         }
+    }
+
+    /// An `f32` problem prepares on a tf32 instruction only where its caller asks to be rounded.
+    #[test]
+    fn an_f32_problem_takes_a_tf32_instruction_only_when_rounded() {
+        let hw = nvidia_tf32();
+        let exact = ConvProblem::from(&Conv2dProblem {
+            element: Conv2dElement::F32,
+            ..dense()
+        });
+        let rounded = ConvProblem {
+            reading: MatmulReading::RoundedTf32,
+            ..exact.clone()
+        };
+        let serves = |problem: &ConvProblem| {
+            let key = CubeStagedConvTuneKey::of_problem(problem, &hw);
+            CubeStagedConvCandidate::list(&hw)
+                .iter()
+                .any(|candidate| candidate.prepared(&key).is_some())
+        };
+        assert!(serves(&rounded));
+        assert!(!serves(&exact));
     }
 
     /// A device whose plane width is a range lists nothing.

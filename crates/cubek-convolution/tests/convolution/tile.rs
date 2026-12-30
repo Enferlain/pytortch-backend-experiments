@@ -21,7 +21,7 @@ use cubek_test_utils::{HostData, HostDataType, ScopeChecker, TestOutcome, Valida
 
 use crate::convolution::{
     ByStrategy, Conv, ConvCase, ConvRoutine, ConvTensors, Convolves, Declines, F16, F32, Pass,
-    Storage, Values,
+    Storage, TF32, Values,
 };
 use Pass::{BackwardData, BackwardWeight, Forward};
 
@@ -113,6 +113,14 @@ fn first_served() -> Strategy {
     Strategy::Tile(ConvRoutineKind::CubeStaged(None))
 }
 
+/// Whether `client`'s device lists an instruction over tf32 inputs that sums in `f32`.
+fn offers_tf32(client: &Client) -> bool {
+    let features = &client.properties().features.matmul;
+    (features.cmma.iter())
+        .chain(&features.mma)
+        .any(|offered| [offered.a_type, offered.b_type, offered.cd_type] == [TF32, TF32, F32])
+}
+
 /// The refusals a tile routine may answer a case with, by the reason it states.
 #[derive(Debug, Clone, Copy)]
 enum Accepts {
@@ -180,9 +188,10 @@ impl<const N: usize> ConvRoutine<N> for Tile {
             conv.args(),
             conv.matmul_elems(),
         );
+        let must_round = conv.is_contracted_in(TF32) && offers_tf32(client);
         launched.inspect_err(|error| {
             assert!(
-                self.accepts.covers(error),
+                !must_round && self.accepts.covers(error),
                 "a setting that serves this problem refused it: {error:?}"
             )
         })
@@ -244,6 +253,8 @@ mod cube {
         dilation_unequal: conv(2, (64, 32), [12, 12], [3, 3], DILATION_UNEQUAL);
         no_padding_overhanging_width: conv(2, (64, 32), [5, 40], [3, 3], VALID);
         overhanging_filters: conv(2, (64, 10), [20, 20], [3, 3], SAME);
+        overhanging_filters_in_lines: conv(2, (64, 12), [20, 20], [3, 3], SAME);
+        padded_filters_in_lines: conv(2, (64, 12), [6, 7], [3, 3], SAME).stored(Storage::Padded);
         overhanging_channels: conv(2, (12, 16), [9, 9], [3, 3], SAME);
         channels_first: conv(2, (64, 32), [6, 7], [3, 3], SAME).stored(Storage::ChannelsFirst);
         padded_channels: conv(2, (60, 32), [6, 7], [3, 3], SAME).stored(Storage::Padded);
@@ -261,6 +272,7 @@ mod cube {
     // Row tiles spanning several output rows, over maps whose positions they overhang.
     cube_flattened! {
         forward_flattened, Forward;
+        overhanging_filters_in_lines: conv(2, (64, 12), [20, 20], [3, 3], SAME);
         narrow_map: conv(2, (64, 64), [7, 7], [3, 3], SAME);
         odd_map_three_batches: conv(3, (64, 32), [5, 9], [3, 3], SAME);
         no_padding: conv(2, (64, 32), [9, 9], [3, 3], VALID);
@@ -276,6 +288,8 @@ mod cube {
         offset: conv(2, (64, 32), [6, 7], [3, 3], SAME).stored(Storage::Offset);
         channels_first_whole_boxes: conv(2, (64, 64), [4, 64], [3, 3], SAME).stored(Storage::ChannelsFirst);
         gapped_whole_boxes: conv(2, (64, 64), [4, 64], [3, 3], SAME).stored(Storage::Gapped);
+        gapped_rows: conv(2, (64, 32), [6, 7], [3, 3], SAME).stored(Storage::GappedRows);
+        overhanging_filters_over_gapped_rows: conv(2, (64, 12), [20, 20], [3, 3], SAME).stored(Storage::GappedRows);
         conv_3d_asymmetric: conv(2, (32, 32), [7, 9, 7], [3, 3, 3], ASYMMETRIC_3D);
     }
 
@@ -313,6 +327,45 @@ mod cube {
         data_grad_wide_short_stages, BackwardData;
         many_stages: pinned(settings::F4X4_P2X2_T16.flattened().short_stages()), Instruction, conv(2, (64, 64), [9, 9], [3, 3], SAME);
         odd_map_three_batches: pinned(settings::F4X4_P2X2_T16.flattened().short_stages()), Instruction, conv(3, (64, 32), [5, 9], [3, 3], SAME);
+    }
+
+    cases! {
+        forward_middling_stages, Forward;
+        many_stages: pinned(settings::F4X4_P4X1_T16_S2.flattened()), Instruction, conv(2, (64, 64), [18, 18], [3, 3], SAME);
+        overhanging: pinned(settings::F4X4_P4X1_T16_S2.flattened()), Instruction, conv(3, (60, 44), [5, 9], [3, 3], SAME);
+    }
+
+    cases! {
+        weight_grad_middling_stages, BackwardWeight;
+        many_stages: pinned(settings::F4X4_P4X1_T16_S2.flattened()), Instruction, conv(2, (64, 64), [18, 18], [3, 3], SAME);
+        overhanging: pinned(settings::F4X4_P4X1_T16_S2.flattened()), Instruction, conv(3, (60, 44), [5, 9], [3, 3], SAME);
+    }
+
+    cases! {
+        data_grad_middling_stages, BackwardData;
+        many_stages: pinned(settings::F4X4_P4X1_T16_S2.flattened()), Instruction, conv(2, (64, 64), [18, 18], [3, 3], SAME);
+        overhanging: pinned(settings::F4X4_P4X1_T16_S2.flattened()), Instruction, conv(3, (60, 44), [5, 9], [3, 3], SAME);
+    }
+
+    cases! {
+        forward_narrow_boxes, Forward;
+        of_96_columns: pinned(settings::F4X3_P2X2_T16_S2.flattened()), Instruction, conv(2, (96, 96), [9, 9], [3, 3], SAME);
+        of_64_columns: pinned(settings::F4X4_P2X1_T16_S2.flattened()), Instruction, conv(3, (60, 44), [5, 9], [3, 3], SAME);
+        of_32_columns: pinned(settings::F4X2_P4X1_T16_S2.flattened()), Instruction, conv(3, (60, 44), [5, 9], [3, 3], SAME);
+    }
+
+    cases! {
+        weight_grad_narrow_boxes, BackwardWeight;
+        of_96_columns: pinned(settings::F4X3_P2X2_T16_S2.flattened()), Instruction, conv(2, (96, 96), [9, 9], [3, 3], SAME);
+        of_64_columns: pinned(settings::F4X4_P2X1_T16_S2.flattened()), Instruction, conv(3, (60, 44), [5, 9], [3, 3], SAME);
+        of_32_columns: pinned(settings::F4X2_P4X1_T16_S2.flattened()), Instruction, conv(3, (60, 44), [5, 9], [3, 3], SAME);
+    }
+
+    cases! {
+        data_grad_narrow_boxes, BackwardData;
+        of_96_columns: pinned(settings::F4X3_P2X2_T16_S2.flattened()), Instruction, conv(2, (96, 96), [9, 9], [3, 3], SAME);
+        of_64_columns: pinned(settings::F4X4_P2X1_T16_S2.flattened()), Instruction, conv(3, (60, 44), [5, 9], [3, 3], SAME);
+        of_32_columns: pinned(settings::F4X2_P4X1_T16_S2.flattened()), Instruction, conv(3, (60, 44), [5, 9], [3, 3], SAME);
     }
 
     cases! {
@@ -412,6 +465,7 @@ mod cube {
 
     cube! {
         data_grad, BackwardData;
+        overhanging_channels_in_lines: conv(2, (12, 64), [20, 20], [3, 3], SAME);
         stride_2_3x3_odd: conv(2, (64, 32), [13, 11], [3, 3], STRIDE_2);
         whole_channels: conv(2, (64, 64), [6, 12], [3, 3], SAME);
         no_padding: conv(2, (32, 32), [7, 12], [3, 3], VALID);
@@ -438,6 +492,13 @@ mod cube {
         stride_2_padded_out_grad: conv(2, (64, 30), [13, 11], [3, 3], STRIDE_2).out_grad_stored(Storage::Padded);
         conv_1d_stride_2_odd: conv(2, (64, 32), [37], [3], window([2], [1], [1]));
         conv_3d_stride_2: conv(2, (32, 32), [5, 6, 7], [3, 3, 3], STRIDE_2_3D);
+    }
+
+    cube_flattened! {
+        data_grad_flattened, BackwardData;
+        gapped_rows: conv(2, (32, 64), [6, 7], [3, 3], SAME).stored(Storage::GappedRows);
+        overhanging_channels_over_gapped_rows: conv(2, (12, 64), [20, 20], [3, 3], SAME).stored(Storage::GappedRows);
+        groups_2_over_gapped_rows: conv(2, (64, 64), [9, 9], [3, 3], SAME).groups(2).stored(Storage::GappedRows);
     }
 
     cube! {
@@ -566,6 +627,7 @@ mod plane_window {
         stride_2: conv32(2, (64, 32), [12, 15], [3, 3], STRIDE_2);
         dilation_2: conv32(2, (64, 32), [12, 12], [3, 3], DILATION_2);
         no_padding: conv32(2, (64, 32), [5, 40], [3, 3], VALID);
+        gapped_rows: conv32(2, (64, 32), [6, 7], [3, 3], SAME).stored(Storage::GappedRows);
         overhanging_channels: conv32(2, (12, 16), [9, 9], [3, 3], SAME);
         overhanging_filters: conv32(2, (64, 10), [9, 9], [3, 3], SAME);
         channels_1: conv32(1, (1, 16), [12, 12], [3, 3], SAME);
@@ -645,6 +707,8 @@ mod plane_window {
         stride_3_above_kernel: conv32(2, (64, 32), [11, 10], [2, 2], window([3, 3], [0, 0], [1, 1]));
         same_3x3: conv32(2, (64, 32), [6, 12], [3, 3], SAME);
         no_padding: conv32(2, (32, 32), [7, 12], [3, 3], VALID);
+        gapped_rows: conv32(2, (64, 32), [6, 7], [3, 3], SAME).stored(Storage::GappedRows);
+        channels_first: conv32(2, (64, 32), [6, 7], [3, 3], SAME).stored(Storage::ChannelsFirst);
         dilation_2: conv32(2, (64, 32), [8, 17], [3, 3], DILATION_2);
         overhanging_channels_and_filters: conv32(2, (40, 12), [9, 11], [3, 3], SAME);
         non_square_kernel: conv32(2, (32, 24), [6, 12], [5, 3], window([1, 1], [2, 1], [1, 1]));
@@ -772,6 +836,180 @@ fn an_empty_output_launches_nothing() {
     assert_eq!(launch(&first_served(), &client, operands, VALID), Ok(()));
     let after = HostData::from_tensor_handle(&client, sentinel, HostDataType::F32);
     assert_eq!(after.get_f32(&[0, 0, 0, 0]), UNTOUCHED);
+}
+
+/// `f32` inputs a caller lets be rounded to tf32, which holds the cases' values exactly. A device
+/// with no tf32 or `f32` instruction of sixteen rows skips the cube staged cases, and one that offers
+/// tf32 refuses none.
+mod converted {
+    use super::*;
+
+    fn conv<const N: usize>(
+        batch: usize,
+        channels: (usize, usize),
+        input: [usize; N],
+        kernel: [usize; N],
+        args: ConvolutionArgs<N>,
+    ) -> Conv<N> {
+        conv32(batch, channels, input, kernel, args).contracted_in(TF32)
+    }
+
+    cube! {
+        forward, Forward;
+        whole_channels: conv(2, (64, 64), [9, 9], [3, 3], SAME);
+        stride_2: conv(2, (64, 32), [12, 15], [3, 3], STRIDE_2);
+        dilation_2: conv(2, (64, 32), [12, 12], [3, 3], DILATION_2);
+        overhanging_channels: conv(2, (12, 10), [9, 9], [3, 3], SAME);
+        channels_first: conv(2, (64, 32), [6, 7], [3, 3], SAME).stored(Storage::ChannelsFirst);
+        offset: conv(2, (64, 32), [6, 7], [3, 3], SAME).stored(Storage::Offset);
+        bias: conv(2, (64, 32), [9, 9], [3, 3], SAME).with_bias();
+        groups_2: conv(2, (64, 64), [9, 9], [3, 3], SAME).groups(2);
+    }
+
+    cube_flattened! {
+        forward_flattened, Forward;
+        odd_map_three_batches: conv(3, (64, 32), [5, 9], [3, 3], SAME);
+    }
+
+    cube! {
+        weight_grad, BackwardWeight;
+        whole_channels: conv(2, (64, 64), [4, 12], [3, 3], SAME);
+        stride_2: conv(2, (64, 32), [6, 20], [3, 3], STRIDE_2);
+        channels_3: conv(2, (3, 10), [6, 12], [3, 3], SAME);
+    }
+
+    cube! {
+        data_grad, BackwardData;
+        whole_channels: conv(2, (64, 64), [6, 12], [3, 3], SAME);
+        stride_2_odd: conv(2, (64, 32), [13, 11], [3, 3], STRIDE_2);
+        dilation_2: conv(2, (64, 32), [8, 17], [3, 3], DILATION_2);
+    }
+
+    /// The plane window routine, which rounds nothing, still serves inputs that may be.
+    #[test]
+    fn plane_window_serves_them() {
+        let conv = conv(2, (8, 12), [9, 9], [3, 3], SAME);
+        let scope = Convolves::new(ByStrategy(plane_window()), Declines::Never);
+        scope.check([ConvCase {
+            conv,
+            pass: Forward,
+        }]);
+    }
+}
+
+/// Each pass drops the bits tf32 has no room for, on a device that lists it: keeping those of either
+/// input changes the sum, and a refusal there fails.
+mod rounded {
+    use super::*;
+    use cubecl::zspace::Shape;
+    use cubek_convolution::kernels::tiled::ConvTensors;
+    use cubek_matmul::kernels::MatmulReading;
+
+    const BATCHES: usize = 2;
+    const SIZE: usize = 8;
+    const CHANNELS: usize = 64;
+    /// A quarter of tf32's step at 1, and an eighth of its step at 2.
+    const DROPPED: f32 = 1.0 / 4096.0;
+
+    /// How a caller allows its inputs to be rounded.
+    #[derive(Debug, Clone, Copy)]
+    enum Asks {
+        ByRegisters,
+        ByReading,
+    }
+
+    impl Asks {
+        fn registers(self) -> ElemType {
+            match self {
+                Self::ByRegisters => TF32,
+                Self::ByReading => F32,
+            }
+        }
+
+        fn reading(self) -> MatmulReading {
+            match self {
+                Self::ByRegisters => MatmulReading::AsStored,
+                Self::ByReading => MatmulReading::RoundedTf32,
+            }
+        }
+    }
+
+    /// The `pass` of a 1x1 convolution, each cell a sum of `terms` products of 1 and 2.
+    fn check(pass: Pass, terms: usize, asks: Asks) {
+        let client = cubecl::test_device().client();
+        if !offers_tf32(&client) {
+            TestOutcome::Validated(ValidationResult::Skipped(
+                "the device offers no tf32 matrix instruction".to_string(),
+            ))
+            .enforce();
+            return;
+        }
+        let map = Shape::from(vec![BATCHES, SIZE, SIZE, CHANNELS]);
+        let weight = Shape::from(vec![CHANNELS, 1, 1, CHANNELS]);
+        let filled = |shape: &Shape, value: f32| {
+            let values = vec![value; shape.num_elements()];
+            let handle = client.create_from_slice(bytemuck::cast_slice(&values));
+            let tensor = TensorHandle::new_contiguous(shape.clone(), handle, F32);
+            InputBinding::new(tensor.binding(), F32)
+        };
+        let [ones, twos] = [1.0, 2.0].map(|value| value + DROPPED);
+        let out = match pass {
+            BackwardWeight => weight.clone(),
+            _ => map.clone(),
+        };
+        let written = TensorHandle::empty(&client, out, F32);
+        let into = written.clone().binding();
+        let inputs = match pass {
+            Forward => ConvolutionInputs::Forward {
+                input: filled(&map, ones),
+                weight: filled(&weight, twos),
+                bias: None,
+                out: into,
+            },
+            BackwardWeight => ConvolutionInputs::BackwardWeight {
+                input: filled(&map, ones),
+                out_grad: filled(&map, twos),
+                weight_grad: into,
+            },
+            BackwardData => ConvolutionInputs::BackwardData {
+                out_grad: filled(&map, ones),
+                weights: filled(&weight, twos),
+                in_grad: into,
+            },
+        };
+        let conv = Conv::<2>::of(F32).contracted_in(asks.registers());
+        ConvTensors::of(&client, inputs, &VALID.windows(), conv.matmul_elems())
+            .map(|tensors| tensors.with_reading(asks.reading()))
+            .and_then(|tensors| {
+                ConvRoutineKind::CubeStaged(None)
+                    .launch_on(&Hardware::from_client(&client), tensors)
+            })
+            .expect("a device that lists tf32 rounds to it");
+        let actual = HostData::from_tensor_handle(&client, written, HostDataType::F32);
+        for cell in actual.iter_indices() {
+            assert_eq!(actual.get_f32(&cell), 2.0 * terms as f32, "at {cell:?}");
+        }
+    }
+
+    #[test]
+    fn forward_drops_the_bits_tf32_lacks() {
+        check(Forward, CHANNELS, Asks::ByRegisters);
+    }
+
+    #[test]
+    fn a_forward_asked_by_its_reading_drops_the_bits_tf32_lacks() {
+        check(Forward, CHANNELS, Asks::ByReading);
+    }
+
+    #[test]
+    fn weight_grad_drops_the_bits_tf32_lacks() {
+        check(BackwardWeight, BATCHES * SIZE * SIZE, Asks::ByRegisters);
+    }
+
+    #[test]
+    fn data_grad_drops_the_bits_tf32_lacks() {
+        check(BackwardData, CHANNELS, Asks::ByRegisters);
+    }
 }
 
 /// A channels-first input and weight are read one element at a time along their strided channels.

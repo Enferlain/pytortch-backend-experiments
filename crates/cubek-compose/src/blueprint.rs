@@ -1,31 +1,176 @@
-//! Compile-time composition blueprint ([`CompositionBlueprint`]) holding only undeducible
-//! launch decisions.
+//! Compile-time composition blueprint ([`CompositionBlueprint`]) backed by an [`Arc`]-shared
+//! handle ([`SharedBlueprint`]) with precomputed deterministic 128-bit hashing.
+
+use core::fmt;
+use core::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use cubecl::tile::{Partitioning, StageStorage};
 use cubek_std::scope::Scope;
 
+use crate::digest::DigestHasher;
 use crate::planning::{MicrokernelComposition, MicrokernelNode};
+
+const SINGLE_TILE_SLOT_COUNT: u16 = 1;
+const DEFAULT_UNROLL_COUNT: u8 = 1;
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct CompositionBlueprintData {
+    partitioning: Box<Partitioning>,
+    composition: MicrokernelComposition,
+    storage: StageStorage,
+    reduction_unroll_count: u8,
+}
+
+struct CompositionBlueprintInner {
+    data: CompositionBlueprintData,
+    stable_hash: u128,
+}
+
+/// Shared immutable handle to a compiled [`CompositionBlueprint`]'s payload and precomputed
+/// 128-bit digest.
+///
+/// # Guarantees
+///
+/// - [`Clone`] runs in constant time without allocating by cloning the underlying [`Arc`].
+/// - [`Hash`] writes the precomputed 128-bit digest in constant time.
+/// - [`PartialEq`] short-circuits on pointer identity and digest inequality before comparing
+///   payload fields.
+pub struct SharedBlueprint {
+    inner: Arc<CompositionBlueprintInner>,
+}
+
+impl SharedBlueprint {
+    /// Allocates shared storage for a full stage blueprint payload and precomputes its 128-bit
+    /// digest once.
+    pub fn new(
+        partitioning: Partitioning,
+        composition: MicrokernelComposition,
+        storage: StageStorage,
+        reduction_unroll_count: u8,
+    ) -> Self {
+        let data = CompositionBlueprintData {
+            partitioning: Box::new(partitioning),
+            composition,
+            storage,
+            reduction_unroll_count,
+        };
+        let mut hasher = DigestHasher::new();
+        hasher.hash_value(&data);
+        let stable_hash = hasher.finish_u128();
+        Self {
+            inner: Arc::new(CompositionBlueprintInner { data, stable_hash }),
+        }
+    }
+
+    /// Borrows the partitioning of the stage space into nested scope levels.
+    pub fn partitioning(&self) -> &Partitioning {
+        &self.inner.data.partitioning
+    }
+
+    /// Borrows the compile-time microkernel sequence executed within the owning scope.
+    pub fn composition(&self) -> &MicrokernelComposition {
+        &self.inner.data.composition
+    }
+
+    /// Borrows the shared-memory or register stage layout used by the launch.
+    pub fn storage(&self) -> &StageStorage {
+        &self.inner.data.storage
+    }
+
+    /// Returns the bounded loop unroll count along the reduction dimension.
+    pub fn reduction_unroll_count(&self) -> u8 {
+        self.inner.data.reduction_unroll_count
+    }
+
+    /// Returns the precomputed 128-bit digest of this blueprint's compile-time payload.
+    pub fn digest(&self) -> u128 {
+        self.inner.stable_hash
+    }
+}
+
+impl Clone for SharedBlueprint {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl PartialEq for SharedBlueprint {
+    fn eq(&self, other: &Self) -> bool {
+        blueprints_equal(&self.inner, &other.inner)
+    }
+}
+
+fn blueprints_equal(
+    left: &Arc<CompositionBlueprintInner>,
+    right: &Arc<CompositionBlueprintInner>,
+) -> bool {
+    Arc::ptr_eq(left, right) || (left.stable_hash == right.stable_hash && left.data == right.data)
+}
+
+impl Eq for SharedBlueprint {}
+
+impl Hash for SharedBlueprint {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u128(self.inner.stable_hash);
+    }
+}
+
+impl fmt::Debug for SharedBlueprint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedBlueprint")
+            .field("partitioning", &self.inner.data.partitioning)
+            .field("composition", &self.inner.data.composition)
+            .field("storage", &self.inner.data.storage)
+            .field(
+                "reduction_unroll_count",
+                &self.inner.data.reduction_unroll_count,
+            )
+            .finish()
+    }
+}
 
 /// Compile-time decisions crossed into a composition kernel launch.
 ///
-/// Holds exclusively the partitioning, microkernel composition, stage storage layout, and
+/// Holds exclusively the stage partitioning, microkernel composition, stage storage layout, and
 /// reduction unroll count — omitting runtime extents, vector widths, cube order, and raw settings.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CompositionBlueprint {
-    /// Partitioning of the stage space into nested scope levels.
-    pub partitioning: Partitioning,
-    /// Compile-time microkernel sequence executed within the owning scope.
-    pub composition: MicrokernelComposition,
-    /// Shared-memory or register stage layout used by the launch.
-    pub storage: StageStorage,
-    /// Bounded loop unroll count along the reduction dimension.
-    pub reduction_unroll_count: u8,
+    /// Shared immutable blueprint payload with precomputed 128-bit digest.
+    pub shared: SharedBlueprint,
 }
 
 impl CompositionBlueprint {
+    /// Constructs a blueprint from its partitioning, microkernel composition, stage storage, and
+    /// reduction unroll count.
+    pub fn new(
+        partitioning: Partitioning,
+        composition: MicrokernelComposition,
+        storage: StageStorage,
+        reduction_unroll_count: u8,
+    ) -> Self {
+        Self {
+            shared: SharedBlueprint::new(
+                partitioning,
+                composition,
+                storage,
+                reduction_unroll_count,
+            ),
+        }
+    }
+
     /// Constructs a single-node blueprint with strided storage, one tile slot, and unroll count 1.
     pub fn single(scope: Scope, partitioning: Partitioning, node: MicrokernelNode) -> Self {
-        Self::single_with(scope, partitioning, node, StageStorage::STRIDED, 1, 1)
+        Self::single_with(
+            scope,
+            partitioning,
+            node,
+            StageStorage::STRIDED,
+            SINGLE_TILE_SLOT_COUNT,
+            DEFAULT_UNROLL_COUNT,
+        )
     }
 
     /// Constructs a single-node blueprint with explicit storage, tile-slot count, and reduction
@@ -38,9 +183,9 @@ impl CompositionBlueprint {
         tile_slot_count: u16,
         reduction_unroll_count: u8,
     ) -> Self {
-        Self {
+        Self::new(
             partitioning,
-            composition: MicrokernelComposition {
+            MicrokernelComposition {
                 scope,
                 steps: vec![node],
                 tile_slot_count,
@@ -48,50 +193,125 @@ impl CompositionBlueprint {
             },
             storage,
             reduction_unroll_count,
-        }
+        )
     }
 
-    /// Returns the microkernel node at `index`, if present.
+    /// Borrows the partitioning of the stage space into nested scope levels.
+    pub fn partitioning(&self) -> &Partitioning {
+        self.shared.partitioning()
+    }
+
+    /// Borrows the compile-time microkernel sequence executed within the owning scope.
+    pub fn composition(&self) -> &MicrokernelComposition {
+        self.shared.composition()
+    }
+
+    /// Returns the execution [`Scope`] owning this blueprint.
+    pub fn scope(&self) -> Scope {
+        self.shared.inner.data.composition.scope
+    }
+
+    /// Returns the number of microkernel steps in this blueprint.
+    pub fn step_count(&self) -> usize {
+        self.shared.inner.data.composition.steps.len()
+    }
+
+    /// Returns the microkernel node at `index`.
+    ///
+    /// # Assumptions
+    ///
+    /// - `index < self.step_count()`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `index >= self.step_count()`, violating its Assumption.
+    pub fn step_at(&self, index: usize) -> MicrokernelNode {
+        self.shared.inner.data.composition.steps[index].clone()
+    }
+
+    /// Borrows the microkernel node at `index`, when `index < self.step_count()`.
     pub fn node_at(&self, index: usize) -> Option<&MicrokernelNode> {
-        self.composition.steps.get(index)
+        self.shared.inner.data.composition.steps.get(index)
+    }
+
+    /// Borrows the shared-memory or register stage layout used by the launch.
+    pub fn storage(&self) -> &StageStorage {
+        self.shared.storage()
+    }
+
+    /// Returns the bounded loop unroll count along the reduction dimension.
+    pub fn reduction_unroll_count(&self) -> u8 {
+        self.shared.reduction_unroll_count()
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use core::hash::{Hash, Hasher};
+    use core::mem::size_of;
+    use std::collections::hash_map::DefaultHasher;
+    use std::sync::Arc;
+
     use super::CompositionBlueprint;
     use crate::planning::{MapMicrokernel, MicrokernelComposition, MicrokernelNode};
     use cubecl::tile::{Dimension, Levels, Partitioning, Space, StageStorage};
+    use cubek_microkernel::zero::unit::UnitDirectZeroMicrokernel;
     use cubek_std::scope::Scope;
 
-    #[test]
-    fn blueprint_ignores_dynamic_extent_differences() {
+    fn hash_of(blueprint: &CompositionBlueprint) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        blueprint.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn sample_blueprint(extent: usize, unroll: u8) -> CompositionBlueprint {
         const M: Dimension = Dimension(0);
         let levels = Levels::leaf(&[(M, 1)]).cubes(&[M]).build();
-        let p1 = Partitioning::new(Space::new(&[(M, 16)]).with_dynamic(&[M]), levels.clone());
-        let p2 = Partitioning::new(Space::new(&[(M, 64)]).with_dynamic(&[M]), levels);
-        let comp = MicrokernelComposition {
+        let partitioning = Partitioning::new(Space::new(&[(M, extent)]).with_dynamic(&[M]), levels);
+        let composition = MicrokernelComposition {
             scope: Scope::Unit,
-            steps: vec![
-                MicrokernelNode::Load,
-                MicrokernelNode::Map(MapMicrokernel::Unbound),
-                MicrokernelNode::Store,
-            ],
+            steps: vec![MicrokernelNode::Map(MapMicrokernel::UnitZero(
+                UnitDirectZeroMicrokernel {},
+            ))],
             tile_slot_count: 1,
             max_unroll_count: 4,
         };
-        let b1 = CompositionBlueprint {
-            partitioning: p1,
-            composition: comp.clone(),
-            storage: StageStorage::STRIDED,
-            reduction_unroll_count: 2,
-        };
-        let b2 = CompositionBlueprint {
-            partitioning: p2,
-            composition: comp,
-            storage: StageStorage::STRIDED,
-            reduction_unroll_count: 2,
-        };
+        CompositionBlueprint::new(partitioning, composition, StageStorage::STRIDED, unroll)
+    }
+
+    #[test]
+    fn blueprint_ignores_dynamic_extent_differences() {
+        let b1 = sample_blueprint(16, 2);
+        let b2 = sample_blueprint(64, 2);
         assert_eq!(b1, b2);
+        assert_eq!(hash_of(&b1), hash_of(&b2));
+    }
+
+    #[test]
+    fn clone_shares_allocation_and_preserves_hash_and_equality() {
+        assert_eq!(size_of::<CompositionBlueprint>(), size_of::<usize>());
+        assert!(
+            size_of::<super::CompositionBlueprintData>() <= 384,
+            "CompositionBlueprintData grew too large: {} B",
+            size_of::<super::CompositionBlueprintData>()
+        );
+        assert!(
+            size_of::<MicrokernelNode>() <= 128,
+            "MicrokernelNode grew too large: {} B",
+            size_of::<MicrokernelNode>()
+        );
+        let original = sample_blueprint(32, 2);
+        let cloned = original.clone();
+        assert!(Arc::ptr_eq(&original.shared.inner, &cloned.shared.inner));
+        assert_eq!(original, cloned);
+        assert_eq!(hash_of(&original), hash_of(&cloned));
+    }
+
+    #[test]
+    fn distinct_blueprints_compare_unequal_and_differ_in_hash() {
+        let b1 = sample_blueprint(16, 1);
+        let b2 = sample_blueprint(16, 2);
+        assert_ne!(b1, b2);
+        assert_ne!(b1.shared.digest(), b2.shared.digest());
     }
 }
