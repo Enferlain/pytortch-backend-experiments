@@ -755,4 +755,4 @@ def test_observed_text_ignores_compilation_logging(tmp_path):
 
     log = tmp_path / "cubecl.log"
     assert observed(env) == observed({**env, "CUBECL_DEBUG_LOG": str(log)})
-    assert "reduce_kernel" in log.read_text()
+    assert "composition_kernel" in log.read_text()

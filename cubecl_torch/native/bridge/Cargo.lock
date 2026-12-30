@@ -872,6 +872,7 @@ dependencies = [
  "log",
  "paste",
  "serde",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1187,11 +1188,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "cubek-compose"
+version = "0.4.0-pre.4"
+dependencies = [
+ "cubecl",
+ "cubek-microkernel",
+ "cubek-std",
+ "serde",
+]
+
+[[package]]
 name = "cubek-microkernel"
 version = "0.4.0-pre.4"
 dependencies = [
  "cubecl",
+ "cubecl-common",
  "cubek-std",
+ "half",
  "serde",
 ]
 
@@ -1200,6 +1213,7 @@ name = "cubek-reduce"
 version = "0.4.0-pre.4"
 dependencies = [
  "cubecl",
+ "cubek-compose",
  "cubek-microkernel",
  "cubek-std",
  "half",

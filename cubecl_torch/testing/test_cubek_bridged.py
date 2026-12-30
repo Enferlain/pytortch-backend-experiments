@@ -222,7 +222,7 @@ def test_benchmarker_times_bridged_kernels():
         )
         compiled = kernel.compile(PhysicalCandidate(CUBEK_REDUCE, candidate=cname))
         with compiled.kernel.prepared((), x, out):
-            assert "reduce_kernel" in compiled.kernel.artifact.entry
+            assert "composition_kernel" in compiled.kernel.artifact.entry
             measurement = KernelBenchmarker().benchmark_kernel_gpu(compiled.kernel)
         assert measurement["kernel_count"] == 384
         assert all(v > 0 for v in measurement["kernel_ms"])
