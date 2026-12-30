@@ -25,6 +25,7 @@ use cubek_std::layout::tile_order::nvfp4_row_scheme as nvfp4_scheme;
 use cubek_std::layout::tile_order::{self, TileOrder, TileWords};
 use cubek_std::matmul_dimensions::{K, N};
 use cubek_test_utils::{HostData, HostDataType, InputDataType, TestInput};
+use half::f16;
 
 use crate::tiled::upload;
 
@@ -51,6 +52,8 @@ const MANTISSAS: [f32; 4] = [1., 1.5, 2., 3.];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PackedFormat {
     Q8,
+    /// [`Q8`](Self::Q8), its block scales in `f16`.
+    Q8HalfScales,
     Q8F,
     Q4,
     Q4F,
@@ -64,6 +67,13 @@ pub(crate) enum PackedFormat {
     Nvfp4RowFactoredWide,
     /// [`Nvfp4RowFactored`](Self::Nvfp4RowFactored) under [`ODD_ROW_SCALES`].
     Nvfp4RowFactoredOdd,
+    /// NVFP4 with block scales from near `ue4m3`'s largest, where a checkpoint's writer puts its
+    /// own, down to `2^-4`, a power of two a row: a value under them passes 448, `e4m3`'s largest,
+    /// or is a small one, and each is exact in `e4m3` at an eighth.
+    Nvfp4WideBlockScales,
+    /// [`Nvfp4WideBlockScales`](Self::Nvfp4WideBlockScales) under one more scale a row in place of
+    /// its one over the matrix.
+    Nvfp4WideBlockScalesRowFactored,
     Mxfp8,
     Mxfp8E5M2,
 }
@@ -86,21 +96,24 @@ impl PackedFormat {
         };
         match self {
             Self::Q8 => blocks_of_32(QuantValue::Q8S),
+            Self::Q8HalfScales => blocks_of_32(QuantValue::Q8S)
+                .with_levels([BlockScale::per_block([32], ScaleDtype::F16)]),
             Self::Q8F => blocks_of_32(QuantValue::Q8F),
             Self::Q4 => blocks_of_32(QuantValue::Q4S),
             Self::Q4F => blocks_of_32(QuantValue::Q4F),
-            Self::Nvfp4 => nvfp4_scheme(),
+            Self::Nvfp4 | Self::Nvfp4WideBlockScales => nvfp4_scheme(),
             Self::Mxfp4 => QuantScheme::default()
                 .with_value(QuantValue::E2M1)
                 .with_levels([BlockScale::per_block([32], ScaleDtype::UE8M0)])
                 .with_store(QuantStore::PackedU32(0)),
             Self::Mxfp4RowFactored => QuantScheme::mxfp4_row_factored(),
-            Self::Nvfp4RowFactored | Self::Nvfp4RowFactoredWide | Self::Nvfp4RowFactoredOdd => {
-                nvfp4_scheme().with_levels([
-                    block_scales(&nvfp4_scheme()),
-                    BlockScale::per_block(BlockSize::ROW, ScaleDtype::F32),
-                ])
-            }
+            Self::Nvfp4RowFactored
+            | Self::Nvfp4RowFactoredWide
+            | Self::Nvfp4RowFactoredOdd
+            | Self::Nvfp4WideBlockScalesRowFactored => nvfp4_scheme().with_levels([
+                block_scales(&nvfp4_scheme()),
+                BlockScale::per_block(BlockSize::ROW, ScaleDtype::F32),
+            ]),
             Self::Mxfp8 => QuantScheme::default()
                 .with_value(QuantValue::E4M3)
                 .with_levels([BlockScale::per_block([32], ScaleDtype::UE8M0)])
@@ -162,7 +175,7 @@ impl PackedSlabs {
         Self::pitched(client, spec, None)
     }
 
-    /// [`new`](Self::new) with each row of block scales stored in `pitch_bytes` bytes, as an
+    /// [`new`](Self::new) with each row of scales stored in `pitch_bytes` bytes, as an
     /// allocator that rounds row pitches lays them.
     pub(crate) fn pitched(
         client: &Client,
@@ -184,7 +197,7 @@ impl PackedSlabs {
             pitch_bytes,
         );
         let outer_scales = outer_scales(spec.format, rows)
-            .map(|scales| upload(client, &[scales.len(), 1], &scales));
+            .map(|scales| scale_column(client, &scales, pitch_bytes));
         let across = across(spec.operand);
         let tensor = StoredTensor::new(
             PlainTensor::from_handle(quantized.handle),
@@ -435,7 +448,12 @@ impl PackedSlabsSpec {
                     ScaleDtype::UE8M0 => MANTISSAS[0],
                     _ => MANTISSAS[h % 4],
                 };
-                let scale = mantissa * 2f32.powi(-headroom - ((h / 4) % 3) as i32);
+                let exponent = match self.format {
+                    PackedFormat::Nvfp4WideBlockScales
+                    | PackedFormat::Nvfp4WideBlockScalesRowFactored => 7 - (i / self.k % 12) as i32,
+                    _ => -headroom - ((h / 4) % 3) as i32,
+                };
+                let scale = mantissa * 2f32.powi(exponent);
                 let pick = hashed(i, self.seed) % (2 * codes.len());
                 let code = match within {
                     0 => anchor,
@@ -517,6 +535,7 @@ fn outer_scales(format: PackedFormat, rows: usize) -> Option<Vec<f32>> {
         _ => ROW_SCALES,
     };
     Some(match format.scaled_by_row() {
+        false if format == PackedFormat::Nvfp4WideBlockScales => vec![0.5],
         false => vec![GLOBAL_SCALE],
         true => (0..rows)
             .map(|row| row_scales[row % row_scales.len()])
@@ -545,6 +564,21 @@ fn block_level(scheme: &QuantScheme) -> QuantScheme {
         .with_store(scheme.store)
 }
 
+/// `scales`, one a row, in a column whose rows an allocator laid `pitch_bytes` apart.
+pub(crate) fn scale_column(
+    client: &Client,
+    scales: &[f32],
+    pitch_bytes: Option<usize>,
+) -> PlainTensor {
+    let step = pitch_bytes.map_or(1, |pitch| pitch / size_of::<f32>());
+    assert!(step > 0, "a row pitch holds its scale");
+    let mut padded = vec![f32::NAN; scales.len() * step];
+    for (row, &scale) in scales.iter().enumerate() {
+        padded[row * step] = scale;
+    }
+    upload(client, &[padded.len(), 1], &padded).viewed(Metadata::new([scales.len(), 1], [step, 1]))
+}
+
 /// `scales`, `f32` block scales of `[rows, blocks]`, stored in the type `scheme` states.
 fn stored_scales(
     client: &Client,
@@ -558,13 +592,16 @@ fn stored_scales(
         return scales;
     }
     let host = HostData::from_tensor_handle(client, scales, HostDataType::F32);
-    let byte = |scale: f32| match stored {
-        ScaleDtype::UE4M3 => e4m3::from_f32(scale).to_bits(),
-        ScaleDtype::UE8M0 => ue8m0::from_f32(scale).to_bits(),
-        other => panic!("only `f32`, `ue4m3` and `ue8m0` scales are built here, not {other:?}"),
+    let stored_bytes = |scale: f32| match stored {
+        ScaleDtype::UE4M3 => vec![e4m3::from_f32(scale).to_bits()],
+        ScaleDtype::UE8M0 => vec![ue8m0::from_f32(scale).to_bits()],
+        ScaleDtype::F16 => f16::from_f32(scale).to_le_bytes().to_vec(),
+        other => {
+            panic!("only `f32`, `f16`, `ue4m3` and `ue8m0` scales are built here, not {other:?}")
+        }
     };
     let bytes: Vec<u8> = (0..rows * blocks)
-        .map(|i| byte(host.get_f32(&[i / blocks, i % blocks])))
+        .flat_map(|i| stored_bytes(host.get_f32(&[i / blocks, i % blocks])))
         .collect();
     let Some(pitch) = pitch_bytes else {
         return TensorHandle::new_contiguous(

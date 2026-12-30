@@ -21,7 +21,7 @@ benchmarks = ["std", "dep:cubek-test-utils", "dep:half", "cubecl/test-runtime"]
 [dependencies]
 cubek-compose = { workspace = true }
 cubek-matmul = { workspace = true, features = ["tiled"] }
-cubek-microkernel = { workspace = true, features = ["rms-norm"] }
+cubek-microkernel = { workspace = true, features = ["row-reduce", "row-store"] }
 cubek-std = { workspace = true }
 cubek-test-utils = { workspace = true, optional = true }
 
@@ -30,6 +30,7 @@ half = { workspace = true, optional = true }
 serde = { workspace = true }
 
 [dev-dependencies]
+cubek-std = { workspace = true, features = ["devices"] }
 cubek-test-utils = { workspace = true }
 half = { workspace = true }
 

@@ -3,6 +3,7 @@ use crate::kernels::tiled::{B, ConvBias, ConvFlatten, ConvProblem, ConvTensors, 
 use cubecl::ir::ElemType;
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::{self as cubecl, AutotuneKey};
+use cubek_matmul::kernels::MatmulReading;
 use cubek_microkernel::matmul::{MatmulOperand, MatmulOperands};
 use cubek_std::Hardware;
 use serde::{Deserialize, Serialize};
@@ -12,7 +13,7 @@ use serde::{Deserialize, Serialize};
 /// Every extent is exact, since a model has few layer shapes and anchoring would merge layers that
 /// want different settings, except the batch: a caller varies it freely, so it is anchored to the
 /// power of two above it. The widths are how wide each operand's alignment, and its view's start,
-/// lets it be read, the output's excepted: the cube staged routine writes it one element at a time.
+/// lets it be read, the output's excepted: it is taken as dense, starting at its buffer's start.
 #[derive(Hash, Eq, PartialEq, Debug, Clone, Serialize, Deserialize, AutotuneKey)]
 pub struct CubeStagedConvTuneKey {
     pub operation: ConvolutionOperation,
@@ -40,6 +41,9 @@ pub struct CubeStagedConvTuneKey {
     #[serde(rename = "rhs_width")]
     #[autotune(name = "RhsWidth")]
     pub rhs_width_elems: usize,
+    /// Left out of a stored key where it is as stored, so a key stored without it is still found.
+    #[serde(default, skip_serializing_if = "MatmulReading::is_as_stored")]
+    pub reading: MatmulReading,
 }
 
 impl CubeStagedConvTuneKey {
@@ -75,6 +79,10 @@ impl CubeStagedConvTuneKey {
             bias: problem.bias,
             lhs_width_elems: width(MatmulOperand::Lhs),
             rhs_width_elems: width(MatmulOperand::Rhs),
+            reading: problem
+                .work_item()
+                .rounded()
+                .map_or(MatmulReading::AsStored, |_| problem.reading),
         }
     }
 
@@ -117,9 +125,10 @@ impl From<&CubeStagedConvTuneKey> for ConvProblem {
         let alignments = MatmulOperands {
             lhs: ElemAlignment::dense_rows(key.lhs_width_elems),
             rhs: ElemAlignment::dense_rows(key.rhs_width_elems),
+            // Replaced below: the row length is read from the built problem.
             out: ElemAlignment::dense_rows(1),
         };
-        Self {
+        let mut problem = Self {
             operation: key.operation,
             batch_count: key.batch_count,
             group_count: key.group_count,
@@ -132,21 +141,25 @@ impl From<&CubeStagedConvTuneKey> for ConvProblem {
                 out: key.out,
             },
             sum: key.sum,
+            reading: key.reading,
             alignments,
             start_bytes: MatmulOperands::all(0),
             out_strides: None,
             bias: key.bias,
             flatten: ConvFlatten::Unflattened,
-        }
+        };
+        let row_length = problem.extent(problem.roles().inner.out);
+        problem.alignments.out = ElemAlignment::dense_rows(row_length);
+        problem
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::eval::benchmarks::Conv2dProblem;
+    use crate::eval::benchmarks::{Conv2dElement, Conv2dProblem};
     use crate::kernels::tiled::routines::test_support::{dense, nvidia, problems};
-    use crate::launch::{EndPadding, SpatialWindow};
+    use crate::launch::SpatialWindow;
     use cubecl::ir::FloatKind;
     use cubek_std::devices::topology;
 
@@ -302,12 +315,35 @@ mod tests {
                 "bias",
                 "lhs_width",
                 "rhs_width",
+                "reading",
             ]
         );
         assert_eq!(
             stored_names::<SpatialDim>(),
             ["gathered", "kernel", "out", "window"]
         );
+    }
+
+    /// A stored key names its reading only where it rounds, so the exact ones stay found.
+    #[test]
+    fn a_stored_key_leaves_out_a_reading_as_stored() {
+        let names_reading = |key: &CubeStagedConvTuneKey| {
+            let stored = ciborium::Value::serialized(key).expect("a key is stored");
+            let fields = stored.as_map().expect("a key is stored by field");
+            fields
+                .iter()
+                .any(|(name, _)| name.as_text() == Some("reading"))
+        };
+        let exact = key(Conv2dProblem {
+            element: Conv2dElement::F32,
+            ..dense()
+        });
+        let rounded = CubeStagedConvTuneKey {
+            reading: MatmulReading::RoundedTf32,
+            ..exact.clone()
+        };
+        assert!(!names_reading(&exact));
+        assert!(names_reading(&rounded));
     }
 
     /// A key logs under a fixed text: its type name, then each field by name and value.
@@ -330,22 +366,23 @@ mod tests {
                 out_cells: 6,
                 window: SpatialWindow {
                     stride: 1,
-                    padding: 1,
+                    padding_start: 1,
                     dilation: 1,
-                    end: EndPadding::AsBeginning,
+                    padding_end: 1,
                 },
             }],
             bias: ConvBias::Absent,
             lhs_width_elems: 8,
             rhs_width_elems: 4,
+            reading: MatmulReading::AsStored,
         };
         assert_eq!(
             key.to_string(),
             "CubeStagedConvTuneKey - Operation: Forward, Lhs: Float(F16), Rhs: Float(F16), \
              Out: Float(F16), Sum: Float(F16), Batch: 2, Groups: 1, ChannelsIn: 64, \
              ChannelsOut: 32, Spatial: [SpatialDim { gathered: 6, kernel: 3, out: 6, window: \
-             SpatialWindow { stride: 1, padding: 1, dilation: 1 } }], Bias: Absent, \
-             LhsWidth: 8, RhsWidth: 4"
+             SpatialWindow { stride: 1, padding_start: 1, dilation: 1, padding_end: 1 } }], \
+             Bias: Absent, LhsWidth: 8, RhsWidth: 4, Reading: AsStored"
         );
     }
 }

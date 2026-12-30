@@ -1046,6 +1046,7 @@ dependencies = [
  "log",
  "paste",
  "serde",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1359,6 +1360,7 @@ dependencies = [
  "bytemuck",
  "cubecl",
  "cubecl-common",
+ "cubek-compose",
  "cubek-microkernel",
  "cubek-std",
  "cubek-test-utils",
@@ -1372,7 +1374,7 @@ version = "0.4.0-pre.4"
 dependencies = [
  "cubecl",
  "cubek-attention",
- "cubek-microkernel",
+ "cubek-compose",
  "cubek-std",
  "cubek-test-utils",
  "half",
@@ -1397,9 +1399,11 @@ name = "cubek-convolution"
 version = "0.4.0-pre.4"
 dependencies = [
  "bytemuck",
+ "ciborium",
  "cubecl",
  "cubecl-common",
  "cubecl-ir",
+ "cubek-compose",
  "cubek-convolution",
  "cubek-matmul",
  "cubek-microkernel",
@@ -1415,7 +1419,9 @@ version = "0.4.0-pre.4"
 dependencies = [
  "cubecl",
  "cubecl-common",
+ "cubek-compose",
  "cubek-fft",
+ "cubek-std",
  "cubek-test-utils",
  "num-complex",
  "thiserror 2.0.21",
@@ -1427,11 +1433,10 @@ version = "0.4.0-pre.4"
 dependencies = [
  "cubecl",
  "cubecl-common",
+ "cubek-compose",
  "cubek-interpolate",
- "cubek-microkernel",
  "cubek-std",
  "cubek-test-utils",
- "half",
  "serde",
  "thiserror 2.0.21",
 ]
@@ -1445,6 +1450,7 @@ dependencies = [
  "cubecl-common",
  "cubecl-environment",
  "cubecl-ir",
+ "cubek-compose",
  "cubek-microkernel",
  "cubek-quant",
  "cubek-std",
@@ -1459,6 +1465,7 @@ name = "cubek-microkernel"
 version = "0.4.0-pre.4"
 dependencies = [
  "cubecl",
+ "cubecl-common",
  "cubek-microkernel",
  "cubek-std",
  "cubek-test-utils",
@@ -1472,7 +1479,7 @@ version = "0.4.0-pre.4"
 dependencies = [
  "cubecl",
  "cubecl-common",
- "cubek-microkernel",
+ "cubek-compose",
  "cubek-pool",
  "cubek-std",
  "cubek-test-utils",
@@ -1485,6 +1492,7 @@ version = "0.4.0-pre.4"
 dependencies = [
  "cubecl",
  "cubecl-common",
+ "cubek-compose",
  "cubek-std",
  "cubek-test-utils",
  "half",
@@ -1498,11 +1506,10 @@ dependencies = [
  "cubecl",
  "cubecl-common",
  "cubecl-environment",
- "cubek-microkernel",
+ "cubek-compose",
  "cubek-std",
  "cubek-test-utils",
  "half",
- "num-traits",
  "rand 0.10.2",
  "serde",
 ]
@@ -1513,6 +1520,7 @@ version = "0.4.0-pre.4"
 dependencies = [
  "cubecl",
  "cubecl-common",
+ "cubek-compose",
  "cubek-microkernel",
  "cubek-std",
  "cubek-test-utils",
@@ -1565,6 +1573,7 @@ dependencies = [
  "cubecl-common",
  "cubecl-environment",
  "cubecl-ir",
+ "cubek-std",
  "cubek-test-utils",
  "log",
  "serde",

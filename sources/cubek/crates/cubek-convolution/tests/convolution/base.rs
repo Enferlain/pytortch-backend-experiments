@@ -11,28 +11,28 @@ use core::fmt::Debug;
 
 use cubecl::client::Client;
 use cubecl::features::TypeUsage;
-use cubecl::ir::{AddressType, ElemType, FloatKind};
+use cubecl::ir::{ElemType, FloatKind};
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
 use cubecl::zspace::{Shape, Strides};
-use cubek_convolution::components::{
-    ConvSetupError, ConvolutionOperation, ConvolutionProblem, Dimensionality,
-};
-use cubek_convolution::{ConvolutionArgs, ConvolutionInputs, Strategy, launch_ref};
+use cubek_convolution::components::ConvSetupError;
+use cubek_convolution::{ConvolutionArgs, ConvolutionInputs, SpatialWindow, Strategy, launch_ref};
 use cubek_matmul::definition::{MatmulElems, MatmulGlobalElems, MatmulSetupError};
-use cubek_std::{InputBinding, MatrixLayout};
+use cubek_std::InputBinding;
 use cubek_test_utils::{HostData, HostDataType, HostDataVec, ScopeChecker, Written};
 use half::{bf16, f16};
 
 pub(crate) const F16: ElemType = ElemType::Float(FloatKind::F16);
 pub(crate) const BF16: ElemType = ElemType::Float(FloatKind::BF16);
 pub(crate) const F32: ElemType = ElemType::Float(FloatKind::F32);
+pub(crate) const TF32: ElemType = ElemType::Float(FloatKind::TF32);
 
 /// What a gap of a stored tensor holds: no convolution here reaches it.
 const POISON: f32 = 99.;
 
-/// The terms one matrix instruction sums: the `k` of the tile `Forced::instruction_tile` names.
+/// The terms one matrix instruction sums: the `k` of its tile, `8` on Metal and `16`
+/// elsewhere.
 const INSTRUCTION_DEPTH: usize = if cfg!(target_os = "macos") { 8 } else { 16 };
 
 /// One pass of a convolution.
@@ -65,6 +65,8 @@ pub(crate) enum Storage {
     ChannelsFirstPadded,
     /// Channels innermost, every element two apart.
     Gapped,
+    /// Channels innermost, a gap one position wide after each row of the innermost spatial axis.
+    GappedRows,
     /// Contiguous, channels innermost, starting one element past its buffer's start.
     Offset,
 }
@@ -99,14 +101,17 @@ pub(crate) struct Conv<const N: usize> {
     kernel: [usize; N],
     stride: [usize; N],
     dilation: [usize; N],
-    /// At the beginning and the end of each spatial axis. A routine is told only the beginning:
-    /// the end is the larger output it is handed.
-    padding: [(usize, usize); N],
+    /// At the beginning and the end of each spatial axis, a negative end leaving the last
+    /// positions unread. A routine handed [`Conv::args`] is told only the beginning: the end is
+    /// the output it is handed.
+    padding: [(usize, isize); N],
     bias: bool,
     bias_storage: Option<Storage>,
     storage: Storage,
     out_grad_storage: Storage,
     element: ElemType,
+    /// The element the inputs are contracted in.
+    contracted: ElemType,
     values: Values,
 }
 
@@ -129,6 +134,7 @@ impl<const N: usize> Conv<N> {
             storage: Storage::Dense,
             out_grad_storage: Storage::Dense,
             element,
+            contracted: element,
             values: Values::SixtyFourths,
         }
     }
@@ -171,14 +177,14 @@ impl<const N: usize> Conv<N> {
     }
 
     /// Padded `(beginning, end)` along each spatial axis.
-    pub(crate) fn padding(self, padding: [(usize, usize); N]) -> Self {
+    pub(crate) fn padding(self, padding: [(usize, isize); N]) -> Self {
         Self { padding, ..self }
     }
 
     /// Padded `padding` at both ends of each spatial axis.
     pub(crate) fn padded(self, padding: [usize; N]) -> Self {
         Self {
-            padding: padding.map(|side| (side, side)),
+            padding: padding.map(|side| (side, side as isize)),
             ..self
         }
     }
@@ -211,6 +217,14 @@ impl<const N: usize> Conv<N> {
             out_grad_storage: storage,
             ..self
         }
+    }
+
+    pub(crate) fn is_contracted_in(&self, element: ElemType) -> bool {
+        self.contracted == element
+    }
+
+    pub(crate) fn contracted_in(self, contracted: ElemType) -> Self {
+        Self { contracted, ..self }
     }
 
     pub(crate) fn values(self, values: Values) -> Self {
@@ -246,7 +260,8 @@ impl<const N: usize> Conv<N> {
         core::array::from_fn(|axis| {
             let (begin, end) = self.padding[axis];
             let reach = self.dilation[axis] * (self.kernel[axis] - 1) + 1;
-            (self.spatial[axis] + begin + end - reach) / self.stride[axis] + 1
+            let padded = (self.spatial[axis] + begin).strict_add_signed(end);
+            (padded - reach) / self.stride[axis] + 1
         })
     }
 
@@ -257,6 +272,16 @@ impl<const N: usize> Conv<N> {
             padding: self.padding.map(|(begin, _)| begin),
             dilation: self.dilation,
         }
+    }
+
+    /// The window of each spatial axis, its padding at both ends stated.
+    pub(crate) fn windows(&self) -> [SpatialWindow; N] {
+        core::array::from_fn(|axis| SpatialWindow {
+            stride: self.stride[axis],
+            padding_start: self.padding[axis].0,
+            dilation: self.dilation[axis],
+            padding_end: self.padding[axis].1,
+        })
     }
 
     pub(crate) fn input_shape(&self) -> Vec<usize> {
@@ -465,6 +490,10 @@ impl<const N: usize> Conv<N> {
             if padded && Some(&axis) == order.last() {
                 size = size.next_multiple_of(8);
             }
+            size += match storage {
+                Storage::GappedRows if rank > 2 && axis == rank - 2 => strides[axis],
+                _ => 0,
+            };
         }
         if padded {
             size += strides[0];
@@ -526,84 +555,15 @@ impl<const N: usize> Conv<N> {
         }
     }
 
-    /// The problem the multi-level routines plan `pass` as, its operands the tensors given.
-    pub(crate) fn problem(&self, pass: Pass, tensors: &ConvTensors) -> ConvolutionProblem {
-        let batches = self.batches;
-        let taps: usize = self.kernel.iter().product();
-        let in_positions: usize = self.spatial.iter().product();
-        let out_positions: usize = self.out_spatial().iter().product();
-        let (m, n, k, lhs, rhs, operation, padded_channels) = match pass {
-            Pass::Forward => (
-                batches * out_positions,
-                self.out_channels,
-                taps * self.channels,
-                (MatrixLayout::RowMajor, None),
-                (MatrixLayout::ColMajor, None),
-                ConvolutionOperation::Forward,
-                self.channels,
-            ),
-            Pass::BackwardData => (
-                batches * in_positions,
-                self.channels,
-                self.out_channels * taps,
-                (MatrixLayout::RowMajor, Some(&tensors.out_grad)),
-                (MatrixLayout::RowMajor, Some(&tensors.weight)),
-                ConvolutionOperation::BackwardData,
-                self.out_channels,
-            ),
-            Pass::BackwardWeight => (
-                self.out_channels,
-                self.channels * taps,
-                batches * out_positions,
-                (MatrixLayout::ColMajor, Some(&tensors.input)),
-                (MatrixLayout::RowMajor, Some(&tensors.out_grad)),
-                ConvolutionOperation::BackwardWeight,
-                self.channels,
-            ),
-        };
-        let strides = |(layout, tensor): (MatrixLayout, Option<&TensorHandle>),
-                       dims: [usize; 2]| {
-            tensor.map_or_else(
-                || layout.to_strides(&dims),
-                |tensor| tensor.strides().clone(),
-            )
-        };
-        ConvolutionProblem {
-            m,
-            n,
-            k,
-            lhs_strides: strides(lhs, [m, k]),
-            rhs_strides: strides(rhs, [k, n]),
-            lhs_layout: lhs.0,
-            rhs_layout: rhs.0,
-            kernel_size: self.kernel.iter().map(|&k| k as u32).collect(),
-            stride: self.stride.iter().map(|&s| s as u32).collect(),
-            padding: self
-                .padding
-                .iter()
-                .map(|&(begin, _)| begin as i32)
-                .collect(),
-            dilation: self.dilation.iter().map(|&d| d as u32).collect(),
-            batches,
-            in_shape: Shape::from(self.spatial.to_vec()),
-            channels: self.channels,
-            out_channels: self.out_channels,
-            padded_channels,
-            out_shape: Shape::from(self.out_spatial().to_vec()),
-            dimensionality: Self::dimensionality(),
-            operation,
-            global_dtypes: self.global_elems(),
-            address_type: AddressType::U32,
+    /// `written` with the gap after each of its rows as one more position, so that a write into a
+    /// gap shows.
+    fn with_row_gaps(&self, written: TensorHandle) -> TensorHandle {
+        let mut shape = written.shape().clone();
+        if self.storage == Storage::GappedRows {
+            shape[N] += 1;
         }
-    }
-
-    pub(crate) fn dimensionality() -> Dimensionality {
-        match N {
-            1 => Dimensionality::Dim1,
-            2 => Dimensionality::Dim2,
-            3 => Dimensionality::Dim3,
-            _ => panic!("a convolution has one to three spatial axes, not {N}"),
-        }
+        let strides = written.strides().clone();
+        TensorHandle::new(written.handle, shape, strides, self.element)
     }
 
     pub(crate) fn global_elems(&self) -> MatmulGlobalElems {
@@ -616,7 +576,11 @@ impl<const N: usize> Conv<N> {
 
     /// The elements a routine planned on the matmul reads and sums at.
     pub(crate) fn matmul_elems(&self) -> MatmulElems {
-        MatmulElems::from_globals(&self.global_elems())
+        MatmulElems {
+            lhs_register: self.contracted,
+            rhs_register: self.contracted,
+            ..MatmulElems::from_globals(&self.global_elems())
+        }
     }
 }
 
@@ -710,7 +674,7 @@ impl<R: ConvRoutine<N>, const N: usize> ScopeChecker for Convolves<R, N> {
         ) {
             (Ok(()), _) => Ok(vec![Written {
                 name: "written",
-                tensor: tensors.written,
+                tensor: case.conv.with_row_gaps(tensors.written),
                 host: HostDataType::F32,
             }]),
             (Err(ConvSetupError::Matmul(MatmulSetupError::Broken(broken))), _) => Err(broken),
@@ -724,7 +688,11 @@ impl<R: ConvRoutine<N>, const N: usize> ScopeChecker for Convolves<R, N> {
     }
 
     fn reference(&self, case: &ConvCase<N>) -> Vec<HostData> {
-        vec![case.conv.reference(case.pass)]
+        let reference = case.conv.reference(case.pass);
+        vec![match case.conv.storage {
+            Storage::GappedRows => poison_row_gaps(&reference),
+            _ => reference,
+        }]
     }
 
     /// # Panics
@@ -739,6 +707,21 @@ impl<R: ConvRoutine<N>, const N: usize> ScopeChecker for Convolves<R, N> {
         );
         tolerance
     }
+}
+
+/// `reference` with one more position at the end of each of its rows, holding the poison.
+fn poison_row_gaps(reference: &HostData) -> HostData {
+    let mut shape = reference.shape.clone();
+    let rank = shape.len();
+    let (columns, channels) = (shape[rank - 2], shape[rank - 1]);
+    shape[rank - 2] += 1;
+    let values: Vec<f32> = (reference.iter_indexed_f32())
+        .map(|(_, value)| value)
+        .collect();
+    let gapped = (values.chunks(columns * channels))
+        .flat_map(|row| row.iter().copied().chain(vec![POISON; channels]))
+        .collect();
+    HostData::row_major(HostDataVec::F32(gapped), shape)
 }
 
 /// A public [`Strategy`] reached through [`launch_ref`], as burn reaches it, on every pass.

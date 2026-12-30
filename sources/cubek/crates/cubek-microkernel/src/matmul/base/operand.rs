@@ -295,17 +295,28 @@ pub enum MatmulRead {
 }
 
 impl MatmulOperands<MatmulRead> {
-    /// The common element of inputs decoded by the stage fill, or `None` if both are read as bound.
-    pub(crate) fn decoded_stage(&self) -> Option<ElemType> {
-        self.lhs.staged().or(self.rhs.staged())
-    }
-
     /// Every operand read as bound.
     pub const AS_BOUND: Self = Self {
         lhs: MatmulRead::AsBound,
         rhs: MatmulRead::AsBound,
         out: MatmulRead::AsBound,
     };
+
+    /// Both inputs read at `element`, the output as bound.
+    pub fn inputs_at(element: ElemType) -> Self {
+        Self {
+            lhs: MatmulRead::Dequantized(element),
+            rhs: MatmulRead::Dequantized(element),
+            out: MatmulRead::AsBound,
+        }
+    }
+}
+
+impl MatmulOperands<MatmulRead> {
+    /// The common element of inputs decoded by the stage fill, or `None` if both are read as bound.
+    pub(crate) fn decoded_stage(&self) -> Option<ElemType> {
+        self.lhs.staged().or(self.rhs.staged())
+    }
 }
 
 impl MatmulRead {
@@ -659,8 +670,8 @@ mod tests {
             n,
             k,
         };
-        let none = devices::m2_pro();
-        let simdgroup = devices::offering_cmma(devices::m2_pro(), [mma(F16, 8, 8, 8)]);
+        let none = devices::without_matrix_instructions(devices::m2_pro());
+        let simdgroup = devices::offering_cmma(none.clone(), [mma(F16, 8, 8, 8)]);
         let mut block_scaled = devices::offering_nvfp4(simdgroup.clone());
         let features = devices::features(&mut block_scaled);
         features.tma = Tma::Base.into();

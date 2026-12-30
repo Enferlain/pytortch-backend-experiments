@@ -1,86 +1,21 @@
-//! Non-generic prepared sink launch ([`MatmulSink`]) for fused destination consumers.
+//! Non-generic prepared sink launch ([`MatmulSink`]) wrapping `cubek-compose`'s [`PreparedSink`].
 
-use crate::kernels::{
-    CubeShuffleMatmulRoutine, CubeStagedFillerMatmulRoutine, CubeStagedMatmulRoutine,
-    CubeStagedMatmulRoutineWalk, CubeStagedTmaStoredMatmulRoutine, CubeStagedWgmmaMatmulRoutine,
-    HypercubeLastArrivalMatmulRoutine, HypercubeLastArrivalMatmulRoutineWalk,
-    HypercubeShuffleLastArrivalMatmulRoutine, MatmulRoutine, MatmulRoutineSettings,
-    MatmulSinkLaunch, MatmulSinkOutput, MatmulTensors, PlaneShuffleMatmulRoutine,
-    UnitRegistersMatmulRoutine, UnitWholeKMatmulRoutine,
-};
+use crate::kernels::setting_launcher::MatmulSettingLauncher;
+use crate::kernels::{MatmulRoutineSettings, MatmulSinkOutput, MatmulTensors};
 use cubecl::tile::launch::{Decline, DestinationLaunch, SinkLaunch, Unbound};
-use cubek_microkernel::matmul::MatmulMicrokernel;
-use cubek_microkernel::matmul::cube::{CubeShuffleMatmulMicrokernel, CubeStagedMatmulMicrokernel};
-use cubek_microkernel::matmul::hypercube::HypercubeStagedMatmulMicrokernel;
-use cubek_microkernel::matmul::plane::PlaneShuffleMatmulMicrokernel;
-use cubek_microkernel::matmul::unit::UnitRegistersMatmulMicrokernel;
+use cubek_compose::{
+    HypercubeExchange, KernelOperandsLaunch, PreparedLaunch, PreparedSink, SinkOperands,
+};
 use cubek_std::Hardware;
+use cubek_std::routine::Breakable;
+use cubek_std::scope::Scope;
+
+const SINK_REQUIRES_CONTRACT_META: &str =
+    "a prepared matmul sink launch carries tiled-contraction binding metadata";
 
 /// Non-generic prepared matmul ready to write into a caller-supplied [`DestinationLaunch`] sink.
 pub struct MatmulSink {
-    inner: SinkInner,
-}
-
-enum SinkInner {
-    UnitRegisters(
-        Box<MatmulSinkLaunch<UnitRegistersMatmulRoutine, UnitRegistersMatmulMicrokernel>>,
-    ),
-    UnitWholeK(Box<MatmulSinkLaunch<UnitWholeKMatmulRoutine, UnitRegistersMatmulMicrokernel>>),
-    PlaneShuffle(Box<MatmulSinkLaunch<PlaneShuffleMatmulRoutine, PlaneShuffleMatmulMicrokernel>>),
-    CubeShuffle(Box<MatmulSinkLaunch<CubeShuffleMatmulRoutine, CubeShuffleMatmulMicrokernel>>),
-    CubeStaged(
-        Box<
-            MatmulSinkLaunch<
-                CubeStagedMatmulRoutine,
-                CubeStagedMatmulMicrokernel,
-                CubeStagedMatmulRoutineWalk,
-            >,
-        >,
-    ),
-    CubeStagedFiller(
-        Box<
-            MatmulSinkLaunch<
-                CubeStagedFillerMatmulRoutine,
-                CubeStagedMatmulMicrokernel,
-                CubeStagedMatmulRoutineWalk,
-            >,
-        >,
-    ),
-    CubeStagedTmaStored(
-        Box<
-            MatmulSinkLaunch<
-                CubeStagedTmaStoredMatmulRoutine,
-                CubeStagedMatmulMicrokernel,
-                CubeStagedMatmulRoutineWalk,
-            >,
-        >,
-    ),
-    CubeStagedWgmma(
-        Box<
-            MatmulSinkLaunch<
-                CubeStagedWgmmaMatmulRoutine,
-                CubeStagedMatmulMicrokernel,
-                CubeStagedMatmulRoutineWalk,
-            >,
-        >,
-    ),
-    HypercubeLastArrival(
-        Box<
-            MatmulSinkLaunch<
-                HypercubeLastArrivalMatmulRoutine,
-                HypercubeStagedMatmulMicrokernel,
-                HypercubeLastArrivalMatmulRoutineWalk,
-            >,
-        >,
-    ),
-    HypercubeShuffleLastArrival(
-        Box<
-            MatmulSinkLaunch<
-                HypercubeShuffleLastArrivalMatmulRoutine,
-                CubeShuffleMatmulMicrokernel,
-            >,
-        >,
-    ),
+    inner: PreparedSink,
 }
 
 impl MatmulSink {
@@ -90,111 +25,57 @@ impl MatmulSink {
         tensors: MatmulTensors<MatmulSinkOutput>,
         settings: MatmulRoutineSettings,
     ) -> Result<Self, Decline> {
-        let rows_kind = crate::kernels::prepared::MatmulSettingLauncher::rows_kind(settings);
-        let tensors = tensors.into_rows_kind(rows_kind)?;
-        let inner = match settings {
-            MatmulRoutineSettings::UnitRegisters(s) => {
-                prepare_sink::<UnitRegistersMatmulRoutine, _, _>(hw, tensors, &s)
-                    .map(|launch| SinkInner::UnitRegisters(Box::new(launch)))?
-            }
-            MatmulRoutineSettings::UnitWholeK(s) => {
-                prepare_sink::<UnitWholeKMatmulRoutine, _, _>(hw, tensors, &s)
-                    .map(|launch| SinkInner::UnitWholeK(Box::new(launch)))?
-            }
-            MatmulRoutineSettings::PlaneShuffle(s) => {
-                prepare_sink::<PlaneShuffleMatmulRoutine, _, _>(hw, tensors, &s)
-                    .map(|launch| SinkInner::PlaneShuffle(Box::new(launch)))?
-            }
-            MatmulRoutineSettings::CubeShuffle(s) => {
-                prepare_sink::<CubeShuffleMatmulRoutine, _, _>(hw, tensors, &s)
-                    .map(|launch| SinkInner::CubeShuffle(Box::new(launch)))?
-            }
-            MatmulRoutineSettings::CubeStaged(s) => {
-                prepare_sink::<CubeStagedMatmulRoutine, _, _>(hw, tensors, &s)
-                    .map(|launch| SinkInner::CubeStaged(Box::new(launch)))?
-            }
-            MatmulRoutineSettings::CubeStagedFiller(s) => {
-                prepare_sink::<CubeStagedFillerMatmulRoutine, _, _>(hw, tensors, &s)
-                    .map(|launch| SinkInner::CubeStagedFiller(Box::new(launch)))?
-            }
-            MatmulRoutineSettings::CubeStagedTmaStored(s) => {
-                prepare_sink::<CubeStagedTmaStoredMatmulRoutine, _, _>(hw, tensors, &s)
-                    .map(|launch| SinkInner::CubeStagedTmaStored(Box::new(launch)))?
-            }
-            MatmulRoutineSettings::CubeStagedWgmma(s) => {
-                prepare_sink::<CubeStagedWgmmaMatmulRoutine, _, _>(hw, tensors, &s)
-                    .map(|launch| SinkInner::CubeStagedWgmma(Box::new(launch)))?
-            }
-            MatmulRoutineSettings::HypercubeLastArrival(s) => {
-                prepare_sink::<HypercubeLastArrivalMatmulRoutine, _, _>(hw, tensors, &s)
-                    .map(|launch| SinkInner::HypercubeLastArrival(Box::new(launch)))?
-            }
-            MatmulRoutineSettings::HypercubeShuffleLastArrival(s) => {
-                prepare_sink::<HypercubeShuffleLastArrivalMatmulRoutine, _, _>(hw, tensors, &s)
-                    .map(|launch| SinkInner::HypercubeShuffleLastArrival(Box::new(launch)))?
-            }
+        let tensors = tensors.into_rows_kind(settings.rows_kind())?;
+        let problem = tensors.problem();
+        let contract = MatmulSettingLauncher::sink_contract_for_settings(settings);
+        let prepared = PreparedLaunch::prepare_composable_with_contract(
+            hw,
+            &problem,
+            &settings.scope_settings(),
+            MatmulSettingLauncher::workspace_policy_of(&problem),
+            Some(&contract),
+        )?;
+        let Some(meta) = prepared.contract_meta() else {
+            return Breakable::broken(SINK_REQUIRES_CONTRACT_META);
         };
+        let binding = tensors.bind_prepared(&prepared)?;
+        let hypercube = match prepared.blueprint().scope() == Scope::Hypercube {
+            true => {
+                let merge = tensors.bind_last_arrival_prepared(&prepared, &binding.launcher)?;
+                Some(HypercubeExchange {
+                    slots: merge.slots.arg(),
+                    arrivals: merge.arrivals,
+                })
+            }
+            false => None,
+        };
+        let inner = PreparedSink::from_prepared(
+            hw,
+            &prepared,
+            contract,
+            SinkOperands {
+                client: tensors.client().clone(),
+                partitioning: binding.launcher.partitioning_arg(),
+                operands: KernelOperandsLaunch::two_inputs(binding.lhs, binding.rhs),
+                unbound: binding.out,
+                hypercube,
+                elements: meta.kernel_elements,
+            },
+        )?;
         Ok(Self { inner })
     }
 }
 
 impl SinkLaunch for MatmulSink {
     fn width(&self) -> usize {
-        match &self.inner {
-            SinkInner::UnitRegisters(s) => s.width(),
-            SinkInner::UnitWholeK(s) => s.width(),
-            SinkInner::PlaneShuffle(s) => s.width(),
-            SinkInner::CubeShuffle(s) => s.width(),
-            SinkInner::CubeStaged(s) => s.width(),
-            SinkInner::CubeStagedFiller(s) => s.width(),
-            SinkInner::CubeStagedTmaStored(s) => s.width(),
-            SinkInner::CubeStagedWgmma(s) => s.width(),
-            SinkInner::HypercubeLastArrival(s) => s.width(),
-            SinkInner::HypercubeShuffleLastArrival(s) => s.width(),
-        }
+        self.inner.width()
     }
 
     fn elements(&self) -> usize {
-        match &self.inner {
-            SinkInner::UnitRegisters(s) => s.elements(),
-            SinkInner::UnitWholeK(s) => s.elements(),
-            SinkInner::PlaneShuffle(s) => s.elements(),
-            SinkInner::CubeShuffle(s) => s.elements(),
-            SinkInner::CubeStaged(s) => s.elements(),
-            SinkInner::CubeStagedFiller(s) => s.elements(),
-            SinkInner::CubeStagedTmaStored(s) => s.elements(),
-            SinkInner::CubeStagedWgmma(s) => s.elements(),
-            SinkInner::HypercubeLastArrival(s) => s.elements(),
-            SinkInner::HypercubeShuffleLastArrival(s) => s.elements(),
-        }
+        self.inner.elements()
     }
 
     fn launch<O: DestinationLaunch>(self, sink: impl FnOnce(Unbound) -> O::Operand) {
-        match self.inner {
-            SinkInner::UnitRegisters(s) => s.launch::<O>(sink),
-            SinkInner::UnitWholeK(s) => s.launch::<O>(sink),
-            SinkInner::PlaneShuffle(s) => s.launch::<O>(sink),
-            SinkInner::CubeShuffle(s) => s.launch::<O>(sink),
-            SinkInner::CubeStaged(s) => s.launch::<O>(sink),
-            SinkInner::CubeStagedFiller(s) => s.launch::<O>(sink),
-            SinkInner::CubeStagedTmaStored(s) => s.launch::<O>(sink),
-            SinkInner::CubeStagedWgmma(s) => s.launch::<O>(sink),
-            SinkInner::HypercubeLastArrival(s) => s.launch::<O>(sink),
-            SinkInner::HypercubeShuffleLastArrival(s) => s.launch::<O>(sink),
-        }
+        self.inner.launch::<O>(sink);
     }
-}
-
-fn prepare_sink<R, Mk, SM>(
-    hw: &Hardware,
-    tensors: MatmulTensors<MatmulSinkOutput>,
-    settings: &R::Settings,
-) -> Result<MatmulSinkLaunch<R, Mk, SM>, Decline>
-where
-    R: MatmulRoutine<Mk, SM>,
-    Mk: MatmulMicrokernel,
-{
-    let problem = tensors.problem();
-    let (bp, grid) = R::prepare(hw, &problem, settings)?;
-    MatmulSinkLaunch::new(tensors, bp, grid)
 }

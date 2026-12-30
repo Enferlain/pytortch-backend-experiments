@@ -1016,10 +1016,7 @@ pub(crate) fn prepare_setting(
                             why: "composed reduction scalar items support single-value carriers only (use ArgMax/ArgMin item kinds for indexed reductions)",
                         });
                     }
-                    crate::kernels::ReducePlanner::check_operation_accumulator(
-                        op,
-                        problem.accumulator,
-                    )?;
+                    crate::kernels::check_operation_accumulator(op, problem.accumulator)?;
                 }
                 ReduceItemKind::WelfordReduce => {
                     if !problem.accumulator.is_float() {

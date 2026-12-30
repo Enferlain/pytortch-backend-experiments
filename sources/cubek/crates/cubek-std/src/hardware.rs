@@ -76,7 +76,12 @@ impl Hardware {
 
     /// The device `client` runs on, compiling for its target.
     pub fn from_client(client: &Client) -> Self {
-        Self::new(client.properties_shared(), client.target_properties())
+        let target = client.target_properties_shared();
+        Self {
+            properties: client.properties_shared(),
+            accumulator_as_a: target.mma.accumulator_as_a().is_some(),
+            target,
+        }
     }
 
     /// The exact plane width, for a kernel whose correctness depends on one.
@@ -892,7 +897,7 @@ mod tests {
             n: 8,
             k: 32,
         };
-        let hw = devices::offering_mma(devices::h100(), [unscaled]);
+        let hw = devices::offering_mma(devices::bare_h100(), [unscaled]);
         assert_eq!(manual_mma(&hw).count(), 0);
         assert_eq!(block_scaled_mma(&hw).count(), 0);
         let hw = devices::offering_nvfp4(hw);
@@ -909,7 +914,7 @@ mod tests {
     #[test]
     fn each_format_reaches_the_instruction_of_its_form() {
         use cubecl::quant::scheme::{BlockScale, QuantStore, ScaleDtype};
-        let hw = devices::offering_block_scaled(devices::h100());
+        let hw = devices::offering_block_scaled(devices::bare_h100());
         let scheme = |value, block: u8, scale| {
             QuantScheme::default()
                 .with_value(value)

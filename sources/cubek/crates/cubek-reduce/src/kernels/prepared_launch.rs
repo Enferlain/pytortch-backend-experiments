@@ -1,42 +1,58 @@
 //! Reusable prepared launchers for generic CubeK reductions ([`PreparedReduceLaunch`]
 //! and [`PreparedReduceUnboundLaunch`]).
 //!
-//! Preparation runs routine selection/preparation, tile derivation, and
-//! [`Client::prepare_kernel`] once; subsequent launches rebind only runtime buffer
-//! handles (and workspace handles for last-arrival hypercube reductions) without
-//! repeating `Routine::prepare`, tile derivation, `KernelId` hashing, or server
-//! module lookup.
+//! Preparation runs structural preparation (`cubek-compose` [`PreparedLaunch`]), tile
+//! derivation, and [`Client::prepare_kernel`] once; subsequent launches rebind only runtime
+//! buffer handles (and workspace handles for last-arrival hypercube reductions) without
+//! repeating structural preparation, tile derivation, `KernelId` hashing, or server module
+//! lookup.
 
 use crate::PrepareLaunchError;
-use crate::kernels::routines::{ReduceSplitExtents, ReduceSplitExtentsLaunch};
 use crate::kernels::{
-    CubeStagedReduceBlueprint, HypercubeAtomicReduceBlueprint, HypercubeAtomicReduceRoutine,
-    HypercubeLastArrivalReduceBlueprint, PARTIALS, PlaneShuffleReduceBlueprint, ReduceBinder,
-    ReduceBlueprint, ReduceRoutineProblem, ReduceTensors, ReduceWorkspace, ReduceWorkspaceCapacity,
-    StoredTileDestination, UnitDirectReduceBlueprint, UnitDirectZeroReduceRoutine,
-    WORKSPACE_CHECKED_BY_PREPARE, cube_staged_reduce_kernel, hypercube_atomic_reduce_kernel,
-    hypercube_last_arrival_reduce_kernel, plane_shuffle_reduce_kernel, unit_direct_reduce_kernel,
-    unit_direct_zero_reduce_kernel,
+    PARTIALS, ReduceBinder, ReduceCandidate, ReduceRoutineProblem, ReduceTensors, ReduceWorkspace,
+    ReduceWorkspaceCapacity, WORKSPACE_CHECKED_BY_PREPARE,
 };
 use cubecl::client::Client;
-use cubecl::ir::{ElemType, UIntKind};
+use cubecl::ir::{AddressType, ElemType, UIntKind};
 use cubecl::prelude::*;
 use cubecl::server::{Handle, PreparedKernel};
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::{
-    AccumulateArgLaunch, Bound, Decline, DestinationLaunch, StoredTileOperand, TileOperand, Unbound,
+    AccumulateArgLaunch, Bound, Decline, Destination, DestinationLaunch, StoredTileOperand,
+    TileOperand, Unbound,
 };
-use cubecl::tile::{Geometry, Launcher, TileSpec, TileTensor, TileTensorLaunch};
+use cubecl::tile::{Geometry, Launcher, Partitioning, Tile, TileSpec, TileTensor, TileTensorLaunch};
 use cubecl::zspace::{Shape, Strides};
-use cubek_microkernel::reduce::{
-    IndexedReduceCarrierFamily, ReduceCarrier, ReduceCarrierFamily, TopKReduceCarrierFamily,
-    TopValuesReduceCarrierFamily, ValuesReduceCarrierFamily,
+use cubek_compose::{
+    AtomicDestination, KernelOperandsLaunch, PreparedLaunch, cube_composition_kernel,
+    hypercube_composition_kernel, plane_composition_kernel, unit_composition_kernel,
 };
 use cubek_std::Hardware;
-use cubek_std::routine::{Breakable, Grid, Routine};
+use cubek_std::routine::Breakable;
+use cubek_std::scope::Scope;
 use std::sync::Arc;
 
-type IndicesArg = ComptimeOptionArgs<&'static mut TileTensor<'static>>;
+/// Stored-buffer [`Destination`] taking a pre-rebound [`TileTensorLaunch`] directly without
+/// needing a [`Bound`] wrapper at warm launch time.
+struct PreparedTileDestination;
+
+#[cube]
+impl Destination for PreparedTileDestination {
+    type Arg<E: Numeric> = TileTensor<'static>;
+    type Served<E: Numeric> = Tile;
+
+    fn serve<E: Numeric, V: Size>(arg: &mut Self::Arg<E>, partitioning: &Partitioning) -> Tile {
+        arg.tile_mut(partitioning)
+    }
+}
+
+impl DestinationLaunch for PreparedTileDestination {
+    type Operand = TileTensorLaunch;
+
+    fn arg<E: Numeric>(operand: TileTensorLaunch) -> TileTensorLaunch {
+        operand
+    }
+}
 
 /// Minimum byte span required to safely address every element of a tensor with
 /// `shape`, `strides`, and `elem_size` bytes per element.
@@ -126,13 +142,13 @@ impl PreparedTileTensor {
         ))
     }
 
-    /// Rebinds `handle` into an atomic [`AccumulateArgLaunch`] for
-    /// `HypercubeAtomicReduceRoutine`, after verifying `handle` covers the prepared
+    /// Rebinds `handle` into an atomic [`AccumulateArgLaunch`] for the atomic
+    /// hypercube composition kernel, after verifying `handle` covers the prepared
     /// byte span and slice offset alignment.
     fn rebind_atomic(
         &self,
         handle: Handle,
-    ) -> Result<AccumulateArgLaunch<'static, hypercube_atomic_reduce_kernel::Out>, Decline> {
+    ) -> Result<AccumulateArgLaunch<'static, hypercube_composition_kernel::E>, Decline> {
         if handle.size_in_used() < self.required_bytes {
             return Err(Decline::Unserved {
                 why: "buffer handle is smaller than the prepared reduce tensor byte span",
@@ -158,43 +174,14 @@ impl PreparedTileTensor {
     }
 }
 
-/// Which non-atomic reduce kernel a prepared launch dispatches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NonAtomicRoutineKind {
-    UnitDirect,
-    PlaneShuffle,
-    CubeStaged,
-    HypercubeLastArrival,
-}
-
-/// Carrier family tag so prepared launches dispatch the exact monomorphized
-/// kernel without carrying the full `ReduceOperation`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CarrierKind {
-    Values,
-    Indexed,
-    TopK,
-    TopValues,
-}
-
-impl From<ReduceCarrier> for CarrierKind {
-    fn from(carrier: ReduceCarrier) -> Self {
-        match carrier {
-            ReduceCarrier::Values => Self::Values,
-            ReduceCarrier::Indexed => Self::Indexed,
-            ReduceCarrier::TopK { .. } => Self::TopK,
-            ReduceCarrier::TopValues { .. } => Self::TopValues,
-        }
-    }
-}
-
-/// Pre-derived workspace tile descriptors for `HypercubeLastArrivalReduceRoutine`.
+/// Pre-derived workspace tile descriptors for last-arrival hypercube reductions.
 #[derive(Clone, Debug)]
 struct LastArrivalPrepared {
     partials: PreparedTileTensor,
     partial_indices: Option<PreparedTileTensor>,
     row_boxes: usize,
-    extents: ReduceSplitExtents,
+    part_count: u32,
+    value_count: u32,
     accumulator: ElemType,
     required_partials: ReduceWorkspaceCapacity,
 }
@@ -203,13 +190,10 @@ struct LastArrivalPrepared {
 /// and [`PreparedReduceUnboundLaunch`]).
 #[derive(Clone)]
 struct PreparedNonAtomicCore {
-    routine: NonAtomicRoutineKind,
-    carrier: CarrierKind,
+    scope: Scope,
     kernel: PreparedKernel,
     cube_count: CubeCount,
-    lane_count: usize,
-    written_per_row: usize,
-    box_row_count: usize,
+    output_width_count: usize,
     compiled_elements: [ElemType; 4],
     launcher: Launcher,
     last_arrival: Option<LastArrivalPrepared>,
@@ -218,11 +202,10 @@ struct PreparedNonAtomicCore {
 impl core::fmt::Debug for PreparedNonAtomicCore {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("PreparedNonAtomicCore")
-            .field("routine", &self.routine)
-            .field("carrier", &self.carrier)
+            .field("scope", &self.scope)
             .field("kernel", &self.kernel)
             .field("cube_count", &self.cube_count)
-            .field("lane_count", &self.lane_count)
+            .field("output_width_count", &self.output_width_count)
             .finish()
     }
 }
@@ -230,98 +213,80 @@ impl core::fmt::Debug for PreparedNonAtomicCore {
 impl PreparedNonAtomicCore {
     /// # Safety
     ///
-    /// `input` and `out` must uphold the prepared kernel's `CompilationArg` ABI
-    /// (identical buffer/scalar sequence lengths, element types, aliasing,
-    /// `ComptimeOption` presence, and `#[cube(comptime)]` specifications) and
-    /// reference valid, aligned buffers covering the prepared geometry.
+    /// `buffer_in`, `unbound_in`, and `out` must uphold the prepared kernel's
+    /// `CompilationArg` ABI (identical buffer/scalar sequence lengths, element
+    /// types, aliasing, `ComptimeOption` presence, and `#[cube(comptime)]`
+    /// specifications) and reference valid, aligned buffers covering the prepared
+    /// geometry.
+    #[allow(clippy::too_many_arguments)]
     unsafe fn launch_with_args<I: TileOperand, O: DestinationLaunch>(
         &self,
         client: &Client,
-        input: <I::Arg as LaunchArg>::RuntimeArg,
+        buffer_in: Option<TileTensorLaunch>,
+        unbound_in: Option<<I::Arg as LaunchArg>::RuntimeArg>,
         out: O::Operand,
-        indices: IndicesArg,
-        workspace: Option<&ReduceWorkspace>,
-    ) -> Result<(), Decline> {
-        // SAFETY: caller upholds the prepared ABI contract for `input` and `out`.
-        unsafe {
-            match self.carrier {
-                CarrierKind::Values => self.dispatch_carrier::<ValuesReduceCarrierFamily, I, O>(
-                    client, input, out, indices, workspace,
-                ),
-                CarrierKind::Indexed => self.dispatch_carrier::<IndexedReduceCarrierFamily, I, O>(
-                    client, input, out, indices, workspace,
-                ),
-                CarrierKind::TopK => self.dispatch_carrier::<TopKReduceCarrierFamily, I, O>(
-                    client, input, out, indices, workspace,
-                ),
-                CarrierKind::TopValues => self
-                    .dispatch_carrier::<TopValuesReduceCarrierFamily, I, O>(
-                        client, input, out, indices, workspace,
-                    ),
-            }
-        }
-    }
-
-    unsafe fn dispatch_carrier<F: ReduceCarrierFamily, I: TileOperand, O: DestinationLaunch>(
-        &self,
-        client: &Client,
-        input: <I::Arg as LaunchArg>::RuntimeArg,
-        out: O::Operand,
-        indices: IndicesArg,
+        indices: Option<TileTensorLaunch>,
         workspace: Option<&ReduceWorkspace>,
     ) -> Result<(), Decline> {
         let partitioning = self.launcher.partitioning_arg();
+        let aux_out = ComptimeOptionArgs::from(indices.map(Box::new));
         // SAFETY: preparation validated blueprint, tile boundaries, and shared
         // memory; caller upholds the prepared ABI and buffer validity contract
-        // for `input` and `out`, while workspace handles are checked below.
+        // for inputs and `out`, while workspace handles are checked below.
         unsafe {
-            match self.routine {
-                NonAtomicRoutineKind::UnitDirect => {
-                    unit_direct_reduce_kernel::launch_prepared_unchecked::<F, I, O>(
+            match self.scope {
+                Scope::Unit => {
+                    let operands = buffer_in
+                        .map_or_else(KernelOperandsLaunch::empty, KernelOperandsLaunch::one_input);
+                    unit_composition_kernel::launch_prepared_unchecked::<O, I>(
                         client,
                         &self.kernel,
                         self.cube_count.clone(),
-                        self.lane_count,
-                        self.written_per_row,
-                        self.box_row_count,
-                        input,
-                        O::arg::<unit_direct_reduce_kernel::Out>(out),
-                        indices,
+                        self.output_width_count,
+                        operands,
+                        ComptimeOptionArgs::from(unbound_in),
+                        O::arg::<unit_composition_kernel::E>(out),
+                        aux_out,
+                        ComptimeOptionArgs::None,
                         partitioning,
                         self.compiled_elements,
                     );
                 }
-                NonAtomicRoutineKind::PlaneShuffle => {
-                    plane_shuffle_reduce_kernel::launch_prepared_unchecked::<F, I, O>(
+                Scope::Plane => {
+                    let operands = buffer_in
+                        .map_or_else(KernelOperandsLaunch::empty, KernelOperandsLaunch::one_input);
+                    plane_composition_kernel::launch_prepared_unchecked::<O, I>(
                         client,
                         &self.kernel,
                         self.cube_count.clone(),
-                        self.lane_count,
-                        self.written_per_row,
-                        self.box_row_count,
-                        input,
-                        O::arg::<plane_shuffle_reduce_kernel::Out>(out),
-                        indices,
+                        self.output_width_count,
+                        operands,
+                        ComptimeOptionArgs::from(unbound_in),
+                        O::arg::<plane_composition_kernel::E>(out),
+                        aux_out,
+                        ComptimeOptionArgs::None,
                         partitioning,
                         self.compiled_elements,
                     );
                 }
-                NonAtomicRoutineKind::CubeStaged => {
-                    cube_staged_reduce_kernel::launch_prepared_unchecked::<F, I, O>(
+                Scope::Cube => {
+                    let operands = buffer_in
+                        .map_or_else(KernelOperandsLaunch::empty, KernelOperandsLaunch::one_input);
+                    cube_composition_kernel::launch_prepared_unchecked::<O, I>(
                         client,
                         &self.kernel,
                         self.cube_count.clone(),
-                        self.lane_count,
-                        self.written_per_row,
-                        self.box_row_count,
-                        input,
-                        O::arg::<cube_staged_reduce_kernel::Out>(out),
-                        indices,
+                        self.output_width_count,
+                        operands,
+                        ComptimeOptionArgs::from(unbound_in),
+                        O::arg::<cube_composition_kernel::E>(out),
+                        aux_out,
+                        ComptimeOptionArgs::None,
                         partitioning,
                         self.compiled_elements,
                     );
                 }
-                NonAtomicRoutineKind::HypercubeLastArrival => {
+                Scope::Hypercube => {
                     let Some(last) = &self.last_arrival else {
                         return Breakable::broken(WORKSPACE_CHECKED_BY_PREPARE);
                     };
@@ -343,30 +308,39 @@ impl PreparedNonAtomicCore {
                         .partial_indices
                         .as_ref()
                         .map(|t| t.rebind(ws.partial_indices.clone()))
-                        .transpose()?
-                        .into();
+                        .transpose()?;
                     let arrivals = BufferArg::from_raw_parts(ws.arrivals.clone(), last.row_boxes);
-                    let extents = ReduceSplitExtentsLaunch::new(
-                        last.extents.part_count,
-                        last.extents.value_count,
+                    let operands = buffer_in.map_or_else(
+                        || KernelOperandsLaunch::two_u32_scalars(last.part_count, last.value_count),
+                        |input| {
+                            KernelOperandsLaunch::one_input_with_two_u32_scalars(
+                                input,
+                                last.part_count,
+                                last.value_count,
+                            )
+                        },
                     );
-                    hypercube_last_arrival_reduce_kernel::launch_prepared_unchecked::<F, I, O>(
+                    hypercube_composition_kernel::launch_prepared_unchecked::<O, I>(
                         client,
                         &self.kernel,
                         self.cube_count.clone(),
-                        self.lane_count,
-                        self.written_per_row,
-                        self.box_row_count,
-                        input,
-                        O::arg::<hypercube_last_arrival_reduce_kernel::Out>(out),
-                        indices,
-                        partials,
-                        partial_indices,
-                        arrivals,
-                        extents,
+                        self.output_width_count,
+                        operands,
+                        ComptimeOptionArgs::from(unbound_in),
+                        O::arg::<hypercube_composition_kernel::E>(out),
+                        aux_out,
+                        ComptimeOptionArgs::from(partial_indices.map(Box::new)),
+                        ComptimeOptionArgs::None,
+                        ComptimeOptionArgs::Some(partials),
+                        ComptimeOptionArgs::Some(arrivals),
                         partitioning,
                         self.compiled_elements,
                     );
+                }
+                Scope::UnitGroup(_) | Scope::PlaneGroup(_) | Scope::CubeGroup(_) => {
+                    return Err(Decline::Unserved {
+                        why: "prepared reduce launch only supports Unit, Plane, Cube, and Hypercube scopes",
+                    });
                 }
             }
         }
@@ -374,22 +348,23 @@ impl PreparedNonAtomicCore {
     }
 }
 
-/// Prepared state for the two-kernel `HypercubeAtomicReduceRoutine` (zeroing +
+/// Prepared state for the two-kernel atomic hypercube reduction (zeroing +
 /// atomic accumulation).
 #[derive(Clone)]
 struct PreparedAtomicCore {
     zero_kernel: PreparedKernel,
     zero_cube_count: CubeCount,
+    zero_output_width: usize,
     zero_launcher: Launcher,
     zero_out: PreparedTileTensor,
-    zero_out_element: ElemType,
+    zero_elements: [ElemType; 4],
     atomic_kernel: PreparedKernel,
     atomic_cube_count: CubeCount,
+    atomic_output_width: usize,
     atomic_launcher: Launcher,
-    lane_count: usize,
     input: PreparedTileTensor,
     out: PreparedTileTensor,
-    elements: [ElemType; 3],
+    atomic_elements: [ElemType; 4],
 }
 
 impl core::fmt::Debug for PreparedAtomicCore {
@@ -397,7 +372,7 @@ impl core::fmt::Debug for PreparedAtomicCore {
         f.debug_struct("PreparedAtomicCore")
             .field("zero_kernel", &self.zero_kernel)
             .field("atomic_kernel", &self.atomic_kernel)
-            .field("lane_count", &self.lane_count)
+            .field("atomic_output_width", &self.atomic_output_width)
             .finish()
     }
 }
@@ -416,9 +391,9 @@ enum PreparedReduceInner {
     Atomic(Box<PreparedAtomicCore>),
 }
 
-/// Reusable prepared launch for a stored-buffer [`ReduceCandidate`](crate::kernels::ReduceCandidate)
-/// across all five reduce routines (unit, plane, cube, last-arrival hypercube, and
-/// zeroed atomic hypercube).
+/// Reusable prepared launch for a stored-buffer [`ReduceCandidate`]
+/// across all five reduce schedules (unit, plane, cube, last-arrival hypercube,
+/// and zeroed atomic hypercube).
 #[derive(Clone, Debug)]
 pub struct PreparedReduceLaunch {
     inner: PreparedReduceInner,
@@ -429,8 +404,7 @@ impl PreparedReduceLaunch {
     pub fn requires_workspace(&self) -> bool {
         matches!(
             &self.inner,
-            PreparedReduceInner::NonAtomic(stored)
-                if stored.core.routine == NonAtomicRoutineKind::HypercubeLastArrival
+            PreparedReduceInner::NonAtomic(stored) if stored.core.scope == Scope::Hypercube
         )
     }
 
@@ -488,15 +462,19 @@ impl PreparedReduceLaunch {
                 let idx_arg = match (idx_spec, indices) {
                     (Some(spec), Some(handle)) => Some(spec.rebind(handle)?),
                     _ => None,
-                }
-                .into();
+                };
                 // SAFETY: `in_spec`, `out_spec`, and `idx_spec` rebind fresh
                 // `Handle`s using the exact frozen shapes, strides, elements,
                 // vector widths, and `TileSpec`s that `core.kernel` was prepared
                 // with, after verifying byte spans and sub-slice alignment.
                 unsafe {
-                    core.launch_with_args::<StoredTileOperand, StoredTileDestination>(
-                        client, in_arg, out_arg, idx_arg, workspace,
+                    core.launch_with_args::<StoredTileOperand, PreparedTileDestination>(
+                        client,
+                        Some(in_arg),
+                        None,
+                        out_arg,
+                        idx_arg,
+                        workspace,
                     )
                 }
             }
@@ -512,23 +490,40 @@ impl PreparedReduceLaunch {
                 // SAFETY: both kernels were prepared from validated blueprints;
                 // zeroing executes on the same stream before atomic accumulation.
                 unsafe {
-                    unit_direct_zero_reduce_kernel::launch_prepared_unchecked(
+                    unit_composition_kernel::launch_prepared_unchecked::<
+                        PreparedTileDestination,
+                        StoredTileOperand,
+                    >(
                         client,
                         &atomic.zero_kernel,
                         atomic.zero_cube_count.clone(),
+                        atomic.zero_output_width,
+                        KernelOperandsLaunch::empty(),
+                        ComptimeOptionArgs::None,
                         zero_out,
+                        ComptimeOptionArgs::None,
+                        ComptimeOptionArgs::None,
                         atomic.zero_launcher.partitioning_arg(),
-                        atomic.zero_out_element,
+                        atomic.zero_elements,
                     );
-                    hypercube_atomic_reduce_kernel::launch_prepared_unchecked::<StoredTileOperand>(
+                    hypercube_composition_kernel::launch_prepared_unchecked::<
+                        AtomicDestination,
+                        StoredTileOperand,
+                    >(
                         client,
                         &atomic.atomic_kernel,
                         atomic.atomic_cube_count.clone(),
-                        atomic.lane_count,
-                        in_arg,
+                        atomic.atomic_output_width,
+                        KernelOperandsLaunch::one_input(in_arg),
+                        ComptimeOptionArgs::None,
                         out_arg,
+                        ComptimeOptionArgs::None,
+                        ComptimeOptionArgs::None,
+                        ComptimeOptionArgs::None,
+                        ComptimeOptionArgs::None,
+                        ComptimeOptionArgs::None,
                         atomic.atomic_launcher.partitioning_arg(),
-                        atomic.elements,
+                        atomic.atomic_elements,
                     );
                 }
                 Ok(())
@@ -538,8 +533,7 @@ impl PreparedReduceLaunch {
 }
 
 /// Reusable prepared launch for a fused (unbound input + unbound output)
-/// [`ReduceCandidate`](crate::kernels::ReduceCandidate) over `I: TileOperand`
-/// and `O: DestinationLaunch`.
+/// [`ReduceCandidate`] over `I: TileOperand` and `O: DestinationLaunch`.
 pub struct PreparedReduceUnboundLaunch<I: TileOperand, O: DestinationLaunch> {
     core: PreparedNonAtomicCore,
     input_unbound: Unbound,
@@ -593,7 +587,7 @@ impl<I: TileOperand, O: DestinationLaunch> PreparedReduceUnboundLaunch<I, O> {
 
     /// Whether launching this prepared reduction requires a [`ReduceWorkspace`].
     pub fn requires_workspace(&self) -> bool {
-        self.core.routine == NonAtomicRoutineKind::HypercubeLastArrival
+        self.core.scope == Scope::Hypercube
     }
 
     /// Whether the prepared kernel was compiled with `static_sizes` enabled.
@@ -631,318 +625,133 @@ impl<I: TileOperand, O: DestinationLaunch> PreparedReduceUnboundLaunch<I, O> {
     ) -> Result<(), Decline> {
         // SAFETY: caller upholds the prepared ABI and buffer validity contract above.
         unsafe {
-            self.core.launch_with_args::<I, O>(
-                client,
-                input,
-                output,
-                None::<TileTensorLaunch>.into(),
-                workspace,
-            )
+            self.core
+                .launch_with_args::<I, O>(client, None, Some(input), output, None, workspace)
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Internal preparation builders (called by ReduceSettingLauncher)
+// Internal preparation builders (called by ReduceCandidate)
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
-fn prepare_unit_direct_carrier<I: TileOperand, O: DestinationLaunch>(
-    problem: &ReduceRoutineProblem,
-    client: &Client,
-    launcher: &Launcher,
-    input: <I::Arg as LaunchArg>::RuntimeArg,
-    out: O::Operand,
-    indices: IndicesArg,
-    blueprint: UnitDirectReduceBlueprint,
-    grid: &Grid,
-) -> Result<PreparedKernel, PrepareLaunchError> {
-    let lane_count = blueprint.lane_count;
-    let written = problem.operation.written_per_row();
-    let box_rows = problem.box_row_count_at_lane_count(lane_count);
-    let elems = problem.compiled_elements();
-    let part = launcher.partitioning_arg();
-    let mk = blueprint.microkernel;
-    let cube_dim = grid.launch.cube_dim;
-    let out = O::arg::<unit_direct_reduce_kernel::Out>(out);
-    let prepared = match problem.operation.carrier() {
-        ReduceCarrier::Values => {
-            unit_direct_reduce_kernel::prepare_unchecked::<ValuesReduceCarrierFamily, I, O>(
-                client, cube_dim, lane_count, written, box_rows, input, out, indices, part, mk,
-                elems,
-            )?
-        }
-        ReduceCarrier::Indexed => {
-            unit_direct_reduce_kernel::prepare_unchecked::<IndexedReduceCarrierFamily, I, O>(
-                client, cube_dim, lane_count, written, box_rows, input, out, indices, part, mk,
-                elems,
-            )?
-        }
-        ReduceCarrier::TopK { .. } => {
-            unit_direct_reduce_kernel::prepare_unchecked::<TopKReduceCarrierFamily, I, O>(
-                client, cube_dim, lane_count, written, box_rows, input, out, indices, part, mk,
-                elems,
-            )?
-        }
-        ReduceCarrier::TopValues { .. } => {
-            unit_direct_reduce_kernel::prepare_unchecked::<TopValuesReduceCarrierFamily, I, O>(
-                client, cube_dim, lane_count, written, box_rows, input, out, indices, part, mk,
-                elems,
-            )?
-        }
+fn partial_strides(problem: &ReduceRoutineProblem, partial_shape: &[usize]) -> Vec<usize> {
+    let inner = match problem.lines_along() == crate::kernels::REDUCED {
+        true => problem.axis,
+        false => problem.contiguous.unwrap_or(partial_shape.len() - 1),
     };
-    Ok(prepared)
+    let mut strides = vec![0; partial_shape.len()];
+    strides[inner] = 1;
+    let mut stride = partial_shape[inner];
+    for dim in (0..partial_shape.len()).rev().filter(|&dim| dim != inner) {
+        strides[dim] = stride;
+        stride *= partial_shape[dim];
+    }
+    strides
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prepare_plane_shuffle_carrier<I: TileOperand, O: DestinationLaunch>(
+fn prepare_last_arrival_kernel<I: TileOperand, O: DestinationLaunch>(
     problem: &ReduceRoutineProblem,
     client: &Client,
     launcher: &Launcher,
-    input: <I::Arg as LaunchArg>::RuntimeArg,
+    prepared: &PreparedLaunch,
+    buffer_in: Option<TileTensorLaunch>,
+    unbound_in: Option<<I::Arg as LaunchArg>::RuntimeArg>,
     out: O::Operand,
-    indices: IndicesArg,
-    blueprint: PlaneShuffleReduceBlueprint,
-    grid: &Grid,
-) -> Result<PreparedKernel, PrepareLaunchError> {
-    let lane_count = blueprint.lane_count;
-    let written = problem.operation.written_per_row();
-    let box_rows = problem.box_row_count_at_lane_count(lane_count);
-    let elems = problem.compiled_elements();
-    let part = launcher.partitioning_arg();
-    let mk = blueprint.microkernel;
-    let cube_dim = grid.launch.cube_dim;
-    let out = O::arg::<plane_shuffle_reduce_kernel::Out>(out);
-    let prepared = match problem.operation.carrier() {
-        ReduceCarrier::Values => {
-            plane_shuffle_reduce_kernel::prepare_unchecked::<ValuesReduceCarrierFamily, I, O>(
-                client, cube_dim, lane_count, written, box_rows, input, out, indices, part, mk,
-                elems,
-            )?
-        }
-        ReduceCarrier::Indexed => {
-            plane_shuffle_reduce_kernel::prepare_unchecked::<IndexedReduceCarrierFamily, I, O>(
-                client, cube_dim, lane_count, written, box_rows, input, out, indices, part, mk,
-                elems,
-            )?
-        }
-        ReduceCarrier::TopK { .. } => {
-            plane_shuffle_reduce_kernel::prepare_unchecked::<TopKReduceCarrierFamily, I, O>(
-                client, cube_dim, lane_count, written, box_rows, input, out, indices, part, mk,
-                elems,
-            )?
-        }
-        ReduceCarrier::TopValues { .. } => {
-            plane_shuffle_reduce_kernel::prepare_unchecked::<TopValuesReduceCarrierFamily, I, O>(
-                client, cube_dim, lane_count, written, box_rows, input, out, indices, part, mk,
-                elems,
-            )?
-        }
-    };
-    Ok(prepared)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn prepare_cube_staged_carrier<I: TileOperand, O: DestinationLaunch>(
-    problem: &ReduceRoutineProblem,
-    client: &Client,
-    launcher: &Launcher,
-    input: <I::Arg as LaunchArg>::RuntimeArg,
-    out: O::Operand,
-    indices: IndicesArg,
-    blueprint: CubeStagedReduceBlueprint,
-    grid: &Grid,
-) -> Result<PreparedKernel, PrepareLaunchError> {
-    let lane_count = blueprint.lane_count;
-    let written = problem.operation.written_per_row();
-    let box_rows = problem.box_row_count_at_lane_count(lane_count);
-    let elems = problem.compiled_elements();
-    let part = launcher.partitioning_arg();
-    let mk = blueprint.microkernel;
-    let cube_dim = grid.launch.cube_dim;
-    let out = O::arg::<cube_staged_reduce_kernel::Out>(out);
-    let prepared = match problem.operation.carrier() {
-        ReduceCarrier::Values => {
-            cube_staged_reduce_kernel::prepare_unchecked::<ValuesReduceCarrierFamily, I, O>(
-                client, cube_dim, lane_count, written, box_rows, input, out, indices, part, mk,
-                elems,
-            )?
-        }
-        ReduceCarrier::Indexed => {
-            cube_staged_reduce_kernel::prepare_unchecked::<IndexedReduceCarrierFamily, I, O>(
-                client, cube_dim, lane_count, written, box_rows, input, out, indices, part, mk,
-                elems,
-            )?
-        }
-        ReduceCarrier::TopK { .. } => {
-            cube_staged_reduce_kernel::prepare_unchecked::<TopKReduceCarrierFamily, I, O>(
-                client, cube_dim, lane_count, written, box_rows, input, out, indices, part, mk,
-                elems,
-            )?
-        }
-        ReduceCarrier::TopValues { .. } => {
-            cube_staged_reduce_kernel::prepare_unchecked::<TopValuesReduceCarrierFamily, I, O>(
-                client, cube_dim, lane_count, written, box_rows, input, out, indices, part, mk,
-                elems,
-            )?
-        }
-    };
-    Ok(prepared)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn prepare_last_arrival_carrier<I: TileOperand, O: DestinationLaunch>(
-    problem: &ReduceRoutineProblem,
-    client: &Client,
-    launcher: &Launcher,
-    input: <I::Arg as LaunchArg>::RuntimeArg,
-    out: O::Operand,
-    indices: IndicesArg,
+    indices: Option<TileTensorLaunch>,
     workspace: Option<ReduceWorkspace>,
-    blueprint: HypercubeLastArrivalReduceBlueprint,
-    grid: &Grid,
 ) -> Result<(PreparedKernel, LastArrivalPrepared), PrepareLaunchError> {
-    let extents = ReduceSplitExtents::new(problem, &blueprint.partitioning);
     let Some(workspace) = workspace else {
         let broken: Result<(), Decline> = Breakable::broken(WORKSPACE_CHECKED_BY_PREPARE);
         return Err(broken.unwrap_err().into());
     };
-    let partial_count = blueprint.partitioning.space().extent(PARTIALS);
+    if !workspace
+        .arrivals
+        .offset_start
+        .unwrap_or(0)
+        .is_multiple_of(size_of::<u32>() as u64)
+    {
+        let broken: Result<(), Decline> =
+            Breakable::broken("reduce workspace arrivals start on a 4-byte boundary");
+        return Err(broken.unwrap_err().into());
+    }
+    let lane_count = prepared.width();
+    let part_count = problem
+        .reduced_extent()
+        .div_ceil(ReduceBinder::part_len(prepared)) as u32;
+    let value_count = problem.reduced_extent() as u32;
+    let partial_count = prepared.concrete_space().extent(PARTIALS);
     let partial_shape = problem.shape_with_reduced_count(partial_count);
+    let partial_strides = partial_strides(problem, &partial_shape);
     let partial_value_count: usize = partial_shape.iter().product();
     let counter = ElemType::UInt(UIntKind::U32);
-    let partials_handle = TensorHandle::new_contiguous(
-        partial_shape.clone(),
+    let row_boxes = problem.row_box_count_at_lane_count(lane_count);
+
+    let partials_handle = TensorHandle::new(
         workspace.partials,
+        partial_shape.clone(),
+        partial_strides.clone(),
         problem.elements.accumulator,
     );
-    let row_boxes = problem.row_box_count_at_lane_count(blueprint.lane_count);
-    let arrivals_handle = TensorHandle::new_contiguous([row_boxes], workspace.arrivals, counter);
-    let bind_partials = |handle: TensorHandle, element| {
-        ReduceBinder::bind_at(
-            launcher,
-            problem,
-            handle.binding(),
-            PARTIALS,
-            element,
-            blueprint.lane_count,
-        )
-    };
-    let partials_bound = bind_partials(partials_handle, problem.elements.accumulator)?;
+    let partials_bound = ReduceBinder::bind_at(
+        launcher,
+        problem,
+        partials_handle.binding(),
+        PARTIALS,
+        problem.elements.accumulator,
+        lane_count,
+    )?;
     let (partials_prep, partials_arg) =
         PreparedTileTensor::from_bound(partials_bound, problem.elements.accumulator);
+
     let (partial_indices_prep, partial_indices_arg) =
         if problem.operation.carrier().carries_indices() {
-            let handle =
-                TensorHandle::new_contiguous(partial_shape, workspace.partial_indices, counter);
-            let bound = bind_partials(handle, counter)?;
+            let handle = TensorHandle::new(
+                workspace.partial_indices,
+                partial_shape,
+                partial_strides,
+                counter,
+            );
+            let bound = ReduceBinder::bind_at(
+                launcher,
+                problem,
+                handle.binding(),
+                PARTIALS,
+                counter,
+                lane_count,
+            )?;
             let (prep, arg) = PreparedTileTensor::from_bound(bound, counter);
             (Some(prep), Some(arg))
         } else {
             (None, None)
         };
-    let arrivals_arg = arrivals_handle
+
+    let arrivals_arg = TensorHandle::new_contiguous([row_boxes], workspace.arrivals, counter)
         .binding()
         .into_tensor_arg()
         .into_buffer_arg();
-    let extents_arg = ReduceSplitExtentsLaunch::new(extents.part_count, extents.value_count);
 
-    let lane_count = blueprint.lane_count;
-    let written = problem.operation.written_per_row();
-    let box_rows = problem.box_row_count_at_lane_count(lane_count);
-    let elems = problem.compiled_elements();
-    let part = launcher.partitioning_arg();
-    let mk = blueprint.microkernel;
-    let cube_dim = grid.launch.cube_dim;
-    let out = O::arg::<hypercube_last_arrival_reduce_kernel::Out>(out);
-    let partial_indices_opt = partial_indices_arg.into();
-
-    let kernel = match problem.operation.carrier() {
-        ReduceCarrier::Values => hypercube_last_arrival_reduce_kernel::prepare_unchecked::<
-            ValuesReduceCarrierFamily,
-            I,
-            O,
-        >(
-            client,
-            cube_dim,
-            lane_count,
-            written,
-            box_rows,
-            input,
-            out,
-            indices,
-            partials_arg,
-            partial_indices_opt,
-            arrivals_arg,
-            extents_arg,
-            part,
-            mk,
-            elems,
-        )?,
-        ReduceCarrier::Indexed => hypercube_last_arrival_reduce_kernel::prepare_unchecked::<
-            IndexedReduceCarrierFamily,
-            I,
-            O,
-        >(
-            client,
-            cube_dim,
-            lane_count,
-            written,
-            box_rows,
-            input,
-            out,
-            indices,
-            partials_arg,
-            partial_indices_opt,
-            arrivals_arg,
-            extents_arg,
-            part,
-            mk,
-            elems,
-        )?,
-        ReduceCarrier::TopK { .. } => {
-            hypercube_last_arrival_reduce_kernel::prepare_unchecked::<TopKReduceCarrierFamily, I, O>(
-                client,
-                cube_dim,
-                lane_count,
-                written,
-                box_rows,
-                input,
-                out,
-                indices,
-                partials_arg,
-                partial_indices_opt,
-                arrivals_arg,
-                extents_arg,
-                part,
-                mk,
-                elems,
-            )?
-        }
-        ReduceCarrier::TopValues { .. } => {
-            hypercube_last_arrival_reduce_kernel::prepare_unchecked::<
-                TopValuesReduceCarrierFamily,
-                I,
-                O,
-            >(
-                client,
-                cube_dim,
-                lane_count,
-                written,
-                box_rows,
-                input,
-                out,
-                indices,
-                partials_arg,
-                partial_indices_opt,
-                arrivals_arg,
-                extents_arg,
-                part,
-                mk,
-                elems,
-            )?
-        }
-    };
+    let operands = buffer_in.map_or_else(
+        || KernelOperandsLaunch::two_u32_scalars(part_count, value_count),
+        |input| KernelOperandsLaunch::one_input_with_two_u32_scalars(input, part_count, value_count),
+    );
+    let kernel = hypercube_composition_kernel::prepare_unchecked::<O, I>(
+        client,
+        prepared.grid().launch.cube_dim,
+        lane_count,
+        operands,
+        ComptimeOptionArgs::from(unbound_in),
+        O::arg::<hypercube_composition_kernel::E>(out),
+        ComptimeOptionArgs::from(indices.map(Box::new)),
+        ComptimeOptionArgs::from(partial_indices_arg.map(Box::new)),
+        ComptimeOptionArgs::None,
+        ComptimeOptionArgs::Some(partials_arg),
+        ComptimeOptionArgs::Some(arrivals_arg),
+        launcher.partitioning_arg(),
+        prepared.blueprint().clone(),
+        problem.compiled_compose_elements(),
+    )?;
 
     let required_partials = ReduceWorkspaceCapacity {
         value_count: partial_value_count,
@@ -962,18 +771,12 @@ fn prepare_last_arrival_carrier<I: TileOperand, O: DestinationLaunch>(
             partials: partials_prep,
             partial_indices: partial_indices_prep,
             row_boxes,
-            extents,
+            part_count,
+            value_count,
             accumulator: problem.elements.accumulator,
             required_partials,
         },
     ))
-}
-
-pub(crate) enum NonAtomicBlueprint {
-    UnitDirect(UnitDirectReduceBlueprint),
-    PlaneShuffle(PlaneShuffleReduceBlueprint),
-    CubeStaged(CubeStagedReduceBlueprint),
-    HypercubeLastArrival(HypercubeLastArrivalReduceBlueprint),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -981,71 +784,108 @@ fn prepare_non_atomic_core<I: TileOperand, O: DestinationLaunch>(
     problem: &ReduceRoutineProblem,
     client: &Client,
     launcher: Launcher,
-    input: <I::Arg as LaunchArg>::RuntimeArg,
+    prepared: &PreparedLaunch,
+    buffer_in: Option<TileTensorLaunch>,
+    unbound_in: Option<<I::Arg as LaunchArg>::RuntimeArg>,
     out: O::Operand,
-    indices: IndicesArg,
+    indices: Option<TileTensorLaunch>,
     workspace: Option<ReduceWorkspace>,
-    blueprint: NonAtomicBlueprint,
-    grid: Grid,
 ) -> Result<PreparedNonAtomicCore, PrepareLaunchError> {
-    let (routine, lane_count, kernel, last_arrival) = match blueprint {
-        NonAtomicBlueprint::UnitDirect(bp) => {
-            let lane_count = bp.lane_count;
-            let k = prepare_unit_direct_carrier::<I, O>(
-                problem, client, &launcher, input, out, indices, bp, &grid,
+    let scope = prepared.blueprint().scope();
+    let output_width_count = prepared.width();
+    let compiled_elements = problem.compiled_compose_elements();
+    let cube_dim = prepared.grid().launch.cube_dim;
+    let blueprint = prepared.blueprint().clone();
+
+    let (kernel, last_arrival) = match scope {
+        Scope::Unit => {
+            let operands = buffer_in
+                .map_or_else(KernelOperandsLaunch::empty, KernelOperandsLaunch::one_input);
+            let address_type = AddressType::U32.max(operands.required_address_type());
+            let k = unit_composition_kernel::prepare_unchecked::<O, I>(
+                client,
+                cube_dim,
+                address_type,
+                output_width_count,
+                operands,
+                ComptimeOptionArgs::from(unbound_in),
+                O::arg::<unit_composition_kernel::E>(out),
+                ComptimeOptionArgs::from(indices.map(Box::new)),
+                ComptimeOptionArgs::None,
+                launcher.partitioning_arg(),
+                blueprint,
+                compiled_elements,
             )?;
-            (NonAtomicRoutineKind::UnitDirect, lane_count, k, None)
+            (k, None)
         }
-        NonAtomicBlueprint::PlaneShuffle(bp) => {
-            let lane_count = bp.lane_count;
-            let k = prepare_plane_shuffle_carrier::<I, O>(
-                problem, client, &launcher, input, out, indices, bp, &grid,
+        Scope::Plane => {
+            let operands = buffer_in
+                .map_or_else(KernelOperandsLaunch::empty, KernelOperandsLaunch::one_input);
+            let k = plane_composition_kernel::prepare_unchecked::<O, I>(
+                client,
+                cube_dim,
+                output_width_count,
+                operands,
+                ComptimeOptionArgs::from(unbound_in),
+                O::arg::<plane_composition_kernel::E>(out),
+                ComptimeOptionArgs::from(indices.map(Box::new)),
+                ComptimeOptionArgs::None,
+                launcher.partitioning_arg(),
+                blueprint,
+                compiled_elements,
             )?;
-            (NonAtomicRoutineKind::PlaneShuffle, lane_count, k, None)
+            (k, None)
         }
-        NonAtomicBlueprint::CubeStaged(bp) => {
-            let lane_count = bp.lane_count;
-            let k = prepare_cube_staged_carrier::<I, O>(
-                problem, client, &launcher, input, out, indices, bp, &grid,
+        Scope::Cube => {
+            let operands = buffer_in
+                .map_or_else(KernelOperandsLaunch::empty, KernelOperandsLaunch::one_input);
+            let k = cube_composition_kernel::prepare_unchecked::<O, I>(
+                client,
+                cube_dim,
+                output_width_count,
+                operands,
+                ComptimeOptionArgs::from(unbound_in),
+                O::arg::<cube_composition_kernel::E>(out),
+                ComptimeOptionArgs::from(indices.map(Box::new)),
+                ComptimeOptionArgs::None,
+                launcher.partitioning_arg(),
+                blueprint,
+                compiled_elements,
             )?;
-            (NonAtomicRoutineKind::CubeStaged, lane_count, k, None)
+            (k, None)
         }
-        NonAtomicBlueprint::HypercubeLastArrival(bp) => {
-            let lane_count = bp.lane_count;
-            let (k, last) = prepare_last_arrival_carrier::<I, O>(
-                problem, client, &launcher, input, out, indices, workspace, bp, &grid,
+        Scope::Hypercube => {
+            let (k, last) = prepare_last_arrival_kernel::<I, O>(
+                problem, client, &launcher, prepared, buffer_in, unbound_in, out, indices,
+                workspace,
             )?;
-            (
-                NonAtomicRoutineKind::HypercubeLastArrival,
-                lane_count,
-                k,
-                Some(last),
-            )
+            (k, Some(last))
+        }
+        Scope::UnitGroup(_) | Scope::PlaneGroup(_) | Scope::CubeGroup(_) => {
+            return Err(Decline::Unserved {
+                why: "prepared reduce launch only supports Unit, Plane, Cube, and Hypercube scopes",
+            }
+            .into());
         }
     };
 
     Ok(PreparedNonAtomicCore {
-        routine,
-        carrier: problem.operation.carrier().into(),
+        scope,
         kernel,
-        cube_count: grid.launch.cube_count,
-        lane_count,
-        written_per_row: problem.operation.written_per_row(),
-        box_row_count: problem.box_row_count_at_lane_count(lane_count),
-        compiled_elements: problem.compiled_elements(),
+        cube_count: prepared.grid().launch.cube_count.clone(),
+        output_width_count,
+        compiled_elements,
         launcher,
         last_arrival,
     })
 }
 
-pub(crate) fn prepare_stored_non_atomic<M>(
+pub(crate) fn prepare_stored_non_atomic(
     tensors: &ReduceTensors,
-    blueprint: ReduceBlueprint<M>,
-    grid: Grid,
-    wrap: impl FnOnce(ReduceBlueprint<M>) -> NonAtomicBlueprint,
+    prepared: &PreparedLaunch,
 ) -> Result<PreparedReduceLaunch, PrepareLaunchError> {
     let problem = tensors.problem();
-    let (launcher, binding) = ReduceBinder::bind(tensors, &blueprint, &grid)?;
+    let (launcher, binding) = ReduceBinder::bind(tensors, prepared)?;
     let (in_prep, in_arg) = PreparedTileTensor::from_bound(binding.input, problem.elements.input);
     let (out_prep, out_arg) = PreparedTileTensor::from_bound(binding.out, problem.elements.out);
     let (idx_prep, idx_arg) = match (binding.indices, problem.indices) {
@@ -1055,16 +895,16 @@ pub(crate) fn prepare_stored_non_atomic<M>(
         }
         _ => (None, None),
     };
-    let core = prepare_non_atomic_core::<StoredTileOperand, StoredTileDestination>(
+    let core = prepare_non_atomic_core::<StoredTileOperand, PreparedTileDestination>(
         problem,
         tensors.client(),
         launcher,
-        in_arg,
+        prepared,
+        Some(in_arg),
+        None,
         out_arg,
-        idx_arg.into(),
+        idx_arg,
         binding.workspace,
-        wrap(blueprint),
-        grid,
     )?;
     Ok(PreparedReduceLaunch {
         inner: PreparedReduceInner::NonAtomic(Box::new(PreparedNonAtomicStored {
@@ -1076,16 +916,14 @@ pub(crate) fn prepare_stored_non_atomic<M>(
     })
 }
 
-pub(crate) fn prepare_unbound_to_non_atomic<M, I: TileOperand, O: DestinationLaunch>(
+pub(crate) fn prepare_unbound_to_non_atomic<I: TileOperand, O: DestinationLaunch>(
     tensors: &ReduceTensors<Geometry, Geometry>,
-    blueprint: ReduceBlueprint<M>,
-    grid: Grid,
+    prepared: &PreparedLaunch,
     input: impl FnOnce(Unbound) -> <I::Arg as LaunchArg>::RuntimeArg,
     output: impl FnOnce(Unbound) -> O::Operand,
-    wrap: impl FnOnce(ReduceBlueprint<M>) -> NonAtomicBlueprint,
 ) -> Result<PreparedReduceUnboundLaunch<I, O>, PrepareLaunchError> {
     let problem = tensors.problem();
-    let (launcher, binding) = ReduceBinder::bind_unbound_io(tensors, &blueprint, &grid)?;
+    let (launcher, binding) = ReduceBinder::bind_unbound_io(tensors, prepared)?;
     let input_unbound = binding.input.clone();
     let input_spec = Arc::new(input_unbound.spec.clone());
     let output_unbound = binding.out.clone();
@@ -1096,12 +934,12 @@ pub(crate) fn prepare_unbound_to_non_atomic<M, I: TileOperand, O: DestinationLau
         problem,
         tensors.client(),
         launcher,
-        in_arg,
+        prepared,
+        None,
+        Some(in_arg),
         out_arg,
-        None::<TileTensorLaunch>.into(),
+        None,
         binding.workspace,
-        wrap(blueprint),
-        grid,
     )?;
     Ok(PreparedReduceUnboundLaunch {
         core,
@@ -1116,13 +954,12 @@ pub(crate) fn prepare_unbound_to_non_atomic<M, I: TileOperand, O: DestinationLau
 pub(crate) fn prepare_stored_atomic(
     hw: &Hardware,
     tensors: &ReduceTensors,
-    prepared: (HypercubeAtomicReduceBlueprint, Grid),
+    prepared: &PreparedLaunch,
 ) -> Result<PreparedReduceLaunch, PrepareLaunchError> {
     let problem = tensors.problem();
-    let (zero_bp, zero_grid) = UnitDirectZeroReduceRoutine::prepare_first_served(hw, problem)?;
-    let (blueprint, grid) = prepared;
-    let (zero_launcher, zero_out_bound) = ReduceBinder::bind_out(tensors, &zero_bp, &zero_grid)?;
-    let (atomic_launcher, binding) = ReduceBinder::bind(tensors, &blueprint, &grid)?;
+    let zero_prepared = ReduceCandidate::prepare_zero(hw, problem)?;
+    let (zero_launcher, zero_out_bound) = ReduceBinder::bind_out(tensors, &zero_prepared)?;
+    let (atomic_launcher, binding) = ReduceBinder::bind(tensors, prepared)?;
 
     let (zero_out_prep, zero_out_arg) =
         PreparedTileTensor::from_bound(zero_out_bound, problem.elements.out);
@@ -1150,48 +987,57 @@ pub(crate) fn prepare_stored_atomic(
         spec: out_spec,
     };
 
-    let zero_kernel = unit_direct_zero_reduce_kernel::prepare_unchecked(
-        tensors.client(),
-        zero_grid.launch.cube_dim,
-        zero_out_arg,
-        zero_launcher.partitioning_arg(),
-        zero_bp.microkernel,
-        problem.elements.out,
-    )?;
+    let zero_elements = [problem.elements.out; 4];
+    let zero_kernel =
+        unit_composition_kernel::prepare_unchecked::<PreparedTileDestination, StoredTileOperand>(
+            tensors.client(),
+            zero_prepared.grid().launch.cube_dim,
+            AddressType::U32,
+            zero_prepared.width(),
+            KernelOperandsLaunch::empty(),
+            ComptimeOptionArgs::None,
+            zero_out_arg,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            zero_launcher.partitioning_arg(),
+            zero_prepared.blueprint().clone(),
+            zero_elements,
+        )?;
 
-    let elements = [
-        problem.elements.input,
-        problem.elements.accumulator,
-        problem.elements.out,
-    ];
-    let atomic_kernel = hypercube_atomic_reduce_kernel::prepare_unchecked::<StoredTileOperand>(
-        tensors.client(),
-        grid.launch.cube_dim,
-        blueprint.lane_count,
-        in_arg,
-        atomic_out_arg,
-        atomic_launcher.partitioning_arg(),
-        blueprint.microkernel,
-        elements,
-    )?;
-
-    // Keep unused import check satisfied in case routine trait is referenced for docs.
-    let _ = HypercubeAtomicReduceRoutine;
+    let atomic_elements = problem.compiled_compose_elements();
+    let atomic_kernel =
+        hypercube_composition_kernel::prepare_unchecked::<AtomicDestination, StoredTileOperand>(
+            tensors.client(),
+            prepared.grid().launch.cube_dim,
+            prepared.width(),
+            KernelOperandsLaunch::one_input(in_arg),
+            ComptimeOptionArgs::None,
+            atomic_out_arg,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            atomic_launcher.partitioning_arg(),
+            prepared.blueprint().clone(),
+            atomic_elements,
+        )?;
 
     Ok(PreparedReduceLaunch {
         inner: PreparedReduceInner::Atomic(Box::new(PreparedAtomicCore {
             zero_kernel,
-            zero_cube_count: zero_grid.launch.cube_count,
+            zero_cube_count: zero_prepared.grid().launch.cube_count.clone(),
+            zero_output_width: zero_prepared.width(),
             zero_launcher,
             zero_out: zero_out_prep,
-            zero_out_element: problem.elements.out,
+            zero_elements,
             atomic_kernel,
-            atomic_cube_count: grid.launch.cube_count,
+            atomic_cube_count: prepared.grid().launch.cube_count.clone(),
+            atomic_output_width: prepared.width(),
             atomic_launcher,
-            lane_count: blueprint.lane_count,
             input: in_prep,
             out: out_prep,
-            elements,
+            atomic_elements,
         })),
     })
 }

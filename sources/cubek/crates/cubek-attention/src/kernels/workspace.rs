@@ -5,20 +5,22 @@ use crate::kernels::AttentionRoutineProblem;
 use cubecl::client::Client;
 use cubecl::server::Handle;
 use cubecl::tile::launch::Decline;
+use cubek_compose::{
+    DUAL_CONTRACT_WORKSPACE_ABSENT, DUAL_CONTRACT_WORKSPACE_PAST_DEVICE,
+    DUAL_CONTRACT_WORKSPACE_SHORT,
+};
 
-/// What a routine that keeps partials, counters or a converted query in the caller's workspace
+/// What a schedule that keeps partials, counters or a converted query in the caller's workspace
 /// declines where none is attached.
-pub const ATTENTION_WORKSPACE_ABSENT: Decline = Decline::Unserved {
-    why: "this routine keeps partials, counters or a converted query in a caller workspace, and \
-          none is attached",
-};
+pub const ATTENTION_WORKSPACE_ABSENT: Decline = DUAL_CONTRACT_WORKSPACE_ABSENT;
 
-/// What a routine that keeps partials, counters or a converted query in the caller's workspace
+/// What a schedule that keeps partials, counters or a converted query in the caller's workspace
 /// declines where the attached one is too small.
-pub const ATTENTION_WORKSPACE_SHORT: Decline = Decline::Unserved {
-    why: "the attached workspace holds fewer bytes than this launch's partials, counters or \
-          converted query",
-};
+pub const ATTENTION_WORKSPACE_SHORT: Decline = DUAL_CONTRACT_WORKSPACE_SHORT;
+
+/// What a schedule that keeps partials, counters or a converted query in the caller's workspace
+/// declines where one of its buffers exceeds the device's largest single allocation.
+pub const ATTENTION_WORKSPACE_PAST_DEVICE: Decline = DUAL_CONTRACT_WORKSPACE_PAST_DEVICE;
 
 /// Bytes each region of the partials starts at a multiple of: a binding's offset into its buffer
 /// is aligned so on every backend.
@@ -89,6 +91,22 @@ impl AttentionWorkspaceBytes {
             (false, None) => Err(ATTENTION_WORKSPACE_ABSENT),
             (false, Some(capacity)) if capacity.fits(self) => Ok(()),
             (false, Some(_)) => Err(ATTENTION_WORKSPACE_SHORT),
+        }
+    }
+
+    /// Nothing, where every buffer this launch requires fits within `max_allocation_bytes`.
+    ///
+    /// # Errors
+    ///
+    /// [`ATTENTION_WORKSPACE_PAST_DEVICE`] where any required buffer exceeds
+    /// `max_allocation_bytes`.
+    pub fn fits_allocation_limit(self, max_allocation_bytes: u64) -> Result<(), Decline> {
+        let within = self.partials_bytes <= max_allocation_bytes
+            && self.arrivals_bytes <= max_allocation_bytes
+            && self.query_bytes <= max_allocation_bytes;
+        match within {
+            true => Ok(()),
+            false => Err(ATTENTION_WORKSPACE_PAST_DEVICE),
         }
     }
 }
@@ -239,6 +257,42 @@ mod tests {
             Err(ATTENTION_WORKSPACE_SHORT)
         );
         assert_eq!(required.held_by(Some(required)), Ok(()));
+    }
+
+    /// Any required buffer above the device's largest single allocation declines; every buffer
+    /// within or equal to it passes.
+    #[test]
+    fn a_requirement_past_the_allocation_limit_declines() {
+        let limit = 1024;
+        let at_limit = AttentionWorkspaceBytes {
+            partials_bytes: limit,
+            arrivals_bytes: limit,
+            query_bytes: limit,
+        };
+        assert_eq!(at_limit.fits_allocation_limit(limit), Ok(()));
+        assert_eq!(
+            AttentionWorkspaceBytes::ZERO.fits_allocation_limit(0),
+            Ok(())
+        );
+        for oversized in [
+            AttentionWorkspaceBytes {
+                partials_bytes: limit + 1,
+                ..AttentionWorkspaceBytes::ZERO
+            },
+            AttentionWorkspaceBytes {
+                arrivals_bytes: limit + 1,
+                ..AttentionWorkspaceBytes::ZERO
+            },
+            AttentionWorkspaceBytes {
+                query_bytes: limit + 1,
+                ..AttentionWorkspaceBytes::ZERO
+            },
+        ] {
+            assert_eq!(
+                oversized.fits_allocation_limit(limit),
+                Err(ATTENTION_WORKSPACE_PAST_DEVICE)
+            );
+        }
     }
 
     /// Each region of the partials starts aligned, past the one before it; no slot takes no byte.
