@@ -1184,4 +1184,46 @@ fn bucketize_validation_range_bounds_and_cuda_codegen() {
     let mut bool_s = make_desc("int64", 8, true, 1);
     bool_s["buffers"][2]["dtype"] = json!("bool");
     assert!(crate::plan::build(&bool_s).is_err());
+
+    // F02: boundaries_storage_size exceeding static buffer span (4-elem buffer, size=8, stor=8) is refused.
+    let mut over_b_stor = make_desc("int64", 8, false, 1);
+    over_b_stor["buffers"][1]["size"] = json!([{"op": "constant", "value": 4}]);
+    assert!(crate::plan::build(&over_b_stor).is_err());
+
+    // F02: sorter_storage_size exceeding static sorter buffer span is refused.
+    let mut over_s_stor = make_desc("int64", 8, true, 1);
+    over_s_stor["buffers"][2]["size"] = json!([{"op": "constant", "value": 4}]);
+    assert!(crate::plan::build(&over_s_stor).is_err());
+
+    // F02: negative boundaries_size on int64, i64::MAX, negative stride, and stride overflow refused.
+    let mut neg_b_size = make_desc("int64", 8, false, 1);
+    neg_b_size["ops"][2]["boundaries_size"] = json!({"op": "constant", "value": -1});
+    assert!(crate::plan::build(&neg_b_size).is_err());
+
+    let mut max_b_size = make_desc("int64", 8, false, 1);
+    max_b_size["ops"][2]["boundaries_size"] = json!({"op": "constant", "value": i64::MAX});
+    assert!(crate::plan::build(&max_b_size).is_err());
+
+    let mut neg_stride = make_desc("int64", 8, false, 1);
+    neg_stride["ops"][2]["boundaries_stride"] = json!({"op": "constant", "value": -1});
+    assert!(crate::plan::build(&neg_stride).is_err());
+
+    let mut ovf_stride = make_desc("int64", 8, false, 1);
+    ovf_stride["ops"][2]["boundaries_stride"] = json!({"op": "constant", "value": i64::MAX / 2});
+    assert!(crate::plan::build(&ovf_stride).is_err());
+
+    // F01: compare_semantic_dtype compatibility check and valid int32 -> f16 -> f32 codegen.
+    let mut bad_sem = make_desc("int64", 8, false, 1);
+    bad_sem["ops"][2]["compare_semantic_dtype"] = json!("float64");
+    assert!(crate::plan::build(&bad_sem).is_err());
+
+    let mut f16_sem = make_desc("int64", 8, false, 1);
+    f16_sem["buffers"][1]["dtype"] = json!("int32");
+    f16_sem["ops"][2]["compare_semantic_dtype"] = json!("float16");
+    let def_f16 = crate::plan::build(&f16_sem).unwrap();
+    let src_f16 = compiler.compile(def_f16, &opts).unwrap().source;
+    assert!(
+        src_f16.contains("__half"),
+        "expected f16 rounding cast in {src_f16}"
+    );
 }

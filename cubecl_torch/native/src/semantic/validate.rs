@@ -873,6 +873,23 @@ pub(crate) fn validate_ops(
                     return Err("unsupported bucketize compare_dtype".into());
                 }
                 elem(cmp_ty)?;
+                if let Some(sem_val) = op.get("compare_semantic_dtype").filter(|v| !v.is_null()) {
+                    let cmp_sem_ty = sem_val
+                        .as_str()
+                        .ok_or("bucketize compare_semantic_dtype must be a string")?;
+                    if fp8_format(cmp_sem_ty).is_some() {
+                        return Err("unsupported bucketize compare_semantic_dtype".into());
+                    }
+                    elem(cmp_sem_ty)?;
+                    let matches_cmp = cmp_sem_ty == cmp_ty
+                        || (matches!(cmp_sem_ty, "float16" | "bfloat16") && cmp_ty == "float32");
+                    if !matches_cmp {
+                        return Err(
+                            "bucketize compare_semantic_dtype incompatible with compare_dtype"
+                                .into(),
+                        );
+                    }
+                }
                 if types[0] != cmp_ty || types[1] != "int64" {
                     return Err("bucketize operand types mismatch".into());
                 }
@@ -896,13 +913,50 @@ pub(crate) fn validate_ops(
                 check_index(&op["boundaries_size"], scalars, false)?;
                 check_index(&op["boundaries_storage_size"], scalars, false)?;
                 check_index(&op["boundaries_stride"], scalars, false)?;
-                if ty == "int32"
-                    && op["boundaries_size"]["op"] == "constant"
-                    && op["boundaries_size"]["value"]
-                        .as_i64()
-                        .is_some_and(|n| n > i32::MAX as i64 || n < 0)
-                {
-                    return Err("bucketize boundaries_size exceeds int32 output range".into());
+                let const_i64 = |v: &Value| {
+                    if v.get("op").and_then(Value::as_str) == Some("constant") {
+                        v.get("value").and_then(Value::as_i64)
+                    } else {
+                        None
+                    }
+                };
+                let b_size_c = const_i64(&op["boundaries_size"]);
+                let b_stor_c = const_i64(&op["boundaries_storage_size"]);
+                let b_stride_c = const_i64(&op["boundaries_stride"]);
+                if let Some(n) = b_size_c {
+                    if !(0..i64::MAX).contains(&n) {
+                        return Err(
+                            "bucketize boundaries_size out of valid non-negative int64 range"
+                                .into(),
+                        );
+                    }
+                    if ty == "int32" && n > i32::MAX as i64 {
+                        return Err("bucketize boundaries_size exceeds int32 output range".into());
+                    }
+                }
+                if let Some(n) = b_stor_c {
+                    if n < 0 {
+                        return Err("bucketize boundaries_storage_size must be non-negative".into());
+                    }
+                    if let Some(span) = static_buffer_span(b_buf)?
+                        && n > span
+                    {
+                        return Err(
+                            "bucketize boundaries_storage_size exceeds boundaries buffer storage span"
+                                .into(),
+                        );
+                    }
+                }
+                if let Some(st) = b_stride_c {
+                    if st < 0 {
+                        return Err("bucketize boundaries_stride must be non-negative".into());
+                    }
+                    if let Some(n) = b_size_c
+                        && n > 1
+                        && (n - 1).checked_mul(st).is_none()
+                    {
+                        return Err("bucketize boundaries stride product overflows int64".into());
+                    }
                 }
                 if op.get("sorter_buffer").is_some_and(|v| !v.is_null()) {
                     if types[2] != "int64" {
@@ -928,6 +982,32 @@ pub(crate) fn validate_ops(
                     elem(s_ty)?;
                     check_index(&op["sorter_storage_size"], scalars, false)?;
                     check_index(&op["sorter_stride"], scalars, false)?;
+                    let s_stor_c = const_i64(&op["sorter_storage_size"]);
+                    let s_stride_c = const_i64(&op["sorter_stride"]);
+                    if let Some(n) = s_stor_c {
+                        if n < 0 {
+                            return Err("bucketize sorter_storage_size must be non-negative".into());
+                        }
+                        if let Some(span) = static_buffer_span(s_buf)?
+                            && n > span
+                        {
+                            return Err(
+                                "bucketize sorter_storage_size exceeds sorter buffer storage span"
+                                    .into(),
+                            );
+                        }
+                    }
+                    if let Some(st) = s_stride_c {
+                        if st < 0 {
+                            return Err("bucketize sorter_stride must be non-negative".into());
+                        }
+                        if let Some(n) = b_size_c
+                            && n > 1
+                            && (n - 1).checked_mul(st).is_none()
+                        {
+                            return Err("bucketize sorter stride product overflows int64".into());
+                        }
+                    }
                 }
             }
             "scalar_value" => {
@@ -1066,4 +1146,55 @@ pub(crate) fn validate_description(
     let ops = d["ops"].as_array().ok_or("ops missing")?;
     validate(ops, buffers, scalar_defs, &mut HashMap::new(), 0)?;
     Ok(())
+}
+
+/// Computes the exact static element span `offset + 1 + sum((size - 1) * stride)`
+/// (or `0` when any size is `0`) if `offset`, all `size`s, and all `stride`s are
+/// integer constants; returns `Ok(None)` if any layout expression is dynamic.
+fn static_buffer_span(buf: &Value) -> Result<Option<i64>, Error> {
+    let const_i64 = |v: &Value| -> Option<i64> {
+        if v.get("op").and_then(Value::as_str) == Some("constant") {
+            v.get("value").and_then(Value::as_i64)
+        } else {
+            None
+        }
+    };
+    let Some(offset) = const_i64(&buf["offset"]) else {
+        return Ok(None);
+    };
+    if offset < 0 {
+        return Err("buffer offset must be non-negative".into());
+    }
+    let sizes = buf["size"].as_array().ok_or("sizes")?;
+    let strides = buf["stride"].as_array().ok_or("strides")?;
+    if sizes.len() != strides.len() {
+        return Err("layout rank".into());
+    }
+    let mut c_sizes = Vec::with_capacity(sizes.len());
+    let mut c_strides = Vec::with_capacity(strides.len());
+    for (s, st) in sizes.iter().zip(strides.iter()) {
+        let (Some(sv), Some(stv)) = (const_i64(s), const_i64(st)) else {
+            return Ok(None);
+        };
+        if sv < 0 || stv < 0 {
+            return Err("buffer size and stride must be non-negative".into());
+        }
+        c_sizes.push(sv);
+        c_strides.push(stv);
+    }
+    if c_sizes.contains(&0) {
+        return Ok(Some(0));
+    }
+    let mut span = offset
+        .checked_add(1)
+        .ok_or("buffer static storage span overflows int64")?;
+    for (sv, stv) in c_sizes.into_iter().zip(c_strides) {
+        let term = (sv - 1)
+            .checked_mul(stv)
+            .ok_or("buffer static storage span overflows int64")?;
+        span = span
+            .checked_add(term)
+            .ok_or("buffer static storage span overflows int64")?;
+    }
+    Ok(Some(span))
 }

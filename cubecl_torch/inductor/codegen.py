@@ -541,7 +541,16 @@ class CubeCLKernel(SIMDKernel):
         self.args.input(b_name)
         cmp_semantic = torch.promote_types(values.semantic_dtype, b_dtype)
         cmp_dtype = get_computation_dtype(cmp_semantic)
-        val_cmp = self.convert(values, cmp_dtype, semantic=cmp_semantic)
+        # Preserve PyTorch eager promotion rounding for mixed int/fp16 and
+        # int/bf16 comparisons (e.g. int32(2049) -> float16(2048.0)) before
+        # widening to the FP32 computation dtype.
+        val_sem = (
+            self.convert(values, cmp_semantic, semantic=cmp_semantic)
+            if cmp_semantic in (torch.float16, torch.bfloat16)
+            and values.dtype != cmp_semantic
+            else values
+        )
+        val_cmp = self.convert(val_sem, cmp_dtype, semantic=cmp_semantic)
         if isinstance(boundary_indices, (int, sympy.Integer)):
             b_idx_val = CubeCLOps.constant(int(boundary_indices), torch.int64)
         else:
@@ -549,6 +558,7 @@ class CubeCLKernel(SIMDKernel):
         op_args = [val_cmp, b_idx_val]
         fields = {
             "compare_dtype": DTYPES[cmp_dtype],
+            "compare_semantic_dtype": DTYPES[cmp_semantic],
             "right": bool(right),
             "boundaries_buffer_name": b_name,
             "boundaries_size": self.check_index(sympy.sympify(b_size)),

@@ -597,8 +597,13 @@ fn emit_bucketize(
 ) -> Result<IrValue, Error> {
     let out_ty = dtype(op)?;
     let cmp_ty = op["compare_dtype"].as_str().unwrap();
+    let cmp_sem_ty = op
+        .get("compare_semantic_dtype")
+        .and_then(Value::as_str)
+        .unwrap_or(cmp_ty);
     let cmp_kind = kind(cmp_ty);
     let cmp_ir_ty = elem(cmp_ty)?.to_type(s.ctx());
+    let cmp_sem_ir_ty = elem(cmp_sem_ty)?.to_type(s.ctx());
     let right = op["right"].as_bool().unwrap();
     let val = args[0];
     let b_idx = args[1];
@@ -622,16 +627,66 @@ fn emit_bucketize(
     let u64_ty = ElemType::UInt(UIntKind::U64).to_type(s.ctx());
     let zero_i64 = constant(s, &serde_json::json!(0), "int64")?;
     let one_i64 = constant(s, &serde_json::json!(1), "int64")?;
+    let i64_max = constant(s, &serde_json::json!(i64::MAX), "int64")?;
     let one_u64 = s.register_with_result(&CastOp::new(s.ctx_mut(), u64_ty, one_i64));
 
-    if out_ty == "int32" {
-        let i32_max = constant(s, &serde_json::json!(i32::MAX as i64), "int64")?;
-        let nonneg =
-            s.register_with_result(&SGreaterThanOrEqualOp::new(s.ctx_mut(), b_size, zero_i64));
-        let in_i32 = s.register_with_result(&SLessThanOrEqualOp::new(s.ctx_mut(), b_size, i32_max));
-        let valid_range = s.register_with_result(&BitwiseAndOp::new(s.ctx_mut(), nonneg, in_i32));
-        s.register(&crate::require::RequireOp::new(s.ctx_mut(), valid_range));
+    // Loop-invariant preconditions: non-negative extents/storage/strides and
+    // overflow-free `(b_size - 1) * stride <= i64::MAX` so `mid * stride` and
+    // `mid_elem * stride` can never overflow signed 64-bit arithmetic.
+    let max_b_size = if out_ty == "int32" {
+        constant(s, &serde_json::json!(i32::MAX as i64), "int64")?
+    } else {
+        constant(s, &serde_json::json!(i64::MAX - 1), "int64")?
+    };
+    let b_size_ge0 =
+        s.register_with_result(&SGreaterThanOrEqualOp::new(s.ctx_mut(), b_size, zero_i64));
+    let b_size_le_max =
+        s.register_with_result(&SLessThanOrEqualOp::new(s.ctx_mut(), b_size, max_b_size));
+    let b_stor_ge0 =
+        s.register_with_result(&SGreaterThanOrEqualOp::new(s.ctx_mut(), b_stor, zero_i64));
+    let b_stride_ge0 =
+        s.register_with_result(&SGreaterThanOrEqualOp::new(s.ctx_mut(), b_stride, zero_i64));
+    let b_size_le1 = s.register_with_result(&SLessThanOrEqualOp::new(s.ctx_mut(), b_size, one_i64));
+    let b_stride_pos =
+        s.register_with_result(&SGreaterThanOp::new(s.ctx_mut(), b_stride, zero_i64));
+    let b_stride_safe =
+        s.register_with_result(&SelectOp::new(s.ctx_mut(), b_stride_pos, b_stride, one_i64));
+    let b_max_idx = s.register_with_result(&SDivOp::new(s.ctx_mut(), i64_max, b_stride_safe));
+    let b_last = wrapping(s, "int64", b_size, one_i64, |s, x, y| {
+        s.register_with_result(&ISubOp::new(s.ctx_mut(), x, y))
+    })?;
+    let b_last_fits =
+        s.register_with_result(&SLessThanOrEqualOp::new(s.ctx_mut(), b_last, b_max_idx));
+    let b_stride_zero = s.register_with_result(&IEqualOp::new(s.ctx_mut(), b_stride, zero_i64));
+    let b_trivial =
+        s.register_with_result(&BitwiseOrOp::new(s.ctx_mut(), b_size_le1, b_stride_zero));
+    let b_mul_ok = s.register_with_result(&BitwiseOrOp::new(s.ctx_mut(), b_trivial, b_last_fits));
+    let mut precond =
+        s.register_with_result(&BitwiseAndOp::new(s.ctx_mut(), b_size_ge0, b_size_le_max));
+    precond = s.register_with_result(&BitwiseAndOp::new(s.ctx_mut(), precond, b_stor_ge0));
+    precond = s.register_with_result(&BitwiseAndOp::new(s.ctx_mut(), precond, b_stride_ge0));
+    precond = s.register_with_result(&BitwiseAndOp::new(s.ctx_mut(), precond, b_mul_ok));
+    if let (Some(ss), Some(sst)) = (s_stor, s_stride) {
+        let s_stor_ge0 =
+            s.register_with_result(&SGreaterThanOrEqualOp::new(s.ctx_mut(), ss, zero_i64));
+        let s_stride_ge0 =
+            s.register_with_result(&SGreaterThanOrEqualOp::new(s.ctx_mut(), sst, zero_i64));
+        let s_stride_pos = s.register_with_result(&SGreaterThanOp::new(s.ctx_mut(), sst, zero_i64));
+        let s_stride_safe =
+            s.register_with_result(&SelectOp::new(s.ctx_mut(), s_stride_pos, sst, one_i64));
+        let s_max_idx = s.register_with_result(&SDivOp::new(s.ctx_mut(), i64_max, s_stride_safe));
+        let s_last_fits =
+            s.register_with_result(&SLessThanOrEqualOp::new(s.ctx_mut(), b_last, s_max_idx));
+        let s_stride_zero = s.register_with_result(&IEqualOp::new(s.ctx_mut(), sst, zero_i64));
+        let s_trivial =
+            s.register_with_result(&BitwiseOrOp::new(s.ctx_mut(), b_size_le1, s_stride_zero));
+        let s_mul_ok =
+            s.register_with_result(&BitwiseOrOp::new(s.ctx_mut(), s_trivial, s_last_fits));
+        precond = s.register_with_result(&BitwiseAndOp::new(s.ctx_mut(), precond, s_stor_ge0));
+        precond = s.register_with_result(&BitwiseAndOp::new(s.ctx_mut(), precond, s_stride_ge0));
+        precond = s.register_with_result(&BitwiseAndOp::new(s.ctx_mut(), precond, s_mul_ok));
     }
+    s.register(&crate::require::RequireOp::new(s.ctx_mut(), precond));
 
     let val_is_nan = if cmp_kind == Kind::Float {
         Some(s.register_with_result(&IsNanOp::new(s.ctx_mut(), val)))
@@ -694,13 +749,19 @@ fn emit_bucketize(
             let s_addr = wrapping(&body, "int64", si, s_off, |s, x, y| {
                 s.register_with_result(&IAddOp::new(s.ctx_mut(), x, y))
             })?;
+            // Since `s_off >= 0` is proven by the loop-invariant stride-product
+            // precondition, signed addition `si + s_off` overflows iff `s_addr < si`.
+            let s_no_ovf =
+                body.register_with_result(&SGreaterThanOrEqualOp::new(body.ctx_mut(), s_addr, si));
             let s_ge0 = body.register_with_result(&SGreaterThanOrEqualOp::new(
                 body.ctx_mut(),
                 s_addr,
                 zero_i64,
             ));
             let s_lt = body.register_with_result(&SLessThanOp::new(body.ctx_mut(), s_addr, ss));
-            let s_in = body.register_with_result(&BitwiseAndOp::new(body.ctx_mut(), s_ge0, s_lt));
+            let s_in0 = body.register_with_result(&BitwiseAndOp::new(body.ctx_mut(), s_ge0, s_lt));
+            let s_in =
+                body.register_with_result(&BitwiseAndOp::new(body.ctx_mut(), s_in0, s_no_ovf));
             let s_mask =
                 body.register_with_result(&BitwiseAndOp::new(body.ctx_mut(), mid_valid, s_in));
 
@@ -757,13 +818,20 @@ fn emit_bucketize(
             let b_addr = wrapping(&body, "int64", b_idx, b_off, |s, x, y| {
                 s.register_with_result(&IAddOp::new(s.ctx_mut(), x, y))
             })?;
+            let b_no_ovf = body.register_with_result(&SGreaterThanOrEqualOp::new(
+                body.ctx_mut(),
+                b_addr,
+                b_idx,
+            ));
             let b_ge0 = body.register_with_result(&SGreaterThanOrEqualOp::new(
                 body.ctx_mut(),
                 b_addr,
                 zero_i64,
             ));
             let b_lt = body.register_with_result(&SLessThanOp::new(body.ctx_mut(), b_addr, b_stor));
-            let b_in = body.register_with_result(&BitwiseAndOp::new(body.ctx_mut(), b_ge0, b_lt));
+            let b_in0 = body.register_with_result(&BitwiseAndOp::new(body.ctx_mut(), b_ge0, b_lt));
+            let b_in =
+                body.register_with_result(&BitwiseAndOp::new(body.ctx_mut(), b_in0, b_no_ovf));
             let m0 = body.register_with_result(&BitwiseAndOp::new(body.ctx_mut(), s_mask, me_ok));
             let mask = body.register_with_result(&BitwiseAndOp::new(body.ctx_mut(), m0, b_in));
             (b_addr, mask)
@@ -774,13 +842,20 @@ fn emit_bucketize(
             let b_addr = wrapping(&body, "int64", b_idx, b_off, |s, x, y| {
                 s.register_with_result(&IAddOp::new(s.ctx_mut(), x, y))
             })?;
+            let b_no_ovf = body.register_with_result(&SGreaterThanOrEqualOp::new(
+                body.ctx_mut(),
+                b_addr,
+                b_idx,
+            ));
             let b_ge0 = body.register_with_result(&SGreaterThanOrEqualOp::new(
                 body.ctx_mut(),
                 b_addr,
                 zero_i64,
             ));
             let b_lt = body.register_with_result(&SLessThanOp::new(body.ctx_mut(), b_addr, b_stor));
-            let b_in = body.register_with_result(&BitwiseAndOp::new(body.ctx_mut(), b_ge0, b_lt));
+            let b_in0 = body.register_with_result(&BitwiseAndOp::new(body.ctx_mut(), b_ge0, b_lt));
+            let b_in =
+                body.register_with_result(&BitwiseAndOp::new(body.ctx_mut(), b_in0, b_no_ovf));
             let mask =
                 body.register_with_result(&BitwiseAndOp::new(body.ctx_mut(), mid_valid, b_in));
             (b_addr, mask)
@@ -803,10 +878,17 @@ fn emit_bucketize(
                 None,
             ));
             let b_raw = then_b.register_with_result(&LoadOp::new(then_b.ctx_mut(), b_ptr));
-            let b_cmp = if b_raw.get_type(then_b.ctx()) == cmp_ir_ty {
-                b_raw
+            // Preserve semantic promotion rounding (e.g. int32 -> fp16/bf16) before
+            // widening to the FP32 comparison type when cmp_sem_ty != cmp_ty.
+            let b_sem = if cmp_sem_ty != cmp_ty && b_raw.get_type(then_b.ctx()) != cmp_sem_ir_ty {
+                then_b.register_with_result(&CastOp::new(then_b.ctx_mut(), cmp_sem_ir_ty, b_raw))
             } else {
-                then_b.register_with_result(&CastOp::new(then_b.ctx_mut(), cmp_ir_ty, b_raw))
+                b_raw
+            };
+            let b_cmp = if b_sem.get_type(then_b.ctx()) == cmp_ir_ty {
+                b_sem
+            } else {
+                then_b.register_with_result(&CastOp::new(then_b.ctx_mut(), cmp_ir_ty, b_sem))
             };
             then_b.register(&StoreOp::new(then_b.ctx_mut(), bound_var, b_cmp));
             then_b.terminate_yield();

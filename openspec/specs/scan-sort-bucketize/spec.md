@@ -18,12 +18,12 @@ kernels across 1-D and N-D `boundaries`, optional `sorter`, `right=False` and `r
 #### Scenario: 1-D bucketize and N-D searchsorted with optional sorter
 
 - **WHEN** `torch.bucketize` (1-D boundaries, `right=False`/`True`, `out_int32=False`/`True`) and `torch.searchsorted` (1-D and N-D `sorted_sequence`, optional `sorter`, scalar and tensor queries) compile on CubeCL
-- **THEN** outputs match eager PyTorch and Inductor+Triton bit-for-bit across float, integer, mixed-dtype, empty-boundary, out-of-range, and dynamic-shape inputs
+- **THEN** outputs match eager PyTorch bit-for-bit across float, integer, mixed-dtype (including mixed integer/`float16` and integer/`bfloat16` semantic promotion rounding in both operand orientations before widening to `float32`), empty-boundary, out-of-range, and dynamic-shape inputs
 
-#### Scenario: NaN, signed-zero, logical sorter bounds, and INT32 output range safety
+#### Scenario: NaN, signed-zero, validated storage spans, overflow-safe addressing, and output range safety
 
-- **WHEN** `ops.bucketize` receives floating-point `NaN`, `-0.0`, `+0.0`, `±inf`, non-contiguous strided `boundaries`/`sorter` buffers (including malformed out-of-range sorter values or `out_int32=True` on large strides), or `boundaries_size > 2^31 - 1` with `indexing_dtype == int32`
-- **THEN** `NaN` queries map to the end (`boundaries_size`), `-0.0` and `+0.0` map identically, address arithmetic runs in signed 64-bit without `int32` overflow, logical `sorter` indices (`0 <= mid_idx < boundaries_size`) and storage bounds are checked before dereferencing `boundaries`, and unrepresentable `int32` output sizes are refused cleanly
+- **WHEN** `ops.bucketize` receives floating-point `NaN`, `-0.0`, `+0.0`, `±inf`, non-contiguous strided `boundaries`/`sorter` buffers (including malformed out-of-range sorter values, negative extents/strides, overflowing `(boundaries_size - 1) * stride`, extreme base offsets, or `boundaries_storage_size` / `sorter_storage_size` exceeding the validated buffer span), or `boundaries_size > 2^31 - 1` with `indexing_dtype == int32` (or `>= 2^63 - 1` with `int64`)
+- **THEN** `NaN` queries map to the end (`boundaries_size`), `-0.0` and `+0.0` map identically, declared storage limits are bound to validated accessible tensor spans at compile and launch time, non-negative extent/stride and overflow-safe signed 64-bit address arithmetic prevent wrap-around OOB reads, logical `sorter` indices (`0 <= mid_idx < boundaries_size`) and storage bounds are checked before dereferencing `boundaries`, and unrepresentable output sizes are refused cleanly
 
 ### Requirement: Single-cube cooperative scan and tuple scan execution
 

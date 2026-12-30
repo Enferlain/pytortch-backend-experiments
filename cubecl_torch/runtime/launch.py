@@ -483,6 +483,7 @@ class LoadedKernel:
             span_elems_list.append(s_elems)
             span_bytes_list.append(s_bytes)
         expected = []
+        storage_spans = []
         for guard in artifact.guards:
             try:
                 values = tuple(evaluate(r, scalars) for r in guard.rules)
@@ -497,6 +498,28 @@ class LoadedKernel:
                     guard.maximum is not None and value > guard.maximum
                 ):
                     raise LaunchContractError("extent", guard.message)
+            elif guard.kind == "storage_span":
+                (declared,) = values
+                buf_idx = guard.buffer
+                if (
+                    buf_idx is None
+                    or declared < 0
+                    or declared > span_elems_list[buf_idx]
+                ):
+                    raise LaunchContractError("extent", guard.message)
+                storage_spans.append((buf_idx, declared, guard.message))
+            elif guard.kind == "stride_product":
+                extent_val, stride_val = values
+                if (
+                    extent_val < 0
+                    or stride_val < 0
+                    or (
+                        extent_val > 1
+                        and guard.maximum is not None
+                        and (extent_val - 1) * stride_val > guard.maximum
+                    )
+                ):
+                    raise LaunchContractError("extent", guard.message)
             elif values not in guard.allowed:
                 raise LaunchContractError("extent", guard.message)
         n = evaluate(artifact.extent, scalars)
@@ -506,6 +529,7 @@ class LoadedKernel:
             tuple(layouts),
             n,
             tuple(expected),
+            tuple(storage_spans),
             tuple(span_elems_list),
             evaluate(artifact.launch.grid, scalars),
             tuple(span_bytes_list),
@@ -540,6 +564,7 @@ class LoadedKernel:
             layouts,
             n,
             expected,
+            storage_spans,
             span_elems_tuple,
             grid,
             span_bytes_tuple,
@@ -553,6 +578,7 @@ class LoadedKernel:
         target_device = self.device
         storage_pointers = []
         pointers = []
+        avail_elems_list = []
         for tensor, (
             size,
             stride,
@@ -601,6 +627,11 @@ class LoadedKernel:
                 )
             storage_pointers.append(storage.data_ptr())
             pointers.append(ptr)
+            avail_elems_list.append(max(0, available_bytes // elem_size))
+        if storage_spans:
+            for buf_idx, declared, message in storage_spans:
+                if declared > avail_elems_list[buf_idx]:
+                    raise LaunchContractError("extent", message)
         # Unified stronger aliasing contract: an output never shares storage
         # with an input, and two non-empty outputs sharing storage must access
         # provably disjoint byte sets. Empty outputs / empty grids write nothing.

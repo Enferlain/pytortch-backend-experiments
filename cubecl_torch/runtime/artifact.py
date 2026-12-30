@@ -100,6 +100,10 @@ class Guard:
     ``output_numel``: tensor ``buffer``'s numel equals ``rules[0]``; ``buffer``
     None (the only form before multi-output kernels, serialized without the
     field) means the last tensor.
+    ``storage_span``: ``0 <= rules[0] <= span_elems(buffer)`` and within the
+    live tensor's accessible storage elements from ``data_ptr()``.
+    ``stride_product``: ``rules[0] >= 0``, ``rules[1] >= 0``, and
+    ``rules[0] <= 1 or (rules[0] - 1) * rules[1] <= maximum``.
     """
 
     kind: str
@@ -111,7 +115,13 @@ class Guard:
     buffer: int | None = None
 
     def __post_init__(self):
-        if self.kind not in ("range", "member", "output_numel"):
+        if self.kind not in (
+            "range",
+            "member",
+            "output_numel",
+            "storage_span",
+            "stride_product",
+        ):
             raise ValueError(f"unknown guard kind {self.kind!r}")
 
 

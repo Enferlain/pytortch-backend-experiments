@@ -194,6 +194,105 @@ def _index_has_indirect_value(tree):
     )
 
 
+def _const_int(expr):
+    if isinstance(expr, dict) and expr.get("op") == "constant":
+        val = expr.get("value")
+        if type(val) is int:
+            return val
+    return None
+
+
+def _static_buffer_span(buf):
+    offset = _const_int(buf.get("offset"))
+    if offset is None:
+        return None
+    if offset < 0:
+        raise MalformedDescriptor("buffer offset must be non-negative")
+    sizes = buf.get("size")
+    strides = buf.get("stride")
+    if (
+        not isinstance(sizes, list)
+        or not isinstance(strides, list)
+        or len(sizes) != len(strides)
+    ):
+        return None
+    c_sizes = []
+    c_strides = []
+    for s, st in zip(sizes, strides, strict=True):
+        sv = _const_int(s)
+        stv = _const_int(st)
+        if sv is None or stv is None:
+            return None
+        if sv < 0 or stv < 0:
+            raise MalformedDescriptor("buffer size and stride must be non-negative")
+        c_sizes.append(sv)
+        c_strides.append(stv)
+    if 0 in c_sizes:
+        return 0
+    return (
+        offset + 1 + sum((s - 1) * st for s, st in zip(c_sizes, c_strides, strict=True))
+    )
+
+
+def _check_bucketize_static_bounds(op, buffers, where):
+    i64_max = (1 << 63) - 1
+    b_size = _const_int(op.get("boundaries_size"))
+    b_stor = _const_int(op.get("boundaries_storage_size"))
+    b_stride = _const_int(op.get("boundaries_stride"))
+    if b_size is not None:
+        if b_size < 0 or b_size >= i64_max:
+            raise MalformedDescriptor(
+                f"{where}: bucketize boundaries_size out of valid non-negative int64 range"
+            )
+        if op.get("dtype") == "int32" and b_size > (1 << 31) - 1:
+            raise MalformedDescriptor(
+                f"{where}: bucketize boundaries_size exceeds int32 output range"
+            )
+    if b_stor is not None:
+        if b_stor < 0:
+            raise MalformedDescriptor(
+                f"{where}: bucketize boundaries_storage_size must be non-negative"
+            )
+        b_span = _static_buffer_span(buffers[op["boundaries_buffer"]])
+        if b_span is not None and b_stor > b_span:
+            raise MalformedDescriptor(
+                f"{where}: bucketize boundaries_storage_size ({b_stor}) exceeds "
+                f"boundaries buffer storage span ({b_span})"
+            )
+    if b_stride is not None:
+        if b_stride < 0:
+            raise MalformedDescriptor(
+                f"{where}: bucketize boundaries_stride must be non-negative"
+            )
+        if b_size is not None and b_size > 1 and (b_size - 1) * b_stride > i64_max:
+            raise MalformedDescriptor(
+                f"{where}: bucketize boundaries stride product overflows int64"
+            )
+    if op.get("sorter_buffer") is not None:
+        s_stor = _const_int(op.get("sorter_storage_size"))
+        s_stride = _const_int(op.get("sorter_stride"))
+        if s_stor is not None:
+            if s_stor < 0:
+                raise MalformedDescriptor(
+                    f"{where}: bucketize sorter_storage_size must be non-negative"
+                )
+            s_span = _static_buffer_span(buffers[op["sorter_buffer"]])
+            if s_span is not None and s_stor > s_span:
+                raise MalformedDescriptor(
+                    f"{where}: bucketize sorter_storage_size ({s_stor}) exceeds "
+                    f"sorter buffer storage span ({s_span})"
+                )
+        if s_stride is not None:
+            if s_stride < 0:
+                raise MalformedDescriptor(
+                    f"{where}: bucketize sorter_stride must be non-negative"
+                )
+            if b_size is not None and b_size > 1 and (b_size - 1) * s_stride > i64_max:
+                raise MalformedDescriptor(
+                    f"{where}: bucketize sorter stride product overflows int64"
+                )
+
+
 def _iter_ops(ops):
     for op in ops:
         yield op
@@ -548,6 +647,7 @@ def validate(semantic):
                             raise MalformedDescriptor(
                                 f"{where}[{i}]: bucketize {field} {b_idx!r} outside the {len(buffers)} declared"
                             )
+                _check_bucketize_static_bounds(op, buffers, f"{where}[{i}]")
             if isinstance(op.get("body"), list):
                 check_op_buffers(op["body"], f"{where}[{i}].body")
 

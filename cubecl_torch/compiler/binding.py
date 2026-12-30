@@ -36,6 +36,9 @@ REDUCTION_DOMAIN = "reduction output logical domain mismatch"
 POINTWISE_EXTENT = "pointwise output extent mismatch"
 RNG_EXTENT = "unsupported RNG physical extent: signed-i32 logical counter domain"
 BUCKETIZE_I32_EXTENT = "bucketize boundaries_size exceeds int32 output range"
+BUCKETIZE_EXTENT = "bucketize boundaries_size out of valid non-negative int64 range"
+BUCKETIZE_STORAGE_SPAN = "bucketize storage_size exceeds validated buffer storage span"
+BUCKETIZE_STRIDE_OVERFLOW = "bucketize stride must be non-negative and (boundaries_size - 1) * stride must fit int64"
 COLUMN_EXTENT = "unsupported column physical contract: column extents outside initial qualified shapes"
 
 
@@ -210,16 +213,52 @@ def bind(semantic, plan, manifest):
     if effects.get("rng") and not effects.get("mutation"):
         guards.append(Guard("range", (n,), RNG_EXTENT, maximum=(1 << 31) - 1))
     for op in _iter_ops(ops):
-        if op.get("op") == "bucketize" and op.get("dtype") == "int32":
+        if op.get("op") == "bucketize":
+            is_i32 = op.get("dtype") == "int32"
             guards.append(
                 Guard(
                     "range",
                     (op["boundaries_size"],),
-                    BUCKETIZE_I32_EXTENT,
+                    BUCKETIZE_I32_EXTENT if is_i32 else BUCKETIZE_EXTENT,
                     0,
-                    (1 << 31) - 1,
+                    (1 << 31) - 1 if is_i32 else (1 << 63) - 2,
                 )
             )
+            guards.append(
+                Guard(
+                    "storage_span",
+                    (op["boundaries_storage_size"],),
+                    BUCKETIZE_STORAGE_SPAN,
+                    buffer=op["boundaries_buffer"],
+                )
+            )
+            guards.append(
+                Guard(
+                    "stride_product",
+                    (op["boundaries_size"], op["boundaries_stride"]),
+                    BUCKETIZE_STRIDE_OVERFLOW,
+                    0,
+                    (1 << 63) - 1,
+                )
+            )
+            if op.get("sorter_buffer") is not None:
+                guards.append(
+                    Guard(
+                        "storage_span",
+                        (op["sorter_storage_size"],),
+                        BUCKETIZE_STORAGE_SPAN,
+                        buffer=op["sorter_buffer"],
+                    )
+                )
+                guards.append(
+                    Guard(
+                        "stride_product",
+                        (op["boundaries_size"], op["sorter_stride"]),
+                        BUCKETIZE_STRIDE_OVERFLOW,
+                        0,
+                        (1 << 63) - 1,
+                    )
+                )
     count = len(semantic["scalars"])
     info = [n, *(rules.scalar(i) for i in range(count))]
     if plan["strategy"] == column_plan.STRATEGY:

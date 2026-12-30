@@ -180,9 +180,37 @@ for v_dt, b_dt in dtype_pairs:
 # 6b. int64 vs float32 rounding boundary > 2^24 (promote_types -> float32)
 big_b = torch.tensor([16777216, 16777218], device="cuda", dtype=torch.int64)
 big_q = torch.tensor([16777216.0, 16777217.0, 16777218.0], device="cuda", dtype=torch.float32)
-torch._dynamo.reset()
-fn_big = torch.compile(lambda x, b: torch.bucketize(x, b, right=False), backend=ci.compile_backend)
-assert torch.equal(fn_big(big_q, big_b), torch.bucketize(big_q, big_b, right=False))
+for right in (False, True):
+    torch._dynamo.reset()
+    fn_big = torch.compile(lambda x, b, r=right: torch.bucketize(x, b, right=r), backend=ci.compile_backend)
+    assert torch.equal(fn_big(big_q, big_b), torch.bucketize(big_q, big_b, right=right)), right
+
+# 6c. F01: Mixed int / FP16 and int / BF16 promotion rounding in BOTH operand orientations
+# and BOTH right=False/True across BOTH torch.bucketize and torch.searchsorted!
+# E.g. int32(2049) rounds to 2048.0 in FP16, int32(257) rounds to 256.0 in BF16.
+mixed_round_cases = [
+    ("fp16_b_i32_v", torch.tensor([2048.0, 2050.0], dtype=torch.float16, device="cuda"), torch.tensor([2049, 2051], dtype=torch.int32, device="cuda")),
+    ("fp16_b_i64_v", torch.tensor([2048.0, 2050.0], dtype=torch.float16, device="cuda"), torch.tensor([2049, 2051], dtype=torch.int64, device="cuda")),
+    ("bf16_b_i32_v", torch.tensor([256.0, 258.0], dtype=torch.bfloat16, device="cuda"), torch.tensor([257, 259], dtype=torch.int32, device="cuda")),
+    ("bf16_b_i16_v", torch.tensor([256.0, 258.0], dtype=torch.bfloat16, device="cuda"), torch.tensor([257, 259], dtype=torch.int16, device="cuda")),
+    ("i32_b_fp16_v", torch.tensor([2048, 2049, 2050], dtype=torch.int32, device="cuda"), torch.tensor([2048.0, 2050.0], dtype=torch.float16, device="cuda")),
+    ("i64_b_fp16_v", torch.tensor([2048, 2049, 2050], dtype=torch.int64, device="cuda"), torch.tensor([2048.0, 2050.0], dtype=torch.float16, device="cuda")),
+    ("i32_b_bf16_v", torch.tensor([256, 257, 258], dtype=torch.int32, device="cuda"), torch.tensor([256.0, 258.0], dtype=torch.bfloat16, device="cuda")),
+    ("i16_b_bf16_v", torch.tensor([256, 257, 258], dtype=torch.int16, device="cuda"), torch.tensor([256.0, 258.0], dtype=torch.bfloat16, device="cuda")),
+]
+for label, b_m, v_m in mixed_round_cases:
+    for right in (False, True):
+        torch._dynamo.reset()
+        fn_mb = torch.compile(lambda vv, bb, r=right: torch.bucketize(vv, bb, right=r), backend=ci.compile_backend)
+        got_mb = fn_mb(v_m, b_m)
+        ref_mb = torch.bucketize(v_m, b_m, right=right)
+        assert torch.equal(got_mb, ref_mb), ("bucketize", label, right, got_mb, ref_mb)
+
+        torch._dynamo.reset()
+        fn_ms = torch.compile(lambda bb, vv, r=right: torch.searchsorted(bb, vv, right=r), backend=ci.compile_backend)
+        got_ms = fn_ms(b_m, v_m)
+        ref_ms = torch.searchsorted(b_m, v_m, right=right)
+        assert torch.equal(got_ms, ref_ms), ("searchsorted", label, right, got_ms, ref_ms)
 
 # 7. Mutated / aliased boundaries and sorter buffers (exercises canonicalize())
 torch._dynamo.reset()
@@ -240,20 +268,26 @@ assert torch.equal(
     masked_bucketize(xm, bm),
 )
 
-# 12. Descriptor static & host guard validation for int32 boundaries_size > i32::MAX
+# 12. F02: Descriptor static validation & dynamic host guard tests for storage span,
+# non-negative extents, int32/int64 bounds, and stride-product overflow safety.
 from cubecl_torch.compiler.build import compile_descriptor
+from cubecl_torch.compiler.descriptor import MalformedDescriptor
 from cubecl_torch.compiler.plan import PhysicalCandidate
 from cubecl_torch.runtime.launch import LaunchContractError, LoadedKernel
-desc_dyn = {
+
+plan_d = PhysicalCandidate("scalar_pointwise_baseline").to_dict()
+
+# 12a. Malformed static descriptor: 4-element boundary buffer with boundaries_size=8, boundaries_storage_size=8
+bad_static_span = {
     "schema": 4,
     "index_dtype": "int64",
     "effects": {"rng": None, "mutation": False},
     "numel": {"op": "constant", "value": 4},
-    "scalars": [{"id": 0, "dtype": "int64", "positive": False}],
+    "scalars": [],
     "buffers": [
         {"access": "read", "dtype": "float32", "size": [{"op": "constant", "value": 4}], "stride": [{"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
         {"access": "read", "dtype": "float32", "size": [{"op": "constant", "value": 4}], "stride": [{"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
-        {"access": "write", "dtype": "int32", "size": [{"op": "constant", "value": 4}], "stride": [{"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
+        {"access": "write", "dtype": "int64", "size": [{"op": "constant", "value": 4}], "stride": [{"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
     ],
     "ops": [
         {"id": "v", "op": "load", "args": [], "buffer": 0, "dtype": "float32", "semantic_dtype": "float32", "index": {"op": "linear"}},
@@ -261,34 +295,154 @@ desc_dyn = {
         {
             "id": "b",
             "op": "bucketize",
-            "dtype": "int32",
-            "semantic_dtype": "int32",
+            "dtype": "int64",
+            "semantic_dtype": "int64",
+            "compare_dtype": "float32",
+            "right": False,
+            "boundaries_buffer": 1,
+            "boundaries_size": {"op": "constant", "value": 8},
+            "boundaries_storage_size": {"op": "constant", "value": 8},
+            "boundaries_stride": {"op": "constant", "value": 1},
+            "args": ["v", "bi"],
+        },
+        {"op": "store", "buffer": 2, "dtype": "int64", "semantic_dtype": "int64", "index": {"op": "linear"}, "args": ["b"]},
+    ],
+}
+try:
+    compile_descriptor(bad_static_span, plan_d)
+    raise AssertionError("expected MalformedDescriptor for boundaries_storage_size > buffer span")
+except MalformedDescriptor as exc:
+    assert "storage span" in str(exc)
+
+# 12b. Dynamic launch negative tests: int32 > i32::MAX, int64 < 0, int64 == i64::MAX,
+# boundaries_storage_size > validated span, sorter_storage_size > validated span,
+# negative stride, and overflowing (boundaries_size - 1) * stride.
+desc_dyn = {
+    "schema": 4,
+    "index_dtype": "int64",
+    "effects": {"rng": None, "mutation": False},
+    "numel": {"op": "constant", "value": 4},
+    "scalars": [
+        {"id": 0, "dtype": "int64", "positive": False},  # boundaries_size
+        {"id": 1, "dtype": "int64", "positive": False},  # boundaries_storage_size
+        {"id": 2, "dtype": "int64", "positive": False},  # boundaries_stride
+        {"id": 3, "dtype": "int64", "positive": False},  # sorter_storage_size
+        {"id": 4, "dtype": "int64", "positive": False},  # sorter_stride
+    ],
+    "buffers": [
+        {"access": "read", "dtype": "float32", "size": [{"op": "constant", "value": 4}], "stride": [{"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
+        {"access": "read", "dtype": "float32", "size": [{"op": "constant", "value": 4}], "stride": [{"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
+        {"access": "read", "dtype": "int64", "size": [{"op": "constant", "value": 4}], "stride": [{"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
+        {"access": "write", "dtype": "int64", "size": [{"op": "constant", "value": 4}], "stride": [{"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
+    ],
+    "ops": [
+        {"id": "v", "op": "load", "args": [], "buffer": 0, "dtype": "float32", "semantic_dtype": "float32", "index": {"op": "linear"}},
+        {"id": "bi", "op": "constant", "args": [], "dtype": "int64", "semantic_dtype": "int64", "value": 0},
+        {"id": "si", "op": "constant", "args": [], "dtype": "int64", "semantic_dtype": "int64", "value": 0},
+        {
+            "id": "b",
+            "op": "bucketize",
+            "dtype": "int64",
+            "semantic_dtype": "int64",
             "compare_dtype": "float32",
             "right": False,
             "boundaries_buffer": 1,
             "boundaries_size": {"op": "scalar", "slot": 0},
-            "boundaries_storage_size": {"op": "constant", "value": 4},
-            "boundaries_stride": {"op": "constant", "value": 1},
-            "args": ["v", "bi"],
+            "boundaries_storage_size": {"op": "scalar", "slot": 1},
+            "boundaries_stride": {"op": "scalar", "slot": 2},
+            "sorter_buffer": 2,
+            "sorter_storage_size": {"op": "scalar", "slot": 3},
+            "sorter_stride": {"op": "scalar", "slot": 4},
+            "args": ["v", "bi", "si"],
         },
-        {"op": "store", "buffer": 2, "dtype": "int32", "semantic_dtype": "int32", "index": {"op": "linear"}, "args": ["b"]},
+        {"op": "store", "buffer": 3, "dtype": "int64", "semantic_dtype": "int64", "index": {"op": "linear"}, "args": ["b"]},
     ],
 }
-plan_d = PhysicalCandidate("scalar_pointwise_baseline").to_dict()
 art_d = compile_descriptor(desc_dyn, plan_d)
 kern_d = LoadedKernel(art_d.artifact)
 t_q = torch.zeros(4, device="cuda", dtype=torch.float32)
 t_b = torch.arange(4, device="cuda", dtype=torch.float32)
-t_o = torch.empty(4, device="cuda", dtype=torch.int32)
+t_s = torch.arange(4, device="cuda", dtype=torch.int64)
+t_o = torch.empty(4, device="cuda", dtype=torch.int64)
+
+for bad_scalars, reason in [
+    ((-1, 4, 1, 4, 1), "negative boundaries_size"),
+    (((1 << 63) - 1, 4, 1, 4, 1), "i64::MAX boundaries_size"),
+    ((8, 8, 1, 4, 1), "boundaries_storage_size > validated span (4)"),
+    ((4, -1, 1, 4, 1), "negative boundaries_storage_size"),
+    ((4, 4, -1, 4, 1), "negative boundaries_stride"),
+    ((4, 4, 1 << 62, 4, 1), "overflowing boundaries stride product"),
+    ((4, 4, 1, 8, 1), "sorter_storage_size > validated span (4)"),
+    ((4, 4, 1, 4, -1), "negative sorter_stride"),
+    ((4, 4, 1, 4, 1 << 62), "overflowing sorter stride product"),
+]:
+    try:
+        kern_d(bad_scalars, t_q, t_b, t_s, t_o)
+        raise AssertionError(f"expected LaunchContractError for {reason}")
+    except LaunchContractError:
+        pass
+
+# Also verify int32 output range guard rejects boundaries_size > i32::MAX
+desc_dyn_i32 = {
+    **desc_dyn,
+    "buffers": [
+        *desc_dyn["buffers"][:3],
+        {"access": "write", "dtype": "int32", "size": [{"op": "constant", "value": 4}], "stride": [{"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
+    ],
+    "ops": [
+        *desc_dyn["ops"][:3],
+        {**desc_dyn["ops"][3], "dtype": "int32", "semantic_dtype": "int32"},
+        {"op": "store", "buffer": 3, "dtype": "int32", "semantic_dtype": "int32", "index": {"op": "linear"}, "args": ["b"]},
+    ],
+}
+kern_d32 = LoadedKernel(compile_descriptor(desc_dyn_i32, plan_d).artifact)
+t_o32 = torch.empty(4, device="cuda", dtype=torch.int32)
 try:
-    kern_d((1 << 31,), t_q, t_b, t_o)
+    kern_d32((1 << 31, 4, 1, 4, 1), t_q, t_b, t_s, t_o32)
     raise AssertionError("expected LaunchContractError for boundaries_size > i32::MAX")
 except LaunchContractError as exc:
     assert "int32" in str(exc)
-# Verify CUDA context is NOT poisoned after host-side refusal:
-kern_d((4,), t_q, t_b, t_o)
+
+# Verify CUDA context is NOT poisoned after host-side refusals and valid launch succeeds:
+kern_d((4, 4, 1, 4, 1), t_q, t_b, t_s, t_o)
 torch.cuda.synchronize()
-assert torch.equal(t_o, torch.zeros(4, device="cuda", dtype=torch.int32))
+assert torch.equal(t_o, torch.zeros(4, device="cuda", dtype=torch.int64))
+
+# 12c. Overflow-safe base + off addition on device: huge boundary_indices = i64::MAX must not wrap into [0, 4).
+desc_base_ovf = {
+    "schema": 4,
+    "index_dtype": "int64",
+    "effects": {"rng": None, "mutation": False},
+    "numel": {"op": "constant", "value": 4},
+    "scalars": [],
+    "buffers": [
+        {"access": "read", "dtype": "float32", "size": [{"op": "constant", "value": 4}], "stride": [{"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
+        {"access": "read", "dtype": "float32", "size": [{"op": "constant", "value": 4}], "stride": [{"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
+        {"access": "write", "dtype": "int64", "size": [{"op": "constant", "value": 4}], "stride": [{"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
+    ],
+    "ops": [
+        {"id": "v", "op": "load", "args": [], "buffer": 0, "dtype": "float32", "semantic_dtype": "float32", "index": {"op": "linear"}},
+        {"id": "bi", "op": "constant", "args": [], "dtype": "int64", "semantic_dtype": "int64", "value": (1 << 63) - 1},
+        {
+            "id": "b",
+            "op": "bucketize",
+            "dtype": "int64",
+            "semantic_dtype": "int64",
+            "compare_dtype": "float32",
+            "right": False,
+            "boundaries_buffer": 1,
+            "boundaries_size": {"op": "constant", "value": 4},
+            "boundaries_storage_size": {"op": "constant", "value": 4},
+            "boundaries_stride": {"op": "constant", "value": 1},
+            "args": ["v", "bi"],
+        },
+        {"op": "store", "buffer": 2, "dtype": "int64", "semantic_dtype": "int64", "index": {"op": "linear"}, "args": ["b"]},
+    ],
+}
+kern_ovf = LoadedKernel(compile_descriptor(desc_base_ovf, plan_d).artifact)
+kern_ovf((), t_q, t_b, t_o)
+torch.cuda.synchronize()
+assert torch.equal(t_o, torch.zeros(4, device="cuda", dtype=torch.int64))
 
 assert sys._is_gil_enabled() is False
 assert "triton" not in sys.modules
