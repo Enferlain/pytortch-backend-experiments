@@ -71,7 +71,7 @@ The backend SHALL advertise `BackendFeature.SORT` and execute Inductor's persist
 #### Scenario: Exact sort ordering, stability, NaN, signed zero, and non-power-of-two padding
 
 - **WHEN** `torch.sort` (`stable=False`/`True`, `descending=False`/`True`) and `decompose_sort_ops` consumers (`topk`, `kthvalue`, `median`, `mode`) run on power-of-two and non-power-of-two lengths across floats (`f16`/`bf16`/`f32`/`f64`), integers, and `bool`
-- **THEN** padded invalid lanes always sink to the end regardless of `descending`, `NaN` values sort as highest (last ascending, first descending), `stable=True` preserves original index order for equal keys (including multiple `NaN`s and `-0.0`/`+0.0`), and exact value bit patterns (including `-0.0` sign bits and `NaN` payloads) are preserved
+- **THEN** padded invalid lanes always sink to the end regardless of `descending`, `NaN` values sort as highest (last ascending, first descending), `stable=True` preserves original index order for equal keys (including multiple `NaN`s and `-0.0`/`+0.0`), and exact value bit patterns (including `-0.0` sign bits for all float dtypes and `NaN` payloads for `f32`/`f64`, plus `f16`/`bf16` on direct bridge calls without Inductor `get_computation_dtype` FP32 load/store upcasting; matching Inductor/Triton bit-for-bit through Inductor) are preserved
 
 #### Scenario: Out-of-scope sort sizes and masked regions refused cleanly
 

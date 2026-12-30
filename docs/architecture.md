@@ -4,7 +4,8 @@ Status: **active reference** (drafted 2026-11-04; updated 2026-12-29 after `narr
 `fp8-storage`, `float64-storage`, CubeCL `77de845e0`/CubeK `c11c732d5` sync,
 `reduction-combiners-coverage`, `graceful-gil-free-fallback`, `dynamic-symbolic-indexing`,
 `index-expr-completeness`, `multi-dim-reductions`, `rng-coverage`, `indirect-reductions`,
-`effects-mutation-scatter`, `online-softmax-reductions`, and `cuda-graph-capture` closure). It settles how we
+`effects-mutation-scatter`, `online-softmax-reductions`, `cuda-graph-capture`, and
+`scan-sort-bucketize` closure). It settles how we
 approach the project, so that later changes are measured against one statement instead of fragments
 in memories, beads and reviews. Sources: the discussion of 2026-11-04 (bead `zah.11`), the external
 review [`external_pilot_110426.md`](external_pilot_110426.md), and the bd memories
@@ -281,9 +282,11 @@ In order; the corpus manifest, the suite and the Triton band gate each step.
      multi-reductions (`layernorm_bwd K1`).
 5. **Classify every rule** (table above), moving remaining physical policy into `sources/`.
 6. **Expand by semantic capability:** `index` (`4z8.18`, `4z8.22`, `4z8.26`, `4z8.8`, `4z8.7`),
-   `rng` (`4x9.5`), indirect reductions (`4z8.25`), core `effects` (`4z8.9`, `4x9.12`, `4z8.31`),
-   and `reduce-softmax` (`4x9.10`) are complete; remaining capabilities include special math
-   (`4x9.4`), scan/sort/bucketize (`4x9.13`), deterministic scatter (`fm5`), and strided-column
+   `rng` (`4x9.5`), indirect reductions (`4z8.25`), core `effects` (`4x9.12`, `4z8.9`, `4z8.31`),
+   `reduce-softmax` (`4x9.10`), CUDA graph capture (`4x9.2`/`4z8.29`), and `scan`/`sort`/`bucketize`
+   (`4x9.13`, via `cubek-scan`, `cubek-sort`, and pointwise `bucketize` closing the `masked_scatter`
+   VRAM/latency gap) are complete; remaining capabilities include templates (`4x9.14`), scheduling
+   (`4x9.15`), special math (`4x9.4`), deterministic scatter (`fm5`), and strided-column
    multi-reductions; CubeCL/CubeK tile-stack and Burn mined for each.
 7. **Retire native families** once the ecosystem path covers their cases and meets the gates; the
    native path stays as the differential reference until then.

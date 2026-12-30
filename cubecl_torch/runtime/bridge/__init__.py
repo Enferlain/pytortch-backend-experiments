@@ -131,6 +131,13 @@ from cubecl_torch.runtime.bridge.scan import (  # noqa: F401
     scan_launch,
     scan_workspace_words,
 )
+from cubecl_torch.runtime.bridge.sort import (  # noqa: F401
+    _launch_prepared_sort_validated,
+    _sort_launch_validated,
+    prepare_sort,
+    sort_check,
+    sort_launch,
+)
 
 __all__ = [
     "ALIGNMENT",
@@ -150,6 +157,7 @@ __all__ = [
     "prepare_composed_reduce",
     "prepare_reduce",
     "prepare_scan",
+    "prepare_sort",
     "prepared_count",
     "reduce_candidates",
     "reduce_launch",
@@ -157,6 +165,8 @@ __all__ = [
     "scan_launch",
     "scan_workspace_words",
     "set_observer",
+    "sort_check",
+    "sort_launch",
     "sum_rows",
     "sum_rows_unchecked",
     "test_add_one",

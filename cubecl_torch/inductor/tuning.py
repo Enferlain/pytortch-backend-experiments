@@ -1120,6 +1120,10 @@ def compile_kernel(
                 from cubecl_torch.inductor.bridged import BridgedScanKernel
 
                 CACHE[key] = BridgedScanKernel(semantic, device, numerics=numerics)
+            elif semantic.get("kind") == "sort":
+                from cubecl_torch.inductor.bridged import BridgedSortKernel
+
+                CACHE[key] = BridgedSortKernel(semantic, device, numerics=numerics)
             else:
                 CACHE[key] = AutotunedKernel(
                     semantic,

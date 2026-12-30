@@ -254,6 +254,8 @@ class CubeCLKernel(SIMDKernel):
         self._masked_depth = 0
         self._scan_cache = {}
         self._has_scan = False
+        self._sort_cache = {}
+        self._has_sort = False
         super().__init__(*args, **kwargs)
         # Descriptor/address arithmetic always uses signed i64, independently of
         # the common SIMD feature probe's conservative 32-bit specialization guards.
@@ -276,16 +278,17 @@ class CubeCLKernel(SIMDKernel):
         )
 
     def _reject_advanced(self, *args, **kwargs):
-        raise UnsupportedCubeCL("scan, sort, and partial reduction kernels unsupported")
+        raise UnsupportedCubeCL("partial reduction kernels unsupported")
 
     partial_accumulate = _reject_advanced
-    sort = _reject_advanced
 
     def scan(self, dtypes, combine_fn, values):
         if self._masked_depth > 0:
             raise UnsupportedCubeCL("ops.scan inside ops.masked is unsupported")
         if not self.inside_reduction:
             raise UnsupportedCubeCL("ops.scan requires reduction iteration domain")
+        if self._has_sort:
+            raise UnsupportedCubeCL("cannot mix scan and sort in one kernel")
         dtypes = tuple(dtypes)
         if not (1 <= len(dtypes) <= 4):
             raise UnsupportedCubeCL(
@@ -429,6 +432,80 @@ class CubeCLKernel(SIMDKernel):
         )
         self._scan_cache[cache_key] = result_tuple
         self._has_scan = True
+        return result_tuple
+
+    def sort(self, dtypes, values, stable, descending):
+        if self._masked_depth > 0:
+            raise UnsupportedCubeCL("ops.sort inside ops.masked is unsupported")
+        if not self.inside_reduction:
+            raise UnsupportedCubeCL("ops.sort requires reduction iteration domain")
+        if self._has_scan:
+            raise UnsupportedCubeCL("cannot mix scan and sort in one kernel")
+        dtypes = tuple(dtypes)
+        if (
+            len(dtypes) != 2
+            or not isinstance(values, (tuple, list))
+            or len(values) != 2
+        ):
+            raise UnsupportedCubeCL("sort requires (value, index) pair of length 2")
+        val_dt, idx_dt = dtypes
+        val_v, idx_v = values
+        if (
+            val_dt not in VALUES
+            or not isinstance(val_v, CubeCLValue)
+            or val_v.semantic_dtype not in VALUES
+        ):
+            raise UnsupportedCubeCL(f"unsupported sort value dtype {val_dt}")
+        if (
+            idx_dt not in INTEGERS
+            or idx_dt == torch.bool
+            or not isinstance(idx_v, CubeCLValue)
+            or idx_v.semantic_dtype not in INTEGERS
+            or idx_v.semantic_dtype == torch.bool
+        ):
+            raise UnsupportedCubeCL(f"unsupported sort index dtype {idx_dt}")
+
+        upcast = bool(config.triton.codegen_upcast_to_fp32)
+        val_cdt = (
+            torch.float32
+            if (upcast and val_dt in (torch.float16, torch.bfloat16))
+            else val_dt
+        )
+        idx_cdt = idx_dt
+        cast_val = self.convert(val_v, val_cdt, semantic=val_dt)
+        cast_idx = self.convert(idx_v, idx_cdt, semantic=idx_dt)
+
+        cache_key = (
+            (val_cdt, idx_cdt),
+            (cast_val.ssa, cast_idx.ssa),
+            bool(stable),
+            bool(descending),
+        )
+        cached = self._sort_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        if self._sort_cache:
+            raise UnsupportedCubeCL("multiple distinct sorts in one kernel unsupported")
+
+        rv_val = self.cse.newvar(dtype=val_cdt, shape=())
+        rv_val.semantic_dtype = val_dt
+        rv_idx = self.cse.newvar(dtype=idx_cdt, shape=())
+        rv_idx.semantic_dtype = idx_dt
+        sort_id = f"sort_{len(self.operations)}"
+        self.operations.append(
+            {
+                "id": sort_id,
+                "op": "sort",
+                "args": [cast_val.ssa, cast_idx.ssa],
+                "dtypes": [DTYPES[val_cdt], DTYPES[idx_cdt]],
+                "output_ids": [rv_val.ssa, rv_idx.ssa],
+                "stable": bool(stable),
+                "descending": bool(descending),
+            }
+        )
+        result_tuple = (rv_val, rv_idx)
+        self._sort_cache[cache_key] = result_tuple
+        self._has_sort = True
         return result_tuple
 
     def bucketize(
@@ -1761,6 +1838,18 @@ class CubeCLKernel(SIMDKernel):
                 ),
             )
             self.descriptor["scalars"] = self.scalar_declarations()
+        elif self._has_sort:
+            self.descriptor.update(
+                kind="sort",
+                schema=3,
+                outer=self.descriptor["numel"],
+                reduction_extent=encode(
+                    self.numels["r0_"],
+                    self.symbol_slot,
+                    lift_positive_divisor=layout_lifter,
+                ),
+            )
+            self.descriptor["scalars"] = self.scalar_declarations()
         elif self.reduction_kernel:
             # Schema 3: the semantic reduction domain, apart from the physical plan.
             self.descriptor.update(
@@ -1889,6 +1978,7 @@ class CubeCLScheduling(SIMDScheduling):
             [
                 BackendFeature.BUCKETIZE,
                 BackendFeature.SCAN,
+                BackendFeature.SORT,
                 BackendFeature.TUPLE_REDUCTION,
                 BackendFeature.MASKED_SCATTER_WITH_INDEX,
                 BackendFeature.INPLACE_BUFFERS,

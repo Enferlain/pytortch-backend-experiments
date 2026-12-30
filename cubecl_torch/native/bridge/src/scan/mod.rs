@@ -6,5 +6,7 @@
 mod program;
 mod spec;
 
-pub use program::{RecordedScanArgLaunch, RecordedScanProgram};
+pub use program::{
+    RecordedScanArgLaunch, RecordedScanProgram, RecordedScanTuple, RecordedScanTupleExpand,
+};
 pub use spec::ParsedScan;

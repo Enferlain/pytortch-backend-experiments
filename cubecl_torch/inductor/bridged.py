@@ -1078,3 +1078,243 @@ class BridgedScanKernel:
                 "prepared scan handle evicted immediately before launch"
             )
         self._launch_counter.inc()
+
+
+class BridgedSortKernel:
+    """Zero-tuning launcher for `cubek-sort` persistent bitonic sort kernels.
+
+    Validates runtime scalars, tensor devices/dtypes/layouts/spans, and output
+    aliasing via ``runtime.validation`` before launching through the prepared
+    CubeK sort bridge handle. Refuses cold handle preparation inside CUDA graph
+    capture while allowing warm prepared replays cleanly on the capture stream.
+    """
+
+    def __init__(self, semantic, device, *, numerics=None):
+        self.semantic = copy.deepcopy(semantic)
+        self.device = (
+            torch.device("cuda", device)
+            if isinstance(device, int)
+            else torch.device(device)
+        )
+        self._device_index = (
+            self.device.index
+            if self.device.index is not None
+            else torch.cuda.current_device()
+        )
+        self.numerics = numerics
+        self._sem_bytes = json.dumps(self.semantic, sort_keys=True).encode()
+        self._buffers = tuple(self.semantic["buffers"])
+        self._num_buffers = len(self._buffers)
+        self._dtypes = tuple(
+            dtypes.BY_NAME[b["dtype"]].torch_dtype for b in self._buffers
+        )
+        self._elem_sizes = tuple(dt.itemsize for dt in self._dtypes)
+        self._outputs = tuple(
+            i
+            for i, b in enumerate(self._buffers)
+            if b["access"] in ("write", "read_write")
+        )
+        self._outputs_set = frozenset(self._outputs)
+        self._scalars = tuple(self.semantic.get("scalars") or ())
+        self._is_float = tuple(s["dtype"] == "float64" for s in self._scalars)
+        self._is_positive = tuple(bool(s.get("positive", False)) for s in self._scalars)
+        self._num_scalars = len(self._scalars)
+        self._outer_rule = self.semantic["outer"]
+        self._extent_rule = self.semantic["reduction_extent"]
+        self._static_shape = (
+            self._outer_rule.get("op") == "constant"
+            and self._extent_rule.get("op") == "constant"
+        )
+        self._prepared_handles = bridge._PreparedHandleCache(self._device_index)
+        self._launch_counter = validation.ShardedCounter()
+        self._target_dev = torch.device("cuda", self._device_index)
+        self._static_meta = None
+        if self._num_scalars == 0:
+            outer0 = int(rules.evaluate(self._outer_rule, ()))
+            extent0 = int(rules.evaluate(self._extent_rule, ()))
+            buf_meta = []
+            for buf, dt, es in zip(
+                self._buffers, self._dtypes, self._elem_sizes, strict=True
+            ):
+                sz = tuple(int(rules.evaluate(r, ())) for r in buf["size"])
+                st = tuple(int(rules.evaluate(r, ())) for r in buf["stride"])
+                s_bytes = validation.span_elems(sz, st) * es
+                buf_meta.append((dt, es, sz, st, s_bytes, (sz, st, es)))
+            self._static_meta = (outer0, extent0, tuple(buf_meta))
+
+    @property
+    def launch_count(self):
+        return self._launch_counter.value
+
+    def __call__(self, scalars, *tensors, record_stream=None):
+        if len(tensors) != self._num_buffers:
+            raise ValueError(
+                f"sort runtime buffer count {len(tensors)} != declared {self._num_buffers}"
+            )
+        if len(scalars) != self._num_scalars:
+            raise ValueError(
+                f"sort runtime scalar count {len(scalars)} != declared {self._num_scalars}"
+            )
+        target_dev = self._target_dev
+        ptrs = []
+        avail_bytes = []
+        storage_ptrs = []
+        span_bytes = []
+        views = []
+        if self._static_meta is not None:
+            packed = ()
+            outer, extent, buf_meta = self._static_meta
+            for idx, (
+                tensor,
+                (expected_dt, elem_size, exp_size, exp_stride, s_bytes, view),
+            ) in enumerate(zip(tensors, buf_meta, strict=True)):
+                if tensor.device != target_dev:
+                    raise ValueError(
+                        f"sort tensor {idx} on {tensor.device}, expected {target_dev}"
+                    )
+                if tensor.dtype != expected_dt:
+                    raise ValueError(
+                        f"sort tensor {idx} dtype {tensor.dtype}, expected {expected_dt}"
+                    )
+                if tensor.shape != exp_size or (
+                    tensor.stride() != exp_stride
+                    and not validation.layout_matches(
+                        tensor.shape, tensor.stride(), exp_size, exp_stride
+                    )
+                ):
+                    raise ValueError(
+                        f"sort tensor {idx} layout {tuple(tensor.shape)}/{tuple(tensor.stride())} "
+                        f"!= expected {exp_size}/{exp_stride}"
+                    )
+                storage = tensor.untyped_storage()
+                avail = storage.nbytes() - tensor.storage_offset() * elem_size
+                if s_bytes > avail:
+                    raise ValueError(f"sort tensor {idx} layout exceeds storage")
+                ptrs.append(tensor.data_ptr())
+                avail_bytes.append(max(0, avail))
+                storage_ptrs.append(storage.data_ptr())
+                span_bytes.append(s_bytes)
+                views.append(view)
+        else:
+            packed = validation.pack_scalars(
+                scalars, self._is_float, self._is_positive, check_domain=True
+            )
+            outer = int(rules.evaluate(self._outer_rule, packed))
+            extent = int(rules.evaluate(self._extent_rule, packed))
+            if outer < 0 or extent < 0:
+                raise ValueError(f"negative sort extent ({outer}, {extent})")
+            for idx, (tensor, buf, expected_dt, elem_size) in enumerate(
+                zip(
+                    tensors,
+                    self._buffers,
+                    self._dtypes,
+                    self._elem_sizes,
+                    strict=True,
+                )
+            ):
+                if tensor.device != target_dev:
+                    raise ValueError(
+                        f"sort tensor {idx} on {tensor.device}, expected {target_dev}"
+                    )
+                if tensor.dtype != expected_dt:
+                    raise ValueError(
+                        f"sort tensor {idx} dtype {tensor.dtype}, expected {expected_dt}"
+                    )
+                exp_size = tuple(int(rules.evaluate(r, packed)) for r in buf["size"])
+                exp_stride = tuple(
+                    int(rules.evaluate(r, packed)) for r in buf["stride"]
+                )
+                if tensor.shape != exp_size or (
+                    tensor.stride() != exp_stride
+                    and not validation.layout_matches(
+                        tensor.shape, tensor.stride(), exp_size, exp_stride
+                    )
+                ):
+                    raise ValueError(
+                        f"sort tensor {idx} layout {tuple(tensor.shape)}/{tuple(tensor.stride())} "
+                        f"!= expected {exp_size}/{exp_stride}"
+                    )
+                storage = tensor.untyped_storage()
+                avail = storage.nbytes() - tensor.storage_offset() * elem_size
+                s_elems = validation.span_elems(exp_size, exp_stride)
+                s_bytes = s_elems * elem_size
+                if s_bytes > avail:
+                    raise ValueError(f"sort tensor {idx} layout exceeds storage")
+                ptrs.append(tensor.data_ptr())
+                avail_bytes.append(max(0, avail))
+                storage_ptrs.append(storage.data_ptr())
+                span_bytes.append(s_bytes)
+                views.append((exp_size, exp_stride, elem_size))
+
+        if outer == 0 or extent == 0:
+            return
+
+        if (
+            validation.check_output_aliasing(
+                storage_ptrs,
+                ptrs,
+                span_bytes,
+                self._outputs,
+                self._outputs_set,
+                views=tuple(views),
+            )
+            is not None
+        ):
+            raise ValueError(
+                "sort output buffers must not alias inputs or other outputs"
+            )
+
+        if self._static_meta is not None:
+            prep_key = (outer, extent)
+        else:
+            prep_key = 1 if extent <= 1 else (1 << (extent - 1).bit_length())
+        entry = self._prepared_handles.get(prep_key)
+        if entry is not None:
+            hid, _ = entry
+            code = bridge._launch_prepared_sort_validated(
+                self._device_index,
+                hid,
+                tensors,
+                ptrs,
+                avail_bytes,
+                packed,
+                outer,
+                extent,
+                record_stream=record_stream,
+            )
+            if code == 0:
+                self._launch_counter.inc()
+                return
+            self._prepared_handles.invalidate(prep_key, hid)
+
+        if bridge.ffi._stream_is_capturing(bridge.ffi._stream(self._device_index)):
+            raise RuntimeError(
+                "prepare sort kernel before CUDA graph capture (cold shape inside capture)"
+            )
+
+        hid = bridge.prepare_sort(
+            self._device_index,
+            self._sem_bytes,
+            outer,
+            extent,
+            static_sizes=self._static_shape,
+            numerics=self.numerics,
+        )
+        hid, _ = self._prepared_handles.put_if_absent(prep_key, hid, 0)
+        code = bridge._launch_prepared_sort_validated(
+            self._device_index,
+            hid,
+            tensors,
+            ptrs,
+            avail_bytes,
+            packed,
+            outer,
+            extent,
+            record_stream=record_stream,
+        )
+        if code != 0:
+            self._prepared_handles.invalidate(prep_key, hid)
+            raise bridge.BridgeError(
+                "prepared sort handle evicted immediately before launch"
+            )
+        self._launch_counter.inc()

@@ -566,6 +566,18 @@ def scan_component(node):
     )
 
 
+def sort_component(node):
+    """``getitem(sort(dtypes, ...), k)``: value or index output of a bitonic sort."""
+    source = node.args[0] if node.args else None
+    return (
+        node.target is operator.getitem
+        and type(node.args[1]) is int
+        and getattr(source, "op", None) == "call_method"
+        and source.target == "sort"
+        and 0 <= node.args[1] < 2
+    )
+
+
 def _is_scan_node(node):
     from torch._inductor import ir
 
@@ -579,6 +591,14 @@ def _is_split_scan_node(node):
 
     return isinstance(node, SchedulerNode) and isinstance(
         getattr(getattr(node, "node", None), "data", None), ir.SplitScan
+    )
+
+
+def _is_sort_node(node):
+    from torch._inductor import ir
+
+    return isinstance(node, SchedulerNode) and isinstance(
+        getattr(getattr(node, "node", None), "data", None), ir.Sort
     )
 
 
@@ -815,6 +835,13 @@ PATHS = {
         storage=VALUES,
         allow_fp8=False,
     ),
+    "sort": Path(
+        extra_ops=("sort",),
+        indirect=True,
+        atomic=False,
+        storage=VALUES,
+        allow_fp8=False,
+    ),
     "pointwise": Path(),
 }
 
@@ -1012,6 +1039,11 @@ def node_reasons(node):
             yield "atomic_add or RNG inside scan unsupported"
             return
         yield from scan_reasons(node)
+    elif _is_sort_node(node):
+        if has_atomic or (call_methods(node) & RNG_OPS):
+            yield "atomic_add or RNG inside sort unsupported"
+            return
+        yield from sort_reasons(node)
     elif call_methods(node) & RNG_OPS:
         if has_atomic:
             yield "atomic_add inside RNG unsupported"
@@ -1218,6 +1250,92 @@ def scan_reasons(node):
     yield from body_reasons(node, PATHS["scan"])
 
 
+def _sort_shared_memory_reason(node, val_dt, idx_dt, extent_expr):
+    """Check persistent cubek-sort extent and shared-memory budget at admission time.
+
+    Uses ``shared_memory_per_block_optin`` when exposed by PyTorch to match
+    ``cubecl-cuda``'s ``CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN``
+    budget used by ``cubek_sort::select_blueprint``.
+    """
+    if extent_expr.is_number:
+        extent_i = int(extent_expr)
+        if extent_i > 16384:
+            return f"sort extent {extent_i} exceeds persistent maximum 16384"
+        padded = 1 if extent_i <= 1 else (1 << (extent_i - 1).bit_length())
+        if padded > 16384:
+            return f"sort padded extent {padded} exceeds persistent maximum 16384"
+        val_words = (val_dt.itemsize + 3) // 4
+        idx_words = (idx_dt.itemsize + 3) // 4
+        device = node.get_device()
+        props = torch.cuda.get_device_properties(device)
+        plane_dim = getattr(props, "warp_size", 32) or 32
+        if padded > 4 * plane_dim:
+            req_bytes = padded * (val_words * 4 + idx_words * 4) + (
+                (padded + 3) // 4 * 4
+            )
+            budget = (
+                getattr(
+                    props,
+                    "shared_memory_per_block_optin",
+                    props.shared_memory_per_block,
+                )
+                or props.shared_memory_per_block
+            )
+            if req_bytes > budget:
+                return (
+                    f"sort extent {extent_i} (padded {padded}) requires "
+                    f"{req_bytes}B shared memory > {budget}B"
+                )
+    elif V.graph.sizevars.statically_known_gt(extent_expr, 16384):
+        return "sort extent statically exceeds persistent maximum 16384"
+    return None
+
+
+def sort_reasons(node):
+    ir_node = node.node.data
+    dtypes_t = tuple(ir_node.dtypes)
+    if len(dtypes_t) != 2:
+        yield f"sort requires (value, index) arity 2, got {len(dtypes_t)}"
+        return
+    val_dt, idx_dt = dtypes_t
+    if val_dt not in VALUES:
+        yield f"unsupported sort value dtype {val_dt}"
+        return
+    if idx_dt not in INTEGERS or idx_dt == torch.bool:
+        yield f"unsupported sort index dtype {idx_dt}"
+        return
+    if isinstance(node, SchedulerNode):
+        _, reductions = node.get_ranges()
+    else:
+        reductions = tuple(getattr(ir_node, "sort_ranges", ()))
+    if len(reductions) != 1:
+        yield f"sort requires 1 reduction dimension, got {len(reductions)}"
+        return
+    extent_expr = sympy.sympify(reductions[0])
+    if (
+        smem_reason := _sort_shared_memory_reason(node, val_dt, idx_dt, extent_expr)
+    ) is not None:
+        yield smem_reason
+        return
+    for subblock_name, subblock in node._body.subblocks.items():
+        if not str(subblock_name).startswith("masked_subblock"):
+            yield f"sort subblock {subblock_name} unsupported"
+            return
+        for op in subblock.graph.nodes:
+            if op.op == "call_method" and op.target == "sort":
+                yield "ops.sort inside ops.masked is unsupported"
+                return
+    indirect_syms = set(node._body.indirect_vars)
+    if indirect_syms and any(
+        getattr(d, "index", None) is not None
+        and (sympy.sympify(d.index).free_symbols & indirect_syms)
+        for d in node.read_writes.writes
+    ):
+        yield "indirect store inside sort unsupported"
+        return
+    yield from body_reasons(node, PATHS["sort"])
+
+
 def reduction_reasons(node):
     found = False
     for reason in body_reasons(node, PATHS["reduction"]):
@@ -1346,6 +1464,7 @@ def body_reasons(n, path):
             or arg_component(op)
             or frexp_component(op)
             or scan_component(op)
+            or sort_component(op)
         ):
             pass
         elif op.op not in ("placeholder", "output", "get_attr"):
@@ -1518,6 +1637,28 @@ def body_reasons(n, path):
                         )
                 _validate_scan_combine_fn(dtypes, combine_fn)
                 types[operation] = dtypes
+            elif target == "sort":
+                dtypes_t = tuple(operation.args[1])
+                values = operation.args[2]
+                if (
+                    len(dtypes_t) != 2
+                    or not isinstance(values, (tuple, list))
+                    or len(values) != 2
+                ):
+                    raise UnsupportedCubeCL(
+                        "sort requires (value, index) pair of length 2"
+                    )
+                val_dt, idx_dt = dtypes_t
+                if val_dt not in VALUES or types.get(values[0]) not in VALUES:
+                    raise UnsupportedCubeCL(f"unsupported sort value dtype {val_dt}")
+                if (
+                    idx_dt not in INTEGERS
+                    or idx_dt == torch.bool
+                    or types.get(values[1]) not in INTEGERS
+                    or types.get(values[1]) == torch.bool
+                ):
+                    raise UnsupportedCubeCL(f"unsupported sort index dtype {idx_dt}")
+                types[operation] = dtypes_t
             elif target == "bucketize":
                 val_ty = types.get(operation.args[1])
                 boundaries = operation.args[2]
@@ -1654,6 +1795,10 @@ def body_reasons(n, path):
             source, index = operation.args
             scan_dts = types.get(source)
             types[operation] = scan_dts[index]
+        elif operation.op == "call_function" and sort_component(operation):
+            source, index = operation.args
+            sort_dts = types.get(source)
+            types[operation] = sort_dts[index]
         elif operation.op == "call_function" and arg_component(operation):
             source, index = operation.args
             types[operation] = types.get(source) if index == 0 else torch.int64
@@ -1778,7 +1923,84 @@ def _node_uses_fp8(node):
 def fusion_allowed(a, b):
     nodes = [*a.get_nodes(), *b.get_nodes()]
     scan_nodes = [n for n in nodes if _is_scan_node(n)]
-    if scan_nodes:
+    sort_nodes = [n for n in nodes if _is_sort_node(n)]
+    if sort_nodes:
+        # Sort may fuse with sibling multi-output sort nodes and same-extent
+        # pointwise prologues/epilogues (e.g., int16->int64 index cast), while
+        # refusing scans, reductions, atomics, RNG, bucketize, indirect stores,
+        # or distinct sorts.
+        sort_reason = None
+        for n in nodes:
+            if not isinstance(n, SchedulerNode):
+                sort_reason = "extern fusion with sort unsupported"
+                break
+            methods = call_methods(n)
+            if _node_has_atomic_add(n) or (methods & RNG_OPS) or "bucketize" in methods:
+                sort_reason = "atomic/RNG/bucketize fusion with sort unsupported"
+                break
+            if _is_scan_node(n) or (n.is_reduction() and not _is_sort_node(n)):
+                sort_reason = "scan/reduction fusion with sort unsupported"
+                break
+            indirect_syms = set(n._body.indirect_vars)
+            if indirect_syms and any(
+                getattr(d, "index", None) is not None
+                and (sympy.sympify(d.index).free_symbols & indirect_syms)
+                for d in n.read_writes.writes
+            ):
+                sort_reason = "indirect store fusion with sort unsupported"
+                break
+        if sort_reason is None:
+            ref = sort_nodes[0].node.data
+            for sn in sort_nodes[1:]:
+                cur = sn.node.data
+                if (
+                    type(cur) is not type(ref)
+                    or cur.dtypes != ref.dtypes
+                    or cur.inner_fns != ref.inner_fns
+                    or cur.size != ref.size
+                    or cur.ranges != ref.ranges
+                    or cur.sort_ranges != ref.sort_ranges
+                    or cur.stable != ref.stable
+                    or cur.descending != ref.descending
+                ):
+                    sort_reason = "multiple distinct sorts in one kernel unsupported"
+                    break
+        if sort_reason is None:
+            outer, extent = sort_nodes[0].group[1]
+            for n in nodes:
+                if n.group[1] not in ((outer, extent), (outer * extent, 1)):
+                    sort_reason = "unsupported sort fusion iteration domain"
+                    break
+        if sort_reason is None:
+            for n in nodes:
+                if (r := node_reason(n)) is not None:
+                    sort_reason = r
+                    break
+                if _node_uses_fp8(n):
+                    sort_reason = "FP8 unsupported inside sort kernel"
+                    break
+                for d in n.read_writes.reads | n.read_writes.writes:
+                    if hasattr(d, "name") and not V.graph.is_unspec_arg(d.name):
+                        dt = V.graph.get_dtype(_real_buffer_name(d.name, n))
+                        if dt not in VALUES:
+                            sort_reason = (
+                                f"tensor storage dtype {dt} unsupported in sort kernel"
+                            )
+                            break
+                if sort_reason is not None:
+                    break
+        if sort_reason is not None:
+            TRACE.append(
+                {
+                    "event": "capability",
+                    "boundary": "fusion",
+                    "decision": "reject",
+                    "nodes": [a.get_name(), b.get_name()],
+                    "reason": sort_reason,
+                }
+            )
+            return False
+    elif scan_nodes:
         # Scan / SplitScan may fuse with sibling multi-output scan nodes and
         # same-extent pointwise prologues/epilogues (including read-only
         # indirect loads such as masked_scatter's _unsafe_masked_index), while

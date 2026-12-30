@@ -274,10 +274,13 @@ established four architectural facts:
          order for ties, including multiple NaNs and `-0.0`/`+0.0`!).
     4. **Bitwise swap:** Swap raw `val_bits`, `idx`, and `valid` conditionally without re-encoding
        floats, preserving exact NaN payloads and `-0.0` sign bits!
-- **Upcasting:** Match Triton (`codegen/triton.py:6482`) — load `f16`/`bf16` values (preserving
-  original bits for output or upcasting to `f32` for compare and casting back identically to Triton;
-  wait: storing `f16`/`bf16` raw bits in shared memory also halves smem footprint while comparing
-  in `f32`, preserving exact input bit patterns including NaN payloads!).
+- **Upcasting:** Match Inductor/Triton's `get_computation_dtype` contract: through Inductor,
+  `ops.load` upcasts `f16`/`bf16` to `f32` and `ops.store` converts back (matching Triton
+  bit-for-bit, preserving `-0.0`/`+0.0` sign bits and stable NaN ordering while canonicalizing
+  `f16`/`bf16` NaN payloads identically to Triton); direct bridge `sort` calls with raw
+  `f16`/`bf16` value buffers keep raw bits in packed `u32` word lanes and upcast only inside
+  `RecordedSortProgram::__expand_compare_after`, preserving exact `f16`/`bf16` NaN payloads as
+  well. `f32` and `f64` preserve exact `-0.0` sign bits and NaN payloads in all modes.
 
 ### Decision 5: Bridge FFI, Prepared Handles, and Platform Independence
 - **Bridge integration:** Add `scan_ffi.rs` and `sort_ffi.rs` to `cubecl_torch/native/bridge/src/`,

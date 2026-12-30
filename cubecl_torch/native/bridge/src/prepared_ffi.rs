@@ -710,6 +710,9 @@ pub unsafe extern "C" fn bridge_launch_prepared(
             PreparedEntry::Scan(_) => {
                 Err("prepared scan handle must be launched via bridge_launch_prepared_scan".into())
             }
+            PreparedEntry::Sort(_) => {
+                Err("prepared sort handle must be launched via bridge_launch_prepared_sort".into())
+            }
         };
         match res {
             Ok(()) => BridgeStatus::Ok,

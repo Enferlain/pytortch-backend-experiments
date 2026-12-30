@@ -3,11 +3,13 @@
 use crate::composed;
 use crate::fused;
 use crate::scan;
+use crate::sort;
 use cubecl::FpCompilation;
 use cubecl::ir::ElemType;
 use cubek_reduce::compose::{ComposeBlueprint, PreparedComposeLaunch};
 use cubek_reduce::kernels::PreparedReduceLaunch;
 use cubek_scan::ScanBlueprint;
+use cubek_sort::SortBlueprint;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -55,12 +57,23 @@ pub(crate) struct PreparedScanEntry {
     pub(crate) fp: FpCompilation,
 }
 
+/// Prepared CubeK persistent bitonic sort entry.
+pub(crate) struct PreparedSortEntry {
+    pub(crate) parsed: Arc<sort::ParsedSort>,
+    pub(crate) blueprint: SortBlueprint,
+    pub(crate) outer_numel: usize,
+    pub(crate) sort_extent: usize,
+    pub(crate) static_sizes: bool,
+    pub(crate) fp: FpCompilation,
+}
+
 /// One device-scoped prepared launch entry stored in [`PreparedTable`].
 pub(crate) enum PreparedEntry {
     Reduce(PreparedReduceEntry),
     FusedReduce(Box<PreparedFusedEntry>),
     ComposedReduce(Box<PreparedComposedEntry>),
     Scan(Box<PreparedScanEntry>),
+    Sort(Box<PreparedSortEntry>),
 }
 
 /// Bounded per-device prepared handle table (`MAX_PREPARED_HANDLES`, FIFO

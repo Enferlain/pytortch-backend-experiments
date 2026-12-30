@@ -337,7 +337,11 @@ OPS = {
         "implemented",
         "cooperative single-cube scan (K in 1..=4 heterogeneous pure combine DAGs, 4-level ordered prefix composition, coalesced shared-memory transpose) and forward-progress-safe SplitScan via cubek-scan (dynamic logical tile IDs, packed <=32b and device release/acquire 64b descriptors, fused single-kernel masked_scatter, dynamic shapes, CUDA graph capture) (4x9.13)",
     ),
-    "sort": ("scan", "missing", ""),
+    "sort": (
+        "scan",
+        "implemented",
+        "persistent cooperative (value, index) bitonic merge-sort via cubek-sort parameterized by hardware plane_dim W and blocked per-thread ownership E (register-local, intra-plane ShuffleXorOp, warp-uniform half-active shared memory; exact NaN-highest, stable tie-breaking, bitwise payload/-0.0 preservation, default max_rblock<=512 and decompose_sort_ops=True up to shared-memory limit, dynamic shapes, CUDA graph capture) (4x9.13)",
+    ),
     "bucketize": (
         "scan",
         "implemented",
@@ -1014,7 +1018,11 @@ FEATURES = {
         "implemented",
         "advertised in CubeCLScheduling.get_backend_features; lowers ir.Scan and ir.SplitScan (cumsum, cumprod, logcumsumexp, associative_scan, fused masked_scatter) via cubek-scan (4x9.13)",
     ),
-    "SORT": ("scan", "missing", ""),
+    "SORT": (
+        "scan",
+        "implemented",
+        "advertised in CubeCLScheduling.get_backend_features; lowers ir.Sort (torch.sort and decompose_sort_ops=True topk/kthvalue/median/mode) via cubek-sort with shared-memory budget refusal for graceful fallback (4x9.13)",
+    ),
     "TUPLE_REDUCTION": (
         "scan",
         "implemented",

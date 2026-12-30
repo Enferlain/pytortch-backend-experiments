@@ -26,6 +26,8 @@ mod prepared_ffi;
 mod reduce_ffi;
 mod scan;
 mod scan_ffi;
+mod sort;
+mod sort_ffi;
 #[cfg(test)]
 mod tests;
 
@@ -48,4 +50,7 @@ pub use reduce_ffi::{
 pub use scan_ffi::{
     bridge_launch_prepared_scan, bridge_prepare_scan, bridge_scan_launch,
     bridge_scan_workspace_words,
+};
+pub use sort_ffi::{
+    bridge_launch_prepared_sort, bridge_prepare_sort, bridge_sort_check, bridge_sort_launch,
 };
