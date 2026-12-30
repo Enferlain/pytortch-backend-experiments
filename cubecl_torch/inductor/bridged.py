@@ -870,6 +870,13 @@ class BridgedScanKernel:
             dtypes.BY_NAME[b["dtype"]].torch_dtype for b in self._buffers
         )
         self._elem_sizes = tuple(dt.itemsize for dt in self._dtypes)
+        self._accesses = tuple(b["access"] for b in self._buffers)
+        self._partial_writes = tuple(
+            bool(b.get("partial_write", False)) for b in self._buffers
+        )
+        self._write_by_buf = validation.collect_write_indices(
+            self.semantic.get("ops") or (), default_scope="reduction"
+        )
         self._outputs = tuple(
             i
             for i, b in enumerate(self._buffers)
@@ -894,13 +901,59 @@ class BridgedScanKernel:
             outer0 = int(rules.evaluate(self._outer_rule, ()))
             extent0 = int(rules.evaluate(self._extent_rule, ()))
             buf_meta = []
-            for buf, dt, es in zip(
-                self._buffers, self._dtypes, self._elem_sizes, strict=True
+            for i, (buf, dt, es, access, partial_w) in enumerate(
+                zip(
+                    self._buffers,
+                    self._dtypes,
+                    self._elem_sizes,
+                    self._accesses,
+                    self._partial_writes,
+                    strict=True,
+                )
             ):
                 sz = tuple(int(rules.evaluate(r, ())) for r in buf["size"])
                 st = tuple(int(rules.evaluate(r, ())) for r in buf["stride"])
-                s_bytes = validation.span_elems(sz, st) * es
-                buf_meta.append((dt, es, sz, st, s_bytes, (sz, st, es)))
+                off = int(rules.evaluate(buf["offset"], ())) if "offset" in buf else 0
+                layout_err = None
+                if off < 0 or any(s < 0 for s in sz) or any(s < 0 for s in st):
+                    layout_err = "scan layout has negative offset, size, or stride"
+                elif access in (
+                    "write",
+                    "read_write",
+                ) and not validation.layout_is_injective(sz, st):
+                    layout_err = "scan writable layout is non-injective (broadcast or overlapping)"
+                elif (
+                    access == "read_write" or partial_w
+                ) and not validation.write_indices_injective_and_confined(
+                    self._write_by_buf.get(i, ()), sz, st, off, (), outer0, extent0
+                ):
+                    layout_err = (
+                        "scan read_write or partial_write store indices are not "
+                        "provably injective and confined"
+                    )
+                s_bytes = (
+                    0
+                    if layout_err is not None
+                    else validation.span_elems(sz, st, off) * es
+                )
+                view = (
+                    (sz, st, es, off)
+                    if (
+                        layout_err is None
+                        and access in ("write", "read_write")
+                        and validation.store_indices_confined_to_view(
+                            self._write_by_buf.get(i, ()),
+                            sz,
+                            st,
+                            off,
+                            (),
+                            outer0,
+                            extent0,
+                        )
+                    )
+                    else None
+                )
+                buf_meta.append((dt, es, sz, st, s_bytes, view, layout_err))
             self._static_meta = (outer0, extent0, tuple(buf_meta))
 
     @property
@@ -925,10 +978,22 @@ class BridgedScanKernel:
         if self._static_meta is not None:
             packed = ()
             outer, extent, buf_meta = self._static_meta
+            if outer < 0 or extent < 0:
+                raise ValueError(f"negative scan extent ({outer}, {extent})")
             for idx, (
                 tensor,
-                (expected_dt, elem_size, exp_size, exp_stride, s_bytes, view),
+                (
+                    expected_dt,
+                    elem_size,
+                    exp_size,
+                    exp_stride,
+                    s_bytes,
+                    view,
+                    layout_err,
+                ),
             ) in enumerate(zip(tensors, buf_meta, strict=True)):
+                if layout_err is not None:
+                    raise ValueError(f"scan tensor {idx}: {layout_err}")
                 if tensor.device != target_dev:
                     raise ValueError(
                         f"scan tensor {idx} on {tensor.device}, expected {target_dev}"
@@ -964,12 +1029,21 @@ class BridgedScanKernel:
             extent = int(rules.evaluate(self._extent_rule, packed))
             if outer < 0 or extent < 0:
                 raise ValueError(f"negative scan extent ({outer}, {extent})")
-            for idx, (tensor, buf, expected_dt, elem_size) in enumerate(
+            for idx, (
+                tensor,
+                buf,
+                expected_dt,
+                elem_size,
+                access,
+                partial_w,
+            ) in enumerate(
                 zip(
                     tensors,
                     self._buffers,
                     self._dtypes,
                     self._elem_sizes,
+                    self._accesses,
+                    self._partial_writes,
                     strict=True,
                 )
             ):
@@ -985,6 +1059,17 @@ class BridgedScanKernel:
                 exp_stride = tuple(
                     int(rules.evaluate(r, packed)) for r in buf["stride"]
                 )
+                exp_offset = (
+                    int(rules.evaluate(buf["offset"], packed)) if "offset" in buf else 0
+                )
+                if (
+                    exp_offset < 0
+                    or any(s < 0 for s in exp_size)
+                    or any(s < 0 for s in exp_stride)
+                ):
+                    raise ValueError(
+                        f"scan tensor {idx} layout has negative offset, size, or stride"
+                    )
                 if tensor.shape != exp_size or (
                     tensor.stride() != exp_stride
                     and not validation.layout_matches(
@@ -995,9 +1080,32 @@ class BridgedScanKernel:
                         f"scan tensor {idx} layout {tuple(tensor.shape)}/{tuple(tensor.stride())} "
                         f"!= expected {exp_size}/{exp_stride}"
                     )
+                if access in (
+                    "write",
+                    "read_write",
+                ) and not validation.layout_is_injective(exp_size, exp_stride):
+                    raise ValueError(
+                        f"scan tensor {idx} writable layout is non-injective "
+                        "(broadcast or overlapping)"
+                    )
+                if (
+                    access == "read_write" or partial_w
+                ) and not validation.write_indices_injective_and_confined(
+                    self._write_by_buf.get(idx, ()),
+                    exp_size,
+                    exp_stride,
+                    exp_offset,
+                    packed,
+                    outer,
+                    extent,
+                ):
+                    raise ValueError(
+                        f"scan tensor {idx} read_write or partial_write store indices "
+                        "are not provably injective and confined"
+                    )
                 storage = tensor.untyped_storage()
                 avail = storage.nbytes() - tensor.storage_offset() * elem_size
-                s_elems = validation.span_elems(exp_size, exp_stride)
+                s_elems = validation.span_elems(exp_size, exp_stride, exp_offset)
                 s_bytes = s_elems * elem_size
                 if s_bytes > avail:
                     raise ValueError(f"scan tensor {idx} layout exceeds storage")
@@ -1005,7 +1113,21 @@ class BridgedScanKernel:
                 avail_bytes.append(max(0, avail))
                 storage_ptrs.append(storage.data_ptr())
                 span_bytes.append(s_bytes)
-                views.append((exp_size, exp_stride, elem_size))
+                if access in (
+                    "write",
+                    "read_write",
+                ) and validation.store_indices_confined_to_view(
+                    self._write_by_buf.get(idx, ()),
+                    exp_size,
+                    exp_stride,
+                    exp_offset,
+                    packed,
+                    outer,
+                    extent,
+                ):
+                    views.append((exp_size, exp_stride, elem_size, exp_offset))
+                else:
+                    views.append(None)
 
         if outer == 0 or extent == 0:
             return
@@ -1109,6 +1231,13 @@ class BridgedSortKernel:
             dtypes.BY_NAME[b["dtype"]].torch_dtype for b in self._buffers
         )
         self._elem_sizes = tuple(dt.itemsize for dt in self._dtypes)
+        self._accesses = tuple(b["access"] for b in self._buffers)
+        self._partial_writes = tuple(
+            bool(b.get("partial_write", False)) for b in self._buffers
+        )
+        self._write_by_buf = validation.collect_write_indices(
+            self.semantic.get("ops") or (), default_scope="reduction"
+        )
         self._outputs = tuple(
             i
             for i, b in enumerate(self._buffers)
@@ -1133,13 +1262,59 @@ class BridgedSortKernel:
             outer0 = int(rules.evaluate(self._outer_rule, ()))
             extent0 = int(rules.evaluate(self._extent_rule, ()))
             buf_meta = []
-            for buf, dt, es in zip(
-                self._buffers, self._dtypes, self._elem_sizes, strict=True
+            for i, (buf, dt, es, access, partial_w) in enumerate(
+                zip(
+                    self._buffers,
+                    self._dtypes,
+                    self._elem_sizes,
+                    self._accesses,
+                    self._partial_writes,
+                    strict=True,
+                )
             ):
                 sz = tuple(int(rules.evaluate(r, ())) for r in buf["size"])
                 st = tuple(int(rules.evaluate(r, ())) for r in buf["stride"])
-                s_bytes = validation.span_elems(sz, st) * es
-                buf_meta.append((dt, es, sz, st, s_bytes, (sz, st, es)))
+                off = int(rules.evaluate(buf["offset"], ())) if "offset" in buf else 0
+                layout_err = None
+                if off < 0 or any(s < 0 for s in sz) or any(s < 0 for s in st):
+                    layout_err = "sort layout has negative offset, size, or stride"
+                elif access in (
+                    "write",
+                    "read_write",
+                ) and not validation.layout_is_injective(sz, st):
+                    layout_err = "sort writable layout is non-injective (broadcast or overlapping)"
+                elif (
+                    access == "read_write" or partial_w
+                ) and not validation.write_indices_injective_and_confined(
+                    self._write_by_buf.get(i, ()), sz, st, off, (), outer0, extent0
+                ):
+                    layout_err = (
+                        "sort read_write or partial_write store indices are not "
+                        "provably injective and confined"
+                    )
+                s_bytes = (
+                    0
+                    if layout_err is not None
+                    else validation.span_elems(sz, st, off) * es
+                )
+                view = (
+                    (sz, st, es, off)
+                    if (
+                        layout_err is None
+                        and access in ("write", "read_write")
+                        and validation.store_indices_confined_to_view(
+                            self._write_by_buf.get(i, ()),
+                            sz,
+                            st,
+                            off,
+                            (),
+                            outer0,
+                            extent0,
+                        )
+                    )
+                    else None
+                )
+                buf_meta.append((dt, es, sz, st, s_bytes, view, layout_err))
             self._static_meta = (outer0, extent0, tuple(buf_meta))
 
     @property
@@ -1164,10 +1339,22 @@ class BridgedSortKernel:
         if self._static_meta is not None:
             packed = ()
             outer, extent, buf_meta = self._static_meta
+            if outer < 0 or extent < 0:
+                raise ValueError(f"negative sort extent ({outer}, {extent})")
             for idx, (
                 tensor,
-                (expected_dt, elem_size, exp_size, exp_stride, s_bytes, view),
+                (
+                    expected_dt,
+                    elem_size,
+                    exp_size,
+                    exp_stride,
+                    s_bytes,
+                    view,
+                    layout_err,
+                ),
             ) in enumerate(zip(tensors, buf_meta, strict=True)):
+                if layout_err is not None:
+                    raise ValueError(f"sort tensor {idx}: {layout_err}")
                 if tensor.device != target_dev:
                     raise ValueError(
                         f"sort tensor {idx} on {tensor.device}, expected {target_dev}"
@@ -1203,12 +1390,21 @@ class BridgedSortKernel:
             extent = int(rules.evaluate(self._extent_rule, packed))
             if outer < 0 or extent < 0:
                 raise ValueError(f"negative sort extent ({outer}, {extent})")
-            for idx, (tensor, buf, expected_dt, elem_size) in enumerate(
+            for idx, (
+                tensor,
+                buf,
+                expected_dt,
+                elem_size,
+                access,
+                partial_w,
+            ) in enumerate(
                 zip(
                     tensors,
                     self._buffers,
                     self._dtypes,
                     self._elem_sizes,
+                    self._accesses,
+                    self._partial_writes,
                     strict=True,
                 )
             ):
@@ -1224,6 +1420,17 @@ class BridgedSortKernel:
                 exp_stride = tuple(
                     int(rules.evaluate(r, packed)) for r in buf["stride"]
                 )
+                exp_offset = (
+                    int(rules.evaluate(buf["offset"], packed)) if "offset" in buf else 0
+                )
+                if (
+                    exp_offset < 0
+                    or any(s < 0 for s in exp_size)
+                    or any(s < 0 for s in exp_stride)
+                ):
+                    raise ValueError(
+                        f"sort tensor {idx} layout has negative offset, size, or stride"
+                    )
                 if tensor.shape != exp_size or (
                     tensor.stride() != exp_stride
                     and not validation.layout_matches(
@@ -1234,9 +1441,32 @@ class BridgedSortKernel:
                         f"sort tensor {idx} layout {tuple(tensor.shape)}/{tuple(tensor.stride())} "
                         f"!= expected {exp_size}/{exp_stride}"
                     )
+                if access in (
+                    "write",
+                    "read_write",
+                ) and not validation.layout_is_injective(exp_size, exp_stride):
+                    raise ValueError(
+                        f"sort tensor {idx} writable layout is non-injective "
+                        "(broadcast or overlapping)"
+                    )
+                if (
+                    access == "read_write" or partial_w
+                ) and not validation.write_indices_injective_and_confined(
+                    self._write_by_buf.get(idx, ()),
+                    exp_size,
+                    exp_stride,
+                    exp_offset,
+                    packed,
+                    outer,
+                    extent,
+                ):
+                    raise ValueError(
+                        f"sort tensor {idx} read_write or partial_write store indices "
+                        "are not provably injective and confined"
+                    )
                 storage = tensor.untyped_storage()
                 avail = storage.nbytes() - tensor.storage_offset() * elem_size
-                s_elems = validation.span_elems(exp_size, exp_stride)
+                s_elems = validation.span_elems(exp_size, exp_stride, exp_offset)
                 s_bytes = s_elems * elem_size
                 if s_bytes > avail:
                     raise ValueError(f"sort tensor {idx} layout exceeds storage")
@@ -1244,7 +1474,21 @@ class BridgedSortKernel:
                 avail_bytes.append(max(0, avail))
                 storage_ptrs.append(storage.data_ptr())
                 span_bytes.append(s_bytes)
-                views.append((exp_size, exp_stride, elem_size))
+                if access in (
+                    "write",
+                    "read_write",
+                ) and validation.store_indices_confined_to_view(
+                    self._write_by_buf.get(idx, ()),
+                    exp_size,
+                    exp_stride,
+                    exp_offset,
+                    packed,
+                    outer,
+                    extent,
+                ):
+                    views.append((exp_size, exp_stride, elem_size, exp_offset))
+                else:
+                    views.append(None)
 
         if outer == 0 or extent == 0:
             return

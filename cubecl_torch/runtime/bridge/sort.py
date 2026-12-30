@@ -3,17 +3,16 @@
 import ctypes as C
 import json
 
+from cubecl_torch.runtime import validation
 from cubecl_torch.runtime.bridge.candidates import _device_index
 from cubecl_torch.runtime.bridge.ffi import (
     _NULL_I64_PTR,
     STALE_HANDLE_ERROR,
     BridgeError,
     _check,
-    _device,
     _i64_array,
     _launch,
     _observe,
-    _pack_scalars,
     _stream,
     _u64_array,
     library,
@@ -26,17 +25,6 @@ def _desc_bytes(descriptor):
     if isinstance(descriptor, str):
         return descriptor.encode()
     return json.dumps(descriptor, sort_keys=True).encode()
-
-
-def _tensor_ptrs_and_bytes(tensors):
-    ptrs = []
-    nbytes = []
-    for t in tensors:
-        ptrs.append(t.data_ptr())
-        storage = t.untyped_storage()
-        avail = storage.nbytes() - t.storage_offset() * t.element_size()
-        nbytes.append(max(0, avail))
-    return ptrs, nbytes
 
 
 def _numerics_flags(numerics):
@@ -187,16 +175,26 @@ def sort_launch(
     numerics=None,
     record_stream=None,
 ):
-    """Direct bridge launch for a sort descriptor (used by tests and cold paths)."""
+    """Direct bridge launch for a sort descriptor (enforces full runtime validation)."""
     if not tensors:
         raise BridgeError("sort requires at least one tensor")
-    dev = _device(*tensors)
-    desc_b = _desc_bytes(descriptor)
-    ptrs, nbytes = _tensor_ptrs_and_bytes(tensors)
-    packed = (
-        _pack_scalars(descriptor, scalars)
-        if isinstance(descriptor, dict)
-        else tuple(int(s) for s in scalars)
+    if isinstance(descriptor, dict):
+        desc_dict = descriptor
+        desc_b = _desc_bytes(descriptor)
+    else:
+        desc_b = _desc_bytes(descriptor)
+        try:
+            desc_dict = json.loads(desc_b.decode())
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise BridgeError(f"invalid sort descriptor JSON: {exc}") from exc
+    dev, ptrs, nbytes, packed = validation.validate_bridged_direct_launch(
+        "sort",
+        desc_dict,
+        tensors,
+        scalars,
+        int(outer_numel),
+        int(sort_extent),
+        error_cls=BridgeError,
     )
     _sort_launch_validated(
         dev,

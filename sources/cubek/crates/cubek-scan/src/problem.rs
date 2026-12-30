@@ -27,6 +27,10 @@ pub enum ScanError {
     SharedMemoryExceeded { required: usize, budget: usize },
     #[error("launch grid exceeds device max_cube_count: {0}")]
     GridExceeded(String),
+    #[error("incompatible scan blueprint: {0}")]
+    InvalidBlueprint(String),
+    #[error("scan workspace too small: provided {provided} u64 words, required {required}")]
+    WorkspaceTooSmall { provided: usize, required: usize },
 }
 
 /// Execution strategy selected for a [`ScanProblem`].

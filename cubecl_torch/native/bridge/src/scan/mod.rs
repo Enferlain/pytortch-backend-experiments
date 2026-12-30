@@ -10,3 +10,4 @@ pub use program::{
     RecordedScanArgLaunch, RecordedScanProgram, RecordedScanTuple, RecordedScanTupleExpand,
 };
 pub use spec::ParsedScan;
+pub(crate) use spec::validate_buffer_ownership;

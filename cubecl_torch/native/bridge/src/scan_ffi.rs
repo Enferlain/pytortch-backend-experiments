@@ -40,6 +40,19 @@ fn parsed_scan(desc_str: &str) -> Result<Arc<ParsedScan>, String> {
     Ok(parsed)
 }
 
+fn select_scan_blueprint(
+    hw: &Hardware,
+    parsed: &ParsedScan,
+    problem: &cubek_scan::ScanProblem,
+) -> Result<ScanBlueprint, String> {
+    let mut bp = select_blueprint(hw, problem).map_err(|e| format!("scan blueprint: {e}"))?;
+    if parsed.force_multipass && bp.mode == ScanMode::SplitDecoupledLookback {
+        bp.mode = ScanMode::MultiPass;
+        bp.status_format = None;
+    }
+    Ok(bp)
+}
+
 fn validate_and_build_memory(
     parsed: &ParsedScan,
     pointers: *const u64,
@@ -158,7 +171,7 @@ pub unsafe extern "C" fn bridge_scan_workspace_words(
         let bridged = device(device_index)?;
         let hw = Hardware::from_client(&bridged.client);
         let problem = parsed.problem(outer_numel as usize, scan_extent as usize);
-        let bp = select_blueprint(&hw, &problem).map_err(|e| format!("scan blueprint: {e}"))?;
+        let bp = select_scan_blueprint(&hw, &parsed, &problem)?;
         let words = bp
             .workspace_u64_words(&problem)
             .map_err(|e| format!("scan: {e}"))? as u64;
@@ -218,7 +231,7 @@ pub unsafe extern "C" fn bridge_scan_launch(
         let bridged = device(device_index)?;
         let hw = Hardware::from_client(&bridged.client);
         let problem = parsed.problem(outer, extent);
-        let bp = select_blueprint(&hw, &problem).map_err(|e| format!("scan blueprint: {e}"))?;
+        let bp = select_scan_blueprint(&hw, &parsed, &problem)?;
         let ws_words = bp
             .workspace_u64_words(&problem)
             .map_err(|e| format!("scan: {e}"))?;
@@ -277,7 +290,7 @@ pub unsafe extern "C" fn bridge_prepare_scan(
         let outer = outer_numel as usize;
         let extent = scan_extent as usize;
         let problem = parsed.problem(outer, extent);
-        let bp = select_blueprint(&hw, &problem).map_err(|e| format!("scan blueprint: {e}"))?;
+        let bp = select_scan_blueprint(&hw, &parsed, &problem)?;
         let ws_words = bp
             .workspace_u64_words(&problem)
             .map_err(|e| format!("scan: {e}"))? as u64;
@@ -369,8 +382,8 @@ pub unsafe extern "C" fn bridge_launch_prepared_scan(
                 scan_entry.blueprint.clone()
             } else {
                 let hw = Hardware::from_client(&bridged.client);
-                let dynamic_bp = select_blueprint(&hw, &problem)
-                    .map_err(|e| BridgeStatus::Error(format!("scan blueprint: {e}")))?;
+                let dynamic_bp =
+                    select_scan_blueprint(&hw, parsed, &problem).map_err(BridgeStatus::Error)?;
                 if dynamic_bp.mode != scan_entry.blueprint.mode
                     || dynamic_bp.cube_dim_x != scan_entry.blueprint.cube_dim_x
                     || dynamic_bp.items_per_thread != scan_entry.blueprint.items_per_thread

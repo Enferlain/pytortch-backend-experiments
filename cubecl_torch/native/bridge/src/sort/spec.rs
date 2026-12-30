@@ -132,6 +132,11 @@ impl ParsedSort {
             check_no_nested_sort(op)?;
         }
 
+        // Enforce write-safety & buffer-ownership contracts (no prologue stores,
+        // no stores to read-only inputs, no loads from write-only outputs, exact
+        // read_write / partial_write index compatibility).
+        crate::scan::validate_buffer_ownership(buffers, prologue_ops, epilogue_ops)?;
+
         let dtypes = sort_op["dtypes"]
             .as_array()
             .ok_or("sort op missing dtypes")?;

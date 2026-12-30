@@ -336,7 +336,7 @@ def tensor_span_bytes(tensor):
     return (last + 1) * tensor.element_size()
 
 
-def collect_write_indices(ops):
+def collect_write_indices(ops, *, default_scope="linear"):
     """Collects ``{"index": ..., "scope": ...}`` records for every ``store`` and
     ``atomic_add`` op (including inside ``masked`` blocks), keyed by buffer index."""
     by_buf = {}
@@ -355,7 +355,7 @@ def collect_write_indices(ops):
             ):
                 entry = {
                     "index": op["index"],
-                    "scope": op.get("iteration_scope", "linear"),
+                    "scope": op.get("iteration_scope", default_scope),
                 }
                 by_buf.setdefault(buf, []).append(entry)
             body = op.get("body")
@@ -1341,3 +1341,193 @@ def validate_composed_domain(semantic, layout, packed_scalars):
     if layout_red != expected_red:
         return f"layout reduction extent {layout_red} disagrees with descriptor reduction_extent {expected_red}"
     return None
+
+
+def validate_bridged_direct_launch(
+    kind,
+    descriptor,
+    tensors,
+    scalars,
+    outer,
+    extent,
+    *,
+    error_cls=ValueError,
+):
+    """Unified write-safety, layout, span, and 4-tuple aliasing validator for
+    direct public bridge launches (``bridge.scan_launch``, ``bridge.sort_launch``).
+
+    Returns ``(device_index, ptrs, avail_bytes, packed_scalars)``.
+    """
+    import torch
+
+    from cubecl_torch.runtime import dtypes as dtypes_mod
+
+    if outer < 0 or extent < 0:
+        raise error_cls(f"negative {kind} extent ({outer}, {extent})")
+    buffers = descriptor.get("buffers") or ()
+    if not buffers:
+        raise error_cls(f"{kind} requires at least one buffer")
+    if len(tensors) != len(buffers):
+        raise error_cls(
+            f"{kind} runtime buffer count {len(tensors)} != declared {len(buffers)}"
+        )
+    decl_scalars = descriptor.get("scalars") or ()
+    if len(scalars) != len(decl_scalars):
+        raise error_cls(
+            f"{kind} runtime scalar count {len(scalars)} != declared {len(decl_scalars)}"
+        )
+    if decl_scalars:
+        is_float = tuple(s.get("dtype") == "float64" for s in decl_scalars)
+        is_positive = tuple(bool(s.get("positive", False)) for s in decl_scalars)
+        try:
+            packed = pack_scalars(scalars, is_float, is_positive, check_domain=True)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise error_cls(f"{kind} runtime scalar invalid: {exc}") from exc
+    else:
+        packed = ()
+
+    target_dev = tensors[0].device
+    if target_dev.type != "cuda":
+        raise error_cls(f"{kind} requires CUDA tensors, got {target_dev}")
+    write_by_buf = collect_write_indices(
+        descriptor.get("ops") or (), default_scope="reduction"
+    )
+    outputs = tuple(
+        i for i, b in enumerate(buffers) if b.get("access") in ("write", "read_write")
+    )
+    outputs_set = frozenset(outputs)
+
+    ptrs = []
+    avail_bytes = []
+    storage_ptrs = []
+    span_bytes = []
+    views = []
+
+    for idx, (tensor, buf) in enumerate(zip(tensors, buffers, strict=True)):
+        if tensor.device != target_dev:
+            raise error_cls(
+                f"{kind} tensor {idx} on {tensor.device}, expected {target_dev}"
+            )
+        dt_name = buf.get("dtype")
+        if dt_name not in dtypes_mod.BY_NAME:
+            raise error_cls(f"{kind} buffer {idx} unknown dtype {dt_name!r}")
+        expected_dt = dtypes_mod.BY_NAME[dt_name].torch_dtype
+        if tensor.dtype != expected_dt:
+            raise error_cls(
+                f"{kind} tensor {idx} dtype {tensor.dtype}, expected {expected_dt}"
+            )
+        elem_size = expected_dt.itemsize
+        if any(s < 0 for s in tensor.stride()):
+            raise error_cls(
+                f"{kind} tensor {idx} has negative stride {tuple(tensor.stride())}"
+            )
+        access = buf.get("access", "")
+        partial_write = bool(buf.get("partial_write", False))
+        if "size" in buf and "stride" in buf:
+            try:
+                exp_size = tuple(int(evaluate(r, packed)) for r in buf["size"])
+                exp_stride = tuple(int(evaluate(r, packed)) for r in buf["stride"])
+                exp_offset = (
+                    int(evaluate(buf["offset"], packed)) if "offset" in buf else 0
+                )
+            except (
+                RuleDomainError,
+                ValueError,
+                KeyError,
+                IndexError,
+                TypeError,
+                ZeroDivisionError,
+            ) as exc:
+                raise error_cls(
+                    f"{kind} buffer {idx} layout evaluation failed: {exc}"
+                ) from exc
+            if (
+                exp_offset < 0
+                or any(s < 0 for s in exp_size)
+                or any(s < 0 for s in exp_stride)
+            ):
+                raise error_cls(
+                    f"{kind} buffer {idx} layout has negative offset, size, or stride"
+                )
+            if tensor.shape != exp_size or (
+                tensor.stride() != exp_stride
+                and not layout_matches(
+                    tensor.shape, tensor.stride(), exp_size, exp_stride
+                )
+            ):
+                raise error_cls(
+                    f"{kind} tensor {idx} layout {tuple(tensor.shape)}/{tuple(tensor.stride())} "
+                    f"!= expected {exp_size}/{exp_stride}"
+                )
+        else:
+            exp_size = tuple(tensor.shape)
+            exp_stride = tuple(tensor.stride())
+            exp_offset = 0
+
+        if access in ("write", "read_write") and not layout_is_injective(
+            exp_size, exp_stride
+        ):
+            raise error_cls(
+                f"{kind} tensor {idx} writable layout is non-injective "
+                f"(broadcast or overlapping)"
+            )
+        if (
+            access == "read_write" or partial_write
+        ) and not write_indices_injective_and_confined(
+            write_by_buf.get(idx, ()),
+            exp_size,
+            exp_stride,
+            exp_offset,
+            packed,
+            outer,
+            extent,
+        ):
+            raise error_cls(
+                f"{kind} tensor {idx} read_write or partial_write store indices "
+                f"are not provably injective and confined"
+            )
+        storage = tensor.untyped_storage()
+        avail = storage.nbytes() - tensor.storage_offset() * elem_size
+        s_elems = span_elems(exp_size, exp_stride, exp_offset)
+        s_bytes = s_elems * elem_size
+        t_bytes = span_elems(tuple(tensor.shape), tuple(tensor.stride()), 0) * elem_size
+        req_bytes = max(s_bytes, t_bytes)
+        if req_bytes > avail:
+            raise error_cls(f"{kind} tensor {idx} layout exceeds storage")
+        ptrs.append(tensor.data_ptr())
+        avail_bytes.append(max(0, avail))
+        storage_ptrs.append(storage.data_ptr())
+        span_bytes.append(req_bytes)
+        if access in ("write", "read_write") and store_indices_confined_to_view(
+            write_by_buf.get(idx, ()),
+            exp_size,
+            exp_stride,
+            exp_offset,
+            packed,
+            outer,
+            extent,
+        ):
+            views.append((exp_size, exp_stride, elem_size, exp_offset))
+        else:
+            views.append(None)
+
+    if outer > 0 and extent > 0:
+        alias = check_output_aliasing(
+            storage_ptrs,
+            ptrs,
+            span_bytes,
+            outputs,
+            outputs_set,
+            views=tuple(views),
+        )
+        if alias is not None:
+            raise error_cls(
+                f"{kind} output buffers must not alias inputs or other outputs"
+            )
+
+    dev_idx = (
+        target_dev.index
+        if target_dev.index is not None
+        else torch.cuda.current_device()
+    )
+    return dev_idx, ptrs, avail_bytes, packed

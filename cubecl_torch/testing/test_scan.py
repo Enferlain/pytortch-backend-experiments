@@ -421,6 +421,411 @@ print(json.dumps({"ok": True, "peak_delta_mib": round(peak_delta_mib, 3), "gl": 
     assert res["gl"] > 0
 
 
+def test_scan_write_safety_interleaved_views_and_multipass_gpu(tmp_path):
+    """External Review 2 regressions (F01, F02, F04):
+    - F01: BridgedScanKernel / BridgedSortKernel write-safety (writable injectivity,
+      partial_write confinement, read_write index compatibility), ParsedScan ownership
+      refusals (prologue stores, store-to-read, load-from-write, read_write mismatch),
+      and public bridge.scan_launch / bridge.sort_launch runtime validation.
+    - F02: 4-element offset-aware strided alias views allowing disjoint interleaved
+      outputs with overlapping bounding boxes in static & dynamic BridgedScanKernel
+      and bridge.scan_launch, plus non-zero offset span enforcement.
+    - F04: Real CUDA hardware qualification of ScanMode::MultiPass (3-pass fallback)
+      across ragged tails, multiple rows, long partial-prefix scans (num_tiles > 512),
+      64-bit / non-commutative combine, fused masked_scatter epilogue, and CUDA graph replay."""
+    code = """
+import sys
+import torch
+from cubecl_torch.inductor.bridged import BridgedScanKernel, BridgedSortKernel
+from cubecl_torch.runtime import bridge
+
+assert sys._is_gil_enabled() is False
+assert "triton" not in sys.modules
+
+dev = torch.device("cuda")
+
+def _make_scan_desc(
+    buffers,
+    ops,
+    *,
+    outer={"op": "constant", "value": 4},
+    extent={"op": "constant", "value": 16},
+    scalars=(),
+    split_requested=False,
+    force_multipass=False,
+):
+    return {
+        "kind": "scan",
+        "split_requested": split_requested,
+        "force_multipass": force_multipass,
+        "outer": outer,
+        "reduction_extent": extent,
+        "scalars": list(scalars),
+        "buffers": list(buffers),
+        "ops": list(ops),
+    }
+
+# 1. F02: Disjoint interleaved outputs with overlapping bounding boxes (4-tuple views)
+# Two outputs sharing one backing storage (4, 16, 2): out_a = base[:, :, 0], out_b = base[:, :, 1].
+# Both have stride (32, 2), ptr_b = ptr_a + 4, so their 1D bounding boxes overlap!
+interleaved_ops = [
+    {"id": "x", "op": "load", "args": [], "buffer": 0, "dtype": "int32", "semantic_dtype": "int32",
+     "index": {"op": "add", "args": [{"op": "mul", "args": [{"op": "linear"}, {"op": "constant", "value": 16}]}, {"op": "reduction"}]}},
+    {
+        "id": "s", "op": "scan", "args": ["x"], "dtypes": ["int32"], "output_ids": ["y"],
+        "combine_lhs_ids": ["l"], "combine_rhs_ids": ["r"],
+        "combine_ops": [{"id": "c", "op": "add", "args": ["l", "r"], "dtype": "int32", "semantic_dtype": "int32"}],
+        "combine_out_ids": ["c"],
+    },
+    {"op": "store", "args": ["y"], "buffer": 1, "dtype": "int32", "semantic_dtype": "int32", "iteration_scope": "reduction",
+     "index": {"op": "add", "args": [{"op": "mul", "args": [{"op": "linear"}, {"op": "constant", "value": 32}]}, {"op": "mul", "args": [{"op": "reduction"}, {"op": "constant", "value": 2}]}]}},
+    {"op": "store", "args": ["x"], "buffer": 2, "dtype": "int32", "semantic_dtype": "int32", "iteration_scope": "reduction",
+     "index": {"op": "add", "args": [{"op": "mul", "args": [{"op": "linear"}, {"op": "constant", "value": 32}]}, {"op": "mul", "args": [{"op": "reduction"}, {"op": "constant", "value": 2}]}]}},
+]
+interleaved_static = _make_scan_desc(
+    [
+        {"access": "read", "dtype": "int32", "size": [{"op": "constant", "value": 4}, {"op": "constant", "value": 16}], "stride": [{"op": "constant", "value": 16}, {"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
+        {"access": "write", "dtype": "int32", "size": [{"op": "constant", "value": 4}, {"op": "constant", "value": 16}], "stride": [{"op": "constant", "value": 32}, {"op": "constant", "value": 2}], "offset": {"op": "constant", "value": 0}},
+        {"access": "write", "dtype": "int32", "size": [{"op": "constant", "value": 4}, {"op": "constant", "value": 16}], "stride": [{"op": "constant", "value": 32}, {"op": "constant", "value": 2}], "offset": {"op": "constant", "value": 0}},
+    ],
+    interleaved_ops,
+)
+x_il = torch.randint(-5, 6, (4, 16), device=dev, dtype=torch.int32)
+base_il = torch.empty((4, 16, 2), device=dev, dtype=torch.int32)
+out_a = base_il[:, :, 0]
+out_b = base_il[:, :, 1]
+# Static BridgedScanKernel:
+k_il_static = BridgedScanKernel(interleaved_static, dev)
+k_il_static((), x_il, out_a, out_b)
+torch.cuda.synchronize()
+assert torch.equal(out_a, x_il.cumsum(-1, dtype=torch.int32))
+assert torch.equal(out_b, x_il)
+# Truly overlapping output (out_a passed twice) MUST be refused:
+try:
+    k_il_static((), x_il, out_a, out_a)
+    raise AssertionError("overlapping identical outputs must be refused")
+except ValueError:
+    pass
+
+# Dynamic BridgedScanKernel with interleaved disjoint outputs:
+interleaved_dyn = _make_scan_desc(
+    [
+        {"access": "read", "dtype": "int32", "size": [{"op": "scalar", "slot": 0}, {"op": "constant", "value": 16}], "stride": [{"op": "constant", "value": 16}, {"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
+        {"access": "write", "dtype": "int32", "size": [{"op": "scalar", "slot": 0}, {"op": "constant", "value": 16}], "stride": [{"op": "constant", "value": 32}, {"op": "constant", "value": 2}], "offset": {"op": "constant", "value": 0}},
+        {"access": "write", "dtype": "int32", "size": [{"op": "scalar", "slot": 0}, {"op": "constant", "value": 16}], "stride": [{"op": "constant", "value": 32}, {"op": "constant", "value": 2}], "offset": {"op": "constant", "value": 0}},
+    ],
+    interleaved_ops,
+    outer={"op": "scalar", "slot": 0},
+    scalars=[{"id": 0, "dtype": "int64", "positive": True}],
+)
+base_il.zero_()
+k_il_dyn = BridgedScanKernel(interleaved_dyn, dev)
+k_il_dyn((4,), x_il, out_a, out_b)
+torch.cuda.synchronize()
+assert torch.equal(out_a, x_il.cumsum(-1, dtype=torch.int32))
+assert torch.equal(out_b, x_il)
+
+# Direct bridge.scan_launch with interleaved disjoint outputs:
+base_il.zero_()
+bridge.scan_launch(interleaved_static, [x_il, out_a, out_b], [], 4, 16)
+torch.cuda.synchronize()
+assert torch.equal(out_a, x_il.cumsum(-1, dtype=torch.int32))
+assert torch.equal(out_b, x_il)
+
+# F02: Non-zero descriptor offset exceeding storage MUST be refused (offset-aware span!)
+off_desc = _make_scan_desc(
+    [
+        {"access": "read", "dtype": "int32", "size": [{"op": "constant", "value": 4}, {"op": "constant", "value": 16}], "stride": [{"op": "constant", "value": 16}, {"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
+        {"access": "write", "dtype": "int32", "size": [{"op": "constant", "value": 4}, {"op": "constant", "value": 16}], "stride": [{"op": "constant", "value": 16}, {"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 8}},
+    ],
+    [
+        interleaved_ops[0],
+        interleaved_ops[1],
+        {"op": "store", "args": ["y"], "buffer": 1, "dtype": "int32", "semantic_dtype": "int32", "iteration_scope": "reduction",
+         "index": {"op": "add", "args": [{"op": "mul", "args": [{"op": "linear"}, {"op": "constant", "value": 16}]}, {"op": "reduction"}]}},
+    ],
+)
+k_off = BridgedScanKernel(off_desc, dev)
+tight_out = torch.empty((4, 16), device=dev, dtype=torch.int32)
+try:
+    k_off((), x_il, tight_out)
+    raise AssertionError("offset-aware span exceeding storage must be refused")
+except ValueError:
+    pass
+
+# 2. F01: Write-safety negative regressions (BridgedScanKernel, ParsedScan, bridge.scan_launch, BridgedSortKernel)
+# 2a. Non-injective writable layout (broadcast stride=0 on size=4)
+bcast_desc = _make_scan_desc(
+    [
+        {"access": "read", "dtype": "int32", "size": [{"op": "constant", "value": 4}, {"op": "constant", "value": 16}], "stride": [{"op": "constant", "value": 16}, {"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
+        {"access": "write", "dtype": "int32", "size": [{"op": "constant", "value": 4}, {"op": "constant", "value": 16}], "stride": [{"op": "constant", "value": 0}, {"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
+    ],
+    [
+        interleaved_ops[0],
+        interleaved_ops[1],
+        {"op": "store", "args": ["y"], "buffer": 1, "dtype": "int32", "semantic_dtype": "int32", "iteration_scope": "reduction", "index": {"op": "reduction"}},
+    ],
+)
+bcast_out = torch.empty((1, 16), device=dev, dtype=torch.int32).expand(4, 16)
+k_bcast = BridgedScanKernel(bcast_desc, dev)
+for call_fn in (
+    lambda: k_bcast((), x_il, bcast_out),
+    lambda: bridge.scan_launch(bcast_desc, [x_il, bcast_out], [], 4, 16),
+):
+    try:
+        call_fn()
+        raise AssertionError("non-injective writable layout must be refused")
+    except (ValueError, bridge.BridgeError):
+        pass
+
+# 2b. Unconfined partial_write store index (writes at linear*16 + reduction + 100)
+pw_bad_desc = _make_scan_desc(
+    [
+        {"access": "read", "dtype": "int32", "size": [{"op": "constant", "value": 4}, {"op": "constant", "value": 16}], "stride": [{"op": "constant", "value": 16}, {"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
+        {"access": "write", "partial_write": True, "dtype": "int32", "size": [{"op": "constant", "value": 4}, {"op": "constant", "value": 16}], "stride": [{"op": "constant", "value": 16}, {"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
+    ],
+    [
+        interleaved_ops[0],
+        interleaved_ops[1],
+        {"op": "store", "args": ["y"], "buffer": 1, "dtype": "int32", "semantic_dtype": "int32", "iteration_scope": "reduction",
+         "index": {"op": "add", "args": [{"op": "constant", "value": 100}, {"op": "reduction"}]}},
+    ],
+)
+k_pw_bad = BridgedScanKernel(pw_bad_desc, dev)
+for call_fn in (
+    lambda: k_pw_bad((), x_il, tight_out),
+    lambda: bridge.scan_launch(pw_bad_desc, [x_il, tight_out], [], 4, 16),
+):
+    try:
+        call_fn()
+        raise AssertionError("unconfined partial_write must be refused")
+    except (ValueError, bridge.BridgeError):
+        pass
+
+# 2c. ParsedScan Rust ownership refusals: prologue store, store-to-read, load-from-write, read_write index mismatch
+for label, bad_parsed in [
+    (
+        "prologue store",
+        _make_scan_desc(
+            [{"access": "read", "dtype": "int32"}, {"access": "write", "dtype": "int32"}],
+            [
+                interleaved_ops[0],
+                {"op": "store", "args": ["x"], "buffer": 1, "dtype": "int32", "semantic_dtype": "int32", "index": {"op": "reduction"}},
+                interleaved_ops[1],
+                {"op": "store", "args": ["y"], "buffer": 1, "dtype": "int32", "semantic_dtype": "int32", "index": {"op": "reduction"}},
+            ],
+        ),
+    ),
+    (
+        "store to read-only buffer",
+        _make_scan_desc(
+            [{"access": "read", "dtype": "int32"}, {"access": "write", "dtype": "int32"}],
+            [
+                interleaved_ops[0],
+                interleaved_ops[1],
+                {"op": "store", "args": ["y"], "buffer": 0, "dtype": "int32", "semantic_dtype": "int32", "index": {"op": "reduction"}},
+                {"op": "store", "args": ["y"], "buffer": 1, "dtype": "int32", "semantic_dtype": "int32", "index": {"op": "reduction"}},
+            ],
+        ),
+    ),
+    (
+        "load from write-only buffer",
+        _make_scan_desc(
+            [{"access": "write", "dtype": "int32"}],
+            [
+                {"id": "x", "op": "load", "args": [], "buffer": 0, "dtype": "int32", "semantic_dtype": "int32", "index": {"op": "reduction"}},
+                interleaved_ops[1],
+                {"op": "store", "args": ["y"], "buffer": 0, "dtype": "int32", "semantic_dtype": "int32", "index": {"op": "reduction"}},
+            ],
+        ),
+    ),
+    (
+        "read_write load/store index mismatch",
+        _make_scan_desc(
+            [{"access": "read_write", "dtype": "int32"}],
+            [
+                {"id": "x", "op": "load", "args": [], "buffer": 0, "dtype": "int32", "semantic_dtype": "int32", "index": {"op": "reduction"}},
+                interleaved_ops[1],
+                {"op": "store", "args": ["y"], "buffer": 0, "dtype": "int32", "semantic_dtype": "int32",
+                 "index": {"op": "add", "args": [{"op": "reduction"}, {"op": "constant", "value": 1}]}},
+            ],
+        ),
+    ),
+]:
+    try:
+        bridge.scan_workspace_words(dev, bad_parsed, 4, 16)
+        raise AssertionError(f"ParsedScan must refuse {label}")
+    except bridge.BridgeError:
+        pass
+
+# 2d. Public bridge.scan_launch rejects wrong dtype, input-output alias, and wrong buffer count
+valid_min = _make_scan_desc(
+    [{"access": "read", "dtype": "int32"}, {"access": "write", "dtype": "int32"}],
+    [
+        {"id": "x", "op": "load", "args": [], "buffer": 0, "dtype": "int32", "semantic_dtype": "int32", "index": {"op": "reduction"}},
+        interleaved_ops[1],
+        {"op": "store", "args": ["y"], "buffer": 1, "dtype": "int32", "semantic_dtype": "int32", "index": {"op": "reduction"}},
+    ],
+)
+for bad_call, why in [
+    (lambda: bridge.scan_launch(valid_min, [x_il.float(), tight_out], [], 4, 16), "wrong dtype"),
+    (lambda: bridge.scan_launch(valid_min, [x_il, x_il], [], 4, 16), "input-output alias"),
+    (lambda: bridge.scan_launch(valid_min, [x_il], [], 4, 16), "wrong buffer count"),
+]:
+    try:
+        bad_call()
+        raise AssertionError(f"bridge.scan_launch must refuse {why}")
+    except bridge.BridgeError:
+        pass
+
+# 2e. Variant check on BridgedSortKernel: disjoint interleaved outputs (4-tuple views) succeed
+sort_il_desc = {
+    "kind": "sort",
+    "outer": {"op": "constant", "value": 4},
+    "reduction_extent": {"op": "constant", "value": 16},
+    "scalars": [],
+    "buffers": [
+        {"access": "read", "dtype": "int32", "size": [{"op": "constant", "value": 4}, {"op": "constant", "value": 16}], "stride": [{"op": "constant", "value": 16}, {"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
+        {"access": "write", "dtype": "int32", "size": [{"op": "constant", "value": 4}, {"op": "constant", "value": 16}], "stride": [{"op": "constant", "value": 32}, {"op": "constant", "value": 2}], "offset": {"op": "constant", "value": 0}},
+        {"access": "write", "dtype": "int32", "size": [{"op": "constant", "value": 4}, {"op": "constant", "value": 16}], "stride": [{"op": "constant", "value": 32}, {"op": "constant", "value": 2}], "offset": {"op": "constant", "value": 0}},
+    ],
+    "ops": [
+        {"id": "v", "op": "load", "args": [], "buffer": 0, "dtype": "int32", "semantic_dtype": "int32",
+         "index": {"op": "add", "args": [{"op": "mul", "args": [{"op": "linear"}, {"op": "constant", "value": 16}]}, {"op": "reduction"}]}},
+        {"id": "i", "op": "index", "args": [], "dtype": "int32", "semantic_dtype": "int32", "index": {"op": "reduction"}},
+        {"id": "s", "op": "sort", "args": ["v", "i"], "dtypes": ["int32", "int32"], "output_ids": ["sv", "si"], "stable": True, "descending": False},
+        {"op": "store", "args": ["sv"], "buffer": 1, "dtype": "int32", "semantic_dtype": "int32", "iteration_scope": "reduction",
+         "index": {"op": "add", "args": [{"op": "mul", "args": [{"op": "linear"}, {"op": "constant", "value": 32}]}, {"op": "mul", "args": [{"op": "reduction"}, {"op": "constant", "value": 2}]}]}},
+        {"op": "store", "args": ["si"], "buffer": 2, "dtype": "int32", "semantic_dtype": "int32", "iteration_scope": "reduction",
+         "index": {"op": "add", "args": [{"op": "mul", "args": [{"op": "linear"}, {"op": "constant", "value": 32}]}, {"op": "mul", "args": [{"op": "reduction"}, {"op": "constant", "value": 2}]}]}},
+    ],
+}
+base_il.zero_()
+k_sort_il = BridgedSortKernel(sort_il_desc, dev)
+k_sort_il((), x_il, out_a, out_b)
+torch.cuda.synchronize()
+rv_il, ri_il = torch.sort(x_il, dim=-1, stable=True)
+assert torch.equal(out_a, rv_il) and torch.equal(out_b, ri_il.to(torch.int32))
+
+# 3. F04: Real CUDA GPU qualification of ScanMode::MultiPass (3-pass fallback)
+# 3a. Multi-row + ragged tail (outer=7, extent=5003 -> 3 tiles with ragged tail) on i32 & i64
+for dt_str, dt_t in (("int32", torch.int32), ("int64", torch.int64)):
+    outer_mp, ext_mp = 7, 5003
+    desc_mp = _make_scan_desc(
+        [{"access": "read", "dtype": dt_str}, {"access": "write", "dtype": dt_str}],
+        [
+            {"id": "x", "op": "load", "args": [], "buffer": 0, "dtype": dt_str, "semantic_dtype": dt_str,
+             "index": {"op": "add", "args": [{"op": "mul", "args": [{"op": "linear"}, {"op": "constant", "value": ext_mp}]}, {"op": "reduction"}]}},
+            {
+                "id": "s", "op": "scan", "args": ["x"], "dtypes": [dt_str], "output_ids": ["y"],
+                "combine_lhs_ids": ["l"], "combine_rhs_ids": ["r"],
+                "combine_ops": [{"id": "c", "op": "add", "args": ["l", "r"], "dtype": dt_str, "semantic_dtype": dt_str}],
+                "combine_out_ids": ["c"],
+            },
+            {"op": "store", "args": ["y"], "buffer": 1, "dtype": dt_str, "semantic_dtype": dt_str,
+             "index": {"op": "add", "args": [{"op": "mul", "args": [{"op": "linear"}, {"op": "constant", "value": ext_mp}]}, {"op": "reduction"}]}},
+        ],
+        split_requested=True,
+        force_multipass=True,
+    )
+    # MultiPass partials workspace = outer * ceil(5003 / 2048) = 7 * 3 = 21 u64 words!
+    ws_mp = bridge.scan_workspace_words(dev, desc_mp, outer_mp, ext_mp)
+    assert ws_mp == outer_mp * 3, (dt_str, ws_mp)
+    x_mp = torch.randint(-4, 5, (outer_mp, ext_mp), device=dev, dtype=dt_t)
+    y_mp = torch.empty_like(x_mp)
+    bridge.scan_launch(desc_mp, [x_mp, y_mp], [], outer_mp, ext_mp)
+    torch.cuda.synchronize()
+    assert torch.equal(y_mp, x_mp.cumsum(-1, dtype=dt_t)), (dt_str, "MultiPass multi-row ragged")
+
+# 3b. Long partial-prefix MultiPass scan: 1_050_013 elements -> ceil(1_050_013 / 2048) = 513 tiles > cube_dim_x=512
+# Forces Pass 2 (multi_pass_scan_partials_kernel) to loop across multiple tiles with carry!
+outer_long, ext_long = 2, 1_050_013
+desc_mp_long = _make_scan_desc(
+    [{"access": "read", "dtype": "int64"}, {"access": "write", "dtype": "int64"}],
+    [
+        {"id": "x", "op": "load", "args": [], "buffer": 0, "dtype": "int64", "semantic_dtype": "int64",
+         "index": {"op": "add", "args": [{"op": "mul", "args": [{"op": "linear"}, {"op": "constant", "value": ext_long}]}, {"op": "reduction"}]}},
+        {
+            "id": "s", "op": "scan", "args": ["x"], "dtypes": ["int64"], "output_ids": ["y"],
+            "combine_lhs_ids": ["l"], "combine_rhs_ids": ["r"],
+            "combine_ops": [{"id": "c", "op": "add", "args": ["l", "r"], "dtype": "int64", "semantic_dtype": "int64"}],
+            "combine_out_ids": ["c"],
+        },
+        {"op": "store", "args": ["y"], "buffer": 1, "dtype": "int64", "semantic_dtype": "int64",
+         "index": {"op": "add", "args": [{"op": "mul", "args": [{"op": "linear"}, {"op": "constant", "value": ext_long}]}, {"op": "reduction"}]}},
+    ],
+    split_requested=True,
+    force_multipass=True,
+)
+ws_long = bridge.scan_workspace_words(dev, desc_mp_long, outer_long, ext_long)
+assert ws_long == outer_long * 513, ws_long
+x_long = torch.randint(-3, 4, (outer_long, ext_long), device=dev, dtype=torch.int64)
+y_long = torch.empty_like(x_long)
+bridge.scan_launch(desc_mp_long, [x_long, y_long], [], outer_long, ext_long)
+torch.cuda.synchronize()
+assert torch.equal(y_long, x_long.cumsum(-1, dtype=torch.int64)), "MultiPass long >512 tiles"
+
+# 3c. MultiPass with fused epilogue (masked_scatter-style lazy conditional load + carry_ids) + CUDA graph replay!
+N_FMP = 17_321  # 9 tiles with ragged tail
+base_fmp = torch.randn(N_FMP, device=dev, dtype=torch.float32)
+mask_fmp = torch.rand(N_FMP, device=dev) > 0.45
+src_fmp = torch.randn(int(mask_fmp.sum().item()) + 4, device=dev, dtype=torch.float32)
+out_fmp = torch.empty_like(base_fmp)
+desc_fmp = _make_scan_desc(
+    [
+        {"access": "read", "dtype": "bool"},
+        {"access": "read", "dtype": "float32"},
+        {"access": "read", "dtype": "float32"},
+        {"access": "write", "dtype": "float32"},
+    ],
+    [
+        {"id": "m", "op": "load", "args": [], "buffer": 0, "dtype": "bool", "semantic_dtype": "bool", "index": {"op": "reduction"}},
+        {"id": "mi", "op": "cast", "args": ["m"], "dtype": "int64", "semantic_dtype": "int64"},
+        {"id": "bv", "op": "load", "args": [], "buffer": 1, "dtype": "float32", "semantic_dtype": "float32", "index": {"op": "reduction"}},
+        {
+            "id": "s", "op": "scan", "args": ["mi"], "dtypes": ["int64"], "output_ids": ["cs"],
+            "combine_lhs_ids": ["l"], "combine_rhs_ids": ["r"],
+            "combine_ops": [{"id": "c", "op": "add", "args": ["l", "r"], "dtype": "int64", "semantic_dtype": "int64"}],
+            "combine_out_ids": ["c"],
+        },
+        {"id": "one", "op": "constant", "args": [], "value": 1, "dtype": "int64", "semantic_dtype": "int64"},
+        {"id": "sidx", "op": "sub", "args": ["cs", "one"], "dtype": "int64", "semantic_dtype": "int64"},
+        {
+            "id": "sv", "op": "masked", "args": ["m"], "other": 0.0, "dtype": "float32", "semantic_dtype": "float32",
+            "body": [
+                {"id": "sl", "op": "load", "args": [], "buffer": 2, "dtype": "float32", "semantic_dtype": "float32",
+                 "index": {"op": "value", "id": "sidx"}},
+            ],
+            "result": "sl",
+        },
+        {"id": "res", "op": "where", "args": ["m", "sv", "bv"], "dtype": "float32", "semantic_dtype": "float32"},
+        {"op": "store", "args": ["res"], "buffer": 3, "dtype": "float32", "semantic_dtype": "float32", "index": {"op": "reduction"}},
+    ],
+    split_requested=True,
+    force_multipass=True,
+)
+bridge.scan_launch(desc_fmp, [mask_fmp, base_fmp, src_fmp, out_fmp], [], 1, N_FMP)
+torch.cuda.synchronize()
+assert torch.equal(out_fmp, base_fmp.masked_scatter(mask_fmp, src_fmp))
+
+# Capture MultiPass fused epilogue into a CUDA graph and replay with updated inputs
+g_mp = torch.cuda.CUDAGraph()
+with torch.cuda.graph(g_mp):
+    bridge.scan_launch(desc_fmp, [mask_fmp, base_fmp, src_fmp, out_fmp], [], 1, N_FMP)
+for _ in range(3):
+    base_fmp.copy_(torch.randn_like(base_fmp))
+    g_mp.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out_fmp, base_fmp.masked_scatter(mask_fmp, src_fmp))
+
+assert sys._is_gil_enabled() is False
+assert "triton" not in sys.modules
+print(json.dumps({"ok": True}))
+"""
+    res = run_python(code, tmp_path)
+    assert res["ok"] is True
+
+
 def test_fused_masked_scatter_insufficient_source_traps(tmp_path):
     """Verify fused SplitScan masked_scatter preserves device bounds trapping when
     source has fewer elements than mask.sum() (isolated subprocess)."""
