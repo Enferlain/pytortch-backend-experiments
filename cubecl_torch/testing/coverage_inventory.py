@@ -332,7 +332,11 @@ OPS = {
             "2-tuple/split logical-index arg* refused)"
         ),
     ),
-    "scan": ("scan", "missing", ""),
+    "scan": (
+        "scan",
+        "implemented",
+        "cooperative single-cube scan (K in 1..=4 heterogeneous pure combine DAGs, 4-level ordered prefix composition, coalesced shared-memory transpose) and forward-progress-safe SplitScan via cubek-scan (dynamic logical tile IDs, packed <=32b and device release/acquire 64b descriptors, fused single-kernel masked_scatter, dynamic shapes, CUDA graph capture) (4x9.13)",
+    ),
     "sort": ("scan", "missing", ""),
     "bucketize": (
         "scan",
@@ -1005,12 +1009,16 @@ FEATURES = {
         "implemented",
         "masked_scatter / masked_scatter_ with bounds-checked indirect indexing across partial, all-True, all-False empty-source, and dynamic masks (4x9.12); prefix-sum scan fusion belongs to scan (4x9.13)",
     ),
-    "SCAN": ("scan", "missing", ""),
+    "SCAN": (
+        "scan",
+        "implemented",
+        "advertised in CubeCLScheduling.get_backend_features; lowers ir.Scan and ir.SplitScan (cumsum, cumprod, logcumsumexp, associative_scan, fused masked_scatter) via cubek-scan (4x9.13)",
+    ),
     "SORT": ("scan", "missing", ""),
     "TUPLE_REDUCTION": (
         "scan",
-        "missing",
-        "only gates multi-output scans in the pinned Inductor",
+        "implemented",
+        "advertised in CubeCLScheduling.get_backend_features; supports heterogeneous K in 1..=4 tuple scans (cummax, cummin, multi-tensor associative_scan) via cubek-scan (4x9.13)",
     ),
     "PREFER_STORE_LOOP_ORDER": ("scheduling", "missing", ""),
     "TRITON_TEMPLATES": ("templates", "missing", ""),

@@ -1,6 +1,9 @@
 use cubecl_ir::{
     ConstantValue, ExpandValue,
-    dialect::{atomic::*, synchronization::SyncScope},
+    dialect::{
+        atomic::*,
+        synchronization::{MemoryOrder, SyncScope},
+    },
     types::AtomicType,
 };
 use cubecl_macros::intrinsic;
@@ -172,6 +175,42 @@ impl<Inner: CubePrimitive<Scalar: AtomicNumeric>> Atomic<Inner> {
             let op = AtomicStoreOp::new(scope.ctx_mut(), ptr, value);
             let sync = reach(scope, ptr, sync);
             set_atomic_scope(scope.ctx_mut(), op.get_operation(), sync);
+            scope.register(&op);
+        })
+    }
+
+    /// `load` with explicit memory ordering (`MemoryOrder::Acquire` / `AcqRel`) at `sync` scope.
+    #[allow(unused_variables)]
+    pub fn load_ordered(
+        &self,
+        #[comptime] order: MemoryOrder,
+        #[comptime] sync: SyncScope,
+    ) -> Inner {
+        intrinsic!(|scope| {
+            let ptr = self.value(scope);
+            let op = AtomicLoadOp::new(scope.ctx_mut(), ptr);
+            let sync = reach(scope, ptr, sync);
+            set_atomic_scope(scope.ctx_mut(), op.get_operation(), sync);
+            set_atomic_order(scope.ctx_mut(), op.get_operation(), order);
+            scope.register_with_result(&op).into()
+        })
+    }
+
+    /// `store` with explicit memory ordering (`MemoryOrder::Release` / `AcqRel`) at `sync` scope.
+    #[allow(unused_variables)]
+    pub fn store_ordered(
+        &self,
+        value: Inner,
+        #[comptime] order: MemoryOrder,
+        #[comptime] sync: SyncScope,
+    ) {
+        intrinsic!(|scope| {
+            let ptr = self.value(scope);
+            let value = value.read_value(scope);
+            let op = AtomicStoreOp::new(scope.ctx_mut(), ptr, value);
+            let sync = reach(scope, ptr, sync);
+            set_atomic_scope(scope.ctx_mut(), op.get_operation(), sync);
+            set_atomic_order(scope.ctx_mut(), op.get_operation(), order);
             scope.register(&op);
         })
     }

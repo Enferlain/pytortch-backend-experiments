@@ -230,6 +230,7 @@ impl DeviceService for HipComputeServer {
         // Which backend compiles here decides what may be advertised: a feature the selected
         // one cannot honour is a kernel that fails to compile rather than a slower one.
         let backend = HipBackend::default();
+        device_props.features.device_acquire_release_atomics = backend != HipBackend::Llvm;
         if backend == HipBackend::Llvm {
             let matrix = gfx.matrix_core();
             restrict_features(&mut device_props, GpuTarget::AmdGpu { matrix });

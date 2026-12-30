@@ -449,6 +449,8 @@ impl DeviceService for CudaComputeServer {
         device_props.features.alignment = true;
         // `__threadfence` carries a block's writes to device scope.
         device_props.features.device_memory_scope = true;
+        // `ld.acquire.gpu` / `st.release.gpu` and independent thread scheduling require sm_70+.
+        device_props.features.device_acquire_release_atomics = arch_version >= 70;
         device_props.features.plane.insert(Plane::Ops);
         device_props
             .features

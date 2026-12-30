@@ -4,7 +4,7 @@ use crate::{
     CanMaterialize, HasSideEffects,
     dialect::{
         ptr_value_ty,
-        synchronization::{SyncScope, SyncScopeAttr},
+        synchronization::{MemoryOrder, MemoryOrderAttr, SyncScope, SyncScopeAttr},
     },
     prelude::*,
 };
@@ -14,6 +14,12 @@ dict_key!(
     /// Key of the scope an atomic synchronizes at, when it is not the device's.
     ATTR_KEY_ATOMIC_SCOPE,
     "atomic_scope"
+);
+
+dict_key!(
+    /// Key of the explicit memory order an atomic load/store uses, when stronger than relaxed.
+    ATTR_KEY_ATOMIC_ORDER,
+    "atomic_order"
 );
 
 /// The scope the atomic `op` synchronizes at: [`SyncScope::Device`] unless
@@ -38,6 +44,21 @@ pub fn set_atomic_scope(ctx: &mut Context, op: Ptr<Operation>, scope: SyncScope)
     op.deref_mut(ctx)
         .attributes
         .set(ATTR_KEY_ATOMIC_SCOPE.clone(), SyncScopeAttr(scope));
+}
+
+/// The explicit memory order of the atomic `op`, or `None` for relaxed ordering.
+pub fn atomic_order(ctx: &Context, op: Ptr<Operation>) -> Option<MemoryOrder> {
+    op.deref(ctx)
+        .attributes
+        .get::<MemoryOrderAttr>(&ATTR_KEY_ATOMIC_ORDER)
+        .map(|attr| attr.0)
+}
+
+/// Make the atomic `op` execute with explicit [`MemoryOrder`] ordering.
+pub fn set_atomic_order(ctx: &mut Context, op: Ptr<Operation>, order: MemoryOrder) {
+    op.deref_mut(ctx)
+        .attributes
+        .set(ATTR_KEY_ATOMIC_ORDER.clone(), MemoryOrderAttr(order));
 }
 
 macro_rules! atomic_binop {

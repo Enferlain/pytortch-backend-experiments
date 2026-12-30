@@ -6,11 +6,19 @@ use crate::{
 };
 
 metal_op_with_out!(AtomicLoadOp, |op, ctx| {
+    assert!(
+        atomic_order(ctx, op.get_operation()).is_none(),
+        "Metal only supports relaxed atomic loads"
+    );
     let ptr = op.ptr(ctx).name(ctx);
     format!("atomic_load_explicit({ptr}, memory_order_relaxed)")
 });
 
 metal_op!(AtomicStoreOp, |op, ctx| {
+    assert!(
+        atomic_order(ctx, op.get_operation()).is_none(),
+        "Metal only supports relaxed atomic stores"
+    );
     let ptr = op.ptr(ctx).name(ctx);
     let value = op.value(ctx).name(ctx);
     format!("atomic_store_explicit({ptr}, {value}, memory_order_relaxed)")

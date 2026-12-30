@@ -80,6 +80,20 @@ pub fn emit(
     semantic::emit(scope, ops, arrays, linear, scalars, values)
 }
 
+/// Emits `ops` into `scope` with full effect-aware indexing support (`indirect`
+/// bounds checks, `{"op": "value", "id": ...}` index nodes, and lazy `masked`
+/// subblocks), delegating to `effects::emit`.
+pub fn emit_with_effects(
+    scope: &Scope,
+    ops: &[Value],
+    arrays: &[IrValue],
+    linear: IrValue,
+    scalars: &[IrValue],
+    values: &mut HashMap<String, IrValue>,
+) -> Result<(), Error> {
+    crate::effects::emit(scope, ops, arrays, linear, scalars, values)
+}
+
 /// Emits `ops` into `scope` starting from pre-populated `seeds` (such as a
 /// reduced scalar, broadcast outer values, or register-held live slots) and
 /// returns the IR values named by `requested` in order.

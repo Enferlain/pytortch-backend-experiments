@@ -25,7 +25,7 @@ from torch._inductor.codegen.common import (
     RemovedArg,
 )
 from torch._inductor.codegen.simd import CantSplit, SIMDKernel, SIMDScheduling
-from torch._inductor.virtualized import OpsWrapper, V, ops
+from torch._inductor.virtualized import OpsValue, OpsWrapper, V, ops
 from torch._prims_common import get_computation_dtype
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import (
@@ -251,6 +251,9 @@ class CubeCLKernel(SIMDKernel):
         self.semantic_cache = {}
         self.runtime_symbols = []
         self.positive_runtime_symbols = set()
+        self._masked_depth = 0
+        self._scan_cache = {}
+        self._has_scan = False
         super().__init__(*args, **kwargs)
         # Descriptor/address arithmetic always uses signed i64, independently of
         # the common SIMD feature probe's conservative 32-bit specialization guards.
@@ -276,8 +279,157 @@ class CubeCLKernel(SIMDKernel):
         raise UnsupportedCubeCL("scan, sort, and partial reduction kernels unsupported")
 
     partial_accumulate = _reject_advanced
-    scan = _reject_advanced
     sort = _reject_advanced
+
+    def scan(self, dtypes, combine_fn, values):
+        if self._masked_depth > 0:
+            raise UnsupportedCubeCL("ops.scan inside ops.masked is unsupported")
+        if not self.inside_reduction:
+            raise UnsupportedCubeCL("ops.scan requires reduction iteration domain")
+        dtypes = tuple(dtypes)
+        if not (1 <= len(dtypes) <= 4):
+            raise UnsupportedCubeCL(
+                f"scan tuple arity {len(dtypes)} outside supported range 1..=4"
+            )
+        if not isinstance(values, (tuple, list)) or len(values) != len(dtypes):
+            raise UnsupportedCubeCL("scan values tuple length mismatch")
+        for dt, v in zip(dtypes, values, strict=True):
+            if dt not in VALUES:
+                raise UnsupportedCubeCL(f"unsupported scan dtype {dt}")
+            if not isinstance(v, CubeCLValue) or v.semantic_dtype not in VALUES:
+                raise UnsupportedCubeCL(
+                    f"unsupported scan input dtype {getattr(v, 'semantic_dtype', v)}"
+                )
+
+        upcast = bool(config.triton.codegen_upcast_to_fp32)
+        compute_dtypes = tuple(
+            torch.float32 if (upcast and dt in (torch.float16, torch.bfloat16)) else dt
+            for dt in dtypes
+        )
+        cast_values = tuple(
+            self.convert(v, cdt, semantic=dt)
+            for v, cdt, dt in zip(values, compute_dtypes, dtypes, strict=True)
+        )
+
+        # Record pure associative combine_fn in an isolated scoped SSA sub-recorder.
+        outer_ops, outer_cache, outer_cse, outer_indirect = (
+            self.operations,
+            self.semantic_cache,
+            self.cse,
+            self.indirect_values,
+        )
+        from torch._inductor.codegen.common import CSE
+
+        self.operations = []
+        self.semantic_cache = {}
+        self.cse = CSE(name_prefix="__sc_tmp")
+        self.indirect_values = {}
+        try:
+            from torch.utils._sympy.value_ranges import ValueRanges
+
+            lhs_vars = []
+            rhs_vars = []
+            for i, (cdt, dt) in enumerate(zip(compute_dtypes, dtypes, strict=True)):
+                lv = CubeCLValue(
+                    f"__scan_lhs_{i}", ValueRanges.unknown(), dtype=cdt, shape=()
+                )
+                lv.semantic_dtype = dt
+                rv = CubeCLValue(
+                    f"__scan_rhs_{i}", ValueRanges.unknown(), dtype=cdt, shape=()
+                )
+                rv.semantic_dtype = dt
+                lhs_vars.append(lv)
+                rhs_vars.append(rv)
+            with V.set_ops_handler(self.overrides()):
+                raw_outs = combine_fn(tuple(lhs_vars), tuple(rhs_vars))
+            if not isinstance(raw_outs, (tuple, list)) or len(raw_outs) != len(dtypes):
+                raise UnsupportedCubeCL("scan combine_fn output tuple length mismatch")
+            combine_out_ids = []
+            for out_v, cdt, dt in zip(raw_outs, compute_dtypes, dtypes, strict=True):
+                val = out_v.value if isinstance(out_v, OpsValue) else out_v
+                if not isinstance(val, CubeCLValue):
+                    val = CubeCLOps.constant(val, dt)
+                val = self.convert(val, cdt, semantic=dt)
+                combine_out_ids.append(val.ssa)
+            combine_ops = self.operations
+        finally:
+            self.operations, self.semantic_cache, self.cse, self.indirect_values = (
+                outer_ops,
+                outer_cache,
+                outer_cse,
+                outer_indirect,
+            )
+
+        forbidden_combine = frozenset(
+            {
+                "load",
+                "store",
+                "atomic_add",
+                "rand",
+                "randn",
+                "randint64",
+                "bucketize",
+                "indirect",
+                "reduction",
+                "reduction_component",
+                "scan",
+                "sort",
+                "masked",
+                "index_expr",
+            }
+        )
+
+        def _check_pure(op_list):
+            for op in op_list:
+                if (
+                    op.get("op") in forbidden_combine
+                    or "buffer_name" in op
+                    or "buffer" in op
+                    or op.get("index") is not None
+                ):
+                    raise UnsupportedCubeCL(
+                        f"impure op {op.get('op')!r} forbidden inside scan combine_fn"
+                    )
+                if isinstance(op.get("body"), list):
+                    _check_pure(op["body"])
+
+        _check_pure(combine_ops)
+
+        cache_key = (
+            tuple(DTYPES[cdt] for cdt in compute_dtypes),
+            tuple(v.ssa for v in cast_values),
+            json.dumps(combine_ops, sort_keys=True),
+            tuple(combine_out_ids),
+        )
+        cached = self._scan_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        if self._scan_cache:
+            raise UnsupportedCubeCL("multiple distinct scans in one kernel unsupported")
+
+        result_vars = []
+        for cdt, dt in zip(compute_dtypes, dtypes, strict=True):
+            rv = self.cse.newvar(dtype=cdt, shape=())
+            rv.semantic_dtype = dt
+            result_vars.append(rv)
+        result_tuple = tuple(result_vars)
+        scan_id = f"scan_{len(self.operations)}"
+        self.operations.append(
+            {
+                "id": scan_id,
+                "op": "scan",
+                "args": [v.ssa for v in cast_values],
+                "dtypes": [DTYPES[cdt] for cdt in compute_dtypes],
+                "output_ids": [rv.ssa for rv in result_tuple],
+                "combine_lhs_ids": [lv.ssa for lv in lhs_vars],
+                "combine_rhs_ids": [rv.ssa for rv in rhs_vars],
+                "combine_ops": combine_ops,
+                "combine_out_ids": combine_out_ids,
+            }
+        )
+        self._scan_cache[cache_key] = result_tuple
+        self._has_scan = True
+        return result_tuple
 
     def bucketize(
         self,
@@ -1014,12 +1166,14 @@ class CubeCLKernel(SIMDKernel):
         self.semantic_cache = dict(outer_cache)
         self.cse = outer_cse.scoped_copy()
         self.indirect_values = dict(outer_indirect)
+        self._masked_depth += 1
         try:
             result = body()
             if isinstance(other, CubeCLValue):
                 raise UnsupportedCubeCL("masked fill must be a scalar literal")
             nested = self.operations
         finally:
+            self._masked_depth -= 1
             self.operations, self.semantic_cache, self.cse, self.indirect_values = (
                 outer_ops,
                 outer_cache,
@@ -1586,7 +1740,28 @@ class CubeCLKernel(SIMDKernel):
             "buffers": buffers,
             "ops": rewritten_ops,
         }
-        if self.reduction_kernel:
+        if self._has_scan:
+            from torch._inductor import ir as _ir
+
+            is_split_scan = any(
+                isinstance(
+                    getattr(getattr(n, "node", None), "data", None), _ir.SplitScan
+                )
+                for n in self.features.scheduler_nodes()
+            )
+            self.descriptor.update(
+                kind="scan",
+                schema=3,
+                split_requested=bool(is_split_scan),
+                outer=self.descriptor["numel"],
+                reduction_extent=encode(
+                    self.numels["r0_"],
+                    self.symbol_slot,
+                    lift_positive_divisor=layout_lifter,
+                ),
+            )
+            self.descriptor["scalars"] = self.scalar_declarations()
+        elif self.reduction_kernel:
             # Schema 3: the semantic reduction domain, apart from the physical plan.
             self.descriptor.update(
                 schema=3,
@@ -1713,6 +1888,8 @@ class CubeCLScheduling(SIMDScheduling):
         return OrderedSet(
             [
                 BackendFeature.BUCKETIZE,
+                BackendFeature.SCAN,
+                BackendFeature.TUPLE_REDUCTION,
                 BackendFeature.MASKED_SCATTER_WITH_INDEX,
                 BackendFeature.INPLACE_BUFFERS,
             ]
@@ -1773,7 +1950,11 @@ class CubeCLScheduling(SIMDScheduling):
         # so descriptors stay as they were.
         recorded = getattr(kernel, "load_layouts", {})
         layouts = f", layouts={recorded!r}" if recorded else ""
-        if self.tuning == "first_use" and role(kernel.descriptor) is not None:
+        if (
+            self.tuning == "first_use"
+            and kernel.descriptor.get("kind") is None
+            and role(kernel.descriptor) is not None
+        ):
             from torch._inductor.utils import DelayReplaceLine
 
             graph = V.graph

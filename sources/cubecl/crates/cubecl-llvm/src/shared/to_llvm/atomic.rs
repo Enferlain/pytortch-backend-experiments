@@ -63,6 +63,10 @@ impl ToLLVMDialect for AtomicLoadOp {
         rewriter: &mut DialectConversionRewriter,
         operands_info: &OperandsInfo,
     ) -> Result<()> {
+        assert!(
+            cubecl_core::ir::dialect::atomic::atomic_order(ctx, self.get_operation()).is_none(),
+            "ordered AtomicLoadOp is not implemented in cubecl-llvm"
+        );
         let ptr = self.ptr(ctx);
         let ordering = AtomicOrderingAttr::Monotonic;
         let result = self.get_result(ctx);
@@ -89,6 +93,10 @@ impl ToLLVMDialect for AtomicStoreOp {
         rewriter: &mut DialectConversionRewriter,
         operands_info: &OperandsInfo,
     ) -> Result<()> {
+        assert!(
+            cubecl_core::ir::dialect::atomic::atomic_order(ctx, self.get_operation()).is_none(),
+            "ordered AtomicStoreOp is not implemented in cubecl-llvm"
+        );
         let value = self.value(ctx);
         let ptr = self.ptr(ctx);
         let value_cube_ty = operands_info

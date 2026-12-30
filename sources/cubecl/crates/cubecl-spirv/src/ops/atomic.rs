@@ -183,6 +183,10 @@ impl ToSpirvDialectOp for atomic::AtomicLoadOp {
         _operands_info: &OperandsInfo,
     ) -> Result<()> {
         let op = self.get_operation();
+        assert!(
+            atomic::atomic_order(ctx, op).is_none(),
+            "ordered AtomicLoadOp is not implemented in cubecl-spirv"
+        );
         let ptr = self.ptr(ctx);
         let scope = ptr_scope(ctx, ptr);
         let semantics = semantics_r(ctx, ptr);
@@ -203,6 +207,10 @@ impl ToSpirvDialectOp for atomic::AtomicStoreOp {
         _operands_info: &OperandsInfo,
     ) -> Result<()> {
         let op = self.get_operation();
+        assert!(
+            atomic::atomic_order(ctx, op).is_none(),
+            "ordered AtomicStoreOp is not implemented in cubecl-spirv"
+        );
         let ptr = self.ptr(ctx);
         let value = self.value(ctx);
         let scope = ptr_scope(ctx, ptr);

@@ -707,6 +707,9 @@ pub unsafe extern "C" fn bridge_launch_prepared(
                         .launch(client, &buffers, &buf_aligns, runtime_scalars)
                 })
             })(),
+            PreparedEntry::Scan(_) => {
+                Err("prepared scan handle must be launched via bridge_launch_prepared_scan".into())
+            }
         };
         match res {
             Ok(()) => BridgeStatus::Ok,

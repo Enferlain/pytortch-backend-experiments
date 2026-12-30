@@ -550,6 +550,38 @@ def frexp_component(node):
     )
 
 
+def scan_component(node):
+    """``getitem(scan(dtypes, ...), k)``: one output element of an associative scan tuple."""
+    source = node.args[0] if node.args else None
+    if not (node.target is operator.getitem and type(node.args[1]) is int):
+        return False
+    if getattr(source, "op", None) == "call_module" and str(
+        getattr(source, "target", "")
+    ).startswith("scan"):
+        return 0 <= node.args[1] < len(source.args[0])
+    return (
+        getattr(source, "op", None) == "call_method"
+        and source.target == "scan"
+        and 0 <= node.args[1] < len(source.args[1])
+    )
+
+
+def _is_scan_node(node):
+    from torch._inductor import ir
+
+    return isinstance(node, SchedulerNode) and isinstance(
+        getattr(getattr(node, "node", None), "data", None), ir.Scan
+    )
+
+
+def _is_split_scan_node(node):
+    from torch._inductor import ir
+
+    return isinstance(node, SchedulerNode) and isinstance(
+        getattr(getattr(node, "node", None), "data", None), ir.SplitScan
+    )
+
+
 # Integer and bool value dtypes, (signed, width), from the compiler's table.
 INTEGERS = {
     dtypes.BY_NAME[name].torch_dtype: v for name, v in descriptor.INTEGERS.items()
@@ -776,6 +808,13 @@ PATHS = {
         indirect=True, atomic=False, storage=REDUCTION_STORAGE, allow_fp8=False
     ),
     "reduction": Path(storage=REDUCTION_STORAGE, allow_fp8=False),
+    "scan": Path(
+        extra_ops=("scan",),
+        indirect=True,
+        atomic=False,
+        storage=VALUES,
+        allow_fp8=False,
+    ),
     "pointwise": Path(),
 }
 
@@ -968,7 +1007,12 @@ def node_reasons(node):
         # CPU scheduler nodes are lowered by Inductor's CPU backend, not CubeCL.
         return
     has_atomic = _node_has_atomic_add(node)
-    if call_methods(node) & RNG_OPS:
+    if _is_scan_node(node):
+        if has_atomic or (call_methods(node) & RNG_OPS):
+            yield "atomic_add or RNG inside scan unsupported"
+            return
+        yield from scan_reasons(node)
+    elif call_methods(node) & RNG_OPS:
         if has_atomic:
             yield "atomic_add inside RNG unsupported"
             return
@@ -1048,6 +1092,130 @@ def indirect_reasons(node):
         ):
             yield "unsupported atomic dtype or deterministic-mode incompatibility"
     yield from body_reasons(node, PATHS["indirect"])
+
+
+def _validate_scan_combine_fn(dtypes, combine_fn):
+    """Dry-run ``combine_fn`` under a pure-op admission proxy, refusing impure ops."""
+    from torch._inductor.ops_handler import DefaultHandler
+    from torch._inductor.virtualized import OpsValue
+
+    forbidden_ops = frozenset(
+        {
+            "load",
+            "store",
+            "store_reduction",
+            "atomic_add",
+            "rand",
+            "randn",
+            "rand_eager",
+            "randint64",
+            "load_seed",
+            "bucketize",
+            "indirect_indexing",
+            "reduction",
+            "scan",
+            "sort",
+            "masked",
+            "index_expr",
+            "device_assert_async",
+            "check_bounds",
+        }
+    )
+
+    class _ProbeVal:
+        def __init__(self, dt):
+            self.dtype = dt
+
+    class _PureCombineProxy(DefaultHandler):
+        def _default(self, name, args, kwargs):
+            if name in forbidden_ops or name not in OPS:
+                raise UnsupportedCubeCL(
+                    f"impure or unsupported op {name!r} inside scan combine_fn"
+                )
+            unwrapped = [a.value if isinstance(a, OpsValue) else a for a in args]
+            if name == "constant":
+                return _ProbeVal(unwrapped[1])
+            if name in CONVERSIONS:
+                dst = unwrapped[1]
+                if dst not in VALUES:
+                    raise UnsupportedCubeCL(
+                        f"unsupported dtype {dst} inside scan combine_fn"
+                    )
+                return _ProbeVal(dst)
+            if name == "where":
+                t1 = unwrapped[1].dtype if isinstance(unwrapped[1], _ProbeVal) else None
+                t2 = unwrapped[2].dtype if isinstance(unwrapped[2], _ProbeVal) else None
+                if t1 is not None and t2 is not None:
+                    return _ProbeVal(torch.promote_types(t1, t2))
+                if t1 is not None or t2 is not None:
+                    return _ProbeVal(t1 if t1 is not None else t2)
+                raise UnsupportedCubeCL("untyped where inside scan combine_fn")
+            if name in COMPARISONS or name in (
+                "isnan",
+                "isinf",
+                "logical_and",
+                "logical_or",
+                "logical_not",
+            ):
+                return _ProbeVal(torch.bool)
+            dts = [u.dtype for u in unwrapped if isinstance(u, _ProbeVal)]
+            if not dts:
+                raise UnsupportedCubeCL(f"untyped op {name!r} inside scan combine_fn")
+            out_dt = dts[0]
+            for dt in dts[1:]:
+                out_dt = torch.promote_types(out_dt, dt)
+            return _ProbeVal(out_dt)
+
+    upcast = bool(config.triton.codegen_upcast_to_fp32)
+    probe_dts = tuple(
+        torch.float32 if (upcast and dt in (torch.float16, torch.bfloat16)) else dt
+        for dt in dtypes
+    )
+    lhs = tuple(OpsValue(_ProbeVal(dt)) for dt in probe_dts)
+    rhs = tuple(OpsValue(_ProbeVal(dt)) for dt in probe_dts)
+    with V.set_ops_handler(_PureCombineProxy()):
+        out = combine_fn(lhs, rhs)
+    if not isinstance(out, (tuple, list)) or len(out) != len(dtypes):
+        raise UnsupportedCubeCL("scan combine_fn output tuple length mismatch")
+
+
+def scan_reasons(node):
+    ir_node = node.node.data
+    dtypes = tuple(ir_node.dtypes)
+    if not (1 <= len(dtypes) <= 4):
+        yield f"scan tuple arity {len(dtypes)} outside supported range 1..=4"
+        return
+    if _is_split_scan_node(node) and len(dtypes) != 1:
+        yield f"SplitScan requires tuple arity 1, got {len(dtypes)}"
+        return
+    if isinstance(node, SchedulerNode):
+        _, reductions = node.get_ranges()
+        if len(reductions) != 1:
+            yield f"scan requires 1 reduction dimension, got {len(reductions)}"
+            return
+    for dt in dtypes:
+        if dt not in VALUES:
+            yield f"unsupported scan dtype {dt}"
+            return
+    for subblock_name, subblock in node._body.subblocks.items():
+        if not str(subblock_name).startswith("masked_subblock"):
+            yield f"scan subblock {subblock_name} unsupported"
+            return
+        for op in subblock.graph.nodes:
+            if (op.op == "call_method" and op.target == "scan") or (
+                op.op == "call_module" and str(op.target).startswith("scan")
+            ):
+                yield "ops.scan inside ops.masked is unsupported"
+                return
+    indirect_syms = set(node._body.indirect_vars)
+    if indirect_syms and any(
+        getattr(d, "index", None) is not None
+        and (sympy.sympify(d.index).free_symbols & indirect_syms)
+        for d in node.read_writes.writes
+    ):
+        yield "indirect store inside scan unsupported"
+        return
+    yield from body_reasons(node, PATHS["scan"])
 
 
 def reduction_reasons(node):
@@ -1169,6 +1337,7 @@ def body_reasons(n, path):
                 op.target != "get_index"
                 and not str(op.target).startswith("masked_subblock")
                 and not (path.indirect and str(op.target).startswith("set_indirect"))
+                and not ("scan" in path.extra_ops and str(op.target).startswith("scan"))
             ):
                 return f"operation subblock {op.target} unsupported"
         elif op.op == "call_function" and (
@@ -1176,6 +1345,7 @@ def body_reasons(n, path):
             or online_softmax_component(op)
             or arg_component(op)
             or frexp_component(op)
+            or scan_component(op)
         ):
             pass
         elif op.op not in ("placeholder", "output", "get_attr"):
@@ -1329,6 +1499,25 @@ def body_reasons(n, path):
                         f"unsupported identity operand (identity over {src_ty})"
                     )
                 types[operation] = src_ty
+            elif target == "scan":
+                dtypes = tuple(operation.args[1])
+                combine_fn = operation.args[2]
+                values = operation.args[3]
+                if not (1 <= len(dtypes) <= 4):
+                    raise UnsupportedCubeCL(
+                        f"scan tuple arity {len(dtypes)} outside supported range 1..=4"
+                    )
+                if not isinstance(values, (tuple, list)) or len(values) != len(dtypes):
+                    raise UnsupportedCubeCL("scan values tuple length mismatch")
+                for dt, v in zip(dtypes, values, strict=True):
+                    if dt not in VALUES:
+                        raise UnsupportedCubeCL(f"unsupported scan dtype {dt}")
+                    if types.get(v) not in VALUES:
+                        raise UnsupportedCubeCL(
+                            f"unsupported scan input dtype {types.get(v)}"
+                        )
+                _validate_scan_combine_fn(dtypes, combine_fn)
+                types[operation] = dtypes
             elif target == "bucketize":
                 val_ty = types.get(operation.args[1])
                 boundaries = operation.args[2]
@@ -1432,9 +1621,39 @@ def body_reasons(n, path):
                     if result == "same"
                     else result
                 )
+        elif operation.op == "call_module" and str(operation.target).startswith("scan"):
+            dtypes = tuple(operation.args[0])
+            values = operation.args[1]
+            if not (1 <= len(dtypes) <= 4):
+                raise UnsupportedCubeCL(
+                    f"scan tuple arity {len(dtypes)} outside supported range 1..=4"
+                )
+            if not isinstance(values, (tuple, list)) or len(values) != len(dtypes):
+                raise UnsupportedCubeCL("scan values tuple length mismatch")
+            for dt, v in zip(dtypes, values, strict=True):
+                if dt not in VALUES:
+                    raise UnsupportedCubeCL(f"unsupported scan dtype {dt}")
+                if types.get(v) not in VALUES:
+                    raise UnsupportedCubeCL(
+                        f"unsupported scan input dtype {types.get(v)}"
+                    )
+            shim = body.submodules.get(operation.target)
+            combine_fn = (
+                shim.clone.keywords.get("combine_fn")
+                if shim is not None and hasattr(shim, "clone")
+                else None
+            )
+            if combine_fn is None:
+                raise UnsupportedCubeCL("scan shim missing combine_fn")
+            _validate_scan_combine_fn(dtypes, combine_fn)
+            types[operation] = dtypes
         elif operation.op == "call_function" and frexp_component(operation):
             source, index = operation.args
             types[operation] = types.get(source) if index == 0 else torch.int32
+        elif operation.op == "call_function" and scan_component(operation):
+            source, index = operation.args
+            scan_dts = types.get(source)
+            types[operation] = scan_dts[index]
         elif operation.op == "call_function" and arg_component(operation):
             source, index = operation.args
             types[operation] = types.get(source) if index == 0 else torch.int64
@@ -1558,8 +1777,85 @@ def _node_uses_fp8(node):
 
 def fusion_allowed(a, b):
     nodes = [*a.get_nodes(), *b.get_nodes()]
+    scan_nodes = [n for n in nodes if _is_scan_node(n)]
+    if scan_nodes:
+        # Scan / SplitScan may fuse with sibling multi-output scan nodes and
+        # same-extent pointwise prologues/epilogues (including read-only
+        # indirect loads such as masked_scatter's _unsafe_masked_index), while
+        # refusing reductions, atomics, RNG, bucketize, indirect stores, or
+        # distinct scan operations.
+        scan_reason = None
+        for n in nodes:
+            if not isinstance(n, SchedulerNode):
+                scan_reason = "extern fusion with scan unsupported"
+                break
+            methods = call_methods(n)
+            if _node_has_atomic_add(n) or (methods & RNG_OPS) or "bucketize" in methods:
+                scan_reason = "atomic/RNG/bucketize fusion with scan unsupported"
+                break
+            if n.is_reduction() and not _is_scan_node(n):
+                scan_reason = "reduction fusion with scan unsupported"
+                break
+            indirect_syms = set(n._body.indirect_vars)
+            if indirect_syms and any(
+                getattr(d, "index", None) is not None
+                and (sympy.sympify(d.index).free_symbols & indirect_syms)
+                for d in n.read_writes.writes
+            ):
+                scan_reason = "indirect store fusion with scan unsupported"
+                break
+        if scan_reason is None:
+            ref = scan_nodes[0].node.data
+            for sn in scan_nodes[1:]:
+                cur = sn.node.data
+                if (
+                    type(cur) is not type(ref)
+                    or cur.dtypes != ref.dtypes
+                    or cur.combine_fn is not ref.combine_fn
+                    or cur.inner_fns != ref.inner_fns
+                    or cur.size != ref.size
+                    or cur.ranges != ref.ranges
+                    or cur.scan_ranges != ref.scan_ranges
+                ):
+                    scan_reason = "multiple distinct scans in one kernel unsupported"
+                    break
+        if scan_reason is None:
+            outer, extent = scan_nodes[0].group[1]
+            for n in nodes:
+                if n.group[1] not in ((outer, extent), (outer * extent, 1)):
+                    scan_reason = "unsupported scan fusion iteration domain"
+                    break
+        if scan_reason is None:
+            for n in nodes:
+                if (r := node_reason(n)) is not None:
+                    scan_reason = r
+                    break
+                if _node_uses_fp8(n):
+                    scan_reason = "FP8 unsupported inside scan kernel"
+                    break
+                for d in n.read_writes.reads | n.read_writes.writes:
+                    if hasattr(d, "name") and not V.graph.is_unspec_arg(d.name):
+                        dt = V.graph.get_dtype(_real_buffer_name(d.name, n))
+                        if dt not in VALUES:
+                            scan_reason = (
+                                f"tensor storage dtype {dt} unsupported in scan kernel"
+                            )
+                            break
+                if scan_reason is not None:
+                    break
+        if scan_reason is not None:
+            TRACE.append(
+                {
+                    "event": "capability",
+                    "boundary": "fusion",
+                    "decision": "reject",
+                    "nodes": [a.get_name(), b.get_name()],
+                    "reason": scan_reason,
+                }
+            )
+            return False
     # Indirect/atomic nodes never fuse until separate effect-safe proof exists.
-    if any(
+    elif any(
         isinstance(n, SchedulerNode)
         and (n._body.indirect_vars or _node_has_atomic_add(n))
         for n in nodes

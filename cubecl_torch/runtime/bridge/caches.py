@@ -128,5 +128,5 @@ class _PreparedHandleCache:
         return len(self._snap)
 
     def __del__(self):
-        with contextlib.suppress(AttributeError, TypeError, OSError):
+        with contextlib.suppress(AttributeError, KeyError, TypeError, OSError):
             self.clear()

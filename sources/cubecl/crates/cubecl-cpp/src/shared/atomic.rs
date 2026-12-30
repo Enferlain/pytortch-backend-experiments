@@ -1,7 +1,10 @@
 use cubecl_core::{
     self as cubecl,
     ir::{
-        dialect::{atomic::*, synchronization::SyncScope},
+        dialect::{
+            atomic::*,
+            synchronization::{MemoryOrder, SyncScope},
+        },
         interfaces::TypedExt,
         prelude::*,
     },
@@ -61,6 +64,22 @@ fn atomic_store<T: Numeric + CubeNeg, N: Size>(
     ptr.exchange_at(value, sync);
 }
 
+fn cuda_ptx_scope(scope: SyncScope) -> &'static str {
+    match scope {
+        SyncScope::Unit | SyncScope::Plane | SyncScope::Cube => "cta",
+        SyncScope::Device => "gpu",
+        SyncScope::System => "sys",
+    }
+}
+
+fn hip_memory_scope(scope: SyncScope) -> &'static str {
+    match scope {
+        SyncScope::Unit | SyncScope::Plane | SyncScope::Cube => "__HIP_MEMORY_SCOPE_WORKGROUP",
+        SyncScope::Device => "__HIP_MEMORY_SCOPE_AGENT",
+        SyncScope::System => "__HIP_MEMORY_SCOPE_SYSTEM",
+    }
+}
+
 /// Whether a store of the atomic `op` is a plain volatile store rather than an exchange: on CUDA,
 /// for the one- and two-byte values `atomicExch` has no overload for. PTX gives `st.volatile` the
 /// semantics of `st.relaxed.sys`, the same rule the atomic load relies on.
@@ -71,7 +90,37 @@ fn stores_volatile(ctx: &Context, op: &AtomicStoreOp) -> bool {
 shared_op!(AtomicStoreOp, |op, ctx| {
     let ptr = op.ptr(ctx).name(ctx);
     let value = op.value(ctx).name(ctx);
-    let uint_ty = match op.value(ctx).get_type(ctx).size(ctx) {
+    let size = op.value(ctx).get_type(ctx).size(ctx);
+    if let Some(order) = atomic_order(ctx, op.get_operation()) {
+        assert!(
+            matches!(order, MemoryOrder::Release | MemoryOrder::AcqRel),
+            "ordered atomic store requires Release or AcqRel, got {order:?}"
+        );
+        let scope = atomic_scope(ctx, op.get_operation());
+        let (uint_ty, ptx_ty, ptx_reg) = match size {
+            4 => ("uint32_t", "u32", "r"),
+            8 => ("uint64_t", "u64", "l"),
+            other => panic!("ordered atomic store supports 4- or 8-byte values, got {other}"),
+        };
+        return match ctx.target() {
+            Target::Cuda => {
+                let ptx_scope = cuda_ptx_scope(scope);
+                format!(
+                    "{{ const auto _ord_in = {value}; const {uint_ty} _ord_val = reinterpret_cast<const {uint_ty}&>(_ord_in); \
+                     asm volatile(\"st.release.{ptx_scope}.{ptx_ty} [%0], %1;\" :: \"l\"({ptr}), \"{ptx_reg}\"(_ord_val) : \"memory\"); }}\n"
+                )
+            }
+            Target::Hip => {
+                let hip_scope = hip_memory_scope(scope);
+                format!(
+                    "{{ const auto _ord_in = {value}; __hip_atomic_store(reinterpret_cast<{uint_ty}*>({ptr}), \
+                     reinterpret_cast<const {uint_ty}&>(_ord_in), __ATOMIC_RELEASE, {hip_scope}); }}\n"
+                )
+            }
+            other => panic!("ordered atomic store is unsupported on target {other:?}"),
+        };
+    }
+    let uint_ty = match size {
         1 => "uint8_t",
         2 => "uint16_t",
         _ => unreachable!("only a one- or two-byte store is left unlowered"),
@@ -86,7 +135,7 @@ shared_op!(AtomicStoreOp, |op, ctx| {
 #[op_interface_impl]
 impl LowerOp for AtomicStoreOp {
     fn should_lower(&self, ctx: &Context) -> bool {
-        !stores_volatile(ctx, self)
+        atomic_order(ctx, self.get_operation()).is_none() && !stores_volatile(ctx, self)
     }
 
     fn lower(&self, scope: &Scope) -> Vec<Value> {
@@ -128,7 +177,38 @@ lower_atomic_sub!(AtomicFSubOp, atomic_f_sub);
 shared_op_with_out!(AtomicLoadOp, |op, ctx| {
     let ptr = op.ptr(ctx).name(ctx);
     let out_ty = op.get_result(ctx).get_type(ctx);
-    let uint_ty = match out_ty.size(ctx) {
+    let size = out_ty.size(ctx);
+    if let Some(order) = atomic_order(ctx, op.get_operation()) {
+        assert!(
+            matches!(order, MemoryOrder::Acquire | MemoryOrder::AcqRel),
+            "ordered atomic load requires Acquire or AcqRel, got {order:?}"
+        );
+        let scope = atomic_scope(ctx, op.get_operation());
+        let (uint_ty, ptx_ty, ptx_reg) = match size {
+            4 => ("uint32_t", "u32", "r"),
+            8 => ("uint64_t", "u64", "l"),
+            other => panic!("ordered atomic load supports 4- or 8-byte values, got {other}"),
+        };
+        return match ctx.target() {
+            Target::Cuda => {
+                let ptx_scope = cuda_ptx_scope(scope);
+                scoped_block! {
+                    format!("{uint_ty} tmp;")
+                    format!("asm volatile(\"ld.acquire.{ptx_scope}.{ptx_ty} %0, [%1];\" : \"={ptx_reg}\"(tmp) : \"l\"({ptr}) : \"memory\");")
+                    format!("return reinterpret_cast<const {}&>(tmp);", out_ty.to_cpp(ctx))
+                }
+            }
+            Target::Hip => {
+                let hip_scope = hip_memory_scope(scope);
+                scoped_block! {
+                    format!("const {uint_ty} tmp = __hip_atomic_load(reinterpret_cast<{uint_ty} const*>({ptr}), __ATOMIC_ACQUIRE, {hip_scope});")
+                    format!("return reinterpret_cast<const {}&>(tmp);", out_ty.to_cpp(ctx))
+                }
+            }
+            other => panic!("ordered atomic load is unsupported on target {other:?}"),
+        };
+    }
+    let uint_ty = match size {
         1 => "uint8_t",
         2 => "uint16_t",
         4 => "uint32_t",
@@ -326,5 +406,63 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(source.contains("atomicExch"), "{source}");
+    }
+
+    #[cube]
+    fn ordered_u64_pair() {
+        let buf = Shared::<[Atomic<u64>]>::new_slice(4usize);
+        let mut out = Shared::<[u64]>::new_slice(4usize);
+        buf[0usize].store_ordered(
+            42u64,
+            comptime![MemoryOrder::Release],
+            comptime![SyncScope::Device],
+        );
+        let v = buf[0usize].load_ordered(
+            comptime![MemoryOrder::Acquire],
+            comptime![SyncScope::Device],
+        );
+        out[0usize] = v;
+    }
+
+    fn ordered_u64_kernel() -> KernelDefinition {
+        let builder = KernelBuilder::new(KernelSettings::new(
+            Dim3::new_1d(32),
+            ExecutionMode::Checked,
+            AddressType::U32,
+        ));
+        ordered_u64_pair::expand(&builder.scope);
+        builder.build()
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn ordered_u64_atomic_emits_device_release_acquire_ptx_on_cuda() {
+        let source = CppCompiler::<Cuda>::default()
+            .compile(ordered_u64_kernel(), &CompilationOptions::default())
+            .unwrap()
+            .to_string();
+        assert!(source.contains("st.release.gpu.u64"), "{source}");
+        assert!(source.contains("ld.acquire.gpu.u64"), "{source}");
+    }
+
+    #[cfg(feature = "hip")]
+    #[test]
+    fn ordered_u64_atomic_emits_agent_release_acquire_on_hip() {
+        let source = CppCompiler::<Hip>::default()
+            .compile(ordered_u64_kernel(), &CompilationOptions::default())
+            .unwrap()
+            .to_string();
+        assert!(
+            source.contains("__hip_atomic_store")
+                && source.contains("__ATOMIC_RELEASE")
+                && source.contains("__HIP_MEMORY_SCOPE_AGENT"),
+            "{source}"
+        );
+        assert!(
+            source.contains("__hip_atomic_load")
+                && source.contains("__ATOMIC_ACQUIRE")
+                && source.contains("__HIP_MEMORY_SCOPE_AGENT"),
+            "{source}"
+        );
     }
 }

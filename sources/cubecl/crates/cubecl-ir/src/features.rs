@@ -35,6 +35,12 @@ pub struct Features {
     /// synchronization is a cube barrier and nothing more, which is all WebGPU's memory model
     /// promises, so a kernel whose cubes hand each other data must ask before it runs.
     pub device_memory_scope: bool,
+    /// Whether device-scoped Release/Acquire atomic loads & stores (`ld.acquire.gpu` /
+    /// `st.release.gpu` on CUDA `sm_70+`, `__hip_atomic_{load,store}` at
+    /// `__HIP_MEMORY_SCOPE_AGENT` on HIP C++) and resident-CTA forward progress for
+    /// single-pass decoupled lookback are supported.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub device_acquire_release_atomics: bool,
     /// Tensor Memory Accelerator supported features
     pub tma: EnumSet<Tma>,
     /// Whether vectors can be read from / stored to addresses not aligned

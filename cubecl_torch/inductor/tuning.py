@@ -1116,12 +1116,17 @@ def compile_kernel(
         key = (*key, canonical(layouts))
     with LOCK:
         if key not in CACHE:
-            CACHE[key] = AutotunedKernel(
-                semantic,
-                device,
-                policy,
-                reduction_context=reduction_context,
-                numerics=numerics,
-                layouts=layouts,
-            )
+            if semantic.get("kind") == "scan":
+                from cubecl_torch.inductor.bridged import BridgedScanKernel
+
+                CACHE[key] = BridgedScanKernel(semantic, device, numerics=numerics)
+            else:
+                CACHE[key] = AutotunedKernel(
+                    semantic,
+                    device,
+                    policy,
+                    reduction_context=reduction_context,
+                    numerics=numerics,
+                    layouts=layouts,
+                )
         return CACHE[key]

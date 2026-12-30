@@ -24,6 +24,8 @@ mod fused;
 mod fusion;
 mod prepared_ffi;
 mod reduce_ffi;
+mod scan;
+mod scan_ffi;
 #[cfg(test)]
 mod tests;
 
@@ -42,4 +44,8 @@ pub use prepared_ffi::{
 pub use reduce_ffi::{
     bridge_fused_reduce, bridge_fused_reduce_candidates, bridge_reduce_candidates,
     bridge_reduce_launch, bridge_test_add_one,
+};
+pub use scan_ffi::{
+    bridge_launch_prepared_scan, bridge_prepare_scan, bridge_scan_launch,
+    bridge_scan_workspace_words,
 };

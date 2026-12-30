@@ -266,6 +266,51 @@ def _load():
     lib.bridge_release_prepared.argtypes = [C.c_uint32, C.c_uint64]
     lib.bridge_prepared_count.argtypes = [C.c_uint32]
     lib.bridge_prepared_count.restype = C.c_int64
+    lib.bridge_scan_workspace_words.argtypes = [
+        C.c_uint32,
+        C.c_char_p,
+        C.c_uint64,
+        C.c_uint64,
+        C.POINTER(C.c_uint64),
+    ]
+    lib.bridge_scan_launch.argtypes = [
+        C.c_uint32,
+        C.c_uint64,
+        C.c_char_p,
+        C.POINTER(C.c_uint64),
+        C.POINTER(C.c_uint64),
+        C.c_uint32,
+        C.POINTER(C.c_int64),
+        C.c_uint32,
+        C.c_uint64,
+        C.c_uint64,
+        C.c_uint64,
+        C.c_uint64,
+        *(C.c_int32,) * 3,
+    ]
+    lib.bridge_prepare_scan.argtypes = [
+        C.c_uint32,
+        C.c_char_p,
+        C.c_uint64,
+        C.c_uint64,
+        *(C.c_int32,) * 3,
+        C.POINTER(C.c_uint64),
+        C.POINTER(C.c_uint64),
+    ]
+    lib.bridge_launch_prepared_scan.argtypes = [
+        C.c_uint32,
+        C.c_uint64,
+        C.c_uint64,
+        C.POINTER(C.c_uint64),
+        C.POINTER(C.c_uint64),
+        C.c_uint32,
+        C.POINTER(C.c_int64),
+        C.c_uint32,
+        C.c_uint64,
+        C.c_uint64,
+        C.c_uint64,
+        C.c_uint64,
+    ]
     _check(lib, lib.bridge_set_allocator(*_CALLBACKS))
     return lib
 

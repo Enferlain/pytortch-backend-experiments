@@ -1,0 +1,27 @@
+[package]
+authors = ["CubeCL Contributors"]
+categories = ["science", "mathematics", "algorithms"]
+description = "CubeK: Cooperative Scan and Decoupled-Lookback SplitScan Kernels"
+edition.workspace = true
+keywords = []
+license.workspace = true
+name = "cubek-scan"
+version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["std", "cubecl/default"]
+std = ["cubecl/std", "thiserror/std"]
+
+[dependencies]
+cubek-std = { workspace = true }
+cubecl = { workspace = true }
+serde = { workspace = true }
+half = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+cubecl = { workspace = true, features = ["test-runtime"] }
+cubecl-common = { workspace = true }

@@ -124,6 +124,13 @@ from cubecl_torch.runtime.bridge.prepared import (  # noqa: F401
     prepared_count,
     release_prepared,
 )
+from cubecl_torch.runtime.bridge.scan import (  # noqa: F401
+    _launch_prepared_scan_validated,
+    _scan_launch_validated,
+    prepare_scan,
+    scan_launch,
+    scan_workspace_words,
+)
 
 __all__ = [
     "ALIGNMENT",
@@ -142,10 +149,13 @@ __all__ = [
     "library_path",
     "prepare_composed_reduce",
     "prepare_reduce",
+    "prepare_scan",
     "prepared_count",
     "reduce_candidates",
     "reduce_launch",
     "release_prepared",
+    "scan_launch",
+    "scan_workspace_words",
     "set_observer",
     "sum_rows",
     "sum_rows_unchecked",
