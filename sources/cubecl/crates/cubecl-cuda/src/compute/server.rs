@@ -96,7 +96,7 @@ fn stage_info_resource(
     let staged = match stream.info_memory.stage(&words, mode, update) {
         Ok(staged) => staged,
         Err(err @ IoError::PageUpdateForbidden { .. }) => {
-            stream.capturing.fail(err.clone().into());
+            stream.capturing.refuse_page(err.clone());
             return Err(err.into());
         }
         Err(err) => return Err(err.into()),

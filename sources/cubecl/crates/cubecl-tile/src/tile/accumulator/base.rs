@@ -201,12 +201,21 @@ pub fn sum_instruction(this: &Tile) -> comptime_type!(Instruction) {
 }
 
 #[cube]
+pub fn prefers_unrolled_steps(this: &Tile) -> comptime_type!(bool) {
+    let instruction = sum_instruction(this);
+    let ((rows, columns), _, _) = this.fragment_grid();
+    let target = comptime::target_properties().comptime();
+    comptime!(rows > 1 && columns > 1 && instruction.loads_fragments_as_stated(&target))
+}
+
+#[cube]
 pub fn rescaled_accumulator<EA: Numeric>(
     this: &Tile,
     lhs: &Tile,
     rhs: &Tile,
     #[comptime] semiring: Semiring,
     #[comptime] scratch: Scratch,
+    #[comptime] decoded: Option<ElemType>,
 ) -> Tile {
     let sum = opened_accumulator::<EA>(
         this,
@@ -214,7 +223,7 @@ pub fn rescaled_accumulator<EA: Numeric>(
         rhs,
         semiring,
         comptime!(OpenedBy::RescaledAccumulator),
-        comptime!(None),
+        decoded,
     );
     let instruction = sum.sum_instruction();
     let bounced = comptime!(instruction.takes_scratch());
