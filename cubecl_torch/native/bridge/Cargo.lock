@@ -1141,6 +1141,9 @@ dependencies = [
  "cubecl-common",
  "cubecl-environment",
  "cubecl-stage0",
+ "cubek-compose",
+ "cubek-matmul",
+ "cubek-microkernel",
  "cubek-reduce",
  "cubek-scan",
  "cubek-sort",
@@ -1194,6 +1197,20 @@ dependencies = [
  "cubecl",
  "cubek-microkernel",
  "cubek-std",
+ "serde",
+]
+
+[[package]]
+name = "cubek-matmul"
+version = "0.4.0-pre.4"
+dependencies = [
+ "cubecl",
+ "cubecl-common",
+ "cubecl-environment",
+ "cubek-compose",
+ "cubek-microkernel",
+ "cubek-std",
+ "half",
  "serde",
 ]
 

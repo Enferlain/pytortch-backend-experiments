@@ -7,25 +7,64 @@ import sympy
 from torch._inductor import config
 from torch._inductor.choices import InductorChoices
 from torch._inductor.runtime.hints import DeviceProperties
+from torch._inductor.select_algorithm import ExternKernelChoice
 from torch._inductor.virtualized import V
 from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 
 from cubecl_torch.inductor.diagnostics import TraceLog
+from cubecl_torch.inductor.templates import maybe_make_cubecl_matmul_caller
 
 EVENTS = TraceLog()
 
 
 class CubeCLChoices(InductorChoices):
+    def __init__(self, *, guarded_splits: bool = True):
+        super().__init__()
+        self._guarded_splits = bool(guarded_splits)
+
     @staticmethod
     def uuid():
         return (
-            "cubecl-split-regimes-v1:"
+            "cubecl-split-regimes-v2:"
             + hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
         )
+
+    def get_template_configs(
+        self,
+        kernel_inputs,
+        templates,
+        op_name,
+        kwarg_overrides=None,
+    ):
+        choices = super().get_template_configs(
+            kernel_inputs,
+            templates,
+            op_name,
+            kwarg_overrides=kwarg_overrides,
+        )
+        # Inject one metadata-only CubeCL template caller alongside the ATen
+        # extern choice (zero compile/benchmark cost at lowering time). Firing
+        # only when an ExternKernelChoice is in `templates` guarantees we inject
+        # once per op even when `tuned_addmm` invokes `get_template_configs` twice.
+        if (
+            op_name in ("mm", "addmm", "bmm", "baddbmm")
+            and any(isinstance(t, ExternKernelChoice) for t in templates)
+            and kernel_inputs.device_type == "cuda"
+            and str(config.cuda_backend).startswith("cubecl_torch_")
+        ):
+            layout = kernel_inputs.output_layout(flexible=False)
+            cubecl_caller = maybe_make_cubecl_matmul_caller(
+                op_name, kernel_inputs, layout
+            )
+            if cubecl_caller is not None:
+                choices.append(cubecl_caller)
+        return choices
 
     def prepare_reduction_split(
         self, device, reduction_numel, numel, reduction_numel_hint, numel_hint
     ):
+        if not self._guarded_splits:
+            return
         # Guard original single-axis extents, not Inductor-generated partial
         # extents. Partials retain the captured logical split within this regime.
         sizes = V.graph.sizevars
@@ -105,6 +144,15 @@ class CubeCLChoices(InductorChoices):
         reduction_numel,
         numel,
     ):
+        if not self._guarded_splits:
+            return super().reduction_split_factor_with_extents(
+                device,
+                reduction_numel_hint,
+                numel_hint,
+                inner_reduction,
+                reduction_numel=reduction_numel,
+                numel=numel,
+            )
         props = DeviceProperties.create(device)
         planning = (
             getattr(self, "planning_hints", {})

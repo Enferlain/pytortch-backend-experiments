@@ -2,6 +2,7 @@
 
 use crate::composed;
 use crate::fused;
+use crate::matmul;
 use crate::scan;
 use crate::sort;
 use cubecl::FpCompilation;
@@ -67,6 +68,18 @@ pub(crate) struct PreparedSortEntry {
     pub(crate) fp: FpCompilation,
 }
 
+/// Prepared CubeK standalone matmul entry on shared [`CompiledComposeLaunch`].
+pub(crate) struct PreparedMatmulEntry {
+    pub(crate) prepared: matmul::PreparedMatmul,
+    pub(crate) fp: FpCompilation,
+}
+
+/// Prepared CubeK fused-epilogue matmul entry on shared [`CompiledComposeLaunch`].
+pub(crate) struct PreparedFusedMatmulEntry {
+    pub(crate) prepared: matmul::PreparedFusedMatmul,
+    pub(crate) fp: FpCompilation,
+}
+
 /// One device-scoped prepared launch entry stored in [`PreparedTable`].
 pub(crate) enum PreparedEntry {
     Reduce(PreparedReduceEntry),
@@ -74,6 +87,8 @@ pub(crate) enum PreparedEntry {
     ComposedReduce(Box<PreparedComposedEntry>),
     Scan(Box<PreparedScanEntry>),
     Sort(Box<PreparedSortEntry>),
+    Matmul(Box<PreparedMatmulEntry>),
+    FusedMatmul(Box<PreparedFusedMatmulEntry>),
 }
 
 /// Bounded per-device prepared handle table (`MAX_PREPARED_HANDLES`, FIFO

@@ -22,6 +22,8 @@ mod device;
 mod ffi;
 mod fused;
 mod fusion;
+mod matmul;
+mod matmul_ffi;
 mod prepared_ffi;
 mod reduce_ffi;
 mod scan;
@@ -38,6 +40,10 @@ pub use composed_ffi::{
 pub use device::{bridge_init, bridge_set_allocator, bridge_set_observer};
 pub use ffi::{
     AllocateFn, BRIDGE_ERR_STALE_HANDLE, CompiledFn, FreeFn, bridge_free_string, bridge_last_error,
+};
+pub use matmul_ffi::{
+    bridge_launch_prepared_matmul, bridge_matmul_candidates, bridge_prepare_fused_matmul,
+    bridge_prepare_matmul,
 };
 pub use prepared_ffi::{
     bridge_launch_prepared, bridge_prepare_composed_reduce, bridge_prepare_fused_reduce,

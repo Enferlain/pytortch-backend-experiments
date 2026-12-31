@@ -57,8 +57,49 @@ _COMPILED = C.CFUNCTYPE(
 )
 
 
+def _in_cudagraph_tree_warmup(device):
+    """True if Inductor's cudagraph_trees currently routes this thread's
+    allocations to a graph-private memory pool during non-capturing warmup."""
+    cgt = sys.modules.get("torch._inductor.cudagraph_trees")
+    if cgt is None:
+        return False
+    get_mgr = getattr(cgt, "get_manager", None)
+    if get_mgr is None:
+        return False
+    try:
+        mgr = get_mgr(int(device), create_if_none_exists=False)
+    except Exception:  # noqa: BLE001
+        return False
+    return mgr is not None and getattr(mgr, "active_warmup_function", None) is not None
+
+
+def _alloc_default_pool(size, device, stream):
+    """Allocate via PyTorch's default CUDA pool on a neutral thread so
+    CubeCL's stream-lifetime metadata pages never leak into cudagraph_trees'
+    thread-local memory pool during warmup."""
+    result = [0]
+
+    def _worker():
+        try:
+            result[0] = torch.cuda.caching_allocator_alloc(size, device, stream)
+        except (torch.OutOfMemoryError, RuntimeError):
+            result[0] = 0
+
+    th = threading.Thread(target=_worker, daemon=True)
+    th.start()
+    th.join()
+    return result[0]
+
+
+def _device_capturing(device):
+    with torch.cuda.device(int(device)):
+        return bool(torch.cuda.is_current_stream_capturing())
+
+
 def _allocate(size, stream, device):
     try:
+        if not _device_capturing(device) and _in_cudagraph_tree_warmup(device):
+            return _alloc_default_pool(size, device, stream)
         return torch.cuda.caching_allocator_alloc(size, device, stream)
     except (torch.OutOfMemoryError, RuntimeError):  # CubeCL sees no memory.
         return 0
@@ -349,6 +390,73 @@ def _load():
         C.c_uint32,
         C.c_uint64,
         C.c_uint64,
+    ]
+    lib.bridge_matmul_candidates.argtypes = [
+        C.c_uint32,
+        *(C.POINTER(C.c_uint64),) * 4,
+        C.c_uint32,
+        *(C.c_char_p,) * 4,
+        C.c_int32,
+        C.c_int32,
+        C.c_uint32,
+        C.POINTER(C.c_void_p),
+    ]
+    lib.bridge_prepare_matmul.argtypes = [
+        C.c_uint32,
+        C.c_uint64,
+        C.c_uint64,
+        C.c_uint64,
+        C.POINTER(C.c_uint64),
+        C.POINTER(C.c_uint64),
+        C.c_uint64,
+        C.c_uint64,
+        C.POINTER(C.c_uint64),
+        C.POINTER(C.c_uint64),
+        C.c_uint64,
+        C.c_uint64,
+        C.POINTER(C.c_uint64),
+        C.POINTER(C.c_uint64),
+        C.c_uint32,
+        *(C.c_char_p,) * 3,
+        C.c_int32,
+        C.c_char_p,
+        *(C.c_uint64,) * 4,
+        *(C.c_int32,) * 2,
+        C.POINTER(C.c_uint64),
+    ]
+    lib.bridge_prepare_fused_matmul.argtypes = [
+        C.c_uint32,
+        C.c_uint64,
+        C.c_uint64,
+        C.c_uint64,
+        C.POINTER(C.c_uint64),
+        C.POINTER(C.c_uint64),
+        C.c_uint64,
+        C.c_uint64,
+        C.POINTER(C.c_uint64),
+        C.POINTER(C.c_uint64),
+        C.c_uint32,
+        *(C.c_char_p,) * 3,
+        C.c_int32,
+        C.c_char_p,
+        C.c_char_p,
+        C.POINTER(C.c_uint64),
+        C.POINTER(C.c_uint64),
+        C.c_uint32,
+        C.c_char_p,
+        *(C.c_uint64,) * 4,
+        *(C.c_int32,) * 2,
+        C.POINTER(C.c_uint64),
+    ]
+    lib.bridge_launch_prepared_matmul.argtypes = [
+        C.c_uint32,
+        C.c_uint64,
+        C.c_uint64,
+        *(C.c_uint64,) * 6,
+        C.POINTER(C.c_uint64),
+        C.POINTER(C.c_uint64),
+        C.c_uint32,
+        *(C.c_uint64,) * 4,
     ]
     _check(lib, lib.bridge_set_allocator(*_CALLBACKS))
     return lib

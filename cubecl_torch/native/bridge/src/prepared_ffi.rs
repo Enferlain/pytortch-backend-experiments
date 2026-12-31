@@ -713,6 +713,9 @@ pub unsafe extern "C" fn bridge_launch_prepared(
             PreparedEntry::Sort(_) => {
                 Err("prepared sort handle must be launched via bridge_launch_prepared_sort".into())
             }
+            PreparedEntry::Matmul(_) | PreparedEntry::FusedMatmul(_) => Err(
+                "prepared matmul handle must be launched via bridge_launch_prepared_matmul".into(),
+            ),
         };
         match res {
             Ok(()) => BridgeStatus::Ok,

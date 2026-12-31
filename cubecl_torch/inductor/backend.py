@@ -33,11 +33,21 @@ _SUPPORTED_CUDAGRAPH_BOOL_OPTIONS = frozenset(
         "triton.cudagraph_or_error",
     }
 )
-_SUPPORTED_CUDAGRAPH_OPTIONS = _SUPPORTED_CUDAGRAPH_BOOL_OPTIONS | frozenset(
+_SUPPORTED_AUTOTUNE_BOOL_OPTIONS = frozenset(
     {
-        "triton.cudagraph_dynamic_shape_warn_limit",
-        "triton.cudagraph_capture_sizes",
+        "max_autotune",
+        "max_autotune_gemm",
     }
+)
+_SUPPORTED_CUDAGRAPH_OPTIONS = (
+    _SUPPORTED_CUDAGRAPH_BOOL_OPTIONS
+    | _SUPPORTED_AUTOTUNE_BOOL_OPTIONS
+    | frozenset(
+        {
+            "triton.cudagraph_dynamic_shape_warn_limit",
+            "triton.cudagraph_capture_sizes",
+        }
+    )
 )
 
 
@@ -60,7 +70,10 @@ def _any_cuda_stream_capturing(inputs):
 
 
 def _validate_cudagraph_option_value(key, attr_name, val):
-    if attr_name in _SUPPORTED_CUDAGRAPH_BOOL_OPTIONS:
+    if (
+        attr_name in _SUPPORTED_CUDAGRAPH_BOOL_OPTIONS
+        or attr_name in _SUPPORTED_AUTOTUNE_BOOL_OPTIONS
+    ):
         if not isinstance(val, bool):
             raise ValueError(f"option {key!r} expects bool, got {type(val).__name__}")
         return
@@ -100,8 +113,13 @@ def _resolve_mode_options(mode, options):
             return {}
         if mode == "reduce-overhead":
             return {"triton.cudagraphs": True}
+        if mode == "max-autotune":
+            return {"max_autotune": True, "triton.cudagraphs": True}
+        if mode == "max-autotune-no-cudagraphs":
+            return {"max_autotune": True}
         raise UnsupportedPolicyContract(
-            f"unsupported torch.compile mode {mode!r}; CubeCL supports 'default' and 'reduce-overhead'"
+            f"unsupported torch.compile mode {mode!r}; CubeCL supports "
+            "'default', 'reduce-overhead', 'max-autotune', and 'max-autotune-no-cudagraphs'"
         )
     if options is None:
         return {}
@@ -592,7 +610,8 @@ def _compile(
     global _registered
     backend_name = "cubecl_torch_" + tuning
     _schedulers[backend_name] = partial(CubeCLScheduling, tuning=tuning)
-    choices_class = CubeCLChoices if split_policy == "guarded" else None
+    guarded_splits = split_policy == "guarded"
+    choices_factory = partial(CubeCLChoices, guarded_splits=guarded_splits)
     allow_cpu = cpu_policy != "strict"
     admission.check_graph(gm, inputs, allow_cpu=allow_cpu)
     from torch._inductor.codegen.common import init_backend_registration
@@ -633,9 +652,7 @@ def _compile(
             return widened
         return admission.pre_fusion(widened)
 
-    extra_patches = (
-        {} if choices_class is None else {"inductor_choices_class": choices_class}
-    )
+    extra_patches = {"inductor_choices_class": choices_factory}
     if allow_cpu and _fallback.graph_needs_cpu_dispatch(gm, inputs):
         cpu_backend = _fallback.resolve_cpu_backend(cpu_policy)
         extra_patches["disable_cpp_codegen"] = cpu_backend == "aten"
@@ -643,16 +660,15 @@ def _compile(
         extra_patches.update(_fallback.GRACEFUL_LAYOUT_PATCHES)
 
     compile_options = {}
-    if choices_class is not None:
-        # Initialize the caller's lazy handler before compile_fx patches the
-        # factory; a scoped bind must not leave that temporary factory cached.
-        _ = V.choices
+    # Initialize the caller's lazy handler before compile_fx patches the
+    # factory; a scoped bind must not leave that temporary factory cached.
+    _ = V.choices
 
-        def inner_with_choices(*args, **kwargs):
-            with V.set_choices_handler(choices_class()):
-                return compile_fx_inner(*args, **kwargs)
+    def inner_with_choices(*args, **kwargs):
+        with V.set_choices_handler(choices_factory()):
+            return compile_fx_inner(*args, **kwargs)
 
-        compile_options["inner_compile"] = inner_with_choices
+    compile_options["inner_compile"] = inner_with_choices
     if allow_cpu:
         compile_options["inner_compile"] = _with_cpu_dispatch(
             compile_options.get("inner_compile", compile_fx_inner),

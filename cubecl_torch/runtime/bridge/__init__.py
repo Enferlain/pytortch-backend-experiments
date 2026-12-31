@@ -114,6 +114,15 @@ from cubecl_torch.runtime.bridge.launch import (  # noqa: F401
     sum_rows,
     sum_rows_unchecked,
 )
+from cubecl_torch.runtime.bridge.matmul import (
+    DEFAULT_MATMUL_SHORTLIST_BUDGET,
+    get_matmul_workspace,
+    launch_prepared_matmul,
+    materialize_capture_safe_matmul_operand,
+    matmul_candidates,
+    prepare_fused_matmul,
+    prepare_matmul,
+)
 from cubecl_torch.runtime.bridge.prepared import (  # noqa: F401
     _launch_prepared_raw,
     _prepare_composed_reduce_raw,
@@ -141,6 +150,7 @@ from cubecl_torch.runtime.bridge.sort import (  # noqa: F401
 
 __all__ = [
     "ALIGNMENT",
+    "DEFAULT_MATMUL_SHORTLIST_BUDGET",
     "RECORD_STREAM",
     "STALE_HANDLE_ERROR",
     "SUPPORTED_FLOATS",
@@ -151,10 +161,16 @@ __all__ = [
     "composed_reduce_launch",
     "fused_reduce",
     "fused_reduce_candidates",
+    "get_matmul_workspace",
     "launch_count",
+    "launch_prepared_matmul",
     "library",
     "library_path",
+    "materialize_capture_safe_matmul_operand",
+    "matmul_candidates",
     "prepare_composed_reduce",
+    "prepare_fused_matmul",
+    "prepare_matmul",
     "prepare_reduce",
     "prepare_scan",
     "prepare_sort",

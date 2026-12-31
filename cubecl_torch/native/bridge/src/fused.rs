@@ -461,6 +461,7 @@ pub fn launch(
                 total_buffers,
                 mapping: write_mapping,
                 bool_output,
+                buffer_aligns: Vec::new(),
             },
         )
         .map_err(|e| format!("{e}"))
@@ -550,8 +551,8 @@ impl PreparedFusedReduce {
         );
         let output_arg = RecordedWriteOperand::Prepared {
             buffers: epilogue_args,
-            shape: self.write_shape_u32.iter().copied().collect(),
-            strides: self.write_strides_u32.iter().copied().collect(),
+            shape: self.write_shape_u32.clone(),
+            strides: self.write_strides_u32.clone(),
             rank: self.write_shape_u32.len(),
             replay: Arc::clone(&self.write_spec),
         };
@@ -683,11 +684,12 @@ pub fn prepare(
                     vector_size: unbound.vector_value_count,
                     spec: unbound.spec,
                     bool_output: body.bool_output,
+                    buffer_aligns: Vec::new(),
                 });
                 let operand = RecordedWriteOperand::Prepared {
                     buffers: epilogue_args,
-                    shape: shape_u32.iter().copied().collect(),
-                    strides: strides_u32.iter().copied().collect(),
+                    shape: shape_u32.clone(),
+                    strides: strides_u32.clone(),
                     rank: shape_u32.len(),
                     replay: Arc::clone(&replay),
                 };

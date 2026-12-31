@@ -121,6 +121,114 @@ ONLINE_SOFTMAX_HUNK = """--- a/torch/_inductor/fx_passes/post_grad.py
 """
 
 
+# Matmul/conv templates (4x9.14): recognize CubeCL template callers in
+# MultiTemplateBuffer, defer selection in select_algorithm, guard Triton
+# CompilationError imports, and delegate MultiTemplateBuffer fusion/finalization
+# to CubeCLScheduling.
+MATMUL_TEMPLATE_IR_HUNK = """@@ -6437,0 +6462 @@
++            or bool(getattr(choice, "is_cubecl_template", False))
+@@ -6533,0 +6559,11 @@
++        self._render_caller = caller
++
++    def finalize_as_cubecl_caller(self, caller: ChoiceCaller) -> None:
++        if not getattr(caller, "is_cubecl_template", False):
++            raise AssertionError(f"expected CubeCL template caller, got {type(caller)}")
++        if self.get_size() != caller.layout.size:
++            raise AssertionError("Expected self.get_size() == caller.layout.size")
++        if self.get_stride() != caller.layout.stride:
++            raise AssertionError("Expected self.get_stride() == caller.layout.stride")
++        self.make_kernel_render = caller.get_make_kernel_render()
++        self._render_kind = "cubecl"
+"""
+
+MATMUL_TEMPLATE_SELECT_HUNK = """--- a/torch/_inductor/select_algorithm.py
++++ b/torch/_inductor/select_algorithm.py
+@@ -4090,0 +4091,14 @@
++        if any(getattr(c, "is_cubecl_template", False) for c in choices):
++            def _cubecl_deferred_timings(hint_override: int | None = None):
++                return {}
++
++            multi_buf = torch._inductor.ir.MultiTemplateBuffer(
++                layout,
++                input_nodes,
++                _cubecl_deferred_timings,
++                choices,
++                OrderedSet(),
++            )
++            multi_buf.allow_prologue_fusion = False
++            return (torch._inductor.ir.TensorBox.create(multi_buf), None)
++
+"""
+
+MATMUL_TEMPLATE_SCHEDULER_HUNKS = (
+    """@@ -4378,6 +4375,10 @@
+ 
+         self.merge_loops()
+         self.finalize_multi_template_buffers()
++        for backend in self.backends.values():
++            hook = getattr(backend, "on_post_finalize_multi_template", None)
++            if hook is not None:
++                hook(self.nodes)
+         if (
+             config.max_autotune_gemm or config.max_autotune
+         ) and use_pipelined_autotuning():
+@@ -5502,7 +5503,15 @@
+                 node.node, ir.MultiTemplateBuffer
+             ):
+                 multi_node = node.node
+-                if (
++                if any(getattr(c, "is_cubecl_template", False) for c in multi_node.choices):
++                    chosen = self.get_backend(node.get_device()).finalize_cubecl_multi_template(
++                        self, node, multi_node
++                    )
++                    if getattr(chosen, "is_cubecl_template", False):
++                        multi_node.finalize_as_cubecl_caller(chosen)
++                        continue
++                    min_node_unfused = chosen
++                elif (
+                     not config.test_configs.force_extern_kernel_in_multi_template
+                     and not self._has_layout_conflict_for_template(multi_node)
+                 ):
+@@ -5703,7 +5712,10 @@
+         if has_atomic_add and not is_multi_template:
+             return FusionResult.fuse(True)
+ 
+-        from triton.compiler.errors import CompilationError
++        try:
++            from triton.compiler.errors import CompilationError
++        except ImportError:
++            CompilationError = RuntimeError  # type: ignore[misc, assignment]
+ 
+         why = WhyNoFuse(node1, node2)
+ 
+@@ -5746,6 +5758,10 @@
+             if not isinstance(multi_node, ir.MultiTemplateBuffer):
+                 raise AssertionError(
+                     "expected multi_node to be an ir.MultiTemplateBuffer"
++                )
++            if any(getattr(c, "is_cubecl_template", False) for c in multi_node.choices):
++                return self.get_backend(device).decide_template_fusion(
++                    self, node1, node2, multi_node
+                 )
+             # Check for layout conflicts before committing to Triton template
+             if self._has_layout_conflict_for_template(multi_node):
+""",
+    """@@ -10442,7 +10451,10 @@
+         if not config.benchmark_combo_kernel:
+             return True
+ 
+-        from triton.compiler.errors import CompilationError
++        try:
++            from triton.compiler.errors import CompilationError
++        except ImportError:
++            CompilationError = RuntimeError  # type: ignore[misc, assignment]
+ 
+         ms1, path1_list = 0.0, []
+         node_benchmark_results = {}
+""",
+)
+
+
 def test_installed_files_untouched_and_patch_extends_stage1(tmp_path):
     code = """
 import hashlib, json, pathlib, sys
@@ -146,13 +254,18 @@ print(json.dumps({"unchanged": before == digests(), "count": len(before),
         str(tmp_path)
     )
     stage1 = (REPO / "cubecl_torch/testing/data/stage1_pytorch.patch").read_text()
-    assert EXPLICIT_CAST_HUNK in result["patch"]
-    assert ARG_REDUCTION_ORDER_HUNK in result["patch"]
-    assert ONLINE_SOFTMAX_HUNK in result["patch"]
-    assert (
-        result["patch"]
-        .replace(EXPLICIT_CAST_HUNK, "")
-        .replace(ARG_REDUCTION_ORDER_HUNK, "")
-        .replace(ONLINE_SOFTMAX_HUNK, "")
-        == stage1
-    )
+    patch = result["patch"]
+    for hunk in (
+        EXPLICIT_CAST_HUNK,
+        ARG_REDUCTION_ORDER_HUNK,
+        ONLINE_SOFTMAX_HUNK,
+        MATMUL_TEMPLATE_IR_HUNK,
+        MATMUL_TEMPLATE_SELECT_HUNK,
+        *MATMUL_TEMPLATE_SCHEDULER_HUNKS,
+    ):
+        assert hunk in patch
+        patch = patch.replace(hunk, "")
+    # Compensate line offsets shifted in scheduler.py by the inserted hunks.
+    patch = patch.replace("@@ -9302,16 +9318,9 @@", "@@ -9302,16 +9299,9 @@")
+    patch = patch.replace("@@ -10589,6 +10601,13 @@", "@@ -10589,6 +10579,13 @@")
+    assert patch == stage1

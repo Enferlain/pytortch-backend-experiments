@@ -617,14 +617,20 @@ pub struct ReplayWriteSpec {
     pub vector_size: usize,
     pub spec: TileSpec,
     pub bool_output: bool,
+    /// Per-descriptor-buffer alignment guarantee in bytes (clamped to powers of
+    /// two in `1..=16`, indexed by descriptor buffer slot). Empty means scalar
+    /// alignment (`1`) for every buffer.
+    pub buffer_aligns: Vec<usize>,
 }
 
 /// Launch argument for [`RecordedWriteDestination`].
 #[derive(CubeType, CubeLaunch)]
 pub struct RecordedWriteArg {
     pub buffers: Sequence<RecordedBuffer>,
-    pub shape: Sequence<u32>,
-    pub strides: Sequence<u32>,
+    #[cube(comptime)]
+    pub shape: Vec<u32>,
+    #[cube(comptime)]
+    pub strides: Vec<u32>,
     #[cube(comptime)]
     pub rank: usize,
     #[cube(comptime)]
@@ -643,11 +649,12 @@ pub enum RecordedWriteOperand {
         total_buffers: usize,
         mapping: CoordMapping,
         bool_output: bool,
+        buffer_aligns: Vec<usize>,
     },
     Prepared {
         buffers: SequenceArg<RecordedBuffer>,
-        shape: SequenceArg<u32>,
-        strides: SequenceArg<u32>,
+        shape: Vec<u32>,
+        strides: Vec<u32>,
         rank: usize,
         replay: Arc<ReplayWriteSpec>,
     },
@@ -666,7 +673,10 @@ impl Destination for RecordedWriteDestination {
         let mut geometry = RuntimeGeometry::new();
         #[unroll]
         for dimension in 0..comptime!(arg.rank) {
-            geometry.push(*arg.shape.index(dimension), *arg.strides.index(dimension));
+            geometry.push(
+                u32::new(comptime!(arg.shape[dimension] as i64)),
+                u32::new(comptime!(arg.strides[dimension] as i64)),
+            );
         }
         let sink = recorded_sink::<E>(&arg.buffers, comptime!(Arc::clone(&arg.replay)));
         GlobalOperand::sink::<E>(
@@ -695,18 +705,19 @@ impl DestinationLaunch for RecordedWriteDestination {
                 total_buffers,
                 mapping,
                 bool_output,
+                buffer_aligns,
             } => {
                 let Unbound {
                     spec,
                     vector_value_count: vector_size,
                     geometry,
                 } = *unbound;
-                let shape: SequenceArg<u32> = geometry
+                let shape: Vec<u32> = geometry
                     .shape()
                     .iter()
                     .map(|&e| u32::try_from(e).expect("geometry extent fits u32"))
                     .collect();
-                let strides: SequenceArg<u32> = geometry
+                let strides: Vec<u32> = geometry
                     .strides()
                     .iter()
                     .map(|&s| u32::try_from(s).expect("geometry stride fits u32"))
@@ -721,6 +732,7 @@ impl DestinationLaunch for RecordedWriteDestination {
                     vector_size,
                     spec,
                     bool_output,
+                    buffer_aligns,
                 });
                 RecordedWriteArgLaunch::new(buffers, shape, strides, rank, replay)
             }
@@ -790,33 +802,267 @@ impl<E: Numeric> ErasedTensorOperationsExpand<E> for RecordedSinkBacking<E> {
         value: ExpandValue,
     ) {
         let value = value.read_value(scope);
-        let lane_coords =
-            self.replay
-                .mapping
-                .decode_line_lanes(scope, index, self.replay.vector_size);
-        for (lane, (linear, scalars)) in lane_coords.into_iter().enumerate() {
-            let mut lane_val = if self.replay.vector_size == 1 {
-                value
-            } else {
-                scope.register_with_result(&CompositeExtractOp::new(scope.ctx_mut(), value, lane))
-            };
-            if self.replay.bool_output {
-                let zero = (0u32).into_expand(scope).read_value(scope);
-                lane_val =
-                    scope.register_with_result(&INotEqualOp::new(scope.ctx_mut(), lane_val, zero));
-            }
-            let mut values = HashMap::from([(self.replay.input_id.clone(), lane_val)]);
-            replay::emit(
-                scope,
-                &self.ops,
-                &self.arrays,
-                linear,
-                &scalars,
-                &mut values,
-            )
-            .expect("recorded write ops replay");
-        }
+        let vector_size = self.replay.vector_size;
+        let lane_coords = self
+            .replay
+            .mapping
+            .decode_line_lanes(scope, index, vector_size);
+        let per_lane_seeds: Vec<HashMap<String, IrValue>> = (0..vector_size)
+            .map(|lane| {
+                let mut lane_val = if vector_size == 1 {
+                    value
+                } else {
+                    scope.register_with_result(&CompositeExtractOp::new(
+                        scope.ctx_mut(),
+                        value,
+                        lane,
+                    ))
+                };
+                if self.replay.bool_output {
+                    let zero = (0u32).into_expand(scope).read_value(scope);
+                    lane_val = scope.register_with_result(&INotEqualOp::new(
+                        scope.ctx_mut(),
+                        lane_val,
+                        zero,
+                    ));
+                }
+                HashMap::from([(self.replay.input_id.clone(), lane_val)])
+            })
+            .collect();
+        let plans = plan_write_epilogue_ops(
+            &self.ops,
+            &self.replay.mapping,
+            vector_size,
+            &self.replay.buffer_aligns,
+        );
+        replay::emit_vector_linear_line(
+            scope,
+            &self.ops,
+            &self.arrays,
+            &lane_coords,
+            &plans,
+            &per_lane_seeds,
+        )
+        .expect("recorded write ops replay");
     }
 }
 
 impl<E: Numeric> WritesLines<E> for RecordedSinkBacking<E> {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinearLaneBehavior {
+    /// Identical index across all `vector_size` lanes; `aligned` is true when the
+    /// value is statically a multiple of `vector_size`.
+    Invariant { aligned: bool },
+    /// Advances by `+1` per lane with lane-0 index statically divisible by `vector_size`.
+    UnitStrideAligned,
+    /// General / strided / dynamic access; must stay scalar.
+    General,
+}
+
+fn analyze_linear_index(idx: &Value, inner_dim: usize, vector_size: usize) -> LinearLaneBehavior {
+    let vs = vector_size as i64;
+    let idim = inner_dim as i64;
+    match idx["op"].as_str().unwrap_or("") {
+        "linear" => LinearLaneBehavior::UnitStrideAligned,
+        "constant" => {
+            let v = idx["value"].as_i64().unwrap_or(1);
+            LinearLaneBehavior::Invariant {
+                aligned: v.rem_euclid(vs) == 0,
+            }
+        }
+        "scalar" => LinearLaneBehavior::Invariant { aligned: false },
+        "mod" => {
+            let Some(args) = idx["args"].as_array() else {
+                return LinearLaneBehavior::General;
+            };
+            if args.len() != 2 {
+                return LinearLaneBehavior::General;
+            }
+            if args[0]["op"].as_str() == Some("linear")
+                && args[1]["op"].as_str() == Some("constant")
+                && let Some(c) = args[1]["value"].as_i64()
+                && c > 0
+                && idim % c == 0
+                && c % vs == 0
+            {
+                LinearLaneBehavior::UnitStrideAligned
+            } else {
+                LinearLaneBehavior::General
+            }
+        }
+        "floor_div" => {
+            let Some(args) = idx["args"].as_array() else {
+                return LinearLaneBehavior::General;
+            };
+            if args.len() != 2 {
+                return LinearLaneBehavior::General;
+            }
+            if args[0]["op"].as_str() == Some("linear")
+                && args[1]["op"].as_str() == Some("constant")
+                && let Some(c) = args[1]["value"].as_i64()
+                && c > 0
+                && (c % idim == 0 || (idim % c == 0 && c % vs == 0))
+            {
+                LinearLaneBehavior::Invariant { aligned: false }
+            } else {
+                LinearLaneBehavior::General
+            }
+        }
+        "mul" => {
+            let Some(args) = idx["args"].as_array() else {
+                return LinearLaneBehavior::General;
+            };
+            if args.len() != 2 {
+                return LinearLaneBehavior::General;
+            }
+            let a = analyze_linear_index(&args[0], inner_dim, vector_size);
+            let b = analyze_linear_index(&args[1], inner_dim, vector_size);
+            match (a, b) {
+                (
+                    LinearLaneBehavior::Invariant { aligned: a_al },
+                    LinearLaneBehavior::Invariant { aligned: b_al },
+                ) => LinearLaneBehavior::Invariant {
+                    aligned: a_al || b_al,
+                },
+                _ => LinearLaneBehavior::General,
+            }
+        }
+        "add" => {
+            let Some(args) = idx["args"].as_array() else {
+                return LinearLaneBehavior::General;
+            };
+            if args.len() != 2 {
+                return LinearLaneBehavior::General;
+            }
+            let a = analyze_linear_index(&args[0], inner_dim, vector_size);
+            let b = analyze_linear_index(&args[1], inner_dim, vector_size);
+            match (a, b) {
+                (
+                    LinearLaneBehavior::Invariant { aligned: a_al },
+                    LinearLaneBehavior::Invariant { aligned: b_al },
+                ) => LinearLaneBehavior::Invariant {
+                    aligned: a_al && b_al,
+                },
+                (
+                    LinearLaneBehavior::Invariant { aligned: true },
+                    LinearLaneBehavior::UnitStrideAligned,
+                )
+                | (
+                    LinearLaneBehavior::UnitStrideAligned,
+                    LinearLaneBehavior::Invariant { aligned: true },
+                ) => LinearLaneBehavior::UnitStrideAligned,
+                _ => LinearLaneBehavior::General,
+            }
+        }
+        _ => LinearLaneBehavior::General,
+    }
+}
+
+fn max_pow2_divisor(n: usize) -> usize {
+    if n == 0 {
+        1
+    } else {
+        1usize << n.trailing_zeros()
+    }
+}
+
+fn plan_write_epilogue_ops(
+    ops: &[Value],
+    mapping: &CoordMapping,
+    vector_size: usize,
+    buffer_aligns: &[usize],
+) -> Vec<replay::OpVecPlan> {
+    if vector_size <= 1 || !vector_size.is_power_of_two() {
+        return vec![replay::OpVecPlan::Scalar; ops.len()];
+    }
+    let Some(inner) = mapping.aligned_inner_axis(vector_size) else {
+        return vec![replay::OpVecPlan::Scalar; ops.len()];
+    };
+    if mapping.linear_axes.last() != Some(&inner) || mapping.scalar_axes.contains(&Some(inner)) {
+        return vec![replay::OpVecPlan::Scalar; ops.len()];
+    }
+    let inner_dim = mapping.shape[inner];
+    ops.iter()
+        .map(|op| {
+            let kind = op["op"].as_str().unwrap_or("");
+            if (kind != "load" && kind != "store") || op["validate"] == true {
+                return replay::OpVecPlan::Scalar;
+            }
+            let Some(buf) = op["buffer"].as_u64().map(|v| v as usize) else {
+                return replay::OpVecPlan::Scalar;
+            };
+            let Some(dtype) = op["dtype"].as_str() else {
+                return replay::OpVecPlan::Scalar;
+            };
+            let Ok(elem_size) = replay::elem_bytes(dtype) else {
+                return replay::OpVecPlan::Scalar;
+            };
+            let behavior = analyze_linear_index(&op["index"], inner_dim, vector_size);
+            match behavior {
+                LinearLaneBehavior::Invariant { .. } if kind == "load" => {
+                    replay::OpVecPlan::Hoisted
+                }
+                LinearLaneBehavior::UnitStrideAligned => {
+                    let buf_align = buffer_aligns.get(buf).copied().unwrap_or(1);
+                    let max_bytes = buf_align.min(16);
+                    if max_bytes < elem_size * 2 {
+                        return replay::OpVecPlan::Scalar;
+                    }
+                    let max_elems = (max_bytes / elem_size).min(vector_size);
+                    // Largest power of 2 <= max_elems dividing vector_size.
+                    let mut width = 1usize;
+                    while width * 2 <= max_elems && vector_size.is_multiple_of(width * 2) {
+                        width *= 2;
+                    }
+                    let width = width.min(max_pow2_divisor(vector_size));
+                    if width > 1 {
+                        replay::OpVecPlan::AffineVector { width }
+                    } else {
+                        replay::OpVecPlan::Scalar
+                    }
+                }
+                _ => replay::OpVecPlan::Scalar,
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod epilogue_vec_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn plans_vector_loads_stores_and_hoisted_row_broadcasts() {
+        let mapping = CoordMapping {
+            shape: vec![128, 640],
+            strides: vec![640, 1],
+            linear_axes: vec![0, 1],
+            scalar_axes: vec![],
+        };
+        let ops = vec![
+            // Contiguous per-column bias[linear % 640] (BF16, 16-byte aligned) -> vec 8
+            json!({"id": "b", "op": "load", "buffer": 0, "dtype": "bfloat16", "index": {"op": "mod", "args": [{"op": "linear"}, {"op": "constant", "value": 640}]}}),
+            // Contiguous FP32 residual[linear] (16-byte aligned) -> vec 4
+            json!({"id": "r", "op": "load", "buffer": 1, "dtype": "float32", "index": {"op": "linear"}}),
+            // Row-broadcast scale[linear // 640] -> hoisted once per line
+            json!({"id": "s", "op": "load", "buffer": 2, "dtype": "float32", "index": {"op": "floor_div", "args": [{"op": "linear"}, {"op": "constant", "value": 640}]}}),
+            // Misaligned buffer -> scalar fallback
+            json!({"id": "u", "op": "load", "buffer": 3, "dtype": "bfloat16", "index": {"op": "linear"}}),
+            // Contiguous BF16 output store -> vec 8
+            json!({"op": "store", "buffer": 4, "dtype": "bfloat16", "index": {"op": "linear"}, "args": ["out"]}),
+        ];
+        let plans = plan_write_epilogue_ops(&ops, &mapping, 8, &[16, 16, 16, 2, 16]);
+        assert_eq!(
+            plans,
+            vec![
+                replay::OpVecPlan::AffineVector { width: 8 },
+                replay::OpVecPlan::AffineVector { width: 4 },
+                replay::OpVecPlan::Hoisted,
+                replay::OpVecPlan::Scalar,
+                replay::OpVecPlan::AffineVector { width: 8 },
+            ]
+        );
+    }
+}

@@ -11,7 +11,7 @@ EVENTS = TraceLog()
 
 def widen_mask_indices(nodes):
     for scheduled in nodes:
-        if not isinstance(scheduled, SchedulerNode):
+        if not isinstance(scheduled, SchedulerNode) or scheduled.is_template():
             continue
         body = scheduled._body
         bounds = None

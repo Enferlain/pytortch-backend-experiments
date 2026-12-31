@@ -1998,8 +1998,32 @@ class CubeCLScheduling(SIMDScheduling):
     def can_fuse(self, a, b):
         return fusion_allowed(a, b) and super().can_fuse(a, b)
 
-    can_fuse_vertical = can_fuse
-    can_fuse_horizontal = can_fuse
+    def can_fuse_vertical(self, a, b):
+        if a.is_template() or b.is_template():
+            return fusion_allowed(a, b)
+        return self.can_fuse(a, b)
+
+    def can_fuse_horizontal(self, a, b):
+        if a.is_template() or b.is_template():
+            return False
+        return self.can_fuse(a, b)
+
+    def decide_template_fusion(self, scheduler, node1, node2, multi_node):
+        from cubecl_torch.inductor.templates import decide_template_fusion
+
+        return decide_template_fusion(self, scheduler, node1, node2, multi_node)
+
+    def finalize_cubecl_multi_template(self, scheduler, node, multi_node):
+        from cubecl_torch.inductor.templates import finalize_cubecl_multi_template
+
+        return finalize_cubecl_multi_template(self, scheduler, node, multi_node)
+
+    def on_post_finalize_multi_template(self, nodes):
+        from cubecl_torch.inductor import backend as _backend
+
+        staged = _backend._staged_nodes.get()
+        if staged is not None:
+            staged[:] = list(nodes)
 
     @classmethod
     def get_tiling_and_scores(
@@ -2025,8 +2049,12 @@ class CubeCLScheduling(SIMDScheduling):
     def codegen_combo_kernel(self, *args, **kwargs):
         raise UnsupportedCubeCL("combo kernels unsupported")
 
-    def codegen_template(self, *args, **kwargs):
-        raise UnsupportedCubeCL("template kernels unsupported")
+    def codegen_template(self, template_node, epilogue_nodes, prologue_nodes, **kwargs):
+        from cubecl_torch.inductor.templates import codegen_matmul_template
+
+        return codegen_matmul_template(
+            self, template_node, list(epilogue_nodes), list(prologue_nodes)
+        )
 
     def define_kernel(self, src_code, node_schedule, kernel):
         wrapper = V.graph.wrapper_code

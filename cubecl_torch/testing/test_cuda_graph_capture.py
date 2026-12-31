@@ -47,20 +47,33 @@ def expect_error(fn, exc_cls, substr):
             cur = getattr(cur, "inner_exception", None) or cur.__cause__
         assert found, f"got {type(err).__name__}: {err}"
 
-expect_error(
-    lambda: torch.compile(lambda t: t + 1, backend=ci.compile_backend, mode="max-autotune")(x_small),
-    ci.UnsupportedPolicyContract,
-    "max-autotune",
+# max-autotune modes and options are supported by CubeCL (4x9.14); unsupported
+# modes and options continue to raise UnsupportedPolicyContract.
+assert torch.equal(
+    torch.compile(lambda t: t + 1, backend=ci.compile_backend, mode="max-autotune")(x_small),
+    x_small + 1,
+)
+assert torch.equal(
+    torch.compile(lambda t: t + 1, backend=ci.compile_backend, mode="max-autotune-no-cudagraphs")(x_small),
+    x_small + 1,
+)
+assert torch.equal(
+    torch.compile(lambda t: t + 1, backend=ci.compile_backend, options={"max_autotune": True})(x_small),
+    x_small + 1,
+)
+assert torch.equal(
+    torch.compile(lambda t: t + 1, backend=ci.compile_backend, options={"max_autotune_gemm": True})(x_small),
+    x_small + 1,
 )
 expect_error(
-    lambda: torch.compile(lambda t: t + 1, backend=ci.compile_backend, mode="max-autotune-no-cudagraphs")(x_small),
+    lambda: torch.compile(lambda t: t + 1, backend=ci.compile_backend, mode="unsupported-mode")(x_small),
     ci.UnsupportedPolicyContract,
-    "max-autotune-no-cudagraphs",
+    "unsupported-mode",
 )
 expect_error(
-    lambda: torch.compile(lambda t: t + 1, backend=ci.compile_backend, options={"max_autotune": True})(x_small),
+    lambda: torch.compile(lambda t: t + 1, backend=ci.compile_backend, options={"max_autotune_pointwise": True})(x_small),
     ci.UnsupportedPolicyContract,
-    "max_autotune",
+    "max_autotune_pointwise",
 )
 expect_error(
     lambda: torch.compile(lambda t: t + 1, backend=ci.compile_backend, options={"combo_kernels": True})(x_small),

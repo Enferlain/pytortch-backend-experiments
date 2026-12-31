@@ -23,12 +23,25 @@ use cubecl_server::{
 };
 use std::{mem::MaybeUninit, sync::Arc};
 
+pub(crate) struct CallerHandle(pub(crate) Arc<dyn StreamAllocator>);
+
+impl core::fmt::Debug for CallerHandle {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("CallerHandle")
+    }
+}
+
 #[derive(Debug)]
 pub struct Stream {
     pub sys: cudarc::driver::sys::CUstream,
     /// For a stream a caller owns: writes launch metadata with a kernel rather
     /// than staging it through host memory (see `compute/words.rs`).
     pub(crate) words: Option<WordWriter>,
+    /// Caller-installed stream allocator, retained directly so ephemeral
+    /// capture-time metadata buffers can be allocated and released immediately
+    /// without entering `memory_management_gpu` or outliving `cudagraph_trees`
+    /// pool checks.
+    pub(crate) caller: Option<CallerHandle>,
     pub memory_management_gpu: MemoryManagement<GpuStorage>,
     pub memory_management_cpu: MemoryManagement<PinnedMemoryStorage>,
     pub drop_queue: drop_queue::PendingDropQueue<Fence>,
@@ -152,10 +165,10 @@ impl CudaEventStreamSyncer {
     ) -> Stream {
         // SAFETY: neither runtime-created nor caller-owned streams are destroyed
         // before this storage is dropped.
-        let (storage, info_storage, options) = match caller {
+        let (storage, info_storage, options) = match caller.as_ref() {
             Some(caller) => (
                 unsafe { GpuStorage::with_caller_allocator(stream, caller.clone()) },
-                unsafe { GpuStorage::with_caller_allocator(stream, caller) },
+                unsafe { GpuStorage::with_caller_allocator(stream, caller.clone()) },
                 MemoryManagementOptions::new("Main GPU Memory (caller allocator)")
                     .mode(MemoryAllocationMode::Dedicated),
             ),
@@ -187,6 +200,7 @@ impl CudaEventStreamSyncer {
         Stream {
             sys: stream,
             words: bound.then(WordWriter::default),
+            caller: caller.map(CallerHandle),
             memory_management_gpu,
             memory_management_cpu,
             drop_queue: Default::default(),

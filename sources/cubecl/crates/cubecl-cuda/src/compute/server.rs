@@ -63,22 +63,78 @@ fn owner_capturing(stream: cudarc::driver::sys::CUstream) -> Result<bool, Server
     Ok(status != Status::CU_STREAM_CAPTURE_STATUS_NONE)
 }
 
+/// Keeps an ephemeral capture-time staged metadata buffer alive across
+/// `cuLaunchKernel` and releases it immediately afterwards.
+///
+/// Single-stream capture invariant: `Caller` relies on CUDA stream ordering
+/// (`WordWriter_1 -> Kernel_1 -> WordWriter_2 -> Kernel_2`) when PyTorch's
+/// capture pool recycles `ptr` on the same stream; multi-stream fork/join
+/// graph capture sharing one pool across parallel branches would require an
+/// event-synced release rather than immediate `caller.free`.
+enum StagedInfoGuard {
+    Handle(#[allow(dead_code)] Handle),
+    Caller {
+        caller: Arc<dyn StreamAllocator>,
+        stream: u64,
+        ptr: Box<u64>,
+    },
+}
+
+impl Drop for StagedInfoGuard {
+    fn drop(&mut self) {
+        if let Self::Caller {
+            caller,
+            stream,
+            ptr,
+        } = self
+        {
+            caller.free(**ptr, *stream);
+        }
+    }
+}
+
 /// Stages `words` into device info memory for a launch:
 /// - On regular `CubeCL` streams, delegates directly to `Command::info_resource` (dedicated
 ///   per-stream `InfoMemory` uploaded via staged `HtoD`).
 /// - On caller-owned bound streams (`stream.words.is_some()`), avoids host-pinned staging pools
 ///   by writing misses with `WordWriter`; while the caller's stream is capturing a CUDA graph,
 ///   bypasses `InfoMemory` caching and allocates a fresh graph-owned device buffer populated by
-///   the `WordWriter` kernel node.
+///   the `WordWriter` kernel node (directly from `caller` when installed, and freed right after
+///   `cuLaunchKernel` so capture-pool blocks never leak into CubeCL's pool or fail PyTorch
+///   `cudagraph_trees` pool checks).
 fn stage_info_resource(
     command: &mut Command<'_>,
     words: Vec<u64>,
-) -> Result<(Option<Handle>, GpuResource), ServerError> {
+) -> Result<(Option<StagedInfoGuard>, GpuResource), ServerError> {
     if command.stream().words.is_none() {
         return Ok((None, command.info_resource(words)?));
     }
     if owner_capturing(command.stream().sys)? {
-        let handle = command.empty(core::mem::size_of_val(words.as_slice()) as u64)?;
+        let bytes = core::mem::size_of_val(words.as_slice()) as u64;
+        if let Some(caller) = command.stream().caller.as_ref().map(|c| c.0.clone()) {
+            let sys = command.stream().sys;
+            let dst = caller
+                .allocate(bytes, sys as u64)
+                .ok_or_else(|| IoError::OutOfMemory {
+                    size: bytes,
+                    backtrace: cubecl_common::backtrace::BackTrace::capture(),
+                })?;
+            let mut boxed = Box::new(dst);
+            let binding = boxed.as_mut() as *mut u64 as *mut c_void;
+            let guard = StagedInfoGuard::Caller {
+                caller,
+                stream: sys as u64,
+                ptr: boxed,
+            };
+            command
+                .stream()
+                .words
+                .as_mut()
+                .expect("checked above")
+                .write(sys, dst, &words)?;
+            return Ok((Some(guard), GpuResource::new(dst, binding, bytes)));
+        }
+        let handle = command.empty(bytes)?;
         let resource = command.resource(handle.clone().binding())?;
         let dst = resource.ptr;
         let stream = command.stream();
@@ -88,7 +144,7 @@ fn stage_info_resource(
             .as_mut()
             .expect("checked above")
             .write(sys, dst, &words)?;
-        return Ok((Some(handle), resource));
+        return Ok((Some(StagedInfoGuard::Handle(handle)), resource));
     }
     let stream = command.stream();
     let mode = stream.capturing.cache_mode();

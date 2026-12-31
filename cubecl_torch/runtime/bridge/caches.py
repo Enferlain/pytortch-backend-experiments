@@ -38,11 +38,28 @@ class _BoundedSnapshotCache:
             self._snap = dict(self._data)
         return value
 
+    def get(self, key, default=None):
+        return self._snap.get(key, default)
+
+    def pop(self, key, default=None):
+        with self._lock:
+            val = self._data.pop(key, default)
+            if val is not default:
+                with contextlib.suppress(ValueError):
+                    self._order.remove(key)
+                self._snap = dict(self._data)
+            return val
+
     def cache_clear(self):
         with self._lock:
             self._data.clear()
             self._order.clear()
             self._snap = {}
+
+    clear = cache_clear
+
+    def __len__(self):
+        return len(self._snap)
 
 
 class _PreparedHandleCache:

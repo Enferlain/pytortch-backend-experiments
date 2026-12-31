@@ -1,0 +1,491 @@
+{
+  "gpu": "NVIDIA GeForce RTX 3090",
+  "torch_version": "2.14.1+cu130",
+  "python": "3.14.5",
+  "cases": {
+    "moss_mod_tiny_m_bf16": {
+      "triton_default": {
+        "median_us": 117.27,
+        "gpu_median_us": 17.267,
+        "rounds_us": [
+          115.935,
+          123.414,
+          116.602,
+          117.27,
+          119.229
+        ],
+        "gpu_rounds_us": [
+          17.276,
+          17.284,
+          17.254,
+          17.267,
+          16.853
+        ],
+        "inner_reps": 23,
+        "compile_s": 0.643,
+        "max_err": 0.001953125
+      },
+      "triton_max_autotune": {
+        "median_us": 85.532,
+        "gpu_median_us": 15.238,
+        "rounds_us": [
+          87.723,
+          85.532,
+          83.342,
+          85.049,
+          86.044
+        ],
+        "gpu_rounds_us": [
+          16.825,
+          15.017,
+          15.277,
+          15.002,
+          15.238
+        ],
+        "inner_reps": 36,
+        "compile_s": 0.075,
+        "max_err": 0.001953125
+      }
+    },
+    "moss_mod_standalone_m4_bf16": {
+      "triton_default": {
+        "median_us": 122.969,
+        "gpu_median_us": 17.302,
+        "rounds_us": [
+          122.969,
+          119.047,
+          118.161,
+          124.349,
+          129.825
+        ],
+        "gpu_rounds_us": [
+          16.325,
+          19.924,
+          20.615,
+          17.302,
+          14.482
+        ],
+        "inner_reps": 23,
+        "compile_s": 0.05,
+        "max_err": 0.0
+      },
+      "triton_max_autotune": {
+        "median_us": 74.318,
+        "gpu_median_us": 13.513,
+        "rounds_us": [
+          74.072,
+          79.81,
+          74.318,
+          69.911,
+          78.848
+        ],
+        "gpu_rounds_us": [
+          13.787,
+          14.98,
+          13.477,
+          13.509,
+          13.513
+        ],
+        "inner_reps": 33,
+        "compile_s": 0.055,
+        "max_err": 0.0
+      }
+    },
+    "sdxl_attn_out_bf16": {
+      "triton_default": {
+        "median_us": 125.24,
+        "gpu_median_us": 20.966,
+        "rounds_us": [
+          128.045,
+          123.77,
+          125.24,
+          125.688,
+          124.349
+        ],
+        "gpu_rounds_us": [
+          20.992,
+          20.966,
+          20.987,
+          18.856,
+          18.821
+        ],
+        "inner_reps": 23,
+        "compile_s": 0.061,
+        "max_err": 0.00390625
+      },
+      "triton_max_autotune": {
+        "median_us": 85.777,
+        "gpu_median_us": 18.978,
+        "rounds_us": [
+          83.661,
+          85.777,
+          91.819,
+          77.347,
+          87.381
+        ],
+        "gpu_rounds_us": [
+          20.417,
+          18.978,
+          18.734,
+          18.978,
+          18.716
+        ],
+        "inner_reps": 30,
+        "compile_s": 0.07,
+        "max_err": 0.00390625
+      }
+    },
+    "anima_proj_fp16": {
+      "triton_default": {
+        "median_us": 182.63,
+        "gpu_median_us": 12.936,
+        "rounds_us": [
+          182.63,
+          183.76,
+          179.917,
+          195.994,
+          181.507
+        ],
+        "gpu_rounds_us": [
+          13.158,
+          12.936,
+          12.932,
+          13.06,
+          12.915
+        ],
+        "inner_reps": 20,
+        "compile_s": 0.064,
+        "max_err": 0.00048828125
+      },
+      "triton_max_autotune": {
+        "median_us": 85.768,
+        "gpu_median_us": 13.619,
+        "rounds_us": [
+          84.402,
+          89.336,
+          85.768,
+          84.216,
+          88.188
+        ],
+        "gpu_rounds_us": [
+          16.041,
+          15.825,
+          13.619,
+          13.407,
+          13.414
+        ],
+        "inner_reps": 33,
+        "compile_s": 0.072,
+        "max_err": 0.00048828125
+      }
+    },
+    "krea2_fp32_res_bf16": {
+      "triton_default": {
+        "median_us": 147.627,
+        "gpu_median_us": 22.944,
+        "rounds_us": [
+          129.28,
+          145.92,
+          147.627,
+          150.187,
+          151.296
+        ],
+        "gpu_rounds_us": [
+          23.213,
+          22.982,
+          22.931,
+          22.944,
+          21.715
+        ],
+        "inner_reps": 12,
+        "compile_s": 0.052,
+        "max_err": 0.0
+      },
+      "triton_max_autotune": {
+        "median_us": 109.568,
+        "gpu_median_us": 21.21,
+        "rounds_us": [
+          109.568,
+          94.368,
+          138.368,
+          130.752,
+          94.88
+        ],
+        "gpu_rounds_us": [
+          22.208,
+          21.21,
+          21.126,
+          20.767,
+          25.395
+        ],
+        "inner_reps": 32,
+        "compile_s": 0.061,
+        "max_err": 0.0
+      }
+    },
+    "sdxl_dx_nt_bf16": {
+      "triton_default": {
+        "median_us": 144.756,
+        "gpu_median_us": 34.039,
+        "rounds_us": [
+          173.757,
+          139.695,
+          142.282,
+          144.756,
+          160.606
+        ],
+        "gpu_rounds_us": [
+          35.217,
+          34.534,
+          34.039,
+          33.28,
+          33.876
+        ],
+        "inner_reps": 19,
+        "compile_s": 0.054,
+        "max_err": 0.001953125
+      },
+      "triton_max_autotune": {
+        "median_us": 86.182,
+        "gpu_median_us": 26.637,
+        "rounds_us": [
+          86.348,
+          86.182,
+          83.414,
+          79.706,
+          87.843
+        ],
+        "gpu_rounds_us": [
+          26.637,
+          26.765,
+          26.765,
+          25.12,
+          25.107
+        ],
+        "inner_reps": 37,
+        "compile_s": 0.065,
+        "max_err": 0.001953125
+      }
+    },
+    "qwen_dw_skinny_tn_bf16": {
+      "triton_default": {
+        "median_us": 149.463,
+        "gpu_median_us": 7.879,
+        "rounds_us": [
+          156.916,
+          152.289,
+          137.257,
+          143.155,
+          149.463
+        ],
+        "gpu_rounds_us": [
+          8.519,
+          7.984,
+          7.879,
+          7.862,
+          7.873
+        ],
+        "inner_reps": 25,
+        "compile_s": 0.053,
+        "max_err": 0.001953125
+      },
+      "triton_max_autotune": {
+        "median_us": 91.515,
+        "gpu_median_us": 24.461,
+        "rounds_us": [
+          89.657,
+          100.959,
+          93.26,
+          88.519,
+          91.515
+        ],
+        "gpu_rounds_us": [
+          24.461,
+          25.395,
+          21.824,
+          24.57,
+          22.522
+        ],
+        "inner_reps": 27,
+        "compile_s": 0.058,
+        "max_err": 0.001953125
+      }
+    },
+    "moss_large_ffn_bf16": {
+      "triton_default": {
+        "median_us": 223.915,
+        "gpu_median_us": 199.424,
+        "rounds_us": [
+          222.464,
+          221.781,
+          224.085,
+          223.915,
+          224.085
+        ],
+        "gpu_rounds_us": [
+          206.515,
+          193.306,
+          192.768,
+          199.424,
+          206.157
+        ],
+        "inner_reps": 12,
+        "compile_s": 0.054,
+        "max_err": 0.0
+      },
+      "triton_max_autotune": {
+        "median_us": 218.77,
+        "gpu_median_us": 189.978,
+        "rounds_us": [
+          218.77,
+          219.209,
+          282.917,
+          218.331,
+          218.185
+        ],
+        "gpu_rounds_us": [
+          190.259,
+          184.115,
+          184.218,
+          210.816,
+          189.978
+        ],
+        "inner_reps": 14,
+        "compile_s": 0.167,
+        "max_err": 0.00390625
+      }
+    },
+    "medium_fp32_tf32": {
+      "triton_default": {
+        "median_us": 143.832,
+        "gpu_median_us": 23.387,
+        "rounds_us": [
+          143.832,
+          147.541,
+          144.131,
+          126.251,
+          120.192
+        ],
+        "gpu_rounds_us": [
+          23.41,
+          23.415,
+          23.387,
+          21.891,
+          21.97
+        ],
+        "inner_reps": 24,
+        "compile_s": 0.055,
+        "max_err": 7.525086402893066e-07
+      },
+      "triton_max_autotune": {
+        "median_us": 84.951,
+        "gpu_median_us": 22.966,
+        "rounds_us": [
+          84.951,
+          83.897,
+          86.776,
+          84.404,
+          86.381
+        ],
+        "gpu_rounds_us": [
+          22.955,
+          23.0,
+          22.988,
+          22.966,
+          22.522
+        ],
+        "inner_reps": 101,
+        "compile_s": 0.067,
+        "max_err": 0.000228051096200943
+      }
+    },
+    "medium_fp32_ieee": {
+      "triton_default": {
+        "median_us": 129.237,
+        "gpu_median_us": 44.022,
+        "rounds_us": [
+          127.659,
+          126.164,
+          130.343,
+          129.237,
+          157.141
+        ],
+        "gpu_rounds_us": [
+          49.859,
+          49.51,
+          43.53,
+          43.069,
+          44.022
+        ],
+        "inner_reps": 24,
+        "compile_s": 0.057,
+        "max_err": 1.1920928955078125e-07
+      },
+      "triton_max_autotune": {
+        "median_us": 98.501,
+        "gpu_median_us": 54.848,
+        "rounds_us": [
+          95.237,
+          98.501,
+          97.95,
+          107.638,
+          104.881
+        ],
+        "gpu_rounds_us": [
+          57.088,
+          56.909,
+          54.848,
+          49.574,
+          49.216
+        ],
+        "inner_reps": 26,
+        "compile_s": 0.091,
+        "max_err": 2.905726432800293e-07
+      }
+    },
+    "bmm_heads_fp16": {
+      "triton_default": {
+        "median_us": 118.374,
+        "gpu_median_us": 6.776,
+        "rounds_us": [
+          126.403,
+          121.775,
+          117.555,
+          118.374,
+          116.408
+        ],
+        "gpu_rounds_us": [
+          6.771,
+          6.847,
+          6.845,
+          6.776,
+          6.582
+        ],
+        "inner_reps": 25,
+        "compile_s": 0.047,
+        "max_err": 0.0
+      },
+      "triton_max_autotune": {
+        "median_us": 85.572,
+        "gpu_median_us": 4.759,
+        "rounds_us": [
+          90.214,
+          84.036,
+          85.572,
+          92.911,
+          84.958
+        ],
+        "gpu_rounds_us": [
+          5.123,
+          4.759,
+          4.413,
+          5.519,
+          4.446
+        ],
+        "inner_reps": 30,
+        "compile_s": 0.053,
+        "max_err": 0.0
+      }
+    }
+  }
+}

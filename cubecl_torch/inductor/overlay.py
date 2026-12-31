@@ -147,6 +147,84 @@ def _install(precision_casts):
             )
 """,
             ),
+            (
+                """        self._output_plannable = all(
+            isinstance(choice, TritonTemplateCallerBase)
+            or _is_output_plannable_nvgemm_choice(choice)
+            or (
+                isinstance(choice, torch._inductor.select_algorithm.ExternKernelCaller)
+                and choice.has_out_variant
+            )
+            for choice in unfiltered_choices
+        )""",
+                """        self._output_plannable = all(
+            isinstance(choice, TritonTemplateCallerBase)
+            or _is_output_plannable_nvgemm_choice(choice)
+            or bool(getattr(choice, "is_cubecl_template", False))
+            or (
+                isinstance(choice, torch._inductor.select_algorithm.ExternKernelCaller)
+                and choice.has_out_variant
+            )
+            for choice in unfiltered_choices
+        )""",
+            ),
+            (
+                """    def finalize_as_nvgemm_caller(self, caller: ChoiceCaller) -> None:
+        from torch._inductor.codegen.nv_universal_gemm import NVUniversalGemmCaller
+
+        if not isinstance(caller, NVUniversalGemmCaller):
+            raise AssertionError(f"expected NVUniversalGemmCaller, got {type(caller)}")
+        if self.get_size() != caller.layout.size:
+            raise AssertionError("Expected self.get_size() == caller.layout.size")
+        if self.get_stride() != caller.layout.stride:
+            raise AssertionError("Expected self.get_stride() == caller.layout.stride")
+        self.make_kernel_render = caller.get_make_kernel_render()
+        self._render_kind = "nvgemm"
+        self._render_caller = caller""",
+                """    def finalize_as_nvgemm_caller(self, caller: ChoiceCaller) -> None:
+        from torch._inductor.codegen.nv_universal_gemm import NVUniversalGemmCaller
+
+        if not isinstance(caller, NVUniversalGemmCaller):
+            raise AssertionError(f"expected NVUniversalGemmCaller, got {type(caller)}")
+        if self.get_size() != caller.layout.size:
+            raise AssertionError("Expected self.get_size() == caller.layout.size")
+        if self.get_stride() != caller.layout.stride:
+            raise AssertionError("Expected self.get_stride() == caller.layout.stride")
+        self.make_kernel_render = caller.get_make_kernel_render()
+        self._render_kind = "nvgemm"
+        self._render_caller = caller
+
+    def finalize_as_cubecl_caller(self, caller: ChoiceCaller) -> None:
+        if not getattr(caller, "is_cubecl_template", False):
+            raise AssertionError(f"expected CubeCL template caller, got {type(caller)}")
+        if self.get_size() != caller.layout.size:
+            raise AssertionError("Expected self.get_size() == caller.layout.size")
+        if self.get_stride() != caller.layout.stride:
+            raise AssertionError("Expected self.get_stride() == caller.layout.stride")
+        self.make_kernel_render = caller.get_make_kernel_render()
+        self._render_kind = "cubecl"
+        self._render_caller = caller""",
+            ),
+        ],
+        "select_algorithm.py": [
+            (
+                """        if return_multi_template and (config.max_autotune or config.max_autotune_gemm):""",
+                """        if any(getattr(c, "is_cubecl_template", False) for c in choices):
+            def _cubecl_deferred_timings(hint_override: int | None = None):
+                return {}
+
+            multi_buf = torch._inductor.ir.MultiTemplateBuffer(
+                layout,
+                input_nodes,
+                _cubecl_deferred_timings,
+                choices,
+                OrderedSet(),
+            )
+            multi_buf.allow_prologue_fusion = False
+            return (torch._inductor.ir.TensorBox.create(multi_buf), None)
+
+        if return_multi_template and (config.max_autotune or config.max_autotune_gemm):""",
+            ),
         ],
         "scheduler.py": [
             (
@@ -170,6 +248,78 @@ def _install(precision_casts):
         """
 
 ''',
+            ),
+            (
+                """            if isinstance(node, SchedulerNode) and isinstance(
+                node.node, ir.MultiTemplateBuffer
+            ):
+                multi_node = node.node
+                if (
+                    not config.test_configs.force_extern_kernel_in_multi_template
+                    and not self._has_layout_conflict_for_template(multi_node)
+                ):""",
+                """            if isinstance(node, SchedulerNode) and isinstance(
+                node.node, ir.MultiTemplateBuffer
+            ):
+                multi_node = node.node
+                if any(getattr(c, "is_cubecl_template", False) for c in multi_node.choices):
+                    chosen = self.get_backend(node.get_device()).finalize_cubecl_multi_template(
+                        self, node, multi_node
+                    )
+                    if getattr(chosen, "is_cubecl_template", False):
+                        multi_node.finalize_as_cubecl_caller(chosen)
+                        continue
+                    min_node_unfused = chosen
+                elif (
+                    not config.test_configs.force_extern_kernel_in_multi_template
+                    and not self._has_layout_conflict_for_template(multi_node)
+                ):""",
+            ),
+            (
+                """        from triton.compiler.errors import CompilationError
+
+        why = WhyNoFuse(node1, node2)""",
+                """        try:
+            from triton.compiler.errors import CompilationError
+        except ImportError:
+            CompilationError = RuntimeError  # type: ignore[misc, assignment]
+
+        why = WhyNoFuse(node1, node2)""",
+            ),
+            (
+                """            if not isinstance(multi_node, ir.MultiTemplateBuffer):
+                raise AssertionError(
+                    "expected multi_node to be an ir.MultiTemplateBuffer"
+                )
+            # Check for layout conflicts before committing to Triton template""",
+                """            if not isinstance(multi_node, ir.MultiTemplateBuffer):
+                raise AssertionError(
+                    "expected multi_node to be an ir.MultiTemplateBuffer"
+                )
+            if any(getattr(c, "is_cubecl_template", False) for c in multi_node.choices):
+                return self.get_backend(device).decide_template_fusion(
+                    self, node1, node2, multi_node
+                )
+            # Check for layout conflicts before committing to Triton template""",
+            ),
+            (
+                """        from triton.compiler.errors import CompilationError
+
+        ms1, path1_list = 0.0, []""",
+                """        try:
+            from triton.compiler.errors import CompilationError
+        except ImportError:
+            CompilationError = RuntimeError  # type: ignore[misc, assignment]
+
+        ms1, path1_list = 0.0, []""",
+            ),
+            (
+                """        self.finalize_multi_template_buffers()""",
+                """        self.finalize_multi_template_buffers()
+        for backend in self.backends.values():
+            hook = getattr(backend, "on_post_finalize_multi_template", None)
+            if hook is not None:
+                hook(self.nodes)""",
             ),
         ],
         "codegen/triton.py": [
@@ -233,7 +383,13 @@ def _install(precision_casts):
         context = (
             0
             if file in precision_files
-            or file in {"choices.py", "ir.py", "fx_passes/post_grad.py"}
+            or file
+            in {
+                "choices.py",
+                "ir.py",
+                "select_algorithm.py",
+                "fx_passes/post_grad.py",
+            }
             else 3
         )
         patches.extend(

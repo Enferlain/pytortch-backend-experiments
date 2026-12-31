@@ -21,7 +21,7 @@ POLICIES = (
 )
 FALLBACK_POLICIES = ("strict", "graceful")
 CPU_POLICIES = ("strict", "auto", "aten", "cpp")
-MODES = ("default", "reduce-overhead")
+MODES = ("default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs")
 
 __all__ = [
     "CPU_POLICIES",

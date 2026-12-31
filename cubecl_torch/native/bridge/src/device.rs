@@ -13,6 +13,7 @@ use cubecl::prelude::*;
 use cubecl::server::{Handle, StreamAllocator};
 use cubecl_common::device::Device as _;
 use cubecl_environment::stream::StreamId;
+use cubek_matmul::kernels::{MatmulCandidate, MatmulRace};
 use cubek_reduce::compose::ComposeCandidate;
 use cubek_reduce::kernels::ReduceCandidate;
 use cubek_std::Hardware;
@@ -25,10 +26,14 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 pub(crate) struct Bridged {
     pub(crate) index: u32,
     pub(crate) client: Client,
+    pub(crate) hw: Hardware,
     pub(crate) candidates: Vec<ReduceCandidate>,
     pub(crate) candidate_by_name: HashMap<String, usize>,
     pub(crate) composed_candidates: Vec<ComposeCandidate>,
     pub(crate) composed_candidate_by_name: HashMap<String, usize>,
+    pub(crate) matmul_many_rows: Vec<MatmulCandidate>,
+    pub(crate) matmul_few_rows: Vec<MatmulCandidate>,
+    pub(crate) matmul_by_name: HashMap<String, MatmulCandidate>,
     pub(crate) streams: RwLock<HashMap<u64, StreamId>>,
     handles: RwLock<HashMap<(u64, u64, u64), Handle>>,
     pub(crate) prepared: PreparedTable,
@@ -70,13 +75,23 @@ pub(crate) fn device(index: u32) -> Result<&'static Bridged, String> {
         .enumerate()
         .map(|(i, c)| (c.name().to_string(), i))
         .collect();
+    let matmul_many_rows = MatmulCandidate::list_for(&hw, MatmulRace::ManyRows);
+    let matmul_few_rows = MatmulCandidate::list_for(&hw, MatmulRace::FewRows);
+    let mut matmul_by_name = HashMap::new();
+    for c in matmul_many_rows.iter().chain(matmul_few_rows.iter()) {
+        matmul_by_name.entry(c.name()).or_insert_with(|| c.clone());
+    }
     let _ = slot.set(Bridged {
         index,
         client,
+        hw,
         candidates,
         candidate_by_name,
         composed_candidates,
         composed_candidate_by_name,
+        matmul_many_rows,
+        matmul_few_rows,
+        matmul_by_name,
         streams: RwLock::new(HashMap::new()),
         handles: RwLock::new(HashMap::new()),
         prepared: PreparedTable::new(MAX_PREPARED_HANDLES),
@@ -102,6 +117,13 @@ impl Bridged {
             .get(name)
             .ok_or_else(|| format!("unknown cubek composed reduce candidate {name:?}"))?;
         Ok(&self.composed_candidates[idx])
+    }
+
+    /// Looks up a [`MatmulCandidate`] by its opaque CubeK name.
+    pub(crate) fn matmul_candidate(&self, name: &str) -> Result<&MatmulCandidate, String> {
+        self.matmul_by_name
+            .get(name)
+            .ok_or_else(|| format!("unknown cubek matmul candidate {name:?}"))
     }
 
     /// The id of `stream`, bound on first use with the caller's allocator.

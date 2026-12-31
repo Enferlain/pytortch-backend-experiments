@@ -992,6 +992,8 @@ def _real_buffer_name(name, node=None):
 def _node_has_atomic_add(node):
     if not isinstance(node, SchedulerNode):
         return False
+    if not isinstance(node, SchedulerNode) or node.is_template():
+        return False
     return any(
         op.op == "call_method"
         and op.target == "store"
@@ -1003,6 +1005,8 @@ def _node_has_atomic_add(node):
 
 
 def call_methods(node):
+    if not isinstance(node, SchedulerNode) or node.is_template():
+        return set()
     return {
         x.target
         for block in (node._body.root_block, *node._body.subblocks.values())
@@ -1032,6 +1036,12 @@ def node_reasons(node):
     device = node.get_device() if getattr(node, "node", None) is not None else None
     if device is not None and device.type == "cpu":
         # CPU scheduler nodes are lowered by Inductor's CPU backend, not CubeCL.
+        return
+    if node.is_template():
+        from cubecl_torch.inductor.templates import is_cubecl_template_node
+
+        if not is_cubecl_template_node(node):
+            yield "templates unsupported"
         return
     has_atomic = _node_has_atomic_add(node)
     if _is_scan_node(node):
@@ -1920,12 +1930,12 @@ def pre_fusion(nodes):
                         for op in n._body.root_block.graph.nodes
                         if op.op == "call_method"
                     ]
-                    if isinstance(n, SchedulerNode)
+                    if isinstance(n, SchedulerNode) and not n.is_template()
                     else [],
                     "decision": "reject" if reason else "accept",
                     "reason": reason,
                     "operation_graph": str(n._body.root_block.graph)
-                    if isinstance(n, SchedulerNode)
+                    if isinstance(n, SchedulerNode) and not n.is_template()
                     else None,
                     "dependencies": str(n.read_writes),
                     "execution_path": "cubecl_generated"
@@ -1948,7 +1958,7 @@ def pre_fusion(nodes):
 
 def _node_uses_fp8(node):
     """Whether ``node`` touches an FP8 storage buffer or transient FP8 SSA op."""
-    if not isinstance(node, SchedulerNode):
+    if not isinstance(node, SchedulerNode) or node.is_template():
         return False
     for dep in node.read_writes.reads | node.read_writes.writes:
         if (
@@ -1966,6 +1976,24 @@ def _node_uses_fp8(node):
 
 
 def fusion_allowed(a, b):
+    if a.is_template() or b.is_template():
+        from cubecl_torch.inductor.templates import can_fuse_template_epilogue
+
+        # Only vertical epilogue fusion (template producer -> pointwise consumer)
+        # is supported; prologue fusion and template-template fusion are refused.
+        ok = (
+            a.is_template() and not b.is_template() and can_fuse_template_epilogue(a, b)
+        )
+        TRACE.append(
+            {
+                "event": "capability",
+                "boundary": "fusion",
+                "decision": "accept" if ok else "reject",
+                "nodes": [a.get_name(), b.get_name()],
+                "reason": None if ok else "unsupported template fusion",
+            }
+        )
+        return ok
     nodes = [*a.get_nodes(), *b.get_nodes()]
     scan_nodes = [n for n in nodes if _is_scan_node(n)]
     sort_nodes = [n for n in nodes if _is_sort_node(n)]

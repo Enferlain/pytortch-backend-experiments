@@ -418,3 +418,204 @@ pub fn emit_vector_line(
 
     Ok(collected)
 }
+
+/// Emits an epilogue `ops` sequence across `lanes` logical elements whose
+/// pre-decoded `(linear, scalars)` coordinates are given by `lane_coords`
+/// (with `lane_coords.len() == lanes` and `per_lane_seeds.len() == lanes`),
+/// driven by `op_vec_plans` (`op_vec_plans.len() == ops.len()`).
+///
+/// Unlike [`emit_vector_line`] (which advances a reduction coordinate in a
+/// scalar slot), this helper advances along the epilogue's pre-decoded linear
+/// coordinate (`linear_base + lane`) and preserves exact memory order by only
+/// hoisting loads that precede the first `store` and only batching stores that
+/// follow the last `load`.
+pub fn emit_vector_linear_line(
+    scope: &Scope,
+    ops: &[Value],
+    arrays: &[IrValue],
+    lane_coords: &[(IrValue, Vec<IrValue>)],
+    op_vec_plans: &[OpVecPlan],
+    per_lane_seeds: &[HashMap<String, IrValue>],
+) -> Result<(), Error> {
+    let lanes = lane_coords.len();
+    assert_eq!(per_lane_seeds.len(), lanes);
+    assert_eq!(op_vec_plans.len(), ops.len());
+
+    if lanes == 1 {
+        let mut values = per_lane_seeds[0].clone();
+        let (linear, ref scalars) = lane_coords[0];
+        return semantic::emit(scope, ops, arrays, linear, scalars, &mut values);
+    }
+
+    let first_store_idx = ops
+        .iter()
+        .position(|op| op["op"].as_str() == Some("store"))
+        .unwrap_or(ops.len());
+    let last_load_idx = ops.iter().rposition(|op| op["op"].as_str() == Some("load"));
+
+    let (base_linear, ref base_scalars) = lane_coords[0];
+
+    // 1. Pre-load vectorized and hoisted loads that strictly precede the first store.
+    let mut preloaded: HashMap<&str, Vec<IrValue>> = HashMap::new();
+    for (op_idx, (op, &plan)) in ops.iter().zip(op_vec_plans).enumerate() {
+        if op_idx >= first_store_idx || op["op"].as_str() != Some("load") || op["validate"] == true
+        {
+            continue;
+        }
+        let Some(id) = op["id"].as_str() else {
+            continue;
+        };
+        let Some(buf) = op["buffer"].as_u64().map(|v| v as usize) else {
+            continue;
+        };
+        let Some(dtype) = op["dtype"].as_str() else {
+            continue;
+        };
+        match plan {
+            OpVecPlan::AffineVector { width: per } if per > 1 && lanes.is_multiple_of(per) => {
+                let base_idx = semantic::index(scope, &op["index"], base_linear, base_scalars)?;
+                let is_bool = dtype == "bool";
+                let vec_dtype = if is_bool { "uint8" } else { dtype };
+                let mut lane_vals = Vec::with_capacity(lanes);
+                for chunk in 0..(lanes / per) {
+                    let coord = if chunk == 0 {
+                        base_idx
+                    } else {
+                        let off = crate::ir::constant(scope, &json!(chunk * per), "int64")?;
+                        scope.register_with_result(&IAddOp::new(scope.ctx_mut(), base_idx, off))
+                    };
+                    let ptr =
+                        vector_pointer(scope, pointer(scope, arrays[buf], coord), vec_dtype, per)?;
+                    let load = LoadOp::new(scope.ctx_mut(), ptr);
+                    if op["streaming"] == true {
+                        load.set_streaming(scope.ctx());
+                    } else if op["retained"] == true {
+                        load.set_retained(scope.ctx());
+                    }
+                    let vec_val = scope.register_with_result(&load);
+                    for k in 0..per {
+                        let mut v = scope.register_with_result(&CompositeExtractOp::new(
+                            scope.ctx_mut(),
+                            vec_val,
+                            k,
+                        ));
+                        if is_bool {
+                            let zero = crate::ir::constant(scope, &json!(0), "uint8")?;
+                            v = scope.register_with_result(&INotEqualOp::new(
+                                scope.ctx_mut(),
+                                v,
+                                zero,
+                            ));
+                        }
+                        lane_vals.push(v);
+                    }
+                }
+                preloaded.insert(id, lane_vals);
+            }
+            OpVecPlan::Hoisted => {
+                let coord = semantic::index(scope, &op["index"], base_linear, base_scalars)?;
+                let ptr = pointer(scope, arrays[buf], coord);
+                let load = LoadOp::new(scope.ctx_mut(), ptr);
+                if op["streaming"] == true {
+                    load.set_streaming(scope.ctx());
+                } else if op["retained"] == true {
+                    load.set_retained(scope.ctx());
+                }
+                let scalar_val = scope.register_with_result(&load);
+                preloaded.insert(id, vec![scalar_val; lanes]);
+            }
+            _ => {}
+        }
+    }
+
+    // 2. Identify vectorizable stores that strictly follow the last load.
+    let mut vec_stores: Vec<(usize, usize)> = Vec::new();
+    let mut vec_store_map: HashMap<usize, usize> = HashMap::new();
+    for (op_idx, (op, &plan)) in ops.iter().zip(op_vec_plans).enumerate() {
+        if op["op"].as_str() != Some("store") || op["validate"] == true {
+            continue;
+        }
+        if last_load_idx.is_some_and(|last_ld| op_idx <= last_ld) {
+            continue;
+        }
+        if let OpVecPlan::AffineVector { width: per } = plan
+            && per > 1
+            && lanes.is_multiple_of(per)
+        {
+            let pos = vec_stores.len();
+            vec_stores.push((op_idx, per));
+            vec_store_map.insert(op_idx, pos);
+        }
+    }
+    let mut store_lanes: Vec<Vec<IrValue>> = vec![Vec::with_capacity(lanes); vec_stores.len()];
+
+    // 3. Per-lane scalar compute replay (preserving exact FP/cast semantics).
+    for (lane, ((linear, scalars), lane_seed)) in
+        lane_coords.iter().zip(per_lane_seeds.iter()).enumerate()
+    {
+        let mut values = lane_seed.clone();
+        for (&id, vals) in &preloaded {
+            values.insert(id.to_string(), vals[lane]);
+        }
+        for (op_idx, op) in ops.iter().enumerate() {
+            if op["op"].as_str() == Some("load")
+                && let Some(id) = op["id"].as_str()
+                && preloaded.contains_key(id)
+            {
+                continue;
+            }
+            if let Some(&spos) = vec_store_map.get(&op_idx) {
+                let val_id = op["args"][0].as_str().ok_or("vector store operand")?;
+                let v = *values
+                    .get(val_id)
+                    .ok_or_else(|| Error::from(format!("missing store operand {val_id:?}")))?;
+                store_lanes[spos].push(v);
+                continue;
+            }
+            semantic::emit(
+                scope,
+                std::slice::from_ref(op),
+                arrays,
+                *linear,
+                scalars,
+                &mut values,
+            )?;
+        }
+    }
+
+    // 4. Emit aligned vectorized stores.
+    for (spos, &(op_idx, per)) in vec_stores.iter().enumerate() {
+        let op = &ops[op_idx];
+        let buf = op["buffer"].as_u64().ok_or("store buffer")? as usize;
+        let dtype = op["dtype"].as_str().ok_or("store dtype")?;
+        let base_idx = semantic::index(scope, &op["index"], base_linear, base_scalars)?;
+        let is_bool = dtype == "bool";
+        let vec_dtype = if is_bool { "uint8" } else { dtype };
+        let u8_ty = is_bool.then(|| crate::ir::elem("uint8").unwrap().to_type(scope.ctx()));
+        for chunk in 0..(lanes / per) {
+            let coord = if chunk == 0 {
+                base_idx
+            } else {
+                let off = crate::ir::constant(scope, &json!(chunk * per), "int64")?;
+                scope.register_with_result(&IAddOp::new(scope.ctx_mut(), base_idx, off))
+            };
+            let ptr = vector_pointer(scope, pointer(scope, arrays[buf], coord), vec_dtype, per)?;
+            let chunk_vals: Vec<IrValue> = if let Some(u8_ty) = u8_ty {
+                store_lanes[spos][chunk * per..(chunk + 1) * per]
+                    .iter()
+                    .map(|&v| scope.register_with_result(&CastOp::new(scope.ctx_mut(), u8_ty, v)))
+                    .collect()
+            } else {
+                store_lanes[spos][chunk * per..(chunk + 1) * per].to_vec()
+            };
+            let vec_val = scope.register_with_result(&CompositeConstructOp::new(
+                scope.ctx_mut(),
+                vector_type(scope, vec_dtype, per)?,
+                chunk_vals,
+            ));
+            scope.register(&StoreOp::new(scope.ctx_mut(), ptr, vec_val));
+        }
+    }
+
+    Ok(())
+}
