@@ -1,0 +1,2704 @@
+{
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "device": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "cases": {
+    "native_ln_welford-float32-512x1280-normal": {
+      "case": {
+        "name": "native_ln_welford-float32-512x1280-normal",
+        "kind": "native_ln_welford",
+        "dtype": "float32",
+        "shape": [
+          512,
+          1280
+        ],
+        "dist": "normal",
+        "sweep": true,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": false
+      },
+      "cubek_selected": "cube-held planes=8",
+      "ncu_triton": {},
+      "ncu_cubek_rule": {},
+      "ncu_native_only": {},
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 839.0,
+        "complete_device_us": 3.13,
+        "cupti_kernel_us": 3.13,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 26.66,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_red_fused_native_layer_norm_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 888.1,
+        "complete_device_us": 3.465,
+        "cupti_kernel_us": 3.465,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 54.95,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_4_f71e8f96"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=8",
+            "admitted_candidate": "cube-held planes=8",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 4,
+            "cube_count": [
+              512,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              8,
+              1
+            ],
+            "cubek_selected": "cube-held planes=8"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 717.9,
+        "complete_device_us": 3.754,
+        "cupti_kernel_us": 3.754,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 115.88,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_74da40e2630b1dde"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared",
+              "independent_planes",
+              "independent_planes"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": null,
+      "native_ratio_vs_triton": null
+    },
+    "native_ln_welford-float32-512x1280-offset": {
+      "case": {
+        "name": "native_ln_welford-float32-512x1280-offset",
+        "kind": "native_ln_welford",
+        "dtype": "float32",
+        "shape": [
+          512,
+          1280
+        ],
+        "dist": "offset",
+        "sweep": false,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": false
+      },
+      "cubek_selected": "cube-held planes=8",
+      "ncu_triton": {},
+      "ncu_cubek_rule": {},
+      "ncu_native_only": {},
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 35.1,
+        "complete_device_us": 3.431,
+        "cupti_kernel_us": 3.431,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 26.67,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_red_fused_native_layer_norm_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 119.6,
+        "complete_device_us": 3.463,
+        "cupti_kernel_us": 3.463,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 55.23,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_4_f71e8f96"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=8",
+            "admitted_candidate": "cube-held planes=8",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 4,
+            "cube_count": [
+              512,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              8,
+              1
+            ],
+            "cubek_selected": "cube-held planes=8"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 126.3,
+        "complete_device_us": 3.754,
+        "cupti_kernel_us": 3.754,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 116.15,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_74da40e2630b1dde"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared",
+              "independent_planes",
+              "independent_planes"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": null,
+      "native_ratio_vs_triton": null
+    },
+    "native_ln_welford-float32-2048x4096-normal": {
+      "case": {
+        "name": "native_ln_welford-float32-2048x4096-normal",
+        "kind": "native_ln_welford",
+        "dtype": "float32",
+        "shape": [
+          2048,
+          4096
+        ],
+        "dist": "normal",
+        "sweep": true,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": false
+      },
+      "cubek_selected": "cube-held planes=16",
+      "ncu_triton": {},
+      "ncu_cubek_rule": {},
+      "ncu_native_only": {},
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 439.1,
+        "complete_device_us": 15.91,
+        "cupti_kernel_us": 15.91,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 26.46,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_red_fused_native_layer_norm_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 172.8,
+        "complete_device_us": 13.998,
+        "cupti_kernel_us": 13.998,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 55.2,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_4_10f7cb10"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 4,
+            "cube_count": [
+              2048,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 235.9,
+        "complete_device_us": 14.215,
+        "cupti_kernel_us": 14.215,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 116.69,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_2bdcca295aac0ec9"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": null,
+      "native_ratio_vs_triton": null
+    },
+    "native_ln_welford-float32-2048x4096-offset": {
+      "case": {
+        "name": "native_ln_welford-float32-2048x4096-offset",
+        "kind": "native_ln_welford",
+        "dtype": "float32",
+        "shape": [
+          2048,
+          4096
+        ],
+        "dist": "offset",
+        "sweep": false,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": false
+      },
+      "cubek_selected": "cube-held planes=16",
+      "ncu_triton": {},
+      "ncu_cubek_rule": {},
+      "ncu_native_only": {},
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 33.7,
+        "complete_device_us": 15.766,
+        "cupti_kernel_us": 15.766,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 26.59,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_red_fused_native_layer_norm_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 119.5,
+        "complete_device_us": 13.698,
+        "cupti_kernel_us": 13.698,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 56.31,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_4_10f7cb10"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 4,
+            "cube_count": [
+              2048,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 121.9,
+        "complete_device_us": 13.898,
+        "cupti_kernel_us": 13.898,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 117.02,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_2bdcca295aac0ec9"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": null,
+      "native_ratio_vs_triton": null
+    },
+    "native_ln_welford-float32-512x8192-normal": {
+      "case": {
+        "name": "native_ln_welford-float32-512x8192-normal",
+        "kind": "native_ln_welford",
+        "dtype": "float32",
+        "shape": [
+          512,
+          8192
+        ],
+        "dist": "normal",
+        "sweep": false,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": false
+      },
+      "cubek_selected": "cube-held planes=16",
+      "ncu_triton": {},
+      "ncu_cubek_rule": {},
+      "ncu_native_only": {},
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 248.8,
+        "complete_device_us": 11.379,
+        "cupti_kernel_us": 11.379,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 26.59,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_red_fused_native_layer_norm_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 171.7,
+        "complete_device_us": 10.283,
+        "cupti_kernel_us": 10.283,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 55.27,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_4_6640f5b1"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 11,
+            "is_held": true,
+            "lane_count": 4,
+            "cube_count": [
+              512,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 147.2,
+        "complete_device_us": 10.57,
+        "cupti_kernel_us": 10.57,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 117.53,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_197eba582fe61675"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": null,
+      "native_ratio_vs_triton": null
+    },
+    "native_ln_welford-float32-256x16384-normal": {
+      "case": {
+        "name": "native_ln_welford-float32-256x16384-normal",
+        "kind": "native_ln_welford",
+        "dtype": "float32",
+        "shape": [
+          256,
+          16384
+        ],
+        "dist": "normal",
+        "sweep": true,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": false
+      },
+      "cubek_selected": "cube-streaming planes=32",
+      "ncu_triton": {},
+      "ncu_cubek_rule": {},
+      "ncu_native_only": {},
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 251.6,
+        "complete_device_us": 12.527,
+        "cupti_kernel_us": 12.527,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 26.76,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_red_fused_native_layer_norm_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 174.3,
+        "complete_device_us": 16.315,
+        "cupti_kernel_us": 16.315,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 56.28,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_streaming_kernel_acc_f32_n_4_13354565"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-streaming planes=32",
+            "admitted_candidate": "cube-streaming planes=32",
+            "status": "pinned",
+            "prepared_group": 11,
+            "is_held": false,
+            "lane_count": 4,
+            "cube_count": [
+              256,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              32,
+              1
+            ],
+            "cubek_selected": "cube-streaming planes=32"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 145.1,
+        "complete_device_us": 11.732,
+        "cupti_kernel_us": 11.732,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 117.01,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_49a0f571a251b90f"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": null,
+      "native_ratio_vs_triton": null
+    },
+    "native_ln_welford-bfloat16-512x1280-normal": {
+      "case": {
+        "name": "native_ln_welford-bfloat16-512x1280-normal",
+        "kind": "native_ln_welford",
+        "dtype": "bfloat16",
+        "shape": [
+          512,
+          1280
+        ],
+        "dist": "normal",
+        "sweep": true,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": false
+      },
+      "cubek_selected": "cube-held planes=8",
+      "ncu_triton": {},
+      "ncu_cubek_rule": {},
+      "ncu_native_only": {},
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 129.7,
+        "complete_device_us": 3.064,
+        "cupti_kernel_us": 3.064,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 27.14,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_red_fused_native_layer_norm_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 195.3,
+        "complete_device_us": 2.747,
+        "cupti_kernel_us": 2.747,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 56.63,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_8_fa27335e"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=8",
+            "admitted_candidate": "cube-held planes=8",
+            "status": "pinned",
+            "prepared_group": 11,
+            "is_held": true,
+            "lane_count": 8,
+            "cube_count": [
+              512,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              8,
+              1
+            ],
+            "cubek_selected": "cube-held planes=8"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 479.6,
+        "complete_device_us": 2.728,
+        "cupti_kernel_us": 2.728,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 126.63,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_f1f1805822fbf81e"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared",
+              "independent_planes"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": null,
+      "native_ratio_vs_triton": null
+    },
+    "native_ln_welford-bfloat16-2048x4096-normal": {
+      "case": {
+        "name": "native_ln_welford-bfloat16-2048x4096-normal",
+        "kind": "native_ln_welford",
+        "dtype": "bfloat16",
+        "shape": [
+          2048,
+          4096
+        ],
+        "dist": "normal",
+        "sweep": true,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": false
+      },
+      "cubek_selected": "cube-held planes=16",
+      "ncu_triton": {},
+      "ncu_cubek_rule": {},
+      "ncu_native_only": {},
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 224.6,
+        "complete_device_us": 9.406,
+        "cupti_kernel_us": 9.406,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 27.05,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_red_fused_native_layer_norm_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 193.0,
+        "complete_device_us": 10.267,
+        "cupti_kernel_us": 10.267,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 54.97,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_8_5d9e16dd"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 8,
+            "cube_count": [
+              2048,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 168.0,
+        "complete_device_us": 9.834,
+        "cupti_kernel_us": 9.834,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 126.58,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_89d41556d4dc3c33"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": null,
+      "native_ratio_vs_triton": null
+    },
+    "native_ln_welford-bfloat16-512x8192-normal": {
+      "case": {
+        "name": "native_ln_welford-bfloat16-512x8192-normal",
+        "kind": "native_ln_welford",
+        "dtype": "bfloat16",
+        "shape": [
+          512,
+          8192
+        ],
+        "dist": "normal",
+        "sweep": false,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": false
+      },
+      "cubek_selected": "cube-held planes=16",
+      "ncu_triton": {},
+      "ncu_cubek_rule": {},
+      "ncu_native_only": {},
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 304.6,
+        "complete_device_us": 5.324,
+        "cupti_kernel_us": 5.324,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 27.39,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_red_fused_native_layer_norm_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 199.5,
+        "complete_device_us": 6.752,
+        "cupti_kernel_us": 6.752,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 55.29,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_8_35774729"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 10,
+            "is_held": true,
+            "lane_count": 8,
+            "cube_count": [
+              512,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 168.2,
+        "complete_device_us": 6.035,
+        "cupti_kernel_us": 6.035,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 126.32,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_149dbe65a675ccd2"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": null,
+      "native_ratio_vs_triton": null
+    },
+    "native_ln_welford-bfloat16-256x16384-normal": {
+      "case": {
+        "name": "native_ln_welford-bfloat16-256x16384-normal",
+        "kind": "native_ln_welford",
+        "dtype": "bfloat16",
+        "shape": [
+          256,
+          16384
+        ],
+        "dist": "normal",
+        "sweep": false,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": false
+      },
+      "cubek_selected": "cube-streaming planes=32",
+      "ncu_triton": {},
+      "ncu_cubek_rule": {},
+      "ncu_native_only": {},
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 272.4,
+        "complete_device_us": 8.528,
+        "cupti_kernel_us": 8.528,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 27.13,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_red_fused_native_layer_norm_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 203.7,
+        "complete_device_us": 9.418,
+        "cupti_kernel_us": 9.418,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 55.16,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_streaming_kernel_acc_f32_n_8_9c5e9123"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-streaming planes=32",
+            "admitted_candidate": "cube-streaming planes=32",
+            "status": "pinned",
+            "prepared_group": 11,
+            "is_held": false,
+            "lane_count": 8,
+            "cube_count": [
+              256,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              32,
+              1
+            ],
+            "cubek_selected": "cube-streaming planes=32"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 172.3,
+        "complete_device_us": 7.312,
+        "cupti_kernel_us": 7.312,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 126.71,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_27844d0fa2701212"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": null,
+      "native_ratio_vs_triton": null
+    },
+    "native_ln_welford-float16-2048x4096-normal": {
+      "case": {
+        "name": "native_ln_welford-float16-2048x4096-normal",
+        "kind": "native_ln_welford",
+        "dtype": "float16",
+        "shape": [
+          2048,
+          4096
+        ],
+        "dist": "normal",
+        "sweep": false,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": false
+      },
+      "cubek_selected": "cube-held planes=16",
+      "ncu_triton": {},
+      "ncu_cubek_rule": {},
+      "ncu_native_only": {},
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 224.3,
+        "complete_device_us": 9.287,
+        "cupti_kernel_us": 9.287,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 27.44,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_red_fused_native_layer_norm_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 191.0,
+        "complete_device_us": 9.964,
+        "cupti_kernel_us": 9.964,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 55.45,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_8_b743af57"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 8,
+            "cube_count": [
+              2048,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 163.8,
+        "complete_device_us": 9.777,
+        "cupti_kernel_us": 9.777,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 127.03,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_3836de08604c5f22"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": null,
+      "native_ratio_vs_triton": null
+    },
+    "var_mean-float32-300x4096-normal": {
+      "case": {
+        "name": "var_mean-float32-300x4096-normal",
+        "kind": "var_mean",
+        "dtype": "float32",
+        "shape": [
+          300,
+          4096
+        ],
+        "dist": "normal",
+        "sweep": true,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": false
+      },
+      "cubek_selected": "cube-held planes=16",
+      "ncu_triton": {},
+      "ncu_cubek_rule": {},
+      "ncu_native_only": {},
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 98.6,
+        "complete_device_us": 2.192,
+        "cupti_kernel_us": 2.192,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 24.03,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_red_fused_var_mean_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 130.3,
+        "complete_device_us": 2.26,
+        "cupti_kernel_us": 2.26,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 45.9,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_4_4832dd5c"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 13,
+            "is_held": true,
+            "lane_count": 4,
+            "cube_count": [
+              300,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 109.3,
+        "complete_device_us": 2.388,
+        "cupti_kernel_us": 2.388,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 79.25,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_3dd3be3ec15f72ff"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": null,
+      "native_ratio_vs_triton": null
+    },
+    "var_mean-float32-300x4096-offset": {
+      "case": {
+        "name": "var_mean-float32-300x4096-offset",
+        "kind": "var_mean",
+        "dtype": "float32",
+        "shape": [
+          300,
+          4096
+        ],
+        "dist": "offset",
+        "sweep": false,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": false
+      },
+      "cubek_selected": "cube-held planes=16",
+      "ncu_triton": {},
+      "ncu_cubek_rule": {},
+      "ncu_native_only": {},
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 26.9,
+        "complete_device_us": 2.17,
+        "cupti_kernel_us": 2.17,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 24.1,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_red_fused_var_mean_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 631.8,
+        "complete_device_us": 2.254,
+        "cupti_kernel_us": 2.254,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 45.85,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_4_4832dd5c"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 13,
+            "is_held": true,
+            "lane_count": 4,
+            "cube_count": [
+              300,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 91.2,
+        "complete_device_us": 2.347,
+        "cupti_kernel_us": 2.347,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 79.15,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_3dd3be3ec15f72ff"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": null,
+      "native_ratio_vs_triton": null
+    },
+    "var_mean-float32-2048x8192-normal": {
+      "case": {
+        "name": "var_mean-float32-2048x8192-normal",
+        "kind": "var_mean",
+        "dtype": "float32",
+        "shape": [
+          2048,
+          8192
+        ],
+        "dist": "normal",
+        "sweep": true,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": false
+      },
+      "cubek_selected": "cube-held planes=16",
+      "ncu_triton": {},
+      "ncu_cubek_rule": {},
+      "ncu_native_only": {},
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 94.7,
+        "complete_device_us": 45.023,
+        "cupti_kernel_us": 45.023,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 24.57,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_red_fused_var_mean_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 138.1,
+        "complete_device_us": 12.446,
+        "cupti_kernel_us": 12.446,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 45.42,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_4_161dc391"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 4,
+            "cube_count": [
+              2048,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 115.2,
+        "complete_device_us": 15.52,
+        "cupti_kernel_us": 15.52,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 79.38,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_b7f700a4c8dc1ed9"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": null,
+      "native_ratio_vs_triton": null
+    },
+    "var_mean-bfloat16-2048x8192-normal": {
+      "case": {
+        "name": "var_mean-bfloat16-2048x8192-normal",
+        "kind": "var_mean",
+        "dtype": "bfloat16",
+        "shape": [
+          2048,
+          8192
+        ],
+        "dist": "normal",
+        "sweep": false,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": false
+      },
+      "cubek_selected": "cube-held planes=16",
+      "ncu_triton": {},
+      "ncu_cubek_rule": {},
+      "ncu_native_only": {},
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 196.4,
+        "complete_device_us": 8.3,
+        "cupti_kernel_us": 8.3,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 24.2,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_red_fused_var_mean_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 242.1,
+        "complete_device_us": 7.313,
+        "cupti_kernel_us": 7.313,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 44.33,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_8_965e35a5"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 8,
+            "cube_count": [
+              2048,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 3234.7,
+        "complete_device_us": 11.066,
+        "cupti_kernel_us": 11.066,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 152.34,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_a204097a10379647"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "shared_tree_reduction_baseline",
+              "shared_tree",
+              "plane_shared",
+              "shared_tree",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "independent_planes",
+              "independent_planes"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": null,
+      "native_ratio_vs_triton": null
+    },
+    "var_mean-float32-160x8192-normal": {
+      "case": {
+        "name": "var_mean-float32-160x8192-normal",
+        "kind": "var_mean",
+        "dtype": "float32",
+        "shape": [
+          160,
+          8192
+        ],
+        "dist": "normal",
+        "sweep": true,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": false
+      },
+      "cubek_selected": "cube-held planes=16",
+      "ncu_triton": {},
+      "ncu_cubek_rule": {},
+      "ncu_native_only": {},
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 100.6,
+        "complete_device_us": 2.41,
+        "cupti_kernel_us": 2.41,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 24.19,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_red_fused_var_mean_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 131.6,
+        "complete_device_us": 2.264,
+        "cupti_kernel_us": 2.264,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 45.4,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_4_55331f9d"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 4,
+            "cube_count": [
+              160,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 108.9,
+        "complete_device_us": 2.769,
+        "cupti_kernel_us": 2.769,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 79.85,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_f4d20e4dfa99947e"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": null,
+      "native_ratio_vs_triton": null
+    },
+    "var_mean-bfloat16-160x8192-normal": {
+      "case": {
+        "name": "var_mean-bfloat16-160x8192-normal",
+        "kind": "var_mean",
+        "dtype": "bfloat16",
+        "shape": [
+          160,
+          8192
+        ],
+        "dist": "normal",
+        "sweep": false,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": false
+      },
+      "cubek_selected": "cube-held planes=16",
+      "ncu_triton": {},
+      "ncu_cubek_rule": {},
+      "ncu_native_only": {},
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 192.6,
+        "complete_device_us": 1.858,
+        "cupti_kernel_us": 1.858,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 24.03,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_red_fused_var_mean_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 158.9,
+        "complete_device_us": 1.877,
+        "cupti_kernel_us": 1.877,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 46.19,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_8_37fa1d30"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 8,
+            "cube_count": [
+              160,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 2509.1,
+        "complete_device_us": 2.36,
+        "cupti_kernel_us": 2.36,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 152.16,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_5f4e25549d2e8cec"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "shared_tree_reduction_baseline",
+              "shared_tree",
+              "plane_shared",
+              "shared_tree",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "plane_shared",
+              "independent_planes",
+              "independent_planes"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": null,
+      "native_ratio_vs_triton": null
+    },
+    "welford_plus_sum-float32-300x4096-normal": {
+      "case": {
+        "name": "welford_plus_sum-float32-300x4096-normal",
+        "kind": "welford_plus_sum",
+        "dtype": "float32",
+        "shape": [
+          300,
+          4096
+        ],
+        "dist": "normal",
+        "sweep": true,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": false
+      },
+      "cubek_selected": "cube-held planes=16",
+      "ncu_triton": {},
+      "ncu_cubek_rule": {},
+      "ncu_native_only": {},
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 213.7,
+        "complete_device_us": 3.488,
+        "cupti_kernel_us": 3.488,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 24.28,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_red_fused_add_div_sqrt_sub_sum_unsqueeze_var_mean_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 174.1,
+        "complete_device_us": 3.268,
+        "cupti_kernel_us": 3.268,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 45.45,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_4_e7441e3a"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 4,
+            "cube_count": [
+              300,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 119.5,
+        "complete_device_us": 4.093,
+        "cupti_kernel_us": 4.093,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 38.59,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_88539a9e13043e45"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": null,
+      "native_ratio_vs_triton": null
+    },
+    "welford_plus_sum-float32-2048x4096-offset": {
+      "case": {
+        "name": "welford_plus_sum-float32-2048x4096-offset",
+        "kind": "welford_plus_sum",
+        "dtype": "float32",
+        "shape": [
+          2048,
+          4096
+        ],
+        "dist": "offset",
+        "sweep": false,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": false
+      },
+      "cubek_selected": "cube-held planes=16",
+      "ncu_triton": {},
+      "ncu_cubek_rule": {},
+      "ncu_native_only": {},
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 227.1,
+        "complete_device_us": 12.798,
+        "cupti_kernel_us": 12.798,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 24.0,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_red_fused_add_div_sqrt_sub_sum_unsqueeze_var_mean_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 173.2,
+        "complete_device_us": 12.536,
+        "cupti_kernel_us": 12.536,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 45.46,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_4_7713c574"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 4,
+            "cube_count": [
+              2048,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 124.0,
+        "complete_device_us": 17.949,
+        "cupti_kernel_us": 17.949,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 40.08,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_116e946715bb3824"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": null,
+      "native_ratio_vs_triton": null
+    },
+    "welford_plus_sum-bfloat16-300x4096-normal": {
+      "case": {
+        "name": "welford_plus_sum-bfloat16-300x4096-normal",
+        "kind": "welford_plus_sum",
+        "dtype": "bfloat16",
+        "shape": [
+          300,
+          4096
+        ],
+        "dist": "normal",
+        "sweep": false,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": false
+      },
+      "cubek_selected": "cube-held planes=16",
+      "ncu_triton": {},
+      "ncu_cubek_rule": {},
+      "ncu_native_only": {},
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 215.6,
+        "complete_device_us": 2.375,
+        "cupti_kernel_us": 2.375,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 24.15,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_red_fused__to_copy_add_div_sqrt_sub_sum_unsqueeze_var_mean_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 199.0,
+        "complete_device_us": 2.801,
+        "cupti_kernel_us": 2.801,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 46.52,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_8_f999fe59"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 11,
+            "is_held": true,
+            "lane_count": 8,
+            "cube_count": [
+              300,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 129.8,
+        "complete_device_us": 4.113,
+        "cupti_kernel_us": 4.113,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 38.28,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_c7690b71512a6f1b"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": null,
+      "native_ratio_vs_triton": null
+    },
+    "group_norm_e2e-float32-320x4096-normal": {
+      "case": {
+        "name": "group_norm_e2e-float32-320x4096-normal",
+        "kind": "group_norm_e2e",
+        "dtype": "float32",
+        "shape": [
+          320,
+          4096
+        ],
+        "dist": "normal",
+        "sweep": false,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": true
+      },
+      "cubek_selected": "cube-held planes=16",
+      "ncu_triton": {},
+      "ncu_cubek_rule": {},
+      "ncu_native_only": {},
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 570.3,
+        "complete_device_us": 6.537,
+        "cupti_kernel_us": 6.537,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 3.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 38.21,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_per_fused_native_group_norm_view_1",
+          "triton_poi_fused_native_group_norm_view_2",
+          "triton_red_fused_native_group_norm_view_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 780.8,
+        "complete_device_us": 7.351,
+        "cupti_kernel_us": 7.351,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 3.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 107.88,
+        "bridge_launches_per_call": 2.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_1_13a3d211",
+          "cube_compose_held_kernel_acc_f32_n_4_99f0f62d",
+          "cubecl5_46374063b75133bf"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 4,
+            "cube_count": [
+              160,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          },
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=2",
+            "admitted_candidate": "cube-held planes=2",
+            "status": "pinned",
+            "prepared_group": 14,
+            "is_held": true,
+            "lane_count": 1,
+            "cube_count": [
+              32,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              2,
+              1
+            ],
+            "cubek_selected": "cube-held planes=2"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 1406.1,
+        "complete_device_us": 7.75,
+        "cupti_kernel_us": 7.75,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 3.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 133.54,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_46374063b75133bf",
+          "cubecl5_7e2761fe537894a8",
+          "cubecl5_ce5625f784e8bfb9"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          },
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "shared_tree_reduction_baseline",
+              "shared_tree_multi_accumulator",
+              "shared_tree_multi_accumulator",
+              "plane_shared",
+              "plane_shared_load_batch",
+              "plane_shared_load_batch",
+              "shared_tree",
+              "plane_shared",
+              "shared_tree",
+              "plane_shared",
+              "plane_shared",
+              "independent_planes",
+              "independent_planes"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": null,
+      "native_ratio_vs_triton": null
+    },
+    "group_norm_e2e-bfloat16-320x4096-normal": {
+      "case": {
+        "name": "group_norm_e2e-bfloat16-320x4096-normal",
+        "kind": "group_norm_e2e",
+        "dtype": "bfloat16",
+        "shape": [
+          320,
+          4096
+        ],
+        "dist": "normal",
+        "sweep": false,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": true
+      },
+      "cubek_selected": "cube-held planes=16",
+      "ncu_triton": {},
+      "ncu_cubek_rule": {},
+      "ncu_native_only": {},
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 343.5,
+        "complete_device_us": 5.413,
+        "cupti_kernel_us": 5.413,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 3.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 38.34,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_per_fused_native_group_norm_view_1",
+          "triton_poi_fused_native_group_norm_view_2",
+          "triton_red_fused_native_group_norm_view_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 735.0,
+        "complete_device_us": 6.618,
+        "cupti_kernel_us": 6.618,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 3.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 109.58,
+        "bridge_launches_per_call": 2.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_1_13a3d211",
+          "cube_compose_held_kernel_acc_f32_n_8_5dce0e2b",
+          "cubecl5_a001fdcf3c8fb34e"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=16",
+            "admitted_candidate": "cube-held planes=16",
+            "status": "pinned",
+            "prepared_group": 13,
+            "is_held": true,
+            "lane_count": 8,
+            "cube_count": [
+              160,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              16,
+              1
+            ],
+            "cubek_selected": "cube-held planes=16"
+          },
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=2",
+            "admitted_candidate": "cube-held planes=2",
+            "status": "pinned",
+            "prepared_group": 14,
+            "is_held": true,
+            "lane_count": 1,
+            "cube_count": [
+              32,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              2,
+              1
+            ],
+            "cubek_selected": "cube-held planes=2"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 402.5,
+        "complete_device_us": 6.896,
+        "cupti_kernel_us": 6.896,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 3.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 137.45,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_7e2761fe537894a8",
+          "cubecl5_a001fdcf3c8fb34e",
+          "cubecl5_b50fcc280c93d493"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared"
+            ]
+          },
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "shared_tree_reduction_baseline",
+              "shared_tree_multi_accumulator",
+              "shared_tree_multi_accumulator",
+              "plane_shared",
+              "plane_shared_load_batch",
+              "plane_shared_load_batch",
+              "shared_tree",
+              "plane_shared",
+              "shared_tree",
+              "plane_shared",
+              "plane_shared",
+              "independent_planes",
+              "independent_planes"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": null,
+      "native_ratio_vs_triton": null
+    },
+    "group_norm_e2e-float32-640x1024-normal": {
+      "case": {
+        "name": "group_norm_e2e-float32-640x1024-normal",
+        "kind": "group_norm_e2e",
+        "dtype": "float32",
+        "shape": [
+          640,
+          1024
+        ],
+        "dist": "normal",
+        "sweep": false,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": true
+      },
+      "cubek_selected": "cube-streaming planes=32",
+      "ncu_triton": {},
+      "ncu_cubek_rule": {},
+      "ncu_native_only": {},
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 306.8,
+        "complete_device_us": 7.26,
+        "cupti_kernel_us": 7.26,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 24.36,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_red_fused_native_group_norm_view_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 258.3,
+        "complete_device_us": 6.19,
+        "cupti_kernel_us": 6.19,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 47.54,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_streaming_kernel_acc_f32_n_4_027701b9"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-streaming planes=32",
+            "admitted_candidate": "cube-streaming planes=32",
+            "status": "pinned",
+            "prepared_group": 11,
+            "is_held": false,
+            "lane_count": 4,
+            "cube_count": [
+              32,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              32,
+              1
+            ],
+            "cubek_selected": "cube-streaming planes=32"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 477.7,
+        "complete_device_us": 10.479,
+        "cupti_kernel_us": 10.479,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 40.64,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_9d2a14da091fa8f8"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared",
+              "plane_shared_load_batch",
+              "plane_shared_load_batch"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": null,
+      "native_ratio_vs_triton": null
+    },
+    "group_norm_e2e-bfloat16-640x1024-normal": {
+      "case": {
+        "name": "group_norm_e2e-bfloat16-640x1024-normal",
+        "kind": "group_norm_e2e",
+        "dtype": "bfloat16",
+        "shape": [
+          640,
+          1024
+        ],
+        "dist": "normal",
+        "sweep": false,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": true
+      },
+      "cubek_selected": "cube-streaming planes=32",
+      "ncu_triton": {},
+      "ncu_cubek_rule": {},
+      "ncu_native_only": {},
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 284.3,
+        "complete_device_us": 5.954,
+        "cupti_kernel_us": 5.954,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 24.52,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_red_fused_native_group_norm_view_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 277.1,
+        "complete_device_us": 4.751,
+        "cupti_kernel_us": 4.751,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 47.62,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_streaming_kernel_acc_f32_n_8_f6dfa5fb"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-streaming planes=32",
+            "admitted_candidate": "cube-streaming planes=32",
+            "status": "pinned",
+            "prepared_group": 11,
+            "is_held": false,
+            "lane_count": 8,
+            "cube_count": [
+              32,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              32,
+              1
+            ],
+            "cubek_selected": "cube-streaming planes=32"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 511.8,
+        "complete_device_us": 10.214,
+        "cupti_kernel_us": 10.214,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 1.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 40.16,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_08d5fa2740509d15"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "plane_shared",
+              "plane_shared_load_batch",
+              "plane_shared_load_batch"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": null,
+      "native_ratio_vs_triton": null
+    },
+    "var_mean-float32-8x300000-normal": {
+      "case": {
+        "name": "var_mean-float32-8x300000-normal",
+        "kind": "var_mean",
+        "dtype": "float32",
+        "shape": [
+          8,
+          300000
+        ],
+        "dist": "normal",
+        "sweep": false,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": true
+      },
+      "cubek_selected": "cube-held planes=2",
+      "ncu_triton": {},
+      "ncu_cubek_rule": {},
+      "ncu_native_only": {},
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 227.6,
+        "complete_device_us": 7.121,
+        "cupti_kernel_us": 7.121,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 2.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 31.51,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_per_fused_var_mean_1",
+          "triton_red_fused_var_mean_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 1199.2,
+        "complete_device_us": 5.466,
+        "cupti_kernel_us": 5.466,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 2.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 75.66,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_1_6ab5b8d7",
+          "cubecl5_58088f224da9fabc"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=2",
+            "admitted_candidate": "cube-held planes=2",
+            "status": "pinned",
+            "prepared_group": 12,
+            "is_held": true,
+            "lane_count": 1,
+            "cube_count": [
+              8,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              2,
+              1
+            ],
+            "cubek_selected": "cube-held planes=2"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 1194.9,
+        "complete_device_us": 5.584,
+        "cupti_kernel_us": 5.584,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 2.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 66.93,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_58088f224da9fabc",
+          "cubecl5_5a1c9cd1b251d3ec"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "shared_tree_reduction_baseline",
+              "shared_tree_multi_accumulator",
+              "shared_tree_multi_accumulator",
+              "plane_shared",
+              "plane_shared_load_batch",
+              "plane_shared_load_batch",
+              "shared_tree",
+              "plane_shared",
+              "shared_tree",
+              "plane_shared",
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": null,
+      "native_ratio_vs_triton": null
+    },
+    "var_mean-float32-2x1048579-normal": {
+      "case": {
+        "name": "var_mean-float32-2x1048579-normal",
+        "kind": "var_mean",
+        "dtype": "float32",
+        "shape": [
+          2,
+          1048579
+        ],
+        "dist": "normal",
+        "sweep": false,
+        "timing": true,
+        "dynamic": false,
+        "milestone": "m2b",
+        "m1_ref": false,
+        "multi_stage": true
+      },
+      "cubek_selected": "cube-held planes=8",
+      "ncu_triton": {},
+      "ncu_cubek_rule": {},
+      "ncu_native_only": {},
+      "cupti_triton": {
+        "status": "ok",
+        "first_call_ms": 129.9,
+        "complete_device_us": 5.638,
+        "cupti_kernel_us": 5.638,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 2.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 31.63,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "triton_per_fused_var_mean_1",
+          "triton_red_fused_var_mean_0"
+        ],
+        "chosen": []
+      },
+      "cupti_cubek_rule": {
+        "status": "ok",
+        "first_call_ms": 681.5,
+        "complete_device_us": 5.465,
+        "cupti_kernel_us": 5.465,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 2.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 79.55,
+        "bridge_launches_per_call": 1.0,
+        "cuda_kernel_names": [
+          "cube_compose_held_kernel_acc_f32_n_1_ed7ba02c",
+          "cubecl5_1cbb70e994f8c3d7"
+        ],
+        "chosen": [
+          {
+            "pin": "__cubek_rule__",
+            "resolved": "cube-held planes=8",
+            "admitted_candidate": "cube-held planes=8",
+            "status": "pinned",
+            "prepared_group": 14,
+            "is_held": true,
+            "lane_count": 1,
+            "cube_count": [
+              2,
+              1,
+              1
+            ],
+            "cube_dim": [
+              32,
+              8,
+              1
+            ],
+            "cubek_selected": "cube-held planes=8"
+          }
+        ]
+      },
+      "cupti_native_only": {
+        "status": "ok",
+        "first_call_ms": 823.2,
+        "complete_device_us": 5.63,
+        "cupti_kernel_us": 5.63,
+        "cupti_memset_us": 0.0,
+        "kernels_per_call": 2.0,
+        "memsets_per_call": 0.0,
+        "warm_host_us": 64.0,
+        "bridge_launches_per_call": 0.0,
+        "cuda_kernel_names": [
+          "cubecl5_1cbb70e994f8c3d7",
+          "cubecl5_cee50fadcfd45f6c"
+        ],
+        "chosen": [
+          {
+            "pin": "__native_only__",
+            "status": "native",
+            "native_plans": [
+              "shared_tree_reduction_baseline",
+              "shared_tree_multi_accumulator",
+              "shared_tree_multi_accumulator",
+              "plane_shared",
+              "plane_shared_load_batch",
+              "plane_shared_load_batch",
+              "plane_shared"
+            ]
+          }
+        ]
+      },
+      "ncu_ratio_vs_triton": null,
+      "native_ratio_vs_triton": null
+    }
+  },
+  "cold_first_call": {}
+}

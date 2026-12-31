@@ -1,0 +1,177 @@
+{
+  "overall_status": "fail",
+  "execution_status": "fail",
+  "correctness_status": "fail",
+  "evidence_status": "incomplete",
+  "profile": "standard",
+  "effective_skip_ncu": true,
+  "clocks": {
+    "attempted": false,
+    "locked": false
+  },
+  "total_elapsed_s": 618.89,
+  "provenance": {
+    "timestamp_utc": "2026-12-31T20:44:02.422415+00:00",
+    "hostname": "localhost",
+    "platform": "Linux-6.18.62-x86_64-with-glibc2.39",
+    "glibc": "glibc.2.39",
+    "python": "3.14.5 free-threading build (main, Jun  2 2026, 22:25:39) [Clang 22.1.3 ]",
+    "gil_enabled": false,
+    "triton_in_cubecl_venv": false,
+    "torch_version": "2.14.1+cu130",
+    "torch_cuda_version": "13.0",
+    "triton_env": {
+      "python": "/opt/venv-triton/bin/python",
+      "versions": "torch=2.14.1+cu130 triton=3.8.0"
+    },
+    "gpu": {
+      "requested_spec": "auto",
+      "cuda_index": 0,
+      "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "uuid": "GPU-c41c6354-b8b0-75da-87e1-7be4bd31726e",
+      "sm": "sm_120",
+      "major": 12,
+      "minor": 0,
+      "multi_processor_count": 188,
+      "total_memory_mib": 97249.9,
+      "warp_size": 32,
+      "shared_memory_per_block": 49152,
+      "shared_memory_per_block_optin": 101376
+    },
+    "nvidia_smi_before": [
+      {
+        "index": "0",
+        "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "uuid": "GPU-c41c6354-b8b0-75da-87e1-7be4bd31726e",
+        "driver_version": "580.196.07",
+        "clocks.sm": "180 MHz",
+        "clocks.max.sm": "2430 MHz",
+        "clocks.mem": "405 MHz",
+        "power.draw": "32.89 W",
+        "temperature.gpu": "32",
+        "memory.total": "97887 MiB"
+      }
+    ],
+    "source_state": {
+      "cubecl": {
+        "changes": "",
+        "tree": "892eb2af8c9b5eef3fe269c83b8728bb0c485468",
+        "upstream": "56c1012c571d1ffde8b9dbc95830aad55ef30b02"
+      },
+      "cubek": {
+        "changes": "",
+        "tree": "59c296651f46b2d8af998b8ff804746336322186",
+        "upstream": "89e86be8f18d9db2a90cea2a36e1ac13fdb249e4"
+      }
+    },
+    "container_provenance": {
+      "repo_git_sha": "4a6042a88fafdc210a3b6fd22c12835090930486",
+      "repo_git_dirty": "0",
+      "built_at_utc": "2026-12-31T20:35:04.556375+00:00"
+    },
+    "compute_sanitizer": {
+      "path": "/usr/local/bin/compute-sanitizer",
+      "version": "Version 2026.4.0.0 (build 39431206) (public-release)"
+    },
+    "ncu": {
+      "available": true,
+      "usable": false,
+      "reason": "skipped_by_flag"
+    },
+    "nvidia_smi_after": [
+      {
+        "index": "0",
+        "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "uuid": "GPU-c41c6354-b8b0-75da-87e1-7be4bd31726e",
+        "driver_version": "580.196.07",
+        "clocks.sm": "2325 MHz",
+        "clocks.max.sm": "2430 MHz",
+        "clocks.mem": "12481 MHz",
+        "power.draw": "136.03 W",
+        "temperature.gpu": "41",
+        "memory.total": "97887 MiB"
+      }
+    ]
+  },
+  "phases": {
+    "pytest": {
+      "status": "fail",
+      "execution_status": "fail",
+      "correctness_status": "fail",
+      "evidence_status": "complete",
+      "returncode": 1,
+      "elapsed_s": 311.51,
+      "files": 14,
+      "per_test_timeout_s": 180,
+      "junit": {
+        "tests": 165,
+        "passed": 155,
+        "failures": 2,
+        "errors": 1,
+        "skipped": 7,
+        "failed_tests": [
+          "cubecl_torch.testing.test_bridge::test_observed_source_is_what_nvrtc_compiled",
+          "cubecl_torch.testing.test_welford_compose::test_inductor_m2b_split_mixed_and_dynamic_transitions[mixed_masked_producer_and_ecosystem_combine]",
+          "cubecl_torch.testing.test_scan::test_split_scan_fused_masked_scatter_dynamic_and_cuda_graph"
+        ]
+      },
+      "summary_tail": [
+        "SKIPPED [1] cubecl_torch/testing/test_bridge.py:658: needs perf",
+        "SKIPPED [5] cubecl_torch/testing/test_contracts_effects.py:461: faults the GPU on purpose (a display stall and a Windows watchdog dump per case under WSL); set CUBECL_TORCH_GPU_TRAPS=1",
+        "============= 3 failed, 155 passed, 7 skipped in 310.69s (0:05:10) ============="
+      ],
+      "log": "artifacts/pytest.log",
+      "junit_xml": "artifacts/pytest-junit.xml"
+    },
+    "composed": {
+      "status": "fail",
+      "execution_status": "fail",
+      "correctness_status": "fail",
+      "evidence_status": "incomplete",
+      "evidence_notes": [
+        "missing_output_json",
+        "ncu_skipped",
+        "unlocked_clocks"
+      ],
+      "selected_passed": 0,
+      "selected_total": 0,
+      "selected_failures": [],
+      "forced_candidate_failures": 0,
+      "nonfinite_passed": 0,
+      "nonfinite_total": 0,
+      "nonfinite_failures": [],
+      "dynamic_transitions_status": null,
+      "stage1_passed": 0,
+      "stage1_total": 0,
+      "stage1_failures": [],
+      "stage1_missing": [],
+      "cases_timed": 26,
+      "median_ratio_vs_triton": 0.994,
+      "max_ratio_vs_triton": 1.302,
+      "band_rc": 1,
+      "timing_rc": 0,
+      "elapsed_s": 246.82,
+      "band_json": null,
+      "timing_json": "artifacts/composed-timing.json"
+    },
+    "stage3": {
+      "status": "pass",
+      "execution_status": "pass",
+      "correctness_status": "pass",
+      "evidence_status": "partial",
+      "evidence_notes": [
+        "ncu_skipped",
+        "unlocked_clocks"
+      ],
+      "plain_selected_passed": 20,
+      "plain_selected_total": 20,
+      "plain_selected_failures": [],
+      "forced_candidate_failures": 0,
+      "varied_fused_median_ratio": 1.055,
+      "band_plain_rc": 0,
+      "varied_fused_rc": 0,
+      "timing_plain_rc": 0,
+      "elapsed_s": 21.72
+    }
+  }
+}
