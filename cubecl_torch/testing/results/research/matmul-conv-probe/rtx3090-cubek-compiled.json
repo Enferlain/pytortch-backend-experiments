@@ -1,0 +1,113 @@
+{
+  "schema_version": 1,
+  "device_index": 0,
+  "device_name": "cuda",
+  "hardware_name": "HardwareIdentity { runtime: \"cuda\", name: \"NVIDIA-GeForce-RTX-3090\", fingerprint: \"ptx-sm86\", parallelism: 82 }",
+  "compiler_backend": "cuda-cpp (NVRTC)",
+  "suite": "compiled",
+  "matmul": null,
+  "epilogue": null,
+  "conv": null,
+  "compiled_prep": [
+    {
+      "label": "cube_staged_facade_execute",
+      "scope": "Cube",
+      "shape": [
+        256,
+        256,
+        256
+      ],
+      "launches_per_round": 200,
+      "host_submit_median_us": 24.756425,
+      "host_submit_min_us": 14.221275,
+      "gpu_per_launch_median_us": 44.04736,
+      "notes": "Matmul::execute (admits tensors + StageCacheResolver + launch_unchecked)"
+    },
+    {
+      "label": "cube_staged_prepared_launch_uncompiled",
+      "scope": "Cube",
+      "shape": [
+        256,
+        256,
+        256
+      ],
+      "launches_per_round": 200,
+      "host_submit_median_us": 19.253275000000002,
+      "host_submit_min_us": 13.78559,
+      "gpu_per_launch_median_us": 40.5248,
+      "notes": "MatmulPrepared::launch (structural PreparedLaunch -> launch_unchecked)"
+    },
+    {
+      "label": "cube_staged_compiled_prepared_kernel_with_rebind",
+      "scope": "Cube",
+      "shape": [
+        256,
+        256,
+        256
+      ],
+      "launches_per_round": 200,
+      "host_submit_median_us": 40.072919999999996,
+      "host_submit_min_us": 9.211565,
+      "gpu_per_launch_median_us": 48.76288,
+      "notes": "cube_composition_kernel::launch_prepared_unchecked (rebinding via bind_prepared each call)"
+    },
+    {
+      "label": "plane_shuffle_prepared_launch_uncompiled",
+      "scope": "Plane",
+      "shape": [
+        1,
+        4096,
+        2048
+      ],
+      "launches_per_round": 200,
+      "host_submit_median_us": 16.799135,
+      "host_submit_min_us": 12.086395,
+      "gpu_per_launch_median_us": 35.993599999999994,
+      "notes": "PlaneShuffle MatmulPrepared::launch (structural)"
+    },
+    {
+      "label": "plane_shuffle_compiled_prepared_kernel",
+      "scope": "Plane",
+      "shape": [
+        1,
+        4096,
+        2048
+      ],
+      "launches_per_round": 200,
+      "host_submit_median_us": 10.632380000000001,
+      "host_submit_min_us": 8.168249999999999,
+      "gpu_per_launch_median_us": 29.670080000000002,
+      "notes": "plane_composition_kernel::launch_prepared_unchecked"
+    },
+    {
+      "label": "hypercube_splitk_prepared_launch_with_zero_kernel",
+      "scope": "Hypercube",
+      "shape": [
+        640,
+        640,
+        4096
+      ],
+      "launches_per_round": 100,
+      "host_submit_median_us": 30.274729999999998,
+      "host_submit_min_us": 23.613539999999997,
+      "gpu_per_launch_median_us": 288.40769,
+      "notes": "hypercube-last-arrival-matmul units=4x4x1 planes=2x4 cubes_per_worker=4: upstream MatmulPrepared::launch calls into_zeroed_arg() -> extra zero_counters kernel every call"
+    },
+    {
+      "label": "hypercube_splitk_compiled_prezeroed_into_arg",
+      "scope": "Hypercube",
+      "shape": [
+        640,
+        640,
+        4096
+      ],
+      "launches_per_round": 100,
+      "host_submit_median_us": 13.68393,
+      "host_submit_min_us": 11.35059,
+      "gpu_per_launch_median_us": 266.64961,
+      "notes": "hypercube-last-arrival-matmul units=4x4x1 planes=2x4 cubes_per_worker=4: compiled PreparedKernel + ArrivalCounters::into_arg() (relies on kernel self-reset; eliminates extra zeroing launch)"
+    }
+  ],
+  "edges_and_graphs": null,
+  "deep_matmul": null
+}

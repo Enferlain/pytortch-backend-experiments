@@ -1,0 +1,28 @@
+[package]
+name = "cubek-matmul-conv-probe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+cubecl = { path = "../../../../../../sources/cubecl/crates/cubecl", features = ["cuda", "cuda-cpp", "tile"] }
+cubecl-common = { path = "../../../../../../sources/cubecl/crates/cubecl-common" }
+cubecl-environment = { path = "../../../../../../sources/cubecl/crates/cubecl-environment" }
+cubecl-runtime = { path = "../../../../../../sources/cubecl/crates/cubecl-runtime" }
+cubecl-std = { path = "../../../../../../sources/cubecl/crates/cubecl-std" }
+cubek-compose = { path = "../../../../../../sources/cubek/crates/cubek-compose" }
+cubek-matmul = { path = "../../../../../../sources/cubek/crates/cubek-matmul" }
+cubek-convolution = { path = "../../../../../../sources/cubek/crates/cubek-convolution" }
+cubek-std = { path = "../../../../../../sources/cubek/crates/cubek-std" }
+cubek-microkernel = { path = "../../../../../../sources/cubek/crates/cubek-microkernel", features = ["std", "matmul"] }
+half = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[patch."https://github.com/tracel-ai/cubecl"]
+cubecl = { path = "../../../../../../sources/cubecl/crates/cubecl" }
+cubecl-common = { path = "../../../../../../sources/cubecl/crates/cubecl-common" }
+cubecl-environment = { path = "../../../../../../sources/cubecl/crates/cubecl-environment" }
+cubecl-ir = { path = "../../../../../../sources/cubecl/crates/cubecl-ir" }
+
+[workspace]

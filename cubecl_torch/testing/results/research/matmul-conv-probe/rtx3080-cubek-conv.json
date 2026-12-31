@@ -1,0 +1,1397 @@
+{
+  "schema_version": 1,
+  "device_index": 1,
+  "device_name": "cuda",
+  "hardware_name": "HardwareIdentity { runtime: \"cuda\", name: \"NVIDIA-GeForce-RTX-3080\", fingerprint: \"ptx-sm86\", parallelism: 68 }",
+  "compiler_backend": "cuda-cpp (NVRTC)",
+  "suite": "conv",
+  "matmul": null,
+  "epilogue": null,
+  "conv": [
+    {
+      "name": "sdxl_stem_c4_bf16",
+      "source_note": "SDXL input stem (tiny C_in=4)",
+      "direction": "forward",
+      "shape": [
+        1,
+        4,
+        128,
+        128,
+        320,
+        33
+      ],
+      "kernel_hw": [
+        3,
+        3
+      ],
+      "stride": [
+        1,
+        1
+      ],
+      "padding": [
+        1,
+        1
+      ],
+      "with_bias": true,
+      "dtype": "bf16",
+      "candidates_listed": 77,
+      "candidates_deduped": 23,
+      "prep_total_us": 3041.9190000000003,
+      "nhwc_base_name": "F2X2_P2X2_T16",
+      "nhwc_base_cold_compile_ms": 1753.128746,
+      "nhwc_base_timing": {
+        "warmup_iters": 2,
+        "timed_iters": 5,
+        "gpu_median_us": 99.96190476190475,
+        "gpu_min_us": 89.6182857142857,
+        "gpu_p90_us": 104.24685714285712,
+        "wall_median_us": 105.63166666666666,
+        "wall_min_us": 92.39733333333334,
+        "raw_gpu_us": [
+          94.5904761904762,
+          99.96190476190475,
+          104.24685714285712,
+          89.6182857142857,
+          102.83885714285714
+        ],
+        "raw_wall_us": [
+          99.72652380952381,
+          105.63166666666666,
+          110.45161904761905,
+          92.39733333333334,
+          106.10476190476192
+        ]
+      },
+      "nhwc_best_name": "F2X2_P2X2_T16_R2",
+      "nhwc_best_timing": {
+        "warmup_iters": 2,
+        "timed_iters": 7,
+        "gpu_median_us": 278.784,
+        "gpu_min_us": 229.376,
+        "gpu_p90_us": 303.616,
+        "wall_median_us": 302.789625,
+        "wall_min_us": 289.64125,
+        "raw_gpu_us": [
+          303.616,
+          229.376,
+          278.784,
+          271.872,
+          279.68,
+          304.12800000000004,
+          275.45599999999996
+        ],
+        "raw_wall_us": [
+          326.142125,
+          329.075625,
+          299.51575,
+          291.577375,
+          302.789625,
+          323.41025,
+          289.64125
+        ]
+      },
+      "nhwc_best_accuracy": {
+        "samples_checked": 64,
+        "total_elements": 5242880,
+        "nan_count": 0,
+        "inf_count": 0,
+        "max_abs_err": 0.002447746694087982,
+        "max_rel_err": 0.13403703062813635,
+        "rmse": 0.00047361865466319565
+      },
+      "nchw_strided_view_status": "ok (F2X2_P2X2_T16_R2)",
+      "nchw_strided_view_gpu_median_us": 2500.096,
+      "nchw_converted_e2e_gpu_median_us": 220.67200000000003,
+      "nchw_transpose_overhead_us": 117.75999999999999,
+      "status": "ok"
+    },
+    {
+      "name": "sdxl_l0_res_bf16",
+      "source_note": "SDXL L0 ResNet 3x3 (with bias)",
+      "direction": "forward",
+      "shape": [
+        1,
+        320,
+        128,
+        128,
+        320,
+        33
+      ],
+      "kernel_hw": [
+        3,
+        3
+      ],
+      "stride": [
+        1,
+        1
+      ],
+      "padding": [
+        1,
+        1
+      ],
+      "with_bias": true,
+      "dtype": "bf16",
+      "candidates_listed": 77,
+      "candidates_deduped": 27,
+      "prep_total_us": 2242.656,
+      "nhwc_base_name": "F2X2_P2X2_T16",
+      "nhwc_base_cold_compile_ms": 1938.630852,
+      "nhwc_base_timing": {
+        "warmup_iters": 2,
+        "timed_iters": 5,
+        "gpu_median_us": 3649.024,
+        "gpu_min_us": 3524.096,
+        "gpu_p90_us": 3680.256,
+        "wall_median_us": 3759.2315000000003,
+        "wall_min_us": 3732.325,
+        "raw_gpu_us": [
+          3663.872,
+          3680.256,
+          3645.952,
+          3649.024,
+          3524.096
+        ],
+        "raw_wall_us": [
+          3759.2315000000003,
+          3808.944,
+          3760.306,
+          3732.325,
+          3732.614
+        ]
+      },
+      "nhwc_best_name": "F1X2_P2X2_T16",
+      "nhwc_best_timing": {
+        "warmup_iters": 2,
+        "timed_iters": 7,
+        "gpu_median_us": 4432.896000000001,
+        "gpu_min_us": 4399.104,
+        "gpu_p90_us": 4460.544,
+        "wall_median_us": 4669.711,
+        "wall_min_us": 4563.224,
+        "raw_gpu_us": [
+          4593.664,
+          4456.448,
+          4460.544,
+          4422.656,
+          4432.896000000001,
+          4404.224,
+          4399.104
+        ],
+        "raw_wall_us": [
+          4818.996,
+          4683.034,
+          4669.711,
+          4618.683999999999,
+          4675.992,
+          4625.079,
+          4563.224
+        ]
+      },
+      "nhwc_best_accuracy": {
+        "samples_checked": 64,
+        "total_elements": 5242880,
+        "nan_count": 0,
+        "inf_count": 0,
+        "max_abs_err": 0.009070502099348232,
+        "max_rel_err": 0.010954784332930312,
+        "rmse": 0.0023927527979478954
+      },
+      "nchw_strided_view_status": "ok (F1X2_P2X2_T16)",
+      "nchw_strided_view_gpu_median_us": 8816.640000000001,
+      "nchw_converted_e2e_gpu_median_us": 1429.1626666666668,
+      "nchw_transpose_overhead_us": 205.01942857142856,
+      "status": "ok"
+    },
+    {
+      "name": "sdxl_l0_res_nobias_bf16",
+      "source_note": "SDXL L0 ResNet 3x3 (no bias — checks bias out_width=1 impact)",
+      "direction": "forward",
+      "shape": [
+        1,
+        320,
+        128,
+        128,
+        320,
+        33
+      ],
+      "kernel_hw": [
+        3,
+        3
+      ],
+      "stride": [
+        1,
+        1
+      ],
+      "padding": [
+        1,
+        1
+      ],
+      "with_bias": false,
+      "dtype": "bf16",
+      "candidates_listed": 77,
+      "candidates_deduped": 27,
+      "prep_total_us": 1781.959,
+      "nhwc_base_name": "F2X2_P2X2_T16",
+      "nhwc_base_cold_compile_ms": 1633.6821189999998,
+      "nhwc_base_timing": {
+        "warmup_iters": 2,
+        "timed_iters": 5,
+        "gpu_median_us": 790.1184000000001,
+        "gpu_min_us": 768.8192,
+        "gpu_p90_us": 842.7520000000001,
+        "wall_median_us": 823.518,
+        "wall_min_us": 787.3679999999999,
+        "raw_gpu_us": [
+          768.8192,
+          786.6368,
+          790.1184000000001,
+          800.3263999999999,
+          842.7520000000001
+        ],
+        "raw_wall_us": [
+          787.3679999999999,
+          814.4653999999999,
+          823.518,
+          832.6904000000001,
+          885.1773999999999
+        ]
+      },
+      "nhwc_best_name": "F2X2_P2X2_T16",
+      "nhwc_best_timing": {
+        "warmup_iters": 2,
+        "timed_iters": 7,
+        "gpu_median_us": 853.1584,
+        "gpu_min_us": 837.1968,
+        "gpu_p90_us": 860.5504000000001,
+        "wall_median_us": 893.2202,
+        "wall_min_us": 871.015,
+        "raw_gpu_us": [
+          837.1968,
+          857.4976,
+          853.1584,
+          849.7152,
+          852.1727999999999,
+          860.5504000000001,
+          869.1712000000001
+        ],
+        "raw_wall_us": [
+          871.015,
+          897.2364,
+          893.2202,
+          886.8900000000001,
+          883.9298000000001,
+          929.8644,
+          921.8907999999999
+        ]
+      },
+      "nhwc_best_accuracy": {
+        "samples_checked": 64,
+        "total_elements": 5242880,
+        "nan_count": 0,
+        "inf_count": 0,
+        "max_abs_err": 0.0069593742955476046,
+        "max_rel_err": 0.0036563168097457277,
+        "rmse": 0.0019735600561449976
+      },
+      "nchw_strided_view_status": null,
+      "nchw_strided_view_gpu_median_us": null,
+      "nchw_converted_e2e_gpu_median_us": null,
+      "nchw_transpose_overhead_us": null,
+      "status": "ok"
+    },
+    {
+      "name": "sdxl_l0_res_f32_ieee",
+      "source_note": "SDXL L0 ResNet 3x3 (FP32 IEEE)",
+      "direction": "forward",
+      "shape": [
+        1,
+        320,
+        128,
+        128,
+        320,
+        33
+      ],
+      "kernel_hw": [
+        3,
+        3
+      ],
+      "stride": [
+        1,
+        1
+      ],
+      "padding": [
+        1,
+        1
+      ],
+      "with_bias": false,
+      "dtype": "f32_ieee",
+      "candidates_listed": 77,
+      "candidates_deduped": 0,
+      "prep_total_us": 693.7790000000001,
+      "nhwc_base_name": null,
+      "nhwc_base_cold_compile_ms": 0.0,
+      "nhwc_base_timing": null,
+      "nhwc_best_name": null,
+      "nhwc_best_timing": null,
+      "nhwc_best_accuracy": null,
+      "nchw_strided_view_status": null,
+      "nchw_strided_view_gpu_median_us": null,
+      "nchw_converted_e2e_gpu_median_us": null,
+      "nchw_transpose_overhead_us": null,
+      "status": "no_candidate_launched"
+    },
+    {
+      "name": "sdxl_l0_res_f32_tf32",
+      "source_note": "SDXL L0 ResNet 3x3 (FP32 TF32)",
+      "direction": "forward",
+      "shape": [
+        1,
+        320,
+        128,
+        128,
+        320,
+        33
+      ],
+      "kernel_hw": [
+        3,
+        3
+      ],
+      "stride": [
+        1,
+        1
+      ],
+      "padding": [
+        1,
+        1
+      ],
+      "with_bias": false,
+      "dtype": "f32_tf32",
+      "candidates_listed": 77,
+      "candidates_deduped": 27,
+      "prep_total_us": 1364.016,
+      "nhwc_base_name": "F2X2_P2X2_T16",
+      "nhwc_base_cold_compile_ms": 115.33953199999999,
+      "nhwc_base_timing": {
+        "warmup_iters": 2,
+        "timed_iters": 5,
+        "gpu_median_us": 1912.32,
+        "gpu_min_us": 1891.328,
+        "gpu_p90_us": 1984.0,
+        "wall_median_us": 2008.7295000000001,
+        "wall_min_us": 1978.876,
+        "raw_gpu_us": [
+          1984.0,
+          1913.344,
+          1912.32,
+          1895.36,
+          1891.328
+        ],
+        "raw_wall_us": [
+          2108.8985,
+          2008.7295000000001,
+          2075.4705,
+          1978.876,
+          1990.4575
+        ]
+      },
+      "nhwc_best_name": "F4X2_P2X2_T16",
+      "nhwc_best_timing": {
+        "warmup_iters": 2,
+        "timed_iters": 7,
+        "gpu_median_us": 2300.928,
+        "gpu_min_us": 2278.9120000000003,
+        "gpu_p90_us": 2312.704,
+        "wall_median_us": 2402.6205,
+        "wall_min_us": 2345.127,
+        "raw_gpu_us": [
+          2318.336,
+          2312.704,
+          2288.6400000000003,
+          2299.904,
+          2300.928,
+          2302.464,
+          2278.9120000000003
+        ],
+        "raw_wall_us": [
+          2420.3015,
+          2407.5305,
+          2353.7875000000004,
+          2408.6155,
+          2402.6205,
+          2371.0935,
+          2345.127
+        ]
+      },
+      "nhwc_best_accuracy": {
+        "samples_checked": 64,
+        "total_elements": 5242880,
+        "nan_count": 0,
+        "inf_count": 0,
+        "max_abs_err": 0.0008045374898806301,
+        "max_rel_err": 0.02545751418411618,
+        "rmse": 0.0002765269442453323
+      },
+      "nchw_strided_view_status": null,
+      "nchw_strided_view_gpu_median_us": null,
+      "nchw_converted_e2e_gpu_median_us": null,
+      "nchw_transpose_overhead_us": null,
+      "status": "ok"
+    },
+    {
+      "name": "sdxl_l1_down_s2_bf16",
+      "source_note": "SDXL L0->L1 Downsample2D stride=2",
+      "direction": "forward",
+      "shape": [
+        1,
+        320,
+        128,
+        128,
+        320,
+        33
+      ],
+      "kernel_hw": [
+        3,
+        3
+      ],
+      "stride": [
+        2,
+        2
+      ],
+      "padding": [
+        1,
+        1
+      ],
+      "with_bias": true,
+      "dtype": "bf16",
+      "candidates_listed": 77,
+      "candidates_deduped": 27,
+      "prep_total_us": 1443.041,
+      "nhwc_base_name": "F2X2_P2X2_T16",
+      "nhwc_base_cold_compile_ms": 1787.824833,
+      "nhwc_base_timing": {
+        "warmup_iters": 2,
+        "timed_iters": 5,
+        "gpu_median_us": 642.3893333333333,
+        "gpu_min_us": 621.7955555555556,
+        "gpu_p90_us": 649.6711111111111,
+        "wall_median_us": 661.2238888888888,
+        "wall_min_us": 641.1427777777777,
+        "raw_gpu_us": [
+          621.7955555555556,
+          646.144,
+          642.3893333333333,
+          639.544888888889,
+          649.6711111111111
+        ],
+        "raw_wall_us": [
+          641.1427777777777,
+          661.2238888888888,
+          662.875,
+          658.1004444444444,
+          668.6253333333333
+        ]
+      },
+      "nhwc_best_name": "F2X2_P2X2_T16",
+      "nhwc_best_timing": {
+        "warmup_iters": 2,
+        "timed_iters": 7,
+        "gpu_median_us": 279.656,
+        "gpu_min_us": 272.492,
+        "gpu_p90_us": 287.872,
+        "wall_median_us": 295.39887500000003,
+        "wall_min_us": 288.22612499999997,
+        "raw_gpu_us": [
+          273.664,
+          287.872,
+          279.656,
+          275.44,
+          299.13599999999997,
+          279.808,
+          272.492
+        ],
+        "raw_wall_us": [
+          290.376125,
+          313.018625,
+          295.39887500000003,
+          288.22612499999997,
+          318.94550000000004,
+          310.582,
+          289.282375
+        ]
+      },
+      "nhwc_best_accuracy": {
+        "samples_checked": 64,
+        "total_elements": 1310720,
+        "nan_count": 0,
+        "inf_count": 0,
+        "max_abs_err": 0.009620922559406608,
+        "max_rel_err": 0.01169031439805805,
+        "rmse": 0.002372959701582837
+      },
+      "nchw_strided_view_status": "ok (F2X2_P2X2_T16)",
+      "nchw_strided_view_gpu_median_us": 2311.168,
+      "nchw_converted_e2e_gpu_median_us": 400.4871111111111,
+      "nchw_transpose_overhead_us": 481.1337142857143,
+      "status": "ok"
+    },
+    {
+      "name": "sdxl_l1_1x1_skip_bf16",
+      "source_note": "SDXL L1 1x1 skip conv",
+      "direction": "forward",
+      "shape": [
+        1,
+        320,
+        64,
+        64,
+        640,
+        11
+      ],
+      "kernel_hw": [
+        1,
+        1
+      ],
+      "stride": [
+        1,
+        1
+      ],
+      "padding": [
+        0,
+        0
+      ],
+      "with_bias": true,
+      "dtype": "bf16",
+      "candidates_listed": 77,
+      "candidates_deduped": 27,
+      "prep_total_us": 1446.3,
+      "nhwc_base_name": "F2X2_P2X2_T16",
+      "nhwc_base_cold_compile_ms": 1758.293304,
+      "nhwc_base_timing": {
+        "warmup_iters": 2,
+        "timed_iters": 5,
+        "gpu_median_us": 349.44,
+        "gpu_min_us": 338.048,
+        "gpu_p90_us": 366.20799999999997,
+        "wall_median_us": 369.1045,
+        "wall_min_us": 354.16,
+        "raw_gpu_us": [
+          338.048,
+          352.768,
+          349.44,
+          366.20799999999997,
+          341.504
+        ],
+        "raw_wall_us": [
+          354.16,
+          377.68275,
+          369.1045,
+          381.97025,
+          357.69275
+        ]
+      },
+      "nhwc_best_name": "F2X2_P2X2_T16",
+      "nhwc_best_timing": {
+        "warmup_iters": 2,
+        "timed_iters": 7,
+        "gpu_median_us": 335.872,
+        "gpu_min_us": 285.69599999999997,
+        "gpu_p90_us": 343.7226666666667,
+        "wall_median_us": 365.19733333333335,
+        "wall_min_us": 301.48883333333333,
+        "raw_gpu_us": [
+          285.69599999999997,
+          336.21333333333337,
+          335.872,
+          324.096,
+          343.7226666666667,
+          355.32800000000003,
+          329.3866666666667
+        ],
+        "raw_wall_us": [
+          301.48883333333333,
+          365.19733333333335,
+          355.62016666666665,
+          384.3088333333333,
+          408.7295,
+          374.4011666666667,
+          350.58200000000005
+        ]
+      },
+      "nhwc_best_accuracy": {
+        "samples_checked": 64,
+        "total_elements": 2621440,
+        "nan_count": 0,
+        "inf_count": 0,
+        "max_abs_err": 0.00315899500856176,
+        "max_rel_err": 0.010624336399754495,
+        "rmse": 0.0009994582802328135
+      },
+      "nchw_strided_view_status": "ok (F2X2_P2X2_T16)",
+      "nchw_strided_view_gpu_median_us": 1108.7359999999999,
+      "nchw_converted_e2e_gpu_median_us": 749.056,
+      "nchw_transpose_overhead_us": 369.8346666666667,
+      "status": "ok"
+    },
+    {
+      "name": "sdxl_l2_res_fwd_bf16",
+      "source_note": "SDXL L2 ResNet 3x3 fwd (BF16)",
+      "direction": "forward",
+      "shape": [
+        1,
+        640,
+        32,
+        32,
+        1280,
+        33
+      ],
+      "kernel_hw": [
+        3,
+        3
+      ],
+      "stride": [
+        1,
+        1
+      ],
+      "padding": [
+        1,
+        1
+      ],
+      "with_bias": true,
+      "dtype": "bf16",
+      "candidates_listed": 77,
+      "candidates_deduped": 27,
+      "prep_total_us": 1469.2730000000001,
+      "nhwc_base_name": "F2X2_P2X2_T16",
+      "nhwc_base_cold_compile_ms": 1706.530074,
+      "nhwc_base_timing": {
+        "warmup_iters": 2,
+        "timed_iters": 5,
+        "gpu_median_us": 2958.3360000000002,
+        "gpu_min_us": 2932.224,
+        "gpu_p90_us": 2977.2639999999997,
+        "wall_median_us": 3043.132,
+        "wall_min_us": 3031.7705,
+        "raw_gpu_us": [
+          2977.2639999999997,
+          2932.224,
+          2958.3360000000002,
+          2939.392,
+          2970.096
+        ],
+        "raw_wall_us": [
+          3088.6895,
+          3051.5170000000003,
+          3031.7705,
+          3042.4165000000003,
+          3043.132
+        ]
+      },
+      "nhwc_best_name": "F2X2_P1X2_T16",
+      "nhwc_best_timing": {
+        "warmup_iters": 2,
+        "timed_iters": 7,
+        "gpu_median_us": 793.6,
+        "gpu_min_us": 756.736,
+        "gpu_p90_us": 851.9680000000001,
+        "wall_median_us": 965.382,
+        "wall_min_us": 878.96,
+        "raw_gpu_us": [
+          851.9680000000001,
+          868.352,
+          793.6,
+          762.88,
+          790.528,
+          830.464,
+          756.736
+        ],
+        "raw_wall_us": [
+          975.5350000000001,
+          1008.318,
+          1006.128,
+          927.3919999999999,
+          905.467,
+          965.382,
+          878.96
+        ]
+      },
+      "nhwc_best_accuracy": {
+        "samples_checked": 64,
+        "total_elements": 1310720,
+        "nan_count": 0,
+        "inf_count": 0,
+        "max_abs_err": 0.01410169196969946,
+        "max_rel_err": 0.029567562392811275,
+        "rmse": 0.004944203168134895
+      },
+      "nchw_strided_view_status": "ok (F2X2_P1X2_T16)",
+      "nchw_strided_view_gpu_median_us": 1195.3493333333333,
+      "nchw_converted_e2e_gpu_median_us": 697.9584,
+      "nchw_transpose_overhead_us": 104.56177777777778,
+      "status": "ok"
+    },
+    {
+      "name": "sdxl_l2_res_fwd_f16",
+      "source_note": "SDXL L2 ResNet 3x3 fwd (FP16)",
+      "direction": "forward",
+      "shape": [
+        1,
+        640,
+        32,
+        32,
+        1280,
+        33
+      ],
+      "kernel_hw": [
+        3,
+        3
+      ],
+      "stride": [
+        1,
+        1
+      ],
+      "padding": [
+        1,
+        1
+      ],
+      "with_bias": false,
+      "dtype": "f16",
+      "candidates_listed": 77,
+      "candidates_deduped": 27,
+      "prep_total_us": 1757.99,
+      "nhwc_base_name": "F2X2_P2X2_T16",
+      "nhwc_base_cold_compile_ms": 1481.750401,
+      "nhwc_base_timing": {
+        "warmup_iters": 2,
+        "timed_iters": 5,
+        "gpu_median_us": 721.5104,
+        "gpu_min_us": 709.632,
+        "gpu_p90_us": 727.2448,
+        "wall_median_us": 760.2751999999999,
+        "wall_min_us": 744.1402,
+        "raw_gpu_us": [
+          709.632,
+          719.4368,
+          722.7264,
+          721.5104,
+          727.2448
+        ],
+        "raw_wall_us": [
+          744.1402,
+          774.5404000000001,
+          760.2751999999999,
+          754.7762,
+          822.6640000000001
+        ]
+      },
+      "nhwc_best_name": "F2X2_P2X2_T16",
+      "nhwc_best_timing": {
+        "warmup_iters": 2,
+        "timed_iters": 7,
+        "gpu_median_us": 2757.632,
+        "gpu_min_us": 2591.232,
+        "gpu_p90_us": 2920.9599999999996,
+        "wall_median_us": 2966.768,
+        "wall_min_us": 2812.759,
+        "raw_gpu_us": [
+          2894.8480000000004,
+          2983.424,
+          2591.232,
+          2920.9599999999996,
+          2757.632,
+          2755.072,
+          2734.592
+        ],
+        "raw_wall_us": [
+          2975.188,
+          3065.0435,
+          2812.759,
+          2998.2889999999998,
+          2966.768,
+          2846.0809999999997,
+          2854.006
+        ]
+      },
+      "nhwc_best_accuracy": {
+        "samples_checked": 64,
+        "total_elements": 1310720,
+        "nan_count": 0,
+        "inf_count": 0,
+        "max_abs_err": 0.0009929666830430506,
+        "max_rel_err": 0.0006640657797030202,
+        "rmse": 0.0003460487305869868
+      },
+      "nchw_strided_view_status": null,
+      "nchw_strided_view_gpu_median_us": null,
+      "nchw_converted_e2e_gpu_median_us": null,
+      "nchw_transpose_overhead_us": null,
+      "status": "ok"
+    },
+    {
+      "name": "sdxl_l2_res_dx_bf16",
+      "source_note": "SDXL L2 ResNet 3x3 backward dX",
+      "direction": "backward_data",
+      "shape": [
+        1,
+        640,
+        32,
+        32,
+        1280,
+        33
+      ],
+      "kernel_hw": [
+        3,
+        3
+      ],
+      "stride": [
+        1,
+        1
+      ],
+      "padding": [
+        1,
+        1
+      ],
+      "with_bias": false,
+      "dtype": "bf16",
+      "candidates_listed": 77,
+      "candidates_deduped": 27,
+      "prep_total_us": 1379.118,
+      "nhwc_base_name": "F2X2_P2X2_T16",
+      "nhwc_base_cold_compile_ms": 1488.872968,
+      "nhwc_base_timing": {
+        "warmup_iters": 2,
+        "timed_iters": 5,
+        "gpu_median_us": 940.544,
+        "gpu_min_us": 911.616,
+        "gpu_p90_us": 951.296,
+        "wall_median_us": 976.44775,
+        "wall_min_us": 947.3059999999999,
+        "raw_gpu_us": [
+          951.296,
+          940.544,
+          911.616,
+          942.592,
+          923.648
+        ],
+        "raw_wall_us": [
+          996.8615000000001,
+          975.8825,
+          976.44775,
+          982.5677499999999,
+          947.3059999999999
+        ]
+      },
+      "nhwc_best_name": "F2X2_P2X2_T16_FLAT",
+      "nhwc_best_timing": {
+        "warmup_iters": 2,
+        "timed_iters": 7,
+        "gpu_median_us": 587.7760000000001,
+        "gpu_min_us": 585.344,
+        "gpu_p90_us": 588.416,
+        "wall_median_us": 607.6754999999999,
+        "wall_min_us": 603.7090000000001,
+        "raw_gpu_us": [
+          585.344,
+          587.7760000000001,
+          588.3919999999999,
+          588.416,
+          586.344,
+          589.696,
+          586.752
+        ],
+        "raw_wall_us": [
+          603.7090000000001,
+          606.95275,
+          608.0305000000001,
+          607.6754999999999,
+          605.59025,
+          614.297,
+          611.8043749999999
+        ]
+      },
+      "nhwc_best_accuracy": null,
+      "nchw_strided_view_status": null,
+      "nchw_strided_view_gpu_median_us": null,
+      "nchw_converted_e2e_gpu_median_us": null,
+      "nchw_transpose_overhead_us": null,
+      "status": "ok"
+    },
+    {
+      "name": "sdxl_l2_res_dw_bf16",
+      "source_note": "SDXL L2 ResNet 3x3 backward dW",
+      "direction": "backward_weight",
+      "shape": [
+        1,
+        640,
+        32,
+        32,
+        1280,
+        33
+      ],
+      "kernel_hw": [
+        3,
+        3
+      ],
+      "stride": [
+        1,
+        1
+      ],
+      "padding": [
+        1,
+        1
+      ],
+      "with_bias": false,
+      "dtype": "bf16",
+      "candidates_listed": 77,
+      "candidates_deduped": 27,
+      "prep_total_us": 1436.7640000000001,
+      "nhwc_base_name": "F2X2_P2X2_T16",
+      "nhwc_base_cold_compile_ms": 1473.517747,
+      "nhwc_base_timing": {
+        "warmup_iters": 2,
+        "timed_iters": 5,
+        "gpu_median_us": 1666.5600000000002,
+        "gpu_min_us": 1590.272,
+        "gpu_p90_us": 1708.544,
+        "wall_median_us": 1762.073,
+        "wall_min_us": 1748.632,
+        "raw_gpu_us": [
+          1597.952,
+          1590.272,
+          1696.768,
+          1666.5600000000002,
+          1708.544
+        ],
+        "raw_wall_us": [
+          1760.4524999999999,
+          1748.632,
+          1762.073,
+          1778.3985,
+          1775.8135
+        ]
+      },
+      "nhwc_best_name": "F2X2_P2X2_T16",
+      "nhwc_best_timing": {
+        "warmup_iters": 2,
+        "timed_iters": 7,
+        "gpu_median_us": 669.184,
+        "gpu_min_us": 644.608,
+        "gpu_p90_us": 688.64,
+        "wall_median_us": 715.5020000000001,
+        "wall_min_us": 689.045,
+        "raw_gpu_us": [
+          681.8720000000001,
+          669.184,
+          657.4079999999999,
+          688.64,
+          644.608,
+          665.6,
+          709.5200000000001
+        ],
+        "raw_wall_us": [
+          736.6474999999999,
+          715.5020000000001,
+          698.9755,
+          764.549,
+          689.045,
+          705.061,
+          777.35
+        ]
+      },
+      "nhwc_best_accuracy": null,
+      "nchw_strided_view_status": null,
+      "nchw_strided_view_gpu_median_us": null,
+      "nchw_converted_e2e_gpu_median_us": null,
+      "nchw_transpose_overhead_us": null,
+      "status": "ok"
+    },
+    {
+      "name": "sdxl_up_l2_heavy_bf16",
+      "source_note": "SDXL Up L2->L1 Upsample2D (heaviest conv)",
+      "direction": "forward",
+      "shape": [
+        1,
+        1280,
+        64,
+        64,
+        1280,
+        33
+      ],
+      "kernel_hw": [
+        3,
+        3
+      ],
+      "stride": [
+        1,
+        1
+      ],
+      "padding": [
+        1,
+        1
+      ],
+      "with_bias": true,
+      "dtype": "bf16",
+      "candidates_listed": 77,
+      "candidates_deduped": 27,
+      "prep_total_us": 1425.847,
+      "nhwc_base_name": "F2X2_P2X2_T16",
+      "nhwc_base_cold_compile_ms": 1719.800739,
+      "nhwc_base_timing": {
+        "warmup_iters": 2,
+        "timed_iters": 5,
+        "gpu_median_us": 13564.928,
+        "gpu_min_us": 13537.248,
+        "gpu_p90_us": 13594.624,
+        "wall_median_us": 13742.208,
+        "wall_min_us": 13696.826000000001,
+        "raw_gpu_us": [
+          13537.248,
+          13594.624,
+          13557.76,
+          13564.928,
+          13568.0
+        ],
+        "raw_wall_us": [
+          13696.826000000001,
+          13750.106,
+          13720.956,
+          14007.100999999999,
+          13742.208
+        ]
+      },
+      "nhwc_best_name": "F2X2_P2X2_T16_FLAT",
+      "nhwc_best_timing": {
+        "warmup_iters": 2,
+        "timed_iters": 7,
+        "gpu_median_us": 4312.064,
+        "gpu_min_us": 4241.408,
+        "gpu_p90_us": 4334.592,
+        "wall_median_us": 4453.678,
+        "wall_min_us": 4380.483,
+        "raw_gpu_us": [
+          4406.112,
+          4334.592,
+          4310.976000000001,
+          4241.408,
+          4312.064,
+          4262.911999999999,
+          4328.448
+        ],
+        "raw_wall_us": [
+          4660.0779999999995,
+          4481.617,
+          4453.678,
+          4380.483,
+          4428.895,
+          4414.175,
+          4504.6089999999995
+        ]
+      },
+      "nhwc_best_accuracy": {
+        "samples_checked": 64,
+        "total_elements": 5242880,
+        "nan_count": 0,
+        "inf_count": 0,
+        "max_abs_err": 0.02062654976907652,
+        "max_rel_err": 0.005866064594162345,
+        "rmse": 0.0062937214170397104
+      },
+      "nchw_strided_view_status": "ok (F2X2_P2X2_T16_FLAT)",
+      "nchw_strided_view_gpu_median_us": 11080.608,
+      "nchw_converted_e2e_gpu_median_us": 4691.968000000001,
+      "nchw_transpose_overhead_us": 214.95466666666667,
+      "status": "ok"
+    },
+    {
+      "name": "sdxl_head_co4_bf16",
+      "source_note": "SDXL output head (tiny C_out=4)",
+      "direction": "forward",
+      "shape": [
+        1,
+        320,
+        128,
+        128,
+        4,
+        33
+      ],
+      "kernel_hw": [
+        3,
+        3
+      ],
+      "stride": [
+        1,
+        1
+      ],
+      "padding": [
+        1,
+        1
+      ],
+      "with_bias": true,
+      "dtype": "bf16",
+      "candidates_listed": 77,
+      "candidates_deduped": 27,
+      "prep_total_us": 2140.6099999999997,
+      "nhwc_base_name": "F2X2_P2X2_T16",
+      "nhwc_base_cold_compile_ms": 1711.048349,
+      "nhwc_base_timing": {
+        "warmup_iters": 2,
+        "timed_iters": 5,
+        "gpu_median_us": 241.86880000000002,
+        "gpu_min_us": 230.8096,
+        "gpu_p90_us": 244.8128,
+        "wall_median_us": 258.8625,
+        "wall_min_us": 246.4278,
+        "raw_gpu_us": [
+          244.8128,
+          231.73120000000003,
+          244.22400000000002,
+          230.8096,
+          241.86880000000002
+        ],
+        "raw_wall_us": [
+          258.8625,
+          249.773,
+          266.3981,
+          246.4278,
+          259.6916
+        ]
+      },
+      "nhwc_best_name": "F2X2_P2X2_T16",
+      "nhwc_best_timing": {
+        "warmup_iters": 2,
+        "timed_iters": 7,
+        "gpu_median_us": 251.10755555555554,
+        "gpu_min_us": 233.472,
+        "gpu_p90_us": 255.43111111111114,
+        "wall_median_us": 267.4237777777778,
+        "wall_min_us": 243.56011111111113,
+        "raw_gpu_us": [
+          255.43111111111114,
+          238.70577777777777,
+          251.10755555555554,
+          233.472,
+          241.89155555555556,
+          253.72444444444443,
+          268.74311111111115
+        ],
+        "raw_wall_us": [
+          270.63044444444444,
+          252.27511111111113,
+          270.33933333333334,
+          243.56011111111113,
+          262.17555555555555,
+          267.4237777777778,
+          285.52133333333336
+        ]
+      },
+      "nhwc_best_accuracy": {
+        "samples_checked": 64,
+        "total_elements": 65536,
+        "nan_count": 0,
+        "inf_count": 0,
+        "max_abs_err": 0.0058048327919095755,
+        "max_rel_err": 0.008138808882095136,
+        "rmse": 0.0017299468784546805
+      },
+      "nchw_strided_view_status": "ok (F2X2_P2X2_T16)",
+      "nchw_strided_view_gpu_median_us": 2435.5840000000003,
+      "nchw_converted_e2e_gpu_median_us": 2288.6400000000003,
+      "nchw_transpose_overhead_us": 486.91200000000003,
+      "status": "ok"
+    },
+    {
+      "name": "cosyvoice_mpd_5x1_bf16",
+      "source_note": "CosyVoice3 MPD 5x1 anisotropic stride=(3,1)",
+      "direction": "forward",
+      "shape": [
+        2,
+        128,
+        1387,
+        2,
+        512,
+        51
+      ],
+      "kernel_hw": [
+        5,
+        1
+      ],
+      "stride": [
+        3,
+        1
+      ],
+      "padding": [
+        2,
+        0
+      ],
+      "with_bias": true,
+      "dtype": "bf16",
+      "candidates_listed": 77,
+      "candidates_deduped": 27,
+      "prep_total_us": 2318.138,
+      "nhwc_base_name": "F2X2_P2X2_T16",
+      "nhwc_base_cold_compile_ms": 1777.4059829999999,
+      "nhwc_base_timing": {
+        "warmup_iters": 2,
+        "timed_iters": 5,
+        "gpu_median_us": 1396.7359999999999,
+        "gpu_min_us": 1306.5706666666665,
+        "gpu_p90_us": 1416.8746666666666,
+        "wall_median_us": 1446.1870000000001,
+        "wall_min_us": 1350.1713333333332,
+        "raw_gpu_us": [
+          1405.952,
+          1416.8746666666666,
+          1306.5706666666665,
+          1396.7359999999999,
+          1388.1599999999999
+        ],
+        "raw_wall_us": [
+          1458.8473333333332,
+          1466.5276666666668,
+          1350.1713333333332,
+          1446.1870000000001,
+          1431.2223333333334
+        ]
+      },
+      "nhwc_best_name": "F2X2_P2X2_T16_FLAT",
+      "nhwc_best_timing": {
+        "warmup_iters": 2,
+        "timed_iters": 7,
+        "gpu_median_us": 265.5232,
+        "gpu_min_us": 232.14079999999998,
+        "gpu_p90_us": 272.79359999999997,
+        "wall_median_us": 274.11139999999995,
+        "wall_min_us": 242.5007,
+        "raw_gpu_us": [
+          232.14079999999998,
+          272.79359999999997,
+          248.72959999999998,
+          278.42560000000003,
+          272.28159999999997,
+          265.5232,
+          263.8848
+        ],
+        "raw_wall_us": [
+          242.5007,
+          281.8728,
+          258.0525,
+          292.1494,
+          282.4199,
+          274.11139999999995,
+          273.90340000000003
+        ]
+      },
+      "nhwc_best_accuracy": {
+        "samples_checked": 64,
+        "total_elements": 948224,
+        "nan_count": 0,
+        "inf_count": 0,
+        "max_abs_err": 0.003569516818970442,
+        "max_rel_err": 0.03125841762774022,
+        "rmse": 0.0012062514095317297
+      },
+      "nchw_strided_view_status": "ok (F2X2_P2X2_T16_FLAT)",
+      "nchw_strided_view_gpu_median_us": 564.2239999999999,
+      "nchw_converted_e2e_gpu_median_us": 377.27085714285715,
+      "nchw_transpose_overhead_us": 161.1896470588235,
+      "status": "ok"
+    },
+    {
+      "name": "cosyvoice_mrsd_3x9_bf16",
+      "source_note": "CosyVoice3 MRSD 3x9 rectangular",
+      "direction": "forward",
+      "shape": [
+        2,
+        32,
+        209,
+        513,
+        32,
+        39
+      ],
+      "kernel_hw": [
+        3,
+        9
+      ],
+      "stride": [
+        1,
+        2
+      ],
+      "padding": [
+        1,
+        4
+      ],
+      "with_bias": true,
+      "dtype": "bf16",
+      "candidates_listed": 77,
+      "candidates_deduped": 25,
+      "prep_total_us": 1426.721,
+      "nhwc_base_name": "F2X2_P2X2_T16",
+      "nhwc_base_cold_compile_ms": 1622.713866,
+      "nhwc_base_timing": {
+        "warmup_iters": 2,
+        "timed_iters": 5,
+        "gpu_median_us": 806.5024000000001,
+        "gpu_min_us": 792.1664,
+        "gpu_p90_us": 867.7376,
+        "wall_median_us": 839.3871999999999,
+        "wall_min_us": 814.0115999999999,
+        "raw_gpu_us": [
+          867.7376,
+          818.9952000000001,
+          800.5632,
+          792.1664,
+          806.5024000000001
+        ],
+        "raw_wall_us": [
+          905.9710000000001,
+          839.3871999999999,
+          833.2228000000001,
+          814.0115999999999,
+          840.4232
+        ]
+      },
+      "nhwc_best_name": "F1X2_P2X2_T16",
+      "nhwc_best_timing": {
+        "warmup_iters": 2,
+        "timed_iters": 7,
+        "gpu_median_us": 1696.4266666666665,
+        "gpu_min_us": 1571.84,
+        "gpu_p90_us": 1762.6453333333332,
+        "wall_median_us": 1745.9943333333333,
+        "wall_min_us": 1693.8866666666665,
+        "raw_gpu_us": [
+          1571.84,
+          1762.6453333333332,
+          1753.7706666666666,
+          1638.7413333333334,
+          1696.4266666666665,
+          1685.504,
+          1763.3280000000002
+        ],
+        "raw_wall_us": [
+          1715.5266666666669,
+          1816.5289999999998,
+          1809.679,
+          1693.8866666666665,
+          1745.9943333333333,
+          1734.091333333333,
+          1816.2293333333334
+        ]
+      },
+      "nhwc_best_accuracy": {
+        "samples_checked": 64,
+        "total_elements": 3437632,
+        "nan_count": 0,
+        "inf_count": 0,
+        "max_abs_err": 0.005638878792524338,
+        "max_rel_err": 0.05056163618250627,
+        "rmse": 0.0015209524058869787
+      },
+      "nchw_strided_view_status": "ok (F1X2_P2X2_T16)",
+      "nchw_strided_view_gpu_median_us": 4406.272,
+      "nchw_converted_e2e_gpu_median_us": 709.0176,
+      "nchw_transpose_overhead_us": 162.304,
+      "status": "ok"
+    }
+  ],
+  "compiled_prep": null,
+  "edges_and_graphs": null
+}

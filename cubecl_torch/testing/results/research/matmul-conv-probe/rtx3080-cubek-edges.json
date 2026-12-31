@@ -1,0 +1,172 @@
+{
+  "schema_version": 1,
+  "device_index": 1,
+  "device_name": "cuda",
+  "hardware_name": "HardwareIdentity { runtime: \"cuda\", name: \"NVIDIA-GeForce-RTX-3080\", fingerprint: \"ptx-sm86\", parallelism: 68 }",
+  "compiler_backend": "cuda-cpp (NVRTC)",
+  "suite": "edges",
+  "matmul": null,
+  "epilogue": null,
+  "conv": null,
+  "compiled_prep": null,
+  "edges_and_graphs": {
+    "edge_cases": [
+      {
+        "category": "zero_sized_matmul",
+        "name": "mm_m0",
+        "status": "ok",
+        "extra_alloc_bytes": 0,
+        "details": "empty output Ok"
+      },
+      {
+        "category": "zero_sized_matmul",
+        "name": "mm_n0",
+        "status": "declined",
+        "extra_alloc_bytes": 0,
+        "details": "the output handed in is not the product's shape, in an element the routines write, laid in non-overlapping rows"
+      },
+      {
+        "category": "zero_sized_matmul",
+        "name": "mm_k0",
+        "status": "ok",
+        "extra_alloc_bytes": 0,
+        "details": "launched Ok; all_zero=true sample0=0"
+      },
+      {
+        "category": "zero_sized_matmul",
+        "name": "mm_b0",
+        "status": "ok",
+        "extra_alloc_bytes": 0,
+        "details": "empty output Ok"
+      },
+      {
+        "category": "zero_sized_conv",
+        "name": "conv_n0",
+        "status": "declined",
+        "extra_alloc_bytes": 0,
+        "details": "is_empty=true, launch=Err(NoCubes)"
+      },
+      {
+        "category": "zero_sized_conv",
+        "name": "conv_cin0",
+        "status": "admit_declined",
+        "extra_alloc_bytes": 0,
+        "details": "the tiled convolution contracts at least one cell for each element it writes, a sum of nothing is not stored"
+      },
+      {
+        "category": "zero_sized_conv",
+        "name": "conv_cout0",
+        "status": "declined",
+        "extra_alloc_bytes": 0,
+        "details": "is_empty=true, launch=Err(NoCubes)"
+      },
+      {
+        "category": "alignment_and_odd",
+        "name": "prime_13x19x37_bf16",
+        "status": "ok",
+        "extra_alloc_bytes": 0,
+        "details": "prime (13,19,37) bf16 max_abs_err=0.000925"
+      },
+      {
+        "category": "alignment_and_odd",
+        "name": "misaligned_offset_2b_bf16",
+        "status": "ok",
+        "extra_alloc_bytes": -98816,
+        "details": "CubeStaged result=Ok(())"
+      },
+      {
+        "category": "alignment_and_odd",
+        "name": "misaligned_offset_4b_f32",
+        "status": "declined",
+        "extra_alloc_bytes": -197120,
+        "details": "CubeStaged result=Err(Declined(Unserved { why: \"this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps; with an unstaged input and stage-deep fragments, both inputs must run along K as 16-bit elements on a target whose lane map covers the instruction and plane width\" }))"
+      },
+      {
+        "category": "aliasing_and_strides",
+        "name": "stride0_broadcast_along_m",
+        "status": "ok",
+        "extra_alloc_bytes": 32256,
+        "details": "admit_alloc=32256B (expected ~32768B if make_addressable copied), exec=Ok(())"
+      },
+      {
+        "category": "aliasing_and_strides",
+        "name": "nonoverlapping_stride2_view",
+        "status": "ok",
+        "extra_alloc_bytes": 0,
+        "details": "admit_alloc=0B (0B means zero-copy), exec=Ok(())"
+      }
+    ],
+    "cuda_graphs": [
+      {
+        "name": "matmul_cube_staged",
+        "capture_status": "ok",
+        "capture_ms": 6.377219,
+        "replay_median_us": 896.352,
+        "replays_verified": 5,
+        "exact_match_all_replays": true,
+        "mem_delta_bytes": 0,
+        "details": "CubeStagedMatmulRoutineSettings::DEFAULT"
+      },
+      {
+        "name": "matmul_plane_shuffle",
+        "capture_status": "ok",
+        "capture_ms": 0.569792,
+        "replay_median_us": 426.592,
+        "replays_verified": 5,
+        "exact_match_all_replays": true,
+        "mem_delta_bytes": 0,
+        "details": "PlaneShuffleMatmulRoutineSettings::default()"
+      },
+      {
+        "name": "matmul_unit_registers",
+        "capture_status": "ok",
+        "capture_ms": 0.5357810000000001,
+        "replay_median_us": 412.512,
+        "replays_verified": 5,
+        "exact_match_all_replays": true,
+        "mem_delta_bytes": 0,
+        "details": "UnitRegistersMatmulRoutineSettings::DEFAULT"
+      },
+      {
+        "name": "matmul_hypercube_splitk_default",
+        "capture_status": "ok",
+        "capture_ms": 1.149741,
+        "replay_median_us": 5654.816,
+        "replays_verified": 5,
+        "exact_match_all_replays": true,
+        "mem_delta_bytes": 0,
+        "details": "hypercube-last-arrival-matmul units=4x4x1 planes=2x4 cubes_per_worker=4 (default into_zeroed_arg)"
+      },
+      {
+        "name": "matmul_hypercube_splitk_compiled_selfreset",
+        "capture_status": "ok",
+        "capture_ms": 0.661508,
+        "replay_median_us": 5678.688,
+        "replays_verified": 5,
+        "exact_match_all_replays": true,
+        "mem_delta_bytes": 0,
+        "details": "hypercube-last-arrival-matmul units=4x4x1 planes=2x4 cubes_per_worker=4 (compiled PreparedKernel + ArrivalCounters::into_arg self-reset)"
+      },
+      {
+        "name": "matmul_sink_fused_bias_silu",
+        "capture_status": "ok",
+        "capture_ms": 0.974356,
+        "replay_median_us": 1131.808,
+        "replays_verified": 5,
+        "exact_match_all_replays": true,
+        "mem_delta_bytes": 0,
+        "details": "MatmulSink with FusedEpilogueDestination (bias_silu)"
+      },
+      {
+        "name": "conv_cube_staged_nhwc",
+        "capture_status": "ok",
+        "capture_ms": 0.828287,
+        "replay_median_us": 319.872,
+        "replays_verified": 5,
+        "exact_match_all_replays": true,
+        "mem_delta_bytes": 0,
+        "details": "CubeStagedConvCandidate (F2X2_P2X2_T16) with bias"
+      }
+    ]
+  }
+}

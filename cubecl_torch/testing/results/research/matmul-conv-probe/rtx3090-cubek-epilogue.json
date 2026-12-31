@@ -1,0 +1,1975 @@
+{
+  "schema_version": 1,
+  "device_index": 0,
+  "device_name": "cuda",
+  "hardware_name": "HardwareIdentity { runtime: \"cuda\", name: \"NVIDIA-GeForce-RTX-3090\", fingerprint: \"ptx-sm86\", parallelism: 82 }",
+  "compiler_backend": "cuda-cpp (NVRTC)",
+  "suite": "epilogue",
+  "matmul": null,
+  "epilogue": [
+    {
+      "case_name": "sdxl_l1_attn_fwd_bias_add",
+      "shape_m": 4096,
+      "shape_n": 640,
+      "shape_k": 640,
+      "input_dtype": "Float(BF16)",
+      "out_dtype": "Float(BF16)",
+      "mode": "bias_add",
+      "candidate_name": "cube-staged-matmul units=4x4x1 planes=2x2 layout=blocks cubes=m-strips-4",
+      "sink_width": 8,
+      "fused_cold_compile_ms": 1559.9510830000002,
+      "fused_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 113.87957894736842,
+        "gpu_min_us": 110.53810526315787,
+        "gpu_p90_us": 143.89894736842106,
+        "wall_median_us": 117.88110526315789,
+        "wall_min_us": 114.85936842105264,
+        "raw_gpu_us": [
+          113.87957894736842,
+          113.664,
+          110.53810526315787,
+          111.18484210526317,
+          122.77221052631579,
+          158.18105263157895,
+          143.89894736842106
+        ],
+        "raw_wall_us": [
+          116.37794736842106,
+          117.88110526315789,
+          114.85936842105264,
+          117.29784210526316,
+          130.59731578947367,
+          167.6163684210526,
+          151.168
+        ]
+      },
+      "unfused_matmul_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 110.1730909090909,
+        "gpu_min_us": 89.73963636363636,
+        "gpu_p90_us": 112.91927272727274,
+        "wall_median_us": 114.51768181818183,
+        "wall_min_us": 112.84077272727274,
+        "raw_gpu_us": [
+          153.1810909090909,
+          89.73963636363636,
+          112.91927272727274,
+          111.616,
+          110.12654545454544,
+          110.1730909090909,
+          108.82327272727274
+        ],
+        "raw_wall_us": [
+          157.96636363636364,
+          114.0745,
+          118.45022727272726,
+          118.69981818181819,
+          114.22081818181819,
+          114.51768181818183,
+          112.84077272727274
+        ]
+      },
+      "unfused_epilogue_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 26.936,
+        "gpu_min_us": 24.177777777777777,
+        "gpu_p90_us": 27.989333333333335,
+        "wall_median_us": 29.41186111111111,
+        "wall_min_us": 27.989805555555552,
+        "raw_gpu_us": [
+          26.254222222222225,
+          26.083555555555552,
+          27.989333333333335,
+          27.107555555555557,
+          24.177777777777777,
+          39.73688888888889,
+          26.936
+        ],
+        "raw_wall_us": [
+          28.281444444444443,
+          29.98358333333333,
+          30.741694444444445,
+          29.41186111111111,
+          27.989805555555552,
+          65.82027777777778,
+          28.683777777777777
+        ]
+      },
+      "unfused_e2e_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 96.89399999999999,
+        "gpu_min_us": 94.72,
+        "gpu_p90_us": 97.536,
+        "wall_median_us": 102.17462499999999,
+        "wall_min_us": 100.0565,
+        "raw_gpu_us": [
+          96.32,
+          94.72,
+          95.03999999999999,
+          102.848,
+          96.896,
+          96.89399999999999,
+          97.536
+        ],
+        "raw_wall_us": [
+          100.30256250000001,
+          100.0565,
+          100.7530625,
+          107.6155625,
+          102.17462499999999,
+          102.5465,
+          102.39081250000001
+        ]
+      },
+      "speedup_fused_vs_unfused_gpu": 0.8508461384879318,
+      "accuracy_vs_fp64_unrounded": {
+        "samples_checked": 128,
+        "total_elements": 2621440,
+        "nan_count": 0,
+        "inf_count": 0,
+        "max_abs_err": 0.004898672923445702,
+        "max_rel_err": 0.08187632224177725,
+        "rmse": 0.001332510555950263
+      },
+      "accuracy_vs_fp64_bf16_boundary": {
+        "samples_checked": 128,
+        "total_elements": 2621440,
+        "nan_count": 0,
+        "inf_count": 0,
+        "max_abs_err": 0.004898672923445702,
+        "max_rel_err": 0.08187632224177725,
+        "rmse": 0.001332510555950263
+      },
+      "notes": "sink_written_in(Float(BF16)): CubeK drains accumulator to E=Float(BF16) at width=8"
+    },
+    {
+      "case_name": "sdxl_l1_attn_fwd_bias_silu",
+      "shape_m": 4096,
+      "shape_n": 640,
+      "shape_k": 640,
+      "input_dtype": "Float(BF16)",
+      "out_dtype": "Float(BF16)",
+      "mode": "bias_silu",
+      "candidate_name": "cube-staged-matmul units=4x4x1 planes=2x2 layout=blocks cubes=m-strips-4",
+      "sink_width": 8,
+      "fused_cold_compile_ms": 3576.496851,
+      "fused_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 451.14514285714284,
+        "gpu_min_us": 400.09142857142854,
+        "gpu_p90_us": 895.5611428571428,
+        "wall_median_us": 471.51699999999994,
+        "wall_min_us": 413.89314285714283,
+        "raw_gpu_us": [
+          895.5611428571428,
+          467.8217142857143,
+          400.09142857142854,
+          1296.2377142857144,
+          451.14514285714284,
+          408.28342857142854,
+          401.1154285714286
+        ],
+        "raw_wall_us": [
+          1114.6677142857143,
+          491.0097142857143,
+          459.139,
+          1312.2658571428572,
+          471.51699999999994,
+          421.301,
+          413.89314285714283
+        ]
+      },
+      "unfused_matmul_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 110.1730909090909,
+        "gpu_min_us": 89.73963636363636,
+        "gpu_p90_us": 112.91927272727274,
+        "wall_median_us": 114.51768181818183,
+        "wall_min_us": 112.84077272727274,
+        "raw_gpu_us": [
+          153.1810909090909,
+          89.73963636363636,
+          112.91927272727274,
+          111.616,
+          110.12654545454544,
+          110.1730909090909,
+          108.82327272727274
+        ],
+        "raw_wall_us": [
+          157.96636363636364,
+          114.0745,
+          118.45022727272726,
+          118.69981818181819,
+          114.22081818181819,
+          114.51768181818183,
+          112.84077272727274
+        ]
+      },
+      "unfused_epilogue_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 217.94133333333332,
+        "gpu_min_us": 201.984,
+        "gpu_p90_us": 655.1039999999999,
+        "wall_median_us": 229.367,
+        "wall_min_us": 212.08591666666666,
+        "raw_gpu_us": [
+          201.984,
+          225.19466666666668,
+          208.0426666666667,
+          784.7253333333333,
+          217.94133333333332,
+          205.73866666666666,
+          655.1039999999999
+        ],
+        "raw_wall_us": [
+          212.08591666666666,
+          232.82724999999996,
+          215.89783333333335,
+          838.0289166666666,
+          229.367,
+          213.466,
+          708.1289166666666
+        ]
+      },
+      "unfused_e2e_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 109.99314285714286,
+        "gpu_min_us": 106.6422857142857,
+        "gpu_p90_us": 110.73828571428571,
+        "wall_median_us": 120.18614285714285,
+        "wall_min_us": 117.98457142857144,
+        "raw_gpu_us": [
+          110.73828571428571,
+          106.6422857142857,
+          110.44571428571429,
+          109.99314285714286,
+          109.86057142857143,
+          107.6662857142857,
+          114.10285714285715
+        ],
+        "raw_wall_us": [
+          119.186,
+          117.98457142857144,
+          120.63185714285714,
+          120.37485714285715,
+          120.18614285714285,
+          118.29185714285714,
+          124.10071428571429
+        ]
+      },
+      "speedup_fused_vs_unfused_gpu": 0.243808771076524,
+      "accuracy_vs_fp64_unrounded": {
+        "samples_checked": 128,
+        "total_elements": 2621440,
+        "nan_count": 0,
+        "inf_count": 0,
+        "max_abs_err": 0.004679818239755051,
+        "max_rel_err": 0.08383297749055134,
+        "rmse": 0.0009158501000903608
+      },
+      "accuracy_vs_fp64_bf16_boundary": {
+        "samples_checked": 128,
+        "total_elements": 2621440,
+        "nan_count": 0,
+        "inf_count": 0,
+        "max_abs_err": 0.005184889695313943,
+        "max_rel_err": 0.08212543720747972,
+        "rmse": 0.0009843211307550895
+      },
+      "notes": "sink_written_in(Float(BF16)): CubeK drains accumulator to E=Float(BF16) at width=8"
+    },
+    {
+      "case_name": "sdxl_l1_attn_fwd_bias_gelu_tanh",
+      "shape_m": 4096,
+      "shape_n": 640,
+      "shape_k": 640,
+      "input_dtype": "Float(BF16)",
+      "out_dtype": "Float(BF16)",
+      "mode": "bias_gelu_tanh",
+      "candidate_name": "cube-staged-matmul units=4x4x1 planes=2x2 layout=blocks cubes=m-strips-4",
+      "sink_width": 8,
+      "fused_cold_compile_ms": 1595.1521199999997,
+      "fused_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 126.00589473684211,
+        "gpu_min_us": 107.03494736842106,
+        "gpu_p90_us": 152.62989473684212,
+        "wall_median_us": 138.37294736842105,
+        "wall_min_us": 127.4417894736842,
+        "raw_gpu_us": [
+          127.89221052631578,
+          126.00589473684211,
+          122.66442105263157,
+          152.62989473684212,
+          112.69389473684211,
+          153.38442105263158,
+          107.03494736842106
+        ],
+        "raw_wall_us": [
+          130.53563157894737,
+          131.29352631578945,
+          127.4417894736842,
+          158.2436842105263,
+          138.37294736842105,
+          164.83689473684208,
+          141.2541052631579
+        ]
+      },
+      "unfused_matmul_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 110.1730909090909,
+        "gpu_min_us": 89.73963636363636,
+        "gpu_p90_us": 112.91927272727274,
+        "wall_median_us": 114.51768181818183,
+        "wall_min_us": 112.84077272727274,
+        "raw_gpu_us": [
+          153.1810909090909,
+          89.73963636363636,
+          112.91927272727274,
+          111.616,
+          110.12654545454544,
+          110.1730909090909,
+          108.82327272727274
+        ],
+        "raw_wall_us": [
+          157.96636363636364,
+          114.0745,
+          118.45022727272726,
+          118.69981818181819,
+          114.22081818181819,
+          114.51768181818183,
+          112.84077272727274
+        ]
+      },
+      "unfused_epilogue_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 29.78909090909091,
+        "gpu_min_us": 24.638060606060606,
+        "gpu_p90_us": 31.743999999999996,
+        "wall_median_us": 32.65630303030303,
+        "wall_min_us": 30.37675757575758,
+        "raw_gpu_us": [
+          28.95127272727273,
+          36.67781818181819,
+          31.743999999999996,
+          29.230545454545457,
+          30.00630303030303,
+          29.78909090909091,
+          24.638060606060606
+        ],
+        "raw_wall_us": [
+          30.37675757575758,
+          39.86678787878788,
+          33.34784848484848,
+          31.0119696969697,
+          32.65630303030303,
+          38.128181818181815,
+          31.877151515151514
+        ]
+      },
+      "unfused_e2e_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 96.76800000000001,
+        "gpu_min_us": 95.91466666666666,
+        "gpu_p90_us": 101.33333333333333,
+        "wall_median_us": 100.08383333333332,
+        "wall_min_us": 98.38620833333334,
+        "raw_gpu_us": [
+          96.34133333333334,
+          96.72533333333332,
+          101.33333333333333,
+          96.76800000000001,
+          95.91466666666666,
+          140.24,
+          101.29066666666667
+        ],
+        "raw_wall_us": [
+          98.38620833333334,
+          100.08383333333332,
+          105.064125,
+          100.06008333333334,
+          99.424625,
+          143.699125,
+          104.96120833333333
+        ]
+      },
+      "speedup_fused_vs_unfused_gpu": 0.7679640718562876,
+      "accuracy_vs_fp64_unrounded": {
+        "samples_checked": 128,
+        "total_elements": 2621440,
+        "nan_count": 0,
+        "inf_count": 0,
+        "max_abs_err": 0.006827954230738342,
+        "max_rel_err": 0.08076376750836164,
+        "rmse": 0.0011674930129154592
+      },
+      "accuracy_vs_fp64_bf16_boundary": {
+        "samples_checked": 128,
+        "total_elements": 2621440,
+        "nan_count": 0,
+        "inf_count": 0,
+        "max_abs_err": 0.0058070925700158815,
+        "max_rel_err": 0.0790629059377007,
+        "rmse": 0.0011685357926711389
+      },
+      "notes": "sink_written_in(Float(BF16)): CubeK drains accumulator to E=Float(BF16) at width=8"
+    },
+    {
+      "case_name": "sdxl_l1_attn_fwd_bias_residual",
+      "shape_m": 4096,
+      "shape_n": 640,
+      "shape_k": 640,
+      "input_dtype": "Float(BF16)",
+      "out_dtype": "Float(BF16)",
+      "mode": "bias_residual",
+      "candidate_name": "cube-staged-matmul units=4x4x1 planes=2x2 layout=blocks cubes=m-strips-4",
+      "sink_width": 8,
+      "fused_cold_compile_ms": 1664.4299350000001,
+      "fused_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 120.672,
+        "gpu_min_us": 118.9376,
+        "gpu_p90_us": 124.05760000000001,
+        "wall_median_us": 126.2731,
+        "wall_min_us": 123.2109,
+        "raw_gpu_us": [
+          119.85920000000002,
+          133.57760000000002,
+          124.05760000000001,
+          118.9376,
+          120.52320000000002,
+          123.2384,
+          120.672
+        ],
+        "raw_wall_us": [
+          126.2731,
+          154.71035,
+          130.48685,
+          123.2109,
+          125.46655000000001,
+          128.48420000000002,
+          124.984
+        ]
+      },
+      "unfused_matmul_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 110.1730909090909,
+        "gpu_min_us": 89.73963636363636,
+        "gpu_p90_us": 112.91927272727274,
+        "wall_median_us": 114.51768181818183,
+        "wall_min_us": 112.84077272727274,
+        "raw_gpu_us": [
+          153.1810909090909,
+          89.73963636363636,
+          112.91927272727274,
+          111.616,
+          110.12654545454544,
+          110.1730909090909,
+          108.82327272727274
+        ],
+        "raw_wall_us": [
+          157.96636363636364,
+          114.0745,
+          118.45022727272726,
+          118.69981818181819,
+          114.22081818181819,
+          114.51768181818183,
+          112.84077272727274
+        ]
+      },
+      "unfused_epilogue_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 32.404645161290325,
+        "gpu_min_us": 29.068387096774195,
+        "gpu_p90_us": 38.05006451612903,
+        "wall_median_us": 35.840645161290325,
+        "wall_min_us": 32.08206451612903,
+        "raw_gpu_us": [
+          37.95406451612903,
+          38.05006451612903,
+          49.3501935483871,
+          30.784,
+          29.068387096774195,
+          32.404645161290325,
+          29.596903225806454
+        ],
+        "raw_wall_us": [
+          40.8668064516129,
+          41.42306451612903,
+          51.281290322580645,
+          33.788612903225804,
+          32.25045161290323,
+          35.840645161290325,
+          32.08206451612903
+        ]
+      },
+      "unfused_e2e_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 101.4272,
+        "gpu_min_us": 98.56000000000002,
+        "gpu_p90_us": 109.51680000000002,
+        "wall_median_us": 105.8794,
+        "wall_min_us": 103.0096,
+        "raw_gpu_us": [
+          132.7104,
+          109.51680000000002,
+          99.58239999999999,
+          99.2256,
+          98.56000000000002,
+          101.78559999999999,
+          101.4272
+        ],
+        "raw_wall_us": [
+          136.9729,
+          119.70270000000001,
+          104.29364999999999,
+          105.50325000000001,
+          103.0096,
+          105.8794,
+          107.91329999999998
+        ]
+      },
+      "speedup_fused_vs_unfused_gpu": 0.8405197560328825,
+      "accuracy_vs_fp64_unrounded": {
+        "samples_checked": 128,
+        "total_elements": 2621440,
+        "nan_count": 0,
+        "inf_count": 0,
+        "max_abs_err": 0.005278770346194506,
+        "max_rel_err": 0.1182093719254279,
+        "rmse": 0.0016410647306815819
+      },
+      "accuracy_vs_fp64_bf16_boundary": {
+        "samples_checked": 128,
+        "total_elements": 2621440,
+        "nan_count": 0,
+        "inf_count": 0,
+        "max_abs_err": 0.005859375,
+        "max_rel_err": 0.11572700296735905,
+        "rmse": 0.0017545535390259136
+      },
+      "notes": "sink_written_in(Float(BF16)): CubeK drains accumulator to E=Float(BF16) at width=8"
+    },
+    {
+      "case_name": "sdxl_l1_attn_fwd_cast_f32_residual_unrounded",
+      "shape_m": 4096,
+      "shape_n": 640,
+      "shape_k": 640,
+      "input_dtype": "Float(BF16)",
+      "out_dtype": "Float(F32)",
+      "mode": "cast_f32_residual_unrounded",
+      "candidate_name": "cube-staged-matmul units=4x4x1 planes=2x2 layout=blocks cubes=m-strips-4",
+      "sink_width": 4,
+      "fused_cold_compile_ms": 1993.518201,
+      "fused_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 656.5888,
+        "gpu_min_us": 617.0624,
+        "gpu_p90_us": 1461.8624,
+        "wall_median_us": 679.6634,
+        "wall_min_us": 638.821,
+        "raw_gpu_us": [
+          635.4944,
+          640.8192,
+          1461.8624,
+          656.5888,
+          617.0624,
+          684.2367999999999,
+          1829.6832
+        ],
+        "raw_wall_us": [
+          662.4344,
+          667.5046,
+          1490.7456,
+          679.6634,
+          638.821,
+          705.9112,
+          1948.5926
+        ]
+      },
+      "unfused_matmul_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 110.1730909090909,
+        "gpu_min_us": 89.73963636363636,
+        "gpu_p90_us": 112.91927272727274,
+        "wall_median_us": 114.51768181818183,
+        "wall_min_us": 112.84077272727274,
+        "raw_gpu_us": [
+          153.1810909090909,
+          89.73963636363636,
+          112.91927272727274,
+          111.616,
+          110.12654545454544,
+          110.1730909090909,
+          108.82327272727274
+        ],
+        "raw_wall_us": [
+          157.96636363636364,
+          114.0745,
+          118.45022727272726,
+          118.69981818181819,
+          114.22081818181819,
+          114.51768181818183,
+          112.84077272727274
+        ]
+      },
+      "unfused_epilogue_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 44.51705263157894,
+        "gpu_min_us": 35.67831578947368,
+        "gpu_p90_us": 45.70273684210526,
+        "wall_median_us": 51.58226315789474,
+        "wall_min_us": 48.88668421052631,
+        "raw_gpu_us": [
+          45.70273684210526,
+          35.67831578947368,
+          44.840421052631584,
+          44.51705263157894,
+          55.88884210526315,
+          35.8938947368421,
+          40.205473684210524
+        ],
+        "raw_wall_us": [
+          48.88668421052631,
+          55.06147368421053,
+          49.883736842105264,
+          49.325736842105265,
+          68.34647368421054,
+          56.714684210526315,
+          51.58226315789474
+        ]
+      },
+      "unfused_e2e_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 125.61066666666665,
+        "gpu_min_us": 114.0,
+        "gpu_p90_us": 130.6168888888889,
+        "wall_median_us": 131.67727777777776,
+        "wall_min_us": 118.59977777777777,
+        "raw_gpu_us": [
+          147.56977777777777,
+          119.97866666666667,
+          130.6168888888889,
+          114.0,
+          125.61066666666665,
+          114.74488888888888,
+          129.4791111111111
+        ],
+        "raw_wall_us": [
+          159.76633333333334,
+          123.58461111111112,
+          133.67244444444447,
+          118.59977777777777,
+          131.67727777777776,
+          119.78933333333333,
+          154.12155555555557
+        ]
+      },
+      "speedup_fused_vs_unfused_gpu": 0.1913079642337284,
+      "accuracy_vs_fp64_unrounded": {
+        "samples_checked": 128,
+        "total_elements": 2621440,
+        "nan_count": 0,
+        "inf_count": 0,
+        "max_abs_err": 9.508803486824036e-7,
+        "max_rel_err": 0.0000256573961362947,
+        "rmse": 2.766313593409715e-7
+      },
+      "accuracy_vs_fp64_bf16_boundary": {
+        "samples_checked": 128,
+        "total_elements": 2621440,
+        "nan_count": 0,
+        "inf_count": 0,
+        "max_abs_err": 0.002387136220932007,
+        "max_rel_err": 0.04005832961559718,
+        "rmse": 0.0007158419843574987
+      },
+      "notes": "sink_written_in(F32): receives unrounded f32 accumulator directly; diverges from eager (a@b).to(fp32) by bf16 rounding"
+    },
+    {
+      "case_name": "sdxl_l1_attn_fwd_cast_f32_residual_rounded_bf16",
+      "shape_m": 4096,
+      "shape_n": 640,
+      "shape_k": 640,
+      "input_dtype": "Float(BF16)",
+      "out_dtype": "Float(F32)",
+      "mode": "cast_f32_residual_rounded_bf16",
+      "candidate_name": "cube-staged-matmul units=4x4x1 planes=2x2 layout=blocks cubes=m-strips-4",
+      "sink_width": 4,
+      "fused_cold_compile_ms": 1453.0439939999999,
+      "fused_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 113.39452631578948,
+        "gpu_min_us": 105.30021052631578,
+        "gpu_p90_us": 117.97557894736842,
+        "wall_median_us": 118.38705263157894,
+        "wall_min_us": 110.42652631578946,
+        "raw_gpu_us": [
+          114.47073684210527,
+          112.90947368421051,
+          111.7237894736842,
+          113.39452631578948,
+          147.07873684210526,
+          117.97557894736842,
+          105.30021052631578
+        ],
+        "raw_wall_us": [
+          119.62242105263158,
+          118.22647368421052,
+          117.41857894736842,
+          118.38705263157894,
+          157.89589473684214,
+          123.70794736842106,
+          110.42652631578946
+        ]
+      },
+      "unfused_matmul_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 110.1730909090909,
+        "gpu_min_us": 89.73963636363636,
+        "gpu_p90_us": 112.91927272727274,
+        "wall_median_us": 114.51768181818183,
+        "wall_min_us": 112.84077272727274,
+        "raw_gpu_us": [
+          153.1810909090909,
+          89.73963636363636,
+          112.91927272727274,
+          111.616,
+          110.12654545454544,
+          110.1730909090909,
+          108.82327272727274
+        ],
+        "raw_wall_us": [
+          157.96636363636364,
+          114.0745,
+          118.45022727272726,
+          118.69981818181819,
+          114.22081818181819,
+          114.51768181818183,
+          112.84077272727274
+        ]
+      },
+      "unfused_epilogue_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 42.805677419354836,
+        "gpu_min_us": 42.01703225806452,
+        "gpu_p90_us": 44.58941935483871,
+        "wall_median_us": 45.48548387096774,
+        "wall_min_us": 44.6238064516129,
+        "raw_gpu_us": [
+          42.805677419354836,
+          42.281290322580645,
+          42.01703225806452,
+          51.79458064516129,
+          44.58941935483871,
+          42.44438709677419,
+          43.008
+        ],
+        "raw_wall_us": [
+          44.6238064516129,
+          45.15967741935484,
+          44.90512903225807,
+          56.00648387096774,
+          48.674741935483866,
+          45.48548387096774,
+          46.935580645161295
+        ]
+      },
+      "unfused_e2e_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 127.34171428571427,
+        "gpu_min_us": 120.528,
+        "gpu_p90_us": 149.85828571428573,
+        "wall_median_us": 136.15442857142858,
+        "wall_min_us": 129.00264285714283,
+        "raw_gpu_us": [
+          126.976,
+          127.34171428571427,
+          125.51314285714285,
+          120.528,
+          135.232,
+          149.85828571428573,
+          165.22971428571427
+        ],
+        "raw_wall_us": [
+          132.08492857142858,
+          136.15442857142858,
+          133.009,
+          129.00264285714283,
+          143.65628571428573,
+          158.4237142857143,
+          182.75664285714285
+        ]
+      },
+      "speedup_fused_vs_unfused_gpu": 1.12299701249321,
+      "accuracy_vs_fp64_unrounded": {
+        "samples_checked": 128,
+        "total_elements": 2621440,
+        "nan_count": 0,
+        "inf_count": 0,
+        "max_abs_err": 0.0023875744082033634,
+        "max_rel_err": 0.0385196122366429,
+        "rmse": 0.0007158387643458539
+      },
+      "accuracy_vs_fp64_bf16_boundary": {
+        "samples_checked": 128,
+        "total_elements": 2621440,
+        "nan_count": 0,
+        "inf_count": 0,
+        "max_abs_err": 5.960464477539063e-8,
+        "max_rel_err": 5.7994605689746374e-8,
+        "rmse": 1.3170890159654385e-8
+      },
+      "notes": "sink_written_in(F32): applies explicit bf16 rounding inside destination before fp32 residual; matches eager/Triton store_output"
+    },
+    {
+      "case_name": "anima_mlp_fwd_bias_add",
+      "shape_m": 2304,
+      "shape_n": 8192,
+      "shape_k": 2048,
+      "input_dtype": "Float(BF16)",
+      "out_dtype": "Float(BF16)",
+      "mode": "bias_add",
+      "candidate_name": "cube-staged-matmul units=4x4x2 planes=4x2 stages_in_flight=2",
+      "sink_width": 8,
+      "fused_cold_compile_ms": 3207.742413,
+      "fused_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 4860.928,
+        "gpu_min_us": 3149.824,
+        "gpu_p90_us": 6095.871999999999,
+        "wall_median_us": 5241.744,
+        "wall_min_us": 3349.6730000000002,
+        "raw_gpu_us": [
+          6095.871999999999,
+          8342.528,
+          5437.44,
+          4860.928,
+          3149.824,
+          3182.592,
+          3162.112
+        ],
+        "raw_wall_us": [
+          6249.8279999999995,
+          9148.171999999999,
+          5716.347,
+          5241.744,
+          3482.251,
+          3349.6730000000002,
+          3392.768
+        ]
+      },
+      "unfused_matmul_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 1232.5546666666667,
+        "gpu_min_us": 1179.648,
+        "gpu_p90_us": 1445.888,
+        "wall_median_us": 1275.924,
+        "wall_min_us": 1244.7056666666665,
+        "raw_gpu_us": [
+          1445.888,
+          1179.648,
+          1200.8106666666667,
+          1570.1333333333332,
+          1203.5413333333333,
+          1234.2613333333334,
+          1232.5546666666667
+        ],
+        "raw_wall_us": [
+          1520.205,
+          1283.8246666666666,
+          1249.0756666666668,
+          1613.0286666666668,
+          1244.7056666666665,
+          1275.924,
+          1274.9206666666666
+        ]
+      },
+      "unfused_epilogue_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 226.89684210526315,
+        "gpu_min_us": 220.69894736842105,
+        "gpu_p90_us": 306.5532631578947,
+        "wall_median_us": 233.26642105263159,
+        "wall_min_us": 229.63773684210523,
+        "raw_gpu_us": [
+          232.6096842105263,
+          225.01052631578946,
+          226.89684210526315,
+          306.5532631578947,
+          220.69894736842105,
+          224.57936842105264,
+          314.63747368421053
+        ],
+        "raw_wall_us": [
+          237.60568421052636,
+          230.40831578947368,
+          233.26642105263159,
+          314.55231578947365,
+          233.05836842105265,
+          229.63773684210523,
+          320.24452631578947
+        ]
+      },
+      "unfused_e2e_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 3473.408,
+        "gpu_min_us": 2948.096,
+        "gpu_p90_us": 3722.752,
+        "wall_median_us": 3563.807,
+        "wall_min_us": 3011.822,
+        "raw_gpu_us": [
+          3473.408,
+          3722.752,
+          3377.152,
+          3850.24,
+          2948.096,
+          3654.656,
+          2971.648
+        ],
+        "raw_wall_us": [
+          3563.807,
+          3872.565,
+          3455.825,
+          3922.4495,
+          3011.822,
+          3807.627,
+          3044.294
+        ]
+      },
+      "speedup_fused_vs_unfused_gpu": 0.7145565620391826,
+      "accuracy_vs_fp64_unrounded": {
+        "samples_checked": 128,
+        "total_elements": 18874368,
+        "nan_count": 0,
+        "inf_count": 0,
+        "max_abs_err": 0.013858302307198755,
+        "max_rel_err": 0.04364211666583,
+        "rmse": 0.0030021863215257375
+      },
+      "accuracy_vs_fp64_bf16_boundary": {
+        "samples_checked": 128,
+        "total_elements": 18874368,
+        "nan_count": 0,
+        "inf_count": 0,
+        "max_abs_err": 0.013858302307198755,
+        "max_rel_err": 0.04364211666583,
+        "rmse": 0.0030021863215257375
+      },
+      "notes": "sink_written_in(Float(BF16)): CubeK drains accumulator to E=Float(BF16) at width=8"
+    },
+    {
+      "case_name": "anima_mlp_fwd_bias_gelu_tanh",
+      "shape_m": 2304,
+      "shape_n": 8192,
+      "shape_k": 2048,
+      "input_dtype": "Float(BF16)",
+      "out_dtype": "Float(BF16)",
+      "mode": "bias_gelu_tanh",
+      "candidate_name": "cube-staged-matmul units=4x4x2 planes=4x2 stages_in_flight=2",
+      "sink_width": 8,
+      "fused_cold_compile_ms": 3854.813359,
+      "fused_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 1742.848,
+        "gpu_min_us": 1584.128,
+        "gpu_p90_us": 7744.512000000001,
+        "wall_median_us": 1926.627,
+        "wall_min_us": 1727.118,
+        "raw_gpu_us": [
+          7744.512000000001,
+          9713.664,
+          1742.848,
+          2334.7200000000003,
+          1686.528,
+          1584.128,
+          1617.9199999999998
+        ],
+        "raw_wall_us": [
+          8009.66,
+          9987.717999999999,
+          1926.627,
+          2510.133,
+          1814.145,
+          1775.845,
+          1727.118
+        ]
+      },
+      "unfused_matmul_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 1232.5546666666667,
+        "gpu_min_us": 1179.648,
+        "gpu_p90_us": 1445.888,
+        "wall_median_us": 1275.924,
+        "wall_min_us": 1244.7056666666665,
+        "raw_gpu_us": [
+          1445.888,
+          1179.648,
+          1200.8106666666667,
+          1570.1333333333332,
+          1203.5413333333333,
+          1234.2613333333334,
+          1232.5546666666667
+        ],
+        "raw_wall_us": [
+          1520.205,
+          1283.8246666666666,
+          1249.0756666666668,
+          1613.0286666666668,
+          1244.7056666666665,
+          1275.924,
+          1274.9206666666666
+        ]
+      },
+      "unfused_epilogue_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 136.192,
+        "gpu_min_us": 134.144,
+        "gpu_p90_us": 138.04495238095237,
+        "wall_median_us": 142.63761904761907,
+        "wall_min_us": 137.4240476190476,
+        "raw_gpu_us": [
+          134.1927619047619,
+          136.192,
+          187.72723809523808,
+          137.3622857142857,
+          138.04495238095237,
+          134.144,
+          135.31428571428572
+        ],
+        "raw_wall_us": [
+          137.4240476190476,
+          142.63761904761907,
+          194.89619047619047,
+          144.393,
+          146.94095238095238,
+          139.71114285714287,
+          141.52328571428572
+        ]
+      },
+      "unfused_e2e_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 1461.2266666666667,
+        "gpu_min_us": 1439.0613333333333,
+        "gpu_p90_us": 1809.7493333333334,
+        "wall_median_us": 1513.6163333333332,
+        "wall_min_us": 1485.0746666666666,
+        "raw_gpu_us": [
+          1471.8293333333334,
+          1812.1173333333334,
+          1461.2266666666667,
+          1454.7626666666667,
+          1439.0613333333333,
+          1809.7493333333334,
+          1456.8106666666665
+        ],
+        "raw_wall_us": [
+          1513.6163333333332,
+          1853.551333333333,
+          1509.4893333333332,
+          1513.8460000000002,
+          1485.0746666666666,
+          1855.988,
+          1498.1123333333335
+        ]
+      },
+      "speedup_fused_vs_unfused_gpu": 0.8384131414022719,
+      "accuracy_vs_fp64_unrounded": {
+        "samples_checked": 128,
+        "total_elements": 18874368,
+        "nan_count": 0,
+        "inf_count": 0,
+        "max_abs_err": 0.016637651708681034,
+        "max_rel_err": 0.045550756247243425,
+        "rmse": 0.003180498273947432
+      },
+      "accuracy_vs_fp64_bf16_boundary": {
+        "samples_checked": 128,
+        "total_elements": 18874368,
+        "nan_count": 0,
+        "inf_count": 0,
+        "max_abs_err": 0.022687200770078686,
+        "max_rel_err": 0.046816365332020875,
+        "rmse": 0.0034214729787021836
+      },
+      "notes": "sink_written_in(Float(BF16)): CubeK drains accumulator to E=Float(BF16) at width=8"
+    },
+    {
+      "case_name": "anima_mlp_fwd_bias_residual",
+      "shape_m": 2304,
+      "shape_n": 8192,
+      "shape_k": 2048,
+      "input_dtype": "Float(BF16)",
+      "out_dtype": "Float(BF16)",
+      "mode": "bias_residual",
+      "candidate_name": "cube-staged-matmul units=4x4x2 planes=4x2 stages_in_flight=2",
+      "sink_width": 8,
+      "fused_cold_compile_ms": 1882.332649,
+      "fused_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 4232.192,
+        "gpu_min_us": 3156.9919999999997,
+        "gpu_p90_us": 4977.664,
+        "wall_median_us": 4464.474,
+        "wall_min_us": 3341.9550000000004,
+        "raw_gpu_us": [
+          4232.192,
+          4315.1359999999995,
+          6225.92,
+          4054.0159999999996,
+          3156.9919999999997,
+          3171.328,
+          4977.664
+        ],
+        "raw_wall_us": [
+          4587.241,
+          4464.474,
+          6332.593,
+          4224.108,
+          3346.473,
+          3341.9550000000004,
+          5088.07
+        ]
+      },
+      "unfused_matmul_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 1232.5546666666667,
+        "gpu_min_us": 1179.648,
+        "gpu_p90_us": 1445.888,
+        "wall_median_us": 1275.924,
+        "wall_min_us": 1244.7056666666665,
+        "raw_gpu_us": [
+          1445.888,
+          1179.648,
+          1200.8106666666667,
+          1570.1333333333332,
+          1203.5413333333333,
+          1234.2613333333334,
+          1232.5546666666667
+        ],
+        "raw_wall_us": [
+          1520.205,
+          1283.8246666666666,
+          1249.0756666666668,
+          1613.0286666666668,
+          1244.7056666666665,
+          1275.924,
+          1274.9206666666666
+        ]
+      },
+      "unfused_epilogue_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 286.44693333333333,
+        "gpu_min_us": 280.78080000000006,
+        "gpu_p90_us": 320.6485333333333,
+        "wall_median_us": 295.78546666666665,
+        "wall_min_us": 289.0097333333333,
+        "raw_gpu_us": [
+          293.27360000000004,
+          281.3952,
+          428.6464,
+          286.44693333333333,
+          284.7402666666667,
+          280.78080000000006,
+          320.6485333333333
+        ],
+        "raw_wall_us": [
+          301.3238,
+          289.0097333333333,
+          437.5378666666667,
+          295.78546666666665,
+          294.2207333333333,
+          291.8199333333333,
+          369.02146666666664
+        ]
+      },
+      "unfused_e2e_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 3249.664,
+        "gpu_min_us": 2821.632,
+        "gpu_p90_us": 3697.6639999999998,
+        "wall_median_us": 3331.5620000000004,
+        "wall_min_us": 2902.135,
+        "raw_gpu_us": [
+          2828.288,
+          3659.776,
+          2830.3360000000002,
+          3972.6079999999997,
+          3249.664,
+          2821.632,
+          3697.6639999999998
+        ],
+        "raw_wall_us": [
+          2915.9049999999997,
+          3728.482,
+          2902.135,
+          4036.8965,
+          3331.5620000000004,
+          2914.877,
+          3768.7580000000003
+        ]
+      },
+      "speedup_fused_vs_unfused_gpu": 0.7678441809823373,
+      "accuracy_vs_fp64_unrounded": {
+        "samples_checked": 128,
+        "total_elements": 18874368,
+        "nan_count": 0,
+        "inf_count": 0,
+        "max_abs_err": 0.019229396057198755,
+        "max_rel_err": 0.041934125794241744,
+        "rmse": 0.003643321836174942
+      },
+      "accuracy_vs_fp64_bf16_boundary": {
+        "samples_checked": 128,
+        "total_elements": 18874368,
+        "nan_count": 0,
+        "inf_count": 0,
+        "max_abs_err": 0.02099609375,
+        "max_rel_err": 0.03225806451612903,
+        "rmse": 0.004031919099269966
+      },
+      "notes": "sink_written_in(Float(BF16)): CubeK drains accumulator to E=Float(BF16) at width=8"
+    },
+    {
+      "case_name": "anima_mlp_fwd_cast_f32_residual_rounded_bf16",
+      "shape_m": 2304,
+      "shape_n": 8192,
+      "shape_k": 2048,
+      "input_dtype": "Float(BF16)",
+      "out_dtype": "Float(F32)",
+      "mode": "cast_f32_residual_rounded_bf16",
+      "candidate_name": "cube-staged-matmul units=4x4x2 planes=4x2 stages_in_flight=2",
+      "sink_width": 4,
+      "fused_cold_compile_ms": 2623.3741630000004,
+      "fused_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 5831.679999999999,
+        "gpu_min_us": 4930.5599999999995,
+        "gpu_p90_us": 8593.408,
+        "wall_median_us": 6919.551,
+        "wall_min_us": 5087.053,
+        "raw_gpu_us": [
+          5174.272,
+          4930.5599999999995,
+          5831.679999999999,
+          4979.7119999999995,
+          7351.296,
+          12002.304,
+          8593.408
+        ],
+        "raw_wall_us": [
+          5311.088000000001,
+          5087.053,
+          6919.551,
+          5089.843,
+          7536.552000000001,
+          12460.278999999999,
+          8747.125999999998
+        ]
+      },
+      "unfused_matmul_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 1232.5546666666667,
+        "gpu_min_us": 1179.648,
+        "gpu_p90_us": 1445.888,
+        "wall_median_us": 1275.924,
+        "wall_min_us": 1244.7056666666665,
+        "raw_gpu_us": [
+          1445.888,
+          1179.648,
+          1200.8106666666667,
+          1570.1333333333332,
+          1203.5413333333333,
+          1234.2613333333334,
+          1232.5546666666667
+        ],
+        "raw_wall_us": [
+          1520.205,
+          1283.8246666666666,
+          1249.0756666666668,
+          1613.0286666666668,
+          1244.7056666666665,
+          1275.924,
+          1274.9206666666666
+        ]
+      },
+      "unfused_epilogue_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 241.9712,
+        "gpu_min_us": 230.29760000000002,
+        "gpu_p90_us": 285.9008,
+        "wall_median_us": 263.6008,
+        "wall_min_us": 255.64319999999998,
+        "raw_gpu_us": [
+          241.9712,
+          240.3328,
+          240.3328,
+          246.78399999999996,
+          285.9008,
+          326.34880000000004,
+          230.29760000000002
+        ],
+        "raw_wall_us": [
+          258.6847,
+          259.04650000000004,
+          255.64319999999998,
+          263.6008,
+          295.6795,
+          354.8535,
+          271.1177
+        ]
+      },
+      "unfused_e2e_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 1753.0879999999997,
+        "gpu_min_us": 1527.466666666667,
+        "gpu_p90_us": 1942.528,
+        "wall_median_us": 1836.4966666666667,
+        "wall_min_us": 1585.5509999999997,
+        "raw_gpu_us": [
+          1547.5626666666667,
+          1683.4560000000001,
+          2054.4853333333335,
+          1920.3413333333335,
+          1527.466666666667,
+          1753.0879999999997,
+          1942.528
+        ],
+        "raw_wall_us": [
+          1585.5509999999997,
+          1726.6763333333336,
+          2115.822333333333,
+          1983.2293333333334,
+          1619.7186666666666,
+          1836.4966666666667,
+          2024.6686666666665
+        ]
+      },
+      "speedup_fused_vs_unfused_gpu": 0.3006145741878841,
+      "accuracy_vs_fp64_unrounded": {
+        "samples_checked": 128,
+        "total_elements": 18874368,
+        "nan_count": 0,
+        "inf_count": 0,
+        "max_abs_err": 0.011152379884151742,
+        "max_rel_err": 0.008478386005264816,
+        "rmse": 0.0020334555017439866
+      },
+      "accuracy_vs_fp64_bf16_boundary": {
+        "samples_checked": 128,
+        "total_elements": 18874368,
+        "nan_count": 0,
+        "inf_count": 0,
+        "max_abs_err": 1.1920928955078125e-7,
+        "max_rel_err": 5.85927944339189e-8,
+        "rmse": 3.268928970170067e-8
+      },
+      "notes": "sink_written_in(F32): applies explicit bf16 rounding inside destination before fp32 residual; matches eager/Triton store_output"
+    },
+    {
+      "case_name": "moss_qkv_fwd_bias_silu",
+      "shape_m": 4352,
+      "shape_n": 9216,
+      "shape_k": 3072,
+      "input_dtype": "Float(BF16)",
+      "out_dtype": "Float(BF16)",
+      "mode": "bias_silu",
+      "candidate_name": "cube-staged-matmul units=4x4x1 planes=2x2 layout=blocks",
+      "sink_width": 8,
+      "fused_cold_compile_ms": 3513.4505759999997,
+      "fused_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 5020.6720000000005,
+        "gpu_min_us": 4389.888,
+        "gpu_p90_us": 5079.04,
+        "wall_median_us": 5137.3820000000005,
+        "wall_min_us": 4556.548,
+        "raw_gpu_us": [
+          5079.04,
+          4703.232,
+          4415.488,
+          5020.6720000000005,
+          5389.312,
+          4389.888,
+          5079.04
+        ],
+        "raw_wall_us": [
+          5272.37,
+          4955.391,
+          4562.798,
+          5137.3820000000005,
+          5521.474999999999,
+          4556.548,
+          5171.334
+        ]
+      },
+      "unfused_matmul_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 4296.16,
+        "gpu_min_us": 3758.08,
+        "gpu_p90_us": 4449.263999999999,
+        "wall_median_us": 4354.884499999999,
+        "wall_min_us": 3842.607,
+        "raw_gpu_us": [
+          4296.16,
+          3758.08,
+          4418.048,
+          3793.408,
+          4449.263999999999,
+          4140.032,
+          4720.64
+        ],
+        "raw_wall_us": [
+          4354.884499999999,
+          3842.607,
+          4531.347,
+          3875.8680000000004,
+          4527.97,
+          4215.1455,
+          4837.8115
+        ]
+      },
+      "unfused_epilogue_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 274.432,
+        "gpu_min_us": 270.0450909090909,
+        "gpu_p90_us": 314.2749090909091,
+        "wall_median_us": 286.1640909090909,
+        "wall_min_us": 278.6254545454545,
+        "raw_gpu_us": [
+          314.2749090909091,
+          279.5461818181818,
+          274.05963636363634,
+          270.0450909090909,
+          371.15345454545457,
+          274.432,
+          271.5461818181818
+        ],
+        "raw_wall_us": [
+          335.87154545454547,
+          286.1640909090909,
+          284.77036363636364,
+          281.7883636363636,
+          380.4441818181818,
+          289.0742727272727,
+          278.6254545454545
+        ]
+      },
+      "unfused_e2e_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 4185.0560000000005,
+        "gpu_min_us": 4105.216,
+        "gpu_p90_us": 4775.936,
+        "wall_median_us": 4343.136,
+        "wall_min_us": 4220.458,
+        "raw_gpu_us": [
+          4153.344,
+          4105.216,
+          5363.584,
+          4141.056,
+          4185.0560000000005,
+          4206.592000000001,
+          4775.936
+        ],
+        "raw_wall_us": [
+          4453.872,
+          4220.458,
+          5555.006,
+          4245.64,
+          4339.634999999999,
+          4343.136,
+          4896.548
+        ]
+      },
+      "speedup_fused_vs_unfused_gpu": 0.8335649092392413,
+      "accuracy_vs_fp64_unrounded": {
+        "samples_checked": 128,
+        "total_elements": 40108032,
+        "nan_count": 0,
+        "inf_count": 0,
+        "max_abs_err": 0.017604699250308276,
+        "max_rel_err": 0.011994380280596134,
+        "rmse": 0.0028090837186269878
+      },
+      "accuracy_vs_fp64_bf16_boundary": {
+        "samples_checked": 128,
+        "total_elements": 40108032,
+        "nan_count": 0,
+        "inf_count": 0,
+        "max_abs_err": 0.02394399502107669,
+        "max_rel_err": 0.012349412275567996,
+        "rmse": 0.003623582301554085
+      },
+      "notes": "sink_written_in(Float(BF16)): CubeK drains accumulator to E=Float(BF16) at width=8"
+    },
+    {
+      "case_name": "moss_qkv_fwd_bias_residual",
+      "shape_m": 4352,
+      "shape_n": 9216,
+      "shape_k": 3072,
+      "input_dtype": "Float(BF16)",
+      "out_dtype": "Float(BF16)",
+      "mode": "bias_residual",
+      "candidate_name": "cube-staged-matmul units=4x4x1 planes=2x2 layout=blocks",
+      "sink_width": 8,
+      "fused_cold_compile_ms": 2800.515247,
+      "fused_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 4670.464,
+        "gpu_min_us": 4592.64,
+        "gpu_p90_us": 4875.264,
+        "wall_median_us": 4805.183,
+        "wall_min_us": 4688.195,
+        "raw_gpu_us": [
+          4636.672,
+          4650.879999999999,
+          4841.472000000001,
+          4670.464,
+          4592.64,
+          5601.152,
+          4875.264
+        ],
+        "raw_wall_us": [
+          4804.362,
+          4805.183,
+          5301.771000000001,
+          4786.262000000001,
+          4688.195,
+          5718.606,
+          4992.853999999999
+        ]
+      },
+      "unfused_matmul_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 4296.16,
+        "gpu_min_us": 3758.08,
+        "gpu_p90_us": 4449.263999999999,
+        "wall_median_us": 4354.884499999999,
+        "wall_min_us": 3842.607,
+        "raw_gpu_us": [
+          4296.16,
+          3758.08,
+          4418.048,
+          3793.408,
+          4449.263999999999,
+          4140.032,
+          4720.64
+        ],
+        "raw_wall_us": [
+          4354.884499999999,
+          3842.607,
+          4531.347,
+          3875.8680000000004,
+          4527.97,
+          4215.1455,
+          4837.8115
+        ]
+      },
+      "unfused_epilogue_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 327.15840000000003,
+        "gpu_min_us": 315.8016,
+        "gpu_p90_us": 430.592,
+        "wall_median_us": 339.11199999999997,
+        "wall_min_us": 323.8321,
+        "raw_gpu_us": [
+          441.13919999999996,
+          377.03679999999997,
+          323.9936,
+          327.15840000000003,
+          315.8016,
+          430.592,
+          326.34880000000004
+        ],
+        "raw_wall_us": [
+          468.9235,
+          390.79900000000004,
+          334.4006,
+          338.1739,
+          323.8321,
+          441.7069,
+          339.11199999999997
+        ]
+      },
+      "unfused_e2e_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 4210.688,
+        "gpu_min_us": 4055.0400000000004,
+        "gpu_p90_us": 4249.567999999999,
+        "wall_median_us": 4332.225,
+        "wall_min_us": 4153.154,
+        "raw_gpu_us": [
+          4055.0400000000004,
+          4219.904,
+          4060.1600000000003,
+          5127.168,
+          4081.6639999999998,
+          4210.688,
+          4249.567999999999
+        ],
+        "raw_wall_us": [
+          4479.013,
+          4332.994,
+          4153.154,
+          5462.901,
+          4186.696,
+          4307.753,
+          4332.225
+        ]
+      },
+      "speedup_fused_vs_unfused_gpu": 0.9015566761675071,
+      "accuracy_vs_fp64_unrounded": {
+        "samples_checked": 128,
+        "total_elements": 40108032,
+        "nan_count": 0,
+        "inf_count": 0,
+        "max_abs_err": 0.01920732721919194,
+        "max_rel_err": 0.049426266608130515,
+        "rmse": 0.0040524575769256485
+      },
+      "accuracy_vs_fp64_bf16_boundary": {
+        "samples_checked": 128,
+        "total_elements": 40108032,
+        "nan_count": 0,
+        "inf_count": 0,
+        "max_abs_err": 0.0234375,
+        "max_rel_err": 0.0625,
+        "rmse": 0.004994145832618764
+      },
+      "notes": "sink_written_in(Float(BF16)): CubeK drains accumulator to E=Float(BF16) at width=8"
+    },
+    {
+      "case_name": "sdxl_l1_attn_fwd_f16_bias_silu",
+      "shape_m": 4096,
+      "shape_n": 640,
+      "shape_k": 640,
+      "input_dtype": "Float(F16)",
+      "out_dtype": "Float(F16)",
+      "mode": "bias_silu",
+      "candidate_name": "cube-staged-matmul units=8x2x2 planes=1x2",
+      "sink_width": 8,
+      "fused_cold_compile_ms": 3569.728564,
+      "fused_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 154.28266666666667,
+        "gpu_min_us": 151.552,
+        "gpu_p90_us": 155.30666666666664,
+        "wall_median_us": 185.72833333333332,
+        "wall_min_us": 181.26166666666666,
+        "raw_gpu_us": [
+          155.30666666666664,
+          161.10933333333332,
+          154.96533333333335,
+          154.28266666666667,
+          152.91733333333335,
+          153.6,
+          151.552
+        ],
+        "raw_wall_us": [
+          189.205,
+          191.58233333333337,
+          187.02200000000002,
+          185.72833333333332,
+          184.67499999999998,
+          184.905,
+          181.26166666666666
+        ]
+      },
+      "unfused_matmul_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 112.7936,
+        "gpu_min_us": 109.72160000000001,
+        "gpu_p90_us": 117.0944,
+        "wall_median_us": 117.7941,
+        "wall_min_us": 114.60535,
+        "raw_gpu_us": [
+          110.6416,
+          113.35679999999999,
+          112.02560000000001,
+          137.67680000000001,
+          117.0944,
+          109.72160000000001,
+          112.7936
+        ],
+        "raw_wall_us": [
+          115.725,
+          117.7941,
+          116.61144999999999,
+          142.5817,
+          129.84595,
+          114.60535,
+          118.69615000000002
+        ]
+      },
+      "unfused_epilogue_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 28.48336842105263,
+        "gpu_min_us": 26.408421052631578,
+        "gpu_p90_us": 33.037473684210525,
+        "wall_median_us": 29.598157894736843,
+        "wall_min_us": 27.84992105263158,
+        "raw_gpu_us": [
+          43.78947368421053,
+          29.48042105263158,
+          28.13305263157895,
+          28.48336842105263,
+          26.91873684210526,
+          26.408421052631578,
+          33.037473684210525
+        ],
+        "raw_wall_us": [
+          46.41897368421052,
+          31.687526315789473,
+          29.45952631578948,
+          29.598157894736843,
+          28.194447368421056,
+          27.84992105263158,
+          35.039578947368426
+        ]
+      },
+      "unfused_e2e_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 111.88547368421052,
+        "gpu_min_us": 107.5738947368421,
+        "gpu_p90_us": 145.408,
+        "wall_median_us": 117.1732105263158,
+        "wall_min_us": 115.49936842105265,
+        "raw_gpu_us": [
+          113.34063157894738,
+          148.48,
+          145.408,
+          107.5738947368421,
+          111.88547368421052,
+          111.50484210526317,
+          111.83157894736843
+        ],
+        "raw_wall_us": [
+          115.49936842105265,
+          156.32094736842106,
+          157.97947368421055,
+          119.33489473684212,
+          117.1732105263158,
+          115.63205263157894,
+          116.26473684210525
+        ]
+      },
+      "speedup_fused_vs_unfused_gpu": 0.7251979506287843,
+      "accuracy_vs_fp64_unrounded": {
+        "samples_checked": 128,
+        "total_elements": 2621440,
+        "nan_count": 0,
+        "inf_count": 0,
+        "max_abs_err": 0.0003929773157431704,
+        "max_rel_err": 0.0029039630957581066,
+        "rmse": 0.00008345421142537159
+      },
+      "accuracy_vs_fp64_bf16_boundary": {
+        "samples_checked": 128,
+        "total_elements": 2621440,
+        "nan_count": 0,
+        "inf_count": 0,
+        "max_abs_err": 0.003297202806249011,
+        "max_rel_err": 0.005493282627717805,
+        "rmse": 0.0005045556893454456
+      },
+      "notes": "sink_written_in(Float(F16)): CubeK drains accumulator to E=Float(F16) at width=8"
+    },
+    {
+      "case_name": "sdxl_l1_attn_fwd_f16_bias_residual",
+      "shape_m": 4096,
+      "shape_n": 640,
+      "shape_k": 640,
+      "input_dtype": "Float(F16)",
+      "out_dtype": "Float(F16)",
+      "mode": "bias_residual",
+      "candidate_name": "cube-staged-matmul units=8x2x2 planes=1x2",
+      "sink_width": 8,
+      "fused_cold_compile_ms": 2820.8605979999998,
+      "fused_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 404.992,
+        "gpu_min_us": 371.84000000000003,
+        "gpu_p90_us": 422.52799999999996,
+        "wall_median_us": 430.606,
+        "wall_min_us": 410.28587500000003,
+        "raw_gpu_us": [
+          404.992,
+          395.264,
+          587.1360000000001,
+          371.84000000000003,
+          419.2,
+          422.52799999999996,
+          398.08
+        ],
+        "raw_wall_us": [
+          417.486375,
+          410.52712499999996,
+          598.79675,
+          483.14300000000003,
+          430.606,
+          436.383875,
+          410.28587500000003
+        ]
+      },
+      "unfused_matmul_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 112.7936,
+        "gpu_min_us": 109.72160000000001,
+        "gpu_p90_us": 117.0944,
+        "wall_median_us": 117.7941,
+        "wall_min_us": 114.60535,
+        "raw_gpu_us": [
+          110.6416,
+          113.35679999999999,
+          112.02560000000001,
+          137.67680000000001,
+          117.0944,
+          109.72160000000001,
+          112.7936
+        ],
+        "raw_wall_us": [
+          115.725,
+          117.7941,
+          116.61144999999999,
+          142.5817,
+          129.84595,
+          114.60535,
+          118.69615000000002
+        ]
+      },
+      "unfused_epilogue_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 62.42868965517241,
+        "gpu_min_us": 59.462620689655175,
+        "gpu_p90_us": 75.31696551724139,
+        "wall_median_us": 64.77755172413794,
+        "wall_min_us": 62.5011724137931,
+        "raw_gpu_us": [
+          60.23944827586207,
+          59.462620689655175,
+          60.416000000000004,
+          75.31696551724139,
+          93.46648275862069,
+          62.53462068965518,
+          62.42868965517241
+        ],
+        "raw_wall_us": [
+          62.5011724137931,
+          62.7946551724138,
+          62.890206896551724,
+          93.85110344827585,
+          112.32189655172414,
+          64.77755172413794,
+          66.91703448275861
+        ]
+      },
+      "unfused_e2e_timing": {
+        "warmup_iters": 3,
+        "timed_iters": 7,
+        "gpu_median_us": 133.92842105263156,
+        "gpu_min_us": 119.91578947368421,
+        "gpu_p90_us": 146.6458947368421,
+        "wall_median_us": 139.4677894736842,
+        "wall_min_us": 124.9357894736842,
+        "raw_gpu_us": [
+          124.01178947368422,
+          136.78484210526318,
+          133.92842105263156,
+          146.6458947368421,
+          167.7743157894737,
+          121.04757894736842,
+          119.91578947368421
+        ],
+        "raw_wall_us": [
+          127.21378947368423,
+          141.67584210526314,
+          139.4677894736842,
+          150.65794736842105,
+          182.61205263157893,
+          125.6558947368421,
+          124.9357894736842
+        ]
+      },
+      "speedup_fused_vs_unfused_gpu": 0.3306939916162086,
+      "accuracy_vs_fp64_unrounded": {
+        "samples_checked": 128,
+        "total_elements": 2621440,
+        "nan_count": 0,
+        "inf_count": 0,
+        "max_abs_err": 0.0006619971682084724,
+        "max_rel_err": 0.003033822714578285,
+        "rmse": 0.00015776982531370373
+      },
+      "accuracy_vs_fp64_bf16_boundary": {
+        "samples_checked": 128,
+        "total_elements": 2621440,
+        "nan_count": 0,
+        "inf_count": 0,
+        "max_abs_err": 0.00335693359375,
+        "max_rel_err": 0.02,
+        "rmse": 0.0008988461419772763
+      },
+      "notes": "sink_written_in(Float(F16)): CubeK drains accumulator to E=Float(F16) at width=8"
+    }
+  ],
+  "conv": null,
+  "compiled_prep": null,
+  "edges_and_graphs": null,
+  "deep_matmul": null
+}
