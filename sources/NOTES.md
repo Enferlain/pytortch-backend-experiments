@@ -662,3 +662,6 @@ single-barrier 3-trait hook trio to a barrier-indexed, coupled-ready `ComposePro
     - Exposed `PreparedLaunch` on `CubeStagedConvPrepared` (`prepared_launch()`), `prepare_problem`/`prepare_problem_estimated`/`prepare_sink` on `CubeStagedConvPreparer` & `CubeStagedConvCandidate`, `ConvOutput::{Bound, Sink}`, `ConvTensors::{sink, forward_sink, problem, into_operands}`, `ConvProblem::from_geometries`, and `ConvSinkBinding`.
     - Enabled `supports_sink: specs.epilogue == ContractEpilogue::None && !specs.is_phased` in `windowed.rs::prepare_cube` and moved `served.tile()` inside `ContractEpilogue::BiasAdd` in `run_cube_staged_epilogue`.
     - Vectorized per-channel `ContractEpilogue::BiasAdd { dim }` along `inner_out == dimensions.n` when unphased (removing the `out_width = 1` scalar-store degradation; RTX 3080 `sdxl_l0_res` bias overhead dropped from ~2.5× to `1.15×` at `out_width = 8`, and `1.30×` on RTX 3090).
+- **Fork sync (`matmul-conv-templates`, 2026-12-31):**
+  - `sources/cubecl` (upstream `56c1012c571d1ffde8b9dbc95830aad55ef30b02`) → `Enferlain/cubecl` `main` @ `d41fe0b09528c5c7f5657b7941ff52dafc4eb910`
+  - `sources/cubek` (upstream `89e86be8f18d9db2a90cea2a36e1ac13fdb249e4`) → `Enferlain/cubek` `main` @ `654e412d561118d3c8c14b3cc6d92d0d6b477215`
