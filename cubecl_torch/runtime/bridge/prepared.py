@@ -2,7 +2,9 @@
 
 import ctypes as C
 import json
+import threading
 
+from cubecl_torch.runtime import validation as _validation
 from cubecl_torch.runtime.bridge import ffi as _ffi
 from cubecl_torch.runtime.bridge.candidates import (
     SUPPORTED_FLOATS,
@@ -31,16 +33,68 @@ from cubecl_torch.runtime.bridge.ffi import (
 )
 from cubecl_torch.runtime.bridge.launch import _validate_composed_runtime
 
+# Per-device bounded thread-safe registry of prepared matmul/conv tensor
+# contracts for public `launch_prepared_{matmul,conv}` ABI validation (device,
+# dtype, shape, stride, bias, workspace). Per-device cap (>= native
+# MAX_PREPARED_HANDLES=1024) matches native `PreparedTable` topology so
+# activity on one GPU never evicts still-live contracts on another GPU.
+_CONTRACT_LOCK = threading.Lock()
+_PREPARED_CONTRACTS: dict[int, dict[int, tuple]] = {}
+_MAX_PREPARED_CONTRACTS_PER_DEVICE = 2048
+
+
+def register_prepared_contract(dev: int, handle_id: int, contract: tuple) -> None:
+    d = int(dev)
+    hid = int(handle_id)
+    with _CONTRACT_LOCK:
+        per_dev = _PREPARED_CONTRACTS.setdefault(d, {})
+        if len(per_dev) >= _MAX_PREPARED_CONTRACTS_PER_DEVICE:
+            per_dev.pop(next(iter(per_dev)), None)
+        per_dev[hid] = contract
+
+
+def get_prepared_contract(dev: int, handle_id: int) -> tuple | None:
+    with _CONTRACT_LOCK:
+        per_dev = _PREPARED_CONTRACTS.get(int(dev))
+        return None if per_dev is None else per_dev.get(int(handle_id))
+
+
+def pop_prepared_contract(dev: int, handle_id: int) -> None:
+    with _CONTRACT_LOCK:
+        per_dev = _PREPARED_CONTRACTS.get(int(dev))
+        if per_dev is not None:
+            per_dev.pop(int(handle_id), None)
+
+
+def validate_tensor_contract(name: str, tensor, dev: int, expected_spec: tuple) -> None:
+    exp_dtype, exp_shape, exp_stride = expected_spec
+    if not tensor.is_cuda or tensor.device.index != dev:
+        raise BridgeError(f"{name} tensor on {tensor.device}, expected cuda:{dev}")
+    if tensor.dtype != exp_dtype:
+        raise BridgeError(
+            f"{name} tensor dtype {tensor.dtype}, expected prepared dtype {exp_dtype}"
+        )
+    if not _validation.layout_matches(
+        tensor.shape, tensor.stride(), exp_shape, exp_stride
+    ):
+        raise BridgeError(
+            f"{name} tensor layout {tuple(tensor.shape)}/{tuple(tensor.stride())} "
+            f"incompatible with prepared layout {exp_shape}/{exp_stride}"
+        )
+
 
 def release_prepared(device, handle_id):
     """Releases a prepared handle from ``device``'s bounded handle table.
 
     Idempotent and safe during interpreter teardown.
     """
+    dev = _device_index(device)
+    if handle_id:
+        pop_prepared_contract(dev, int(handle_id))
     lib = _ffi._LIBRARY
     if lib is None or not handle_id:
         return
-    lib.bridge_release_prepared(_device_index(device), int(handle_id))
+    lib.bridge_release_prepared(dev, int(handle_id))
 
 
 def prepared_count(device):

@@ -172,8 +172,11 @@ pub unsafe extern "C" fn bridge_prepare_matmul(
         let bridged = device(device_index)?;
         let candidate = bridged.matmul_candidate(cname)?;
 
-        let has_ws =
-            candidate.settings().uses_workspace() || ws_partials_bytes > 0 || ws_arrivals_bytes > 0;
+        let any_ws = ws_partials_ptr != 0
+            || ws_partials_bytes != 0
+            || ws_arrivals_ptr != 0
+            || ws_arrivals_bytes != 0;
+        let has_ws = candidate.settings().uses_workspace() || any_ws;
         if has_ws
             && (ws_partials_ptr == 0
                 || ws_partials_bytes == 0
@@ -200,7 +203,12 @@ pub unsafe extern "C" fn bridge_prepare_matmul(
         bridged.call(stream, fp_cfg, &memory, |client, handles| {
             with_static_sizes(|| {
                 let ws = if has_ws {
-                    Some((handles[3].clone(), handles[4].clone()))
+                    Some((
+                        handles[3].clone(),
+                        (ws_partials_ptr, ws_partials_bytes),
+                        handles[4].clone(),
+                        (ws_arrivals_ptr, ws_arrivals_bytes),
+                    ))
                 } else {
                     None
                 };
@@ -209,12 +217,15 @@ pub unsafe extern "C" fn bridge_prepare_matmul(
                     &bridged.hw,
                     candidate,
                     handles[0].clone(),
+                    (lhs_ptr, lhs_bytes),
                     &l_shape,
                     &l_strides,
                     handles[1].clone(),
+                    (rhs_ptr, rhs_bytes),
                     &r_shape,
                     &r_strides,
                     handles[2].clone(),
+                    (out_ptr, out_bytes),
                     &o_shape,
                     &o_strides,
                     lhs_elem,
@@ -334,8 +345,11 @@ pub unsafe extern "C" fn bridge_prepare_fused_matmul(
 
         let bridged = device(device_index)?;
         let candidate = bridged.matmul_candidate(cname)?;
-        let has_ws =
-            candidate.settings().uses_workspace() || ws_partials_bytes > 0 || ws_arrivals_bytes > 0;
+        let any_ws = ws_partials_ptr != 0
+            || ws_partials_bytes != 0
+            || ws_arrivals_ptr != 0
+            || ws_arrivals_bytes != 0;
+        let has_ws = candidate.settings().uses_workspace() || any_ws;
         if has_ws
             && (ws_partials_ptr == 0
                 || ws_partials_bytes == 0
@@ -361,7 +375,12 @@ pub unsafe extern "C" fn bridge_prepare_fused_matmul(
         bridged.call(stream, fp_cfg, &memory, |client, handles| {
             with_static_sizes(|| {
                 let ws = if has_ws {
-                    Some((handles[2 + ep_count].clone(), handles[3 + ep_count].clone()))
+                    Some((
+                        handles[2 + ep_count].clone(),
+                        (ws_partials_ptr, ws_partials_bytes),
+                        handles[3 + ep_count].clone(),
+                        (ws_arrivals_ptr, ws_arrivals_bytes),
+                    ))
                 } else {
                     None
                 };
@@ -447,42 +466,52 @@ pub unsafe extern "C" fn bridge_launch_prepared_matmul(
         };
 
         let res: Result<(), String> = match entry.as_ref() {
-            PreparedEntry::Matmul(m_entry) => (|| {
-                let needs_ws = m_entry.prepared.requires_workspace();
-                if needs_ws
-                    && (ws_partials_ptr == 0
-                        || ws_partials_bytes == 0
-                        || ws_arrivals_ptr == 0
-                        || ws_arrivals_bytes == 0)
-                {
-                    return Err("prepared split-K matmul requires workspace pointers".into());
-                }
-                let mut memory = vec![
-                    (lhs_ptr, lhs_bytes),
-                    (rhs_ptr, rhs_bytes),
-                    (out_ptr, out_bytes),
-                ];
-                if needs_ws {
-                    memory.push((ws_partials_ptr, ws_partials_bytes));
-                    memory.push((ws_arrivals_ptr, ws_arrivals_bytes));
-                }
-                bridged.call(stream, m_entry.fp, &memory, |client, handles| {
-                    with_static_sizes(|| {
-                        let ws = if needs_ws {
-                            Some((handles[3].clone(), handles[4].clone(), ws_arrivals_bytes))
-                        } else {
-                            None
-                        };
-                        m_entry.prepared.launch(
-                            client,
-                            handles[0].clone(),
-                            handles[1].clone(),
-                            handles[2].clone(),
-                            ws,
-                        )
+            PreparedEntry::Matmul(m_entry) => {
+                (|| {
+                    let needs_ws = m_entry.prepared.requires_workspace();
+                    if (ws_partials_ptr == 0) != (ws_partials_bytes == 0)
+                        || (ws_arrivals_ptr == 0) != (ws_arrivals_bytes == 0)
+                    {
+                        return Err("matmul workspace pointer/bytes pair must both be zero or both non-zero".into());
+                    }
+                    if needs_ws && (ws_partials_ptr == 0 || ws_arrivals_ptr == 0) {
+                        return Err("prepared split-K matmul requires workspace pointers".into());
+                    }
+                    let mut memory = vec![
+                        (lhs_ptr, lhs_bytes),
+                        (rhs_ptr, rhs_bytes),
+                        (out_ptr, out_bytes),
+                    ];
+                    if needs_ws {
+                        memory.push((ws_partials_ptr, ws_partials_bytes));
+                        memory.push((ws_arrivals_ptr, ws_arrivals_bytes));
+                    }
+                    bridged.call(stream, m_entry.fp, &memory, |client, handles| {
+                        with_static_sizes(|| {
+                            let ws = if needs_ws {
+                                Some((
+                                    handles[3].clone(),
+                                    (ws_partials_ptr, ws_partials_bytes),
+                                    handles[4].clone(),
+                                    (ws_arrivals_ptr, ws_arrivals_bytes),
+                                ))
+                            } else {
+                                None
+                            };
+                            m_entry.prepared.launch(
+                                client,
+                                handles[0].clone(),
+                                (lhs_ptr, lhs_bytes),
+                                handles[1].clone(),
+                                (rhs_ptr, rhs_bytes),
+                                handles[2].clone(),
+                                (out_ptr, out_bytes),
+                                ws,
+                            )
+                        })
                     })
-                })
-            })(),
+                })()
+            }
             PreparedEntry::FusedMatmul(fm_entry) => (|| {
                 let ep_count = epilogue_count as usize;
                 if ep_count != fm_entry.prepared.total_epilogue_buffers() {
@@ -498,12 +527,12 @@ pub unsafe extern "C" fn bridge_launch_prepared_matmul(
                     .map(|i| unsafe { (*epilogue_ptrs.add(i), *epilogue_bytes.add(i)) })
                     .collect();
                 let needs_ws = fm_entry.prepared.requires_workspace();
-                if needs_ws
-                    && (ws_partials_ptr == 0
-                        || ws_partials_bytes == 0
-                        || ws_arrivals_ptr == 0
-                        || ws_arrivals_bytes == 0)
+                if (ws_partials_ptr == 0) != (ws_partials_bytes == 0)
+                    || (ws_arrivals_ptr == 0) != (ws_arrivals_bytes == 0)
                 {
+                    return Err("fused matmul workspace pointer/bytes pair must both be zero or both non-zero".into());
+                }
+                if needs_ws && (ws_partials_ptr == 0 || ws_arrivals_ptr == 0) {
                     return Err("prepared split-K fused matmul requires workspace pointers".into());
                 }
                 let mut memory = Vec::with_capacity(2 + ep_count + usize::from(needs_ws) * 2);
@@ -519,8 +548,9 @@ pub unsafe extern "C" fn bridge_launch_prepared_matmul(
                         let ws = if needs_ws {
                             Some((
                                 handles[2 + ep_count].clone(),
+                                (ws_partials_ptr, ws_partials_bytes),
                                 handles[3 + ep_count].clone(),
-                                ws_arrivals_bytes,
+                                (ws_arrivals_ptr, ws_arrivals_bytes),
                             ))
                         } else {
                             None

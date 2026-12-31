@@ -7,6 +7,7 @@ import threading
 
 import torch
 
+from cubecl_torch.runtime import validation as _validation
 from cubecl_torch.runtime.bridge.caches import _BoundedSnapshotCache
 from cubecl_torch.runtime.bridge.candidates import _device_index, _span_bytes
 from cubecl_torch.runtime.bridge.ffi import (
@@ -20,6 +21,12 @@ from cubecl_torch.runtime.bridge.ffi import (
     _stream,
     _u64_array,
     library,
+)
+from cubecl_torch.runtime.bridge.prepared import (
+    get_prepared_contract,
+    pop_prepared_contract,
+    register_prepared_contract,
+    validate_tensor_contract,
 )
 
 # Default analytical shortlist budget locked by Checkpoint 1 qualification
@@ -275,6 +282,36 @@ def matmul_candidates(
     return list(_MATMUL_CANDIDATES_CACHE.get_or_compute(cache_key, _compute))
 
 
+def _validate_workspace_pair(
+    dev: int,
+    ws_p: torch.Tensor | None,
+    ws_a: torch.Tensor | None,
+) -> tuple[int, int, int, int]:
+    """Validate optional split-K ``(partials, arrivals)`` workspace pair for
+    device ownership, contiguity, and 4-byte arrival alignment."""
+    if (ws_p is None) != (ws_a is None):
+        raise BridgeError(
+            "matmul workspace requires both partials and arrivals tensors, or neither"
+        )
+    if ws_p is None or ws_a is None:
+        return 0, 0, 0, 0
+    if not ws_p.is_cuda or ws_p.device.index != dev:
+        raise BridgeError(
+            f"matmul partials workspace on {ws_p.device}, expected cuda:{dev}"
+        )
+    if not ws_p.is_contiguous():
+        raise BridgeError("matmul partials workspace must be contiguous")
+    if not ws_a.is_cuda or ws_a.device.index != dev:
+        raise BridgeError(
+            f"matmul arrivals workspace on {ws_a.device}, expected cuda:{dev}"
+        )
+    if not ws_a.is_contiguous():
+        raise BridgeError("matmul arrivals workspace must be contiguous")
+    if ws_a.data_ptr() % 4 != 0:
+        raise BridgeError("matmul arrivals workspace pointer must be 4-byte aligned")
+    return ws_p.data_ptr(), ws_p.nbytes, ws_a.data_ptr(), ws_a.nbytes
+
+
 def prepare_matmul(
     lhs: torch.Tensor,
     rhs: torch.Tensor,
@@ -300,10 +337,9 @@ def prepare_matmul(
     stream_handle = _stream(dev).cuda_stream
     contraction, precise_div = _numerics_flags(numerics)
     ws_p, ws_a = workspace
-    ws_p_ptr = ws_p.data_ptr() if ws_p is not None else 0
-    ws_p_bytes = ws_p.nbytes if ws_p is not None else 0
-    ws_a_ptr = ws_a.data_ptr() if ws_a is not None else 0
-    ws_a_bytes = ws_a.nbytes if ws_a is not None else 0
+    ws_p_ptr, ws_p_bytes, ws_a_ptr, ws_a_bytes = _validate_workspace_pair(
+        dev, ws_p, ws_a
+    )
 
     handle_out = C.c_uint64(0)
     _check(
@@ -338,7 +374,18 @@ def prepare_matmul(
             C.byref(handle_out),
         ),
     )
-    return int(handle_out.value)
+    hid = int(handle_out.value)
+    register_prepared_contract(
+        dev,
+        hid,
+        (
+            "matmul",
+            (lhs.dtype, tuple(lhs.shape), tuple(lhs.stride())),
+            (rhs.dtype, tuple(rhs.shape), tuple(rhs.stride())),
+            (out.dtype, tuple(out.shape), tuple(out.stride())),
+        ),
+    )
+    return hid
 
 
 def prepare_fused_matmul(
@@ -363,9 +410,19 @@ def prepare_fused_matmul(
     rank = lhs.ndim
     if rank not in (2, 3) or rhs.ndim != rank:
         raise BridgeError("fused matmul lhs and rhs must have matching rank 2 or 3")
-    for i, t in enumerate(epilogue_tensors):
-        if not t.is_cuda or t.device.index != dev:
-            raise BridgeError(f"epilogue tensor {i} must be on cuda:{dev}")
+    batch = (
+        0
+        if (rank == 3 and (lhs.shape[0] == 0 or rhs.shape[0] == 0))
+        else (max(lhs.shape[0], rhs.shape[0]) if rank == 3 else 1)
+    )
+    out_numel = batch * lhs.shape[-2] * rhs.shape[-1]
+    _validation.validate_fused_epilogue_contract(
+        epilogue_descriptor,
+        epilogue_tensors,
+        out_numel,
+        dev,
+        error_cls=BridgeError,
+    )
 
     lib = library()
     _observe(lib, dev)
@@ -375,10 +432,9 @@ def prepare_fused_matmul(
     ep_bytes = [_tensor_span_bytes(t) for t in epilogue_tensors]
     ep_count = len(epilogue_tensors)
     ws_p, ws_a = workspace
-    ws_p_ptr = ws_p.data_ptr() if ws_p is not None else 0
-    ws_p_bytes = ws_p.nbytes if ws_p is not None else 0
-    ws_a_ptr = ws_a.data_ptr() if ws_a is not None else 0
-    ws_a_bytes = ws_a.nbytes if ws_a is not None else 0
+    ws_p_ptr, ws_p_bytes, ws_a_ptr, ws_a_bytes = _validate_workspace_pair(
+        dev, ws_p, ws_a
+    )
 
     handle_out = C.c_uint64(0)
     _check(
@@ -414,10 +470,23 @@ def prepare_fused_matmul(
             C.byref(handle_out),
         ),
     )
-    return int(handle_out.value)
+    hid = int(handle_out.value)
+    register_prepared_contract(
+        dev,
+        hid,
+        (
+            "fused_matmul",
+            (lhs.dtype, tuple(lhs.shape), tuple(lhs.stride())),
+            (rhs.dtype, tuple(rhs.shape), tuple(rhs.stride())),
+            tuple(
+                (t.dtype, tuple(t.shape), tuple(t.stride())) for t in epilogue_tensors
+            ),
+        ),
+    )
+    return hid
 
 
-def launch_prepared_matmul(
+def _launch_prepared_matmul_unchecked(
     handle_id: int,
     lhs: torch.Tensor,
     rhs: torch.Tensor,
@@ -428,10 +497,9 @@ def launch_prepared_matmul(
     workspace: tuple[torch.Tensor | None, torch.Tensor | None] = (None, None),
     record_stream=None,
 ) -> int:
-    """Launch a prepared standalone or fused-epilogue CubeK matmul handle.
-
-    Returns ``0`` on success or ``STALE_HANDLE_ERROR`` (2) if evicted.
-    """
+    """Trusted internal hot-path launcher for Inductor runtimes whose bounded
+    caches already verified exact ``(dev, dtype, shape, stride, align, alias)``
+    compatibility before handle lookup."""
     dev = lhs.device.index
     lib = library()
     _observe(lib, dev)
@@ -471,6 +539,7 @@ def launch_prepared_matmul(
         ws_a_bytes,
     )
     if code == STALE_HANDLE_ERROR:
+        pop_prepared_contract(dev, int(handle_id))
         return STALE_HANDLE_ERROR
     tensors = [lhs, rhs]
     if out is not None:
@@ -482,3 +551,90 @@ def launch_prepared_matmul(
         tensors.append(ws_a)
     _launch(code, lib, stream_obj, tensors, record_stream)
     return 0
+
+
+def launch_prepared_matmul(
+    handle_id: int,
+    lhs: torch.Tensor,
+    rhs: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
+    epilogue_tensors: list[torch.Tensor] | tuple[torch.Tensor, ...] = (),
+    epilogue_ptrs_bytes: tuple[list[int], list[int]] | None = None,
+    workspace: tuple[torch.Tensor | None, torch.Tensor | None] = (None, None),
+    record_stream=None,
+) -> int:
+    """Launch a prepared standalone or fused-epilogue CubeK matmul handle after
+    validating device, dtype, shape, stride, and workspace compatibility.
+
+    Returns ``0`` on success or ``STALE_HANDLE_ERROR`` (2) if evicted.
+    """
+    if not lhs.is_cuda or not rhs.is_cuda:
+        raise BridgeError("matmul inputs must be CUDA tensors")
+    dev = lhs.device.index
+    if rhs.device.index != dev:
+        raise BridgeError(f"matmul rhs on {rhs.device}, expected cuda:{dev}")
+    ws_p, ws_a = workspace
+    _validate_workspace_pair(dev, ws_p, ws_a)
+
+    contract = get_prepared_contract(dev, int(handle_id))
+    if contract is not None:
+        kind = contract[0]
+        if kind == "matmul":
+            _, lhs_spec, rhs_spec, out_spec = contract
+            validate_tensor_contract("lhs", lhs, dev, lhs_spec)
+            validate_tensor_contract("rhs", rhs, dev, rhs_spec)
+            if out is None:
+                raise BridgeError("standalone prepared matmul requires 'out' tensor")
+            if epilogue_tensors:
+                raise BridgeError(
+                    "standalone prepared matmul does not accept epilogue_tensors"
+                )
+            validate_tensor_contract("out", out, dev, out_spec)
+        elif kind == "fused_matmul":
+            _, lhs_spec, rhs_spec, ep_specs = contract
+            validate_tensor_contract("lhs", lhs, dev, lhs_spec)
+            validate_tensor_contract("rhs", rhs, dev, rhs_spec)
+            if out is not None:
+                raise BridgeError("fused prepared matmul does not accept 'out' tensor")
+            if len(epilogue_tensors) != len(ep_specs):
+                raise BridgeError(
+                    f"fused prepared matmul expected {len(ep_specs)} epilogue tensors, "
+                    f"got {len(epilogue_tensors)}"
+                )
+            for idx, (t, spec) in enumerate(
+                zip(epilogue_tensors, ep_specs, strict=True)
+            ):
+                validate_tensor_contract(f"epilogue[{idx}]", t, dev, spec)
+        else:
+            raise BridgeError(
+                f"prepared handle {handle_id} is {kind!r}, not a matmul handle"
+            )
+    else:
+        if out is not None and (not out.is_cuda or out.device.index != dev):
+            raise BridgeError(f"matmul out on {out.device}, expected cuda:{dev}")
+        for idx, t in enumerate(epilogue_tensors):
+            if not t.is_cuda or t.device.index != dev:
+                raise BridgeError(
+                    f"matmul epilogue[{idx}] on {t.device}, expected cuda:{dev}"
+                )
+
+    if epilogue_ptrs_bytes is not None:
+        ep_ptrs, ep_bytes = epilogue_ptrs_bytes
+        exp_ptrs = [t.data_ptr() for t in epilogue_tensors]
+        exp_bytes = [_tensor_span_bytes(t) for t in epilogue_tensors]
+        if list(ep_ptrs) != exp_ptrs or list(ep_bytes) != exp_bytes:
+            raise BridgeError(
+                "epilogue_ptrs_bytes does not match epilogue_tensors pointers/spans"
+            )
+
+    return _launch_prepared_matmul_unchecked(
+        handle_id,
+        lhs,
+        rhs,
+        out=out,
+        epilogue_tensors=epilogue_tensors,
+        epilogue_ptrs_bytes=None,
+        workspace=workspace,
+        record_stream=record_stream,
+    )

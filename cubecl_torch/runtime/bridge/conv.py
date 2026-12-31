@@ -3,9 +3,11 @@
 
 import ctypes as C
 import json
+import math
 
 import torch
 
+from cubecl_torch.runtime import validation as _validation
 from cubecl_torch.runtime.bridge.caches import _BoundedSnapshotCache
 from cubecl_torch.runtime.bridge.candidates import _device_index, _span_bytes
 from cubecl_torch.runtime.bridge.ffi import (
@@ -19,6 +21,12 @@ from cubecl_torch.runtime.bridge.ffi import (
     _stream,
     _u64_array,
     library,
+)
+from cubecl_torch.runtime.bridge.prepared import (
+    get_prepared_contract,
+    pop_prepared_contract,
+    register_prepared_contract,
+    validate_tensor_contract,
 )
 
 DEFAULT_CONV_SHORTLIST_BUDGET = 6
@@ -240,6 +248,14 @@ def prepare_conv(
             raise BridgeError(f"conv bias tensor must be on cuda:{dev}")
         if bias.ndim != 1 or not bias.is_contiguous():
             raise BridgeError("conv bias must be a 1D contiguous tensor")
+        if bias.dtype != out.dtype:
+            raise BridgeError(
+                f"conv bias dtype {bias.dtype} != output dtype {out.dtype}"
+            )
+        if bias.shape[0] != out.shape[3]:
+            raise BridgeError(
+                f"conv bias length {bias.shape[0]} != output channels {out.shape[3]}"
+            )
 
     lib = library()
     _observe(lib, dev)
@@ -285,7 +301,24 @@ def prepare_conv(
             C.byref(handle_out),
         ),
     )
-    return int(handle_out.value)
+    hid = int(handle_out.value)
+    bias_spec = (
+        (bias.dtype, tuple(bias.shape), tuple(bias.stride()))
+        if bias is not None
+        else None
+    )
+    register_prepared_contract(
+        dev,
+        hid,
+        (
+            "conv",
+            (lhs.dtype, tuple(lhs.shape), tuple(lhs.stride())),
+            (rhs.dtype, tuple(rhs.shape), tuple(rhs.stride())),
+            (out.dtype, tuple(out.shape), tuple(out.stride())),
+            bias_spec,
+        ),
+    )
+    return hid
 
 
 def prepare_fused_conv(
@@ -315,9 +348,13 @@ def prepare_fused_conv(
     o_shape = tuple(int(x) for x in out_shape)
     if lhs.ndim != 4 or rhs.ndim != 4 or len(o_shape) != 4:
         raise BridgeError("fused conv operands and out_shape must be 4D NHWC")
-    for i, t in enumerate(epilogue_tensors):
-        if not t.is_cuda or t.device.index != dev:
-            raise BridgeError(f"epilogue tensor {i} must be on cuda:{dev}")
+    _validation.validate_fused_epilogue_contract(
+        epilogue_descriptor,
+        epilogue_tensors,
+        math.prod(o_shape),
+        dev,
+        error_cls=BridgeError,
+    )
 
     lib = library()
     _observe(lib, dev)
@@ -364,10 +401,23 @@ def prepare_fused_conv(
             C.byref(handle_out),
         ),
     )
-    return int(handle_out.value)
+    hid = int(handle_out.value)
+    register_prepared_contract(
+        dev,
+        hid,
+        (
+            "fused_conv",
+            (lhs.dtype, tuple(lhs.shape), tuple(lhs.stride())),
+            (rhs.dtype, tuple(rhs.shape), tuple(rhs.stride())),
+            tuple(
+                (t.dtype, tuple(t.shape), tuple(t.stride())) for t in epilogue_tensors
+            ),
+        ),
+    )
+    return hid
 
 
-def launch_prepared_conv(
+def _launch_prepared_conv_unchecked(
     handle_id: int,
     lhs: torch.Tensor,
     rhs: torch.Tensor,
@@ -378,10 +428,9 @@ def launch_prepared_conv(
     epilogue_ptrs_bytes: tuple[list[int], list[int]] | None = None,
     record_stream=None,
 ) -> int:
-    """Launch a prepared standalone or fused-epilogue CubeK NHWC Conv2d handle.
-
-    Returns ``0`` on success or ``STALE_HANDLE_ERROR`` (2) if evicted.
-    """
+    """Trusted internal hot-path launcher for Inductor runtimes whose bounded
+    caches already verified exact ``(dev, dtype, shape, stride, align, alias)``
+    compatibility before handle lookup."""
     dev = lhs.device.index
     lib = library()
     _observe(lib, dev)
@@ -416,6 +465,7 @@ def launch_prepared_conv(
         ep_count,
     )
     if code == STALE_HANDLE_ERROR:
+        pop_prepared_contract(dev, int(handle_id))
         return STALE_HANDLE_ERROR
     tensors = [lhs, rhs]
     if bias is not None:
@@ -425,3 +475,105 @@ def launch_prepared_conv(
     tensors.extend(epilogue_tensors)
     _launch(code, lib, stream_obj, tensors, record_stream)
     return 0
+
+
+def launch_prepared_conv(
+    handle_id: int,
+    lhs: torch.Tensor,
+    rhs: torch.Tensor,
+    *,
+    bias: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+    epilogue_tensors: list[torch.Tensor] | tuple[torch.Tensor, ...] = (),
+    epilogue_ptrs_bytes: tuple[list[int], list[int]] | None = None,
+    record_stream=None,
+) -> int:
+    """Launch a prepared standalone or fused-epilogue CubeK NHWC Conv2d handle
+    after validating device, dtype, shape, stride, and bias compatibility.
+
+    Returns ``0`` on success or ``STALE_HANDLE_ERROR`` (2) if evicted.
+    """
+    if not lhs.is_cuda or not rhs.is_cuda:
+        raise BridgeError("conv inputs must be CUDA tensors")
+    dev = lhs.device.index
+    if rhs.device.index != dev:
+        raise BridgeError(f"conv rhs on {rhs.device}, expected cuda:{dev}")
+
+    contract = get_prepared_contract(dev, int(handle_id))
+    if contract is not None:
+        kind = contract[0]
+        if kind == "conv":
+            _, lhs_spec, rhs_spec, out_spec, bias_spec = contract
+            validate_tensor_contract("lhs", lhs, dev, lhs_spec)
+            validate_tensor_contract("rhs", rhs, dev, rhs_spec)
+            if out is None:
+                raise BridgeError("standalone prepared conv requires 'out' tensor")
+            if epilogue_tensors:
+                raise BridgeError(
+                    "standalone prepared conv does not accept epilogue_tensors"
+                )
+            validate_tensor_contract("out", out, dev, out_spec)
+            if bias_spec is None:
+                if bias is not None:
+                    raise BridgeError(
+                        "conv handle prepared without bias cannot receive bias at launch"
+                    )
+            else:
+                if bias is None:
+                    raise BridgeError(
+                        "conv handle prepared with bias requires bias tensor at launch"
+                    )
+                if bias.ndim != 1 or not bias.is_contiguous():
+                    raise BridgeError("conv bias must be a 1D contiguous tensor")
+                validate_tensor_contract("bias", bias, dev, bias_spec)
+        elif kind == "fused_conv":
+            _, lhs_spec, rhs_spec, ep_specs = contract
+            validate_tensor_contract("lhs", lhs, dev, lhs_spec)
+            validate_tensor_contract("rhs", rhs, dev, rhs_spec)
+            if out is not None or bias is not None:
+                raise BridgeError(
+                    "fused prepared conv does not accept 'out' or 'bias' tensors"
+                )
+            if len(epilogue_tensors) != len(ep_specs):
+                raise BridgeError(
+                    f"fused prepared conv expected {len(ep_specs)} epilogue tensors, "
+                    f"got {len(epilogue_tensors)}"
+                )
+            for idx, (t, spec) in enumerate(
+                zip(epilogue_tensors, ep_specs, strict=True)
+            ):
+                validate_tensor_contract(f"epilogue[{idx}]", t, dev, spec)
+        else:
+            raise BridgeError(
+                f"prepared handle {handle_id} is {kind!r}, not a conv handle"
+            )
+    else:
+        if out is not None and (not out.is_cuda or out.device.index != dev):
+            raise BridgeError(f"conv out on {out.device}, expected cuda:{dev}")
+        if bias is not None and (not bias.is_cuda or bias.device.index != dev):
+            raise BridgeError(f"conv bias on {bias.device}, expected cuda:{dev}")
+        for idx, t in enumerate(epilogue_tensors):
+            if not t.is_cuda or t.device.index != dev:
+                raise BridgeError(
+                    f"conv epilogue[{idx}] on {t.device}, expected cuda:{dev}"
+                )
+
+    if epilogue_ptrs_bytes is not None:
+        ep_ptrs, ep_bytes = epilogue_ptrs_bytes
+        exp_ptrs = [t.data_ptr() for t in epilogue_tensors]
+        exp_bytes = [_tensor_span_bytes(t) for t in epilogue_tensors]
+        if list(ep_ptrs) != exp_ptrs or list(ep_bytes) != exp_bytes:
+            raise BridgeError(
+                "epilogue_ptrs_bytes does not match epilogue_tensors pointers/spans"
+            )
+
+    return _launch_prepared_conv_unchecked(
+        handle_id,
+        lhs,
+        rhs,
+        bias=bias,
+        out=out,
+        epilogue_tensors=epilogue_tensors,
+        epilogue_ptrs_bytes=None,
+        record_stream=record_stream,
+    )

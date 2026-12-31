@@ -1395,6 +1395,25 @@ def _eval_symbol_hints(symbols: list[Any]) -> tuple[int, ...]:
     return tuple(_int_hint(s, 1) for s in symbols)
 
 
+def _allocate_strided_bench_tensor(
+    shape: tuple[int, ...],
+    strides: tuple[int, ...],
+    dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    """Allocate a synthetic benchmark tensor matching declared ``(shape, strides)``."""
+    if 0 in shape:
+        return torch.empty_strided(shape, strides, dtype=dtype, device=device)
+    max_off = sum((d - 1) * s for d, s in zip(shape, strides, strict=True) if d > 0)
+    if dtype == torch.bool:
+        st = torch.randint(0, 2, (max_off + 1,), dtype=torch.bool, device=device)
+    elif dtype.is_floating_point:
+        st = torch.randn(max_off + 1, dtype=dtype, device=device) * 0.1
+    else:
+        st = torch.zeros(max_off + 1, dtype=dtype, device=device)
+    return torch.as_strided(st, shape, strides)
+
+
 def _make_baseline_matmul_fn(
     caller: CubeCLMatmulTemplateCaller,
     device_index: int,
@@ -1408,10 +1427,11 @@ def _make_baseline_matmul_fn(
     """Build a GPU callable executing cuBLAS (+ compiled CubeCL epilogue if present)."""
     dev = torch.device("cuda", device_index)
     bias_t = None
-    if caller.inp_node is not None and caller.beta != 0.0:
+    if caller.inp_node is not None:
         bias_shape = _shape_hints(caller.inp_node.get_size())
-        bias_t = (
-            torch.randn(bias_shape, dtype=caller.inp_node.get_dtype(), device=dev) * 0.1
+        bias_strides = _stride_hints(caller.inp_node.get_stride())
+        bias_t = _allocate_strided_bench_tensor(
+            bias_shape, bias_strides, caller.inp_node.get_dtype(), dev
         )
 
     ep_kernel = None
@@ -1427,19 +1447,21 @@ def _make_baseline_matmul_fn(
             numerics=numerics or Numerics(),
         )
         ep_scalars = _eval_symbol_hints(epilogue_symbols or [])
+        by_name: dict[str, torch.Tensor] = {}
         for bname in epilogue_buf_names:
             if bname == template_out_name:
                 ep_tensors_template.append((bname, torch.empty(0, device=dev)))
+            elif bname in by_name:
+                ep_tensors_template.append((bname, by_name[bname]))
             else:
                 buf = V.graph.get_buffer(bname)
-                b_shape = _shape_hints(buf.get_size())
-                b_dt = buf.get_dtype()
-                if b_dt == torch.bool:
-                    t = torch.randint(0, 2, b_shape, dtype=torch.bool, device=dev)
-                elif b_dt.is_floating_point:
-                    t = torch.randn(b_shape, dtype=b_dt, device=dev) * 0.1
-                else:
-                    t = torch.zeros(b_shape, dtype=b_dt, device=dev)
+                t = _allocate_strided_bench_tensor(
+                    _shape_hints(buf.get_size()),
+                    _stride_hints(buf.get_stride()),
+                    buf.get_dtype(),
+                    dev,
+                )
+                by_name[bname] = t
                 ep_tensors_template.append((bname, t))
 
     def _run(lhs: torch.Tensor, rhs: torch.Tensor, out: torch.Tensor) -> None:
@@ -1454,34 +1476,25 @@ def _make_baseline_matmul_fn(
             else:
                 torch.ops.aten.bmm.dtype_out(lhs, rhs, out_dtype=out.dtype, out=out)
         elif caller.op_name == "addmm":
-            assert bias_t is not None or caller.beta == 0.0
-            if caller.beta == 0.0:
-                torch.mm(lhs, rhs, out=out)
-                if caller.alpha != 1.0:
-                    out.mul_(caller.alpha)
-            else:
-                torch.addmm(
-                    bias_t,
-                    lhs,
-                    rhs,
-                    beta=caller.beta,
-                    alpha=caller.alpha,
-                    out=out,
-                )
+            assert bias_t is not None
+            torch.addmm(
+                bias_t,
+                lhs,
+                rhs,
+                beta=caller.beta,
+                alpha=caller.alpha,
+                out=out,
+            )
         else:
-            if caller.beta == 0.0:
-                torch.bmm(lhs, rhs, out=out)
-                if caller.alpha != 1.0:
-                    out.mul_(caller.alpha)
-            else:
-                torch.baddbmm(
-                    bias_t,
-                    lhs,
-                    rhs,
-                    beta=caller.beta,
-                    alpha=caller.alpha,
-                    out=out,
-                )
+            assert bias_t is not None
+            torch.baddbmm(
+                bias_t,
+                lhs,
+                rhs,
+                beta=caller.beta,
+                alpha=caller.alpha,
+                out=out,
+            )
         if ep_kernel is not None:
             args = [
                 out if bname == template_out_name else tensor
@@ -1525,23 +1538,12 @@ def _make_baseline_conv_fn(
                 ep_tensors_template.append((bname, by_name[bname]))
             else:
                 buf = V.graph.get_buffer(bname)
-                b_shape = _shape_hints(buf.get_size())
-                b_strides = _stride_hints(buf.get_stride())
-                b_dt = buf.get_dtype()
-                max_off = sum(
-                    (d - 1) * s
-                    for d, s in zip(b_shape, b_strides, strict=True)
-                    if d > 0
+                t = _allocate_strided_bench_tensor(
+                    _shape_hints(buf.get_size()),
+                    _stride_hints(buf.get_stride()),
+                    buf.get_dtype(),
+                    dev,
                 )
-                if b_dt == torch.bool:
-                    st = torch.randint(
-                        0, 2, (max_off + 1,), dtype=torch.bool, device=dev
-                    )
-                elif b_dt.is_floating_point:
-                    st = torch.randn(max_off + 1, dtype=b_dt, device=dev) * 0.1
-                else:
-                    st = torch.zeros(max_off + 1, dtype=b_dt, device=dev)
-                t = torch.as_strided(st, b_shape, b_strides)
                 by_name[bname] = t
                 ep_tensors_template.append((bname, t))
 
@@ -1626,17 +1628,12 @@ def _allocate_epilogue_bench_tensors(
             tensors.append(existing)
             continue
         buf = V.graph.get_buffer(bname)
-        shape = _shape_hints(buf.get_size())
-        strides = _stride_hints(buf.get_stride())
-        dt = buf.get_dtype()
-        max_off = sum((d - 1) * s for d, s in zip(shape, strides, strict=True) if d > 0)
-        if dt == torch.bool:
-            st = torch.randint(0, 2, (max_off + 1,), dtype=torch.bool, device=device)
-        elif dt.is_floating_point:
-            st = torch.randn(max_off + 1, dtype=dt, device=device) * 0.1
-        else:
-            st = torch.zeros(max_off + 1, dtype=dt, device=device)
-        t = torch.as_strided(st, shape, strides)
+        t = _allocate_strided_bench_tensor(
+            _shape_hints(buf.get_size()),
+            _stride_hints(buf.get_stride()),
+            buf.get_dtype(),
+            device,
+        )
         by_name[bname] = t
         tensors.append(t)
     return tensors
@@ -1803,6 +1800,7 @@ def decide_template_fusion(
             allow_tf32=cubecl_caller.allow_tf32,
             numerics=numerics,
             baseline_fn=baseline_fn,
+            out_strides=_stride_hints(cubecl_caller.layout.stride),
             epilogue_descriptor=fused_kernel.descriptor,
             epilogue_input_id="v_acc",
             epilogue_tensors_factory=lambda dev: _allocate_epilogue_bench_tensors(

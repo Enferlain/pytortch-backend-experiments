@@ -24,10 +24,12 @@ from cubecl_torch.runtime.bridge.conv import (
     DEFAULT_CONV_SHORTLIST_BUDGET,
     conv_candidates,
     is_capture_safe_conv_layout,
-    launch_prepared_conv,
     materialize_capture_safe_conv_operand,
     prepare_conv,
     prepare_fused_conv,
+)
+from cubecl_torch.runtime.bridge.conv import (
+    _launch_prepared_conv_unchecked as launch_prepared_conv,
 )
 from cubecl_torch.runtime.bridge.ffi import STALE_HANDLE_ERROR, BridgeError
 
@@ -641,12 +643,16 @@ def autotune_conv_candidates(
         _CONV_AUTOTUNE_BENCH_CACHE.get_or_compute(bench_key, lambda: res)
         return res
 
-    # Warm GPU to P0 boost clocks before interleaved measurement.
+    # Warm GPU across P-state hysteresis (~250 ms) before interleaved measurement.
+    import time as _time
+
     with torch.cuda.device(dev):
-        _w = torch.randn((512, 512), device=dev, dtype=torch.bfloat16)
-        for _ in range(20):
-            _ = _w @ _w
-        torch.cuda.synchronize(dev)
+        _w = torch.ones((2048, 2048), device=dev, dtype=torch.bfloat16) * 0.01
+        _t0 = _time.perf_counter()
+        while (_time.perf_counter() - _t0) < 0.25:
+            for _ in range(8):
+                _ = _w @ _w
+            torch.cuda.synchronize(dev)
 
     base_rounds: list[float] = []
     cand_rounds: dict[str, list[float]] = {

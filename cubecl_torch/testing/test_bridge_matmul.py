@@ -467,3 +467,210 @@ def test_capture_safe_stride0_materialization():
         torch.testing.assert_close(g_out, a_bcast @ w, atol=2e-2, rtol=2e-2)
     finally:
         bridge.release_prepared(dev, handle)
+
+
+def test_public_bridge_validation_and_epilogue_write_safety():
+    """Regression tests for External Review 2/3 F01 & F02:
+    - address confinement, injective writes, and compatible aliased reads in fused epilogues;
+    - public launch_prepared_matmul dtype/shape/stride/device/workspace checks;
+    - standalone output/input non-aliasing and workspace overlap checks.
+    """
+    dev = _device()
+    torch.manual_seed(17)
+    a = torch.randn(64, 64, device=dev, dtype=torch.bfloat16) * 0.1
+    b = torch.randn(64, 64, device=dev, dtype=torch.bfloat16) * 0.1
+    out = torch.empty(64, 64, device=dev, dtype=torch.bfloat16)
+
+    cands = bridge.matmul_candidates(
+        dev,
+        a.shape,
+        a.stride(),
+        b.shape,
+        b.stride(),
+        torch.bfloat16,
+        torch.bfloat16,
+        torch.bfloat16,
+        budget=4,
+    )
+    cand = next(c for c in cands if not c["requires_workspace"])
+
+    # 1. Standalone output aliasing lhs/rhs must be refused at prepare.
+    with pytest.raises(bridge.BridgeError, match="alias"):
+        bridge.prepare_matmul(a, b, a, cand["name"])
+    with pytest.raises(bridge.BridgeError, match="alias"):
+        bridge.prepare_matmul(a, b, b, cand["name"])
+
+    # 2. Half-specified or CPU workspace must be refused.
+    ws_p = torch.empty(4096, dtype=torch.uint8, device=dev)
+    ws_a_cpu = torch.zeros(16, dtype=torch.int32)
+    with pytest.raises(bridge.BridgeError):
+        bridge.prepare_matmul(a, b, out, cand["name"], workspace=(ws_p, None))
+    with pytest.raises(bridge.BridgeError):
+        bridge.prepare_matmul(a, b, out, cand["name"], workspace=(ws_p, ws_a_cpu))
+
+    # 3. Public launch_prepared_matmul must validate dtype, shape, stride, device, and aliasing.
+    hid = bridge.prepare_matmul(a, b, out, cand["name"])
+    try:
+        # Equal-span transposed tensor (stride (1, 64) vs prepared (64, 1))
+        a_t = a.t()
+        assert a_t.shape == a.shape and a_t.nbytes == a.nbytes
+        with pytest.raises(bridge.BridgeError, match="layout"):
+            bridge.launch_prepared_matmul(hid, a_t, b, out=out)
+
+        # Equal-span different dtype (float16 vs bfloat16)
+        a_f16 = a.to(torch.float16)
+        with pytest.raises(bridge.BridgeError, match="dtype"):
+            bridge.launch_prepared_matmul(hid, a_f16, b, out=out)
+
+        # Wrong device (CPU)
+        with pytest.raises(bridge.BridgeError, match="CUDA"):
+            bridge.launch_prepared_matmul(hid, a.cpu(), b, out=out)
+
+        # Runtime output aliasing input
+        with pytest.raises(bridge.BridgeError, match="alias"):
+            bridge.launch_prepared_matmul(hid, a, b, out=a)
+    finally:
+        bridge.release_prepared(dev, hid)
+
+    # 4. Fused epilogue address confinement, injective writes, and aliased read-write races.
+    sink_cands = bridge.matmul_candidates(
+        dev,
+        a.shape,
+        a.stride(),
+        b.shape,
+        b.stride(),
+        torch.bfloat16,
+        torch.bfloat16,
+        torch.bfloat16,
+        has_sink=True,
+        budget=4,
+    )
+    scand = next(c for c in sink_cands if not c["requires_workspace"])
+
+    # 4a. Constant index 0 store (cross-coordinate race) -> refused.
+    const0_desc = {
+        "buffers": [{"dtype": "bfloat16"}],
+        "ops": [
+            {"id": "o", "op": "cast", "dtype": "bfloat16", "args": ["v_acc"]},
+            {
+                "op": "store",
+                "buffer": 0,
+                "dtype": "bfloat16",
+                "index": {"op": "constant", "value": 0},
+                "args": ["o"],
+            },
+        ],
+    }
+    with pytest.raises(bridge.BridgeError, match="injective"):
+        bridge.prepare_fused_matmul(a, b, const0_desc, "v_acc", [out], scand["name"])
+
+    # 4b. Colliding modulo store (`linear % 64` for 4096 elements) -> refused.
+    mod_store_desc = {
+        "buffers": [{"dtype": "bfloat16"}],
+        "ops": [
+            {"id": "o", "op": "cast", "dtype": "bfloat16", "args": ["v_acc"]},
+            {
+                "op": "store",
+                "buffer": 0,
+                "dtype": "bfloat16",
+                "index": {
+                    "op": "mod",
+                    "args": [{"op": "linear"}, {"op": "constant", "value": 64}],
+                },
+                "args": ["o"],
+            },
+        ],
+    }
+    with pytest.raises(bridge.BridgeError, match="injective"):
+        bridge.prepare_fused_matmul(a, b, mod_store_desc, "v_acc", [out], scand["name"])
+
+    # 4c. Non-injective broadcast writable epilogue tensor -> refused.
+    bcast_out = torch.empty(1, 64, device=dev, dtype=torch.bfloat16).expand(64, 64)
+    lin_store_desc = {
+        "buffers": [{"dtype": "bfloat16"}],
+        "ops": [
+            {"id": "o", "op": "cast", "dtype": "bfloat16", "args": ["v_acc"]},
+            {
+                "op": "store",
+                "buffer": 0,
+                "dtype": "bfloat16",
+                "index": {"op": "linear"},
+                "args": ["o"],
+            },
+        ],
+    }
+    with pytest.raises(bridge.BridgeError, match="non-injective"):
+        bridge.prepare_fused_matmul(
+            a, b, lin_store_desc, "v_acc", [bcast_out], scand["name"]
+        )
+
+    # 4d. Undersized load buffer (address confinement) -> refused.
+    small_res = torch.randn(32, device=dev, dtype=torch.bfloat16)
+    lin_rw_desc = {
+        "buffers": [{"dtype": "bfloat16"}, {"dtype": "bfloat16"}],
+        "ops": [
+            {
+                "id": "r",
+                "op": "load",
+                "buffer": 0,
+                "dtype": "bfloat16",
+                "index": {"op": "linear"},
+                "args": [],
+            },
+            {"id": "rf", "op": "cast", "dtype": "float32", "args": ["r"]},
+            {"id": "s", "op": "add", "dtype": "float32", "args": ["v_acc", "rf"]},
+            {"id": "o", "op": "cast", "dtype": "bfloat16", "args": ["s"]},
+            {
+                "op": "store",
+                "buffer": 1,
+                "dtype": "bfloat16",
+                "index": {"op": "linear"},
+                "args": ["o"],
+            },
+        ],
+    }
+    with pytest.raises(bridge.BridgeError, match="out of bounds"):
+        bridge.prepare_fused_matmul(
+            a, b, lin_rw_desc, "v_acc", [small_res, out], scand["name"]
+        )
+
+    # 4e. Aliased read-write with mismatched load/store index -> refused.
+    race_rw_desc = {
+        "buffers": [{"dtype": "bfloat16"}, {"dtype": "bfloat16"}],
+        "ops": [
+            {
+                "id": "r",
+                "op": "load",
+                "buffer": 0,
+                "dtype": "bfloat16",
+                "index": {
+                    "op": "mod",
+                    "args": [
+                        {
+                            "op": "add",
+                            "args": [
+                                {"op": "linear"},
+                                {"op": "constant", "value": 1},
+                            ],
+                        },
+                        {"op": "constant", "value": 4096},
+                    ],
+                },
+                "args": [],
+            },
+            {"id": "rf", "op": "cast", "dtype": "float32", "args": ["r"]},
+            {"id": "s", "op": "add", "dtype": "float32", "args": ["v_acc", "rf"]},
+            {"id": "o", "op": "cast", "dtype": "bfloat16", "args": ["s"]},
+            {
+                "op": "store",
+                "buffer": 1,
+                "dtype": "bfloat16",
+                "index": {"op": "linear"},
+                "args": ["o"],
+            },
+        ],
+    }
+    with pytest.raises(bridge.BridgeError, match="load index does not match store"):
+        bridge.prepare_fused_matmul(
+            a, b, race_rw_desc, "v_acc", [out, out], scand["name"]
+        )

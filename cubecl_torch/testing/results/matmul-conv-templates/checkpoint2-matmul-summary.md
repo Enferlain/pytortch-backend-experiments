@@ -44,3 +44,8 @@ Intrinsic GPU kernel latency (µs, 20-op CUDA Graph replay at locked P0 clocks; 
 
 *(T) = CubeK matmul template selected; (E) = cuBLAS `ExternKernelOut` (`inductor_extern`) selected.*
 
+### Performance Interpretation & Isolated RTX 3090 `sdxl_dx_nt_bf16` Follow-up
+
+- **End-to-end vs. intrinsic GPU latency:** Across default-mode fused workloads (where CubeK templates are selected for fused epilogues), end-to-end Python-call geomean speedups vs. cuBLAS + compiled CubeCL epilogue are **`1.182×` (RTX 3080)** and **`1.189×` (RTX 3090)** because fusing eliminates a full intermediate write/read plus a second host dispatch, even when the fused CubeK kernel's intrinsic CUDA-graph GPU duration is slower than cuBLAS + separate pointwise kernel. Under CUDA graph capture (`mode="reduce-overhead"`), host dispatch is amortized and default mode stays conservative (retaining cuBLAS unless `max_autotune` proves an intrinsic GPU win).
+- **Isolated RTX 3090 `sdxl_dx_nt_bf16` `max-autotune` selection mismatch:** In the captured table above, `sdxl_dx_nt_bf16` selected `(T)` (`49.9 µs`) over `cuBLAS+epi` (`37.5 µs`) on RTX 3090 (and RTX 3080 `cubecl_max_autotune` rounds ramped monotonically `93.1 -> 94.7 -> 74.4 -> 73.7 -> 62.1 µs`). Root cause: `autotune_matmul_candidates` Phase 2 warmed clocks for only `25 ms` on uninitialized `1024×1024` buffers after ~16 s of CPU-bound NVRTC compilation, which was too brief for NVIDIA P-state hysteresis so `baseline_fn` (timed first) ran at lower clocks than the subsequent CubeK candidates. Extending Phase 2 warmup to `250 ms` on initialized `2048×2048` buffers resolved the mismatch on RTX 3090 (`autotune_matmul_candidates` now measures `baseline = 41.2 µs` vs `best_cubecl = 49.8 µs` and cleanly selects `(E)`).
+

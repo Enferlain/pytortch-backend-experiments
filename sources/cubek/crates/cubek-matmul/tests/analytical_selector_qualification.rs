@@ -493,12 +493,20 @@ fn print_summary(label: &str, rows: &[CaseMetrics]) {
 }
 
 #[test]
+#[ignore = "repository-level qualification harness requiring matmul-conv-probe fixtures; run with -- --ignored or set CUBECL_TORCH_PROBE_DIR"]
 fn qualify_analytical_selector_on_59_candidate_and_held_out_datasets() {
-    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../..")
-        .canonicalize()
-        .expect("repo root");
-    let probe_dir = repo_root.join("cubecl_torch/testing/results/research/matmul-conv-probe");
+    let default_repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../..");
+    let probe_dir = if let Some(dir) = std::env::var_os("CUBECL_TORCH_PROBE_DIR") {
+        PathBuf::from(dir)
+    } else {
+        default_repo_root.join("cubecl_torch/testing/results/research/matmul-conv-probe")
+    };
+    assert!(
+        probe_dir.is_dir(),
+        "analytical selector qualification fixtures not found at {}; \
+         set CUBECL_TORCH_PROBE_DIR to the matmul-conv-probe directory",
+        probe_dir.display()
+    );
 
     let hw_3080 = ampere_hardware("NVIDIA GeForce RTX 3080", 68, 5 << 20);
     let hw_3090 = ampere_hardware("NVIDIA GeForce RTX 3090", 82, 6 << 20);
@@ -583,7 +591,11 @@ fn qualify_analytical_selector_on_59_candidate_and_held_out_datasets() {
     );
 
     if std::env::var("CUBECL_WRITE_QUAL_REPORT").ok().as_deref() == Some("1") {
-        let out_dir = repo_root.join("cubecl_torch/testing/results/matmul-conv-templates");
+        let out_dir = if let Some(dir) = std::env::var_os("CUBECL_QUAL_REPORT_OUT") {
+            PathBuf::from(dir)
+        } else {
+            default_repo_root.join("cubecl_torch/testing/results/matmul-conv-templates")
+        };
         std::fs::create_dir_all(&out_dir).expect("create results dir");
         let report = QualificationReport {
             shortlist_budget: 6,

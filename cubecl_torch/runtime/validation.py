@@ -1531,3 +1531,150 @@ def validate_bridged_direct_launch(
         else torch.cuda.current_device()
     )
     return dev_idx, ptrs, avail_bytes, packed
+
+
+def validate_fused_epilogue_contract(
+    descriptor,
+    epilogue_tensors,
+    numel,
+    device_index,
+    *,
+    error_cls=ValueError,
+):
+    """Shared write-safety, address-confinement, and aliased-read validator for
+    fused matmul/convolution epilogue descriptors (reused by both
+    ``prepare_fused_matmul`` and ``prepare_fused_conv``).
+
+    Validates:
+      - descriptor ``buffers``/``ops`` structure and absence of runtime scalars;
+      - every epilogue tensor is CUDA on ``cuda:{device_index}``, matches its
+        declared dtype, has non-negative strides, and fits in its storage;
+      - every ``load`` index AST over ``linear in [0, numel)`` executes without
+        signed ``int64`` overflow and stays inside ``[0, buf_elems)``;
+      - every ``store`` targets an injective tensor layout and passes
+        ``write_indices_injective_and_confined`` over ``linear in [0, numel)``;
+      - every read or store sharing memory with a writable buffer uses the exact
+        same canonical index expression (allowing compatible in-place residuals
+        while rejecting cross-coordinate races).
+    """
+    from cubecl_torch.runtime import dtypes as dtypes_mod
+
+    if isinstance(descriptor, (bytes, bytearray)):
+        descriptor = json.loads(descriptor.decode())
+    elif isinstance(descriptor, str):
+        descriptor = json.loads(descriptor)
+    if not isinstance(descriptor, dict):
+        raise error_cls("fused epilogue descriptor must be a JSON object")
+    if descriptor.get("scalars"):
+        raise error_cls("fused epilogue: runtime scalars are not supported")
+
+    buffers = descriptor.get("buffers")
+    ops = descriptor.get("ops")
+    if not isinstance(buffers, list) or not isinstance(ops, list):
+        raise error_cls("fused epilogue descriptor missing 'buffers' or 'ops'")
+    if len(epilogue_tensors) != len(buffers):
+        raise error_cls(
+            f"fused epilogue received {len(epilogue_tensors)} tensors, "
+            f"descriptor declares {len(buffers)}"
+        )
+    if numel < 0:
+        raise error_cls(f"fused epilogue negative output numel {numel}")
+
+    buf_elems_list = []
+    ptrs = []
+    spans = []
+    for idx, (t, buf) in enumerate(zip(epilogue_tensors, buffers, strict=True)):
+        if not t.is_cuda or t.device.index != device_index:
+            raise error_cls(f"epilogue tensor {idx} must be on cuda:{device_index}")
+        dt_name = buf.get("dtype") if isinstance(buf, dict) else None
+        if dt_name not in dtypes_mod.BY_NAME:
+            raise error_cls(f"epilogue buffer {idx} unknown dtype {dt_name!r}")
+        expected_dt = dtypes_mod.BY_NAME[dt_name].torch_dtype
+        if t.dtype != expected_dt:
+            raise error_cls(
+                f"epilogue tensor {idx} dtype {t.dtype}, expected {expected_dt}"
+            )
+        strides = tuple(int(s) for s in t.stride())
+        shape = tuple(int(d) for d in t.shape)
+        if any(s < 0 for s in strides):
+            raise error_cls(f"epilogue tensor {idx} has negative stride {strides}")
+        elem_size = expected_dt.itemsize
+        req_elems = span_elems(shape, strides, 0)
+        req_bytes = req_elems * elem_size
+        storage = t.untyped_storage()
+        avail = storage.nbytes() - t.storage_offset() * elem_size
+        if req_bytes > avail:
+            raise error_cls(f"epilogue tensor {idx} layout exceeds backing storage")
+        buf_elems_list.append(req_elems)
+        ptrs.append(t.data_ptr())
+        spans.append(req_bytes)
+
+    if numel == 0:
+        return
+
+    write_by_buf = collect_write_indices(ops, default_scope="linear")
+    load_by_buf: dict[int, list[dict]] = {}
+    for op_i, op in enumerate(ops):
+        if not isinstance(op, dict):
+            raise error_cls(f"epilogue op {op_i} must be an object")
+        op_name = op.get("op")
+        if op_name == "load":
+            b = op.get("buffer")
+            if type(b) is not int or not 0 <= b < len(buffers):
+                raise error_cls(f"epilogue load op {op_i} invalid buffer {b!r}")
+            idx_ast = op.get("index")
+            if not isinstance(idx_ast, dict):
+                raise error_cls(f"epilogue load op {op_i} missing index")
+            rng = _index_range(idx_ast, (), numel, None)
+            if rng is None or rng[0] < 0 or rng[1] >= buf_elems_list[b]:
+                raise error_cls(
+                    f"epilogue buffer {b} load index out of bounds [0, {buf_elems_list[b]})"
+                )
+            load_by_buf.setdefault(b, []).append(idx_ast)
+        elif op_name == "store":
+            b = op.get("buffer")
+            if type(b) is not int or not 0 <= b < len(buffers):
+                raise error_cls(f"epilogue store op {op_i} invalid buffer {b!r}")
+            if not isinstance(op.get("index"), dict):
+                raise error_cls(f"epilogue store op {op_i} missing index")
+
+    # Prove every writable buffer has an injective tensor layout and provably
+    # injective & confined store indices over linear in [0, numel).
+    for b, w_list in write_by_buf.items():
+        t = epilogue_tensors[b]
+        shape = tuple(int(d) for d in t.shape)
+        strides = tuple(int(s) for s in t.stride())
+        if not layout_is_injective(shape, strides):
+            raise error_cls(
+                f"epilogue writable tensor {b} layout {shape}/{strides} is non-injective"
+            )
+        if not write_indices_injective_and_confined(
+            w_list, shape, strides, 0, (), numel, None
+        ):
+            raise error_cls(
+                f"epilogue writable buffer {b} store indices are not provably injective and confined"
+            )
+
+    # For every memory region touched by a store, require identical canonical
+    # index expressions across all stores and aliased loads (no cross-coordinate races).
+    group_store_key: dict[tuple[int, int], str] = {}
+    for b, w_list in write_by_buf.items():
+        mem = (ptrs[b], spans[b])
+        for wi in w_list:
+            key = json.dumps(wi["index"], sort_keys=True)
+            prev = group_store_key.get(mem)
+            if prev is None:
+                group_store_key[mem] = key
+            elif prev != key:
+                raise error_cls(
+                    f"epilogue writable buffer {b} has conflicting store index expressions"
+                )
+    for b, l_list in load_by_buf.items():
+        mem = (ptrs[b], spans[b])
+        store_key = group_store_key.get(mem)
+        if store_key is not None:
+            for idx_ast in l_list:
+                if json.dumps(idx_ast, sort_keys=True) != store_key:
+                    raise error_cls(
+                        f"aliased read/write epilogue buffer {b} load index does not match store index"
+                    )

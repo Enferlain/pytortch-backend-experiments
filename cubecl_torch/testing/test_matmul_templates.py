@@ -538,22 +538,35 @@ r = torch.randn(64, 64, device=dev, dtype=torch.bfloat16) * 0.1
 def fn_concurrent(bias, x, y, res):
     return F.silu(torch.addmm(bias, x, y)) + res
 
+captured = []
+def _capture_backend(gm, example_inputs):
+    compiled_graph = compile_backend(gm, example_inputs)
+    captured.append(compiled_graph)
+    return compiled_graph
+
 with force_cubecl_matmul_template(True):
-    compiled = torch.compile(fn_concurrent, backend=compile_backend)
+    compiled = torch.compile(fn_concurrent, backend=_capture_backend)
     expected = compiled(bi, a, b, r).clone()
     torch.cuda.synchronize(dev)
 
+assert len(captured) == 1
+compiled_graph = captured[0]
+
+# Invoke the compiled Inductor graph directly across 4 concurrent free-threaded
+# CUDA streams (bypassing Dynamo's eval_frame wrapper, which can fall back to
+# eager under multi-threaded contention in 3.14t) so every launch exercises our
+# compiled CubeK fused-matmul runtime and handle cache.
 streams = [torch.cuda.Stream(device=dev) for _ in range(4)]
 
 def worker(tid):
     s = streams[tid]
+    outs = []
     with torch.cuda.device(dev), torch.cuda.stream(s):
-        for _ in range(8):
-            out = compiled(bi, a, b, r)
-            if not torch.equal(out, expected):
-                return False
+        for _ in range(16):
+            res = compiled_graph(bi, a, b, r)
+            outs.append(res[0] if isinstance(res, (list, tuple)) else res)
     s.synchronize()
-    return True
+    return all(torch.equal(o, expected) for o in outs)
 
 with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
     results = list(pool.map(worker, range(4)))
@@ -620,6 +633,66 @@ with force_cubecl_matmul_template(True):
     out2 = c_sa(sq1, sq2)
     torch.testing.assert_close(out2, fn_self_alias(sq1, sq2), atol=2e-2, rtol=2e-2)
 
+print(json.dumps({"ok": True}))
+"""
+    assert run_python(code, tmp_path, prelude=_HELPER_PRELUDE) == {"ok": True}
+
+
+def test_beta0_addmm_and_strided_epilogue_max_autotune(tmp_path):
+    """Regression test for External Review 2/3 F03:
+    - competitive max-autotune benchmarks actual vendor `torch.addmm` for
+      `beta=0.0, alpha!=1.0` (instead of `mm` + `mul_`);
+    - synthetic epilogue tensors reproduce declared non-contiguous strides.
+    """
+    code = """
+dev = _device()
+torch._dynamo.reset()
+torch.manual_seed(77)
+
+bias = torch.randn(64, device=dev, dtype=torch.bfloat16) * 0.1
+a = torch.randn(64, 64, device=dev, dtype=torch.bfloat16) * 0.1
+b = torch.randn(64, 64, device=dev, dtype=torch.bfloat16) * 0.1
+# Non-contiguous strided residual (transposed 64x64 view -> strides (1, 64))
+res_base = torch.randn(64, 64, device=dev, dtype=torch.bfloat16) * 0.1
+res_strided = res_base.t()
+assert res_strided.stride() == (1, 64)
+
+def fn_beta0_strided(bi, x, y, r):
+    return F.silu(torch.addmm(bi, x, y, beta=0.0, alpha=2.5)) + r
+
+addmm_calls = []
+orig_addmm = torch.addmm
+def _spy_addmm(*args, **kwargs):
+    addmm_calls.append((kwargs.get("beta"), kwargs.get("alpha")))
+    return orig_addmm(*args, **kwargs)
+
+import cubecl_torch.inductor.templates as _tmpl
+bench_strides = []
+orig_alloc = _tmpl._allocate_strided_bench_tensor
+def _spy_alloc(shape, strides, dtype, device):
+    t = orig_alloc(shape, strides, dtype, device)
+    bench_strides.append((tuple(t.shape), tuple(t.stride())))
+    return t
+
+torch.addmm = _spy_addmm
+_tmpl._allocate_strided_bench_tensor = _spy_alloc
+try:
+    c_at = torch.compile(
+        fn_beta0_strided, backend=compile_backend, mode="max-autotune-no-cudagraphs"
+    )
+    out = c_at(bias, a, b, res_strided)
+finally:
+    torch.addmm = orig_addmm
+    _tmpl._allocate_strided_bench_tensor = orig_alloc
+
+assert any(be == 0.0 and al == 2.5 for be, al in addmm_calls), (
+    f"expected vendor torch.addmm(beta=0.0, alpha=2.5) in competitive baseline, got {addmm_calls}"
+)
+assert ((64, 64), (1, 64)) in bench_strides, (
+    f"expected synthetic epilogue tensor with declared stride (1, 64), got {bench_strides}"
+)
+ref = fn_beta0_strided(bias, a, b, res_strided)
+torch.testing.assert_close(out, ref, atol=3e-2, rtol=3e-2)
 print(json.dumps({"ok": True}))
 """
     assert run_python(code, tmp_path, prelude=_HELPER_PRELUDE) == {"ok": True}

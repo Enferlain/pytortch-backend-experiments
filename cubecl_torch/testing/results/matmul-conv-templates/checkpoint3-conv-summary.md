@@ -48,3 +48,7 @@ Intrinsic GPU kernel latency (µs, 10-op CUDA Graph replay at locked P0 clocks; 
 
 *(T) = CubeK Conv2d template selected; (E) = cuDNN `inductor_extern` selected.*
 
+### Qualification Scope Note
+
+- **Native bridge capability qualification vs. competitive selection:** Native NHWC Conv2d forward (with/without bias and generic `RecordedWriteDestination` epilogues, including grouped `groups > 1`), backward `dX` (stride 1 and stride-2 phased), and backward `dW` (including fused epilogues) are directly qualified on live CUDA in `cubecl_torch/testing/test_bridge_conv.py` and `cubecl_torch/testing/test_conv_templates.py` (with `force_cubecl_conv_template(True)`). The table above reflects **competitive Inductor realization selection**, where default mode and `max-autotune` select `(T)` CubeK Conv2d where it beats cuDNN (`sdxl_stem_c4_bf16`, `2.01×`/`2.01×` default and `2.23×`/`1.74×` max-autotune on RTX 3080/3090) and conservatively preserve `(E)` `inductor_extern` cuDNN + compiled CubeCL epilogue everywhere cuDNN's Winograd/`mma.sync` kernels remain faster.
+

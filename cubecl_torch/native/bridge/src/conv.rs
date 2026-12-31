@@ -290,6 +290,8 @@ pub struct PreparedConv {
     rhs_tmpl: TileTensorTemplate,
     bias_tmpl: Option<TileTensorTemplate>,
     out_tmpl: TileTensorTemplate,
+    min_bias_bytes: u64,
+    out_elem_bytes: u64,
     is_empty: bool,
 }
 
@@ -330,6 +332,19 @@ impl PreparedConv {
                 .is_some_and(|(_, bm)| ranges_overlap(out_mem, *bm))
         {
             return Err("conv output buffer aliases an input/bias buffer".into());
+        }
+
+        let out_elem_bytes = out_elem.size() as u64;
+        let min_bias_bytes = (out_shape[3] as u64)
+            .checked_mul(out_elem_bytes)
+            .ok_or_else(|| "conv bias byte span overflow".to_string())?;
+        if let Some((_, (_, bias_bytes))) = &bias
+            && (*bias_bytes < min_bias_bytes || *bias_bytes % out_elem_bytes != 0)
+        {
+            return Err(format!(
+                "conv bias byte span {bias_bytes} invalid for {} channels of {out_elem_bytes}B",
+                out_shape[3]
+            ));
         }
 
         let window = make_spatial_windows(stride, padding, dilation);
@@ -449,6 +464,8 @@ impl PreparedConv {
             rhs_tmpl,
             bias_tmpl,
             out_tmpl,
+            min_bias_bytes,
+            out_elem_bytes,
             is_empty,
         })
     }
@@ -489,10 +506,18 @@ impl PreparedConv {
             .rebind_handle(rhs_handle)
             .map_err(|e| format!("conv rhs rebind: {e}"))?;
         let bias_launch = match (&self.bias_tmpl, bias) {
-            (Some(tmpl), Some((h, _))) => Some(
-                tmpl.rebind_handle(h)
-                    .map_err(|e| format!("conv bias rebind: {e}"))?,
-            ),
+            (Some(tmpl), Some((h, (_, bias_bytes)))) => {
+                if bias_bytes < self.min_bias_bytes || bias_bytes % self.out_elem_bytes != 0 {
+                    return Err(format!(
+                        "conv bias byte span {bias_bytes} invalid (required >= {} aligned to {}B)",
+                        self.min_bias_bytes, self.out_elem_bytes
+                    ));
+                }
+                Some(
+                    tmpl.rebind_handle(h)
+                        .map_err(|e| format!("conv bias rebind: {e}"))?,
+                )
+            }
             (None, None) => None,
             (Some(_), None) => {
                 return Err("conv prepared with bias requires a bias buffer at launch".into());
@@ -574,9 +599,13 @@ impl PreparedFusedConv {
         if out_shape.len() != 4 {
             return Err(format!("conv out_shape must be 4D, got {out_shape:?}"));
         }
+        let numel = out_shape
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| "fused conv output numel overflow".to_string())?;
 
         let (epilogue_slots, buffer_aligns) =
-            build_epilogue_plan(parsed, lhs_mem, rhs_mem, epilogue_mem)?;
+            build_epilogue_plan(parsed, numel, lhs_mem, rhs_mem, epilogue_mem)?;
         let epilogue_seq = build_epilogue_seq_arg(&epilogue_slots, epilogue_handles, epilogue_mem)?;
 
         let window = make_spatial_windows(stride, padding, dilation);

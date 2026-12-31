@@ -1007,3 +1007,122 @@ def test_fused_conv_grouped_and_backward_weight_epilogues() -> None:
     torch.testing.assert_close(
         out_dw.permute(0, 3, 1, 2), ref_dw_fused, atol=4e-2, rtol=4e-2
     )
+
+
+def test_conv_bias_and_public_relaunch_and_epilogue_safety() -> None:
+    """Regression tests for External Review 3/3 F01 & F02:
+    - prepare_conv & launch_prepared_conv validate bias dtype & channel extent;
+    - launch_prepared_conv validates prepared tensor dtype, shape, stride, device;
+    - prepare_fused_conv inherits shared epilogue write-safety & confinement checks.
+    """
+    dev = _device()
+    torch.manual_seed(101)
+    dt = torch.bfloat16
+    x = torch.randn(1, 16, 16, 32, device=dev, dtype=dt) * 0.1
+    w = torch.randn(64, 3, 3, 32, device=dev, dtype=dt) * 0.1
+    out = torch.empty(1, 16, 16, 64, device=dev, dtype=dt)
+    bias_ok = torch.randn(64, device=dev, dtype=dt) * 0.1
+
+    cands = bridge.conv_candidates(
+        dev,
+        "forward",
+        x.shape,
+        x.stride(),
+        w.shape,
+        w.stride(),
+        out.shape,
+        out.stride(),
+        (1, 1),
+        (1, 1),
+        (1, 1),
+        dt,
+        dt,
+        dt,
+        has_bias=True,
+    )
+    assert cands
+    cname = cands[0]["name"]
+
+    # 1. F02: wrong bias dtype or channel count must be rejected at prepare_conv.
+    bias_wrong_dt = torch.randn(64, device=dev, dtype=torch.float16)
+    bias_wrong_len = torch.randn(32, device=dev, dtype=dt)
+    with pytest.raises(bridge.BridgeError, match="dtype"):
+        bridge.prepare_conv(
+            "forward", x, w, out, (1, 1), (1, 1), (1, 1), cname, bias=bias_wrong_dt
+        )
+    with pytest.raises(bridge.BridgeError, match="channels"):
+        bridge.prepare_conv(
+            "forward", x, w, out, (1, 1), (1, 1), (1, 1), cname, bias=bias_wrong_len
+        )
+
+    # 2. Public launch_prepared_conv validates bias & operand dtype/layout/device.
+    hid = bridge.prepare_conv(
+        "forward", x, w, out, (1, 1), (1, 1), (1, 1), cname, bias=bias_ok
+    )
+    try:
+        with pytest.raises(bridge.BridgeError, match="dtype"):
+            bridge.launch_prepared_conv(hid, x, w, bias=bias_wrong_dt, out=out)
+        with pytest.raises(bridge.BridgeError, match="layout"):
+            bridge.launch_prepared_conv(hid, x, w, bias=bias_wrong_len, out=out)
+        with pytest.raises(bridge.BridgeError, match="requires bias"):
+            bridge.launch_prepared_conv(hid, x, w, bias=None, out=out)
+        # Equal-span transposed spatial view (H/W swapped)
+        x_swapped = x.transpose(1, 2)
+        assert x_swapped.shape == x.shape and x_swapped.nbytes == x.nbytes
+        with pytest.raises(bridge.BridgeError, match="layout"):
+            bridge.launch_prepared_conv(hid, x_swapped, w, bias=bias_ok, out=out)
+        # Equal-span different dtype (float16 vs bfloat16)
+        with pytest.raises(bridge.BridgeError, match="dtype"):
+            bridge.launch_prepared_conv(
+                hid, x.to(torch.float16), w, bias=bias_ok, out=out
+            )
+    finally:
+        bridge.release_prepared(dev, hid)
+
+    # 3. F01 (shared): fused conv inherits injective-write & confinement checks.
+    sink_cands = bridge.conv_candidates(
+        dev,
+        "forward",
+        x.shape,
+        x.stride(),
+        w.shape,
+        w.stride(),
+        out.shape,
+        out.stride(),
+        (1, 1),
+        (1, 1),
+        (1, 1),
+        dt,
+        dt,
+        dt,
+        has_sink=True,
+    )
+    assert sink_cands
+    scname = sink_cands[0]["name"]
+    const0_desc = {
+        "buffers": [{"dtype": "bfloat16"}],
+        "ops": [
+            {"id": "o", "op": "cast", "dtype": "bfloat16", "args": ["v_acc"]},
+            {
+                "op": "store",
+                "buffer": 0,
+                "dtype": "bfloat16",
+                "index": {"op": "constant", "value": 0},
+                "args": ["o"],
+            },
+        ],
+    }
+    with pytest.raises(bridge.BridgeError, match="injective"):
+        bridge.prepare_fused_conv(
+            "forward",
+            x,
+            w,
+            out.shape,
+            (1, 1),
+            (1, 1),
+            (1, 1),
+            const0_desc,
+            "v_acc",
+            [out],
+            scname,
+        )

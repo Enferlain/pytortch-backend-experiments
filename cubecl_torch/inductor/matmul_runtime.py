@@ -16,11 +16,13 @@ from cubecl_torch.runtime.bridge.ffi import STALE_HANDLE_ERROR, BridgeError
 from cubecl_torch.runtime.bridge.matmul import (
     DEFAULT_MATMUL_SHORTLIST_BUDGET,
     get_matmul_workspace,
-    launch_prepared_matmul,
     materialize_capture_safe_matmul_operand,
     matmul_candidates,
     prepare_fused_matmul,
     prepare_matmul,
+)
+from cubecl_torch.runtime.bridge.matmul import (
+    _launch_prepared_matmul_unchecked as launch_prepared_matmul,
 )
 
 # Process-wide prepared handle cache keyed by concrete geometry, dtypes,
@@ -559,17 +561,23 @@ def benchmark_cuda_callable_ms(
         if not torch.cuda.is_current_stream_capturing():
             try:
                 graph_reps = 16
+                cap_stream = torch.cuda.Stream(device=dev)
+                cap_stream.wait_stream(torch.cuda.current_stream(dev))
                 g = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(g):
-                    for _ in range(graph_reps):
+                with torch.cuda.stream(cap_stream):
+                    for _ in range(2):
                         fn()
-                g.replay()
-                torch.cuda.synchronize(dev)
+                    with torch.cuda.graph(g, stream=cap_stream):
+                        for _ in range(graph_reps):
+                            fn()
+                    g.replay()
+                cap_stream.synchronize()
 
-                s0.record()
-                g.replay()
-                e0.record()
-                torch.cuda.synchronize(dev)
+                s0.record(cap_stream)
+                with torch.cuda.stream(cap_stream):
+                    g.replay()
+                e0.record(cap_stream)
+                cap_stream.synchronize()
                 g_ms = max(s0.elapsed_time(e0), 1e-4)
                 inner = max(1, min(64, int(2.0 / g_ms) + 1))
 
@@ -577,11 +585,12 @@ def benchmark_cuda_callable_ms(
                 for _ in range(measure_iters):
                     start = torch.cuda.Event(enable_timing=True)
                     end = torch.cuda.Event(enable_timing=True)
-                    start.record()
-                    for _ in range(inner):
-                        g.replay()
-                    end.record()
-                    torch.cuda.synchronize(dev)
+                    start.record(cap_stream)
+                    with torch.cuda.stream(cap_stream):
+                        for _ in range(inner):
+                            g.replay()
+                    end.record(cap_stream)
+                    cap_stream.synchronize()
                     times.append(start.elapsed_time(end) / (inner * graph_reps))
                 times.sort()
                 return times[len(times) // 2]
@@ -624,6 +633,7 @@ def autotune_matmul_candidates(
     allow_tf32: bool,
     numerics: Numerics,
     baseline_fn,
+    out_strides: tuple[int, ...] | None = None,
     epilogue_descriptor: dict[str, Any] | None = None,
     epilogue_input_id: str = "v_acc",
     epilogue_tensors_factory=None,
@@ -655,6 +665,7 @@ def autotune_matmul_candidates(
         rhs_dtype,
         out_dtype,
         acc_dtype,
+        out_strides,
         bool(allow_tf32),
         bool(numerics.fp_contract),
         bool(numerics.exact_division),
@@ -689,7 +700,10 @@ def autotune_matmul_candidates(
         if len(lhs_shape) == 3
         else (lhs_shape[-2], rhs_shape[-1])
     )
-    out = torch.empty(out_shape, dtype=out_dtype, device=dev)
+    if out_strides is not None and len(out_strides) == len(out_shape):
+        out = _make_strided(out_shape, out_strides, out_dtype)
+    else:
+        out = torch.empty(out_shape, dtype=out_dtype, device=dev)
 
     cands = matmul_candidates(
         device_index,
@@ -739,17 +753,19 @@ def autotune_matmul_candidates(
             continue
     torch.cuda.synchronize(dev)
 
-    # Phase 2: brief P0 boost-clock warm-up (~25 ms) so baseline and every
-    # compiled candidate are timed back-to-back at identical steady P0 clocks.
+    # Phase 2: sustained boost-clock warm-up (~250 ms with initialized tensors)
+    # so NVIDIA P-state hysteresis locks steady P2 clocks before benchmarking
+    # baseline and all compiled candidates back-to-back.
     import time as _time
 
     with torch.cuda.device(dev):
-        wa = torch.empty((1024, 1024), dtype=torch.bfloat16, device=dev)
-        wb = torch.empty((1024, 1024), dtype=torch.bfloat16, device=dev)
+        wa = torch.ones((2048, 2048), dtype=torch.bfloat16, device=dev) * 0.01
+        wb = torch.ones((2048, 2048), dtype=torch.bfloat16, device=dev) * 0.01
         t_warm = _time.perf_counter()
-        while (_time.perf_counter() - t_warm) < 0.025:
-            torch.mm(wa, wb)
-        torch.cuda.synchronize(dev)
+        while (_time.perf_counter() - t_warm) < 0.25:
+            for _ in range(8):
+                torch.mm(wa, wb)
+            torch.cuda.synchronize(dev)
 
     # Phase 3: interleaved multi-round timing of baseline and all compiled
     # candidates so display-GPU boost-clock fluctuations affect all contenders
