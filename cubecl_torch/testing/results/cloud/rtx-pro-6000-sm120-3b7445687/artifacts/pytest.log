@@ -1,0 +1,512 @@
+============================= test session starts ==============================
+platform linux -- Python 3.14.5, pytest-9.1.1, pluggy-1.7.0 -- /workspace/.venv/bin/python
+rootdir: /workspace
+configfile: pyproject.toml
+plugins: xdist-3.8.0
+created: 4/4 workers
+4 workers [165 items]
+
+scheduling tests via LoadScheduling
+[per-test-timeout] START cubecl_torch/testing/test_runtime_trace_gil.py::test_tracing_off_by_default (limit=180s)
+[per-test-timeout] START cubecl_torch/testing/test_bridge.py::test_freed_while_queued[bridge] (limit=180s)
+[per-test-timeout] START cubecl_torch/testing/test_bridge.py::test_observed_source_is_what_nvrtc_compiled (limit=180s)
+[per-test-timeout] START cubecl_torch/testing/test_bridge.py::test_workspace_cuda_graph_repeated_replay (limit=180s)
+
+cubecl_torch/testing/test_runtime_trace_gil.py::test_tracing_off_by_default 
+cubecl_torch/testing/test_bridge.py::test_freed_while_queued[bridge] 
+cubecl_torch/testing/test_bridge.py::test_observed_source_is_what_nvrtc_compiled 
+cubecl_torch/testing/test_bridge.py::test_workspace_cuda_graph_repeated_replay 
+[gw0] [  0%] PASSED cubecl_torch/testing/test_runtime_trace_gil.py::test_tracing_off_by_default [per-test-timeout] START cubecl_torch/testing/test_runtime_trace_gil.py::test_tracing_records_when_enabled (limit=180s)
+[per-test-timeout] START cubecl_torch/testing/test_runtime_trace_gil.py::test_trace_is_bounded (limit=180s)
+
+cubecl_torch/testing/test_runtime_trace_gil.py::test_tracing_records_when_enabled 
+[gw0] [  1%] PASSED cubecl_torch/testing/test_runtime_trace_gil.py::test_tracing_records_when_enabled 
+cubecl_torch/testing/test_runtime_trace_gil.py::test_trace_is_bounded 
+[gw0] [  1%] PASSED cubecl_torch/testing/test_runtime_trace_gil.py::test_trace_is_bounded [per-test-timeout] START cubecl_torch/testing/test_runtime_trace_gil.py::test_free_threaded_launch_without_triton (limit=180s)
+
+cubecl_torch/testing/test_runtime_trace_gil.py::test_free_threaded_launch_without_triton 
+[gw3] [  2%] PASSED cubecl_torch/testing/test_bridge.py::test_observed_source_is_what_nvrtc_compiled [per-test-timeout] START cubecl_torch/testing/test_bridge.py::test_observed_text_ignores_compilation_logging (limit=180s)
+
+cubecl_torch/testing/test_bridge.py::test_observed_text_ignores_compilation_logging 
+[gw1] [  3%] PASSED cubecl_torch/testing/test_bridge.py::test_freed_while_queued[bridge] [per-test-timeout] START cubecl_torch/testing/test_bridge.py::test_freed_while_queued[caller] (limit=180s)
+
+cubecl_torch/testing/test_bridge.py::test_freed_while_queued[caller] 
+[gw1] [  3%] PASSED cubecl_torch/testing/test_bridge.py::test_freed_while_queued[caller] [per-test-timeout] START cubecl_torch/testing/test_bridge.py::test_record_stream_default_from_environment (limit=180s)
+
+cubecl_torch/testing/test_bridge.py::test_record_stream_default_from_environment 
+[gw2] [  4%] PASSED cubecl_torch/testing/test_bridge.py::test_workspace_cuda_graph_repeated_replay [per-test-timeout] START cubecl_torch/testing/test_bridge.py::test_workspace_validation_refuses_invalid_tensors (limit=180s)
+
+cubecl_torch/testing/test_bridge.py::test_workspace_validation_refuses_invalid_tensors 
+[gw2] [  4%] PASSED cubecl_torch/testing/test_bridge.py::test_workspace_validation_refuses_invalid_tensors [per-test-timeout] START cubecl_torch/testing/test_bridge.py::test_sum_rows_refuses_misaligned_tensors (limit=180s)
+
+cubecl_torch/testing/test_bridge.py::test_sum_rows_refuses_misaligned_tensors 
+[gw2] [  5%] PASSED cubecl_torch/testing/test_bridge.py::test_sum_rows_refuses_misaligned_tensors [per-test-timeout] START cubecl_torch/testing/test_bridge.py::test_bridge_allocations_are_pytorchs (limit=180s)
+
+cubecl_torch/testing/test_bridge.py::test_bridge_allocations_are_pytorchs [per-test-timeout] START cubecl_torch/testing/test_bridge.py::test_capture_and_replay[first_in_capture] (limit=180s)
+
+[gw2] [  6%] PASSED cubecl_torch/testing/test_bridge.py::test_bridge_allocations_are_pytorchs 
+cubecl_torch/testing/test_bridge.py::test_capture_and_replay[first_in_capture] [per-test-timeout] START cubecl_torch/testing/test_bridge.py::test_capture_and_replay[eager_first] (limit=180s)
+[per-test-timeout] START cubecl_torch/testing/test_bridge.py::test_each_device (limit=180s)
+[per-test-timeout] START cubecl_torch/testing/test_bridge.py::test_bridge_is_built_from_the_current_sources (limit=180s)
+[per-test-timeout] START cubecl_torch/testing/test_bridge.py::test_concurrent_threads (limit=180s)
+
+[gw2] [  6%] PASSED cubecl_torch/testing/test_bridge.py::test_capture_and_replay[first_in_capture] 
+cubecl_torch/testing/test_bridge.py::test_capture_and_replay[eager_first] 
+[gw2] [  7%] PASSED cubecl_torch/testing/test_bridge.py::test_capture_and_replay[eager_first] 
+cubecl_torch/testing/test_bridge.py::test_each_device 
+[gw2] [  7%] SKIPPED cubecl_torch/testing/test_bridge.py::test_each_device 
+cubecl_torch/testing/test_bridge.py::test_bridge_is_built_from_the_current_sources 
+[gw2] [  8%] PASSED cubecl_torch/testing/test_bridge.py::test_bridge_is_built_from_the_current_sources 
+cubecl_torch/testing/test_bridge.py::test_concurrent_threads 
+[gw2] [  9%] PASSED cubecl_torch/testing/test_bridge.py::test_concurrent_threads [per-test-timeout] START cubecl_torch/testing/test_bridge.py::test_launch_host_cost_against_triton (limit=180s)
+
+cubecl_torch/testing/test_bridge.py::test_launch_host_cost_against_triton 
+[gw2] [  9%] SKIPPED cubecl_torch/testing/test_bridge.py::test_launch_host_cost_against_triton [per-test-timeout] START cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[float16-float16-2048x8192] (limit=180s)
+
+cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[float16-float16-2048x8192] 
+[gw0] [ 10%] PASSED cubecl_torch/testing/test_runtime_trace_gil.py::test_free_threaded_launch_without_triton [per-test-timeout] START cubecl_torch/testing/test_bridge.py::test_load_creates_no_context (limit=180s)
+
+cubecl_torch/testing/test_bridge.py::test_load_creates_no_context 
+[gw0] [ 10%] PASSED cubecl_torch/testing/test_bridge.py::test_load_creates_no_context [per-test-timeout] START cubecl_torch/testing/test_bridge.py::test_one_nvrtc_and_pytorchs (limit=180s)
+
+cubecl_torch/testing/test_bridge.py::test_one_nvrtc_and_pytorchs 
+[gw2] [ 11%] PASSED cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[float16-float16-2048x8192] [per-test-timeout] START cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[float16-float16-300x4096] (limit=180s)
+
+cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[float16-float16-300x4096] 
+[gw2] [ 12%] PASSED cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[float16-float16-300x4096] [per-test-timeout] START cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[float16-float16-7x2049] (limit=180s)
+
+cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[float16-float16-7x2049] 
+[gw0] [ 12%] PASSED cubecl_torch/testing/test_bridge.py::test_one_nvrtc_and_pytorchs [per-test-timeout] START cubecl_torch/testing/test_bridge.py::test_external_stream_refused (limit=180s)
+
+cubecl_torch/testing/test_bridge.py::test_external_stream_refused 
+[gw0] [ 13%] PASSED cubecl_torch/testing/test_bridge.py::test_external_stream_refused [per-test-timeout] START cubecl_torch/testing/test_bridge.py::test_same_stream_producer_and_consumer[default] (limit=180s)
+
+cubecl_torch/testing/test_bridge.py::test_same_stream_producer_and_consumer[default] 
+[gw0] [ 13%] PASSED cubecl_torch/testing/test_bridge.py::test_same_stream_producer_and_consumer[default] [per-test-timeout] START cubecl_torch/testing/test_bridge.py::test_same_stream_producer_and_consumer[side] (limit=180s)
+
+cubecl_torch/testing/test_bridge.py::test_same_stream_producer_and_consumer[side] 
+[gw0] [ 14%] PASSED cubecl_torch/testing/test_bridge.py::test_same_stream_producer_and_consumer[side] [per-test-timeout] START cubecl_torch/testing/test_bridge.py::test_cross_stream_use (limit=180s)
+
+cubecl_torch/testing/test_bridge.py::test_cross_stream_use 
+[gw0] [ 15%] PASSED cubecl_torch/testing/test_bridge.py::test_cross_stream_use [per-test-timeout] START cubecl_torch/testing/test_cubek_bridged.py::test_cubek_refusal_excludes_the_candidate (limit=180s)
+
+cubecl_torch/testing/test_cubek_bridged.py::test_cubek_refusal_excludes_the_candidate 
+[gw2] [ 15%] PASSED cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[float16-float16-7x2049] [per-test-timeout] START cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[float16-float16-64x31] (limit=180s)
+
+cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[float16-float16-64x31] 
+[gw1] [ 16%] PASSED cubecl_torch/testing/test_bridge.py::test_record_stream_default_from_environment [per-test-timeout] START cubecl_torch/testing/test_bridge.py::test_reduce_candidates_lists_generic_families (limit=180s)
+
+cubecl_torch/testing/test_bridge.py::test_reduce_candidates_lists_generic_families 
+[gw1] [ 16%] PASSED cubecl_torch/testing/test_bridge.py::test_reduce_candidates_lists_generic_families [per-test-timeout] START cubecl_torch/testing/test_bridge.py::test_sum_rows_all_non_atomic_candidates (limit=180s)
+
+cubecl_torch/testing/test_bridge.py::test_sum_rows_all_non_atomic_candidates 
+[gw2] [ 17%] PASSED cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[float16-float16-64x31] [per-test-timeout] START cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[bfloat16-float32-2048x8192] (limit=180s)
+
+cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[bfloat16-float32-2048x8192] 
+[gw3] [ 18%] PASSED cubecl_torch/testing/test_bridge.py::test_observed_text_ignores_compilation_logging [per-test-timeout] START cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[float32-float32-2048x8192] (limit=180s)
+
+cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[float32-float32-2048x8192] 
+[gw2] [ 18%] PASSED cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[bfloat16-float32-2048x8192] [per-test-timeout] START cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[bfloat16-float32-300x4096] (limit=180s)
+
+cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[bfloat16-float32-300x4096] 
+[gw3] [ 19%] PASSED cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[float32-float32-2048x8192] [per-test-timeout] START cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[float32-float32-300x4096] (limit=180s)
+
+cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[float32-float32-300x4096] 
+[gw1] [ 20%] PASSED cubecl_torch/testing/test_bridge.py::test_sum_rows_all_non_atomic_candidates [per-test-timeout] START cubecl_torch/testing/test_bridge.py::test_reduce_launch_strided_column (limit=180s)
+
+cubecl_torch/testing/test_bridge.py::test_reduce_launch_strided_column 
+[gw3] [ 20%] PASSED cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[float32-float32-300x4096] [per-test-timeout] START cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[float32-float32-7x2049] (limit=180s)
+
+cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[float32-float32-7x2049] 
+[gw2] [ 21%] PASSED cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[bfloat16-float32-300x4096] [per-test-timeout] START cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[bfloat16-float32-7x2049] (limit=180s)
+
+cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[bfloat16-float32-7x2049] 
+[gw1] [ 21%] PASSED cubecl_torch/testing/test_bridge.py::test_reduce_launch_strided_column [per-test-timeout] START cubecl_torch/testing/test_bridge.py::test_workspace_arrivals_self_reset (limit=180s)
+
+cubecl_torch/testing/test_bridge.py::test_workspace_arrivals_self_reset 
+[gw1] [ 22%] PASSED cubecl_torch/testing/test_bridge.py::test_workspace_arrivals_self_reset [per-test-timeout] START cubecl_torch/testing/test_bridge.py::test_workspace_async_back_to_back (limit=180s)
+
+cubecl_torch/testing/test_bridge.py::test_workspace_async_back_to_back 
+[gw1] [ 23%] PASSED cubecl_torch/testing/test_bridge.py::test_workspace_async_back_to_back [per-test-timeout] START cubecl_torch/testing/test_bridge.py::test_workspace_concurrent_streams (limit=180s)
+
+cubecl_torch/testing/test_bridge.py::test_workspace_concurrent_streams 
+[gw1] [ 23%] PASSED cubecl_torch/testing/test_bridge.py::test_workspace_concurrent_streams [per-test-timeout] START cubecl_torch/testing/test_bridge.py::test_workspace_allocator_accounting (limit=180s)
+
+cubecl_torch/testing/test_bridge.py::test_workspace_allocator_accounting 
+[gw1] [ 24%] PASSED cubecl_torch/testing/test_bridge.py::test_workspace_allocator_accounting [per-test-timeout] START cubecl_torch/testing/test_composed_reduce_bridge.py::test_inductor_dynamic_composed_reduction_transitions_held_to_streaming (limit=180s)
+
+cubecl_torch/testing/test_composed_reduce_bridge.py::test_inductor_dynamic_composed_reduction_transitions_held_to_streaming 
+[gw3] [ 24%] PASSED cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[float32-float32-7x2049] [per-test-timeout] START cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[float32-float32-64x31] (limit=180s)
+
+cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[float32-float32-64x31] 
+[gw2] [ 25%] PASSED cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[bfloat16-float32-7x2049] [per-test-timeout] START cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[bfloat16-float32-64x31] (limit=180s)
+
+cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[bfloat16-float32-64x31] 
+[gw3] [ 26%] PASSED cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[float32-float32-64x31] [per-test-timeout] START cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[bfloat16-bfloat16-2048x8192] (limit=180s)
+
+cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[bfloat16-bfloat16-2048x8192] 
+[gw2] [ 26%] PASSED cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[bfloat16-float32-64x31] [per-test-timeout] START cubecl_torch/testing/test_cubek_bridged.py::test_launch_contract_is_the_frozen_plans (limit=180s)
+
+cubecl_torch/testing/test_cubek_bridged.py::test_launch_contract_is_the_frozen_plans 
+[gw2] [ 27%] PASSED cubecl_torch/testing/test_cubek_bridged.py::test_launch_contract_is_the_frozen_plans [per-test-timeout] START cubecl_torch/testing/test_cubek_bridged.py::test_benchmarker_times_bridged_kernels (limit=180s)
+
+cubecl_torch/testing/test_cubek_bridged.py::test_benchmarker_times_bridged_kernels 
+[gw3] [ 27%] PASSED cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[bfloat16-bfloat16-2048x8192] [per-test-timeout] START cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[bfloat16-bfloat16-300x4096] (limit=180s)
+
+cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[bfloat16-bfloat16-300x4096] 
+[gw2] [ 28%] PASSED cubecl_torch/testing/test_cubek_bridged.py::test_benchmarker_times_bridged_kernels [per-test-timeout] START cubecl_torch/testing/test_cubek_bridged.py::test_direct_calls_check_the_runtime_facts (limit=180s)
+
+cubecl_torch/testing/test_cubek_bridged.py::test_direct_calls_check_the_runtime_facts 
+[gw2] [ 29%] PASSED cubecl_torch/testing/test_cubek_bridged.py::test_direct_calls_check_the_runtime_facts [per-test-timeout] START cubecl_torch/testing/test_welford_compose.py::test_welford_reduce_constant_rows_singleton_nan_and_inf[787] (limit=180s)
+
+cubecl_torch/testing/test_welford_compose.py::test_welford_reduce_constant_rows_singleton_nan_and_inf[787] 
+[gw0] [ 29%] PASSED cubecl_torch/testing/test_cubek_bridged.py::test_cubek_refusal_excludes_the_candidate [per-test-timeout] START cubecl_torch/testing/test_cubek_bridged.py::test_dynamic_shape_cubek_rule_resolves_per_shape_without_cache_aliasing (limit=180s)
+
+cubecl_torch/testing/test_cubek_bridged.py::test_dynamic_shape_cubek_rule_resolves_per_shape_without_cache_aliasing 
+[gw2] [ 30%] PASSED cubecl_torch/testing/test_welford_compose.py::test_welford_reduce_constant_rows_singleton_nan_and_inf[787] [per-test-timeout] START cubecl_torch/testing/test_welford_compose.py::test_welford_reduce_constant_rows_singleton_nan_and_inf[1280] (limit=180s)
+
+cubecl_torch/testing/test_welford_compose.py::test_welford_reduce_constant_rows_singleton_nan_and_inf[1280] 
+[gw3] [ 30%] PASSED cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[bfloat16-bfloat16-300x4096] [per-test-timeout] START cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[bfloat16-bfloat16-7x2049] (limit=180s)
+
+cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[bfloat16-bfloat16-7x2049] 
+[gw2] [ 31%] PASSED cubecl_torch/testing/test_welford_compose.py::test_welford_reduce_constant_rows_singleton_nan_and_inf[1280] [per-test-timeout] START cubecl_torch/testing/test_welford_compose.py::test_welford_combine_exact_2_to_24_and_zero_weight_both_positions (limit=180s)
+
+cubecl_torch/testing/test_welford_compose.py::test_welford_combine_exact_2_to_24_and_zero_weight_both_positions 
+[gw3] [ 32%] PASSED cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[bfloat16-bfloat16-7x2049] [per-test-timeout] START cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[bfloat16-bfloat16-64x31] (limit=180s)
+
+cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[bfloat16-bfloat16-64x31] 
+[gw2] [ 32%] PASSED cubecl_torch/testing/test_welford_compose.py::test_welford_combine_exact_2_to_24_and_zero_weight_both_positions [per-test-timeout] START cubecl_torch/testing/test_welford_compose.py::test_fused_layernorm_broadcast_consistency_and_guard_canaries[layernorm_fwd_welford_train_f32-dtype0] (limit=180s)
+
+cubecl_torch/testing/test_welford_compose.py::test_fused_layernorm_broadcast_consistency_and_guard_canaries[layernorm_fwd_welford_train_f32-dtype0] 
+[gw3] [ 33%] PASSED cubecl_torch/testing/test_cubek_bridged.py::test_bridged_plans_compute_row_sums[bfloat16-bfloat16-64x31] [per-test-timeout] START cubecl_torch/testing/test_welford_compose.py::test_m2b_cuda_graph_capture_and_replay[layernorm_fwd_welford_train_f32] (limit=180s)
+
+cubecl_torch/testing/test_welford_compose.py::test_m2b_cuda_graph_capture_and_replay[layernorm_fwd_welford_train_f32] 
+[gw3] [ 33%] PASSED cubecl_torch/testing/test_welford_compose.py::test_m2b_cuda_graph_capture_and_replay[layernorm_fwd_welford_train_f32] [per-test-timeout] START cubecl_torch/testing/test_welford_compose.py::test_m2b_cuda_graph_capture_and_replay[var_mean_stage1] (limit=180s)
+
+cubecl_torch/testing/test_welford_compose.py::test_m2b_cuda_graph_capture_and_replay[var_mean_stage1] 
+[gw2] [ 34%] PASSED cubecl_torch/testing/test_welford_compose.py::test_fused_layernorm_broadcast_consistency_and_guard_canaries[layernorm_fwd_welford_train_f32-dtype0] [per-test-timeout] START cubecl_torch/testing/test_welford_compose.py::test_fused_layernorm_broadcast_consistency_and_guard_canaries[layernorm_fwd_welford_train_bf16-dtype1] (limit=180s)
+
+cubecl_torch/testing/test_welford_compose.py::test_fused_layernorm_broadcast_consistency_and_guard_canaries[layernorm_fwd_welford_train_bf16-dtype1] 
+[gw3] [ 35%] PASSED cubecl_torch/testing/test_welford_compose.py::test_m2b_cuda_graph_capture_and_replay[var_mean_stage1] [per-test-timeout] START cubecl_torch/testing/test_welford_compose.py::test_m2b_free_threaded_concurrent_multi_stream_launches (limit=180s)
+
+cubecl_torch/testing/test_welford_compose.py::test_m2b_free_threaded_concurrent_multi_stream_launches 
+[gw2] [ 35%] PASSED cubecl_torch/testing/test_welford_compose.py::test_fused_layernorm_broadcast_consistency_and_guard_canaries[layernorm_fwd_welford_train_bf16-dtype1] [per-test-timeout] START cubecl_torch/testing/test_welford_compose.py::test_mixed_welford_plus_sum_and_unmasked_split_group_norm (limit=180s)
+
+cubecl_torch/testing/test_welford_compose.py::test_mixed_welford_plus_sum_and_unmasked_split_group_norm 
+[gw3] [ 36%] PASSED cubecl_torch/testing/test_welford_compose.py::test_m2b_free_threaded_concurrent_multi_stream_launches [per-test-timeout] START cubecl_torch/testing/test_online_softmax.py::test_overlay_prepare_softmax_online_toggle (limit=180s)
+
+cubecl_torch/testing/test_online_softmax.py::test_overlay_prepare_softmax_online_toggle 
+[gw2] [ 36%] PASSED cubecl_torch/testing/test_welford_compose.py::test_mixed_welford_plus_sum_and_unmasked_split_group_norm [per-test-timeout] START cubecl_torch/testing/test_welford_compose.py::test_inductor_m2b_split_mixed_and_dynamic_transitions[default_admitted_layernorm_welford] (limit=180s)
+
+cubecl_torch/testing/test_welford_compose.py::test_inductor_m2b_split_mixed_and_dynamic_transitions[default_admitted_layernorm_welford] 
+[gw0] [ 37%] PASSED cubecl_torch/testing/test_cubek_bridged.py::test_dynamic_shape_cubek_rule_resolves_per_shape_without_cache_aliasing [per-test-timeout] START cubecl_torch/testing/test_composed_reduce_bridge.py::test_inductor_captured_composed_reductions_exact_and_guarded[rmsnorm_fwd_bf16_uneven] (limit=180s)
+
+cubecl_torch/testing/test_composed_reduce_bridge.py::test_inductor_captured_composed_reductions_exact_and_guarded[rmsnorm_fwd_bf16_uneven] 
+[gw2] [ 38%] PASSED cubecl_torch/testing/test_welford_compose.py::test_inductor_m2b_split_mixed_and_dynamic_transitions[default_admitted_layernorm_welford] [per-test-timeout] START cubecl_torch/testing/test_welford_compose.py::test_inductor_m2b_split_mixed_and_dynamic_transitions[mixed_masked_producer_and_ecosystem_combine] (limit=180s)
+
+cubecl_torch/testing/test_welford_compose.py::test_inductor_m2b_split_mixed_and_dynamic_transitions[mixed_masked_producer_and_ecosystem_combine] 
+[gw1] [ 38%] PASSED cubecl_torch/testing/test_composed_reduce_bridge.py::test_inductor_dynamic_composed_reduction_transitions_held_to_streaming [per-test-timeout] START cubecl_torch/testing/test_composed_reduce_bridge.py::test_runtime_validation_contracts_refuse_invalid_calls (limit=180s)
+
+cubecl_torch/testing/test_composed_reduce_bridge.py::test_runtime_validation_contracts_refuse_invalid_calls 
+[gw1] [ 39%] PASSED cubecl_torch/testing/test_composed_reduce_bridge.py::test_runtime_validation_contracts_refuse_invalid_calls [per-test-timeout] START cubecl_torch/testing/test_composed_reduce_bridge.py::test_cuda_graph_capture_and_replay (limit=180s)
+
+cubecl_torch/testing/test_composed_reduce_bridge.py::test_cuda_graph_capture_and_replay 
+[gw1] [ 40%] PASSED cubecl_torch/testing/test_composed_reduce_bridge.py::test_cuda_graph_capture_and_replay [per-test-timeout] START cubecl_torch/testing/test_composed_reduce_bridge.py::test_free_threaded_concurrent_multi_stream_launches (limit=180s)
+
+cubecl_torch/testing/test_composed_reduce_bridge.py::test_free_threaded_concurrent_multi_stream_launches 
+[gw1] [ 40%] PASSED cubecl_torch/testing/test_composed_reduce_bridge.py::test_free_threaded_concurrent_multi_stream_launches [per-test-timeout] START cubecl_torch/testing/test_composed_reduce_bridge.py::test_column_sliced_padded_strided_storage_and_extent_one_direct (limit=180s)
+
+cubecl_torch/testing/test_composed_reduce_bridge.py::test_column_sliced_padded_strided_storage_and_extent_one_direct 
+[gw1] [ 41%] PASSED cubecl_torch/testing/test_composed_reduce_bridge.py::test_column_sliced_padded_strided_storage_and_extent_one_direct [per-test-timeout] START cubecl_torch/testing/test_welford_compose.py::test_welford_reduce_constant_rows_singleton_nan_and_inf[1] (limit=180s)
+
+cubecl_torch/testing/test_welford_compose.py::test_welford_reduce_constant_rows_singleton_nan_and_inf[1] 
+[gw1] [ 41%] PASSED cubecl_torch/testing/test_welford_compose.py::test_welford_reduce_constant_rows_singleton_nan_and_inf[1] [per-test-timeout] START cubecl_torch/testing/test_welford_compose.py::test_welford_reduce_constant_rows_singleton_nan_and_inf[5] (limit=180s)
+
+cubecl_torch/testing/test_welford_compose.py::test_welford_reduce_constant_rows_singleton_nan_and_inf[5] 
+[gw1] [ 42%] PASSED cubecl_torch/testing/test_welford_compose.py::test_welford_reduce_constant_rows_singleton_nan_and_inf[5] [per-test-timeout] START cubecl_torch/testing/test_welford_compose.py::test_welford_reduce_constant_rows_singleton_nan_and_inf[31] (limit=180s)
+
+cubecl_torch/testing/test_welford_compose.py::test_welford_reduce_constant_rows_singleton_nan_and_inf[31] 
+[gw1] [ 43%] PASSED cubecl_torch/testing/test_welford_compose.py::test_welford_reduce_constant_rows_singleton_nan_and_inf[31] [per-test-timeout] START cubecl_torch/testing/test_welford_compose.py::test_welford_reduce_constant_rows_singleton_nan_and_inf[33] (limit=180s)
+
+cubecl_torch/testing/test_welford_compose.py::test_welford_reduce_constant_rows_singleton_nan_and_inf[33] 
+[gw1] [ 43%] PASSED cubecl_torch/testing/test_welford_compose.py::test_welford_reduce_constant_rows_singleton_nan_and_inf[33] [per-test-timeout] START cubecl_torch/testing/test_welford_compose.py::test_welford_reduce_constant_rows_singleton_nan_and_inf[307] (limit=180s)
+
+cubecl_torch/testing/test_welford_compose.py::test_welford_reduce_constant_rows_singleton_nan_and_inf[307] 
+[gw1] [ 44%] PASSED cubecl_torch/testing/test_welford_compose.py::test_welford_reduce_constant_rows_singleton_nan_and_inf[307] [per-test-timeout] START cubecl_torch/testing/test_scan.py::test_associative_scan_tuples_non_commutative_and_refusals (limit=180s)
+
+cubecl_torch/testing/test_scan.py::test_associative_scan_tuples_non_commutative_and_refusals 
+[gw0] [ 44%] PASSED cubecl_torch/testing/test_composed_reduce_bridge.py::test_inductor_captured_composed_reductions_exact_and_guarded[rmsnorm_fwd_bf16_uneven] [per-test-timeout] START cubecl_torch/testing/test_composed_reduce_bridge.py::test_inductor_captured_composed_reductions_exact_and_guarded[rmsnorm_dx_bf16_uneven] (limit=180s)
+
+cubecl_torch/testing/test_composed_reduce_bridge.py::test_inductor_captured_composed_reductions_exact_and_guarded[rmsnorm_dx_bf16_uneven] 
+[gw3] [ 45%] PASSED cubecl_torch/testing/test_online_softmax.py::test_overlay_prepare_softmax_online_toggle [per-test-timeout] START cubecl_torch/testing/test_online_softmax.py::test_fmaximum_and_fmax_semantics (limit=180s)
+
+cubecl_torch/testing/test_online_softmax.py::test_fmaximum_and_fmax_semantics 
+[gw2] [ 46%] PASSED cubecl_torch/testing/test_welford_compose.py::test_inductor_m2b_split_mixed_and_dynamic_transitions[mixed_masked_producer_and_ecosystem_combine] [per-test-timeout] START cubecl_torch/testing/test_welford_compose.py::test_inductor_m2b_split_mixed_and_dynamic_transitions[dynamic_welford_transitions] (limit=180s)
+
+cubecl_torch/testing/test_welford_compose.py::test_inductor_m2b_split_mixed_and_dynamic_transitions[dynamic_welford_transitions] 
+[gw0] [ 46%] PASSED cubecl_torch/testing/test_composed_reduce_bridge.py::test_inductor_captured_composed_reductions_exact_and_guarded[rmsnorm_dx_bf16_uneven] [per-test-timeout] START cubecl_torch/testing/test_composed_reduce_bridge.py::test_inductor_captured_composed_reductions_exact_and_guarded[row_center_exact] (limit=180s)
+
+cubecl_torch/testing/test_composed_reduce_bridge.py::test_inductor_captured_composed_reductions_exact_and_guarded[row_center_exact] 
+[gw3] [ 47%] PASSED cubecl_torch/testing/test_online_softmax.py::test_fmaximum_and_fmax_semantics [per-test-timeout] START cubecl_torch/testing/test_online_softmax.py::test_prepare_softmax_online_truth_table (limit=180s)
+
+cubecl_torch/testing/test_online_softmax.py::test_prepare_softmax_online_truth_table 
+[gw1] [ 47%] PASSED cubecl_torch/testing/test_scan.py::test_associative_scan_tuples_non_commutative_and_refusals [per-test-timeout] START cubecl_torch/testing/test_scan.py::test_split_scan_fused_masked_scatter_dynamic_and_cuda_graph (limit=180s)
+
+cubecl_torch/testing/test_scan.py::test_split_scan_fused_masked_scatter_dynamic_and_cuda_graph 
+[gw0] [ 48%] PASSED cubecl_torch/testing/test_composed_reduce_bridge.py::test_inductor_captured_composed_reductions_exact_and_guarded[row_center_exact] [per-test-timeout] START cubecl_torch/testing/test_composed_reduce_bridge.py::test_inductor_captured_composed_reductions_exact_and_guarded[gated_multi_output_mixed] (limit=180s)
+
+cubecl_torch/testing/test_composed_reduce_bridge.py::test_inductor_captured_composed_reductions_exact_and_guarded[gated_multi_output_mixed] 
+[gw2] [ 49%] PASSED cubecl_torch/testing/test_welford_compose.py::test_inductor_m2b_split_mixed_and_dynamic_transitions[dynamic_welford_transitions] [per-test-timeout] START cubecl_torch/testing/test_cuda_graph_capture.py::test_static_mutations_adamw_and_rng_replay_semantics (limit=180s)
+
+cubecl_torch/testing/test_cuda_graph_capture.py::test_static_mutations_adamw_and_rng_replay_semantics 
+[gw1] [ 49%] PASSED cubecl_torch/testing/test_scan.py::test_split_scan_fused_masked_scatter_dynamic_and_cuda_graph [per-test-timeout] START cubecl_torch/testing/test_scan.py::test_scan_write_safety_interleaved_views_and_multipass_gpu (limit=180s)
+
+cubecl_torch/testing/test_scan.py::test_scan_write_safety_interleaved_views_and_multipass_gpu 
+[gw0] [ 50%] PASSED cubecl_torch/testing/test_composed_reduce_bridge.py::test_inductor_captured_composed_reductions_exact_and_guarded[gated_multi_output_mixed] [per-test-timeout] START cubecl_torch/testing/test_composed_reduce_bridge.py::test_inductor_captured_composed_reductions_exact_and_guarded[extent_one] (limit=180s)
+
+cubecl_torch/testing/test_composed_reduce_bridge.py::test_inductor_captured_composed_reductions_exact_and_guarded[extent_one] 
+[gw1] [ 50%] PASSED cubecl_torch/testing/test_scan.py::test_scan_write_safety_interleaved_views_and_multipass_gpu [per-test-timeout] START cubecl_torch/testing/test_scan.py::test_fused_masked_scatter_insufficient_source_traps (limit=180s)
+
+cubecl_torch/testing/test_scan.py::test_fused_masked_scatter_insufficient_source_traps 
+[gw2] [ 51%] PASSED cubecl_torch/testing/test_cuda_graph_capture.py::test_static_mutations_adamw_and_rng_replay_semantics [per-test-timeout] START cubecl_torch/testing/test_cuda_graph_capture.py::test_graceful_fallback_automatic_vs_manual_capture (limit=180s)
+
+cubecl_torch/testing/test_cuda_graph_capture.py::test_graceful_fallback_automatic_vs_manual_capture 
+[gw0] [ 52%] PASSED cubecl_torch/testing/test_composed_reduce_bridge.py::test_inductor_captured_composed_reductions_exact_and_guarded[extent_one] [per-test-timeout] START cubecl_torch/testing/test_composed_reduce_bridge.py::test_inductor_captured_composed_reductions_exact_and_guarded[transposed_outer] (limit=180s)
+
+cubecl_torch/testing/test_composed_reduce_bridge.py::test_inductor_captured_composed_reductions_exact_and_guarded[transposed_outer] 
+[gw1] [ 52%] PASSED cubecl_torch/testing/test_scan.py::test_fused_masked_scatter_insufficient_source_traps [per-test-timeout] START cubecl_torch/testing/test_sort.py::test_sort_dtypes_regimes_special_values_and_bwd (limit=180s)
+
+cubecl_torch/testing/test_sort.py::test_sort_dtypes_regimes_special_values_and_bwd 
+[gw3] [ 53%] PASSED cubecl_torch/testing/test_online_softmax.py::test_prepare_softmax_online_truth_table [per-test-timeout] START cubecl_torch/testing/test_online_softmax.py::test_softmax_and_log_softmax_fwd_bwd_and_numerics (limit=180s)
+
+cubecl_torch/testing/test_online_softmax.py::test_softmax_and_log_softmax_fwd_bwd_and_numerics 
+[gw0] [ 53%] PASSED cubecl_torch/testing/test_composed_reduce_bridge.py::test_inductor_captured_composed_reductions_exact_and_guarded[transposed_outer] [per-test-timeout] START cubecl_torch/testing/test_composed_reduce_bridge.py::test_inductor_captured_composed_reductions_exact_and_guarded[sliced_storage] (limit=180s)
+
+cubecl_torch/testing/test_composed_reduce_bridge.py::test_inductor_captured_composed_reductions_exact_and_guarded[sliced_storage] 
+[gw2] [ 54%] PASSED cubecl_torch/testing/test_cuda_graph_capture.py::test_graceful_fallback_automatic_vs_manual_capture [per-test-timeout] START cubecl_torch/testing/test_bridge_matmul.py::test_matmul_candidates_shortlist_and_layouts (limit=180s)
+
+cubecl_torch/testing/test_bridge_matmul.py::test_matmul_candidates_shortlist_and_layouts 
+[gw2] [ 55%] PASSED cubecl_torch/testing/test_bridge_matmul.py::test_matmul_candidates_shortlist_and_layouts [per-test-timeout] START cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[NN-dtype0-False-0.02-0.02] (limit=180s)
+
+cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[NN-dtype0-False-0.02-0.02] 
+[gw2] [ 55%] PASSED cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[NN-dtype0-False-0.02-0.02] [per-test-timeout] START cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[NN-dtype1-False-0.01-0.01] (limit=180s)
+
+cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[NN-dtype1-False-0.01-0.01] 
+[gw2] [ 56%] PASSED cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[NN-dtype1-False-0.01-0.01] [per-test-timeout] START cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[NN-dtype2-False-0.0001-0.0001] (limit=180s)
+
+cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[NN-dtype2-False-0.0001-0.0001] 
+[gw2] [ 56%] PASSED cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[NN-dtype2-False-0.0001-0.0001] [per-test-timeout] START cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[NN-dtype3-True-0.02-0.02] (limit=180s)
+
+cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[NN-dtype3-True-0.02-0.02] 
+[gw0] [ 57%] PASSED cubecl_torch/testing/test_composed_reduce_bridge.py::test_inductor_captured_composed_reductions_exact_and_guarded[sliced_storage] [per-test-timeout] START cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[NT-dtype0-False-0.02-0.02] (limit=180s)
+
+cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[NT-dtype0-False-0.02-0.02] 
+[gw2] [ 58%] PASSED cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[NN-dtype3-True-0.02-0.02] [per-test-timeout] START cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[TN-dtype2-False-0.0001-0.0001] (limit=180s)
+
+cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[TN-dtype2-False-0.0001-0.0001] 
+[gw2] [ 58%] PASSED cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[TN-dtype2-False-0.0001-0.0001] [per-test-timeout] START cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[TN-dtype3-True-0.02-0.02] (limit=180s)
+
+cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[TN-dtype3-True-0.02-0.02] 
+[gw2] [ 59%] PASSED cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[TN-dtype3-True-0.02-0.02] [per-test-timeout] START cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[TT-dtype0-False-0.02-0.02] (limit=180s)
+
+cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[TT-dtype0-False-0.02-0.02] 
+[gw0] [ 60%] PASSED cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[NT-dtype0-False-0.02-0.02] [per-test-timeout] START cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[NT-dtype1-False-0.01-0.01] (limit=180s)
+
+cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[NT-dtype1-False-0.01-0.01] 
+[gw2] [ 60%] PASSED cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[TT-dtype0-False-0.02-0.02] [per-test-timeout] START cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[TT-dtype1-False-0.01-0.01] (limit=180s)
+
+cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[TT-dtype1-False-0.01-0.01] 
+[gw0] [ 61%] PASSED cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[NT-dtype1-False-0.01-0.01] [per-test-timeout] START cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[NT-dtype2-False-0.0001-0.0001] (limit=180s)
+
+cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[NT-dtype2-False-0.0001-0.0001] 
+[gw0] [ 61%] PASSED cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[NT-dtype2-False-0.0001-0.0001] [per-test-timeout] START cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[NT-dtype3-True-0.02-0.02] (limit=180s)
+
+cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[NT-dtype3-True-0.02-0.02] 
+[gw2] [ 62%] PASSED cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[TT-dtype1-False-0.01-0.01] [per-test-timeout] START cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[TT-dtype2-False-0.0001-0.0001] (limit=180s)
+
+cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[TT-dtype2-False-0.0001-0.0001] 
+[gw0] [ 63%] PASSED cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[NT-dtype3-True-0.02-0.02] [per-test-timeout] START cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[TN-dtype0-False-0.02-0.02] (limit=180s)
+
+cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[TN-dtype0-False-0.02-0.02] 
+[gw2] [ 63%] PASSED cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[TT-dtype2-False-0.0001-0.0001] [per-test-timeout] START cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[TT-dtype3-True-0.02-0.02] (limit=180s)
+
+cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[TT-dtype3-True-0.02-0.02] 
+[gw2] [ 64%] PASSED cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[TT-dtype3-True-0.02-0.02] [per-test-timeout] START cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[BMM-dtype0-False-0.02-0.02] (limit=180s)
+
+cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[BMM-dtype0-False-0.02-0.02] 
+[gw0] [ 64%] PASSED cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[TN-dtype0-False-0.02-0.02] [per-test-timeout] START cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[TN-dtype1-False-0.01-0.01] (limit=180s)
+
+cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[TN-dtype1-False-0.01-0.01] 
+[gw2] [ 65%] PASSED cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[BMM-dtype0-False-0.02-0.02] [per-test-timeout] START cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[BMM-dtype1-False-0.01-0.01] (limit=180s)
+
+cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[BMM-dtype1-False-0.01-0.01] 
+[gw0] [ 66%] PASSED cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[TN-dtype1-False-0.01-0.01] [per-test-timeout] START cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[BCAST_RHS-dtype1-False-0.01-0.01] (limit=180s)
+
+cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[BCAST_RHS-dtype1-False-0.01-0.01] 
+[gw2] [ 66%] PASSED cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[BMM-dtype1-False-0.01-0.01] [per-test-timeout] START cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[BMM-dtype2-False-0.0001-0.0001] (limit=180s)
+
+cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[BMM-dtype2-False-0.0001-0.0001] 
+[gw0] [ 67%] PASSED cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[BCAST_RHS-dtype1-False-0.01-0.01] [per-test-timeout] START cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[BCAST_RHS-dtype2-False-0.0001-0.0001] (limit=180s)
+
+cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[BCAST_RHS-dtype2-False-0.0001-0.0001] 
+[gw2] [ 67%] PASSED cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[BMM-dtype2-False-0.0001-0.0001] [per-test-timeout] START cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[BMM-dtype3-True-0.02-0.02] (limit=180s)
+
+cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[BMM-dtype3-True-0.02-0.02] 
+[gw2] [ 68%] PASSED cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[BMM-dtype3-True-0.02-0.02] [per-test-timeout] START cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[BCAST_RHS-dtype0-False-0.02-0.02] (limit=180s)
+
+cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[BCAST_RHS-dtype0-False-0.02-0.02] 
+[gw0] [ 69%] PASSED cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[BCAST_RHS-dtype2-False-0.0001-0.0001] [per-test-timeout] START cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[BCAST_RHS-dtype3-True-0.02-0.02] (limit=180s)
+
+cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[BCAST_RHS-dtype3-True-0.02-0.02] 
+[gw0] [ 69%] PASSED cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[BCAST_RHS-dtype3-True-0.02-0.02] [per-test-timeout] START cubecl_torch/testing/test_bridge_matmul.py::test_prepared_fused_matmul_epilogues_and_rounding_boundary (limit=180s)
+
+cubecl_torch/testing/test_bridge_matmul.py::test_prepared_fused_matmul_epilogues_and_rounding_boundary 
+[gw2] [ 70%] PASSED cubecl_torch/testing/test_bridge_matmul.py::test_prepared_standalone_matmul_dtypes_and_layouts[BCAST_RHS-dtype0-False-0.02-0.02] [per-test-timeout] START cubecl_torch/testing/test_bridge_matmul.py::test_splitk_hypercube_interleaved_cudagraphs_and_multistream (limit=180s)
+
+cubecl_torch/testing/test_bridge_matmul.py::test_splitk_hypercube_interleaved_cudagraphs_and_multistream 
+[gw2] [ 70%] PASSED cubecl_torch/testing/test_bridge_matmul.py::test_splitk_hypercube_interleaved_cudagraphs_and_multistream [per-test-timeout] START cubecl_torch/testing/test_bridge_matmul.py::test_capture_safe_stride0_materialization (limit=180s)
+
+cubecl_torch/testing/test_bridge_matmul.py::test_capture_safe_stride0_materialization 
+[gw2] [ 71%] PASSED cubecl_torch/testing/test_bridge_matmul.py::test_capture_safe_stride0_materialization [per-test-timeout] START cubecl_torch/testing/test_bridge_matmul.py::test_public_bridge_validation_and_epilogue_write_safety (limit=180s)
+
+cubecl_torch/testing/test_bridge_matmul.py::test_public_bridge_validation_and_epilogue_write_safety 
+[gw0] [ 72%] PASSED cubecl_torch/testing/test_bridge_matmul.py::test_prepared_fused_matmul_epilogues_and_rounding_boundary [per-test-timeout] START cubecl_torch/testing/test_matmul_templates.py::test_matmul_all_four_ops_and_precision_modes[bfloat16-False] (limit=180s)
+
+cubecl_torch/testing/test_matmul_templates.py::test_matmul_all_four_ops_and_precision_modes[bfloat16-False] 
+[gw2] [ 72%] PASSED cubecl_torch/testing/test_bridge_matmul.py::test_public_bridge_validation_and_epilogue_write_safety [per-test-timeout] START cubecl_torch/testing/test_matmul_templates.py::test_matmul_all_four_ops_and_precision_modes[float16-False] (limit=180s)
+
+cubecl_torch/testing/test_matmul_templates.py::test_matmul_all_four_ops_and_precision_modes[float16-False] 
+[gw0] [ 73%] PASSED cubecl_torch/testing/test_matmul_templates.py::test_matmul_all_four_ops_and_precision_modes[bfloat16-False] [per-test-timeout] START cubecl_torch/testing/test_matmul_templates.py::test_matmul_all_four_ops_and_precision_modes[float32-False] (limit=180s)
+
+cubecl_torch/testing/test_matmul_templates.py::test_matmul_all_four_ops_and_precision_modes[float32-False] [per-test-timeout] START cubecl_torch/testing/test_matmul_templates.py::test_store_output_rounding_boundary_and_emulate_precision_casts (limit=180s)
+
+[gw2] [ 73%] PASSED cubecl_torch/testing/test_matmul_templates.py::test_matmul_all_four_ops_and_precision_modes[float16-False] 
+cubecl_torch/testing/test_matmul_templates.py::test_store_output_rounding_boundary_and_emulate_precision_casts 
+[gw1] [ 74%] PASSED cubecl_torch/testing/test_sort.py::test_sort_dtypes_regimes_special_values_and_bwd [per-test-timeout] START cubecl_torch/testing/test_sort.py::test_sort_decomposed_ops_large_dynamic_cudagraph_and_fallbacks (limit=180s)
+
+cubecl_torch/testing/test_sort.py::test_sort_decomposed_ops_large_dynamic_cudagraph_and_fallbacks 
+[gw3] [ 75%] PASSED cubecl_torch/testing/test_online_softmax.py::test_softmax_and_log_softmax_fwd_bwd_and_numerics [per-test-timeout] START cubecl_torch/testing/test_online_softmax.py::test_empty_malformed_and_component_aware_compare (limit=180s)
+
+cubecl_torch/testing/test_online_softmax.py::test_empty_malformed_and_component_aware_compare 
+[gw0] [ 75%] PASSED cubecl_torch/testing/test_matmul_templates.py::test_matmul_all_four_ops_and_precision_modes[float32-False] [per-test-timeout] START cubecl_torch/testing/test_matmul_templates.py::test_matmul_all_four_ops_and_precision_modes[float32-True] (limit=180s)
+
+cubecl_torch/testing/test_matmul_templates.py::test_matmul_all_four_ops_and_precision_modes[float32-True] 
+[gw2] [ 76%] PASSED cubecl_torch/testing/test_matmul_templates.py::test_store_output_rounding_boundary_and_emulate_precision_casts [per-test-timeout] START cubecl_torch/testing/test_matmul_templates.py::test_dual_output_and_inplace_aliased_residual (limit=180s)
+
+cubecl_torch/testing/test_matmul_templates.py::test_dual_output_and_inplace_aliased_residual 
+[gw3] [ 76%] PASSED cubecl_torch/testing/test_online_softmax.py::test_empty_malformed_and_component_aware_compare [per-test-timeout] START cubecl_torch/testing/test_scan.py::test_scan_ops_fwd_bwd_dtypes_and_edge_cases (limit=180s)
+
+cubecl_torch/testing/test_scan.py::test_scan_ops_fwd_bwd_dtypes_and_edge_cases 
+[gw0] [ 77%] PASSED cubecl_torch/testing/test_matmul_templates.py::test_matmul_all_four_ops_and_precision_modes[float32-True] [per-test-timeout] START cubecl_torch/testing/test_matmul_templates.py::test_deferred_selection_default_mode_provenance_and_max_autotune (limit=180s)
+
+cubecl_torch/testing/test_matmul_templates.py::test_deferred_selection_default_mode_provenance_and_max_autotune 
+[gw2] [ 78%] PASSED cubecl_torch/testing/test_matmul_templates.py::test_dual_output_and_inplace_aliased_residual [per-test-timeout] START cubecl_torch/testing/test_matmul_templates.py::test_zero_extent_static_and_dynamic (limit=180s)
+
+cubecl_torch/testing/test_matmul_templates.py::test_zero_extent_static_and_dynamic 
+[gw0] [ 78%] PASSED cubecl_torch/testing/test_matmul_templates.py::test_deferred_selection_default_mode_provenance_and_max_autotune [per-test-timeout] START cubecl_torch/testing/test_matmul_templates.py::test_cuda_graph_interleaved_splitk_and_stride0_capture_safety (limit=180s)
+
+cubecl_torch/testing/test_matmul_templates.py::test_cuda_graph_interleaved_splitk_and_stride0_capture_safety 
+[gw2] [ 79%] PASSED cubecl_torch/testing/test_matmul_templates.py::test_zero_extent_static_and_dynamic [per-test-timeout] START cubecl_torch/testing/test_matmul_templates.py::test_beta0_addmm_and_strided_epilogue_max_autotune (limit=180s)
+
+cubecl_torch/testing/test_matmul_templates.py::test_beta0_addmm_and_strided_epilogue_max_autotune 
+[gw1] [ 80%] PASSED cubecl_torch/testing/test_sort.py::test_sort_decomposed_ops_large_dynamic_cudagraph_and_fallbacks [per-test-timeout] START cubecl_torch/testing/test_cuda_graph_capture.py::test_reduce_overhead_modes_options_reset_and_kernels (limit=180s)
+
+cubecl_torch/testing/test_cuda_graph_capture.py::test_reduce_overhead_modes_options_reset_and_kernels 
+[gw3] [ 80%] PASSED cubecl_torch/testing/test_scan.py::test_scan_ops_fwd_bwd_dtypes_and_edge_cases [per-test-timeout] START cubecl_torch/testing/test_matmul_templates.py::test_free_threaded_multi_stream_concurrency (limit=180s)
+
+cubecl_torch/testing/test_matmul_templates.py::test_free_threaded_multi_stream_concurrency 
+[gw0] [ 81%] PASSED cubecl_torch/testing/test_matmul_templates.py::test_cuda_graph_interleaved_splitk_and_stride0_capture_safety [per-test-timeout] START cubecl_torch/testing/test_bridge_conv.py::test_standalone_conv_forward_dx_dw_and_grouped[dtype0-False] (limit=180s)
+
+cubecl_torch/testing/test_bridge_conv.py::test_standalone_conv_forward_dx_dw_and_grouped[dtype0-False] 
+[gw3] [ 81%] PASSED cubecl_torch/testing/test_matmul_templates.py::test_free_threaded_multi_stream_concurrency [per-test-timeout] START cubecl_torch/testing/test_matmul_templates.py::test_dynamic_k_gt_0_fused_1d_bias_and_self_alias_matmul (limit=180s)
+
+cubecl_torch/testing/test_matmul_templates.py::test_dynamic_k_gt_0_fused_1d_bias_and_self_alias_matmul 
+[gw2] [ 82%] PASSED cubecl_torch/testing/test_matmul_templates.py::test_beta0_addmm_and_strided_epilogue_max_autotune [per-test-timeout] START cubecl_torch/testing/test_bridge_conv.py::test_conv_candidates_ranking_bias_vectorization_and_policies (limit=180s)
+
+cubecl_torch/testing/test_bridge_conv.py::test_conv_candidates_ranking_bias_vectorization_and_policies 
+[gw2] [ 83%] PASSED cubecl_torch/testing/test_bridge_conv.py::test_conv_candidates_ranking_bias_vectorization_and_policies [per-test-timeout] START cubecl_torch/testing/test_bridge_conv.py::test_fused_conv_epilogue_dual_output_inplace_and_rounding_boundary (limit=180s)
+
+cubecl_torch/testing/test_bridge_conv.py::test_fused_conv_epilogue_dual_output_inplace_and_rounding_boundary 
+[gw1] [ 83%] PASSED cubecl_torch/testing/test_cuda_graph_capture.py::test_reduce_overhead_modes_options_reset_and_kernels [per-test-timeout] START cubecl_torch/testing/test_cuda_graph_capture.py::test_manual_capture_cold_boundaries_policy_and_interleaved_graphs (limit=180s)
+
+cubecl_torch/testing/test_cuda_graph_capture.py::test_manual_capture_cold_boundaries_policy_and_interleaved_graphs 
+[gw2] [ 84%] PASSED cubecl_torch/testing/test_bridge_conv.py::test_fused_conv_epilogue_dual_output_inplace_and_rounding_boundary [per-test-timeout] START cubecl_torch/testing/test_bridge_conv.py::test_conv_cudagraph_interleaved_and_multistream_concurrency (limit=180s)
+
+cubecl_torch/testing/test_bridge_conv.py::test_conv_cudagraph_interleaved_and_multistream_concurrency 
+[gw2] [ 84%] PASSED cubecl_torch/testing/test_bridge_conv.py::test_conv_cudagraph_interleaved_and_multistream_concurrency [per-test-timeout] START cubecl_torch/testing/test_bridge_conv.py::test_conv_bias_and_public_relaunch_and_epilogue_safety (limit=180s)
+
+cubecl_torch/testing/test_bridge_conv.py::test_conv_bias_and_public_relaunch_and_epilogue_safety 
+[gw0] [ 85%] PASSED cubecl_torch/testing/test_bridge_conv.py::test_standalone_conv_forward_dx_dw_and_grouped[dtype0-False] [per-test-timeout] START cubecl_torch/testing/test_bridge_conv.py::test_standalone_conv_forward_dx_dw_and_grouped[dtype1-False] (limit=180s)
+
+cubecl_torch/testing/test_bridge_conv.py::test_standalone_conv_forward_dx_dw_and_grouped[dtype1-False] 
+[gw2] [ 86%] PASSED cubecl_torch/testing/test_bridge_conv.py::test_conv_bias_and_public_relaunch_and_epilogue_safety [per-test-timeout] START cubecl_torch/testing/test_conv_templates.py::test_conv2d_forward_fused_epilogues_and_backward_dx_dw[bfloat16-False] (limit=180s)
+
+cubecl_torch/testing/test_conv_templates.py::test_conv2d_forward_fused_epilogues_and_backward_dx_dw[bfloat16-False] 
+[gw3] [ 86%] PASSED cubecl_torch/testing/test_matmul_templates.py::test_dynamic_k_gt_0_fused_1d_bias_and_self_alias_matmul [per-test-timeout] START cubecl_torch/testing/test_bridge_conv.py::test_standalone_conv_forward_dx_dw_and_grouped[dtype2-True] (limit=180s)
+
+cubecl_torch/testing/test_bridge_conv.py::test_standalone_conv_forward_dx_dw_and_grouped[dtype2-True] 
+[gw1] [ 87%] PASSED cubecl_torch/testing/test_cuda_graph_capture.py::test_manual_capture_cold_boundaries_policy_and_interleaved_graphs [per-test-timeout] START cubecl_torch/testing/test_bridge_conv.py::test_fused_conv_grouped_and_backward_weight_epilogues (limit=180s)
+
+cubecl_torch/testing/test_bridge_conv.py::test_fused_conv_grouped_and_backward_weight_epilogues 
+[gw1] [ 87%] PASSED cubecl_torch/testing/test_bridge_conv.py::test_fused_conv_grouped_and_backward_weight_epilogues [per-test-timeout] START cubecl_torch/testing/test_conv_templates.py::test_conv2d_default_policies_provenance_max_autotune_and_cudagraphs (limit=180s)
+
+cubecl_torch/testing/test_conv_templates.py::test_conv2d_default_policies_provenance_max_autotune_and_cudagraphs 
+[gw3] [ 88%] PASSED cubecl_torch/testing/test_bridge_conv.py::test_standalone_conv_forward_dx_dw_and_grouped[dtype2-True] [per-test-timeout] START cubecl_torch/testing/test_conv_templates.py::test_conv2d_dual_output_inplace_rounding_and_dynamic_shapes (limit=180s)
+
+cubecl_torch/testing/test_conv_templates.py::test_conv2d_dual_output_inplace_rounding_and_dynamic_shapes 
+[gw0] [ 89%] PASSED cubecl_torch/testing/test_bridge_conv.py::test_standalone_conv_forward_dx_dw_and_grouped[dtype1-False] [per-test-timeout] START cubecl_torch/testing/test_conv_templates.py::test_conv2d_forward_fused_epilogues_and_backward_dx_dw[float16-False] (limit=180s)
+
+cubecl_torch/testing/test_conv_templates.py::test_conv2d_forward_fused_epilogues_and_backward_dx_dw[float16-False] 
+[gw2] [ 89%] PASSED cubecl_torch/testing/test_conv_templates.py::test_conv2d_forward_fused_epilogues_and_backward_dx_dw[bfloat16-False] [per-test-timeout] START cubecl_torch/testing/test_conv_templates.py::test_conv2d_forward_fused_epilogues_and_backward_dx_dw[float32-True] (limit=180s)
+
+cubecl_torch/testing/test_conv_templates.py::test_conv2d_forward_fused_epilogues_and_backward_dx_dw[float32-True] 
+[gw2] [ 90%] PASSED cubecl_torch/testing/test_conv_templates.py::test_conv2d_forward_fused_epilogues_and_backward_dx_dw[float32-True] [per-test-timeout] START cubecl_torch/testing/test_contracts_effects.py::test_training_steps_match_reference (limit=180s)
+
+cubecl_torch/testing/test_contracts_effects.py::test_training_steps_match_reference 
+[gw3] [ 90%] PASSED cubecl_torch/testing/test_conv_templates.py::test_conv2d_dual_output_inplace_rounding_and_dynamic_shapes [per-test-timeout] START cubecl_torch/testing/test_contracts_effects.py::test_dropout_forward_backward (limit=180s)
+
+cubecl_torch/testing/test_contracts_effects.py::test_dropout_forward_backward 
+[gw0] [ 91%] PASSED cubecl_torch/testing/test_conv_templates.py::test_conv2d_forward_fused_epilogues_and_backward_dx_dw[float16-False] [per-test-timeout] START cubecl_torch/testing/test_contracts_effects.py::test_indirect_atomic_embedding (limit=180s)
+
+cubecl_torch/testing/test_contracts_effects.py::test_indirect_atomic_embedding 
+[gw2] [ 92%] PASSED cubecl_torch/testing/test_contracts_effects.py::test_training_steps_match_reference [per-test-timeout] START cubecl_torch/testing/test_contracts_effects.py::test_unsupported_capabilities_rejected_without_compiling (limit=180s)
+
+cubecl_torch/testing/test_contracts_effects.py::test_unsupported_capabilities_rejected_without_compiling 
+[gw2] [ 92%] PASSED cubecl_torch/testing/test_contracts_effects.py::test_unsupported_capabilities_rejected_without_compiling [per-test-timeout] START cubecl_torch/testing/test_contracts_effects.py::test_device_bounds_trap[negative_gather] (limit=180s)
+
+cubecl_torch/testing/test_contracts_effects.py::test_device_bounds_trap[negative_gather] 
+[gw2] [ 93%] SKIPPED cubecl_torch/testing/test_contracts_effects.py::test_device_bounds_trap[negative_gather] [per-test-timeout] START cubecl_torch/testing/test_contracts_effects.py::test_device_bounds_trap[negative_index] (limit=180s)
+
+cubecl_torch/testing/test_contracts_effects.py::test_device_bounds_trap[negative_index] 
+[gw2] [ 93%] SKIPPED cubecl_torch/testing/test_contracts_effects.py::test_device_bounds_trap[negative_index] [per-test-timeout] START cubecl_torch/testing/test_contracts_effects.py::test_device_bounds_trap[large] (limit=180s)
+
+cubecl_torch/testing/test_contracts_effects.py::test_device_bounds_trap[large] 
+[gw2] [ 94%] SKIPPED cubecl_torch/testing/test_contracts_effects.py::test_device_bounds_trap[large] [per-test-timeout] START cubecl_torch/testing/test_contracts_effects.py::test_device_bounds_trap[min_i64] (limit=180s)
+
+cubecl_torch/testing/test_contracts_effects.py::test_device_bounds_trap[min_i64] 
+[gw2] [ 95%] SKIPPED cubecl_torch/testing/test_contracts_effects.py::test_device_bounds_trap[min_i64] [per-test-timeout] START cubecl_torch/testing/test_contracts_effects.py::test_oversized_rng_counter_domain_rejected (limit=180s)
+
+cubecl_torch/testing/test_contracts_effects.py::test_oversized_rng_counter_domain_rejected 
+[gw0] [ 95%] PASSED cubecl_torch/testing/test_contracts_effects.py::test_indirect_atomic_embedding [per-test-timeout] START cubecl_torch/testing/test_contracts_effects.py::test_device_bounds_trap[upper] (limit=180s)
+
+cubecl_torch/testing/test_contracts_effects.py::test_device_bounds_trap[upper] 
+[gw0] [ 96%] SKIPPED cubecl_torch/testing/test_contracts_effects.py::test_device_bounds_trap[upper] 
+[gw3] [ 96%] PASSED cubecl_torch/testing/test_contracts_effects.py::test_dropout_forward_backward [per-test-timeout] START cubecl_torch/testing/test_contracts_effects.py::test_stream_lifetime_rng_streams_special_values_determinism (limit=180s)
+
+cubecl_torch/testing/test_contracts_effects.py::test_stream_lifetime_rng_streams_special_values_determinism 
+[gw2] [ 97%] PASSED cubecl_torch/testing/test_contracts_effects.py::test_oversized_rng_counter_domain_rejected [per-test-timeout] START cubecl_torch/testing/test_contracts_effects.py::test_profiler_census_generated_kernels_only (limit=180s)
+
+cubecl_torch/testing/test_contracts_effects.py::test_profiler_census_generated_kernels_only 
+[gw1] [ 98%] PASSED cubecl_torch/testing/test_conv_templates.py::test_conv2d_default_policies_provenance_max_autotune_and_cudagraphs [per-test-timeout] START cubecl_torch/testing/test_contracts_effects.py::test_uniform_rng_exact_state_and_reuse (limit=180s)
+
+cubecl_torch/testing/test_contracts_effects.py::test_uniform_rng_exact_state_and_reuse 
+[gw2] [ 98%] PASSED cubecl_torch/testing/test_contracts_effects.py::test_profiler_census_generated_kernels_only 
+[gw3] [ 99%] PASSED cubecl_torch/testing/test_contracts_effects.py::test_stream_lifetime_rng_streams_special_values_determinism 
+[gw1] [100%] PASSED cubecl_torch/testing/test_contracts_effects.py::test_uniform_rng_exact_state_and_reuse 
+
+------------- generated xml file: /out/artifacts/pytest-junit.xml --------------
+=========================== short test summary info ============================
+SKIPPED [1] cubecl_torch/testing/test_bridge.py:598: needs two GPUs
+SKIPPED [1] cubecl_torch/testing/test_bridge.py:658: needs perf
+SKIPPED [5] cubecl_torch/testing/test_contracts_effects.py:461: faults the GPU on purpose (a display stall and a Windows watchdog dump per case under WSL); set CUBECL_TORCH_GPU_TRAPS=1
+================== 158 passed, 7 skipped in 172.86s (0:02:52) ==================

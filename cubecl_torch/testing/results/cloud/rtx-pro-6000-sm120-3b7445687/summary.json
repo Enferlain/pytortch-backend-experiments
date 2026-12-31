@@ -1,0 +1,195 @@
+{
+  "overall_status": "fail",
+  "execution_status": "pass",
+  "correctness_status": "fail",
+  "evidence_status": "partial",
+  "profile": "standard",
+  "effective_skip_ncu": true,
+  "clocks": {
+    "attempted": false,
+    "locked": false
+  },
+  "total_elapsed_s": 494.0,
+  "provenance": {
+    "timestamp_utc": "2026-12-31T22:17:36.332400+00:00",
+    "hostname": "localhost",
+    "platform": "Linux-6.18.62-x86_64-with-glibc2.39",
+    "glibc": "glibc.2.39",
+    "python": "3.14.5 free-threading build (main, Jun  2 2026, 22:25:39) [Clang 22.1.3 ]",
+    "gil_enabled": false,
+    "triton_in_cubecl_venv": false,
+    "torch_version": "2.14.1+cu130",
+    "torch_cuda_version": "13.0",
+    "triton_env": {
+      "python": "/opt/venv-triton/bin/python",
+      "versions": "torch=2.14.1+cu130 triton=3.8.0"
+    },
+    "gpu": {
+      "requested_spec": "auto",
+      "cuda_index": 0,
+      "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "uuid": "GPU-1b6936be-afe6-68b7-a8fd-d69fc4781de9",
+      "sm": "sm_120",
+      "major": 12,
+      "minor": 0,
+      "multi_processor_count": 188,
+      "total_memory_mib": 97249.9,
+      "warp_size": 32,
+      "shared_memory_per_block": 49152,
+      "shared_memory_per_block_optin": 101376
+    },
+    "nvidia_smi_before": [
+      {
+        "index": "0",
+        "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "uuid": "GPU-1b6936be-afe6-68b7-a8fd-d69fc4781de9",
+        "driver_version": "580.196.07",
+        "clocks.sm": "180 MHz",
+        "clocks.max.sm": "2430 MHz",
+        "clocks.mem": "405 MHz",
+        "power.draw": "31.95 W",
+        "temperature.gpu": "32",
+        "memory.total": "97887 MiB"
+      }
+    ],
+    "source_state": {
+      "cubecl": {
+        "changes": "",
+        "tree": "892eb2af8c9b5eef3fe269c83b8728bb0c485468",
+        "upstream": "56c1012c571d1ffde8b9dbc95830aad55ef30b02"
+      },
+      "cubek": {
+        "changes": "",
+        "tree": "adebdcd5d84971c49ea7cf1f6c16d315f4a7355c",
+        "upstream": "89e86be8f18d9db2a90cea2a36e1ac13fdb249e4"
+      }
+    },
+    "container_provenance": {
+      "repo_git_sha": "3b7445687216bafcaa7f030584e1ad97d34111af",
+      "repo_git_dirty": "0",
+      "built_at_utc": "2026-12-31T21:55:35.582443+00:00"
+    },
+    "compute_sanitizer": {
+      "path": "/usr/local/bin/compute-sanitizer",
+      "version": "Version 2026.4.0.0 (build 39431206) (public-release)"
+    },
+    "ncu": {
+      "available": true,
+      "usable": false,
+      "reason": "skipped_by_flag"
+    },
+    "nvidia_smi_after": [
+      {
+        "index": "0",
+        "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "uuid": "GPU-1b6936be-afe6-68b7-a8fd-d69fc4781de9",
+        "driver_version": "580.196.07",
+        "clocks.sm": "2370 MHz",
+        "clocks.max.sm": "2430 MHz",
+        "clocks.mem": "12481 MHz",
+        "power.draw": "114.67 W",
+        "temperature.gpu": "39",
+        "memory.total": "97887 MiB"
+      }
+    ]
+  },
+  "phases": {
+    "pytest": {
+      "status": "pass",
+      "execution_status": "pass",
+      "correctness_status": "pass",
+      "evidence_status": "complete",
+      "returncode": 0,
+      "elapsed_s": 173.87,
+      "files": 14,
+      "per_test_timeout_s": 180,
+      "junit": {
+        "tests": 165,
+        "passed": 158,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 7,
+        "failed_tests": []
+      },
+      "summary_tail": [
+        "SKIPPED [1] cubecl_torch/testing/test_bridge.py:658: needs perf",
+        "SKIPPED [5] cubecl_torch/testing/test_contracts_effects.py:461: faults the GPU on purpose (a display stall and a Windows watchdog dump per case under WSL); set CUBECL_TORCH_GPU_TRAPS=1",
+        "================== 158 passed, 7 skipped in 172.86s (0:02:52) =================="
+      ],
+      "log": "artifacts/pytest.log",
+      "junit_xml": "artifacts/pytest-junit.xml"
+    },
+    "composed": {
+      "status": "fail",
+      "execution_status": "pass",
+      "correctness_status": "fail",
+      "evidence_status": "partial",
+      "evidence_notes": [
+        "ncu_skipped",
+        "unlocked_clocks"
+      ],
+      "selected_passed": 27,
+      "selected_total": 30,
+      "selected_failures": [
+        {
+          "case": "native_ln_welford-float32-512x1280-normal",
+          "status": "numerical_failed",
+          "outside": [
+            "y",
+            "rstd"
+          ],
+          "fp64_contract_status": "pass",
+          "selected": "cube-held planes=8",
+          "native_status": "numerical_failed"
+        },
+        {
+          "case": "native_ln_welford-float32-2048x4096-offset",
+          "status": "numerical_failed",
+          "outside": [
+            "rstd"
+          ],
+          "fp64_contract_status": "pass",
+          "selected": "cube-held planes=16",
+          "native_status": "numerical_failed"
+        },
+        {
+          "case": "group_norm_e2e-float32-320x4096-normal",
+          "status": "numerical_failed",
+          "outside": [
+            "y"
+          ],
+          "fp64_contract_status": "pass",
+          "selected": "cube-held planes=16",
+          "native_status": "numerical_failed"
+        }
+      ],
+      "fp64_contract_passed": 29,
+      "fp64_contract_total": 30,
+      "fp64_contract_failures": [
+        "welford_plus_sum-float32-2048x4096-offset"
+      ],
+      "large_sample_passed": 3,
+      "large_sample_total": 4,
+      "large_sample_failures": [
+        "group_norm_e2e-float32-320x4096-normal-large10"
+      ],
+      "forced_candidate_failures": 74,
+      "nonfinite_passed": 5,
+      "nonfinite_total": 5,
+      "nonfinite_failures": [],
+      "dynamic_transitions_status": "failed",
+      "stage1_passed": 3,
+      "stage1_total": 3,
+      "stage1_failures": [],
+      "stage1_missing": [],
+      "cases_timed": 26,
+      "median_ratio_vs_triton": 1.004,
+      "max_ratio_vs_triton": 1.272,
+      "band_rc": 0,
+      "timing_rc": 0,
+      "elapsed_s": 278.0,
+      "band_json": "artifacts/composed-band.json",
+      "timing_json": "artifacts/composed-timing.json"
+    }
+  }
+}
