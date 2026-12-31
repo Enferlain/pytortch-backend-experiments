@@ -1076,8 +1076,70 @@ def test_conv_bias_and_public_relaunch_and_epilogue_safety() -> None:
             bridge.launch_prepared_conv(
                 hid, x.to(torch.float16), w, bias=bias_ok, out=out
             )
+
+        # Missing contract metadata must fail closed rather than falling through
+        # to the unchecked launcher (even while the native handle is still live).
+        from cubecl_torch.runtime.bridge import prepared as _prepared
+
+        _prepared.pop_prepared_contract(dev, hid)
+        with pytest.raises(bridge.BridgeError, match="missing prepared conv contract"):
+            bridge.launch_prepared_conv(hid, x, w, bias=bias_ok, out=out)
     finally:
         bridge.release_prepared(dev, hid)
+
+    # Released / unknown handle ID also fails closed.
+    with pytest.raises(bridge.BridgeError, match="missing prepared conv contract"):
+        bridge.launch_prepared_conv(hid, x, w, bias=bias_ok, out=out)
+
+    # 2b. Fused conv runtime cache identity includes epilogue tensor shape/stride/dtype.
+    from cubecl_torch.inductor import conv_runtime as _conv_rt
+
+    _conv_rt.clear_conv_caches()
+    x_nchw = x.permute(0, 3, 1, 2).contiguous(memory_format=torch.channels_last)
+    w_nchw = w.permute(0, 3, 1, 2).contiguous(memory_format=torch.channels_last)
+    lin_ep = {
+        "buffers": [{"dtype": "bfloat16"}],
+        "ops": [
+            {"id": "o", "op": "cast", "dtype": "bfloat16", "args": ["v_acc"]},
+            {
+                "op": "store",
+                "buffer": 0,
+                "dtype": "bfloat16",
+                "index": {"op": "linear"},
+                "args": ["o"],
+            },
+        ],
+    }
+    runner = _conv_rt.compile_conv_template(
+        op_name="conv2d",
+        device_index=dev.index,
+        stride=(1, 1),
+        padding=(1, 1),
+        dilation=(1, 1),
+        groups=1,
+        out_dtype="bfloat16",
+        acc_dtype="float32",
+        allow_tf32=False,
+        epilogue_descriptor=lin_ep,
+        epilogue_input_id="v_acc",
+    )
+    out_nhwc_a = torch.empty((1, 16, 16, 64), device=dev, dtype=dt)
+    out_flat_b = torch.empty((1 * 16 * 16 * 64,), device=dev, dtype=dt)
+    out_nchw_c = torch.empty((1, 64, 16, 16), device=dev, dtype=dt)
+    out_wrong_dt = torch.empty((1, 16, 16, 64), device=dev, dtype=torch.float16)
+    runner(x_nchw, w_nchw, (1, 64, 16, 16), (), out_nhwc_a)
+    assert len(_conv_rt._FUSED_CONV_HANDLE_CACHE) == 1
+    runner(x_nchw, w_nchw, (1, 64, 16, 16), (), out_flat_b)
+    assert len(_conv_rt._FUSED_CONV_HANDLE_CACHE) == 2
+    runner(x_nchw, w_nchw, (1, 64, 16, 16), (), out_nchw_c)
+    assert len(_conv_rt._FUSED_CONV_HANDLE_CACHE) == 3
+    with pytest.raises(bridge.BridgeError, match="dtype"):
+        runner(x_nchw, w_nchw, (1, 64, 16, 16), (), out_wrong_dt)
+    torch.testing.assert_close(out_nhwc_a.reshape(-1), out_flat_b, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(
+        out_nhwc_a.reshape(-1), out_nchw_c.reshape(-1), atol=0.0, rtol=0.0
+    )
+    _conv_rt.clear_conv_caches()
 
     # 3. F01 (shared): fused conv inherits injective-write & confinement checks.
     sink_cands = bridge.conv_candidates(

@@ -529,8 +529,22 @@ def test_public_bridge_validation_and_epilogue_write_safety():
         # Runtime output aliasing input
         with pytest.raises(bridge.BridgeError, match="alias"):
             bridge.launch_prepared_matmul(hid, a, b, out=a)
+
+        # Missing contract metadata must fail closed rather than falling through
+        # to the unchecked launcher (even while the native handle is still live).
+        from cubecl_torch.runtime.bridge import prepared as _prepared
+
+        _prepared.pop_prepared_contract(dev, hid)
+        with pytest.raises(
+            bridge.BridgeError, match="missing prepared matmul contract"
+        ):
+            bridge.launch_prepared_matmul(hid, a, b, out=out)
     finally:
         bridge.release_prepared(dev, hid)
+
+    # Released / unknown handle ID also fails closed.
+    with pytest.raises(bridge.BridgeError, match="missing prepared matmul contract"):
+        bridge.launch_prepared_matmul(hid, a, b, out=out)
 
     # 4. Fused epilogue address confinement, injective writes, and aliased read-write races.
     sink_cands = bridge.matmul_candidates(

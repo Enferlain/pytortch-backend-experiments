@@ -567,7 +567,9 @@ def launch_prepared_matmul(
     """Launch a prepared standalone or fused-epilogue CubeK matmul handle after
     validating device, dtype, shape, stride, and workspace compatibility.
 
-    Returns ``0`` on success or ``STALE_HANDLE_ERROR`` (2) if evicted.
+    Fails closed with ``BridgeError`` if prepared contract metadata for
+    ``handle_id`` is missing. Returns ``0`` on success or
+    ``STALE_HANDLE_ERROR`` (2) if evicted from the native table.
     """
     if not lhs.is_cuda or not rhs.is_cuda:
         raise BridgeError("matmul inputs must be CUDA tensors")
@@ -578,46 +580,39 @@ def launch_prepared_matmul(
     _validate_workspace_pair(dev, ws_p, ws_a)
 
     contract = get_prepared_contract(dev, int(handle_id))
-    if contract is not None:
-        kind = contract[0]
-        if kind == "matmul":
-            _, lhs_spec, rhs_spec, out_spec = contract
-            validate_tensor_contract("lhs", lhs, dev, lhs_spec)
-            validate_tensor_contract("rhs", rhs, dev, rhs_spec)
-            if out is None:
-                raise BridgeError("standalone prepared matmul requires 'out' tensor")
-            if epilogue_tensors:
-                raise BridgeError(
-                    "standalone prepared matmul does not accept epilogue_tensors"
-                )
-            validate_tensor_contract("out", out, dev, out_spec)
-        elif kind == "fused_matmul":
-            _, lhs_spec, rhs_spec, ep_specs = contract
-            validate_tensor_contract("lhs", lhs, dev, lhs_spec)
-            validate_tensor_contract("rhs", rhs, dev, rhs_spec)
-            if out is not None:
-                raise BridgeError("fused prepared matmul does not accept 'out' tensor")
-            if len(epilogue_tensors) != len(ep_specs):
-                raise BridgeError(
-                    f"fused prepared matmul expected {len(ep_specs)} epilogue tensors, "
-                    f"got {len(epilogue_tensors)}"
-                )
-            for idx, (t, spec) in enumerate(
-                zip(epilogue_tensors, ep_specs, strict=True)
-            ):
-                validate_tensor_contract(f"epilogue[{idx}]", t, dev, spec)
-        else:
+    if contract is None:
+        raise BridgeError(
+            f"missing prepared matmul contract for handle {handle_id} on cuda:{dev}"
+        )
+    kind = contract[0]
+    if kind == "matmul":
+        _, lhs_spec, rhs_spec, out_spec = contract
+        validate_tensor_contract("lhs", lhs, dev, lhs_spec)
+        validate_tensor_contract("rhs", rhs, dev, rhs_spec)
+        if out is None:
+            raise BridgeError("standalone prepared matmul requires 'out' tensor")
+        if epilogue_tensors:
             raise BridgeError(
-                f"prepared handle {handle_id} is {kind!r}, not a matmul handle"
+                "standalone prepared matmul does not accept epilogue_tensors"
             )
+        validate_tensor_contract("out", out, dev, out_spec)
+    elif kind == "fused_matmul":
+        _, lhs_spec, rhs_spec, ep_specs = contract
+        validate_tensor_contract("lhs", lhs, dev, lhs_spec)
+        validate_tensor_contract("rhs", rhs, dev, rhs_spec)
+        if out is not None:
+            raise BridgeError("fused prepared matmul does not accept 'out' tensor")
+        if len(epilogue_tensors) != len(ep_specs):
+            raise BridgeError(
+                f"fused prepared matmul expected {len(ep_specs)} epilogue tensors, "
+                f"got {len(epilogue_tensors)}"
+            )
+        for idx, (t, spec) in enumerate(zip(epilogue_tensors, ep_specs, strict=True)):
+            validate_tensor_contract(f"epilogue[{idx}]", t, dev, spec)
     else:
-        if out is not None and (not out.is_cuda or out.device.index != dev):
-            raise BridgeError(f"matmul out on {out.device}, expected cuda:{dev}")
-        for idx, t in enumerate(epilogue_tensors):
-            if not t.is_cuda or t.device.index != dev:
-                raise BridgeError(
-                    f"matmul epilogue[{idx}] on {t.device}, expected cuda:{dev}"
-                )
+        raise BridgeError(
+            f"prepared handle {handle_id} is {kind!r}, not a matmul handle"
+        )
 
     if epilogue_ptrs_bytes is not None:
         ep_ptrs, ep_bytes = epilogue_ptrs_bytes

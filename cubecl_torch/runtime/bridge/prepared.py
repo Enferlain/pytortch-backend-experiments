@@ -43,8 +43,8 @@ _PREPARED_CONTRACTS: dict[int, dict[int, tuple]] = {}
 _MAX_PREPARED_CONTRACTS_PER_DEVICE = 2048
 
 
-def register_prepared_contract(dev: int, handle_id: int, contract: tuple) -> None:
-    d = int(dev)
+def register_prepared_contract(dev, handle_id: int, contract: tuple) -> None:
+    d = _device_index(dev)
     hid = int(handle_id)
     with _CONTRACT_LOCK:
         per_dev = _PREPARED_CONTRACTS.setdefault(d, {})
@@ -53,15 +53,22 @@ def register_prepared_contract(dev: int, handle_id: int, contract: tuple) -> Non
         per_dev[hid] = contract
 
 
-def get_prepared_contract(dev: int, handle_id: int) -> tuple | None:
+def get_prepared_contract(dev, handle_id: int) -> tuple | None:
+    d = _device_index(dev)
+    hid = int(handle_id)
     with _CONTRACT_LOCK:
-        per_dev = _PREPARED_CONTRACTS.get(int(dev))
-        return None if per_dev is None else per_dev.get(int(handle_id))
+        per_dev = _PREPARED_CONTRACTS.get(d)
+        if per_dev is None or hid not in per_dev:
+            return None
+        contract = per_dev.pop(hid)
+        per_dev[hid] = contract
+        return contract
 
 
-def pop_prepared_contract(dev: int, handle_id: int) -> None:
+def pop_prepared_contract(dev, handle_id: int) -> None:
+    d = _device_index(dev)
     with _CONTRACT_LOCK:
-        per_dev = _PREPARED_CONTRACTS.get(int(dev))
+        per_dev = _PREPARED_CONTRACTS.get(d)
         if per_dev is not None:
             per_dev.pop(int(handle_id), None)
 

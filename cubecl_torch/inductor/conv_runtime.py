@@ -375,6 +375,9 @@ def compile_conv_template(
             _ptr_align_bucket(lhs_nhwc),
             _ptr_align_bucket(rhs_nhwc),
             desc_key,
+            tuple(tuple(t.shape) for t in epilogue_tensors),
+            tuple(tuple(t.stride()) for t in epilogue_tensors),
+            tuple(t.dtype for t in epilogue_tensors),
             alias_sig,
             align_sig,
         )

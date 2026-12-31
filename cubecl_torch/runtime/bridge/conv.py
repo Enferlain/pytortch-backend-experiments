@@ -491,7 +491,9 @@ def launch_prepared_conv(
     """Launch a prepared standalone or fused-epilogue CubeK NHWC Conv2d handle
     after validating device, dtype, shape, stride, and bias compatibility.
 
-    Returns ``0`` on success or ``STALE_HANDLE_ERROR`` (2) if evicted.
+    Fails closed with ``BridgeError`` if prepared contract metadata for
+    ``handle_id`` is missing. Returns ``0`` on success or
+    ``STALE_HANDLE_ERROR`` (2) if evicted from the native table.
     """
     if not lhs.is_cuda or not rhs.is_cuda:
         raise BridgeError("conv inputs must be CUDA tensors")
@@ -500,63 +502,52 @@ def launch_prepared_conv(
         raise BridgeError(f"conv rhs on {rhs.device}, expected cuda:{dev}")
 
     contract = get_prepared_contract(dev, int(handle_id))
-    if contract is not None:
-        kind = contract[0]
-        if kind == "conv":
-            _, lhs_spec, rhs_spec, out_spec, bias_spec = contract
-            validate_tensor_contract("lhs", lhs, dev, lhs_spec)
-            validate_tensor_contract("rhs", rhs, dev, rhs_spec)
-            if out is None:
-                raise BridgeError("standalone prepared conv requires 'out' tensor")
-            if epilogue_tensors:
-                raise BridgeError(
-                    "standalone prepared conv does not accept epilogue_tensors"
-                )
-            validate_tensor_contract("out", out, dev, out_spec)
-            if bias_spec is None:
-                if bias is not None:
-                    raise BridgeError(
-                        "conv handle prepared without bias cannot receive bias at launch"
-                    )
-            else:
-                if bias is None:
-                    raise BridgeError(
-                        "conv handle prepared with bias requires bias tensor at launch"
-                    )
-                if bias.ndim != 1 or not bias.is_contiguous():
-                    raise BridgeError("conv bias must be a 1D contiguous tensor")
-                validate_tensor_contract("bias", bias, dev, bias_spec)
-        elif kind == "fused_conv":
-            _, lhs_spec, rhs_spec, ep_specs = contract
-            validate_tensor_contract("lhs", lhs, dev, lhs_spec)
-            validate_tensor_contract("rhs", rhs, dev, rhs_spec)
-            if out is not None or bias is not None:
-                raise BridgeError(
-                    "fused prepared conv does not accept 'out' or 'bias' tensors"
-                )
-            if len(epilogue_tensors) != len(ep_specs):
-                raise BridgeError(
-                    f"fused prepared conv expected {len(ep_specs)} epilogue tensors, "
-                    f"got {len(epilogue_tensors)}"
-                )
-            for idx, (t, spec) in enumerate(
-                zip(epilogue_tensors, ep_specs, strict=True)
-            ):
-                validate_tensor_contract(f"epilogue[{idx}]", t, dev, spec)
-        else:
+    if contract is None:
+        raise BridgeError(
+            f"missing prepared conv contract for handle {handle_id} on cuda:{dev}"
+        )
+    kind = contract[0]
+    if kind == "conv":
+        _, lhs_spec, rhs_spec, out_spec, bias_spec = contract
+        validate_tensor_contract("lhs", lhs, dev, lhs_spec)
+        validate_tensor_contract("rhs", rhs, dev, rhs_spec)
+        if out is None:
+            raise BridgeError("standalone prepared conv requires 'out' tensor")
+        if epilogue_tensors:
             raise BridgeError(
-                f"prepared handle {handle_id} is {kind!r}, not a conv handle"
+                "standalone prepared conv does not accept epilogue_tensors"
             )
-    else:
-        if out is not None and (not out.is_cuda or out.device.index != dev):
-            raise BridgeError(f"conv out on {out.device}, expected cuda:{dev}")
-        if bias is not None and (not bias.is_cuda or bias.device.index != dev):
-            raise BridgeError(f"conv bias on {bias.device}, expected cuda:{dev}")
-        for idx, t in enumerate(epilogue_tensors):
-            if not t.is_cuda or t.device.index != dev:
+        validate_tensor_contract("out", out, dev, out_spec)
+        if bias_spec is None:
+            if bias is not None:
                 raise BridgeError(
-                    f"conv epilogue[{idx}] on {t.device}, expected cuda:{dev}"
+                    "conv handle prepared without bias cannot receive bias at launch"
                 )
+        else:
+            if bias is None:
+                raise BridgeError(
+                    "conv handle prepared with bias requires bias tensor at launch"
+                )
+            if bias.ndim != 1 or not bias.is_contiguous():
+                raise BridgeError("conv bias must be a 1D contiguous tensor")
+            validate_tensor_contract("bias", bias, dev, bias_spec)
+    elif kind == "fused_conv":
+        _, lhs_spec, rhs_spec, ep_specs = contract
+        validate_tensor_contract("lhs", lhs, dev, lhs_spec)
+        validate_tensor_contract("rhs", rhs, dev, rhs_spec)
+        if out is not None or bias is not None:
+            raise BridgeError(
+                "fused prepared conv does not accept 'out' or 'bias' tensors"
+            )
+        if len(epilogue_tensors) != len(ep_specs):
+            raise BridgeError(
+                f"fused prepared conv expected {len(ep_specs)} epilogue tensors, "
+                f"got {len(epilogue_tensors)}"
+            )
+        for idx, (t, spec) in enumerate(zip(epilogue_tensors, ep_specs, strict=True)):
+            validate_tensor_contract(f"epilogue[{idx}]", t, dev, spec)
+    else:
+        raise BridgeError(f"prepared handle {handle_id} is {kind!r}, not a conv handle")
 
     if epilogue_ptrs_bytes is not None:
         ep_ptrs, ep_bytes = epilogue_ptrs_bytes
