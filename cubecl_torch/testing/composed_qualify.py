@@ -36,7 +36,12 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from cubecl_torch.testing.extrema_timing import DEVICES, PYTHON, REPO
+from cubecl_torch.testing.extrema_timing import (
+    PYTHON,
+    REPO,
+    resolve_cuda_device,
+    resolve_device_name,
+)
 from cubecl_torch.testing.stage3_qualify import distinct_prepared
 from cubecl_torch.testing.welford_band import (
     ALPHA,
@@ -858,11 +863,7 @@ def qualification_cases(suite="all"):
 
 
 def _gpu_index(torch_mod, gpu):
-    return next(
-        i
-        for i in range(torch_mod.cuda.device_count())
-        if torch_mod.cuda.get_device_name(i) == DEVICES[gpu]
-    )
+    return resolve_cuda_device(torch_mod, gpu)
 
 
 def make_inputs(torch_mod, case, *, seed=None, batch_count=None):
@@ -3264,7 +3265,9 @@ def _measure_cold_one(gpu, backend, case, pin=None):
     return res.get("cold", {})
 
 
-def cmd_timing(gpu, case_names, out_path, *, suite="all", include_cold=False):
+def cmd_timing(
+    gpu, case_names, out_path, *, suite="all", include_cold=False, skip_ncu=False
+):
     all_cases = [c for c in qualification_cases(suite=suite) if c["timing"]]
     if case_names:
         all_cases = [c for c in qualification_cases("all") if c["name"] in case_names]
@@ -3289,12 +3292,20 @@ def cmd_timing(gpu, case_names, out_path, *, suite="all", include_cold=False):
         cupti_cubecl = _measure_cupti_items(
             gpu, "cubecl", cubecl_items, cache_dir=shared_cubecl_cache
         )
-        print(f"[timing {gpu}] ncu Triton ({len(triton_items)} cases)...", flush=True)
-        ncu_triton = _measure_ncu_items(gpu, "triton", triton_items)
-        print(f"[timing {gpu}] ncu CubeCL ({len(cubecl_items)} items)...", flush=True)
-        ncu_cubecl = _measure_ncu_items(
-            gpu, "cubecl", cubecl_items, cache_dir=shared_cubecl_cache
-        )
+        if skip_ncu:
+            ncu_triton = {}
+            ncu_cubecl = {}
+        else:
+            print(
+                f"[timing {gpu}] ncu Triton ({len(triton_items)} cases)...", flush=True
+            )
+            ncu_triton = _measure_ncu_items(gpu, "triton", triton_items)
+            print(
+                f"[timing {gpu}] ncu CubeCL ({len(cubecl_items)} items)...", flush=True
+            )
+            ncu_cubecl = _measure_ncu_items(
+                gpu, "cubecl", cubecl_items, cache_dir=shared_cubecl_cache
+            )
 
     cold_cases = [
         "rmsnorm_fwd-float32-2048x4096-normal",
@@ -3331,7 +3342,12 @@ def cmd_timing(gpu, case_names, out_path, *, suite="all", include_cold=False):
                 ).get("first_call_ms"),
             }
 
-    report = {"gpu": gpu, "device": DEVICES[gpu], "cases": {}, "cold_first_call": cold}
+    report = {
+        "gpu": gpu,
+        "device": resolve_device_name(gpu),
+        "cases": {},
+        "cold_first_call": cold,
+    }
     for c in all_cases:
         n = c["name"]
         nt = ncu_triton.get(n, {})
@@ -3347,7 +3363,7 @@ def cmd_timing(gpu, case_names, out_path, *, suite="all", include_cold=False):
         native_ratio = round(n_us / t_us, 3) if (t_us and n_us) else None
         c_l = (nc.get("launches") or [{}])[0]
         t_l = (nt.get("launches") or [{}])[0]
-        sel = (nc.get("chosen") or [{}])[0].get("resolved")
+        sel = (nc.get("chosen") or cc.get("chosen") or [{}])[0].get("resolved")
         report["cases"][n] = {
             "case": c,
             "cubek_selected": sel,
@@ -3381,7 +3397,7 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_band = sub.add_parser("band")
-    p_band.add_argument("--gpu", choices=list(DEVICES), default="3080")
+    p_band.add_argument("--gpu", default="3080")
     p_band.add_argument("--suite", choices=("all", "m1", "m2a", "m2b"), default="all")
     p_band.add_argument("--out", type=Path)
     p_band.add_argument("--sweep-all", action="store_true")
@@ -3390,10 +3406,11 @@ def main(argv=None):
     p_band.add_argument("cases", nargs="*")
 
     p_time = sub.add_parser("timing")
-    p_time.add_argument("--gpu", choices=list(DEVICES), default="3080")
+    p_time.add_argument("--gpu", default="3080")
     p_time.add_argument("--suite", choices=("all", "m1", "m2a", "m2b"), default="m2a")
     p_time.add_argument("--out", type=Path)
     p_time.add_argument("--cold", action="store_true")
+    p_time.add_argument("--skip-ncu", action="store_true")
     p_time.add_argument("cases", nargs="*")
 
     p_tref = sub.add_parser("_triton_ref_worker")
@@ -3435,6 +3452,7 @@ def main(argv=None):
             args.out,
             suite=args.suite,
             include_cold=args.cold,
+            skip_ncu=args.skip_ncu,
         )
     elif args.cmd == "_triton_ref_worker":
         _triton_ref_worker(args.gpu, args.cases_json, args.out_pt)

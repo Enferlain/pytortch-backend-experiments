@@ -14,6 +14,7 @@ within one capture (bd memory measurement-environment)::
 
 import argparse
 import json
+import os
 import statistics
 import subprocess
 import sys
@@ -22,14 +23,56 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 PYTHON = {
-    "cubecl": str(REPO / ".venv/bin/python"),
-    "triton": "/home/imi/Projects/sd-scripts/.venv-wsl/bin/python",
+    "cubecl": os.environ.get("CUBECL_TORCH_PYTHON", str(REPO / ".venv/bin/python")),
+    "triton": os.environ.get(
+        "CUBECL_TORCH_TRITON_PYTHON",
+        "/home/imi/Projects/sd-scripts/.venv-wsl/bin/python",
+    ),
 }
 SHAPES = ((37, 129), (300, 4096), (8, 65539), (2, 1048579))
 DTYPES = ("float32", "bfloat16")
 OPS = ("amax", "amin")
 CALLS = 100
 DEVICES = {"3080": "NVIDIA GeForce RTX 3080", "3090": "NVIDIA GeForce RTX 3090"}
+
+
+def resolve_cuda_device(torch_mod, gpu: str) -> int:
+    """Resolve a GPU alias ('3080'/'3090'), index ('0'/'cuda:0'), 'auto', or
+    case-insensitive name substring (e.g. 'L4', 'RTX PRO 6000') to a CUDA index."""
+    count = torch_mod.cuda.device_count()
+    if count <= 0:
+        raise RuntimeError("no CUDA devices available")
+    spec = (gpu or "auto").strip()
+    if spec.lower() == "auto":
+        return 0
+    if spec in DEVICES:
+        target = DEVICES[spec]
+        for i in range(count):
+            if torch_mod.cuda.get_device_name(i) == target:
+                return i
+        names = [torch_mod.cuda.get_device_name(i) for i in range(count)]
+        raise RuntimeError(f"GPU alias {spec!r} ({target!r}) not found in {names}")
+    idx_text = spec[5:] if spec.lower().startswith("cuda:") else spec
+    if idx_text.isdigit():
+        idx = int(idx_text)
+        if 0 <= idx < count:
+            return idx
+        raise RuntimeError(f"CUDA device index {idx} out of range (count={count})")
+    needle = spec.lower()
+    for i in range(count):
+        if needle in torch_mod.cuda.get_device_name(i).lower():
+            return i
+    names = [torch_mod.cuda.get_device_name(i) for i in range(count)]
+    raise RuntimeError(f"no CUDA device matching {spec!r}; found {names}")
+
+
+def resolve_device_name(gpu: str, torch_mod=None) -> str:
+    """Return the human-readable CUDA device name for ``gpu``."""
+    if gpu in DEVICES:
+        return DEVICES[gpu]
+    if torch_mod is not None:
+        return torch_mod.cuda.get_device_name(resolve_cuda_device(torch_mod, gpu))
+    return gpu
 
 
 def measure(backend, gpu):
@@ -43,11 +86,7 @@ def measure(backend, gpu):
     import torch
     from torch.profiler import ProfilerActivity, profile
 
-    device = next(
-        i
-        for i in range(torch.cuda.device_count())
-        if torch.cuda.get_device_name(i) == DEVICES[gpu]
-    )
+    device = resolve_cuda_device(torch, gpu)
     torch.cuda.set_device(device)
 
     spin = spin_for(torch)
@@ -72,7 +111,11 @@ def measure(backend, gpu):
                     if e.device_type.name == "CUDA" and e.device_time > 0
                 )
                 results[f"{op}-{dtype}-{shape[0]}x{shape[1]}"] = total / CALLS
-    return {"backend": backend, "device": DEVICES[gpu], "us": results}
+    return {
+        "backend": backend,
+        "device": torch.cuda.get_device_name(device),
+        "us": results,
+    }
 
 
 def spin_for(torch):
@@ -160,11 +203,11 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="command", required=True)
     m = sub.add_parser("measure")
     m.add_argument("backend", choices=sorted(PYTHON))
-    m.add_argument("gpu", choices=sorted(DEVICES))
+    m.add_argument("gpu")
     r = sub.add_parser("run")
     r.add_argument("--rounds", type=int, default=3)
     r.add_argument("--out", required=True)
-    r.add_argument("--gpu", choices=sorted(DEVICES), default="3080")
+    r.add_argument("--gpu", default="3080")
     args = parser.parse_args(argv)
     if args.command == "measure":
         print(json.dumps(measure(args.backend, args.gpu)))

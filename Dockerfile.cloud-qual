@@ -1,0 +1,203 @@
+# syntax=docker/dockerfile:1
+# Layered Ubuntu 24.04 + CUDA 13.0 cloud qualification image for cubecl_torch.
+#
+# Build locally (zero cloud GPU cost):
+#   docker build -f Dockerfile.cloud-qual \
+#     --build-arg REPO_GIT_SHA="$(git rev-parse HEAD)" \
+#     --build-arg REPO_GIT_DIRTY="$(git status --porcelain | wc -l)" \
+#     -t cubecl-cloud-qual:latest .
+#
+# Dry-run locally on RTX 3080 before pushing to GCP Artifact Registry:
+#   docker run --rm --gpus all -e CUDA_DEVICE_ORDER=PCI_BUS_ID -e CUDA_VISIBLE_DEVICES=0 \
+#     -v "$PWD/out:/out" cubecl-cloud-qual:latest --profile smoke --gpu 3080 --out /out
+
+ARG CUDA_BASE_IMAGE=nvidia/cuda:13.0.0-base-ubuntu24.04
+ARG RUST_VERSION=1.99.1
+ARG PYTHON_VERSION=3.14.5t
+ARG INSTALL_NCU=1
+
+# ---------------------------------------------------------------------------
+# Stage 1: Cached runtime base (CUDA 13.0 + optional ncu + CPython 3.14t +
+# pinned torch==2.14.1+cu130 + triton==3.8.0 + isolated Triton-free .venv).
+# Rebuilds only when toolchain/wheel pins change.
+# ---------------------------------------------------------------------------
+FROM ${CUDA_BASE_IMAGE} AS base
+
+ARG INSTALL_NCU
+ARG PYTHON_VERSION
+ENV DEBIAN_FRONTEND=noninteractive \
+    UV_PYTHON_INSTALL_DIR=/opt/uv-python \
+    UV_LINK_MODE=copy \
+    PYTHONUNBUFFERED=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl \
+      git \
+      build-essential \
+      pkg-config \
+      openssl \
+      zstd \
+      tar \
+    && if [ "${INSTALL_NCU}" = "1" ]; then \
+         apt-get install -y --no-install-recommends nsight-compute-2025.3.1 \
+         && rm -rf /opt/nvidia/nsight-compute/2025.3.1/host; \
+       fi \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV PATH="/opt/nvidia/nsight-compute/2025.3.1:/usr/local/bin:${PATH}"
+
+COPY --from=ghcr.io/astral-sh/uv:0.13.10 /uv /usr/local/bin/uv
+
+RUN uv python install "${PYTHON_VERSION}"
+
+# Reference Triton environment (pinned PyTorch 2.14.1+cu130 + Triton 3.8.0 +
+# test/qualification packages + working Linux compute-sanitizer).
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv venv /opt/venv-triton --python "${PYTHON_VERSION}" && \
+    uv pip install --python /opt/venv-triton/bin/python \
+      --extra-index-url https://download.pytorch.org/whl/cu130 \
+      torch==2.14.1+cu130 \
+      triton==3.8.0 \
+      pytest==9.1.1 \
+      pytest-xdist==3.8.0 \
+      numpy==2.5.3 \
+      scipy==1.18.1 \
+      sympy==1.14.0 \
+      psutil==7.2.2 \
+      nvidia-cuda-sanitizer-api==13.5.76
+
+# Expose compute-sanitizer on PATH and symlink the legacy Triton path used by
+# older qualification scripts so every script works unmodified.
+RUN SAN_BIN="$(find /opt/venv-triton -type f -name compute-sanitizer | head -n 1)" && \
+    test -n "${SAN_BIN}" && \
+    chmod +x "${SAN_BIN}" && \
+    ln -sf "${SAN_BIN}" /usr/local/bin/compute-sanitizer && \
+    mkdir -p /home/imi/Projects/sd-scripts && \
+    ln -s /opt/venv-triton /home/imi/Projects/sd-scripts/.venv-wsl
+
+WORKDIR /workspace
+COPY scripts/isolate_python.py /workspace/scripts/isolate_python.py
+
+# Isolated Triton-free free-threaded .venv + version-matched CUDA 13.0 CCCL/CRT headers.
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv venv /workspace/.venv --python "${PYTHON_VERSION}" && \
+    /workspace/.venv/bin/python /workspace/scripts/isolate_python.py \
+      /opt/venv-triton/lib/python3.14t/site-packages && \
+    /workspace/.venv/bin/python -c "\
+import importlib.util, sys, torch; \
+assert sys._is_gil_enabled() is False, 'GIL must stay disabled in .venv'; \
+assert importlib.util.find_spec('triton') is None, 'triton must be absent from .venv'; \
+f = torch.compile(lambda x: x + 1, backend='eager'); \
+assert int(f(torch.tensor([1])).item()) == 2, 'TorchDynamo frame eval check failed'; \
+print('isolated .venv + TorchDynamo ABI OK:', sys.version, 'torch', torch.__version__, 'cuda', torch.version.cuda)"
+
+# ---------------------------------------------------------------------------
+# Stage 2: Native Rust/C builder on matching Ubuntu 24.04 (glibc 2.39).
+# Produces cubecl-stage0, libcubecl_stage0.so, libcubecl_torch_bridge.so,
+# libcubecl_torch_launcher.so, and source-state.json.
+# ---------------------------------------------------------------------------
+FROM ubuntu:24.04 AS rust-builder
+
+ARG RUST_VERSION
+ENV DEBIAN_FRONTEND=noninteractive \
+    RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH="/usr/local/cargo/bin:${PATH}"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl \
+      git \
+      build-essential \
+      pkg-config \
+      libssl-dev \
+      python3 \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+       | sh -s -- -y --profile minimal --default-toolchain "${RUST_VERSION}" \
+    && rustc --version && cargo --version
+
+WORKDIR /workspace
+
+COPY sources /workspace/sources
+COPY cubecl_torch/__init__.py /workspace/cubecl_torch/__init__.py
+COPY cubecl_torch/runtime/__init__.py /workspace/cubecl_torch/runtime/__init__.py
+COPY cubecl_torch/runtime/native.py /workspace/cubecl_torch/runtime/native.py
+COPY cubecl_torch/compiler/__init__.py /workspace/cubecl_torch/compiler/__init__.py
+COPY cubecl_torch/compiler/source.py /workspace/cubecl_torch/compiler/source.py
+COPY cubecl_torch/compiler/column_templates.json /workspace/cubecl_torch/compiler/column_templates.json
+COPY cubecl_torch/native /workspace/cubecl_torch/native
+
+# Record deterministic git state over sources/ so cubecl_torch.compiler.source
+# provenance verification passes natively inside the runtime image.
+RUN git init -b main && \
+    git config user.name "cloud-qual" && \
+    git config user.email "cloud-qual@local" && \
+    git add sources && \
+    GIT_AUTHOR_DATE="2026-01-01T00:00:00Z" \
+    GIT_COMMITTER_DATE="2026-01-01T00:00:00Z" \
+    git commit -q -m "container sources snapshot"
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    bash /workspace/cubecl_torch/native/build.sh
+
+# ---------------------------------------------------------------------------
+# Stage 3: Final lean qualification image (no Rust toolchain or Cargo target
+# intermediates; only the top repo layers change during rapid iteration).
+# ---------------------------------------------------------------------------
+FROM base AS final
+
+ARG REPO_GIT_SHA=unknown
+ARG REPO_GIT_DIRTY=unknown
+
+WORKDIR /workspace
+
+COPY --from=rust-builder /workspace/.git /workspace/.git
+COPY --from=rust-builder /workspace/sources /workspace/sources
+COPY --from=rust-builder \
+     /workspace/cubecl_torch/native/target/source-state.json \
+     /workspace/cubecl_torch/native/target/source-state.json
+COPY --from=rust-builder \
+     /workspace/cubecl_torch/native/target/release/cubecl-stage0 \
+     /workspace/cubecl_torch/native/target/release/cubecl-stage0
+COPY --from=rust-builder \
+     /workspace/cubecl_torch/native/target/release/libcubecl_stage0.so \
+     /workspace/cubecl_torch/native/target/release/libcubecl_stage0.so
+COPY --from=rust-builder \
+     /workspace/cubecl_torch/native/bridge/target/release/libcubecl_torch_bridge.so \
+     /workspace/cubecl_torch/native/bridge/target/release/libcubecl_torch_bridge.so
+COPY --from=rust-builder \
+     /workspace/cubecl_torch/native/libcubecl_torch_launcher.so \
+     /workspace/cubecl_torch/native/libcubecl_torch_launcher.so
+
+COPY pyproject.toml /workspace/pyproject.toml
+COPY cubecl_torch /workspace/cubecl_torch
+COPY scripts /workspace/scripts
+
+RUN /workspace/.venv/bin/python - <<PY
+import datetime, json
+from pathlib import Path
+Path("/workspace/.cloud_qual_provenance.json").write_text(json.dumps({
+    "repo_git_sha": "${REPO_GIT_SHA}",
+    "repo_git_dirty": "${REPO_GIT_DIRTY}",
+    "built_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+}, indent=2) + "\n")
+PY
+
+RUN PYTHONPATH=/workspace /workspace/.venv/bin/python -m cubecl_torch.compiler.source check && \
+    PYTHONPATH=/workspace /workspace/.venv/bin/python -c "\
+from cubecl_torch.runtime import native; \
+facts = native.dtype_facts(); \
+print('native provenance + dtype_facts OK:', len(facts), 'entries')"
+
+ENV PYTHONPATH=/workspace \
+    CUBECL_TORCH_PYTHON=/workspace/.venv/bin/python \
+    CUBECL_TORCH_TRITON_PYTHON=/opt/venv-triton/bin/python \
+    CUBECL_TORCH_CACHE_DIR=/tmp/cubecl_torch_cache \
+    TORCHINDUCTOR_CACHE_DIR=/tmp/torchinductor_cache \
+    TRITON_CACHE_DIR=/tmp/triton_cache
+
+ENTRYPOINT ["/workspace/.venv/bin/python", "/workspace/scripts/cloud_qualify.py"]
+CMD ["--profile", "standard", "--gpu", "auto", "--out", "/out"]

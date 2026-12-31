@@ -27,7 +27,12 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from cubecl_torch.testing.extrema_timing import DEVICES, PYTHON, REPO
+from cubecl_torch.testing.extrema_timing import (
+    PYTHON,
+    REPO,
+    resolve_cuda_device,
+    resolve_device_name,
+)
 
 # Plain row-sum band cases covering short, odd, few-row, medium, and long rows
 # across float32, float16, and bfloat16 (normal and offset data).
@@ -101,11 +106,7 @@ TIMING_FAMILY_CASES = [
 
 
 def _gpu_index(torch, gpu):
-    return next(
-        i
-        for i in range(torch.cuda.device_count())
-        if torch.cuda.get_device_name(i) == DEVICES[gpu]
-    )
+    return resolve_cuda_device(torch, gpu)
 
 
 def distinct_prepared(info, *, include_atomic=False):
@@ -983,10 +984,10 @@ from cubecl_torch.compiler.plan import CUBEK_REDUCE, FUSED_REDUCE
 import cubecl_torch.inductor as ci
 ci.install()
 from cubecl_torch.inductor import tuning
-from cubecl_torch.testing.extrema_timing import DEVICES
+from cubecl_torch.testing.extrema_timing import resolve_cuda_device
 from cubecl_torch.testing.stage3_qualify import _expected_impl, _verify_execution, pin_per_stage
 
-dev = next(i for i in range(torch.cuda.device_count()) if torch.cuda.get_device_name(i) == DEVICES[gpu])
+dev = resolve_cuda_device(torch, gpu)
 torch.cuda.set_device(dev)
 
 dtype = getattr(torch, payload["dtype"])
@@ -1270,8 +1271,8 @@ else:
     from cubecl_torch.testing.stage3_qualify import _expected_impl, _verify_execution
     compile_backend = "inductor"
 
-from cubecl_torch.testing.extrema_timing import DEVICES
-dev = next(i for i in range(torch.cuda.device_count()) if torch.cuda.get_device_name(i) == DEVICES[gpu])
+from cubecl_torch.testing.extrema_timing import resolve_cuda_device
+dev = resolve_cuda_device(torch, gpu)
 torch.cuda.set_device(dev)
 
 dtype = getattr(torch, spec["dtype"])
@@ -1393,7 +1394,7 @@ print(json.dumps({
         return json.loads(proc.stdout.strip().splitlines()[-1])
 
 
-def cmd_timing(gpu, mode, out_path, labels=None, rule_only=False):
+def cmd_timing(gpu, mode, out_path, labels=None, rule_only=False, skip_ncu=False):
     """Measures Triton vs CubeK ``select.rs`` rule vs best qualified candidates
     separating kernel-only ``ncu`` time, complete device execution time (incl.
     workspace memsets), warm host dispatch latency, and cold first-call time."""
@@ -1444,7 +1445,11 @@ def cmd_timing(gpu, mode, out_path, labels=None, rule_only=False):
     for w in workloads:
         label = w["label"]
         print(f"=== Timing {gpu} {label} ===", flush=True)
-        triton_ncu = _measure_ncu_one(gpu, mode, "triton", w)
+        triton_ncu = (
+            {"status": "skipped", "error": "skip_ncu"}
+            if skip_ncu
+            else _measure_ncu_one(gpu, mode, "triton", w)
+        )
         triton_full = _measure_complete_device_and_host(gpu, mode, "triton", w)
         print(
             f"  {'TRITON':55s} ncu={triton_ncu.get('kernel_only_us')}us "
@@ -1529,7 +1534,11 @@ def cmd_timing(gpu, mode, out_path, labels=None, rule_only=False):
 
         isolated = configs[:2]
         batched = configs[2:]
-        batch_ncu = _measure_ncu_batch(gpu, mode, w, batched) if batched else {}
+        batch_ncu = (
+            {cname: {"status": "skipped", "error": "skip_ncu"} for cname, _ in batched}
+            if skip_ncu
+            else (_measure_ncu_batch(gpu, mode, w, batched) if batched else {})
+        )
         batch_full = _measure_complete_batch(gpu, mode, w, batched) if batched else {}
 
         for cname, smap in configs:
@@ -1539,8 +1548,12 @@ def cmd_timing(gpu, mode, out_path, labels=None, rule_only=False):
                     full_res = _measure_complete_device_and_host(
                         gpu, mode, "cubecl", spec, cache_dir=shared_cache
                     )
-                    ncu_res = _measure_ncu_one(
-                        gpu, mode, "cubecl", spec, cache_dir=shared_cache
+                    ncu_res = (
+                        {"status": "skipped", "error": "skip_ncu"}
+                        if skip_ncu
+                        else _measure_ncu_one(
+                            gpu, mode, "cubecl", spec, cache_dir=shared_cache
+                        )
                     )
             else:
                 ncu_res = batch_ncu[cname]
@@ -1614,10 +1627,10 @@ def cmd_band_families(gpu, out_path):
     # and matched split_reductions setting.
     triton_script = r"""
 import json, sys, torch
-from cubecl_torch.testing.extrema_timing import DEVICES
+from cubecl_torch.testing.extrema_timing import resolve_cuda_device
 gpu, cases_json = sys.argv[1:]
 cases = json.loads(cases_json)
-dev = next(i for i in range(torch.cuda.device_count()) if torch.cuda.get_device_name(i) == DEVICES[gpu])
+dev = resolve_cuda_device(torch, gpu)
 torch.cuda.set_device(dev)
 out = {}
 for c in cases:
@@ -1757,7 +1770,7 @@ def cmd_varied_fused(gpu, out_path):
     script = r"""
 import json, sys, torch
 import torch.nn.functional as F
-from cubecl_torch.testing.extrema_timing import DEVICES
+from cubecl_torch.testing.extrema_timing import resolve_cuda_device
 gpu, backend = sys.argv[1:]
 if backend == "cubecl":
     from cubecl_torch.runtime import bridge, guard
@@ -1769,7 +1782,7 @@ else:
     bridge = None
     compile_backend = "inductor"
 
-dev = next(i for i in range(torch.cuda.device_count()) if torch.cuda.get_device_name(i) == DEVICES[gpu])
+dev = resolve_cuda_device(torch, gpu)
 torch.cuda.set_device(dev)
 g = torch.Generator(device="cpu").manual_seed(42)
 def rn(*sh, dt=torch.float32):
@@ -1840,7 +1853,7 @@ print(json.dumps(out))
         .stdout.strip()
         .splitlines()[-1]
     )
-    report = {"gpu": gpu, "device": DEVICES[gpu], "cases": {}}
+    report = {"gpu": gpu, "device": resolve_device_name(gpu), "cases": {}}
     for name in t_res:
         tu = t_res[name]["complete_device_us"]
         cu = c_res[name]["complete_device_us"]
@@ -1873,30 +1886,31 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_bp = sub.add_parser("band-plain")
-    p_bp.add_argument("--gpu", choices=sorted(DEVICES), default="3080")
+    p_bp.add_argument("--gpu", default="3080")
     p_bp.add_argument("--out", type=Path)
     p_bp.add_argument("--all", action="store_true", dest="all_cases")
     p_bp.add_argument("--rule-only", action="store_true")
     p_bp.add_argument("names", nargs="*")
 
     p_bf = sub.add_parser("band-fused")
-    p_bf.add_argument("--gpu", choices=sorted(DEVICES), default="3080")
+    p_bf.add_argument("--gpu", default="3080")
     p_bf.add_argument("--out", type=Path)
     p_bf.add_argument("names", nargs="*")
 
     p_bfam = sub.add_parser("band-families")
-    p_bfam.add_argument("--gpu", choices=sorted(DEVICES), default="3080")
+    p_bfam.add_argument("--gpu", default="3080")
     p_bfam.add_argument("--out", type=Path)
 
     p_vf = sub.add_parser("varied-fused")
-    p_vf.add_argument("--gpu", choices=sorted(DEVICES), default="3080")
+    p_vf.add_argument("--gpu", default="3080")
     p_vf.add_argument("--out", type=Path)
 
     p_t = sub.add_parser("timing")
-    p_t.add_argument("--gpu", choices=sorted(DEVICES), default="3080")
+    p_t.add_argument("--gpu", default="3080")
     p_t.add_argument("--mode", choices=("plain", "fused", "families"), required=True)
     p_t.add_argument("--out", type=Path)
     p_t.add_argument("--rule-only", action="store_true")
+    p_t.add_argument("--skip-ncu", action="store_true")
     p_t.add_argument("labels", nargs="*")
 
     p_w = sub.add_parser("_ncu_worker")
@@ -1926,7 +1940,14 @@ def main(argv=None):
     elif args.cmd == "varied-fused":
         cmd_varied_fused(args.gpu, args.out)
     elif args.cmd == "timing":
-        cmd_timing(args.gpu, args.mode, args.out, args.labels, rule_only=args.rule_only)
+        cmd_timing(
+            args.gpu,
+            args.mode,
+            args.out,
+            args.labels,
+            rule_only=args.rule_only,
+            skip_ncu=args.skip_ncu,
+        )
     elif args.cmd == "_ncu_worker":
         _run_ncu_worker(args.gpu, args.mode, args.backend, args.spec)
     elif args.cmd == "_ncu_worker_batch":
