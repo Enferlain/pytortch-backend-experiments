@@ -229,7 +229,7 @@ fn the_output_is_written_in_lines_where_its_cells_run_together() {
     assert!(written(&of(BackwardData, 1, ConvBias::Absent)) > 1);
     assert_eq!(written(&of(BackwardWeight, 1, ConvBias::Absent)), 1);
     assert_eq!(written(&of(BackwardData, 2, ConvBias::Absent)), 1);
-    assert_eq!(written(&of(Forward, 1, ConvBias::PerChannel)), 1);
+    assert!(written(&of(Forward, 1, ConvBias::PerChannel)) > 1);
     let mut channels_first = of(Forward, 1, ConvBias::Absent);
     channels_first.alignments.out =
         ElemAlignment::new(&[2, 56, 56, 64], &[64 * 56 * 56, 56, 1, 56 * 56]);

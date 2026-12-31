@@ -22,22 +22,22 @@ mod routines;
 mod spatial;
 mod tensors;
 
+pub use binding::{ConvBinding, ConvSinkBinding};
 pub use candidate::CubeStagedConvCandidate;
 pub use decline::ConvDecline;
 pub use key::CubeStagedConvTuneKey;
 pub use partitioning::ConvCoverage;
 pub use prepared::CubeStagedConvPrepared;
-pub use problem::ConvBias;
+pub use problem::{ConvBias, ConvProblem};
 pub use roles::ConvFlatten;
 pub use routines::{ConvRoutineKind, CubeStagedConvSettings};
 pub use spatial::SpatialDim;
-pub use tensors::ConvTensors;
+pub use tensors::{ConvOperands, ConvOutput, ConvTensors};
 
-pub(crate) use binding::ConvBinding;
 pub(crate) use launcher::ConvLauncher;
 pub(crate) use partitioning::InstructionShape;
 pub(crate) use preparer::CubeStagedConvPreparer;
-pub(crate) use problem::{B, CI, CO, ConvDimension, ConvProblem, G, P, SpatialDimCount};
+pub(crate) use problem::{B, CI, CO, ConvDimension, G, P, SpatialDimCount};
 pub(crate) use roles::{
     ChannelAxis, ConvChannelOperands, ConvGather, ConvGrouping, ConvPhasing, ConvRoles,
 };

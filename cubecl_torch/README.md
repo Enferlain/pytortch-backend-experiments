@@ -11,11 +11,11 @@ Dependencies point downwards only; `testing/test_layers.py` enforces it.
 
 | Layer | Contents |
 | --- | --- |
-| `runtime/` | `KernelArtifact` contract, contract-driven validation, capture-safe launch on the current stream (with per-device `_metadata_pool` isolation and parameter-only `stage5_write_words` metadata writes during CUDA graph capture), integrity-checked artifact cache, provenance check, opt-in tracing, GIL/Triton guard, and the in-process CubeCL/CubeK runtime bridge (`bridge/`) |
+| `runtime/` | `KernelArtifact` contract, contract-driven validation, capture-safe launch on the current stream (with per-device `_metadata_pool` isolation and parameter-only `stage5_write_words` metadata writes during CUDA graph capture), version-verified CUDA 13.0 CCCL/CRT header discovery (`toolkit.py`), integrity-checked artifact cache, provenance check, opt-in tracing, GIL/Triton guard, and the in-process CubeCL/CubeK runtime bridge (`bridge/`, including `matmul.py` and `conv.py`) |
 | `compiler/` | descriptor validation, schema-5 packets, indexing model, physical plans, Rust/NVRTC adapter, descriptor-to-contract binding, the sources' recorded state (`source.py`) |
-| `inductor/` | `install()` (pinned overlay), `compile_backend` (`mode="default"\|"reduce-overhead"`, validated CUDA-graph `options`, `.reset()`), and `configure_backend(...)` (`backend`); admission at backend selection, pre-fusion and fusion with the shared op table (`admission`); explicit strict/graceful fallback policy, decoupled CPU dispatch policy, Gate A/B eligibility, `EagerFallbackOutputCode`, and 5-way `FallbackRecorder` (`fallback.py`); targeted Pass 1 pre-lowering and bounded Pass 2 origin-guided ATen `FallbackKernel` recovery (`node_fallback.py`); the Inductor kernel, ops handler and scheduling (`codegen`); generic CubeK candidate integration (`bridged.py`, `operand_layout.py`); candidate legality, reduction policy, legacy plans, capture-safe first-use tuning |
+| `inductor/` | `install()` (pinned overlay), `compile_backend` (`mode="default"\|"reduce-overhead"\|"max-autotune"\|"max-autotune-no-cudagraphs"`, validated CUDA-graph and `max_autotune`/`max_autotune_gemm` `options`, `.reset()`), and `configure_backend(...)` (`backend`); admission at backend selection, pre-fusion and fusion with the shared op table (`admission`); explicit strict/graceful fallback policy, decoupled CPU dispatch policy, Gate A/B eligibility, `EagerFallbackOutputCode`, and 5-way `FallbackRecorder` (`fallback.py`); targeted Pass 1 pre-lowering and bounded Pass 2 origin-guided ATen `FallbackKernel` recovery (`node_fallback.py`); the Inductor kernel, ops handler and scheduling (`codegen`); deferred matmul (`mm`/`addmm`/`bmm`/`baddbmm`) and native NHWC `conv2d` (`fwd`/`dX`/`dW`) templates with fused epilogues and competitive `max_autotune` (`templates.py`, `matmul_runtime.py`, `conv_runtime.py`, `choices.py`); generic CubeK candidate integration (`bridged.py`, `operand_layout.py`); candidate legality, reduction policy, legacy plans, capture-safe first-use tuning |
 | `ops/` | `torch.library` registration over artifacts; proof op `cubecl_torch::sin_plus_one` |
-| `native/` | Rust descriptor compiler (`cubecl-stage0`), CUDA driver launcher, and in-process runtime bridge (`native/bridge/`, driving tile-stack `cubek-reduce` via generic `ReduceCandidate` + `fusion.rs` and `ComposeCandidate` + `composed/`, `cubek-scan` via `scan/` + `scan_ffi.rs`, and `cubek-sort` via `sort/` + `sort_ffi.rs`); built from `sources/cubecl` and `sources/cubek` |
+| `native/` | Rust descriptor compiler (`cubecl-stage0`), CUDA driver launcher, and in-process runtime bridge (`native/bridge/`, driving unified `cubek-compose` `CompiledComposeLaunch` across `cubek-reduce` via generic `ReduceCandidate` + `fusion.rs` and `ComposeCandidate` + `composed/`, `cubek-matmul` via `matmul.rs` + `matmul_ffi.rs`, `cubek-convolution` via `conv.rs` + `conv_ffi.rs`, `cubek-scan` via `scan/` + `scan_ffi.rs`, and `cubek-sort` via `sort/` + `sort_ffi.rs`); built from `sources/cubecl` and `sources/cubek` |
 | `testing/` | tests, corpus runner (`equivalence.py`), structural manifest, gate contract inventory, and tile-stack qualification harnesses (`stage3_qualify.py`, `composed_qualify.py`) |
 
 The descriptor compiler in `native/src/`. The JSON `schema` numbers (1–5) are data-format
@@ -102,10 +102,13 @@ import torch
 import cubecl_torch.inductor
 
 cubecl_torch.inductor.install()  # before anything imports torch._inductor
-# Strict mode (default, fail-fast for qualification) or CUDA graph capture:
+# Strict mode (default, fail-fast for qualification), CUDA graphs, or max-autotune:
 f_strict = torch.compile(fn, backend=cubecl_torch.inductor.compile_backend)
 f_graphs = torch.compile(
     fn, backend=cubecl_torch.inductor.compile_backend, mode="reduce-overhead"
+)
+f_autotune = torch.compile(
+    fn, backend=cubecl_torch.inductor.compile_backend, mode="max-autotune-no-cudagraphs"
 )
 
 # Graceful GIL-free fallback + decoupled CPU policy + 5-way provenance

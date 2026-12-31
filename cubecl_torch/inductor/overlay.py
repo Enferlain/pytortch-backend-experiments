@@ -206,21 +206,124 @@ def _install(precision_casts):
         self._render_caller = caller""",
             ),
         ],
+        "kernel/conv.py": [
+            (
+                """    node, _ = autotune_select_algorithm("convolution", choices, args, layout)
+    return node""",
+                """    if hasattr(V.choices, "maybe_append_conv_choices"):
+        V.choices.maybe_append_conv_choices(
+            choices,
+            x,
+            weight,
+            layout,
+            stride=stride,
+            padding=padding,
+            dilation=dilation,
+            transposed=transposed,
+            output_padding=output_padding,
+            groups=groups,
+        )
+    node, _ = autotune_select_algorithm("convolution", choices, args, layout)
+    return node""",
+            ),
+            (
+                """    torch.ops.aten.convolution_backward.out(
+        out1=None,
+        out2=out,
+        out3=None,
+        grad_output=go_t,
+        input=x_t,
+        weight=dummy_weight,
+        bias_sizes=None,
+        stride=stride,
+        padding=padding,
+        dilation=dilation,
+        transposed=transposed,
+        output_padding=output_padding,
+        groups=groups,
+        output_mask=(False, True, False),
+    )""",
+                """    _, dw, _ = torch.ops.aten.convolution_backward(
+        go_t,
+        x_t,
+        dummy_weight,
+        None,
+        list(stride),
+        list(padding),
+        list(dilation),
+        transposed,
+        list(output_padding),
+        groups,
+        (False, True, False),
+    )
+    out.copy_(dw)""",
+            ),
+            (
+                """    torch.ops.aten.convolution_backward.out(
+        out1=out,
+        out2=None,
+        out3=None,
+        grad_output=go_t,
+        input=dummy_input,
+        weight=w_t,
+        bias_sizes=None,
+        stride=stride,
+        padding=padding,
+        dilation=dilation,
+        transposed=transposed,
+        output_padding=output_padding,
+        groups=groups,
+        output_mask=(True, False, False),
+    )""",
+                """    dx, _, _ = torch.ops.aten.convolution_backward(
+        go_t,
+        dummy_input,
+        w_t,
+        None,
+        list(stride),
+        list(padding),
+        list(dilation),
+        transposed,
+        list(output_padding),
+        groups,
+        (True, False, False),
+    )
+    out.copy_(dx)""",
+            ),
+            (
+                """    # Fallback when no TRITON choices available, i.e., ndim != 2, backend config = ATEN,...
+    if not has_triton_dx_choices and not has_triton_dw_choices:""",
+                """    if hasattr(V.choices, "maybe_append_conv_backward_choices"):
+        added_dx, added_dw = V.choices.maybe_append_conv_backward_choices(
+            choices_dx,
+            choices_dw,
+            grad_out,
+            input,
+            weight,
+            layout_dx,
+            layout_dw,
+            stride=stride,
+            padding=padding,
+            dilation=dilation,
+            transposed=transposed,
+            output_padding=output_padding,
+            groups=groups,
+            output_mask=output_mask,
+        )
+        has_triton_dx_choices = has_triton_dx_choices or added_dx
+        has_triton_dw_choices = has_triton_dw_choices or added_dw
+
+    # Fallback when no TRITON choices available, i.e., ndim != 2, backend config = ATEN,...
+    if not has_triton_dx_choices and not has_triton_dw_choices:""",
+            ),
+        ],
         "select_algorithm.py": [
             (
                 """        if return_multi_template and (config.max_autotune or config.max_autotune_gemm):""",
                 """        if any(getattr(c, "is_cubecl_template", False) for c in choices):
-            def _cubecl_deferred_timings(hint_override: int | None = None):
-                return {}
+            from cubecl_torch.inductor.templates import make_cubecl_multi_template_buffer
 
-            multi_buf = torch._inductor.ir.MultiTemplateBuffer(
-                layout,
-                input_nodes,
-                _cubecl_deferred_timings,
-                choices,
-                OrderedSet(),
-            )
-            multi_buf.allow_prologue_fusion = False
+            multi_buf = make_cubecl_multi_template_buffer(layout, input_nodes, choices)
             return (torch._inductor.ir.TensorBox.create(multi_buf), None)
 
         if return_multi_template and (config.max_autotune or config.max_autotune_gemm):""",
@@ -387,6 +490,7 @@ def _install(precision_casts):
             in {
                 "choices.py",
                 "ir.py",
+                "kernel/conv.py",
                 "select_algorithm.py",
                 "fx_passes/post_grad.py",
             }

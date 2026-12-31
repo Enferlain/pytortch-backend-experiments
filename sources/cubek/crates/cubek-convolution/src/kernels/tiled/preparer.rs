@@ -4,10 +4,11 @@ use crate::kernels::tiled::{
 };
 use cubecl::tile::launch::Decline;
 use cubek_compose::settings::ScopeSettings;
-use cubek_compose::{PreparedLaunch, WorkspacePolicy};
+use cubek_compose::{PreparedLaunch, PreparedSink, WorkspacePolicy};
 use cubek_std::Hardware;
 use cubek_std::microkernel::KernelEstimate;
 use cubek_std::routine::EstimatedProblem;
+use cubek_std::sink::SinkContract;
 
 /// Prepares, keeps and launches the cube staged routine at one setting on one device. Clones share
 /// the launches it prepared through `cubek-compose`'s structural planner cache.
@@ -72,6 +73,50 @@ impl CubeStagedConvPreparer {
         let operands = tensors.clone().into_operands();
         let launcher = prepared.launcher(&operands.client)?;
         ConvBinding::bind(launcher, operands, &problem, &prepared).map(drop)
+    }
+
+    /// Prepares this setting for concrete `problem` (applying this setting's flatten policy).
+    pub fn prepare_problem(
+        &self,
+        problem: &ConvProblem,
+    ) -> Result<CubeStagedConvPrepared, Decline> {
+        let problem = problem.clone().with_flatten(self.settings.flatten);
+        let prepared =
+            PreparedLaunch::prepare_composable(&self.hw, &problem, &self.scope_settings)?;
+        Ok(CubeStagedConvPrepared::new(&problem, &prepared))
+    }
+
+    /// Prepares this setting for concrete `problem` and computes its analytical [`KernelEstimate`].
+    pub fn prepare_problem_estimated(
+        &self,
+        problem: &ConvProblem,
+    ) -> Result<(CubeStagedConvPrepared, KernelEstimate), Decline> {
+        let problem = problem.clone().with_flatten(self.settings.flatten);
+        let prepared = PreparedLaunch::prepare_composable_estimated(
+            &self.hw,
+            &problem,
+            &self.scope_settings,
+            WorkspacePolicy::Absent,
+            None,
+        )?;
+        let mut estimate = prepared.estimate().cloned().ok_or(Decline::Unserved {
+            why: "cubek-convolution: prepared stage missing analytical estimate",
+        })?;
+        estimate.demand = Some(problem.demand());
+        Ok((CubeStagedConvPrepared::new(&problem, &prepared), estimate))
+    }
+
+    /// Prepares a validated [`PreparedSink`] streaming `tensors`' output into a caller-supplied
+    /// [`DestinationLaunch`](cubecl::tile::launch::DestinationLaunch) under `contract`.
+    pub fn prepare_sink(
+        &self,
+        tensors: ConvTensors,
+        contract: SinkContract,
+    ) -> Result<PreparedSink, Decline> {
+        let problem = tensors.problem().with_flatten(self.settings.flatten);
+        let prepared =
+            PreparedLaunch::prepare_composable(&self.hw, &problem, &self.scope_settings)?;
+        ConvBinding::prepare_sink(&self.hw, &prepared, &problem, tensors, contract)
     }
 
     /// The launch prepared for the problem `key` describes, or `None` where the routine declines

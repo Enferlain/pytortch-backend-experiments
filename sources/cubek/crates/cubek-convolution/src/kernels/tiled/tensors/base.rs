@@ -1,5 +1,5 @@
-use super::ConvOperands;
 use super::axes;
+use super::{ConvOperands, ConvOutput};
 use crate::components::ConvolutionOperation;
 use crate::kernels::tiled::{
     B, CO, ChannelAxis, ConvChannelOperands, ConvDecline, ConvGrouping, ConvProblem, ConvRoles,
@@ -8,6 +8,7 @@ use crate::launch::{ConvolutionInputs, SpatialWindow};
 use cubecl::client::Client;
 use cubecl::ir::ElemType;
 use cubecl::prelude::TensorBinding;
+use cubecl::tile::Geometry;
 use cubecl::tile::launch::Decline;
 use cubecl::tune::Work;
 use cubek_matmul::definition::MatmulElems;
@@ -137,6 +138,50 @@ impl ConvTensors {
         Self::checked(operation, client, operands, None, in_grad, window, dtypes)
     }
 
+    /// The forward convolution of `input` and `weight` streaming into an external sink of logical
+    /// row-major shape `out_shape` (no materialized output buffer), each element as `dtypes` says.
+    pub fn forward_sink(
+        client: &Client,
+        input: InputBinding,
+        weight: InputBinding,
+        out_shape: &[usize],
+        window: &[SpatialWindow],
+        dtypes: MatmulElems,
+    ) -> Result<Self, Decline> {
+        Self::sink(
+            client,
+            ConvolutionOperation::Forward,
+            [input, weight],
+            out_shape,
+            window,
+            dtypes,
+        )
+    }
+
+    /// A convolution of `operation` over `[input, rhs]` streaming into an external sink of logical
+    /// row-major shape `out_shape` (no materialized output buffer), each element as `dtypes` says.
+    pub fn sink(
+        client: &Client,
+        operation: ConvolutionOperation,
+        [input, rhs]: [InputBinding; 2],
+        out_shape: &[usize],
+        window: &[SpatialWindow],
+        dtypes: MatmulElems,
+    ) -> Result<Self, Decline> {
+        if operation == ConvolutionOperation::BackwardData
+            && window.iter().any(|w| w.stride > 1 && w.dilation > 1)
+        {
+            return Err(ConvDecline::DataBackwardStridedDilated.into());
+        }
+        let normal = |operand| match operand {
+            InputBinding::Normal(tensor, elem) => Ok((tensor, elem)),
+            InputBinding::Quantized { .. } => Err(Decline::from(ConvDecline::Quantized)),
+        };
+        let ((input, _), (rhs, _)) = (normal(input)?, normal(rhs)?);
+        let out = ConvOutput::Sink(Geometry::row_major(out_shape));
+        Self::stated_with_output(operation, client, [input, rhs], out, window, dtypes)
+    }
+
     /// Whether the output holds no element, so a launch has nothing to compute.
     pub fn is_empty(&self) -> bool {
         self.operands.writes_nothing()
@@ -160,13 +205,13 @@ impl ConvTensors {
 
 impl ConvTensors {
     /// These tensors as the buffers they bind.
-    pub(crate) fn into_operands(self) -> ConvOperands {
+    pub fn into_operands(self) -> ConvOperands {
         self.operands
     }
 
     /// The problem these tensors state. Their shapes are already the roles' views, as the checks
     /// that built them read each dim through those views.
-    pub(crate) fn problem(&self) -> ConvProblem {
+    pub fn problem(&self) -> ConvProblem {
         let stated = ConvProblem::stated_by(
             &self.operands,
             self.operation,
@@ -215,28 +260,52 @@ impl ConvTensors {
         window: &[SpatialWindow],
         dtypes: MatmulElems,
     ) -> Result<Self, Decline> {
+        Self::stated_with_output(
+            operation,
+            client,
+            [input, rhs],
+            ConvOutput::Bound(out),
+            window,
+            dtypes,
+        )
+    }
+
+    fn stated_with_output(
+        operation: ConvolutionOperation,
+        client: &Client,
+        [input, rhs]: [TensorBinding; 2],
+        out: ConvOutput,
+        window: &[SpatialWindow],
+        dtypes: MatmulElems,
+    ) -> Result<Self, Decline> {
         if !matches!(dtypes.acc_global, ElemType::Float(_)) {
             return Err(ConvDecline::OutputElement.into());
         }
         let rank = window.len() + 2;
-        if [&input, &rhs, &out]
-            .iter()
-            .any(|tensor| tensor.shape.len() != rank)
-        {
+        if input.shape.len() != rank || rhs.shape.len() != rank || out.shape().len() != rank {
             return Err(ConvDecline::RankMismatch.into());
         }
         let channels = ConvChannelOperands::of(operation)?;
         let shapes = MatmulOperands {
             lhs: &input.shape[..],
             rhs: &rhs.shape[..],
-            out: &out.shape[..],
+            out: out.shape(),
         };
         let grouping = channels.grouping(&shapes)?;
         let roles = ConvRoles::of(operation, grouping, window)?;
         let input = axes::split(&roles, MatmulOperand::Lhs, input)?;
         let rhs = axes::split(&roles, MatmulOperand::Rhs, rhs)?;
-        let out = axes::split(&roles, MatmulOperand::Out, out)?;
-        let (rhs, out) = (axes::rhs_view(&roles, rhs)?, axes::out_view(&roles, out)?);
+        let out = match out {
+            ConvOutput::Bound(t) => {
+                let t = axes::split(&roles, MatmulOperand::Out, t)?;
+                ConvOutput::Bound(axes::out_view(&roles, t)?)
+            }
+            ConvOutput::Sink(g) => {
+                let g = axes::split_geometry(&roles, MatmulOperand::Out, g);
+                ConvOutput::Sink(axes::out_view_geometry(&roles, g))
+            }
+        };
+        let rhs = axes::rhs_view(&roles, rhs)?;
         let extents = &roles.extents;
         let channels = |dimension| {
             (dimension == roles.inner.lhs).then_some(
@@ -254,7 +323,7 @@ impl ConvTensors {
             ),
         ];
         if let Some(&(_, declined, _)) = checks.iter().find(|&&(dimension, _, extent)| {
-            !axes::agree_on(&roles, dimension, extent, [&rhs, &out])
+            !axes::agree_on(&roles, dimension, extent, [&rhs.shape[..], out.shape()])
         }) {
             return Err(declined.into());
         }

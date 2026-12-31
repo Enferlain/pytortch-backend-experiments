@@ -16,6 +16,7 @@ pub struct CubeStagedConvPrepared {
     /// geometry.
     compiled: (CompositionBlueprint, Option<[usize; 3]>, bool, CubeDim),
     coverage: ConvCoverage,
+    prepared: PreparedLaunch,
 }
 
 impl CubeStagedConvPrepared {
@@ -27,6 +28,11 @@ impl CubeStagedConvPrepared {
     /// The units each cube of the launch spawns.
     pub fn cube_dim(&self) -> CubeDim {
         self.compiled.3
+    }
+
+    /// The shared `cubek-compose` [`PreparedLaunch`] backing this prepared convolution.
+    pub fn prepared_launch(&self) -> &PreparedLaunch {
+        &self.prepared
     }
 }
 
@@ -41,6 +47,7 @@ impl CubeStagedConvPrepared {
                 prepared.masks_out(),
                 prepared.grid().launch.cube_dim,
             ),
+            prepared: prepared.clone(),
         }
     }
 }

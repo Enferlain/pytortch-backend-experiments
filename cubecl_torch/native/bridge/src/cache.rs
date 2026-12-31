@@ -1,6 +1,7 @@
 //! Per-device bounded prepared-handle table and composed physical launcher cache.
 
 use crate::composed;
+use crate::conv;
 use crate::fused;
 use crate::matmul;
 use crate::scan;
@@ -80,6 +81,18 @@ pub(crate) struct PreparedFusedMatmulEntry {
     pub(crate) fp: FpCompilation,
 }
 
+/// Prepared CubeK standalone NHWC Conv2d entry on shared [`CompiledComposeLaunch`].
+pub(crate) struct PreparedConvEntry {
+    pub(crate) prepared: conv::PreparedConv,
+    pub(crate) fp: FpCompilation,
+}
+
+/// Prepared CubeK fused-epilogue NHWC Conv2d entry on shared [`CompiledComposeLaunch`].
+pub(crate) struct PreparedFusedConvEntry {
+    pub(crate) prepared: conv::PreparedFusedConv,
+    pub(crate) fp: FpCompilation,
+}
+
 /// One device-scoped prepared launch entry stored in [`PreparedTable`].
 pub(crate) enum PreparedEntry {
     Reduce(PreparedReduceEntry),
@@ -89,6 +102,8 @@ pub(crate) enum PreparedEntry {
     Sort(Box<PreparedSortEntry>),
     Matmul(Box<PreparedMatmulEntry>),
     FusedMatmul(Box<PreparedFusedMatmulEntry>),
+    Conv(Box<PreparedConvEntry>),
+    FusedConv(Box<PreparedFusedConvEntry>),
 }
 
 /// Bounded per-device prepared handle table (`MAX_PREPARED_HANDLES`, FIFO

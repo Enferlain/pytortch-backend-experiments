@@ -1,10 +1,12 @@
 use crate::kernels::tiled::{
-    ConvTensors, CubeStagedConvPrepared, CubeStagedConvPreparer, CubeStagedConvSettings,
-    CubeStagedConvTuneKey,
+    ConvProblem, ConvTensors, CubeStagedConvPrepared, CubeStagedConvPreparer,
+    CubeStagedConvSettings, CubeStagedConvTuneKey,
 };
 use cubecl::tile::launch::Decline;
+use cubek_compose::PreparedSink;
 use cubek_std::Hardware;
 use cubek_std::microkernel::KernelEstimate;
+use cubek_std::sink::SinkContract;
 
 /// One setting the cube staged routine lists, for the device it was listed on: what a caller that
 /// measures the settings identifies a candidate by, and launches again once it is found fastest.
@@ -70,6 +72,32 @@ impl CubeStagedConvCandidate {
     /// serve.
     pub fn serves(&self, tensors: &ConvTensors) -> Result<(), Decline> {
         self.preparer.serves(tensors)
+    }
+
+    /// Prepares this candidate for concrete `problem` (applying this candidate's flatten policy).
+    pub fn prepare_problem(
+        &self,
+        problem: &ConvProblem,
+    ) -> Result<CubeStagedConvPrepared, Decline> {
+        self.preparer.prepare_problem(problem)
+    }
+
+    /// Prepares this candidate for concrete `problem` and returns its analytical [`KernelEstimate`].
+    pub fn prepare_problem_estimated(
+        &self,
+        problem: &ConvProblem,
+    ) -> Result<(CubeStagedConvPrepared, KernelEstimate), Decline> {
+        self.preparer.prepare_problem_estimated(problem)
+    }
+
+    /// Prepares a validated [`PreparedSink`] streaming `tensors`' output into a caller-supplied
+    /// [`DestinationLaunch`](cubecl::tile::launch::DestinationLaunch) under `contract`.
+    pub fn prepare_sink(
+        &self,
+        tensors: ConvTensors,
+        contract: SinkContract,
+    ) -> Result<PreparedSink, Decline> {
+        self.preparer.prepare_sink(tensors, contract)
     }
 
     /// The launch this candidate prepares for the problem `key` describes, or `None` where the
@@ -325,5 +353,226 @@ mod tests {
             list.iter()
                 .all(|candidate| candidate.prepared(&key).is_none())
         );
+    }
+
+    #[test]
+    fn prepared_launch_exposes_sink_capability_and_estimated_problem() {
+        let hw = nvidia();
+        let candidate = CubeStagedConvCandidate::new(settings::F2X2_P2X2_T16, &hw);
+
+        let fwd = ConvProblem::from(&dense());
+        let (prep_fwd, est_fwd) = candidate
+            .prepare_problem_estimated(&fwd)
+            .expect("forward prepares with estimate");
+        assert!(prep_fwd.prepared_launch().supports_sink());
+        assert!(est_fwd.demand.is_some());
+
+        let biased = ConvProblem::from(&Conv2dProblem {
+            bias: ConvBias::PerChannel,
+            ..dense()
+        });
+        let prep_bias = candidate
+            .prepare_problem(&biased)
+            .expect("biased forward prepares");
+        assert!(!prep_bias.prepared_launch().supports_sink());
+        let bias_widths = prep_bias
+            .prepared_launch()
+            .operand_widths()
+            .expect("widths populated");
+        assert!(
+            bias_widths[2] > 1,
+            "per-channel bias should vectorize output stores, got {}",
+            bias_widths[2]
+        );
+
+        let dx_s1 = ConvProblem::from(&Conv2dProblem {
+            operation: ConvolutionOperation::BackwardData,
+            ..dense()
+        });
+        let prep_dx_s1 = candidate
+            .prepare_problem(&dx_s1)
+            .expect("stride-1 dX prepares");
+        assert!(prep_dx_s1.prepared_launch().supports_sink());
+
+        let dx_s2 = ConvProblem::from(&Conv2dProblem {
+            operation: ConvolutionOperation::BackwardData,
+            args: crate::launch::ConvolutionArgs {
+                stride: [2, 2],
+                ..dense().args
+            },
+            ..dense()
+        });
+        let prep_dx_s2 = candidate
+            .prepare_problem(&dx_s2)
+            .expect("stride-2 phased dX prepares");
+        assert!(!prep_dx_s2.prepared_launch().supports_sink());
+    }
+
+    #[test]
+    fn live_vectorized_bias_and_prepared_sink_match_standalone_forward() {
+        use crate::launch::SpatialWindow;
+        use cubecl::ir::{ElemType, FloatKind};
+        use cubecl::std::tensor::TensorHandle;
+        use cubecl::tile::kind::Write;
+        use cubecl::tile::launch::{Buffered, SinkLaunch};
+        use cubek_matmul::definition::{MatmulElems, MatmulGlobalElems};
+        use cubek_std::InputBinding;
+        use cubek_std::sink::SinkContract;
+        use half::f16;
+
+        let client = cubek_test_utils::client();
+        let hw = Hardware::from_client(&client);
+        let f16_elem = ElemType::Float(FloatKind::F16);
+        let dtypes = MatmulElems::from_globals(&MatmulGlobalElems {
+            lhs: f16_elem,
+            rhs: f16_elem,
+            out: f16_elem,
+        });
+        let window = [
+            SpatialWindow {
+                stride: 1,
+                padding_start: 1,
+                padding_end: 1,
+                dilation: 1,
+            },
+            SpatialWindow {
+                stride: 1,
+                padding_start: 1,
+                padding_end: 1,
+                dilation: 1,
+            },
+        ];
+        // NHWC: [1, 16, 16, 32] * [32, 3, 3, 32] -> [1, 16, 16, 32]
+        let in_shape = [1usize, 16, 16, 32];
+        let w_shape = [32usize, 3, 3, 32];
+        let out_shape = [1usize, 16, 16, 32];
+        let x_vals: Vec<f16> = (0..in_shape.iter().product::<usize>())
+            .map(|i| f16::from_f32(((i % 13) as f32 - 6.0) * 0.05))
+            .collect();
+        let w_vals: Vec<f16> = (0..w_shape.iter().product::<usize>())
+            .map(|i| f16::from_f32(((i % 11) as f32 - 5.0) * 0.05))
+            .collect();
+        let b_vals: Vec<f16> = (0..32)
+            .map(|i| f16::from_f32((i as f32 - 16.0) * 0.02))
+            .collect();
+        let zeros = vec![f16::from_f32(0.0); out_shape.iter().product()];
+
+        let make_handle = |vals: &[f16], shape: &[usize]| -> TensorHandle {
+            let h = client.create_from_slice(bytemuck::cast_slice(vals));
+            TensorHandle::new_contiguous(shape.to_vec(), h, f16_elem)
+        };
+        let x_h = make_handle(&x_vals, &in_shape);
+        let w_h = make_handle(&w_vals, &w_shape);
+        let b_h = make_handle(&b_vals, &[32]);
+        let out_ref_h = make_handle(&zeros, &out_shape);
+        let out_bias_h = make_handle(&zeros, &out_shape);
+        let out_sink_h = make_handle(&zeros, &out_shape);
+
+        let Some(candidate) = CubeStagedConvCandidate::list(&hw).into_iter().find(|c| {
+            let t = ConvTensors::forward(
+                &client,
+                InputBinding::Normal(x_h.clone().binding(), f16_elem),
+                InputBinding::Normal(w_h.clone().binding(), f16_elem),
+                Some(InputBinding::Normal(b_h.clone().binding(), f16_elem)),
+                out_bias_h.clone().binding(),
+                &window,
+                dtypes.clone(),
+            );
+            t.ok()
+                .and_then(|t| c.prepare_problem(&t.problem()).ok())
+                .is_some()
+        }) else {
+            // Skip on runtimes without tensor-core matmul instructions (e.g. CPU/mock).
+            return;
+        };
+
+        // 1. Standalone forward without bias
+        let t_nobias = ConvTensors::forward(
+            &client,
+            InputBinding::Normal(x_h.clone().binding(), f16_elem),
+            InputBinding::Normal(w_h.clone().binding(), f16_elem),
+            None,
+            out_ref_h.clone().binding(),
+            &window,
+            dtypes.clone(),
+        )
+        .expect("nobias tensors");
+        candidate.launch(t_nobias).expect("nobias launch");
+
+        // 2. Standalone forward WITH vectorized per-channel bias
+        let t_bias = ConvTensors::forward(
+            &client,
+            InputBinding::Normal(x_h.clone().binding(), f16_elem),
+            InputBinding::Normal(w_h.clone().binding(), f16_elem),
+            Some(InputBinding::Normal(b_h.clone().binding(), f16_elem)),
+            out_bias_h.clone().binding(),
+            &window,
+            dtypes.clone(),
+        )
+        .expect("bias tensors");
+        let prep_bias = candidate
+            .prepare_problem(&t_bias.problem())
+            .expect("prepare bias");
+        assert!(prep_bias.prepared_launch().operand_widths().unwrap()[2] > 1);
+        candidate.launch(t_bias).expect("bias launch");
+
+        // 3. Sink-fused forward through PreparedSink + Buffered destination
+        let t_sink = ConvTensors::forward_sink(
+            &client,
+            InputBinding::Normal(x_h.clone().binding(), f16_elem),
+            InputBinding::Normal(w_h.clone().binding(), f16_elem),
+            &out_shape,
+            &window,
+            dtypes.clone(),
+        )
+        .expect("sink tensors");
+        let sink_problem = t_sink.problem().with_flatten(candidate.settings().flatten);
+        let prep_sink_launch = candidate
+            .prepare_problem(&sink_problem)
+            .expect("prepare sink launch");
+        let pl = prep_sink_launch.prepared_launch();
+        let launcher = pl.launcher(&client).expect("launcher");
+        let prepared_sink = candidate
+            .prepare_sink(t_sink, SinkContract::default())
+            .expect("prepare_sink");
+        let out_sink_binding = out_sink_h.clone().binding();
+        prepared_sink.launch::<Buffered>(|_unbound| {
+            let out_axes = sink_problem.roles().out_axes();
+            let out_w = pl.operand_widths().unwrap()[2];
+            let bound = launcher
+                .arg(out_sink_binding, f16_elem)
+                .dimensions(&out_axes)
+                .vectorize(out_w)
+                .build()
+                .expect("bound out");
+            (bound, Write::Replace)
+        });
+
+        let ref_bytes = client.read_one(out_ref_h.handle.clone()).expect("read ref");
+        let bias_bytes = client
+            .read_one(out_bias_h.handle.clone())
+            .expect("read bias");
+        let sink_bytes = client
+            .read_one(out_sink_h.handle.clone())
+            .expect("read sink");
+        let ref_vals: &[f16] = bytemuck::cast_slice(&ref_bytes);
+        let bias_out: &[f16] = bytemuck::cast_slice(&bias_bytes);
+        let sink_out: &[f16] = bytemuck::cast_slice(&sink_bytes);
+
+        assert_eq!(ref_vals.len(), sink_out.len());
+        for (i, (&r, &s)) in ref_vals.iter().zip(sink_out.iter()).enumerate() {
+            assert!(
+                (r.to_f32() - s.to_f32()).abs() < 1e-3,
+                "sink mismatch at {i}: ref={}, sink={}",
+                r.to_f32(),
+                s.to_f32()
+            );
+            let expected_b = r.to_f32() + b_vals[i % 32].to_f32();
+            assert!(
+                (expected_b - bias_out[i].to_f32()).abs() < 2e-2,
+                "bias mismatch at {i}: expected={expected_b}, got={}",
+                bias_out[i].to_f32()
+            );
+        }
     }
 }

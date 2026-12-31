@@ -29,12 +29,17 @@ from cubecl_torch.compiler.errors import UnsupportedCubeCL
 from cubecl_torch.compiler.nvrtc import Numerics
 from cubecl_torch.inductor import admission
 from cubecl_torch.inductor.codegen import CubeCLKernel
+from cubecl_torch.inductor.conv_runtime import (
+    autotune_conv_candidates,
+    compile_conv_template,
+)
 from cubecl_torch.inductor.diagnostics import TraceLog
 from cubecl_torch.inductor.matmul_runtime import (
     autotune_matmul_candidates,
     compile_matmul_template,
 )
 from cubecl_torch.inductor.ops_codegen import DTYPES, CubeCLOps, CubeCLValue
+from cubecl_torch.runtime.bridge.conv import DEFAULT_CONV_SHORTLIST_BUDGET
 from cubecl_torch.runtime.bridge.matmul import DEFAULT_MATMUL_SHORTLIST_BUDGET
 
 TRACE = TraceLog()
@@ -47,6 +52,9 @@ _SUPPORTED_MATMUL_DTYPES = frozenset({torch.float16, torch.bfloat16, torch.float
 _FORCE_CUBECL_MATMUL_TEMPLATE: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "cubecl_force_matmul_template", default=False
 )
+_FORCE_CUBECL_CONV_TEMPLATE: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "cubecl_force_conv_template", default=False
+)
 
 
 @contextlib.contextmanager
@@ -57,6 +65,16 @@ def force_cubecl_matmul_template(enabled: bool = True):
         yield
     finally:
         _FORCE_CUBECL_MATMUL_TEMPLATE.reset(token)
+
+
+@contextlib.contextmanager
+def force_cubecl_conv_template(enabled: bool = True):
+    """Context manager forcing CubeCL conv2d template realization (for tests)."""
+    token = _FORCE_CUBECL_CONV_TEMPLATE.set(bool(enabled))
+    try:
+        yield
+    finally:
+        _FORCE_CUBECL_CONV_TEMPLATE.reset(token)
 
 
 def is_cubecl_template_caller(choice: Any) -> bool:
@@ -81,6 +99,35 @@ def is_cubecl_template_node(node: Any) -> bool:
 def _allow_tf32_for_matmul() -> bool:
     """Match PyTorch's active FP32 matmul TF32 policy."""
     return bool(torch.backends.cuda.matmul.allow_tf32)
+
+
+def _allow_tf32_for_conv() -> bool:
+    """Match PyTorch's active FP32 cuDNN TF32 policy."""
+    prec = getattr(torch.backends.cudnn, "fp32_precision", "none")
+    if prec == "tf32":
+        return True
+    if prec == "ieee":
+        return False
+    return bool(torch.backends.cudnn.allow_tf32)
+
+
+def _is_nhwc_shape_stride(sizes: Any, strides: Any) -> bool:
+    """True when 4D ``(N, C, H, W)`` layout is dense contiguous channels-last (NHWC)."""
+    if len(sizes) != 4 or len(strides) != 4:
+        return False
+    if any(sympy.sympify(s).is_negative is True for s in strides):
+        return False
+    n, c, h, w = _shape_hints(sizes)
+    sn, sc, sh, sw = _stride_hints(strides)
+    if 0 in (n, c, h, w):
+        return True
+    if c > 1 and sc != 1:
+        return False
+    if w > 1 and sw != c:
+        return False
+    if h > 1 and sh != w * c:
+        return False
+    return not (n > 1 and sn != h * w * c)
 
 
 def _int_hint(expr: Any, default: int = 1) -> int:
@@ -203,6 +250,57 @@ class CubeCLTemplateBuffer(ir.TemplateBuffer):
 
     def get_allowed_prologue_inps(self) -> OrderedSet[str]:
         return OrderedSet()
+
+
+class CubeCLMultiTemplateBuffer(ir.MultiTemplateBuffer):
+    """Deferred ``MultiTemplateBuffer`` whose write ``MemoryDep`` uses physical
+    NHWC iteration order for channels-last Conv2d templates so vertical fusion
+    matches ``ComputedBuffer``'s stride-reordered epilogue reads directly."""
+
+    def extract_read_writes(self, normalize: bool = False):
+        if (
+            not isinstance(self.layout, ir.MultiOutputLayout)
+            and any(getattr(c, "is_conv_template", False) for c in self.choices)
+            and len(self.get_size()) == 4
+            and _is_nhwc_shape_stride(self.get_size(), self.get_layout().stride)
+        ):
+            from torch._inductor import dependencies as _deps
+            from torch._inductor.virtualized import ops as _ops
+
+            name = self.get_name()
+            sizes = list(self.get_size())
+            indexer = self.get_layout().make_indexer()
+            nhwc_sizes = [sizes[0], sizes[2], sizes[3], sizes[1]]
+
+            def dummy(index, rindex):
+                if len(rindex) != 0:
+                    raise AssertionError("Expected len(rindex) == 0")
+                n, h, w, c = index
+                return _ops.store(name, indexer([n, c, h, w]), "fake")
+
+            deps = _deps.extract_read_writes(dummy, nhwc_sizes, (), normalize=normalize)
+            deps.reads |= self._read_deps_from_inputs(normalize)
+            return deps
+        return super().extract_read_writes(normalize=normalize)
+
+
+def make_cubecl_multi_template_buffer(
+    layout: ir.Layout,
+    input_nodes: Any,
+    choices: list[Any],
+) -> CubeCLMultiTemplateBuffer:
+    def _cubecl_deferred_timings(hint_override: int | None = None):
+        return {}
+
+    multi_buf = CubeCLMultiTemplateBuffer(
+        layout,
+        input_nodes,
+        _cubecl_deferred_timings,
+        choices,
+        OrderedSet(),
+    )
+    multi_buf.allow_prologue_fusion = False
+    return multi_buf
 
 
 class CubeCLMatmulTemplateCaller(ir.ChoiceCaller):
@@ -371,6 +469,373 @@ def maybe_make_cubecl_matmul_caller(
     return CubeCLMatmulTemplateCaller(**meta)
 
 
+class CubeCLConvTemplateCaller(ir.ChoiceCaller):
+    """Deferred metadata-only ChoiceCaller for CubeCL native NHWC Conv2d templates
+    (forward, backward_data ``dX``, and backward_weight ``dW``)."""
+
+    is_cubecl_template: bool = True
+    is_conv_template: bool = True
+
+    def __init__(
+        self,
+        *,
+        op_name: str,
+        lhs_node: ir.IRNode,
+        rhs_node: ir.IRNode,
+        layout: ir.Layout,
+        stride: tuple[int, int],
+        padding: tuple[int, int],
+        dilation: tuple[int, int],
+        groups: int,
+        out_dtype: torch.dtype,
+        acc_dtype: torch.dtype = torch.float32,
+        allow_tf32: bool = False,
+        needs_layout_convert: bool = False,
+        candidate_name: str | None = None,
+    ) -> None:
+        name = f"cubecl_{op_name}" + (f"_{candidate_name}" if candidate_name else "")
+        super().__init__(
+            name=name,
+            input_nodes=[lhs_node, rhs_node],
+            layout=layout,
+            description=f"CubeK {op_name} ({candidate_name or 'analytical'})",
+        )
+        self.op_name = op_name
+        self.inp_node = None
+        self.lhs_node = lhs_node
+        self.rhs_node = rhs_node
+        self.stride = (int(stride[0]), int(stride[1]))
+        self.padding = (int(padding[0]), int(padding[1]))
+        self.dilation = (int(dilation[0]), int(dilation[1]))
+        self.groups = int(groups)
+        self.alpha = 1.0
+        self.beta = 0.0
+        self.out_dtype = out_dtype
+        self.acc_dtype = acc_dtype
+        self.allow_tf32 = bool(allow_tf32)
+        self.needs_layout_convert = bool(needs_layout_convert)
+        self.candidate_name = candidate_name
+        # Phased strided BackwardData does not support external sink fusion;
+        # NCHW-converted convs also cannot fuse into an NCHW epilogue directly.
+        self.supports_epilogue_fusion = not self.needs_layout_convert and not (
+            op_name == "conv2d_bwd_input" and self.stride != (1, 1)
+        )
+
+    def with_candidate(self, candidate_name: str | None) -> CubeCLConvTemplateCaller:
+        return CubeCLConvTemplateCaller(
+            op_name=self.op_name,
+            lhs_node=self.lhs_node,
+            rhs_node=self.rhs_node,
+            layout=self.layout,
+            stride=self.stride,
+            padding=self.padding,
+            dilation=self.dilation,
+            groups=self.groups,
+            out_dtype=self.out_dtype,
+            acc_dtype=self.acc_dtype,
+            allow_tf32=self.allow_tf32,
+            needs_layout_convert=self.needs_layout_convert,
+            candidate_name=candidate_name,
+        )
+
+    def get_make_kernel_render(self):
+        caller = self
+
+        def _make_render(output_node, hint_override=None):
+            return caller, None
+
+        return _make_render
+
+    def output_node(self) -> ir.TensorBox:
+        return ir.TensorBox.create(
+            CubeCLTemplateBuffer(
+                layout=self.layout,
+                inputs=list(self.input_nodes),
+                caller=self,  # type: ignore[arg-type]
+            )
+        )
+
+    def hash_key(self) -> str:
+        payload = {
+            "backend": "cubecl_conv",
+            "op": self.op_name,
+            "lhs": [
+                str(self.lhs_node.get_size()),
+                str(self.lhs_node.get_stride()),
+                str(self.lhs_node.get_dtype()),
+            ],
+            "rhs": [
+                str(self.rhs_node.get_size()),
+                str(self.rhs_node.get_stride()),
+                str(self.rhs_node.get_dtype()),
+            ],
+            "out": [
+                str(self.layout.size),
+                str(self.layout.stride),
+                str(self.out_dtype),
+            ],
+            "stride": self.stride,
+            "padding": self.padding,
+            "dilation": self.dilation,
+            "groups": self.groups,
+            "allow_tf32": self.allow_tf32,
+            "needs_layout_convert": self.needs_layout_convert,
+            "candidate": self.candidate_name,
+        }
+        return (
+            "cubecl_conv:"
+            + hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[
+                :24
+            ]
+        )
+
+    def info_dict(self) -> dict[str, Any]:
+        return {
+            "backend": "cubecl",
+            "op": self.op_name,
+            "candidate": self.candidate_name or "analytical",
+            "allow_tf32": self.allow_tf32,
+            "needs_layout_convert": self.needs_layout_convert,
+        }
+
+    def call_name(self) -> str:
+        return self.name
+
+    def benchmark(self, *args, out) -> float:
+        lhs, rhs = args[0], args[1]
+        runner = compile_conv_template(
+            op_name=self.op_name,
+            device_index=out.device.index,
+            stride=self.stride,
+            padding=self.padding,
+            dilation=self.dilation,
+            groups=self.groups,
+            out_dtype=DTYPES[self.out_dtype],
+            acc_dtype=DTYPES[self.acc_dtype],
+            allow_tf32=self.allow_tf32,
+            candidate_name=self.candidate_name,
+            numerics=Numerics(
+                fp_contract=not config.emulate_precision_casts,
+                exact_division=config.eager_numerics.division_rounding,
+            ),
+        )
+        from cubecl_torch.inductor.matmul_runtime import benchmark_cuda_callable_ms
+
+        return benchmark_cuda_callable_ms(
+            lambda: runner(lhs, rhs, out), device_index=out.device.index
+        )
+
+
+def _is_legal_cubecl_conv(
+    op_name: str,
+    lhs_node: ir.IRNode,
+    rhs_node: ir.IRNode,
+    layout: ir.Layout,
+    *,
+    stride: tuple[int, ...],
+    padding: tuple[int, ...],
+    dilation: tuple[int, ...],
+    transposed: bool,
+    output_padding: tuple[int, ...],
+    groups: int,
+    weight_node: ir.IRNode,
+) -> tuple[bool, dict[str, Any] | None]:
+    if transposed or any(int(p) != 0 for p in output_padding):
+        return False, None
+    if len(stride) != 2 or len(padding) != 2 or len(dilation) != 2:
+        return False, None
+    device = layout.device
+    if device is None or device.type != "cuda":
+        return False, None
+    lhs_dt = lhs_node.get_dtype()
+    rhs_dt = rhs_node.get_dtype()
+    out_dt = layout.dtype
+    if lhs_dt != rhs_dt or lhs_dt != out_dt or lhs_dt not in _SUPPORTED_MATMUL_DTYPES:
+        return False, None
+    allow_tf32 = _allow_tf32_for_conv() if lhs_dt == torch.float32 else False
+    # FP32 IEEE conv has no tensor-core instruction on Ampere; defer cleanly to cuDNN.
+    if lhs_dt == torch.float32 and not allow_tf32:
+        return False, None
+    if (
+        len(lhs_node.get_size()) != 4
+        or len(rhs_node.get_size()) != 4
+        or len(layout.size) != 4
+    ):
+        return False, None
+    # Depthwise conv (groups == C_in == C_out > 1) is declined by cube-staged conv.
+    w_shape = _shape_hints(weight_node.get_size())
+    if groups > 1 and w_shape[1] == 1 and w_shape[0] == groups:
+        return False, None
+    # BackwardData with stride > 1 and dilation > 1 is declined by cubek-convolution.
+    if op_name == "conv2d_bwd_input" and any(
+        int(s) > 1 and int(d) > 1 for s, d in zip(stride, dilation, strict=True)
+    ):
+        return False, None
+    for node in (lhs_node, rhs_node):
+        if any(sympy.sympify(s).is_negative is True for s in node.get_stride()):
+            return False, None
+    if any(sympy.sympify(s).is_negative is True for s in layout.stride):
+        return False, None
+
+    is_nhwc = (
+        _is_nhwc_shape_stride(lhs_node.get_size(), lhs_node.get_stride())
+        and _is_nhwc_shape_stride(rhs_node.get_size(), rhs_node.get_stride())
+        and _is_nhwc_shape_stride(layout.size, layout.stride)
+    )
+    is_autotune = bool(config.max_autotune or config.max_autotune_gemm)
+    if not is_nhwc and (not is_autotune or op_name != "conv2d"):
+        # Never force NCHW layout conversion in default mode (keep cuDNN extern);
+        # in max-autotune, allow cost-gated NCHW conversion for forward only so
+        # competitive benchmarking verifies conversion cost is amortized.
+        return False, None
+
+    return True, {
+        "op_name": op_name,
+        "lhs_node": lhs_node,
+        "rhs_node": rhs_node,
+        "layout": layout,
+        "stride": (int(stride[0]), int(stride[1])),
+        "padding": (int(padding[0]), int(padding[1])),
+        "dilation": (int(dilation[0]), int(dilation[1])),
+        "groups": int(groups),
+        "out_dtype": out_dt,
+        "acc_dtype": torch.float32,
+        "allow_tf32": allow_tf32,
+        "needs_layout_convert": not is_nhwc,
+    }
+
+
+def maybe_make_cubecl_conv_caller(
+    x: ir.IRNode,
+    weight: ir.IRNode,
+    layout: ir.Layout,
+    *,
+    stride: tuple[int, ...],
+    padding: tuple[int, ...],
+    dilation: tuple[int, ...],
+    transposed: bool,
+    output_padding: tuple[int, ...],
+    groups: int,
+) -> CubeCLConvTemplateCaller | None:
+    ok, meta = _is_legal_cubecl_conv(
+        "conv2d",
+        x,
+        weight,
+        layout,
+        stride=stride,
+        padding=padding,
+        dilation=dilation,
+        transposed=transposed,
+        output_padding=output_padding,
+        groups=groups,
+        weight_node=weight,
+    )
+    if not ok or meta is None:
+        return None
+    return CubeCLConvTemplateCaller(**meta)
+
+
+def maybe_make_cubecl_conv_backward_callers(
+    grad_out: ir.IRNode,
+    x: ir.IRNode,
+    weight: ir.IRNode,
+    layout_dx: ir.Layout,
+    layout_dw: ir.Layout,
+    *,
+    stride: tuple[int, ...],
+    padding: tuple[int, ...],
+    dilation: tuple[int, ...],
+    transposed: bool,
+    output_padding: tuple[int, ...],
+    groups: int,
+    output_mask: Any,
+) -> tuple[CubeCLConvTemplateCaller | None, CubeCLConvTemplateCaller | None]:
+    # In default mode (non-autotune, non-forced), let Inductor fall straight
+    # through to its zero-copy `aten.convolution_backward` (cuDNN) fallback
+    # instead of wrapping `ext_kn_aten_dx`/`ext_kn_aten_dw`.
+    if not (
+        config.max_autotune
+        or config.max_autotune_gemm
+        or _FORCE_CUBECL_CONV_TEMPLATE.get()
+    ):
+        return None, None
+    dx_caller = None
+    dw_caller = None
+    if output_mask[0]:
+        ok_dx, meta_dx = _is_legal_cubecl_conv(
+            "conv2d_bwd_input",
+            grad_out,
+            weight,
+            layout_dx,
+            stride=stride,
+            padding=padding,
+            dilation=dilation,
+            transposed=transposed,
+            output_padding=output_padding,
+            groups=groups,
+            weight_node=weight,
+        )
+        if ok_dx and meta_dx is not None:
+            dx_caller = CubeCLConvTemplateCaller(**meta_dx)
+    if output_mask[1]:
+        ok_dw, meta_dw = _is_legal_cubecl_conv(
+            "conv2d_bwd_weight",
+            x,
+            grad_out,
+            layout_dw,
+            stride=stride,
+            padding=padding,
+            dilation=dilation,
+            transposed=transposed,
+            output_padding=output_padding,
+            groups=groups,
+            weight_node=weight,
+        )
+        if ok_dw and meta_dw is not None:
+            dw_caller = CubeCLConvTemplateCaller(**meta_dw)
+    return dx_caller, dw_caller
+
+
+def should_use_cubecl_conv_standalone_default(
+    caller: CubeCLConvTemplateCaller,
+) -> bool:
+    """Default-mode standalone conv policy: keep cuDNN (``inductor_extern``)
+    unless forced; competitive ``max_autotune`` selects CubeK where it wins."""
+    return bool(_FORCE_CUBECL_CONV_TEMPLATE.get())
+
+
+def should_fuse_conv_epilogue_default(
+    caller: CubeCLConvTemplateCaller,
+    epilogue_nodes: list[SchedulerNode],
+) -> bool:
+    """Default-mode analytical cost gate for fusing epilogues into NHWC Conv2d.
+
+    On large-channel 3x3 convolutions (``C_in >= 64``), cuDNN uses Ampere
+    Winograd / ``mma.sync`` kernels that are substantially faster than CubeK's
+    WMMA implicit-GEMM even with an unfused CubeCL epilogue, so default mode
+    keeps them on ``inductor_extern`` cuDNN + CubeCL pointwise epilogue (and
+    defers competitive selection to ``max_autotune``).  On small-channel NHWC
+    stem convolutions (``C_in / groups <= 16``, e.g., SDXL's 4 -> 320 stem),
+    CubeK's fused template beats cuDNN + epilogue by ~2.4x and is admitted in
+    default mode directly.
+    """
+    if not caller.supports_epilogue_fusion:
+        return False
+    if _FORCE_CUBECL_CONV_TEMPLATE.get():
+        return True
+    if caller.needs_layout_convert or caller.op_name != "conv2d":
+        return False
+    out_h = _shape_hints(caller.layout.size)
+    if 0 in out_h:
+        return False
+    w_h = _shape_hints(caller.rhs_node.get_size())
+    if 0 in w_h:
+        return False
+    _co_w, ci_g, _kh, _kw = w_h
+    lhs_dt = caller.lhs_node.get_dtype()
+    return ci_g <= 16 and lhs_dt in (torch.float16, torch.bfloat16)
+
+
 def _get_cubecl_and_extern_callers(
     multi_node: ir.MultiTemplateBuffer,
 ) -> tuple[CubeCLMatmulTemplateCaller | None, ExternKernelCaller | None]:
@@ -466,6 +931,9 @@ def can_fuse_template_epilogue(
 
     tb = template_node.get_template_node()
     if tb is None:
+        return False
+    caller = _extract_caller(tb)
+    if caller is not None and not getattr(caller, "supports_epilogue_fusion", True):
         return False
     template_out_name = tb.get_name()
     template_numel = sympy.sympify(sympy.prod(tb.get_size()))
@@ -693,7 +1161,10 @@ class CubeCLTemplateKernel(CubeCLKernel):
         self.cse.store_cache[self._template_out_name] = val
 
         if keep_template_store:
-            out_index = self._template_out_layout.make_indexer()(index_symbols)
+            if getattr(caller, "is_conv_template", False):
+                out_index = x_var
+            else:
+                out_index = self._template_out_layout.make_indexer()(index_symbols)
             self.store(self._template_out_name, out_index, val)
 
     @staticmethod
@@ -1021,6 +1492,126 @@ def _make_baseline_matmul_fn(
     return _run
 
 
+def _make_baseline_conv_fn(
+    caller: CubeCLConvTemplateCaller,
+    device_index: int,
+    *,
+    epilogue_descriptor: dict[str, Any] | None = None,
+    epilogue_buf_names: list[str] | None = None,
+    epilogue_symbols: list[Any] | None = None,
+    template_out_name: str | None = None,
+    numerics: Numerics | None = None,
+):
+    """Build a GPU callable executing cuDNN (+ compiled CubeCL epilogue if present)."""
+    dev = torch.device("cuda", device_index)
+    ep_kernel = None
+    ep_scalars: tuple[int, ...] = ()
+    ep_tensors_template: list[tuple[str, torch.Tensor]] = []
+    if epilogue_descriptor is not None and epilogue_buf_names is not None:
+        from cubecl_torch.inductor.tuning import compile_kernel
+
+        ep_kernel = compile_kernel(
+            epilogue_descriptor,
+            device_index,
+            policy="first_use",
+            numerics=numerics or Numerics(),
+        )
+        ep_scalars = _eval_symbol_hints(epilogue_symbols or [])
+        by_name: dict[str, torch.Tensor] = {}
+        for bname in epilogue_buf_names:
+            if bname == template_out_name:
+                ep_tensors_template.append((bname, torch.empty(0, device=dev)))
+            elif bname in by_name:
+                ep_tensors_template.append((bname, by_name[bname]))
+            else:
+                buf = V.graph.get_buffer(bname)
+                b_shape = _shape_hints(buf.get_size())
+                b_strides = _stride_hints(buf.get_stride())
+                b_dt = buf.get_dtype()
+                max_off = sum(
+                    (d - 1) * s
+                    for d, s in zip(b_shape, b_strides, strict=True)
+                    if d > 0
+                )
+                if b_dt == torch.bool:
+                    st = torch.randint(
+                        0, 2, (max_off + 1,), dtype=torch.bool, device=dev
+                    )
+                elif b_dt.is_floating_point:
+                    st = torch.randn(max_off + 1, dtype=b_dt, device=dev) * 0.1
+                else:
+                    st = torch.zeros(max_off + 1, dtype=b_dt, device=dev)
+                t = torch.as_strided(st, b_shape, b_strides)
+                by_name[bname] = t
+                ep_tensors_template.append((bname, t))
+
+    stride = list(caller.stride)
+    padding = list(caller.padding)
+    dilation = list(caller.dilation)
+    groups = caller.groups
+    out_shape = _shape_hints(caller.layout.size)
+    is_cl = not caller.needs_layout_convert
+    mem_fmt = torch.channels_last if is_cl else torch.contiguous_format
+    dummy_in = (
+        torch.empty(
+            out_shape, dtype=caller.out_dtype, device=dev, memory_format=mem_fmt
+        )
+        if caller.op_name in ("conv2d_bwd_input", "conv2d_bwd_weight")
+        else None
+    )
+
+    def _run(lhs: torch.Tensor, rhs: torch.Tensor, out: torch.Tensor) -> None:
+        if caller.op_name == "conv2d":
+            conv_out = torch.convolution(
+                lhs, rhs, None, stride, padding, dilation, False, [0, 0], groups
+            )
+            if ep_kernel is not None:
+                args = [
+                    conv_out if bname == template_out_name else tensor
+                    for bname, tensor in ep_tensors_template
+                ]
+                ep_kernel(ep_scalars, *args)
+            return
+        if caller.op_name == "conv2d_bwd_input":
+            dx, _, _ = torch.ops.aten.convolution_backward(
+                lhs,
+                dummy_in,
+                rhs,
+                None,
+                stride,
+                padding,
+                dilation,
+                False,
+                [0, 0],
+                groups,
+                (True, False, False),
+            )
+            out.copy_(dx)
+        else:
+            _, dw, _ = torch.ops.aten.convolution_backward(
+                rhs,
+                lhs,
+                dummy_in,
+                None,
+                stride,
+                padding,
+                dilation,
+                False,
+                [0, 0],
+                groups,
+                (False, True, False),
+            )
+            out.copy_(dw)
+        if ep_kernel is not None:
+            args = [
+                out if bname == template_out_name else tensor
+                for bname, tensor in ep_tensors_template
+            ]
+            ep_kernel(ep_scalars, *args)
+
+    return _run
+
+
 def _allocate_epilogue_bench_tensors(
     buf_names: list[str],
     device: torch.device,
@@ -1036,13 +1627,16 @@ def _allocate_epilogue_bench_tensors(
             continue
         buf = V.graph.get_buffer(bname)
         shape = _shape_hints(buf.get_size())
+        strides = _stride_hints(buf.get_stride())
         dt = buf.get_dtype()
+        max_off = sum((d - 1) * s for d, s in zip(shape, strides, strict=True) if d > 0)
         if dt == torch.bool:
-            t = torch.randint(0, 2, shape, dtype=torch.bool, device=device)
+            st = torch.randint(0, 2, (max_off + 1,), dtype=torch.bool, device=device)
         elif dt.is_floating_point:
-            t = torch.randn(shape, dtype=dt, device=device) * 0.1
+            st = torch.randn(max_off + 1, dtype=dt, device=device) * 0.1
         else:
-            t = torch.zeros(shape, dtype=dt, device=device)
+            st = torch.zeros(max_off + 1, dtype=dt, device=device)
+        t = torch.as_strided(st, shape, strides)
         by_name[bname] = t
         tensors.append(t)
     return tensors
@@ -1077,14 +1671,22 @@ def decide_template_fusion(
     epilogue_nodes = [*existing_ep, *node2.get_nodes()]
     template_snode = next(n for n in node1.get_nodes() if n.is_template())
 
+    is_conv = bool(getattr(cubecl_caller, "is_conv_template", False))
     is_autotune = bool(config.max_autotune or config.max_autotune_gemm)
     if not is_autotune:
-        if not should_fuse_matmul_epilogue_default(cubecl_caller, epilogue_nodes):
+        should_fuse = (
+            should_fuse_conv_epilogue_default(cubecl_caller, epilogue_nodes)
+            if is_conv
+            else should_fuse_matmul_epilogue_default(cubecl_caller, epilogue_nodes)
+        )
+        if not should_fuse:
             return FusionResult.fuse(False)
         multi_node.finalize_as_cubecl_caller(cubecl_caller)
         TRACE.append(
             {
-                "event": "matmul_template_fusion",
+                "event": "conv_template_fusion"
+                if is_conv
+                else "matmul_template_fusion",
                 "mode": "default",
                 "op": cubecl_caller.op_name,
                 "decision": "fuse",
@@ -1095,10 +1697,17 @@ def decide_template_fusion(
         return FusionResult.fuse(True)
 
     # Competitive `max_autotune` mode: benchmark top-K analytically shortlisted
-    # fused CubeK candidates directly against cuBLAS + compiled CubeCL epilogue.
-    b, m, n, k = _matmul_dims_hints(cubecl_caller)
-    if b == 0 or m == 0 or n == 0 or k == 0:
-        return FusionResult.fuse(False)
+    # fused CubeK candidates directly against cuBLAS/cuDNN + compiled CubeCL epilogue.
+    if is_conv:
+        out_h = _shape_hints(cubecl_caller.layout.size)
+        lhs_h = _shape_hints(cubecl_caller.lhs_node.get_size())
+        rhs_h = _shape_hints(cubecl_caller.rhs_node.get_size())
+        if 0 in out_h or 0 in lhs_h or 0 in rhs_h:
+            return FusionResult.fuse(False)
+    else:
+        b, m, n, k = _matmul_dims_hints(cubecl_caller)
+        if b == 0 or m == 0 or n == 0 or k == 0:
+            return FusionResult.fuse(False)
 
     device = multi_node.get_device()
     device_index = device.index
@@ -1123,15 +1732,6 @@ def decide_template_fusion(
     except Exception:  # noqa: BLE001 - reject fusion cleanly if recording fails
         return FusionResult.fuse(False)
 
-    baseline_fn = _make_baseline_matmul_fn(
-        cubecl_caller,
-        device_index,
-        epilogue_descriptor=ep_desc,
-        epilogue_buf_names=ep_bufs,
-        epilogue_symbols=ep_syms,
-        template_out_name=multi_node.get_name(),
-        numerics=numerics,
-    )
     lhs_shape = _shape_hints(cubecl_caller.lhs_node.get_size())
     lhs_strides = _stride_hints(cubecl_caller.lhs_node.get_stride())
     rhs_shape = _shape_hints(cubecl_caller.rhs_node.get_size())
@@ -1139,31 +1739,81 @@ def decide_template_fusion(
     fused_scalars = _eval_symbol_hints(fused_kernel.runtime_symbols)
     fused_buf_names = list(fused_kernel.buffer_names)
 
-    winner, best_ms, baseline_ms = autotune_matmul_candidates(
-        device_index=device_index,
-        op_name=cubecl_caller.op_name,
-        lhs_shape=lhs_shape,
-        lhs_strides=lhs_strides,
-        rhs_shape=rhs_shape,
-        rhs_strides=rhs_strides,
-        lhs_dtype=cubecl_caller.lhs_node.get_dtype(),
-        rhs_dtype=cubecl_caller.rhs_node.get_dtype(),
-        out_dtype=cubecl_caller.out_dtype,
-        acc_dtype=cubecl_caller.acc_dtype,
-        allow_tf32=cubecl_caller.allow_tf32,
-        numerics=numerics,
-        baseline_fn=baseline_fn,
-        epilogue_descriptor=fused_kernel.descriptor,
-        epilogue_input_id="v_acc",
-        epilogue_tensors_factory=lambda dev: _allocate_epilogue_bench_tensors(
-            fused_buf_names, dev
-        ),
-        scalar_values=fused_scalars,
-        budget=DEFAULT_MATMUL_SHORTLIST_BUDGET,
-    )
+    if is_conv:
+        baseline_fn = _make_baseline_conv_fn(
+            cubecl_caller,
+            device_index,
+            epilogue_descriptor=ep_desc,
+            epilogue_buf_names=ep_bufs,
+            epilogue_symbols=ep_syms,
+            template_out_name=multi_node.get_name(),
+            numerics=numerics,
+        )
+        out_shape = _shape_hints(cubecl_caller.layout.size)
+        out_strides = _stride_hints(cubecl_caller.layout.stride)
+        winner, best_ms, baseline_ms = autotune_conv_candidates(
+            device_index=device_index,
+            op_name=cubecl_caller.op_name,
+            lhs_shape_nchw=lhs_shape,  # type: ignore[arg-type]
+            lhs_strides_nchw=lhs_strides,  # type: ignore[arg-type]
+            rhs_shape_nchw=rhs_shape,  # type: ignore[arg-type]
+            rhs_strides_nchw=rhs_strides,  # type: ignore[arg-type]
+            out_shape_nchw=out_shape,  # type: ignore[arg-type]
+            out_strides_nchw=out_strides,  # type: ignore[arg-type]
+            stride=cubecl_caller.stride,
+            padding=cubecl_caller.padding,
+            dilation=cubecl_caller.dilation,
+            groups=cubecl_caller.groups,
+            lhs_dtype=cubecl_caller.lhs_node.get_dtype(),
+            rhs_dtype=cubecl_caller.rhs_node.get_dtype(),
+            out_dtype=cubecl_caller.out_dtype,
+            acc_dtype=cubecl_caller.acc_dtype,
+            allow_tf32=cubecl_caller.allow_tf32,
+            numerics=numerics,
+            baseline_fn=baseline_fn,
+            epilogue_descriptor=fused_kernel.descriptor,
+            epilogue_input_id="v_acc",
+            epilogue_tensors_factory=lambda dev: _allocate_epilogue_bench_tensors(
+                fused_buf_names, dev
+            ),
+            scalar_values=fused_scalars,
+            budget=DEFAULT_CONV_SHORTLIST_BUDGET,
+        )
+    else:
+        baseline_fn = _make_baseline_matmul_fn(
+            cubecl_caller,
+            device_index,
+            epilogue_descriptor=ep_desc,
+            epilogue_buf_names=ep_bufs,
+            epilogue_symbols=ep_syms,
+            template_out_name=multi_node.get_name(),
+            numerics=numerics,
+        )
+        winner, best_ms, baseline_ms = autotune_matmul_candidates(
+            device_index=device_index,
+            op_name=cubecl_caller.op_name,
+            lhs_shape=lhs_shape,
+            lhs_strides=lhs_strides,
+            rhs_shape=rhs_shape,
+            rhs_strides=rhs_strides,
+            lhs_dtype=cubecl_caller.lhs_node.get_dtype(),
+            rhs_dtype=cubecl_caller.rhs_node.get_dtype(),
+            out_dtype=cubecl_caller.out_dtype,
+            acc_dtype=cubecl_caller.acc_dtype,
+            allow_tf32=cubecl_caller.allow_tf32,
+            numerics=numerics,
+            baseline_fn=baseline_fn,
+            epilogue_descriptor=fused_kernel.descriptor,
+            epilogue_input_id="v_acc",
+            epilogue_tensors_factory=lambda dev: _allocate_epilogue_bench_tensors(
+                fused_buf_names, dev
+            ),
+            scalar_values=fused_scalars,
+            budget=DEFAULT_MATMUL_SHORTLIST_BUDGET,
+        )
     TRACE.append(
         {
-            "event": "matmul_template_fusion",
+            "event": "conv_template_fusion" if is_conv else "matmul_template_fusion",
             "mode": "max_autotune",
             "op": cubecl_caller.op_name,
             "decision": "fuse" if winner is not None else "extern_plus_epilogue",
@@ -1201,32 +1851,86 @@ def finalize_cubecl_multi_template(
     ):
         return extern_caller
 
+    is_conv = bool(getattr(cubecl_caller, "is_conv_template", False))
     is_autotune = bool(config.max_autotune or config.max_autotune_gemm)
     if not is_autotune:
-        if should_use_cubecl_standalone_default(cubecl_caller):
+        use_standalone = (
+            should_use_cubecl_conv_standalone_default(cubecl_caller)
+            if is_conv
+            else should_use_cubecl_standalone_default(cubecl_caller)
+        )
+        if use_standalone:
             return cubecl_caller
         return extern_caller
 
     # Competitive `max_autotune` standalone: benchmark top-K CubeK candidates
-    # directly against cuBLAS (`ExternKernelOut`).
-    b, m, n, k = _matmul_dims_hints(cubecl_caller)
-    if b == 0 or m == 0 or n == 0 or k == 0:
-        return extern_caller
-
+    # directly against cuBLAS / cuDNN (`ExternKernelOut`).
     device_index = multi_node.get_device().index
     numerics = Numerics(
         fp_contract=not config.emulate_precision_casts,
         exact_division=config.eager_numerics.division_rounding,
     )
+    lhs_shape = _shape_hints(cubecl_caller.lhs_node.get_size())
+    lhs_strides = _stride_hints(cubecl_caller.lhs_node.get_stride())
+    rhs_shape = _shape_hints(cubecl_caller.rhs_node.get_size())
+    rhs_strides = _stride_hints(cubecl_caller.rhs_node.get_stride())
+
+    if is_conv:
+        out_shape = _shape_hints(cubecl_caller.layout.size)
+        out_strides = _stride_hints(cubecl_caller.layout.stride)
+        if 0 in out_shape or 0 in lhs_shape or 0 in rhs_shape:
+            return extern_caller
+        baseline_fn = _make_baseline_conv_fn(
+            cubecl_caller,
+            device_index,
+            numerics=numerics,
+        )
+        winner, best_ms, baseline_ms = autotune_conv_candidates(
+            device_index=device_index,
+            op_name=cubecl_caller.op_name,
+            lhs_shape_nchw=lhs_shape,  # type: ignore[arg-type]
+            lhs_strides_nchw=lhs_strides,  # type: ignore[arg-type]
+            rhs_shape_nchw=rhs_shape,  # type: ignore[arg-type]
+            rhs_strides_nchw=rhs_strides,  # type: ignore[arg-type]
+            out_shape_nchw=out_shape,  # type: ignore[arg-type]
+            out_strides_nchw=out_strides,  # type: ignore[arg-type]
+            stride=cubecl_caller.stride,
+            padding=cubecl_caller.padding,
+            dilation=cubecl_caller.dilation,
+            groups=cubecl_caller.groups,
+            lhs_dtype=cubecl_caller.lhs_node.get_dtype(),
+            rhs_dtype=cubecl_caller.rhs_node.get_dtype(),
+            out_dtype=cubecl_caller.out_dtype,
+            acc_dtype=cubecl_caller.acc_dtype,
+            allow_tf32=cubecl_caller.allow_tf32,
+            numerics=numerics,
+            baseline_fn=baseline_fn,
+            budget=DEFAULT_CONV_SHORTLIST_BUDGET,
+        )
+        TRACE.append(
+            {
+                "event": "conv_template_standalone",
+                "mode": "max_autotune",
+                "op": cubecl_caller.op_name,
+                "decision": "cubecl" if winner is not None else "extern",
+                "candidate": winner,
+                "best_cubecl_ms": best_ms,
+                "baseline_ms": baseline_ms,
+                "template": multi_node.get_name(),
+            }
+        )
+        if winner is None:
+            return extern_caller
+        return cubecl_caller.with_candidate(winner)
+
+    b, m, n, k = _matmul_dims_hints(cubecl_caller)
+    if b == 0 or m == 0 or n == 0 or k == 0:
+        return extern_caller
     baseline_fn = _make_baseline_matmul_fn(
         cubecl_caller,
         device_index,
         numerics=numerics,
     )
-    lhs_shape = _shape_hints(cubecl_caller.lhs_node.get_size())
-    lhs_strides = _stride_hints(cubecl_caller.lhs_node.get_stride())
-    rhs_shape = _shape_hints(cubecl_caller.rhs_node.get_size())
-    rhs_strides = _stride_hints(cubecl_caller.rhs_node.get_stride())
 
     if cubecl_caller.op_name in ("addmm", "baddbmm"):
         try:
@@ -1335,17 +2039,101 @@ def codegen_matmul_template(
         fp_contract=not config.emulate_precision_casts,
         exact_division=config.eager_numerics.division_rounding,
     )
+    is_conv = bool(getattr(caller, "is_conv_template", False))
+    wrapper.add_import_once("from cubecl_torch.compiler.nvrtc import Numerics")
+    node_schedule = [template_node, *epilogue_nodes]
+    lhs_arg = _codegen_tensor_ref(caller.lhs_node)
+    rhs_arg = _codegen_tensor_ref(caller.rhs_node)
+
+    if is_conv:
+        wrapper.add_import_once(
+            "from cubecl_torch.inductor.conv_runtime import compile_conv_template as cubecl_compile_conv"
+        )
+        kernel_name = "cubecl_conv_" + str(wrapper.next_kernel_suffix())
+        if not epilogue_nodes:
+            template_node.mark_run()
+            out_name = tb.get_name()
+            wrapper.define_kernel(
+                kernel_name,
+                f"cubecl_compile_conv("
+                f"op_name={caller.op_name!r}, "
+                f"device_index={device_index}, "
+                f"stride={caller.stride!r}, "
+                f"padding={caller.padding!r}, "
+                f"dilation={caller.dilation!r}, "
+                f"groups={caller.groups!r}, "
+                f"out_dtype={DTYPES[caller.out_dtype]!r}, "
+                f"acc_dtype={DTYPES[caller.acc_dtype]!r}, "
+                f"allow_tf32={caller.allow_tf32!r}, "
+                f"candidate_name={caller.candidate_name!r}, "
+                f"numerics={numerics!r})",
+            )
+            scheduling.codegen_comment(node_schedule, kernel_name)
+            wrapper.writeline(f"{kernel_name}({lhs_arg}, {rhs_arg}, {out_name})")
+            scheduling.free_buffers_in_scheduler()
+            return
+
+        kernel = _build_fused_matmul_kernel(
+            scheduling,
+            template_node,
+            list(epilogue_nodes),
+            caller,
+            allow_inplace=True,
+        )
+        with V.set_kernel_handler(kernel):
+            template_node.mark_run()
+            for node in epilogue_nodes:
+                node.mark_run()
+
+        wrapper.define_kernel(
+            kernel_name,
+            f"cubecl_compile_conv("
+            f"op_name={caller.op_name!r}, "
+            f"device_index={device_index}, "
+            f"stride={caller.stride!r}, "
+            f"padding={caller.padding!r}, "
+            f"dilation={caller.dilation!r}, "
+            f"groups={caller.groups!r}, "
+            f"out_dtype={DTYPES[caller.out_dtype]!r}, "
+            f"acc_dtype={DTYPES[caller.acc_dtype]!r}, "
+            f"allow_tf32={caller.allow_tf32!r}, "
+            f"candidate_name={caller.candidate_name!r}, "
+            f"numerics={numerics!r}, "
+            f"epilogue_descriptor={kernel.descriptor!r}, "
+            f"epilogue_input_id='v_acc', "
+            f"zero_k_descriptor={kernel.zero_k_descriptor!r})",
+        )
+        scheduling.codegen_comment(node_schedule, kernel_name)
+
+        out_size_strs = []
+        for s in tb.get_size():
+            for sym in sorted(sympy.sympify(s).free_symbols, key=str):
+                wrapper.ensure_size_computed(sym)
+            out_size_strs.append(wrapper.codegen_sizevar(s))
+        out_shape_tuple = f"({', '.join(out_size_strs)})"
+
+        for s in kernel.runtime_symbols:
+            if not isinstance(s, str):
+                for sym in sorted(sympy.sympify(s).free_symbols, key=str):
+                    wrapper.ensure_size_computed(sym)
+        scalars = ", ".join(wrapper.codegen_sizevar(s) for s in kernel.runtime_symbols)
+        scalars_tuple = f"({scalars}{',' if len(kernel.runtime_symbols) == 1 else ''})"
+        buf_args = ", ".join(kernel.buffer_names)
+        wrapper.writeline(
+            f"{kernel_name}({lhs_arg}, {rhs_arg}, {out_shape_tuple}, {scalars_tuple}, {buf_args})"
+        )
+        V.graph.removed_buffers |= kernel.removed_buffers
+        V.graph.inplaced_to_remove |= kernel.inplaced_to_remove
+        scheduling.free_buffers_in_scheduler()
+        return
+
     wrapper.add_import_once(
         "from cubecl_torch.inductor.matmul_runtime import compile_matmul_template as cubecl_compile_matmul"
     )
-    wrapper.add_import_once("from cubecl_torch.compiler.nvrtc import Numerics")
 
     kernel_name = "cubecl_matmul_" + str(wrapper.next_kernel_suffix())
-    node_schedule = [template_node, *epilogue_nodes]
 
     needs_epilogue_sink = bool(epilogue_nodes) or caller.op_name in ("addmm", "baddbmm")
-    lhs_arg = _codegen_tensor_ref(caller.lhs_node)
-    rhs_arg = _codegen_tensor_ref(caller.rhs_node)
 
     if not needs_epilogue_sink:
         # Pure standalone mm / bmm.

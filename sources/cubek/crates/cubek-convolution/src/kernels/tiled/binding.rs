@@ -2,12 +2,15 @@ use super::tensors::ConvOperands;
 use super::{ConvPhasing, ConvProblem, ConvTensors};
 use cubecl::ir::{ElemType, FloatKind, UIntKind};
 use cubecl::tile::kind::{Boundary, Write};
-use cubecl::tile::launch::{Arg, Bound, BoundaryPolicy, Buffered, Decline, Labelled};
+use cubecl::tile::launch::{Arg, Bound, BoundaryPolicy, Buffered, Decline, Labelled, Unbound};
 use cubecl::tile::{Launcher, Partitioning, TileTensorLaunch};
 use cubek_compose::{
     ContractMicrokernel, KernelOperandsLaunch, LaunchOperands, MicrokernelNode, PreparedLaunch,
+    PreparedSink, SinkOperands,
 };
 use cubek_microkernel::matmul::MatmulOperands;
+use cubek_std::Hardware;
+use cubek_std::sink::SinkContract;
 
 /// The arguments of one launch, its operands bound under its launcher. Its `Debug` names the type
 /// only: the tile DSL's `Launcher` has none.
@@ -17,6 +20,21 @@ pub struct ConvBinding {
     pub rhs: TileTensorLaunch,
     pub out: Bound,
     pub bias: Option<TileTensorLaunch>,
+}
+
+/// The arguments of a sink-fused convolution launch, with an [`Unbound`] output specification
+/// handed to a caller-supplied [`DestinationLaunch`](cubecl::tile::launch::DestinationLaunch).
+pub struct ConvSinkBinding {
+    pub launcher: Launcher,
+    pub input: TileTensorLaunch,
+    pub rhs: TileTensorLaunch,
+    pub out: Unbound,
+}
+
+impl core::fmt::Debug for ConvSinkBinding {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ConvSinkBinding").finish_non_exhaustive()
+    }
 }
 
 /// The element an input's buffer is bound in.
@@ -184,7 +202,8 @@ impl ConvBinding {
             true => rhs,
             false => rhs.boundary(BoundaryPolicy::Every(Boundary::Zero)),
         };
-        let out = launcher.arg(operands.out, problem.elements.out);
+        let out_binding = operands.out.into_bound()?;
+        let out = launcher.arg(out_binding, problem.elements.out);
         let out_axes = roles.out_axes();
         let mut out = match phased {
             true => out.gathered(problem.phased_output_projection()),
@@ -220,5 +239,111 @@ impl ConvBinding {
             out,
             bias: bias.map(|bias| bias.arg()),
         })
+    }
+
+    /// Binds `operands` for a caller-supplied external sink (producing an [`Unbound`] output
+    /// specification matching `prepared`).
+    pub fn bind_sink(
+        launcher: Launcher,
+        operands: ConvOperands,
+        problem: &ConvProblem,
+        prepared: &PreparedLaunch,
+    ) -> Result<ConvSinkBinding, Decline> {
+        if !prepared.supports_sink() {
+            return Err(Decline::Unserved {
+                why: "cubek-convolution: prepared launch does not support external sinks",
+            });
+        }
+        if operands.bias.is_some() {
+            return Err(Decline::Unserved {
+                why: "cubek-convolution: external sink launch cannot combine with built-in bias epilogue",
+            });
+        }
+        let concrete_partitioning = Partitioning::new(
+            prepared.concrete_space().clone(),
+            prepared.blueprint().partitioning().levels().to_vec(),
+        );
+        let roles = problem.roles();
+        if roles.phasing != ConvPhasing::Whole {
+            return Err(Decline::Unserved {
+                why: "cubek-convolution: phased convolution does not support external sinks",
+            });
+        }
+        let [lhs_width, rhs_width, out_width] = prepared
+            .operand_widths()
+            .expect("contraction launch states operand widths");
+        let converts = Self::converts_inputs(prepared);
+        let [lhs, rhs] = [problem.elements.lhs, problem.elements.rhs]
+            .map(|stored| InputElement::of(stored, converts));
+        let input = launcher
+            .arg(operands.input, lhs.bound())
+            .gathered(problem.input_projection());
+        let input = lhs.read(input).vectorize(lhs_width);
+        let overhangs_gathered = roles
+            .gathered()
+            .any(|dim| concrete_partitioning.overhangs(dim));
+        let inside = problem.reads_inside() && !overhangs_gathered;
+        let input = match inside {
+            true => input,
+            false => input.boundary(BoundaryPolicy::Every(Boundary::Zero)),
+        }
+        .build()?;
+        let input = match problem.reads_inside() {
+            true => input,
+            false => input.with_boundaries(&problem.input_edges())?,
+        };
+        let rhs_axes = roles.rhs_axes();
+        let weight = launcher
+            .arg(operands.rhs, rhs.bound())
+            .dimensions(&rhs_axes);
+        let rhs = rhs.read(weight).vectorize(rhs_width).build()?;
+        let out_axes = roles.out_axes();
+        let out_geom = operands.out.geometry();
+        let mut out = launcher
+            .unbound(&out_geom)
+            .dimensions(&out_axes)
+            .vectorize(out_width)
+            .build_spec()?;
+        let masked: Vec<_> = roles
+            .out_coordinates()
+            .map(|dimension| (dimension == roles.dimensions().m).then_some(Boundary::Zero))
+            .collect();
+        if prepared.masks_out() && !out.spec.is_checked() {
+            out = out.with_boundaries(&masked)?;
+        }
+        Ok(ConvSinkBinding {
+            launcher,
+            input: input.arg(),
+            rhs: rhs.arg(),
+            out,
+        })
+    }
+
+    /// Binds `tensors` against `prepared` for `problem` and returns a validated [`PreparedSink`].
+    pub fn prepare_sink(
+        hw: &Hardware,
+        prepared: &PreparedLaunch,
+        problem: &ConvProblem,
+        tensors: ConvTensors,
+        contract: SinkContract,
+    ) -> Result<PreparedSink, Decline> {
+        let operands = tensors.into_operands();
+        let client = operands.client.clone();
+        let launcher = prepared.launcher(&client)?;
+        let binding = Self::bind_sink(launcher, operands, problem, prepared)?;
+        let sink_operands = SinkOperands {
+            client,
+            partitioning: binding.launcher.partitioning_arg(),
+            operands: KernelOperandsLaunch::two_inputs(binding.input, binding.rhs),
+            unbound: binding.out,
+            hypercube: None,
+            elements: [
+                problem.sum,
+                problem.elements.lhs,
+                problem.elements.rhs,
+                problem.elements.out,
+            ],
+        };
+        PreparedSink::from_prepared(hw, prepared, contract, sink_operands)
     }
 }

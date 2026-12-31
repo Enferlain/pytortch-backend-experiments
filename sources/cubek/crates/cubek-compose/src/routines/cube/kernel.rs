@@ -351,7 +351,6 @@ fn run_cube_staged_epilogue<EA: Numeric, E: Numeric, D: ServedDestination>(
     let define!(EO) = elem_type_of::<E>();
     let input = operands.input0_tile(partitioning);
     let rhs = operands.input1_tile(partitioning);
-    let out = served.tile();
     let bias: ComptimeOption<Tile> = match node.epilogue {
         ContractEpilogue::BiasAdd { dim } => {
             let epilogue = comptime!(BiasEpilogue::new(dim));
@@ -376,6 +375,7 @@ fn run_cube_staged_epilogue<EA: Numeric, E: Numeric, D: ServedDestination>(
         #[comptime]
         match node.epilogue {
             ContractEpilogue::BiasAdd { dim } => {
+                let out = served.tile();
                 let epilogue = comptime!(BiasEpilogue::new(dim));
                 epilogue
                     .runtime()

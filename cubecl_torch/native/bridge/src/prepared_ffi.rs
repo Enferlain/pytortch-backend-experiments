@@ -716,6 +716,9 @@ pub unsafe extern "C" fn bridge_launch_prepared(
             PreparedEntry::Matmul(_) | PreparedEntry::FusedMatmul(_) => Err(
                 "prepared matmul handle must be launched via bridge_launch_prepared_matmul".into(),
             ),
+            PreparedEntry::Conv(_) | PreparedEntry::FusedConv(_) => {
+                Err("prepared conv handle must be launched via bridge_launch_prepared_conv".into())
+            }
         };
         match res {
             Ok(()) => BridgeStatus::Ok,

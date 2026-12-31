@@ -993,7 +993,7 @@ REDUCTIONS = {
             "empty extent == 0 refused at runtime"
         ),
     ),
-    "dot": ("templates", "missing", ""),
+    "dot": ("templates", "missing", "native ops.dot deferred out of 4x9.14"),
 }
 
 FEATURES = {
@@ -1029,7 +1029,15 @@ FEATURES = {
         "advertised in CubeCLScheduling.get_backend_features; supports heterogeneous K in 1..=4 tuple scans (cummax, cummin, multi-tensor associative_scan) via cubek-scan (4x9.13)",
     ),
     "PREFER_STORE_LOOP_ORDER": ("scheduling", "missing", ""),
-    "TRITON_TEMPLATES": ("templates", "missing", ""),
+    "TRITON_TEMPLATES": (
+        "templates",
+        "n/a",
+        (
+            "Triton-specific template flag; CubeCL provides native matmul and "
+            "NHWC Conv2d templates with fused epilogues via cubek-compose / "
+            "CubeCLMultiTemplateBuffer (4x9.14)"
+        ),
+    ),
     "REDUCE_TO_SINGLE_ELEMENT": (
         "reduce",
         "n/a",
@@ -1204,6 +1212,36 @@ SURFACES = {
             "preserving live module state; zero execution-time retry; thread-safe "
             "5-way FallbackRecorder provenance (inductor_extern, cpu_execution, "
             "node_fallback, inner_graph_fallback, region_fallback) and GIL=off"
+        ),
+    ),
+    "matmul templates with fused epilogues (mm/addmm/bmm/baddbmm)": (
+        "templates",
+        "implemented",
+        (
+            "deferred CubeCLMultiTemplateBuffer lowering over cubek-matmul + "
+            "cubek-compose CompiledComposeLaunch + vectorized RecordedWriteDestination "
+            "(FP16, BF16, FP32 IEEE, FP32 TF32; contiguous, transposed, batched, "
+            "broadcast; Inductor store_output rounding contract; static/dynamic "
+            "zero-extent M/N/B/K semantics including addmm/baddbmm alpha/beta; "
+            "default-mode fusion cost gate + GIL-free max-autotune competing "
+            "against cuBLAS + compiled CubeCL epilogue; concurrent streams and "
+            "interleaved CUDA graph capture including self-resetting split-K "
+            "HypercubeLastArrival) (4x9.14); native ops.dot, quantized formats, "
+            "prologue fusion, and mm_plus_mm dual-contraction deferred"
+        ),
+    ),
+    "native NHWC Conv2d templates with fused epilogues (fwd/dX/dW)": (
+        "templates",
+        "implemented",
+        (
+            "deferred CubeCLMultiTemplateBuffer lowering over cubek-convolution + "
+            "cubek-compose CompiledComposeLaunch (vectorized per-channel bias and "
+            "generic PreparedSink/RecordedWriteDestination epilogues across "
+            "BF16, FP16, FP32 TF32; forward, stride-1/2 phased dX, dW; default-mode "
+            "small-channel NHWC stem fusion and clean inductor_extern cuDNN deferral "
+            "for large-channel, NCHW, and FP32 IEEE convs; cost-gated NCHW conversion "
+            "and competitive max-autotune vs cuDNN + compiled CubeCL epilogue; "
+            "dynamic shapes and CUDA graph capture/replay) (4x9.14)"
         ),
     ),
     "native Windows": ("runtime", "missing", "s2m"),

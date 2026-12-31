@@ -482,7 +482,10 @@ impl ContractPreparer {
         let mut vectorization = Vectorization::new();
         require_fill_runs(&runs, &mut vectorization);
         let out_layout = match !specs.is_phased
-            && specs.epilogue == ContractEpilogue::None
+            && match specs.epilogue {
+                ContractEpilogue::None => true,
+                ContractEpilogue::BiasAdd { dim } => dim == specs.inner_out,
+            }
             && specs.inner_out == specs.dimensions.n
         {
             true => MatrixLayout::RowMajor,
@@ -524,7 +527,7 @@ impl ContractPreparer {
                 lane_count: widths.out,
                 output_element_count,
                 out_elem_size_bytes: specs.elements.out.size().max(1),
-                supports_sink: false,
+                supports_sink: specs.epilogue == ContractEpilogue::None && !specs.is_phased,
                 workspace_layout: None,
             },
             &specs.dynamic_dims,
@@ -1583,11 +1586,12 @@ mod tests {
             )
             .expect("h100 prepares cube staged conv");
             let widths = cube_launch.operand_widths().expect("widths populated");
-            if bias {
-                assert_eq!(widths[2], 1);
-            } else {
-                assert!(widths[2] > 1);
-            }
+            assert!(
+                widths[2] > 1,
+                "expected vectorized out_width for bias={bias}, got {}",
+                widths[2]
+            );
+            assert_eq!(cube_launch.supports_sink(), !bias);
             let Some(MicrokernelNode::Contract(ContractMicrokernel::CubeStagedEpilogue(node))) =
                 cube_launch.blueprint().node_at(0)
             else {

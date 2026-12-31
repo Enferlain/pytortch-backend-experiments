@@ -1,0 +1,930 @@
+{
+  "gpu": "NVIDIA GeForce RTX 3080",
+  "torch_version": "2.14.1+cu130",
+  "python": "3.14.5",
+  "gil_enabled": false,
+  "sdxl_l0_bias_check": {
+    "no_bias_candidate": "F2X2_P4X4_T16_R2_FLAT",
+    "no_bias_out_width": 8,
+    "no_bias_gpu_us": 281.395,
+    "with_bias_candidate": "F2X2_P4X4_T16_R2_FLAT",
+    "with_bias_out_width": 8,
+    "with_bias_gpu_us": 324.506,
+    "bias_overhead_ratio": 1.153
+  },
+  "cases": {
+    "sdxl_stem_c4_bf16": {
+      "role": "fwd_nhwc_stem",
+      "op": "fwd_silu_res",
+      "shape": [
+        1,
+        4,
+        320,
+        128,
+        128,
+        3,
+        1
+      ],
+      "dtype": "bfloat16",
+      "allow_tf32": false,
+      "channels_last": true,
+      "cudnn_plus_cubecl_epilogue": {
+        "median_us": 248.627,
+        "gpu_median_us": 97.574,
+        "rounds_us": [
+          256.137,
+          245.146,
+          245.685,
+          248.627,
+          252.723
+        ],
+        "gpu_rounds_us": [
+          101.171,
+          97.363,
+          97.376,
+          103.014,
+          97.574
+        ],
+        "inner_reps": 15,
+        "compile_s": 0.902,
+        "max_err": 0.00390625
+      },
+      "cubecl_default": {
+        "median_us": 198.656,
+        "gpu_median_us": 48.621,
+        "rounds_us": [
+          209.077,
+          198.656,
+          193.897,
+          190.095,
+          199.93
+        ],
+        "gpu_rounds_us": [
+          48.621,
+          48.333,
+          48.333,
+          48.742,
+          48.733
+        ],
+        "inner_reps": 17,
+        "compile_s": 1.597,
+        "max_err": 0.00390625,
+        "used_cubecl_template": true,
+        "speedup_vs_cudnn_epi": 2.0068
+      },
+      "cubecl_max_autotune": {
+        "median_us": 189.542,
+        "gpu_median_us": 43.725,
+        "rounds_us": [
+          190.669,
+          194.202,
+          189.542,
+          187.238,
+          185.139
+        ],
+        "gpu_rounds_us": [
+          43.418,
+          43.725,
+          43.622,
+          43.827,
+          44.339
+        ],
+        "inner_reps": 20,
+        "compile_s": 7.644,
+        "max_err": 0.00390625,
+        "used_cubecl_template": true,
+        "speedup_vs_cudnn_epi": 2.2315
+      }
+    },
+    "sdxl_l0_res_bf16": {
+      "role": "fwd_nhwc_fused",
+      "op": "fwd_silu_res",
+      "shape": [
+        1,
+        320,
+        320,
+        64,
+        64,
+        3,
+        1
+      ],
+      "dtype": "bfloat16",
+      "allow_tf32": false,
+      "channels_last": true,
+      "cudnn_plus_cubecl_epilogue": {
+        "median_us": 238.763,
+        "gpu_median_us": 112.845,
+        "rounds_us": [
+          203.89,
+          219.42,
+          251.847,
+          238.763,
+          247.575
+        ],
+        "gpu_rounds_us": [
+          112.627,
+          113.357,
+          115.603,
+          112.826,
+          112.845
+        ],
+        "inner_reps": 18,
+        "compile_s": 0.216,
+        "max_err": 0.015625
+      },
+      "cubecl_default": {
+        "median_us": 229.316,
+        "gpu_median_us": 118.886,
+        "rounds_us": [
+          223.953,
+          237.086,
+          229.316,
+          232.629,
+          226.364
+        ],
+        "gpu_rounds_us": [
+          118.886,
+          119.398,
+          119.082,
+          118.886,
+          113.562
+        ],
+        "inner_reps": 17,
+        "compile_s": 0.196,
+        "max_err": 0.015625,
+        "used_cubecl_template": false,
+        "speedup_vs_cudnn_epi": 0.9492
+      },
+      "cubecl_max_autotune": {
+        "median_us": 208.95,
+        "gpu_median_us": 115.61,
+        "rounds_us": [
+          201.024,
+          222.74,
+          208.95,
+          204.162,
+          211.213
+        ],
+        "gpu_rounds_us": [
+          115.507,
+          115.61,
+          115.61,
+          115.61,
+          116.736
+        ],
+        "inner_reps": 19,
+        "compile_s": 18.002,
+        "max_err": 0.015625,
+        "used_cubecl_template": false,
+        "speedup_vs_cudnn_epi": 0.9761
+      }
+    },
+    "sdxl_l1_res_bf16": {
+      "role": "fwd_nhwc_fused",
+      "op": "fwd_silu_res",
+      "shape": [
+        1,
+        640,
+        640,
+        32,
+        32,
+        3,
+        1
+      ],
+      "dtype": "bfloat16",
+      "allow_tf32": false,
+      "channels_last": true,
+      "cudnn_plus_cubecl_epilogue": {
+        "median_us": 232.041,
+        "gpu_median_us": 135.987,
+        "rounds_us": [
+          225.963,
+          232.041,
+          288.154,
+          230.057,
+          340.241
+        ],
+        "gpu_rounds_us": [
+          138.035,
+          138.342,
+          126.874,
+          135.987,
+          126.259
+        ],
+        "inner_reps": 15,
+        "compile_s": 0.245,
+        "max_err": 0.015625
+      },
+      "cubecl_default": {
+        "median_us": 249.344,
+        "gpu_median_us": 131.686,
+        "rounds_us": [
+          272.018,
+          279.106,
+          249.344,
+          244.882,
+          243.054
+        ],
+        "gpu_rounds_us": [
+          137.517,
+          139.059,
+          131.686,
+          126.464,
+          124.723
+        ],
+        "inner_reps": 14,
+        "compile_s": 0.388,
+        "max_err": 0.015625,
+        "used_cubecl_template": false,
+        "speedup_vs_cudnn_epi": 1.0327
+      },
+      "cubecl_max_autotune": {
+        "median_us": 216.32,
+        "gpu_median_us": 134.963,
+        "rounds_us": [
+          215.36,
+          214.592,
+          220.416,
+          222.016,
+          216.32
+        ],
+        "gpu_rounds_us": [
+          135.782,
+          134.042,
+          134.963,
+          135.578,
+          134.963
+        ],
+        "inner_reps": 16,
+        "compile_s": 20.137,
+        "max_err": 0.015625,
+        "used_cubecl_template": false,
+        "speedup_vs_cudnn_epi": 1.0076
+      }
+    },
+    "sdxl_l2_res_bf16": {
+      "role": "fwd_nhwc_fused",
+      "op": "fwd_silu_res",
+      "shape": [
+        1,
+        1280,
+        1280,
+        16,
+        16,
+        3,
+        1
+      ],
+      "dtype": "bfloat16",
+      "allow_tf32": false,
+      "channels_last": true,
+      "cudnn_plus_cubecl_epilogue": {
+        "median_us": 217.088,
+        "gpu_median_us": 117.453,
+        "rounds_us": [
+          209.749,
+          217.088,
+          215.723,
+          356.814,
+          225.906
+        ],
+        "gpu_rounds_us": [
+          117.248,
+          117.453,
+          117.35,
+          118.579,
+          118.477
+        ],
+        "inner_reps": 18,
+        "compile_s": 0.21,
+        "max_err": 0.03125
+      },
+      "cubecl_default": {
+        "median_us": 250.519,
+        "gpu_median_us": 123.187,
+        "rounds_us": [
+          248.885,
+          254.253,
+          242.688,
+          250.519,
+          253.109
+        ],
+        "gpu_rounds_us": [
+          127.181,
+          123.187,
+          120.73,
+          119.398,
+          125.338
+        ],
+        "inner_reps": 17,
+        "compile_s": 0.197,
+        "max_err": 0.03125,
+        "used_cubecl_template": false,
+        "speedup_vs_cudnn_epi": 0.9535
+      },
+      "cubecl_max_autotune": {
+        "median_us": 255.915,
+        "gpu_median_us": 126.157,
+        "rounds_us": [
+          316.16,
+          261.795,
+          255.915,
+          253.509,
+          246.528
+        ],
+        "gpu_rounds_us": [
+          126.157,
+          126.352,
+          128.512,
+          119.584,
+          119.587
+        ],
+        "inner_reps": 12,
+        "compile_s": 20.14,
+        "max_err": 0.03125,
+        "used_cubecl_template": false,
+        "speedup_vs_cudnn_epi": 0.931
+      }
+    },
+    "sdxl_down_s2_fp16": {
+      "role": "fwd_nhwc_s2",
+      "op": "fwd_lrelu",
+      "shape": [
+        1,
+        320,
+        640,
+        64,
+        64,
+        3,
+        2
+      ],
+      "dtype": "float16",
+      "allow_tf32": false,
+      "channels_last": true,
+      "cudnn_plus_cubecl_epilogue": {
+        "median_us": 245.696,
+        "gpu_median_us": 93.184,
+        "rounds_us": [
+          213.682,
+          283.072,
+          276.864,
+          235.328,
+          245.696
+        ],
+        "gpu_rounds_us": [
+          88.781,
+          86.208,
+          95.024,
+          94.515,
+          93.184
+        ],
+        "inner_reps": 16,
+        "compile_s": 0.189,
+        "max_err": 0.0001220703125
+      },
+      "cubecl_default": {
+        "median_us": 249.233,
+        "gpu_median_us": 86.938,
+        "rounds_us": [
+          234.223,
+          249.233,
+          251.972,
+          239.275,
+          263.038
+        ],
+        "gpu_rounds_us": [
+          86.938,
+          86.835,
+          87.446,
+          86.938,
+          86.938
+        ],
+        "inner_reps": 15,
+        "compile_s": 0.184,
+        "max_err": 0.0001220703125,
+        "used_cubecl_template": false,
+        "speedup_vs_cudnn_epi": 1.0718
+      },
+      "cubecl_max_autotune": {
+        "median_us": 224.136,
+        "gpu_median_us": 87.347,
+        "rounds_us": [
+          224.136,
+          216.486,
+          222.449,
+          224.617,
+          228.715
+        ],
+        "gpu_rounds_us": [
+          87.347,
+          87.654,
+          88.166,
+          87.347,
+          87.142
+        ],
+        "inner_reps": 17,
+        "compile_s": 17.852,
+        "max_err": 0.0001220703125,
+        "used_cubecl_template": false,
+        "speedup_vs_cudnn_epi": 1.0668
+      }
+    },
+    "sdxl_l1_tf32": {
+      "role": "fwd_nhwc_tf32",
+      "op": "fwd_silu",
+      "shape": [
+        1,
+        320,
+        320,
+        32,
+        32,
+        3,
+        1
+      ],
+      "dtype": "float32",
+      "allow_tf32": true,
+      "channels_last": true,
+      "cudnn_plus_cubecl_epilogue": {
+        "median_us": 235.179,
+        "gpu_median_us": 132.403,
+        "rounds_us": [
+          231.364,
+          233.472,
+          235.179,
+          246.306,
+          243.029
+        ],
+        "gpu_rounds_us": [
+          131.482,
+          131.994,
+          132.403,
+          132.403,
+          132.71
+        ],
+        "inner_reps": 15,
+        "compile_s": 0.184,
+        "max_err": 2.384185791015625e-07
+      },
+      "cubecl_default": {
+        "median_us": 289.639,
+        "gpu_median_us": 128.102,
+        "rounds_us": [
+          275.692,
+          310.036,
+          287.729,
+          305.152,
+          289.639
+        ],
+        "gpu_rounds_us": [
+          123.699,
+          128.102,
+          125.014,
+          177.971,
+          135.578
+        ],
+        "inner_reps": 13,
+        "compile_s": 0.168,
+        "max_err": 2.384185791015625e-07,
+        "used_cubecl_template": false,
+        "speedup_vs_cudnn_epi": 1.0336
+      },
+      "cubecl_max_autotune": {
+        "median_us": 277.504,
+        "gpu_median_us": 127.078,
+        "rounds_us": [
+          277.504,
+          282.438,
+          285.231,
+          272.012,
+          275.456
+        ],
+        "gpu_rounds_us": [
+          128.614,
+          127.078,
+          125.542,
+          127.898,
+          125.93
+        ],
+        "inner_reps": 11,
+        "compile_s": 3.57,
+        "max_err": 2.384185791015625e-07,
+        "used_cubecl_template": false,
+        "speedup_vs_cudnn_epi": 1.0419
+      }
+    },
+    "sdxl_l1_ieee": {
+      "role": "fwd_nhwc_ieee",
+      "op": "fwd_silu",
+      "shape": [
+        1,
+        320,
+        320,
+        32,
+        32,
+        3,
+        1
+      ],
+      "dtype": "float32",
+      "allow_tf32": false,
+      "channels_last": true,
+      "cudnn_plus_cubecl_epilogue": {
+        "median_us": 227.136,
+        "gpu_median_us": 161.792,
+        "rounds_us": [
+          226.112,
+          227.136,
+          227.712,
+          231.992,
+          223.872
+        ],
+        "gpu_rounds_us": [
+          162.093,
+          161.997,
+          161.485,
+          161.792,
+          151.962
+        ],
+        "inner_reps": 16,
+        "compile_s": 0.172,
+        "max_err": 2.384185791015625e-07
+      },
+      "cubecl_default": {
+        "median_us": 233.472,
+        "gpu_median_us": 165.069,
+        "rounds_us": [
+          230.4,
+          229.649,
+          233.813,
+          233.472,
+          245.965
+        ],
+        "gpu_rounds_us": [
+          166.093,
+          165.258,
+          165.069,
+          160.461,
+          151.654
+        ],
+        "inner_reps": 15,
+        "compile_s": 0.166,
+        "max_err": 2.384185791015625e-07,
+        "used_cubecl_template": false,
+        "speedup_vs_cudnn_epi": 0.9801
+      },
+      "cubecl_max_autotune": {
+        "median_us": 264.569,
+        "gpu_median_us": 151.552,
+        "rounds_us": [
+          258.341,
+          254.171,
+          266.971,
+          272.603,
+          264.569
+        ],
+        "gpu_rounds_us": [
+          164.147,
+          155.341,
+          151.142,
+          151.552,
+          151.245
+        ],
+        "inner_reps": 14,
+        "compile_s": 0.167,
+        "max_err": 2.384185791015625e-07,
+        "used_cubecl_template": false,
+        "speedup_vs_cudnn_epi": 1.0676
+      }
+    },
+    "sdxl_l0_dx_s1_bf16": {
+      "role": "bwd_dx_nhwc",
+      "op": "bwd_dx",
+      "shape": [
+        1,
+        320,
+        320,
+        64,
+        64,
+        3,
+        1
+      ],
+      "dtype": "bfloat16",
+      "allow_tf32": false,
+      "channels_last": true,
+      "cudnn_plus_cubecl_epilogue": {
+        "median_us": 142.254,
+        "gpu_median_us": 117.248,
+        "rounds_us": [
+          140.943,
+          143.278,
+          142.254,
+          146.473,
+          138.486
+        ],
+        "gpu_rounds_us": [
+          122.061,
+          116.736,
+          116.736,
+          117.248,
+          119.501
+        ],
+        "inner_reps": 25,
+        "compile_s": 0.155,
+        "max_err": 0.0
+      },
+      "cubecl_default": {
+        "median_us": 160.161,
+        "gpu_median_us": 117.658,
+        "rounds_us": [
+          172.963,
+          160.161,
+          155.601,
+          156.998,
+          183.343
+        ],
+        "gpu_rounds_us": [
+          120.832,
+          117.658,
+          118.784,
+          115.712,
+          115.814
+        ],
+        "inner_reps": 22,
+        "compile_s": 0.147,
+        "max_err": 0.0,
+        "used_cubecl_template": false,
+        "speedup_vs_cudnn_epi": 0.9965
+      },
+      "cubecl_max_autotune": {
+        "median_us": 186.368,
+        "gpu_median_us": 123.802,
+        "rounds_us": [
+          186.368,
+          185.667,
+          188.093,
+          191.165,
+          185.448
+        ],
+        "gpu_rounds_us": [
+          124.006,
+          124.211,
+          123.802,
+          117.35,
+          112.845
+        ],
+        "inner_reps": 19,
+        "compile_s": 9.61,
+        "max_err": 0.0,
+        "used_cubecl_template": false,
+        "speedup_vs_cudnn_epi": 0.9471
+      }
+    },
+    "sdxl_l0_dw_s1_bf16": {
+      "role": "bwd_dw_nhwc",
+      "op": "bwd_dw",
+      "shape": [
+        1,
+        320,
+        320,
+        64,
+        64,
+        3,
+        1
+      ],
+      "dtype": "bfloat16",
+      "allow_tf32": false,
+      "channels_last": true,
+      "cudnn_plus_cubecl_epilogue": {
+        "median_us": 231.083,
+        "gpu_median_us": 196.608,
+        "rounds_us": [
+          229.649,
+          249.515,
+          232.107,
+          231.083,
+          213.606
+        ],
+        "gpu_rounds_us": [
+          199.475,
+          196.403,
+          201.523,
+          196.608,
+          196.506
+        ],
+        "inner_reps": 15,
+        "compile_s": 0.153,
+        "max_err": 0.0
+      },
+      "cubecl_default": {
+        "median_us": 225.728,
+        "gpu_median_us": 192.307,
+        "rounds_us": [
+          229.312,
+          233.28,
+          222.976,
+          224.768,
+          225.728
+        ],
+        "gpu_rounds_us": [
+          212.48,
+          194.864,
+          192.307,
+          191.472,
+          191.581
+        ],
+        "inner_reps": 16,
+        "compile_s": 0.152,
+        "max_err": 0.0,
+        "used_cubecl_template": false,
+        "speedup_vs_cudnn_epi": 1.0224
+      },
+      "cubecl_max_autotune": {
+        "median_us": 244.326,
+        "gpu_median_us": 198.246,
+        "rounds_us": [
+          243.166,
+          244.326,
+          246.163,
+          241.664,
+          252.314
+        ],
+        "gpu_rounds_us": [
+          198.448,
+          198.026,
+          198.246,
+          198.349,
+          198.144
+        ],
+        "inner_reps": 15,
+        "compile_s": 10.288,
+        "max_err": 0.0,
+        "used_cubecl_template": false,
+        "speedup_vs_cudnn_epi": 0.9917
+      }
+    },
+    "sdxl_down_dx_s2_bf16": {
+      "role": "bwd_dx_phased",
+      "op": "bwd_dx",
+      "shape": [
+        1,
+        320,
+        640,
+        64,
+        64,
+        3,
+        2
+      ],
+      "dtype": "bfloat16",
+      "allow_tf32": false,
+      "channels_last": true,
+      "cudnn_plus_cubecl_epilogue": {
+        "median_us": 152.917,
+        "gpu_median_us": 76.186,
+        "rounds_us": [
+          156.249,
+          152.745,
+          148.267,
+          153.045,
+          152.917
+        ],
+        "gpu_rounds_us": [
+          77.107,
+          76.186,
+          76.89,
+          71.475,
+          70.349
+        ],
+        "inner_reps": 24,
+        "compile_s": 0.149,
+        "max_err": 0.0
+      },
+      "cubecl_default": {
+        "median_us": 143.686,
+        "gpu_median_us": 73.011,
+        "rounds_us": [
+          144.617,
+          143.686,
+          144.291,
+          140.009,
+          141.35
+        ],
+        "gpu_rounds_us": [
+          72.992,
+          73.011,
+          73.216,
+          73.011,
+          73.114
+        ],
+        "inner_reps": 22,
+        "compile_s": 0.159,
+        "max_err": 0.0,
+        "used_cubecl_template": false,
+        "speedup_vs_cudnn_epi": 1.0435
+      },
+      "cubecl_max_autotune": {
+        "median_us": 216.666,
+        "gpu_median_us": 73.114,
+        "rounds_us": [
+          220.823,
+          238.718,
+          207.631,
+          211.776,
+          216.666
+        ],
+        "gpu_rounds_us": [
+          73.194,
+          72.909,
+          73.523,
+          72.909,
+          73.114
+        ],
+        "inner_reps": 17,
+        "compile_s": 3.083,
+        "max_err": 0.0,
+        "used_cubecl_template": false,
+        "speedup_vs_cudnn_epi": 1.042
+      }
+    },
+    "sdxl_l0_nchw_bf16": {
+      "role": "fwd_nchw_fused",
+      "op": "fwd_silu_res",
+      "shape": [
+        1,
+        320,
+        320,
+        64,
+        64,
+        3,
+        1
+      ],
+      "dtype": "bfloat16",
+      "allow_tf32": false,
+      "channels_last": false,
+      "cudnn_plus_cubecl_epilogue": {
+        "median_us": 385.35,
+        "gpu_median_us": 187.494,
+        "rounds_us": [
+          394.24,
+          380.826,
+          381.542,
+          385.35,
+          391.584
+        ],
+        "gpu_rounds_us": [
+          200.294,
+          196.301,
+          186.963,
+          187.494,
+          187.392
+        ],
+        "inner_reps": 10,
+        "compile_s": 0.352,
+        "max_err": 0.015625
+      },
+      "cubecl_default": {
+        "median_us": 359.03,
+        "gpu_median_us": 193.946,
+        "rounds_us": [
+          376.115,
+          358.093,
+          359.03,
+          354.816,
+          370.278
+        ],
+        "gpu_rounds_us": [
+          216.986,
+          206.336,
+          193.946,
+          191.693,
+          189.952
+        ],
+        "inner_reps": 10,
+        "compile_s": 0.256,
+        "max_err": 0.015625,
+        "used_cubecl_template": false,
+        "speedup_vs_cudnn_epi": 0.9667
+      },
+      "cubecl_max_autotune": {
+        "median_us": 315.131,
+        "gpu_median_us": 192.307,
+        "rounds_us": [
+          316.947,
+          311.979,
+          315.555,
+          309.248,
+          315.131
+        ],
+        "gpu_rounds_us": [
+          192.394,
+          192.512,
+          192.307,
+          192.205,
+          192.102
+        ],
+        "inner_reps": 12,
+        "compile_s": 1.003,
+        "max_err": 0.015625,
+        "used_cubecl_template": false,
+        "speedup_vs_cudnn_epi": 0.975
+      }
+    }
+  }
+}

@@ -13,6 +13,7 @@ use cubecl::prelude::*;
 use cubecl::server::{Handle, StreamAllocator};
 use cubecl_common::device::Device as _;
 use cubecl_environment::stream::StreamId;
+use cubek_convolution::kernels::tiled::CubeStagedConvCandidate;
 use cubek_matmul::kernels::{MatmulCandidate, MatmulRace};
 use cubek_reduce::compose::ComposeCandidate;
 use cubek_reduce::kernels::ReduceCandidate;
@@ -34,6 +35,8 @@ pub(crate) struct Bridged {
     pub(crate) matmul_many_rows: Vec<MatmulCandidate>,
     pub(crate) matmul_few_rows: Vec<MatmulCandidate>,
     pub(crate) matmul_by_name: HashMap<String, MatmulCandidate>,
+    pub(crate) conv_candidates: Vec<CubeStagedConvCandidate>,
+    pub(crate) conv_by_name: HashMap<String, CubeStagedConvCandidate>,
     pub(crate) streams: RwLock<HashMap<u64, StreamId>>,
     handles: RwLock<HashMap<(u64, u64, u64), Handle>>,
     pub(crate) prepared: PreparedTable,
@@ -81,6 +84,13 @@ pub(crate) fn device(index: u32) -> Result<&'static Bridged, String> {
     for c in matmul_many_rows.iter().chain(matmul_few_rows.iter()) {
         matmul_by_name.entry(c.name()).or_insert_with(|| c.clone());
     }
+    let conv_candidates = CubeStagedConvCandidate::list(&hw);
+    let mut conv_by_name = HashMap::new();
+    for c in &conv_candidates {
+        conv_by_name
+            .entry(c.settings().to_string())
+            .or_insert_with(|| c.clone());
+    }
     let _ = slot.set(Bridged {
         index,
         client,
@@ -92,6 +102,8 @@ pub(crate) fn device(index: u32) -> Result<&'static Bridged, String> {
         matmul_many_rows,
         matmul_few_rows,
         matmul_by_name,
+        conv_candidates,
+        conv_by_name,
         streams: RwLock::new(HashMap::new()),
         handles: RwLock::new(HashMap::new()),
         prepared: PreparedTable::new(MAX_PREPARED_HANDLES),
@@ -124,6 +136,13 @@ impl Bridged {
         self.matmul_by_name
             .get(name)
             .ok_or_else(|| format!("unknown cubek matmul candidate {name:?}"))
+    }
+
+    /// Looks up a [`CubeStagedConvCandidate`] by its settings name.
+    pub(crate) fn conv_candidate(&self, name: &str) -> Result<&CubeStagedConvCandidate, String> {
+        self.conv_by_name
+            .get(name)
+            .ok_or_else(|| format!("unknown cubek conv candidate {name:?}"))
     }
 
     /// The id of `stream`, bound on first use with the caller's allocator.

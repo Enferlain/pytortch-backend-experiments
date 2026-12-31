@@ -33,7 +33,7 @@ Statuses:
 | `dtypes` | Storage dtypes beyond float32/16/bf16, bool and int64. float64, fp8, int8/16/32, uint8 storage. | `int`, `policy` | 4x9.11 | 3 | 0 | 0 |
 | `effects` | Mutation, in-place buffers and scatter. Unified read_write/partial_write contract, user-visible & functionalized mutations, pointwise INPLACE_BUFFERS reuse, extended PTX atomic_add (f32/f64/f16/i32/i64 on sm_80+, bf16 on sm_90+), partial-index indirect stores, and MASKED_SCATTER_WITH_INDEX; deterministic scatter backward (fm5) remains open. | - | 4z8.9, 4z8.31, fm5, 4x9.12 | 3 | 0 | 1 |
 | `scan` | Scan, sort and bucketize kernels. New kernel shapes with their own combine semantics. | `reduce`, `int` | 4x9.13 | 7 | 0 | 0 |
-| `templates` | Matmul/convolution templates with fused epilogues. The CubeK path; needs the artifact contract extended. | `reduce` | 4x9.14 | 0 | 0 | 3 |
+| `templates` | Matmul/convolution templates with fused epilogues. The CubeK path; needs the artifact contract extended. | `reduce` | 4x9.14 | 2 | 0 | 2 |
 | `scheduling` | Scheduling features: foreach/combo kernels, tiling, store loop order. Mostly performance: correct results exist without them. | - | 4x9.15 | 0 | 0 | 3 |
 | `runtime` | Runtime: CUDA graphs, fallback, platforms, compile-time behaviour. Cross-cutting; fallback has no prerequisite and decides how gaps surface. | - | 4z8.10, 4z8.3, s2m, 9zp, dm4 | 3 | 0 | 3 |
 | `n/a` | Not applicable to this backend. Backend-specific hooks of other code generators, or FX plumbing. | - | - | 0 | 0 | 0 |
@@ -218,7 +218,7 @@ Statuses:
 | `welford_reduce` | `reduce-welford` | implemented | float64 and float32 (Inductor upcasts half inputs to float32); one reduction dimension, extent <= 1048576 per kernel; Triton's two-pass on persistent-size rows; every non-sum-only plan, split, dynamic (including dynamic GroupNorm launch-invariant positive divisors, 4z8.22) |
 | `welford_combine` | `reduce-welford` | implemented | float64 and float32 (mean, m2, weight) partials: split second stages and masked first stages; every non-sum-only plan, split, dynamic |
 | `online_softmax_reduce` | `reduce-softmax` | implemented | float64 and float32 coupled (max, sum) reduction (1-arg streaming/split and 2-arg split combine, OnlineSoftmaxPair with vector-max accumulation); persistent 1-arg rows lower via two-pass fmax + sum(exp); enabled via post_grad prepare_softmax_online overlay (honors config.online_softmax=False); empty extent == 0 refused at runtime |
-| `dot` | `templates` | missing |  |
+| `dot` | `templates` | missing | native ops.dot deferred out of 4x9.14 |
 
 ## Backend features (`BackendFeature`)
 
@@ -232,7 +232,7 @@ Statuses:
 | `SORT` | `scan` | implemented | advertised in CubeCLScheduling.get_backend_features; lowers ir.Sort (torch.sort and decompose_sort_ops=True topk/kthvalue/median/mode) via cubek-sort with shared-memory budget refusal for graceful fallback (4x9.13) |
 | `TUPLE_REDUCTION` | `scan` | implemented | advertised in CubeCLScheduling.get_backend_features; supports heterogeneous K in 1..=4 tuple scans (cummax, cummin, multi-tensor associative_scan) via cubek-scan (4x9.13) |
 | `PREFER_STORE_LOOP_ORDER` | `scheduling` | missing |  |
-| `TRITON_TEMPLATES` | `templates` | missing |  |
+| `TRITON_TEMPLATES` | `templates` | n/a | Triton-specific template flag; CubeCL provides native matmul and NHWC Conv2d templates with fused epilogues via cubek-compose / CubeCLMultiTemplateBuffer (4x9.14) |
 | `REDUCE_TO_SINGLE_ELEMENT` | `reduce` | n/a | not advertised; Triton only advertises it under config.triton.cooperative_reductions (default off); Inductor splits instead (4x9.16) |
 
 ## Other surfaces
@@ -264,6 +264,8 @@ Statuses:
 | `2-D tiling` | `scheduling` | missing | every kernel is one flattened range |
 | `CUDA graph capture (reduce-overhead)` | `runtime` | implemented | torch.compile mode='reduce-overhead', options={'triton.cudagraphs': True, ...}, and config.patch({'triton.cudagraphs': True}) via Inductor cudagraph_trees with compile_backend.reset() and configure_backend(...) (4z8.10); native LoadedKernel capture-pool metadata via per-context parameter-only stage5_write_words (zero host memory/events, eviction & GC safe), audited bridged CubeK capture (including HypercubeLastArrival workspace reset), capture-safe policy-preserving TunedKernel cold-selection bypass, upfront refusal of cold compile_backend or manual-capture eager fallback, static-input in-place mutations, and generator-boundary Philox RNG replay (GIL=off, triton-free) |
 | `graceful fallback for unsupported kernels` | `runtime` | implemented | opt-in fallback='graceful' (4z8.3, default 'strict' fail-fast for qualification): Gate A capability-only exception filter + Gate B device-aware Triton-free replacement verification; Pass 1 targeted pre-lowering and Pass 2 bounded (max_retries=2) isolated origin-guided ATen FallbackKernel recovery; independent AOT fwd/bwd/inference EagerFallbackOutputCode with proactive saved-tensor layout constraints and AOT cache bypass; Dynamo region fallback preserving live module state; zero execution-time retry; thread-safe 5-way FallbackRecorder provenance (inductor_extern, cpu_execution, node_fallback, inner_graph_fallback, region_fallback) and GIL=off |
+| `matmul templates with fused epilogues (mm/addmm/bmm/baddbmm)` | `templates` | implemented | deferred CubeCLMultiTemplateBuffer lowering over cubek-matmul + cubek-compose CompiledComposeLaunch + vectorized RecordedWriteDestination (FP16, BF16, FP32 IEEE, FP32 TF32; contiguous, transposed, batched, broadcast; Inductor store_output rounding contract; static/dynamic zero-extent M/N/B/K semantics including addmm/baddbmm alpha/beta; default-mode fusion cost gate + GIL-free max-autotune competing against cuBLAS + compiled CubeCL epilogue; concurrent streams and interleaved CUDA graph capture including self-resetting split-K HypercubeLastArrival) (4x9.14); native ops.dot, quantized formats, prologue fusion, and mm_plus_mm dual-contraction deferred |
+| `native NHWC Conv2d templates with fused epilogues (fwd/dX/dW)` | `templates` | implemented | deferred CubeCLMultiTemplateBuffer lowering over cubek-convolution + cubek-compose CompiledComposeLaunch (vectorized per-channel bias and generic PreparedSink/RecordedWriteDestination epilogues across BF16, FP16, FP32 TF32; forward, stride-1/2 phased dX, dW; default-mode small-channel NHWC stem fusion and clean inductor_extern cuDNN deferral for large-channel, NCHW, and FP32 IEEE convs; cost-gated NCHW conversion and competitive max-autotune vs cuDNN + compiled CubeCL epilogue; dynamic shapes and CUDA graph capture/replay) (4x9.14) |
 | `native Windows` | `runtime` | missing | s2m |
 | `compilation during training` | `runtime` | missing | 9zp |
 | `bounded metadata retention` | `runtime` | missing | dm4 |

@@ -169,6 +169,26 @@ impl Bound {
     }
 }
 
+impl Unbound {
+    /// Applies explicit per-axis boundary modes to this unbound output specification, matching
+    /// [`Bound::with_boundaries`].
+    pub fn with_boundaries(mut self, boundaries: &[Option<Boundary>]) -> Result<Self, Decline> {
+        let rank = self.spec.projection().coordinate_rank();
+        assert!(
+            boundaries.len() == rank,
+            "Unbound::with_boundaries: {} modes stated but the operand has {rank} coordinate dimensions",
+            boundaries.len()
+        );
+        let merged = self
+            .spec
+            .edges()
+            .with_stated(boundaries, self.vector_value_count)?;
+        self.spec = self.spec.with_modes(&merged);
+        self.spec.servable()?;
+        Ok(self)
+    }
+}
+
 impl Bound {
     /// The operand reading `tensor` and the element its buffer holds, or geometry alone where
     /// `None`, served `vector_size` values a line under `spec`.

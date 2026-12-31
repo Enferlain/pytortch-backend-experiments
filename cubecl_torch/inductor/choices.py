@@ -12,7 +12,11 @@ from torch._inductor.virtualized import V
 from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 
 from cubecl_torch.inductor.diagnostics import TraceLog
-from cubecl_torch.inductor.templates import maybe_make_cubecl_matmul_caller
+from cubecl_torch.inductor.templates import (
+    maybe_make_cubecl_conv_backward_callers,
+    maybe_make_cubecl_conv_caller,
+    maybe_make_cubecl_matmul_caller,
+)
 
 EVENTS = TraceLog()
 
@@ -59,6 +63,84 @@ class CubeCLChoices(InductorChoices):
             if cubecl_caller is not None:
                 choices.append(cubecl_caller)
         return choices
+
+    def maybe_append_conv_choices(
+        self,
+        choices,
+        x,
+        weight,
+        layout,
+        *,
+        stride,
+        padding,
+        dilation,
+        transposed,
+        output_padding,
+        groups,
+    ):
+        if (
+            layout.device is None
+            or layout.device.type != "cuda"
+            or not str(config.cuda_backend).startswith("cubecl_torch_")
+        ):
+            return
+        caller = maybe_make_cubecl_conv_caller(
+            x,
+            weight,
+            layout,
+            stride=stride,
+            padding=padding,
+            dilation=dilation,
+            transposed=transposed,
+            output_padding=output_padding,
+            groups=groups,
+        )
+        if caller is not None:
+            choices.append(caller)
+
+    def maybe_append_conv_backward_choices(
+        self,
+        choices_dx,
+        choices_dw,
+        grad_out,
+        x,
+        weight,
+        layout_dx,
+        layout_dw,
+        *,
+        stride,
+        padding,
+        dilation,
+        transposed,
+        output_padding,
+        groups,
+        output_mask,
+    ):
+        if not str(config.cuda_backend).startswith("cubecl_torch_"):
+            return False, False
+        dx_caller, dw_caller = maybe_make_cubecl_conv_backward_callers(
+            grad_out,
+            x,
+            weight,
+            layout_dx,
+            layout_dw,
+            stride=stride,
+            padding=padding,
+            dilation=dilation,
+            transposed=transposed,
+            output_padding=output_padding,
+            groups=groups,
+            output_mask=output_mask,
+        )
+        added_dx = False
+        added_dw = False
+        if dx_caller is not None:
+            choices_dx.append(dx_caller)
+            added_dx = True
+        if dw_caller is not None:
+            choices_dw.append(dw_caller)
+            added_dw = True
+        return added_dx, added_dw
 
     def prepare_reduction_split(
         self, device, reduction_numel, numel, reduction_numel_hint, numel_hint

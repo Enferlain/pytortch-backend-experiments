@@ -18,6 +18,8 @@
 mod cache;
 mod composed;
 mod composed_ffi;
+mod conv;
+mod conv_ffi;
 mod device;
 mod ffi;
 mod fused;
@@ -36,6 +38,10 @@ mod tests;
 pub use cache::MAX_PREPARED_HANDLES;
 pub use composed_ffi::{
     bridge_composed_reduce_candidates, bridge_composed_reduce_launch, bridge_composed_reduce_select,
+};
+pub use conv_ffi::{
+    bridge_conv_candidates, bridge_launch_prepared_conv, bridge_prepare_conv,
+    bridge_prepare_fused_conv,
 };
 pub use device::{bridge_init, bridge_set_allocator, bridge_set_observer};
 pub use ffi::{

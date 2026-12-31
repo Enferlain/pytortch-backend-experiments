@@ -1142,6 +1142,7 @@ dependencies = [
  "cubecl-environment",
  "cubecl-stage0",
  "cubek-compose",
+ "cubek-convolution",
  "cubek-matmul",
  "cubek-microkernel",
  "cubek-reduce",
@@ -1197,6 +1198,22 @@ dependencies = [
  "cubecl",
  "cubek-microkernel",
  "cubek-std",
+ "serde",
+]
+
+[[package]]
+name = "cubek-convolution"
+version = "0.4.0-pre.4"
+dependencies = [
+ "bytemuck",
+ "cubecl",
+ "cubecl-common",
+ "cubecl-ir",
+ "cubek-compose",
+ "cubek-matmul",
+ "cubek-microkernel",
+ "cubek-std",
+ "half",
  "serde",
 ]
 

@@ -79,9 +79,9 @@ impl<'a> Launcher<'a> {
         let stream_id = self.stream_id;
         let issued = IssuedLaunch::new(LaunchPurpose::issued());
         answer_or_closed(
-            self.client
-                .device()
-                .submit_blocking(move |server| issued.run(|| server.prepare_kernel(kernel, stream_id))),
+            self.client.device().submit_blocking(move |server| {
+                issued.run(|| server.prepare_kernel(kernel, stream_id))
+            }),
         )
     }
 
@@ -188,7 +188,11 @@ impl Launcher<'_> {
     /// execution when the observer wants it timed and the launch runs: a discarded launch runs
     /// nothing to time, and a backend timing windows by the timestamps its passes write reports
     /// a window around one as never measured.
-    fn issue_timed(&self, name: &'static str, launch_mode: LaunchMode) -> Option<ReportedExecution> {
+    fn issue_timed(
+        &self,
+        name: &'static str,
+        launch_mode: LaunchMode,
+    ) -> Option<ReportedExecution> {
         let timed = !launch_mode.discards_launch();
         let execution = crate::logging::issue(|| ExecutionKind::Kernel {
             place: ExecutionPlace {

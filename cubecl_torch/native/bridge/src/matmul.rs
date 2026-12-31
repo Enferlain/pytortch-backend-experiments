@@ -68,7 +68,7 @@ impl MatmulCandidateInfo {
     }
 }
 
-fn default_coefficients() -> CostModelCoefficients {
+pub(crate) fn default_coefficients() -> CostModelCoefficients {
     CostModelCoefficients {
         unit_single_stage_overlap_ratio: 0.3,
         unit_multi_stage_overlap_ratio: 0.9,
@@ -818,21 +818,21 @@ impl ParsedMatmulEpilogue {
 
 /// Alias + writability plan for one active epilogue buffer binding.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct EpilogueBindingSlot {
-    desc_idx: usize,
-    elem: ElemType,
-    writable: bool,
+pub(crate) struct EpilogueBindingSlot {
+    pub(crate) desc_idx: usize,
+    pub(crate) elem: ElemType,
+    pub(crate) writable: bool,
     /// `Some(pos)` when this slot aliases an earlier kernel buffer position
-    /// (`0` = lhs, `1` = rhs, `2+` = earlier non-alias epilogue binding).
-    alias_pos: Option<usize>,
+    /// (`2+` = earlier non-alias epilogue binding).
+    pub(crate) alias_pos: Option<usize>,
     /// Minimum required byte span for warm launch validation.
-    min_bytes: u64,
+    pub(crate) min_bytes: u64,
     /// Minimum required pointer alignment in bytes (1..=16) frozen into
     /// `ReplayWriteSpec::buffer_aligns`.
-    required_align: usize,
+    pub(crate) required_align: usize,
 }
 
-fn build_epilogue_plan(
+pub(crate) fn build_epilogue_plan(
     parsed: &ParsedMatmulEpilogue,
     lhs_mem: (u64, u64),
     rhs_mem: (u64, u64),
@@ -926,7 +926,7 @@ fn build_epilogue_plan(
     Ok((slots, buffer_aligns))
 }
 
-fn ranges_overlap((p0, s0): (u64, u64), (p1, s1): (u64, u64)) -> bool {
+pub(crate) fn ranges_overlap((p0, s0): (u64, u64), (p1, s1): (u64, u64)) -> bool {
     if s0 == 0 || s1 == 0 {
         return false;
     }
@@ -935,7 +935,7 @@ fn ranges_overlap((p0, s0): (u64, u64), (p1, s1): (u64, u64)) -> bool {
     p0 < e1 && p1 < e0
 }
 
-fn build_epilogue_seq_arg(
+pub(crate) fn build_epilogue_seq_arg(
     slots: &[EpilogueBindingSlot],
     handles: &[Handle],
     mem: &[(u64, u64)],

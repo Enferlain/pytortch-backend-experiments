@@ -285,22 +285,118 @@ impl ConvProblem {
             MatmulOperands {
                 lhs: shape(&operands.input),
                 rhs: shape(&operands.rhs),
-                out: shape(&operands.out),
+                out: operands.out.shape().to_vec(),
             },
             dtypes,
             MatmulOperands {
                 lhs: ElemAlignment::from(&operands.input),
                 rhs: ElemAlignment::from(&operands.rhs),
-                out: ElemAlignment::from(&operands.out),
+                out: operands.out.alignment(),
             },
             MatmulOperands {
                 lhs: start(&operands.input),
                 rhs: start(&operands.rhs),
-                out: start(&operands.out),
+                out: operands.out.start_bytes(),
             },
             bias,
         )
-        .with_out_strides(operands.out.strides.to_vec())
+        .with_out_strides(operands.out.strides().to_vec())
+    }
+
+    /// Constructs a validated [`ConvProblem`] purely on the host from operand geometries (shape and
+    /// strides in NHWC / `[co, kh, kw, ci/g]` order), matching [`ConvTensors::problem`] without
+    /// requiring device handles.
+    pub fn from_geometries(
+        operation: ConvolutionOperation,
+        [input, rhs, out]: [cubecl::tile::Geometry; 3],
+        window: &[SpatialWindow],
+        dtypes: &MatmulElems,
+        reading: MatmulReading,
+        bias: ConvBias,
+    ) -> Result<Self, cubecl::tile::launch::Decline> {
+        use super::tensors::axes;
+        use crate::kernels::tiled::ConvChannelOperands;
+        if operation == ConvolutionOperation::BackwardData
+            && window.iter().any(|w| w.stride > 1 && w.dilation > 1)
+        {
+            return Err(ConvDecline::DataBackwardStridedDilated.into());
+        }
+        if bias == ConvBias::PerChannel && operation != ConvolutionOperation::Forward {
+            return Err(cubecl::tile::launch::Decline::Unserved {
+                why: "cubek-convolution: per-channel bias is only supported on Forward",
+            });
+        }
+        if !matches!(dtypes.acc_global, ElemType::Float(_)) {
+            return Err(ConvDecline::OutputElement.into());
+        }
+        let rank = window.len() + 2;
+        if input.shape().len() != rank || rhs.shape().len() != rank || out.shape().len() != rank {
+            return Err(ConvDecline::RankMismatch.into());
+        }
+        let channels = ConvChannelOperands::of(operation)?;
+        let grouping = channels.grouping(&MatmulOperands {
+            lhs: input.shape(),
+            rhs: rhs.shape(),
+            out: out.shape(),
+        })?;
+        if bias == ConvBias::PerChannel && grouping.is_depthwise() {
+            return Err(ConvDecline::Depthwise.into());
+        }
+        let roles = ConvRoles::of(operation, grouping, window)?;
+        let input = axes::split_geometry(&roles, MatmulOperand::Lhs, input);
+        let rhs = axes::split_geometry(&roles, MatmulOperand::Rhs, rhs);
+        let out = axes::split_geometry(&roles, MatmulOperand::Out, out);
+        let rhs = axes::rhs_view_geometry(&roles, rhs);
+        let out = axes::out_view_geometry(&roles, out);
+        let extents = &roles.extents;
+        let in_co = (CO == roles.inner.lhs).then_some(
+            extents
+                .lhs_channels(roles.inner.lhs)
+                .read_shape(input.shape()),
+        );
+        let checks = [
+            (CO, ConvDecline::OutChannels, in_co),
+            (
+                B,
+                ConvDecline::Batch,
+                Some(extents.batch.read_shape(input.shape())),
+            ),
+        ];
+        if let Some(&(_, declined, _)) = checks
+            .iter()
+            .find(|&&(dim, _, ext)| !axes::agree_on(&roles, dim, ext, [rhs.shape(), out.shape()]))
+        {
+            return Err(declined.into());
+        }
+        let problem = Self::from_views(
+            &roles,
+            window,
+            MatmulOperands {
+                lhs: input.shape().to_vec(),
+                rhs: rhs.shape().to_vec(),
+                out: out.shape().to_vec(),
+            },
+            dtypes,
+            MatmulOperands {
+                lhs: ElemAlignment::new(input.shape(), input.strides()),
+                rhs: ElemAlignment::new(rhs.shape(), rhs.strides()),
+                out: ElemAlignment::new(out.shape(), out.strides()),
+            },
+            MatmulOperands::all(0),
+            bias,
+        )
+        .with_out_strides(out.strides().to_vec());
+        let problem = Self {
+            reading: reading.or_asked_by(dtypes),
+            ..problem
+        };
+        if let Some(declined) = problem.window_mismatch() {
+            return Err(declined.into());
+        }
+        if !out.shape().contains(&0) && problem.contracts_nothing() {
+            return Err(ConvDecline::ContractionEmpty.into());
+        }
+        Ok(problem)
     }
 
     /// Why the window is not one a convolution steps by, or does not yield the spatial extents

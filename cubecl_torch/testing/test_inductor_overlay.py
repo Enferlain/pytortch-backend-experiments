@@ -143,20 +143,113 @@ MATMUL_TEMPLATE_IR_HUNK = """@@ -6437,0 +6462 @@
 
 MATMUL_TEMPLATE_SELECT_HUNK = """--- a/torch/_inductor/select_algorithm.py
 +++ b/torch/_inductor/select_algorithm.py
-@@ -4090,0 +4091,14 @@
+@@ -4090,0 +4091,6 @@
 +        if any(getattr(c, "is_cubecl_template", False) for c in choices):
-+            def _cubecl_deferred_timings(hint_override: int | None = None):
-+                return {}
++            from cubecl_torch.inductor.templates import make_cubecl_multi_template_buffer
 +
-+            multi_buf = torch._inductor.ir.MultiTemplateBuffer(
-+                layout,
-+                input_nodes,
-+                _cubecl_deferred_timings,
-+                choices,
-+                OrderedSet(),
-+            )
-+            multi_buf.allow_prologue_fusion = False
++            multi_buf = make_cubecl_multi_template_buffer(layout, input_nodes, choices)
 +            return (torch._inductor.ir.TensorBox.create(multi_buf), None)
++
+"""
+
+CONV_TEMPLATE_HUNK = """--- a/torch/_inductor/kernel/conv.py
++++ b/torch/_inductor/kernel/conv.py
+@@ -776,0 +777,13 @@
++    if hasattr(V.choices, "maybe_append_conv_choices"):
++        V.choices.maybe_append_conv_choices(
++            choices,
++            x,
++            weight,
++            layout,
++            stride=stride,
++            padding=padding,
++            dilation=dilation,
++            transposed=transposed,
++            output_padding=output_padding,
++            groups=groups,
++        )
+@@ -918,16 +931,14 @@
+-    torch.ops.aten.convolution_backward.out(
+-        out1=None,
+-        out2=out,
+-        out3=None,
+-        grad_output=go_t,
+-        input=x_t,
+-        weight=dummy_weight,
+-        bias_sizes=None,
+-        stride=stride,
+-        padding=padding,
+-        dilation=dilation,
+-        transposed=transposed,
+-        output_padding=output_padding,
+-        groups=groups,
+-        output_mask=(False, True, False),
+-    )
++    _, dw, _ = torch.ops.aten.convolution_backward(
++        go_t,
++        x_t,
++        dummy_weight,
++        None,
++        list(stride),
++        list(padding),
++        list(dilation),
++        transposed,
++        list(output_padding),
++        groups,
++        (False, True, False),
++    )
++    out.copy_(dw)
+@@ -962,16 +973,14 @@
+-    torch.ops.aten.convolution_backward.out(
+-        out1=out,
+-        out2=None,
+-        out3=None,
+-        grad_output=go_t,
+-        input=dummy_input,
+-        weight=w_t,
+-        bias_sizes=None,
+-        stride=stride,
+-        padding=padding,
+-        dilation=dilation,
+-        transposed=transposed,
+-        output_padding=output_padding,
+-        groups=groups,
+-        output_mask=(True, False, False),
+-    )
++    dx, _, _ = torch.ops.aten.convolution_backward(
++        go_t,
++        dummy_input,
++        w_t,
++        None,
++        list(stride),
++        list(padding),
++        list(dilation),
++        transposed,
++        list(output_padding),
++        groups,
++        (True, False, False),
++    )
++    out.copy_(dx)
+@@ -1200,0 +1210,20 @@
++    if hasattr(V.choices, "maybe_append_conv_backward_choices"):
++        added_dx, added_dw = V.choices.maybe_append_conv_backward_choices(
++            choices_dx,
++            choices_dw,
++            grad_out,
++            input,
++            weight,
++            layout_dx,
++            layout_dw,
++            stride=stride,
++            padding=padding,
++            dilation=dilation,
++            transposed=transposed,
++            output_padding=output_padding,
++            groups=groups,
++            output_mask=output_mask,
++        )
++        has_triton_dx_choices = has_triton_dx_choices or added_dx
++        has_triton_dw_choices = has_triton_dw_choices or added_dw
 +
 """
 
@@ -260,6 +353,7 @@ print(json.dumps({"unchanged": before == digests(), "count": len(before),
         ARG_REDUCTION_ORDER_HUNK,
         ONLINE_SOFTMAX_HUNK,
         MATMUL_TEMPLATE_IR_HUNK,
+        CONV_TEMPLATE_HUNK,
         MATMUL_TEMPLATE_SELECT_HUNK,
         *MATMUL_TEMPLATE_SCHEDULER_HUNKS,
     ):

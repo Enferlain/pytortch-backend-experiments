@@ -849,10 +849,9 @@ impl Client {
         let stream_id = self.stream_id();
         let handle = Handle::new(self.service_id(), stream_id, size);
         let memory = handle.memory.clone();
-        answer_or_closed(
-            self.device
-                .submit_blocking(move |server| server.register_external(memory, ptr, size, stream_id)),
-        )?;
+        answer_or_closed(self.device.submit_blocking(move |server| {
+            server.register_external(memory, ptr, size, stream_id)
+        }))?;
         Ok(handle)
     }
 
