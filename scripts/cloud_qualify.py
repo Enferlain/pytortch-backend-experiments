@@ -535,6 +535,10 @@ def _phase_pytest(
     env["PYTHONPATH"] = (
         f"{REPO}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else str(REPO)
     )
+    # Give isolated subprocess helpers (run_python, _run_m2b_capture) a tighter timeout than
+    # the xdist worker watchdog so hung CUDA children are killpg'd cleanly with diagnostics.
+    env["CUBECL_TORCH_SUBPROCESS_TIMEOUT"] = str(max(30, per_test_timeout - 20))
+    env["PYTEST_TIMEOUT_LOG_DIR"] = str(artifacts_dir)
     junit_path = artifacts_dir / "pytest-junit.xml"
     cmd = [
         cubecl_python,
@@ -682,6 +686,10 @@ def _evaluate_composed_artifacts(
     time_present = time_out.is_file()
     selected_total = 0
     selected_failures: list[dict[str, Any]] = []
+    fp64_total = 0
+    fp64_failures: list[str] = []
+    large_sample_total = 0
+    large_sample_failures: list[str] = []
     forced_candidate_failures = 0
     nonfinite_total = 0
     nonfinite_failures: list[str] = []
@@ -696,12 +704,18 @@ def _evaluate_composed_artifacts(
             selected_total += 1
             rule = row.get("cubek_rule") or {}
             st = rule.get("status")
+            fp64_st = rule.get("fp64_contract_status")
+            if fp64_st is not None:
+                fp64_total += 1
+                if fp64_st != "pass":
+                    fp64_failures.append(cid)
             if st != "pass":
                 selected_failures.append(
                     {
                         "case": cid,
                         "status": st,
                         "outside": rule.get("outside", []),
+                        "fp64_contract_status": fp64_st,
                         "selected": row.get("cubek_selected"),
                         "native_status": (row.get("native_only") or {}).get("status"),
                     }
@@ -714,6 +728,11 @@ def _evaluate_composed_artifacts(
                     None,
                 ):
                     forced_candidate_failures += 1
+
+        for lcid, lrow in (band.get("large_sample_checks") or {}).items():
+            large_sample_total += 1
+            if (lrow.get("cubek_rule") or {}).get("status") != "pass":
+                large_sample_failures.append(lcid)
 
         for nf in band.get("nonfinite") or []:
             nonfinite_total += 1
@@ -778,6 +797,12 @@ def _evaluate_composed_artifacts(
         "selected_passed": selected_total - len(selected_failures),
         "selected_total": selected_total,
         "selected_failures": selected_failures,
+        "fp64_contract_passed": fp64_total - len(fp64_failures),
+        "fp64_contract_total": fp64_total,
+        "fp64_contract_failures": fp64_failures,
+        "large_sample_passed": large_sample_total - len(large_sample_failures),
+        "large_sample_total": large_sample_total,
+        "large_sample_failures": large_sample_failures,
         "forced_candidate_failures": forced_candidate_failures,
         "nonfinite_passed": nonfinite_total - len(nonfinite_failures),
         "nonfinite_total": nonfinite_total,
@@ -1397,6 +1422,14 @@ def _render_markdown(summary: dict[str, Any]) -> str:
         details = []
         if "selected_total" in res:
             details.append(f"selected {res['selected_passed']}/{res['selected_total']}")
+            if res.get("fp64_contract_total"):
+                details.append(
+                    f"fp64 {res['fp64_contract_passed']}/{res['fp64_contract_total']}"
+                )
+            if res.get("large_sample_total"):
+                details.append(
+                    f"large10 {res['large_sample_passed']}/{res['large_sample_total']}"
+                )
             if res.get("forced_candidate_failures"):
                 details.append(f"forced_cand_fails={res['forced_candidate_failures']}")
         if res.get("nonfinite_total"):

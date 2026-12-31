@@ -701,6 +701,10 @@ def test_observed_source_is_what_nvrtc_compiled():
     entry, source, ptx = _launch_new_kernel(3001)
     assert entry.encode() in source
     major, minor = torch.cuda.get_device_capability()
+    cc = major * 10 + minor
+    # Match CubeCL's SmArch::target_cpu() (sources/cubecl/crates/cubecl-ir/src/nvidia.rs):
+    # Hopper+ (sm_90 and up) target the arch-specific `a` variant.
+    arch = f"sm_{cc}a" if cc >= 90 else f"sm_{cc}"
     include = os.path.join(os.environ["CUDA_PATH"], "include")
     extra = []
     if source.startswith(b"#pragma STDC FP_CONTRACT OFF\n"):
@@ -709,7 +713,7 @@ def test_observed_source_is_what_nvrtc_compiled():
         if line.startswith(b"// --prec-div="):
             extra.append(line.decode().removeprefix("// ").strip())
     values = [
-        f"--gpu-architecture=sm_{major}{minor}",
+        f"--gpu-architecture={arch}",
         f"--include-path={include}",
         "-lineinfo",
         *(

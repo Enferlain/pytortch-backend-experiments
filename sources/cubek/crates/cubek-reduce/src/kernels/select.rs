@@ -487,19 +487,32 @@ mod tests {
 
     #[test]
     fn high_sm_float32_sum_caps_hypercube_serial_chain() {
-        let mut hw = devices::m2_pro();
-        Arc::make_mut(&mut hw.properties)
-            .hardware
-            .num_streaming_multiprocessors = Some(188);
-        let problem = sum_given_scratch(&[256, 32_768]);
-        let candidate = hypercube_filling_the_device(&hw, &problem)
-            .expect("no broken decline")
-            .expect("256 rows split on 188 SMs");
-        assert!(
-            hypercube_unit_line_count(&candidate) <= 8,
-            "expected unit_lines <= 8 for f32 sum on high-SM GPU, got {}",
-            hypercube_unit_line_count(&candidate)
-        );
+        // Scoped virtual-hardware matrix across L4 (58), RTX 3080 (68), H100 (132),
+        // B200 (160), and RTX PRO 6000 Blackwell (188) SMs: floating-point Sum/Mean/Prod
+        // must never select `unit_lines > 8` when splitting a row via hypercube-last-arrival.
+        for sm_count in [58u32, 68, 132, 160, 188] {
+            let mut hw = devices::m2_pro();
+            Arc::make_mut(&mut hw.properties)
+                .hardware
+                .num_streaming_multiprocessors = Some(sm_count);
+            for (shape, op) in [
+                ([256usize, 32_768], ReduceOperation::Sum),
+                ([128, 32_768], ReduceOperation::Mean),
+                ([64, 65_536], ReduceOperation::Prod),
+            ] {
+                let mut problem = sum_given_scratch(&shape);
+                problem.operation = op;
+                if let Some(candidate) =
+                    hypercube_filling_the_device(&hw, &problem).expect("no broken decline")
+                {
+                    assert!(
+                        hypercube_unit_line_count(&candidate) <= 8,
+                        "expected unit_lines <= 8 for f32 {op:?} {shape:?} on {sm_count}-SM GPU, got {}",
+                        hypercube_unit_line_count(&candidate)
+                    );
+                }
+            }
+        }
     }
 
     #[test]

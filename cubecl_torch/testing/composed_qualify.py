@@ -1294,6 +1294,61 @@ def _capture_composed_info(torch_mod, dev, case):
     return captured
 
 
+def _independent_fp64_metrics(value, reference, dtype_name, dist):
+    """Independent fp64 accuracy metrics (max_abs, RMS-scale ULP) and contract.
+
+    Never weakens the Triton-relative band; provides an architecture- and
+    Triton-independent numerical contract for distinguishing genuine arithmetic
+    errors from 1-3% Triton schedule shifts across SM generations.
+
+    ULPs are normalized against ``eps * max(rms(reference), 1.0)`` so zero-
+    crossing outputs (normalized activations ``y``, zero-mean ``mean``) are
+    evaluated against their output dynamic range rather than subnormal local
+    ULPs near zero.
+    """
+    import torch
+
+    finite = reference.isfinite()
+    if not bool(finite.any()):
+        return {
+            "max_abs": 0.0,
+            "mean_ulp": 0.0,
+            "max_ulp": 0.0,
+            "fp64_contract": "pass",
+        }
+    val_d = value.double()[finite]
+    ref_d = reference.double()[finite]
+    nonfinite = int((~val_d.isfinite()).sum().item())
+    abs_err = (val_d - ref_d).abs()
+    mean_abs_v = float(abs_err.mean().item())
+    max_abs_v = float(abs_err.max().item())
+
+    finfo = torch.finfo(value.dtype)
+    rms_scale = max(float(ref_d.pow(2).mean().sqrt().item()), 1.0)
+    ulp_unit = float(finfo.eps) * rms_scale
+    mean_ulp_v = mean_abs_v / ulp_unit
+    max_ulp_v = max_abs_v / ulp_unit
+
+    if nonfinite > 0:
+        contract_ok = False
+    elif dtype_name == "float32":
+        if dist == "offset":
+            contract_ok = mean_abs_v <= 5e-5 and max_abs_v <= 1e-3
+        else:
+            contract_ok = mean_ulp_v <= 4.0 and max_abs_v <= 1e-4
+    elif dtype_name == "float16":
+        contract_ok = mean_ulp_v <= 4.0 and max_abs_v <= 5e-2
+    else:  # bfloat16
+        contract_ok = mean_ulp_v <= 4.0 and max_abs_v <= 1e-1
+
+    return {
+        "max_abs": max_abs_v,
+        "mean_ulp": round(mean_ulp_v, 4),
+        "max_ulp": round(max_ulp_v, 4),
+        "fp64_contract": "pass" if contract_ok else "fail",
+    }
+
+
 def _eval_band_one(torch_mod, case, triton_rec, pin_name):
     """Evaluates one pinned composed candidate (or ``__cubek_rule__`` or
     ``__native_only__``) against the independent float64 reference and Triton's
@@ -1357,11 +1412,16 @@ def _eval_band_one(torch_mod, case, triton_rec, pin_name):
 
     per_out = {}
     outside_outs = []
+    fp64_failed_outs = []
     for oi, oname in enumerate(out_names):
         c_rows = []
         t_rows = []
         c_means = []
         t_means = []
+        c_max_abs = 0.0
+        c_mean_ulps = []
+        c_max_ulp = 0.0
+        c_fp64_ok = True
         for args, got_list, t_batch in zip(
             batches, outputs, triton_rec["batches"], strict=True
         ):
@@ -1371,11 +1431,19 @@ def _eval_band_one(torch_mod, case, triton_rec, pin_name):
             t_means.append(t_batch[oname]["mean_abs"])
             c_rows.extend(row_errors(g_cpu, r64).tolist())
             t_rows.extend(t_batch[oname]["row_err"].tolist())
+            ind = _independent_fp64_metrics(g_cpu, r64, case["dtype"], case["dist"])
+            c_max_abs = max(c_max_abs, ind["max_abs"])
+            c_mean_ulps.append(ind["mean_ulp"])
+            c_max_ulp = max(c_max_ulp, ind["max_ulp"])
+            if ind["fp64_contract"] != "pass":
+                c_fp64_ok = False
         st = sign_test(c_rows, t_rows)
         st["p_mean"] = mean_difference(c_rows, t_rows)
         is_out = outside(st)
         if is_out:
             outside_outs.append(oname)
+        if not c_fp64_ok:
+            fp64_failed_outs.append(oname)
         c_m = statistics.mean(c_means)
         t_m = statistics.mean(t_means)
         ratio = round(c_m / t_m, 4) if t_m > 0 else (1.0 if c_m == 0.0 else None)
@@ -1384,6 +1452,10 @@ def _eval_band_one(torch_mod, case, triton_rec, pin_name):
             "mean_ratio": ratio,
             "cubecl_mean": c_m,
             "triton_mean": t_m,
+            "cubecl_max_abs": c_max_abs,
+            "cubecl_mean_ulp": round(statistics.mean(c_mean_ulps), 4),
+            "cubecl_max_ulp": round(c_max_ulp, 4),
+            "fp64_contract": "pass" if c_fp64_ok else "fail",
             "wins": st["wins"],
             "losses": st["losses"],
             "ties": st["ties"],
@@ -1395,6 +1467,8 @@ def _eval_band_one(torch_mod, case, triton_rec, pin_name):
     return {
         "status": "numerical_failed" if outside_outs else "pass",
         "outside": outside_outs,
+        "fp64_contract_status": "fail" if fp64_failed_outs else "pass",
+        "fp64_contract_failed": fp64_failed_outs,
         "bridge_launches": launches,
         "outputs": per_out,
         "chosen": chosen_log,
@@ -2421,7 +2495,7 @@ def _run_m2b_standalone_stage1_checks(torch_mod, dev):
                     "status": "not_applicable_single_stage",
                     "reason": (
                         f"Inductor reduction_split_factor={expected_splits} "
-                        f"(xnumel={x_numel}, rnumel={r_numel}, sm={props.major}{props.minor})"
+                        f"(xnumel={x_numel}, rnumel={r_numel}, cc={props.cc})"
                     ),
                 }
             else:
@@ -2641,6 +2715,18 @@ LARGE_SAMPLE_CASES = [
 
 M2B_LARGE_SAMPLE_CASES = [
     {
+        "name": "native_ln_welford-float32-512x1280-normal-large10",
+        "kind": "native_ln_welford",
+        "dtype": "float32",
+        "shape": [512, 1280],
+        "dist": "normal",
+        "sweep": False,
+        "timing": False,
+        "dynamic": False,
+        "seed": 200,
+        "batch_count": 10,
+    },
+    {
         "name": "native_ln_welford-float32-2048x4096-offset-large10",
         "kind": "native_ln_welford",
         "dtype": "float32",
@@ -2663,6 +2749,19 @@ M2B_LARGE_SAMPLE_CASES = [
         "dynamic": False,
         "seed": 200,
         "batch_count": 10,
+    },
+    {
+        "name": "group_norm_e2e-float32-320x4096-normal-large10",
+        "kind": "group_norm_e2e",
+        "dtype": "float32",
+        "shape": [320, 4096],
+        "dist": "normal",
+        "sweep": False,
+        "timing": False,
+        "dynamic": False,
+        "seed": 200,
+        "batch_count": 10,
+        "multi_stage": True,
     },
 ]
 

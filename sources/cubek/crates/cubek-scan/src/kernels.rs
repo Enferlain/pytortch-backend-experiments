@@ -615,10 +615,15 @@ pub fn split_scan_decoupled_kernel<P: ScanProgram>(
                 let active = lane >= first_active_lane;
                 let mut flag = 0u32;
                 let mut payload_bits = 0u64;
-                if active {
-                    let pred = window_end + (lane as usize) - comptime!(plane_dim as usize);
-                    let pred_slot = status_base + pred * words_per_tile;
-                    while flag == 0u32 {
+                // Converged plane-wide polling (mirrors CUB WaitForValid):
+                // Every lane in plane 0 stays converged across polling iterations via
+                // `sync_plane()` + `plane_any(...)`, eliminating per-lane divergent spin
+                // loops while strictly preserving Packed32 / Split64 Acquire ordering.
+                let mut any_waiting = true;
+                while any_waiting {
+                    if active && flag == 0u32 {
+                        let pred = window_end + (lane as usize) - comptime!(plane_dim as usize);
+                        let pred_slot = status_base + pred * words_per_tile;
                         match comptime!(format) {
                             StatusFormat::Packed32 => {
                                 let word = workspace[pred_slot].load_ordered(
@@ -641,9 +646,9 @@ pub fn split_scan_decoupled_kernel<P: ScanProgram>(
                             }
                         }
                     }
+                    sync_plane();
+                    any_waiting = plane_any(active && flag == 0u32);
                 }
-                // Reconverge all lanes in plane 0 before warp-collective max & shuffles.
-                sync_plane();
 
                 let tag = if active && flag == 2u32 {
                     lane + 1u32

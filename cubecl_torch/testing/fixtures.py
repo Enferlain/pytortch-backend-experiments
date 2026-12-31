@@ -165,12 +165,33 @@ ci.install()
 """
 
 
-def run_python(code, cache_dir, *, prelude=BACKEND_PRELUDE, env=None, check=True):
-    """Run ``prelude + code`` in a fresh interpreter; parse the last stdout line as JSON."""
+def run_python(
+    code,
+    cache_dir,
+    *,
+    prelude=BACKEND_PRELUDE,
+    env=None,
+    check=True,
+    timeout=None,
+):
+    """Run ``prelude + code`` in a fresh interpreter; parse the last stdout line as JSON.
+
+    Streams stdout/stderr to files so incremental diagnostics survive timeouts, and
+    runs the child in its own process group so timeout cleanup kills any CUDA child
+    processes reliably.
+    """
+    import contextlib
     import json
     import os
+    import signal
     import subprocess
     import sys
+    import tempfile
+
+    if timeout is None:
+        raw_t = os.environ.get("CUBECL_TORCH_SUBPROCESS_TIMEOUT", "120")
+        timeout = float(raw_t) if raw_t else 0.0
+    eff_timeout = timeout if timeout and timeout > 0 else None
 
     environment = {
         k: v
@@ -178,19 +199,53 @@ def run_python(code, cache_dir, *, prelude=BACKEND_PRELUDE, env=None, check=True
         if k not in ("PYTHON_GIL", "CUBECL_TORCH_TRACE")
     }
     environment.update({"CUBECL_TORCH_CACHE_DIR": str(cache_dir), **(env or {})})
-    proc = subprocess.run(
-        [sys.executable, "-c", prelude + code],
-        cwd=REPO,
-        env=environment,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+
+    with (
+        tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as out_f,
+        tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as err_f,
+    ):
+        proc = subprocess.Popen(
+            [sys.executable, "-c", prelude + code],
+            cwd=REPO,
+            env=environment,
+            stdout=out_f,
+            stderr=err_f,
+            start_new_session=True,
+        )
+        timed_out = False
+        try:
+            proc.wait(timeout=eff_timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGTERM)
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=5.0)
+
+        out_f.flush()
+        err_f.flush()
+        out_f.seek(0)
+        err_f.seek(0)
+        stdout = out_f.read()
+        stderr = err_f.read()
+
+    if timed_out:
+        raise AssertionError(
+            f"subprocess timed out after {eff_timeout:.1f}s (killed process group):\n"
+            f"STDOUT (tail):\n{stdout[-4000:]}\n"
+            f"STDERR (tail):\n{stderr[-4000:]}"
+        )
     if check and proc.returncode:
         raise AssertionError(
-            f"subprocess failed ({proc.returncode}):\n{proc.stderr[-4000:]}"
+            f"subprocess failed ({proc.returncode}):\n"
+            f"STDOUT (tail):\n{stdout[-2000:]}\n"
+            f"STDERR (tail):\n{stderr[-4000:]}"
         )
-    lines = proc.stdout.strip().splitlines()
+    lines = stdout.strip().splitlines()
     return json.loads(lines[-1]) if lines else None
 
 

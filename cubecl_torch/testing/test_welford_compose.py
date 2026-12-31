@@ -885,14 +885,15 @@ compiled_dynamic = lambda fn: torch.compile(fn, backend=ci.compile_backend, dyna
 
 if case == "mixed_masked_producer_and_ecosystem_combine":
     # Mixed split execution under default Milestone 2B admission:
-    # - GroupNorm 1x640x32x32 (groups=32 -> 32x20480): Stage 0 is MASKED welford_combine
+    # - GroupNorm 1x640x37x59 (groups=32 -> 32x43660 > 32768, split_factor=6 with
+    #   remainder 4 across SM8x/SM9x/SM100/SM120): Stage 0 is MASKED welford_combine
     #   (must be refused by composed_operand with 'masked' and execute on native path),
     #   while Stage 1 is UNMASKED contiguous welford_combine (executes on COMPOSED_REDUCE)!
     # - var_mean 8x300000: Stage 0 is MASKED welford_combine (native path),
     #   while Stage 1 is UNMASKED contiguous welford_combine (COMPOSED_REDUCE)!
-    # Part 1: GroupNorm 1x640x32x32
+    # Part 1: GroupNorm 1x640x37x59 (32 groups x 43660 elements per group)
     torch.manual_seed(101)
-    x_gn = torch.randn(1, 640, 32, 32, device="cuda", dtype=torch.float32)
+    x_gn = torch.randn(1, 640, 37, 59, device="cuda", dtype=torch.float32)
     w_gn = torch.randn(640, device="cuda", dtype=torch.float32)
     b_gn = torch.randn(640, device="cuda", dtype=torch.float32)
     def gn_fn(x, w, b):
@@ -1217,24 +1218,59 @@ raise ValueError(f"unknown case {case}")
 
 
 def _run_m2b_capture(case, tmp_path):
-    out = subprocess.run(
-        [sys.executable, "-c", INDUCTOR_M2B_SCRIPT, case],
-        cwd=REPO,
-        env={
-            **os.environ,
-            "PYTHONPATH": str(REPO),
-            "CUBECL_TORCH_CACHE_DIR": str(tmp_path / "cache"),
-        },
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if out.returncode != 0:
-        raise AssertionError(
-            f"case {case} subprocess failed (rc={out.returncode}):\n"
-            f"STDOUT:\n{out.stdout}\nSTDERR:\n{out.stderr}"
+    import contextlib
+    import signal
+    import tempfile
+
+    raw_t = os.environ.get("CUBECL_TORCH_SUBPROCESS_TIMEOUT", "120")
+    eff_timeout = float(raw_t) if raw_t and float(raw_t) > 0 else None
+    with (
+        tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as out_f,
+        tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as err_f,
+    ):
+        proc = subprocess.Popen(
+            [sys.executable, "-c", INDUCTOR_M2B_SCRIPT, case],
+            cwd=REPO,
+            env={
+                **os.environ,
+                "PYTHONPATH": str(REPO),
+                "CUBECL_TORCH_CACHE_DIR": str(tmp_path / "cache"),
+            },
+            stdout=out_f,
+            stderr=err_f,
+            start_new_session=True,
         )
-    return json.loads(out.stdout.strip().splitlines()[-1])
+        timed_out = False
+        try:
+            proc.wait(timeout=eff_timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGTERM)
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=5.0)
+        out_f.flush()
+        err_f.flush()
+        out_f.seek(0)
+        err_f.seek(0)
+        stdout = out_f.read()
+        stderr = err_f.read()
+
+    if timed_out:
+        raise AssertionError(
+            f"case {case} subprocess timed out after {eff_timeout:.1f}s:\n"
+            f"STDOUT:\n{stdout[-4000:]}\nSTDERR:\n{stderr[-4000:]}"
+        )
+    if proc.returncode != 0:
+        raise AssertionError(
+            f"case {case} subprocess failed (rc={proc.returncode}):\n"
+            f"STDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+        )
+    return json.loads(stdout.strip().splitlines()[-1])
 
 
 @pytest.mark.parametrize(

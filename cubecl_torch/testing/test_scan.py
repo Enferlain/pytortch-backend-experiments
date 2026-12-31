@@ -278,13 +278,18 @@ def test_split_scan_fused_masked_scatter_dynamic_and_cuda_graph(tmp_path):
     masked_scatter peak-memory closure (~4 MiB vs 16 MiB), lazy empty-source safety,
     dynamic shapes, and >= 10-replay CUDA graph capture."""
     code = """
-import sys
+import sys, time
 import torch
 from torch.profiler import ProfilerActivity, profile
 from cubecl_torch.inductor.fallback import FallbackRecorder
 
 assert sys._is_gil_enabled() is False
 assert "triton" not in sys.modules
+
+_t0 = time.monotonic()
+def _mark(msg):
+    sys.stderr.write(f"[split-scan +{time.monotonic() - _t0:6.2f}s] {msg}\\n")
+    sys.stderr.flush()
 
 rec = FallbackRecorder()
 backend = ci.configure_backend(fallback="graceful", provenance=rec)
@@ -298,30 +303,42 @@ for dt, x in [
     (torch.float32, torch.randn(M, device="cuda", dtype=torch.float32) * 0.01),
     (torch.float64, torch.randn(M, device="cuda", dtype=torch.float64) * 0.01),
 ]:
+    _mark(f"1. cumsum {dt} M={M} start")
     torch._dynamo.reset()
     fn = torch.compile(lambda t: t.cumsum(dim=0, dtype=t.dtype), backend=backend)
     got = fn(x)
+    torch.cuda.synchronize()
     ref = x.cumsum(dim=0, dtype=x.dtype)
     if dt.is_floating_point:
         tol = 1e-3 if dt == torch.float32 else 1e-9
         torch.testing.assert_close(got, ref, rtol=tol, atol=tol)
     else:
         assert torch.equal(got, ref), dt
+    _mark(f"1. cumsum {dt} M={M} ok")
 
 # Long >= 1M cumprod (bounded near 1.0 to avoid overflow) and logcumsumexp
+_mark(f"1e. cumprod float32 M={M} start")
 x_cp_1m = torch.ones(M, device="cuda", dtype=torch.float32) + (
     torch.randint(-1, 2, (M,), device="cuda", dtype=torch.float32) * 1e-5
 )
 torch._dynamo.reset()
 fn_cp_1m = torch.compile(lambda t: t.cumprod(dim=0), backend=backend)
-torch.testing.assert_close(fn_cp_1m(x_cp_1m), x_cp_1m.cumprod(dim=0), rtol=1e-3, atol=1e-3)
+got_cp = fn_cp_1m(x_cp_1m)
+torch.cuda.synchronize()
+torch.testing.assert_close(got_cp, x_cp_1m.cumprod(dim=0), rtol=1e-3, atol=1e-3)
+_mark(f"1e. cumprod float32 M={M} ok")
 
+_mark(f"1f. logcumsumexp float32 M={M} start")
 x_lce_1m = torch.randn(M, device="cuda", dtype=torch.float32) * 0.5
 torch._dynamo.reset()
 fn_lce_1m = torch.compile(lambda t: torch.logcumsumexp(t, dim=0), backend=backend)
-torch.testing.assert_close(fn_lce_1m(x_lce_1m), torch.logcumsumexp(x_lce_1m, dim=0), rtol=1e-3, atol=1e-3)
+got_lce = fn_lce_1m(x_lce_1m)
+torch.cuda.synchronize()
+torch.testing.assert_close(got_lce, torch.logcumsumexp(x_lce_1m, dim=0), rtol=1e-3, atol=1e-3)
+_mark(f"1f. logcumsumexp float32 M={M} ok")
 
 # 2. Fused single-kernel masked_scatter on 1M float32: verify peak VRAM closure (~4.01 MiB, < 6 MiB)
+_mark("2. masked_scatter 1M float32 start")
 N_MS = 1_048_576
 base = torch.randn(N_MS, device="cuda", dtype=torch.float32)
 mask = torch.rand(N_MS, device="cuda") > 0.5
@@ -329,16 +346,18 @@ src = torch.randn(int(mask.sum().item()) + 8, device="cuda", dtype=torch.float32
 torch._dynamo.reset()
 ms_fn = torch.compile(lambda a, m, s: a.masked_scatter(m, s), backend=backend)
 got_ms = ms_fn(base, mask, src)
-assert torch.equal(got_ms, base.masked_scatter(mask, src))
 torch.cuda.synchronize()
+assert torch.equal(got_ms, base.masked_scatter(mask, src))
 torch.cuda.reset_peak_memory_stats()
 mem_before = torch.cuda.memory_allocated()
 out_ms2 = ms_fn(base, mask, src)
 torch.cuda.synchronize()
 peak_delta_mib = (torch.cuda.max_memory_allocated() - mem_before) / (1024 * 1024)
 assert peak_delta_mib < 6.0, f"expected single-kernel fused masked_scatter (~4.01 MiB), got {peak_delta_mib:.2f} MiB"
+_mark(f"2. masked_scatter 1M float32 ok (peak={peak_delta_mib:.2f} MiB)")
 
 # 3. Lazy all-False masked_scatter with empty source (must not OOB or trap!)
+_mark("3. masked_scatter 4096 empty_src start")
 empty_src = torch.empty(0, device="cuda", dtype=torch.float32)
 all_false = torch.zeros(4096, device="cuda", dtype=torch.bool)
 base_small = torch.randn(4096, device="cuda", dtype=torch.float32)
@@ -347,31 +366,42 @@ ms_lazy = torch.compile(lambda a, m, s: a.masked_scatter(m, s), backend=backend)
 got_lazy = ms_lazy(base_small, all_false, empty_src)
 torch.cuda.synchronize()
 assert torch.equal(got_lazy, base_small)
+_mark("3. masked_scatter 4096 empty_src ok")
 
 # 4. Dynamic shapes across SingleCube and SplitScan regimes
+_mark("4. dynamic cumsum int64 start")
 torch._dynamo.reset()
 dyn_fn = torch.compile(lambda t: t.cumsum(dim=-1), backend=backend, dynamic=True)
 for shape in ((4, 32), (8, 513), (2, 2050), (1, 100_000)):
+    _mark(f"4. dynamic cumsum shape={shape} start")
     xd = torch.randint(-3, 4, shape, device="cuda", dtype=torch.int64)
-    assert torch.equal(dyn_fn(xd), xd.cumsum(dim=-1)), shape
+    got_d = dyn_fn(xd)
+    torch.cuda.synchronize()
+    assert torch.equal(got_d, xd.cumsum(dim=-1)), shape
+    _mark(f"4. dynamic cumsum shape={shape} ok")
 
 # 5. CUDA graph capture: mode="reduce-overhead" with >= 10 replays of SplitScan (1M)
+_mark("5. reduce-overhead masked_scatter 1M start")
 torch._dynamo.reset()
 cg_fn = torch.compile(lambda a, m, s: a.masked_scatter(m, s), backend=ci.compile_backend, mode="reduce-overhead")
 for rep in range(12):
+    _mark(f"5. reduce-overhead rep={rep} start")
     m_i = torch.rand(N_MS, device="cuda") > 0.4
     b_i = torch.randn(N_MS, device="cuda")
     s_i = torch.randn(N_MS, device="cuda")
     got_i = cg_fn(b_i, m_i, s_i).clone()
+    torch.cuda.synchronize()
     assert torch.equal(got_i, b_i.masked_scatter(m_i, s_i)), f"replay {rep} mismatch"
-torch.cuda.synchronize()
+_mark("5. reduce-overhead 12 replays ok; starting profiler")
 with profile(activities=[ProfilerActivity.CUDA, ProfilerActivity.CPU]) as prof:
     out_p = cg_fn(base, mask, src[:N_MS] if src.numel() >= N_MS else torch.randn(N_MS, device="cuda")).clone()
     torch.cuda.synchronize()
 gl = sum("cudaGraphLaunch" in e.name() for e in prof.profiler.kineto_results.events())
 assert gl > 0
+_mark(f"5. reduce-overhead profiler ok (gl={gl})")
 
 # 6. Direct bridge scan_launch inside manual torch.cuda.graph with record_stream=True
+_mark("6. manual cudagraph bridge.scan_launch start")
 from cubecl_torch.runtime import bridge
 s_in = torch.arange(1, 1025, device="cuda", dtype=torch.int32)
 s_out = torch.empty_like(s_in)
@@ -401,14 +431,17 @@ s_in.fill_(2)
 g.replay()
 torch.cuda.synchronize()
 assert torch.equal(s_out, s_in.cumsum(0, dtype=torch.int32))
+_mark("6. manual cudagraph bridge.scan_launch ok")
 
 # 7. Multi-device capture-check safety (when >= 2 GPUs are visible)
 if torch.cuda.device_count() >= 2:
+    _mark("7. multi-device check start")
     torch.cuda.set_device(0)
     x_d1 = torch.randint(-3, 4, (4, 128), device="cuda:1", dtype=torch.int32)
     torch._dynamo.reset()
     fn_d1 = torch.compile(lambda t: t.cumsum(dim=-1, dtype=torch.int32), backend=backend)
     assert torch.equal(fn_d1(x_d1), x_d1.cumsum(dim=-1, dtype=torch.int32))
+    _mark("7. multi-device check ok")
 
 assert not rec.accepted_events(), f"unexpected fallback events: {rec.accepted_events()}"
 assert sys._is_gil_enabled() is False
