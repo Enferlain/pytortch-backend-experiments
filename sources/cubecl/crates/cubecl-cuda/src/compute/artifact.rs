@@ -256,7 +256,11 @@ impl ArtifactCompiler for CudaArtifactCompiler {
         )?;
 
         if let Some(precise) = id.kernel.precise_division() {
-            if backend_of(&lowered) != CudaBackend::Cpp {
+            #[cfg(feature = "cpp")]
+            let is_cpp = backend_of(&lowered) == CudaBackend::Cpp;
+            #[cfg(not(feature = "cpp"))]
+            let is_cpp = false;
+            if !is_cpp {
                 return Err(CompilationError::Generic {
                     reason: format!(
                         "the LLVM backend has no precise-division compilation option; \

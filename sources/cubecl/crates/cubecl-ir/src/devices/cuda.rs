@@ -52,6 +52,11 @@ pub struct CudaDeviceReport {
     pub max_cube_count: (u32, u32, u32),
     pub multiprocessor_count: Option<u32>,
     pub last_level_cache_bytes: Option<usize>,
+    pub max_registers_per_sm: Option<u32>,
+    pub max_registers_per_cube: Option<u32>,
+    pub max_shared_memory_per_sm_bytes: Option<usize>,
+    pub max_cubes_per_sm: Option<u32>,
+    pub max_units_per_sm: Option<u32>,
     /// The device maps host memory and registers it, which an import takes.
     pub host_memory_import: bool,
     /// `None` for a device that is not in this machine.
@@ -148,6 +153,12 @@ impl CudaDeviceReport {
             load_width: 128,
             vector_register_count: None,
             max_unit_register_count: Some(max_unit_register_count(arch)),
+            max_registers_per_sm: self.max_registers_per_sm,
+            max_registers_per_cube: self.max_registers_per_cube,
+            register_alloc_granularity: Some(register_alloc_granularity(arch)),
+            max_shared_memory_per_sm: self.max_shared_memory_per_sm_bytes,
+            max_cubes_per_sm: self.max_cubes_per_sm,
+            max_units_per_sm: self.max_units_per_sm,
             plane_size_min: self.plane_lane_count,
             plane_size_max: self.plane_lane_count,
             max_bindings: CUDA_MAX_BINDINGS,
@@ -169,6 +180,10 @@ impl CudaDeviceReport {
 
 fn max_unit_register_count(arch: SmArch) -> u32 {
     if arch.version() >= 35 { 255 } else { 63 }
+}
+
+fn register_alloc_granularity(arch: SmArch) -> u32 {
+    if arch.version() >= 50 { 256 } else { 128 }
 }
 
 fn cmma_accumulator_cast(arch: SmArch) -> CmmaAccumulatorCast {
@@ -386,9 +401,28 @@ mod tests {
             max_cube_count: (65535, 65535, 65535),
             multiprocessor_count: None,
             last_level_cache_bytes: None,
+            max_registers_per_sm: Some(65_536),
+            max_registers_per_cube: Some(65_536),
+            max_shared_memory_per_sm_bytes: Some(100 << 10),
+            max_cubes_per_sm: Some(16),
+            max_units_per_sm: Some(1536),
             host_memory_import: true,
             physical: None,
         }
+    }
+
+    #[test]
+    fn occupancy_properties_propagate_from_cuda_report() {
+        let props = card(86).device_properties(Codegen::Cpp, TOOLKIT);
+        assert_eq!(props.hardware.max_registers_per_sm, Some(65_536));
+        assert_eq!(props.hardware.max_registers_per_cube, Some(65_536));
+        assert_eq!(props.hardware.register_alloc_granularity, Some(256));
+        assert_eq!(props.hardware.max_shared_memory_per_sm, Some(100 << 10));
+        assert_eq!(props.hardware.max_cubes_per_sm, Some(16));
+        assert_eq!(props.hardware.max_units_per_sm, Some(1536));
+
+        let older = card(35).device_properties(Codegen::Cpp, TOOLKIT);
+        assert_eq!(older.hardware.register_alloc_granularity, Some(128));
     }
 
     fn llvm_features(card: &CudaDeviceReport) -> Features {

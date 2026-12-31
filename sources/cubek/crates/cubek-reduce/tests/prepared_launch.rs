@@ -9,7 +9,6 @@
 //!   and varying runtime computation operand scalars, plus exact bit-for-bit
 //!   equivalence against unprepared launches and compile-once verification.
 
-use core::marker::PhantomData;
 use cubecl::CompilationObserver;
 use cubecl::ir::{ElemType, ExpandValue, FloatKind, VectorSize};
 use cubecl::prelude::*;
@@ -313,6 +312,8 @@ struct ScaledSinkArg<'a, E: Numeric> {
     rank: usize,
     #[cube(comptime)]
     spec: TileSpec,
+    #[cube(comptime)]
+    vector_size: usize,
 }
 
 struct ScaledSinkOperand {
@@ -321,6 +322,7 @@ struct ScaledSinkOperand {
     shape: Vec<u32>,
     strides: Vec<u32>,
     spec: TileSpec,
+    vector_size: usize,
 }
 
 struct ScaledSinkDestination;
@@ -336,8 +338,8 @@ impl Destination for ScaledSinkDestination {
         for dimension in 0..comptime!(arg.rank) {
             geometry.push(*arg.shape.index(dimension), *arg.strides.index(dimension));
         }
-        let sink = scaled_sink::<E, V>(arg.values, arg.scale);
-        let width = V::value();
+        let width = comptime!(arg.vector_size);
+        let sink = scaled_sink::<E>(arg.values, arg.scale, width);
         GlobalOperand::sink::<E>(
             sink,
             geometry,
@@ -362,14 +364,16 @@ impl DestinationLaunch for ScaledSinkDestination {
             operand.strides.into_iter().collect(),
             rank,
             operand.spec,
+            operand.vector_size,
         )
     }
 }
 
 #[allow(clippy::extra_unused_type_parameters)]
-fn scaled_sink<E: Numeric, N: Size>(
+fn scaled_sink<E: Numeric>(
     _values: &Tensor<E>,
     _scale: f32,
+    _width: usize,
 ) -> ErasedTensor<E, WriteOnly> {
     unexpanded!()
 }
@@ -377,33 +381,34 @@ fn scaled_sink<E: Numeric, N: Size>(
 mod scaled_sink {
     use super::*;
 
-    pub fn expand<E: Numeric, N: Size>(
+    pub fn expand<E: Numeric>(
         _scope: &Scope,
         values: &<Tensor<E> as CubeType>::ExpandType,
         scale: NativeExpand<f32>,
+        width: usize,
     ) -> ErasedTensorExpand<E, WriteOnly> {
-        ErasedTensorExpand::new(Scaling::<E, N> {
+        ErasedTensorExpand::new(Scaling::<E> {
             values: ExpandTypeClone::clone_unchecked(values),
             scale,
-            _n: PhantomData,
+            width,
         })
     }
 }
 
-struct Scaling<E: Numeric, N: Size> {
+struct Scaling<E: Numeric> {
     values: <Tensor<E> as CubeType>::ExpandType,
     scale: NativeExpand<f32>,
-    _n: PhantomData<N>,
+    width: usize,
 }
 
-impl<E: Numeric, N: Size> ErasedTensorOperationsExpand<E> for Scaling<E, N> {
-    fn __expand_vector_size_method(&self, scope: &Scope) -> VectorSize {
-        <N as Size>::__expand_value(scope)
+impl<E: Numeric> ErasedTensorOperationsExpand<E> for Scaling<E> {
+    fn __expand_vector_size_method(&self, _scope: &Scope) -> VectorSize {
+        self.width
     }
 
     fn __expand_lines_method(&self, scope: &Scope) -> NativeExpand<usize> {
         let scalars = self.values.__expand_len_method(scope);
-        let width = <N as Size>::__expand_value(scope).__expand_runtime_method(scope);
+        let width = self.width.__expand_runtime_method(scope);
         scalars.__expand_div_method(scope, width)
     }
 
@@ -413,11 +418,34 @@ impl<E: Numeric, N: Size> ErasedTensorOperationsExpand<E> for Scaling<E, N> {
         index: NativeExpand<usize>,
         value: ExpandValue,
     ) {
-        store_scaled::expand::<E, N>(scope, &mut self.values, self.scale, index, value.into());
+        match self.width {
+            1 => store_scaled::expand::<E, Const<1>>(
+                scope,
+                &mut self.values,
+                self.scale,
+                index,
+                value.into(),
+            ),
+            2 => store_scaled::expand::<E, Const<2>>(
+                scope,
+                &mut self.values,
+                self.scale,
+                index,
+                value.into(),
+            ),
+            4 => store_scaled::expand::<E, Const<4>>(
+                scope,
+                &mut self.values,
+                self.scale,
+                index,
+                value.into(),
+            ),
+            other => panic!("unsupported test ScaledSink width {other}"),
+        }
     }
 }
 
-impl<E: Numeric, N: Size> WritesLines<E> for Scaling<E, N> {}
+impl<E: Numeric> WritesLines<E> for Scaling<E> {}
 
 #[cube]
 fn store_scaled<E: Numeric, N: Size>(
@@ -494,6 +522,7 @@ fn prepared_reduce_unbound_launch_scales_and_matches_unprepared() {
                     shape: out_u.geometry.shape().iter().map(|&e| e as u32).collect(),
                     strides: out_u.geometry.strides().iter().map(|&s| s as u32).collect(),
                     spec: out_u.spec,
+                    vector_size: out_u.vector_value_count,
                 }
             },
         )
@@ -556,6 +585,7 @@ fn prepared_reduce_unbound_launch_scales_and_matches_unprepared() {
                 shape: out_u.geometry.shape().iter().map(|&e| e as u32).collect(),
                 strides: out_u.geometry.strides().iter().map(|&s| s as u32).collect(),
                 spec: (**out_spec).clone(),
+                vector_size: out_u.vector_value_count,
             }
         };
         // SAFETY: `in_arg` and `out_arg` reuse the exact prepared specs,

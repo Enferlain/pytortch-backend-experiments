@@ -156,6 +156,9 @@ impl TensorHandle {
         let num_elements: usize = shape.iter().product();
         let rank = shape.len();
         let output = Self::empty(client, shape, dtype);
+        if num_elements == 0 {
+            return output;
+        }
         let dtype = dtype.elem_type();
 
         let vector_size = tensor_vector_size_parallel(

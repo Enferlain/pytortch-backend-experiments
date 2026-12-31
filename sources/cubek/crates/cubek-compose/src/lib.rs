@@ -36,11 +36,12 @@ mod select;
 pub use blueprint::{CompositionBlueprint, SharedBlueprint};
 pub use candidate::Candidate;
 pub use launch::{
-    AtomicDestination, BoxedTileTensor, ContractBindMeta, DualContractBindMeta,
-    DualContractGradBindMeta, DualContractOperandBinding, ExtraOperands,
-    ExtraOperandsInnerCompilationArg, ExtraOperandsInnerLaunch, HypercubeExchange,
-    HypercubeMergeArgs, KernelOperands, KernelOperandsLaunch, LaunchOperands,
-    OnlineSoftmaxMergeBindMeta, PartitioningArg, PreparedLaunch, PreparedSink, RawOutputs,
+    AtomicDestination, BoxedTileTensor, CompileComposeError, CompiledComposeLaunch,
+    CompiledHypercubeArgs, ContractBindMeta, DualContractBindMeta, DualContractGradBindMeta,
+    DualContractOperandBinding, ExtraOperands, ExtraOperandsInnerCompilationArg,
+    ExtraOperandsInnerLaunch, HypercubeExchange, HypercubeMergeArgs, KernelOperands,
+    KernelOperandsLaunch, LaunchOperands, OnlineSoftmaxMergeBindMeta, PartitioningArg,
+    PreparedAtomicDestination, PreparedLaunch, PreparedSink, PreparedTileDestination, RawOutputs,
     RawOutputsInnerCompilationArg, RawOutputsLaunch, RawTensor, RawTensorLaunch, SinkBinding,
     SinkOperands, SinkValidationInput, StageBindMeta, VoidDestination,
 };
@@ -102,4 +103,4 @@ pub use routines::{
     PackedTileRoute, cube_composition_kernel, hypercube_composition_kernel,
     plane_composition_kernel, unit_composition_kernel,
 };
-pub use select::{CostModelCoefficients, HardwareRates};
+pub use select::{CostModelCoefficients, HardwareRates, OccupancyAnalysis, TimePredictor};

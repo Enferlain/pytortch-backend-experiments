@@ -327,9 +327,9 @@ impl ReduceCandidate {
     ) -> Result<PreparedReduceLaunch, PrepareLaunchError> {
         let prepared = self.prepare(tensors.problem())?;
         match ReduceExecutor::is_atomic_prepared(&prepared) {
-            true => crate::kernels::prepared_launch::prepare_stored_atomic(
-                &self.hw, tensors, &prepared,
-            ),
+            true => {
+                crate::kernels::prepared_launch::prepare_stored_atomic(&self.hw, tensors, &prepared)
+            }
             false => crate::kernels::prepared_launch::prepare_stored_non_atomic(tensors, &prepared),
         }
     }

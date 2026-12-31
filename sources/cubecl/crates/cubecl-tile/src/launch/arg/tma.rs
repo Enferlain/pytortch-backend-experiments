@@ -22,21 +22,66 @@ pub struct TmaBox {
     pub transposed: bool,
 }
 
+/// Reusable host-side description of a TMA tensor map's in-kernel coordinate layout, enabling
+/// [`TileTensorTemplate`](crate::TileTensorTemplate) to reconstruct [`VirtualViewLayoutLaunch`]
+/// without re-running tile layout derivation.
+#[derive(Clone, Debug)]
+pub(crate) enum TmaLayoutTemplate {
+    Dyn {
+        axes: (u32, u32, u32),
+        batched: bool,
+        transposed: bool,
+    },
+    Folded {
+        extents: Vec<u32>,
+        coordinates: TmaCoordinates,
+    },
+}
+
+impl TmaLayoutTemplate {
+    pub(crate) fn build_layout(
+        &self,
+    ) -> VirtualViewLayoutLaunch<CoordsDyn, Sequence<i32>, TensorMapArg<Tiled>> {
+        match self {
+            Self::Dyn {
+                axes,
+                batched,
+                transposed,
+            } => VirtualViewLayoutLaunch::new::<IntoDynLayout<TmaDynLayout>>(
+                TmaDynLayoutLaunch::new(*axes, *batched, *transposed),
+            ),
+            Self::Folded {
+                extents,
+                coordinates,
+            } => {
+                let mut shape = SequenceArg::new();
+                for &extent in extents {
+                    shape.push(extent);
+                }
+                VirtualViewLayoutLaunch::new::<IntoDynLayout<TmaFoldedLayout>>(
+                    TmaFoldedLayoutLaunch::new(shape, coordinates.clone()),
+                )
+            }
+        }
+    }
+}
+
 pub fn tensor_map(
     tensor_map: TensorMapArg<Tiled>,
     dimensions: &[Dimension],
     shape: TmaBox,
 ) -> TileTensorLaunch {
-    let layout = dyn_layout(dimensions, shape);
+    let (layout, template) = dyn_layout(dimensions, shape);
     TileTensorLaunch::of_tensor_map(
         tensor_map,
         VirtualViewLayoutLaunch::new::<IntoDynLayout<TmaDynLayout>>(layout),
+        template,
         TileSpec::direct(dimensions),
     )
 }
 
 /// The layout of a descriptor over `dimensions`.
-fn dyn_layout(dimensions: &[Dimension], shape: TmaBox) -> TmaDynLayoutLaunch {
+fn dyn_layout(dimensions: &[Dimension], shape: TmaBox) -> (TmaDynLayoutLaunch, TmaLayoutTemplate) {
     let batched = match (dimensions.len(), shape.batch) {
         (2, None) => false,
         (3, Some(_)) => true,
@@ -46,7 +91,15 @@ fn dyn_layout(dimensions: &[Dimension], shape: TmaBox) -> TmaDynLayoutLaunch {
         ),
     };
     let axes = (shape.batch.unwrap_or(1), shape.row_count, shape.col_count);
-    TmaDynLayoutLaunch::new(axes, batched, shape.transposed)
+    let template = TmaLayoutTemplate::Dyn {
+        axes,
+        batched,
+        transposed: shape.transposed,
+    };
+    (
+        TmaDynLayoutLaunch::new(axes, batched, shape.transposed),
+        template,
+    )
 }
 
 pub fn tensor_map_folded(
@@ -103,10 +156,15 @@ fn with_coordinates(
     for &extent in extents {
         shape.push(extent);
     }
+    let template = TmaLayoutTemplate::Folded {
+        extents: extents.to_vec(),
+        coordinates: coordinates.clone(),
+    };
     let layout = TmaFoldedLayoutLaunch::new(shape, coordinates);
     TileTensorLaunch::of_tensor_map(
         tensor_map,
         VirtualViewLayoutLaunch::new::<IntoDynLayout<TmaFoldedLayout>>(layout),
+        template,
         spec,
     )
 }

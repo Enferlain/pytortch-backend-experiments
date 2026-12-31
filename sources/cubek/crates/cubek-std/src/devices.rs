@@ -141,6 +141,9 @@ pub fn h100() -> Hardware {
         compute_capability: 90,
         memory_bytes: 80 << 30,
         max_shared_memory_bytes: 227 << 10,
+        max_shared_memory_per_sm_bytes: Some(228 << 10),
+        max_cubes_per_sm: Some(32),
+        max_units_per_sm: Some(2048),
         multiprocessor_count: Some(132),
         last_level_cache_bytes: Some(50 << 20),
         ..nvidia_limits()
@@ -197,6 +200,7 @@ pub fn rtx_3070_laptop() -> Hardware {
         compute_capability: 86,
         memory_bytes: 8 << 30,
         max_shared_memory_bytes: 99 << 10,
+        max_shared_memory_per_sm_bytes: Some(100 << 10),
         multiprocessor_count: Some(40),
         ..nvidia_limits()
     })
@@ -404,6 +408,12 @@ fn gpu(plane_size: u32, shared_memory: usize) -> HardwareProperties {
         max_vector_size: 4,
         cube_mma_reserved_shared_memory: 0,
         max_unit_register_count: None,
+        max_registers_per_sm: None,
+        max_registers_per_cube: None,
+        register_alloc_granularity: None,
+        max_shared_memory_per_sm: None,
+        max_cubes_per_sm: None,
+        max_units_per_sm: None,
     }
 }
 
@@ -470,6 +480,11 @@ fn nvidia_limits() -> CudaDeviceReport {
         max_cube_count: (2_147_483_647, 65535, 65535),
         multiprocessor_count: None,
         last_level_cache_bytes: None,
+        max_registers_per_sm: Some(65_536),
+        max_registers_per_cube: Some(65_536),
+        max_shared_memory_per_sm_bytes: None,
+        max_cubes_per_sm: Some(16),
+        max_units_per_sm: Some(1536),
         host_memory_import: true,
         physical: None,
     }

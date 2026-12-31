@@ -998,6 +998,12 @@ mod tests {
                 last_level_cache_size: None,
                 max_vector_size: VectorSize::MAX,
                 cube_mma_reserved_shared_memory: 0,
+                max_registers_per_sm: None,
+                max_registers_per_cube: None,
+                register_alloc_granularity: None,
+                max_shared_memory_per_sm: None,
+                max_cubes_per_sm: None,
+                max_units_per_sm: None,
             },
             cubecl::profile::TimingMethod::Device,
             DeviceIdentity {

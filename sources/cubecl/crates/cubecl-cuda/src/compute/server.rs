@@ -64,8 +64,8 @@ fn owner_capturing(stream: cudarc::driver::sys::CUstream) -> Result<bool, Server
 }
 
 /// Stages `words` into device info memory for a launch:
-/// - On regular CubeCL streams, delegates directly to `Command::info_resource` (dedicated
-///   per-stream `InfoMemory` uploaded via staged HtoD).
+/// - On regular `CubeCL` streams, delegates directly to `Command::info_resource` (dedicated
+///   per-stream `InfoMemory` uploaded via staged `HtoD`).
 /// - On caller-owned bound streams (`stream.words.is_some()`), avoids host-pinned staging pools
 ///   by writing misses with `WordWriter`; while the caller's stream is capturing a CUDA graph,
 ///   bypasses `InfoMemory` caching and allocates a fresh graph-owned device buffer populated by

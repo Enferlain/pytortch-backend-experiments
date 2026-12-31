@@ -111,7 +111,9 @@ pub use algebra::semiring::Semiring;
 pub use algebra::top_k::{TOP_K_UNROLL_BUDGET, TopK};
 pub use algebra::top_values::TopValues;
 pub use algebra::welford::Welford;
-pub use launch::arg::tensor::{TileTensor, TileTensorLaunch};
+pub use launch::arg::tensor::{
+    TileTensor, TileTensorLaunch, TileTensorTemplate, required_tensor_bytes,
+};
 pub use launch::base::{Grid, Launcher};
 pub use launch::binding::{Bound, Unbound};
 pub use layout::projection::Projection;

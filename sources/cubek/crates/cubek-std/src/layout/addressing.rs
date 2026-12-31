@@ -9,6 +9,9 @@
 /// every axis against the compacted strides and so calls a dense buffer strided
 /// whenever a size-1 axis carries a stride from some earlier shape.
 pub fn is_dense(shape: &[usize], strides: &[usize]) -> bool {
+    if shape.contains(&0) {
+        return true;
+    }
     let mut expected = 1;
     // Innermost outward: every axis that addresses more than one element must
     // begin exactly where the axes inside it end. An axis of extent 1 both
@@ -30,6 +33,9 @@ pub fn is_dense(shape: &[usize], strides: &[usize]) -> bool {
 /// included, so only a broadcast axis — a zero stride over more than one
 /// index — maps many indices onto one element.
 pub fn is_nonoverlapping(shape: &[usize], strides: &[usize]) -> bool {
+    if shape.contains(&0) {
+        return true;
+    }
     if shape
         .iter()
         .zip(strides)
@@ -118,5 +124,18 @@ mod tests {
     fn only_the_addressable_axis_has_to_line_up() {
         assert!(is_dense(&[1, 1, 1, 64], &[999, 64, 777, 1]));
         assert!(!is_dense(&[1, 1, 1, 64], &[999, 64, 777, 2]));
+    }
+
+    /// Any shape with a zero extent addresses zero elements and is vacuously
+    /// both dense and non-overlapping without subtracting from zero.
+    #[test]
+    fn zero_extent_shapes_are_vacuously_dense_and_nonoverlapping() {
+        assert!(is_dense(&[0, 64], &[64, 1]));
+        assert!(is_dense(&[64, 0], &[1, 1]));
+        assert!(is_dense(&[0, 64, 64], &[4096, 64, 1]));
+        assert!(is_nonoverlapping(&[0, 64], &[64, 1]));
+        assert!(is_nonoverlapping(&[64, 0], &[1, 1]));
+        assert!(is_nonoverlapping(&[64, 0], &[0, 1]));
+        assert!(is_nonoverlapping(&[0, 64, 64], &[4096, 64, 1]));
     }
 }

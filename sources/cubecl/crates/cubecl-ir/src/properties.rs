@@ -39,6 +39,28 @@ pub struct HardwareProperties {
     /// reported in [`vector_register_count`](Self::vector_register_count)).
     #[cfg_attr(feature = "serde", serde(default))]
     pub max_unit_register_count: Option<u32>,
+    /// Maximum 32-bit registers resident across all cubes on one multiprocessor/compute unit,
+    /// or `None` where the runtime states no per-SM register file limit.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub max_registers_per_sm: Option<u32>,
+    /// Maximum 32-bit registers addressable by one cube/block, or `None` where the runtime
+    /// states no per-cube register file limit.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub max_registers_per_cube: Option<u32>,
+    /// Register allocation granularity per plane/warp in 32-bit registers (e.g. 256 on NVIDIA
+    /// `sm_50`+), or `None` where unknown.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub register_alloc_granularity: Option<u32>,
+    /// Maximum shared memory in bytes resident across all cubes on one multiprocessor/compute
+    /// unit, or `None` where the runtime states no per-SM shared memory capacity.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub max_shared_memory_per_sm: Option<usize>,
+    /// Maximum resident cubes/blocks per multiprocessor/compute unit, or `None` where unknown.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub max_cubes_per_sm: Option<u32>,
+    /// Maximum resident units/threads per multiprocessor/compute unit, or `None` where unknown.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub max_units_per_sm: Option<u32>,
     /// The minimum size of a plane on this device
     pub plane_size_min: u32,
     /// The maximum size of a plane on this device
@@ -1090,6 +1112,12 @@ mod tests {
             min_tensor_cores_dim: None,
             max_vector_size: VectorSize::MAX,
             cube_mma_reserved_shared_memory: 0,
+            max_registers_per_sm: None,
+            max_registers_per_cube: None,
+            register_alloc_granularity: None,
+            max_shared_memory_per_sm: None,
+            max_cubes_per_sm: None,
+            max_units_per_sm: None,
         }
     }
 

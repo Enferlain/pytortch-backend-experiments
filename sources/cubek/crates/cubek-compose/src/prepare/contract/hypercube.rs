@@ -685,11 +685,33 @@ fn estimate_hypercube_staged(
     grid: &Grid,
     estimate: &mut KernelEstimate,
 ) {
-    let cubes = grid.cubes().expect("a static grid") as usize;
+    let cubes = grid.cubes().expect("a static grid").max(1) as usize;
+    let space = partitioning.as_tile().space();
+    let (boxes_m, boxes_n) = partitioning.cubes();
+    let batches: usize = partitioning
+        .batch_dimensions()
+        .iter()
+        .map(|&dim| space.extent(dim))
+        .product();
+    let tiles = (boxes_m * boxes_n * batches).max(1);
+    let tiles_per_cube = tiles.div_ceil(cubes).max(1) as u64;
+    let split_factor = cubes.div_ceil(tiles).max(1) as u64;
     let run = one_run_partitioning(partitioning, cubes);
     microkernel.estimate(item, &run.cube_space(), grid.planes(), estimate);
     if let Some(staging) = estimate.staging.as_mut() {
         let totals = problem.operand_bytes();
+        // `one_run_partitioning` collapses all tiles visited by a persistent worker into one
+        // extended-K box, which undercounts output tile writes when `tiles > cubes`.
+        if let Some(out_write) = staging.writes.first_mut() {
+            out_write.bytes = out_write
+                .bytes
+                .saturating_mul(tiles_per_cube)
+                .max(totals.out.div_ceil(cubes as u64));
+        }
+        // Each split/persistent tile completion updates global arrival counters and synchronizes
+        // partial-sum carry buffers before draining; when `cubes > tiles`, `split_factor` workers
+        // contend on the same tile and serialize on the last-arriving merge.
+        staging.drain_atomics = tiles_per_cube.max(split_factor);
         for (stream, total) in
             staging
                 .reads

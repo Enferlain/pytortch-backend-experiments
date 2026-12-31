@@ -258,7 +258,6 @@ fn cpp_options(
             byte_pair_conversion: arch.converts_fp4(),
             ..Default::default()
         },
-        ..Default::default()
     }
 }
 
@@ -278,6 +277,18 @@ fn read_report(device: CUdevice) -> CudaDeviceReport {
         |attribute| unsafe { cudarc::driver::result::device::get_attribute(device, attribute) };
     let figure = |attribute| {
         query(attribute).expect("the driver should report every limit of its own device") as u32
+    };
+    let optional_u32 = |attribute| {
+        query(attribute)
+            .ok()
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
+    };
+    let optional_usize = |attribute| {
+        query(attribute)
+            .ok()
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|&v| v > 0)
     };
     let supports = |attribute| query(attribute).is_ok_and(|on| on != 0);
 
@@ -312,10 +323,14 @@ fn read_report(device: CUdevice) -> CudaDeviceReport {
         ),
         multiprocessor_count: Some(figure(CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)),
         // `None` rather than `Some(0)` where the driver reports no L2.
-        last_level_cache_bytes: query(CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE)
-            .ok()
-            .and_then(|bytes| usize::try_from(bytes).ok())
-            .filter(|&bytes| bytes > 0),
+        last_level_cache_bytes: optional_usize(CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE),
+        max_registers_per_sm: optional_u32(CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR),
+        max_registers_per_cube: optional_u32(CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_BLOCK),
+        max_shared_memory_per_sm_bytes: optional_usize(
+            CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR,
+        ),
+        max_cubes_per_sm: optional_u32(CU_DEVICE_ATTRIBUTE_MAX_BLOCKS_PER_MULTIPROCESSOR),
+        max_units_per_sm: optional_u32(CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR),
         host_memory_import: supports(CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY)
             && supports(CU_DEVICE_ATTRIBUTE_HOST_REGISTER_SUPPORTED),
         physical: Some(physical_device(device)),

@@ -4,3 +4,4 @@ mod coefficients;
 pub mod predictor;
 
 pub use coefficients::{CostModelCoefficients, HardwareRates};
+pub use predictor::{OccupancyAnalysis, TimePredictor};

@@ -15,6 +15,22 @@ fn auto_matches_the_host_on_a_small_product() {
     auto.check([Product::of(F16).m(16).n(16).k(16)]);
 }
 
+#[test]
+fn zero_m_plain_tensor_zeros_terminates() {
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::zspace::Strides;
+    use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
+    use cubek_matmul::{Matmul, MatmulStrategy};
+    let client = cubecl::test_device().client();
+    let bf16 = ElemType::Float(FloatKind::BF16);
+    let a = PlainTensor::zeros(&client, &[0, 64], Strides::from(vec![64, 1]), bf16);
+    let b = PlainTensor::zeros(&client, &[64, 64], Strides::from(vec![64, 1]), bf16);
+    let out = PlainTensor::zeros(&client, &[0, 64], Strides::from(vec![64, 1]), bf16);
+    let mm = Matmul::new(MatmulStrategy::Heuristic);
+    let _res = mm.execute(&client, StoredTensor::plain(a), StoredTensor::plain(b), out);
+    cubecl::future::block_on(client.sync()).unwrap();
+}
+
 /// Square products in both elements, and a single row and a single column, as a decode step's
 /// projections and their gradients are.
 #[cfg(feature = "heavy")]

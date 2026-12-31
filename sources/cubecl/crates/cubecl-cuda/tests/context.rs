@@ -37,3 +37,22 @@ fn clear_current_context() {
     // primary context remains retained by the runtime.
     unsafe { cudarc::driver::result::ctx::set_current(core::ptr::null_mut()).unwrap() }
 }
+
+#[test]
+fn create_from_empty_slice_and_empty_zero_terminate() {
+    let client = CudaRuntime::client(&CudaDevice::default());
+    let h_slice = client.create_from_slice(&[]);
+    let h_empty = client.empty(0);
+    let _h_nonempty = client.create_from_slice(&[1u8; 1024]);
+    let h_slice2 = client.create_from_slice(&[]);
+    assert!(client.read_one(h_slice).unwrap().is_empty());
+    assert!(client.read_one(h_empty).unwrap().is_empty());
+    assert!(client.read_one(h_slice2).unwrap().is_empty());
+    let z = cubecl_std::tensor::TensorHandle::zeros(
+        &client,
+        [0usize, 64],
+        cubecl_core::ir::ElemType::Float(cubecl_core::ir::FloatKind::F32),
+    );
+    assert_eq!(z.shape().as_slice(), &[0, 64]);
+    cubecl_common::future::block_on(client.sync()).unwrap();
+}

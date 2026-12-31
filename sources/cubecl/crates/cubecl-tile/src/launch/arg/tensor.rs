@@ -24,7 +24,8 @@ use crate::launch::arg::last_arrival::LastArrival;
 use crate::launch::arg::relay;
 use crate::launch::arg::relay::Relay;
 use crate::launch::arg::tma;
-use crate::launch::arg::tma::{TmaBox, TmaCoordinates};
+use crate::launch::arg::tma::{TmaBox, TmaCoordinates, TmaLayoutTemplate};
+use crate::launch::binding::Bound;
 use crate::layout::paging::base::Paging;
 use crate::layout::projection::base::Projection;
 use crate::operand::boundary::Boundary;
@@ -45,6 +46,8 @@ use crate::tile::kind::memory::global::GlobalOperand;
 use crate::tile::kind::memory::tma::TmaData;
 use crate::tile::kind::procedural::kind::Procedural;
 use crate::tile::placement::Placement;
+use cubecl::server::Handle;
+use cubecl::zspace::{Shape, Strides};
 
 /// An operand as a single launch argument: its values, a buffer or a TMA tensor map, its comptime
 /// [`TileSpec`], the element its buffer holds, and the scales they are read under.
@@ -499,6 +502,7 @@ enum ValuesLaunch {
     TensorMap {
         map: Box<TensorMapArg<Tiled>>,
         layout: VirtualViewLayoutLaunch<CoordsDyn, Sequence<i32>, TensorMapArg<Tiled>>,
+        tma_template: TmaLayoutTemplate,
         width: usize,
     },
     One,
@@ -811,6 +815,7 @@ impl TileTensorLaunch {
     pub(crate) fn of_tensor_map(
         map: TensorMapArg<Tiled>,
         layout: VirtualViewLayoutLaunch<CoordsDyn, Sequence<i32>, TensorMapArg<Tiled>>,
+        tma_template: TmaLayoutTemplate,
         spec: TileSpec,
     ) -> Self {
         let element = map.metadata.elem_ty;
@@ -819,6 +824,7 @@ impl TileTensorLaunch {
             ValuesLaunch::TensorMap {
                 map,
                 layout,
+                tma_template,
                 width: 1,
             },
             element,
@@ -1133,9 +1139,9 @@ fn register_tile_tensor(
         ValuesLaunch::Tensor { tensor, width } => {
             register_tensor(tensor, element, width, share_readonly, launcher)
         }
-        ValuesLaunch::TensorMap { map, layout, width } => {
-            register_tensor_map(map, layout, element, width, launcher)
-        }
+        ValuesLaunch::TensorMap {
+            map, layout, width, ..
+        } => register_tensor_map(map, layout, element, width, launcher),
         ValuesLaunch::One => ValuesCompilationArg::One,
     };
     let scales = scales
@@ -1749,5 +1755,649 @@ mod tests {
         TileTensor::expand(&weights, &mut builder);
         let scope = &builder.scope;
         assert!(streaming_buffer_positions(scope.ctx(), scope.state().entry_func).is_empty());
+    }
+
+    #[test]
+    fn template_rebind_preserves_spec_streaming_runtime_map_and_checks_span_and_alignment() {
+        use cubecl_common::device::{DeviceId, ServiceId};
+        use cubecl_common::stream::StreamId;
+
+        let service = ServiceId::of::<()>(DeviceId::new(0, 0));
+        let make_handle = |bytes: u64| Handle::new(service, StreamId::current(), bytes);
+
+        let f32_ty = ElemType::Float(FloatKind::F32);
+        let shape = Shape::new([4, 8]);
+        let strides = Strides::new(&[8, 1]);
+        let binding = unsafe {
+            TensorBinding::from_raw_parts(make_handle(4 * 8 * 4), strides.clone(), shape.clone())
+        };
+        let spec = TileSpec::direct(&[Dimension(0), Dimension(1)]);
+        let launch = TileTensorLaunch::new(binding.into_tensor_arg(), f32_ty, 4, spec)
+            .streaming()
+            .runtime_map(vec![2, 3], vec![-1]);
+
+        let template = TileTensorTemplate::from_launch(&launch);
+        assert_eq!(template.required_bytes(), 4 * 8 * 4);
+        assert_eq!(template.bound_width(), 4);
+        assert_eq!(template.vector_size(), 4);
+        assert!(template.is_streaming());
+        assert_eq!(template.runtime_map(), (&[2, 3][..], &[-1][..]));
+        assert_eq!(template.handle_count(), 1);
+
+        let mut l1 = KernelLauncher::new(builder_settings());
+        let comp_orig = TileTensor::register(launch, &mut l1);
+
+        let fresh = template
+            .rebind_handle(make_handle(4 * 8 * 4))
+            .expect("valid handle rebinds");
+        assert!(Arc::ptr_eq(&fresh.spec, template.spec_arc()));
+        let mut l2 = KernelLauncher::new(builder_settings());
+        let comp_rebound = TileTensor::register(fresh, &mut l2);
+        assert_eq!(comp_orig, comp_rebound);
+
+        // Too-small handle rejected.
+        assert!(template.rebind_handle(make_handle(4 * 8 * 4 - 4)).is_err());
+
+        // Misaligned sub-slice offset rejected (width=4 * f32=4 => 16B required).
+        let misaligned = make_handle(4 * 8 * 4 + 16).offset_start(4);
+        assert!(template.rebind_handle(misaligned).is_err());
+
+        // Properly aligned sub-slice accepted.
+        let aligned = make_handle(4 * 8 * 4 + 16).offset_start(16);
+        assert!(template.rebind_handle(aligned).is_ok());
+    }
+
+    #[test]
+    fn template_rebind_handles_preserves_scales_and_tma() {
+        use cubecl_common::device::{DeviceId, ServiceId};
+        use cubecl_common::stream::StreamId;
+
+        let service = ServiceId::of::<()>(DeviceId::new(0, 0));
+        let make_handle = |bytes: u64| Handle::new(service, StreamId::current(), bytes);
+
+        let f32_ty = ElemType::Float(FloatKind::F32);
+        let main_b = unsafe {
+            TensorBinding::from_raw_parts(
+                make_handle(16 * 16 * 4),
+                Strides::new(&[16, 1]),
+                Shape::new([16, 16]),
+            )
+        };
+        let scale_b = unsafe {
+            TensorBinding::from_raw_parts(make_handle(16 * 4), Strides::new(&[1]), Shape::new([16]))
+        };
+        let scale_launch = TileTensorLaunch::new(
+            scale_b.into_tensor_arg(),
+            f32_ty,
+            1,
+            TileSpec::direct(&[Dimension(0)]),
+        );
+        let launch = TileTensorLaunch::new(
+            main_b.into_tensor_arg(),
+            f32_ty,
+            4,
+            TileSpec::direct(&[Dimension(0), Dimension(1)]),
+        )
+        .scales(scale_launch)
+        .streaming();
+
+        let template = TileTensorTemplate::from_launch(&launch);
+        assert_eq!(template.handle_count(), 2);
+        assert!(template.rebind_handle(make_handle(16 * 16 * 4)).is_err());
+
+        let mut l1 = KernelLauncher::new(builder_settings());
+        let comp_orig = TileTensor::register(launch, &mut l1);
+
+        let rebound = template
+            .rebind_handles(&mut [make_handle(16 * 16 * 4), make_handle(16 * 4)].into_iter())
+            .expect("recursive rebind succeeds");
+        let mut l2 = KernelLauncher::new(builder_settings());
+        let comp_rebound = TileTensor::register(rebound, &mut l2);
+        assert_eq!(comp_orig, comp_rebound);
+
+        // TMA descriptor rebinding checks 16B alignment and preserves layout.
+        let tma_b = unsafe {
+            TensorBinding::from_raw_parts(
+                make_handle(16 * 16 * 2),
+                Strides::new(&[16, 1]),
+                Shape::new([16, 16]),
+            )
+        };
+        let f16_ty = ElemType::Float(FloatKind::F16);
+        let tma_arg = TensorMapArg::<Tiled>::new(
+            TiledArgs {
+                tile_size: Shape::new([16, 16]),
+            },
+            tma_b.into_tensor_arg(),
+            f16_ty,
+        );
+        let tma_launch = TileTensorLaunch::tensor_map(
+            tma_arg,
+            &[Dimension(0), Dimension(1)],
+            TmaBox {
+                row_count: 16,
+                col_count: 16,
+                batch: None,
+                transposed: false,
+            },
+        )
+        .served_wide(8);
+        let tma_tpl = TileTensorTemplate::from_launch(&tma_launch);
+        assert_eq!(tma_tpl.handle_count(), 1);
+        assert!(tma_tpl.rebind_handle(make_handle(16 * 16 * 2)).is_ok());
+        // TMA requires 16B alignment.
+        assert!(
+            tma_tpl
+                .rebind_handle(make_handle(16 * 16 * 2 + 16).offset_start(8))
+                .is_err()
+        );
+        assert!(tma_tpl.rebind_handle(make_handle(16 * 16 * 2 - 2)).is_err());
+    }
+}
+
+/// Minimum byte span required to safely address every element of a tensor with `shape`, `strides`,
+/// and `elem_size` bytes per element.
+pub fn required_tensor_bytes(shape: &[usize], strides: &[usize], elem_size: usize) -> u64 {
+    if shape.contains(&0) {
+        return 0;
+    }
+    if shape.len() != strides.len() {
+        return u64::MAX;
+    }
+    if shape.is_empty() {
+        return elem_size as u64;
+    }
+    let max_offset = shape
+        .iter()
+        .zip(strides.iter())
+        .fold(0u64, |acc, (&dim, &stride)| {
+            let span = (dim as u64 - 1).saturating_mul(stride as u64);
+            acc.saturating_add(span)
+        });
+    max_offset
+        .saturating_add(1)
+        .saturating_mul(elem_size as u64)
+}
+
+/// Reusable, handle-independent template extracted from a [`TileTensorLaunch`] or [`Bound`].
+///
+/// Captures all compile-time and structural binding metadata (`Arc<TileSpec>`, shape, strides,
+/// element type, vector width, byte-span requirement, `streaming`, `runtime_map`, TMA descriptor
+/// layout, and any attached `scales`, `index`, or `codebook` operands) so compiled prepared
+/// launchers can rebind fresh runtime [`Handle`]s in O(1) without repeating tile layout
+/// derivation or `TileSpec` allocation.
+#[derive(Clone, Debug)]
+pub struct TileTensorTemplate {
+    values: ValuesTemplate,
+    spec: Arc<TileSpec>,
+    element: ElemType,
+    scales: Vec<TileTensorTemplate>,
+    index: Option<(Box<TileTensorTemplate>, Indexing)>,
+    codebook: Option<Box<TileTensorTemplate>>,
+    runtime_map: (Vec<u32>, Vec<i32>),
+    streaming: bool,
+}
+
+#[derive(Clone, Debug)]
+enum ValuesTemplate {
+    Tensor {
+        shape: Shape,
+        strides: Strides,
+        bound_width: usize,
+        vector_size: usize,
+        required_bytes: u64,
+    },
+    Alias {
+        input_pos: usize,
+        shape: Shape,
+        strides: Strides,
+        bound_width: usize,
+        vector_size: usize,
+    },
+    TensorMap {
+        metadata: Box<cubecl::server::TensorMapMeta>,
+        shape: Shape,
+        strides: Strides,
+        required_bytes: u64,
+        tma_template: TmaLayoutTemplate,
+        width: usize,
+    },
+    One,
+}
+
+impl TileTensorTemplate {
+    /// Extracts a reusable template from an existing [`TileTensorLaunch`].
+    pub fn from_launch(launch: &TileTensorLaunch) -> Self {
+        let values = match &launch.values {
+            ValuesLaunch::Tensor { tensor, width } => match tensor {
+                TensorArg::Handle { handle, .. } => ValuesTemplate::Tensor {
+                    required_bytes: required_tensor_bytes(
+                        &handle.shape,
+                        &handle.strides,
+                        launch.element.size(),
+                    ),
+                    shape: handle.shape.clone(),
+                    strides: handle.strides.clone(),
+                    bound_width: *width,
+                    vector_size: *width,
+                },
+                TensorArg::Alias {
+                    input_pos,
+                    strides,
+                    shape,
+                } => ValuesTemplate::Alias {
+                    input_pos: *input_pos,
+                    shape: shape.clone(),
+                    strides: strides.clone(),
+                    bound_width: *width,
+                    vector_size: *width,
+                },
+            },
+            ValuesLaunch::TensorMap {
+                map,
+                tma_template,
+                width,
+                ..
+            } => {
+                let TensorArg::Handle { handle, .. } = &map.tensor else {
+                    unreachable!("TensorMapArg always holds a concrete Handle");
+                };
+                ValuesTemplate::TensorMap {
+                    metadata: Box::new(map.metadata.clone()),
+                    required_bytes: required_tensor_bytes(
+                        &handle.shape,
+                        &handle.strides,
+                        map.metadata.elem_ty.size(),
+                    ),
+                    shape: handle.shape.clone(),
+                    strides: handle.strides.clone(),
+                    tma_template: tma_template.clone(),
+                    width: *width,
+                }
+            }
+            ValuesLaunch::One => ValuesTemplate::One,
+        };
+        Self {
+            values,
+            spec: Arc::clone(&launch.spec),
+            element: launch.element,
+            scales: launch.scales.iter().map(Self::from_launch).collect(),
+            index: launch
+                .index
+                .as_ref()
+                .map(|(table, indexing)| (Box::new(Self::from_launch(table)), indexing.clone())),
+            codebook: launch
+                .codebook
+                .as_ref()
+                .map(|table| Box::new(Self::from_launch(table))),
+            runtime_map: launch.runtime_map.clone(),
+            streaming: launch.streaming,
+        }
+    }
+
+    /// Extracts `(template, initial_launch)` from a [`Bound`] operand, sharing one `Arc<TileSpec>`
+    /// and preserving both `bound_width` and `vector_size`.
+    pub fn from_bound(bound: Bound, element: ElemType) -> (Self, TileTensorLaunch) {
+        let spec = Arc::new(bound.spec().clone());
+        let bound_width = bound.bound_width();
+        let vector_size = bound.vector_size();
+        let tensor = bound.tensor();
+        let values = match &tensor {
+            TensorArg::Handle { handle, .. } => ValuesTemplate::Tensor {
+                required_bytes: required_tensor_bytes(
+                    &handle.shape,
+                    &handle.strides,
+                    element.size(),
+                ),
+                shape: handle.shape.clone(),
+                strides: handle.strides.clone(),
+                bound_width,
+                vector_size,
+            },
+            TensorArg::Alias {
+                input_pos,
+                strides,
+                shape,
+            } => ValuesTemplate::Alias {
+                input_pos: *input_pos,
+                shape: shape.clone(),
+                strides: strides.clone(),
+                bound_width,
+                vector_size,
+            },
+        };
+        let launch = TileTensorLaunch::new_shared(tensor, element, bound_width, Arc::clone(&spec));
+        let template = Self {
+            values,
+            spec,
+            element,
+            scales: Vec::new(),
+            index: None,
+            codebook: None,
+            runtime_map: (Vec::new(), Vec::new()),
+            streaming: false,
+        };
+        (template, launch)
+    }
+
+    /// Returns the shared compile-time [`TileSpec`].
+    pub fn spec(&self) -> &TileSpec {
+        &self.spec
+    }
+
+    /// Returns the `Arc<TileSpec>` shared by every rebound launch.
+    pub fn spec_arc(&self) -> &Arc<TileSpec> {
+        &self.spec
+    }
+
+    /// Returns the stored element type.
+    pub fn element(&self) -> ElemType {
+        self.element
+    }
+
+    /// Returns the bound vector width in elements.
+    pub fn bound_width(&self) -> usize {
+        match &self.values {
+            ValuesTemplate::Tensor { bound_width, .. }
+            | ValuesTemplate::Alias { bound_width, .. } => *bound_width,
+            ValuesTemplate::TensorMap { width, .. } => *width,
+            ValuesTemplate::One => 1,
+        }
+    }
+
+    /// Returns the logical vector size in elements (may differ from `bound_width` for atomic
+    /// bindings built from [`Bound`]).
+    pub fn vector_size(&self) -> usize {
+        match &self.values {
+            ValuesTemplate::Tensor { vector_size, .. }
+            | ValuesTemplate::Alias { vector_size, .. } => *vector_size,
+            ValuesTemplate::TensorMap { width, .. } => *width,
+            ValuesTemplate::One => 1,
+        }
+    }
+
+    /// Returns the minimum byte span required on the primary buffer handle.
+    pub fn required_bytes(&self) -> u64 {
+        match &self.values {
+            ValuesTemplate::Tensor { required_bytes, .. }
+            | ValuesTemplate::TensorMap { required_bytes, .. } => *required_bytes,
+            ValuesTemplate::Alias { .. } | ValuesTemplate::One => 0,
+        }
+    }
+
+    /// Returns the prepared tensor shape, when backed by a buffer or tensor map.
+    pub fn shape(&self) -> Option<&Shape> {
+        match &self.values {
+            ValuesTemplate::Tensor { shape, .. }
+            | ValuesTemplate::Alias { shape, .. }
+            | ValuesTemplate::TensorMap { shape, .. } => Some(shape),
+            ValuesTemplate::One => None,
+        }
+    }
+
+    /// Returns the prepared tensor strides, when backed by a buffer or tensor map.
+    pub fn strides(&self) -> Option<&Strides> {
+        match &self.values {
+            ValuesTemplate::Tensor { strides, .. }
+            | ValuesTemplate::Alias { strides, .. }
+            | ValuesTemplate::TensorMap { strides, .. } => Some(strides),
+            ValuesTemplate::One => None,
+        }
+    }
+
+    /// Returns whether this operand uses evict-first streaming global loads.
+    pub fn is_streaming(&self) -> bool {
+        self.streaming
+    }
+
+    /// Returns the captured dynamic runtime-map `(coefficients, offsets)`.
+    pub fn runtime_map(&self) -> (&[u32], &[i32]) {
+        (&self.runtime_map.0, &self.runtime_map.1)
+    }
+
+    /// Returns the total number of runtime [`Handle`]s required by [`rebind_handles`](Self::rebind_handles).
+    pub fn handle_count(&self) -> usize {
+        let own = match &self.values {
+            ValuesTemplate::Tensor { .. } | ValuesTemplate::TensorMap { .. } => 1,
+            ValuesTemplate::Alias { .. } | ValuesTemplate::One => 0,
+        };
+        let scales: usize = self.scales.iter().map(Self::handle_count).sum();
+        let index = self.index.as_ref().map_or(0, |(t, _)| t.handle_count());
+        let codebook = self.codebook.as_ref().map_or(0, |t| t.handle_count());
+        own + scales + index + codebook
+    }
+
+    /// Verifies that `handle` covers `self.required_bytes()` and satisfies the required byte
+    /// alignment for `width` elements (or 16 bytes for TMA tensor maps).
+    pub fn validate_handle_for_width(&self, handle: &Handle, width: usize) -> Result<(), Decline> {
+        match &self.values {
+            ValuesTemplate::Tensor { required_bytes, .. } => {
+                if handle.size_in_used() < *required_bytes {
+                    return Err(Decline::Unserved {
+                        why: "buffer handle is smaller than the prepared tile tensor byte span",
+                    });
+                }
+                let align_bytes = (width.max(1) * self.element.size()) as u64;
+                if align_bytes > 1 && !handle.offset_start.unwrap_or(0).is_multiple_of(align_bytes)
+                {
+                    return Err(Decline::Unserved {
+                        why: "buffer handle offset is misaligned for the prepared vector width",
+                    });
+                }
+                Ok(())
+            }
+            ValuesTemplate::TensorMap { required_bytes, .. } => {
+                if handle.size_in_used() < *required_bytes {
+                    return Err(Decline::Unserved {
+                        why: "buffer handle is smaller than the prepared TMA tensor byte span",
+                    });
+                }
+                if !handle.offset_start.unwrap_or(0).is_multiple_of(16) {
+                    return Err(Decline::Unserved {
+                        why: "buffer handle offset is misaligned for TMA 16-byte requirement",
+                    });
+                }
+                Ok(())
+            }
+            ValuesTemplate::Alias { .. } | ValuesTemplate::One => Ok(()),
+        }
+    }
+
+    /// Verifies that `handle` covers `self.required_bytes()` and satisfies `self.bound_width()`
+    /// alignment.
+    pub fn validate_handle(&self, handle: &Handle) -> Result<(), Decline> {
+        self.validate_handle_for_width(handle, self.bound_width())
+    }
+
+    /// Rebinds a single-handle operand (no attached `scales`, `index`, or `codebook`) to `handle`,
+    /// preserving `Arc<TileSpec>`, `streaming`, `runtime_map`, and TMA metadata.
+    pub fn rebind_handle(&self, handle: Handle) -> Result<TileTensorLaunch, Decline> {
+        if !self.scales.is_empty() || self.index.is_some() || self.codebook.is_some() {
+            return Err(Decline::Unserved {
+                why: "TileTensorTemplate with attached scales, index, or codebook requires rebind_handles",
+            });
+        }
+        self.rebind_values_only(Some(handle), self.runtime_map.clone())
+    }
+
+    /// Like [`rebind_handle`](Self::rebind_handle), overriding the dynamic projection
+    /// `(coefficients, offsets)` while keeping `Arc<TileSpec>` and `streaming`.
+    pub fn rebind_handle_with_runtime_map(
+        &self,
+        handle: Handle,
+        runtime_map: (Vec<u32>, Vec<i32>),
+    ) -> Result<TileTensorLaunch, Decline> {
+        if !self.scales.is_empty() || self.index.is_some() || self.codebook.is_some() {
+            return Err(Decline::Unserved {
+                why: "TileTensorTemplate with attached scales, index, or codebook requires rebind_handles",
+            });
+        }
+        if runtime_map.0.len() != self.runtime_map.0.len()
+            || runtime_map.1.len() != self.runtime_map.1.len()
+        {
+            return Err(Decline::Unserved {
+                why: "runtime_map length disagrees with prepared TileTensorTemplate",
+            });
+        }
+        self.rebind_values_only(Some(handle), runtime_map)
+    }
+
+    /// Rebinds an alias or procedural `One` template that needs no runtime buffer handle.
+    pub fn rebind_without_handle(&self) -> Result<TileTensorLaunch, Decline> {
+        if !self.scales.is_empty() || self.index.is_some() || self.codebook.is_some() {
+            return Err(Decline::Unserved {
+                why: "TileTensorTemplate with attached scales, index, or codebook requires rebind_handles",
+            });
+        }
+        self.rebind_values_only(None, self.runtime_map.clone())
+    }
+
+    /// Recursively rebinds this operand and any attached `scales`, `index`, and `codebook`
+    /// operands by consuming handles in deterministic pre-order (`self`, then each scale, then
+    /// `index`, then `codebook`).
+    pub fn rebind_handles(
+        &self,
+        handles: &mut impl Iterator<Item = Handle>,
+    ) -> Result<TileTensorLaunch, Decline> {
+        let primary = match &self.values {
+            ValuesTemplate::Tensor { .. } | ValuesTemplate::TensorMap { .. } => {
+                let handle = handles.next().ok_or(Decline::Unserved {
+                    why: "missing buffer handle for TileTensorTemplate::rebind_handles",
+                })?;
+                Some(handle)
+            }
+            ValuesTemplate::Alias { .. } | ValuesTemplate::One => None,
+        };
+        let mut launch = self.rebind_values_only(primary, self.runtime_map.clone())?;
+        launch.scales = self
+            .scales
+            .iter()
+            .map(|scale| scale.rebind_handles(handles))
+            .collect::<Result<Vec<_>, _>>()?;
+        launch.index = match &self.index {
+            Some((table, indexing)) => {
+                Some((Box::new(table.rebind_handles(handles)?), indexing.clone()))
+            }
+            None => None,
+        };
+        launch.codebook = match &self.codebook {
+            Some(table) => Some(Box::new(table.rebind_handles(handles)?)),
+            None => None,
+        };
+        Ok(launch)
+    }
+
+    /// Rebinds `handle` into a raw [`TensorArg`] after validating span and alignment for `width`.
+    pub fn rebind_tensor_arg(&self, handle: Handle, width: usize) -> Result<TensorArg, Decline> {
+        self.validate_handle_for_width(&handle, width)?;
+        let (shape, strides) = match &self.values {
+            ValuesTemplate::Tensor { shape, strides, .. }
+            | ValuesTemplate::TensorMap { shape, strides, .. } => (shape, strides),
+            ValuesTemplate::Alias { .. } | ValuesTemplate::One => {
+                return Err(Decline::Unserved {
+                    why: "TileTensorTemplate::rebind_tensor_arg requires a handle-backed tensor",
+                });
+            }
+        };
+        // SAFETY: `validate_handle_for_width` verified `handle` covers `required_bytes` and
+        // satisfies alignment for `(shape, strides, self.element, width)`.
+        let binding =
+            unsafe { TensorBinding::from_raw_parts(handle, strides.clone(), shape.clone()) };
+        Ok(binding.into_tensor_arg())
+    }
+
+    fn rebind_values_only(
+        &self,
+        handle: Option<Handle>,
+        runtime_map: (Vec<u32>, Vec<i32>),
+    ) -> Result<TileTensorLaunch, Decline> {
+        let values = match &self.values {
+            ValuesTemplate::Tensor {
+                shape,
+                strides,
+                bound_width,
+                ..
+            } => {
+                let handle = handle.ok_or(Decline::Unserved {
+                    why: "handle-backed TileTensorTemplate requires a buffer handle",
+                })?;
+                self.validate_handle(&handle)?;
+                // SAFETY: `validate_handle` verified byte span and offset alignment.
+                let binding = unsafe {
+                    TensorBinding::from_raw_parts(handle, strides.clone(), shape.clone())
+                };
+                ValuesLaunch::Tensor {
+                    tensor: binding.into_tensor_arg(),
+                    width: *bound_width,
+                }
+            }
+            ValuesTemplate::Alias {
+                input_pos,
+                shape,
+                strides,
+                bound_width,
+                ..
+            } => {
+                if handle.is_some() {
+                    return Err(Decline::Unserved {
+                        why: "alias TileTensorTemplate does not accept a buffer handle; use rebind_without_handle",
+                    });
+                }
+                ValuesLaunch::Tensor {
+                    tensor: TensorArg::Alias {
+                        input_pos: *input_pos,
+                        strides: strides.clone(),
+                        shape: shape.clone(),
+                    },
+                    width: *bound_width,
+                }
+            }
+            ValuesTemplate::TensorMap {
+                metadata,
+                shape,
+                strides,
+                tma_template,
+                width,
+                ..
+            } => {
+                let handle = handle.ok_or(Decline::Unserved {
+                    why: "TMA TileTensorTemplate requires a buffer handle",
+                })?;
+                self.validate_handle(&handle)?;
+                // SAFETY: `validate_handle` verified byte span and 16-byte TMA offset alignment.
+                let binding = unsafe {
+                    TensorBinding::from_raw_parts(handle, strides.clone(), shape.clone())
+                };
+                let map = Box::new(TensorMapArg {
+                    tensor: binding.into_tensor_arg(),
+                    metadata: (**metadata).clone(),
+                    _kind: PhantomData,
+                });
+                ValuesLaunch::TensorMap {
+                    map,
+                    layout: tma_template.build_layout(),
+                    tma_template: tma_template.clone(),
+                    width: *width,
+                }
+            }
+            ValuesTemplate::One => {
+                if handle.is_some() {
+                    return Err(Decline::Unserved {
+                        why: "procedural One TileTensorTemplate does not accept a buffer handle; use rebind_without_handle",
+                    });
+                }
+                ValuesLaunch::One
+            }
+        };
+        Ok(TileTensorLaunch {
+            values,
+            spec: Arc::clone(&self.spec),
+            element: self.element,
+            scales: Vec::new(),
+            index: None,
+            codebook: None,
+            runtime_map,
+            streaming: self.streaming,
+        })
     }
 }
