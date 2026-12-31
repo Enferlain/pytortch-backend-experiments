@@ -1,0 +1,198 @@
+{
+  "overall_status": "fail",
+  "profile": "standard",
+  "effective_skip_ncu": true,
+  "clocks": {
+    "attempted": false,
+    "locked": false
+  },
+  "total_elapsed_s": 2693.58,
+  "provenance": {
+    "timestamp_utc": "2026-12-31T17:10:16.485733+00:00",
+    "hostname": "localhost",
+    "platform": "Linux-6.18.62-x86_64-with-glibc2.39",
+    "glibc": "glibc.2.39",
+    "python": "3.14.5 free-threading build (main, Jun  2 2026, 22:25:39) [Clang 22.1.3 ]",
+    "gil_enabled": false,
+    "triton_in_cubecl_venv": false,
+    "torch_version": "2.14.1+cu130",
+    "torch_cuda_version": "13.0",
+    "triton_env": {
+      "python": "/opt/venv-triton/bin/python",
+      "versions": "torch=2.14.1+cu130 triton=3.8.0"
+    },
+    "gpu": {
+      "requested_spec": "auto",
+      "cuda_index": 0,
+      "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "uuid": "GPU-4cde6c10-6446-5c47-7b4d-8f8f666ada90",
+      "sm": "sm_120",
+      "major": 12,
+      "minor": 0,
+      "multi_processor_count": 188,
+      "total_memory_mib": 97249.9,
+      "warp_size": 32,
+      "shared_memory_per_block": 49152,
+      "shared_memory_per_block_optin": 101376
+    },
+    "nvidia_smi_before": [
+      {
+        "index": "0",
+        "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "uuid": "GPU-4cde6c10-6446-5c47-7b4d-8f8f666ada90",
+        "driver_version": "580.196.07",
+        "clocks.sm": "180 MHz",
+        "clocks.max.sm": "2430 MHz",
+        "clocks.mem": "405 MHz",
+        "power.draw": "33.17 W",
+        "temperature.gpu": "33",
+        "memory.total": "97887 MiB"
+      }
+    ],
+    "source_state": {
+      "cubecl": {
+        "changes": "",
+        "tree": "892eb2af8c9b5eef3fe269c83b8728bb0c485468",
+        "upstream": "56c1012c571d1ffde8b9dbc95830aad55ef30b02"
+      },
+      "cubek": {
+        "changes": "",
+        "tree": "1a2c82dea630a34a1f574a89a847cc023ae6d638",
+        "upstream": "89e86be8f18d9db2a90cea2a36e1ac13fdb249e4"
+      }
+    },
+    "container_provenance": {
+      "repo_git_sha": "161f197503132138d490e1539684c10cb8544c53",
+      "repo_git_dirty": "0",
+      "built_at_utc": "2026-12-31T17:04:32.871151+00:00"
+    },
+    "compute_sanitizer": {
+      "path": "/usr/local/bin/compute-sanitizer",
+      "version": "Version 2026.4.0.0 (build 39431206) (public-release)"
+    },
+    "ncu": {
+      "available": true,
+      "usable": false,
+      "reason": "skipped_by_flag"
+    },
+    "nvidia_smi_after": [
+      {
+        "index": "0",
+        "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "uuid": "GPU-4cde6c10-6446-5c47-7b4d-8f8f666ada90",
+        "driver_version": "580.196.07",
+        "clocks.sm": "2422 MHz",
+        "clocks.max.sm": "2430 MHz",
+        "clocks.mem": "12481 MHz",
+        "power.draw": "86.21 W",
+        "temperature.gpu": "45",
+        "memory.total": "97887 MiB"
+      }
+    ]
+  },
+  "phases": {
+    "pytest": {
+      "status": "fail",
+      "returncode": -124,
+      "elapsed_s": 1800.09,
+      "files": 14,
+      "summary_tail": [
+        "...F.................................................................... [ 87%]",
+        ".....sss.s...s",
+        "[cloud_qualify] TIMEOUT after 1800s: /workspace/.venv/bin/python -m pytest -q -n 4 --tb=short cubecl_torch/testing/test_runtime_trace_gil.py cubecl_torch/testing/test_bridge.py cubecl_torch/testing/test_cubek_bridged.py cubecl_torch/testing/test_composed_reduce_bridge.py cubecl_torch/testing/test_welford_compose.py cubecl_torch/testing/test_online_softmax.py cubecl_torch/testing/test_scan.py cubecl_torch/testing/test_sort.py cubecl_torch/testing/test_cuda_graph_capture.py cubecl_torch/testing/test_bridge_matmul.py cubecl_torch/testing/test_matmul_templates.py cubecl_torch/testing/test_bridge_conv.py cubecl_torch/testing/test_conv_templates.py cubecl_torch/testing/test_contracts_effects.py"
+      ],
+      "log": "artifacts/pytest.log"
+    },
+    "sanitizer": {
+      "status": "pass",
+      "returncode": 0,
+      "elapsed_s": 20.49,
+      "error_summary": "========= ERROR SUMMARY: 0 errors",
+      "checks": {
+        "pointwise_fused_bf16": {
+          "ok": true,
+          "max_abs_err": 0.0625
+        },
+        "composed_rmsnorm_bf16": {
+          "ok": true,
+          "max_abs_err": 0.007812
+        },
+        "composed_layernorm_welford_bf16": {
+          "ok": true,
+          "max_abs_err": 0.000244
+        },
+        "online_softmax_bf16": {
+          "ok": true,
+          "max_abs_err": 4e-06
+        },
+        "cumsum_f32": {
+          "ok": true,
+          "max_abs_err": 8e-06
+        },
+        "sort_f32": {
+          "ok": true,
+          "max_abs_err": 0.0
+        },
+        "matmul_fused_epilogue_bf16": {
+          "ok": true,
+          "max_abs_err": 0.003906
+        },
+        "conv2d_nhwc_fused_bf16": {
+          "ok": true,
+          "max_abs_err": 0.003906
+        },
+        "sm90_bf16_atomic_add": {
+          "ok": true,
+          "max_abs_err": 0.007812
+        }
+      },
+      "log": "artifacts/sanitizer.log"
+    },
+    "composed": {
+      "status": "pass",
+      "band_rc": 0,
+      "timing_rc": 0,
+      "elapsed_s": 249.14,
+      "cases_timed": 26,
+      "median_ratio_vs_triton": 1.048,
+      "max_ratio_vs_triton": 2.79,
+      "band_json": "artifacts/composed-band.json",
+      "timing_json": "artifacts/composed-timing.json"
+    },
+    "stage3": {
+      "status": "pass",
+      "band_plain_rc": 0,
+      "varied_fused_rc": 0,
+      "timing_plain_rc": 0,
+      "elapsed_s": 20.54,
+      "varied_fused_median_ratio": 1.055
+    },
+    "matmul": {
+      "status": "pass",
+      "cubecl_rc": 0,
+      "triton_rc": 0,
+      "elapsed_s": 168.56,
+      "cases_compared": 11,
+      "median_ratio_vs_triton": 1.221,
+      "default_median_ratio_vs_triton": 1.988,
+      "summary_md": "artifacts/matmul-summary.md"
+    },
+    "conv": {
+      "status": "pass",
+      "cubecl_rc": 0,
+      "triton_rc": 0,
+      "elapsed_s": 336.56,
+      "cases_compared": 11,
+      "median_ratio_vs_triton": 1.053,
+      "default_median_ratio_vs_triton": 1.041,
+      "summary_md": "artifacts/conv-summary.md"
+    },
+    "softmax": {
+      "status": "pass",
+      "cubecl_rc": 0,
+      "triton_rc": 0,
+      "merge_rc": 0,
+      "elapsed_s": 77.52
+    }
+  }
+}

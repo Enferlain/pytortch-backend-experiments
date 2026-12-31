@@ -1,0 +1,1183 @@
+{
+  "backend": "cubecl",
+  "device": "NVIDIA L4",
+  "torch_version": "2.14.1+cu130",
+  "workloads": [
+    {
+      "name": "softmax_64x128_f32",
+      "op": "softmax",
+      "shape": [
+        64,
+        128
+      ],
+      "dim": -1,
+      "dtype": "float32",
+      "kind": "normal",
+      "fwd_us": 2.52,
+      "fwd_bwd_us": 4.87,
+      "fwd_kernels": [
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_4_5abeb5f9",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.52
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_4_5abeb5f9",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.61
+        },
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_4_4a87ade3",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.25
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 6.334545454844687e-08,
+      "fwd_max_rel_vs_fp64": 1.111523891642128e-06,
+      "bwd_max_abs_vs_fp64": 8.249214597522148e-08,
+      "mass_err": 1.4145047799729582e-07,
+      "min_prob": 1.8635077925210908e-09,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "softmax_64x128_bf16",
+      "op": "softmax",
+      "shape": [
+        64,
+        128
+      ],
+      "dim": -1,
+      "dtype": "bfloat16",
+      "kind": "normal",
+      "fwd_us": 3.28,
+      "fwd_bwd_us": 4.93,
+      "fwd_kernels": [
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_8_d77965db",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 3.28
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_8_d77965db",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.66
+        },
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_8_7d63b3ed",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.27
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 0.0019239288841113034,
+      "fwd_max_rel_vs_fp64": 0.0038713026349538886,
+      "bwd_max_abs_vs_fp64": 0.0017850989780857363,
+      "mass_err": 0.002046616980805993,
+      "min_prob": 1.82626536116004e-09,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "log_softmax_64x128_f32",
+      "op": "log_softmax",
+      "shape": [
+        64,
+        128
+      ],
+      "dim": -1,
+      "dtype": "float32",
+      "kind": "normal",
+      "fwd_us": 3.1,
+      "fwd_bwd_us": 5.26,
+      "fwd_kernels": [
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_4_244e14cb",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 3.1
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_4_244e14cb",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.73
+        },
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_4_8695ee7e",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.53
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 1.627553167793394e-06,
+      "fwd_max_rel_vs_fp64": 4.969508309869215e-07,
+      "bwd_max_abs_vs_fp64": 2.034002275053126e-06,
+      "mass_err": null,
+      "min_prob": null,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "softmax_64x512_f32",
+      "op": "softmax",
+      "shape": [
+        64,
+        512
+      ],
+      "dim": -1,
+      "dtype": "float32",
+      "kind": "normal",
+      "fwd_us": 3.29,
+      "fwd_bwd_us": 5.37,
+      "fwd_kernels": [
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_4_0f42d935",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 3.29
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_4_0f42d935",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.83
+        },
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_4_d2413949",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.54
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 1.4388208835480754e-07,
+      "fwd_max_rel_vs_fp64": 1.1888991117887834e-06,
+      "bwd_max_abs_vs_fp64": 3.063715364459707e-07,
+      "mass_err": 1.6992639961799227e-07,
+      "min_prob": 4.943160464287999e-11,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "softmax_64x512_bf16",
+      "op": "softmax",
+      "shape": [
+        64,
+        512
+      ],
+      "dim": -1,
+      "dtype": "bfloat16",
+      "kind": "normal",
+      "fwd_us": 3.41,
+      "fwd_bwd_us": 5.1,
+      "fwd_kernels": [
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_8_472b00e6",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 3.41
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_8_472b00e6",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.74
+        },
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_8_35752958",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.36
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 0.0016685141694792183,
+      "fwd_max_rel_vs_fp64": 0.0038643579971346887,
+      "bwd_max_abs_vs_fp64": 0.0024237343771308373,
+      "mass_err": 0.0016851167856657412,
+      "min_prob": 4.865796654485166e-11,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "log_softmax_64x512_f32",
+      "op": "log_softmax",
+      "shape": [
+        64,
+        512
+      ],
+      "dim": -1,
+      "dtype": "float32",
+      "kind": "normal",
+      "fwd_us": 3.59,
+      "fwd_bwd_us": 5.76,
+      "fwd_kernels": [
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_4_1892aad1",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 3.59
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_4_1892aad1",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 3.01
+        },
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_4_0e2fa62b",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.74
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 1.90997446125607e-06,
+      "fwd_max_rel_vs_fp64": 1.4477885381234354e-06,
+      "bwd_max_abs_vs_fp64": 2.8987314308892564e-06,
+      "mass_err": null,
+      "min_prob": null,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "softmax_300x4096_f32",
+      "op": "softmax",
+      "shape": [
+        300,
+        4096
+      ],
+      "dim": -1,
+      "dtype": "float32",
+      "kind": "normal",
+      "fwd_us": 17.23,
+      "fwd_bwd_us": 29.91,
+      "fwd_kernels": [
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_4_79d93455",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 17.23
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_4_79d93455",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 15.39
+        },
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_4_a7fb39b3",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 14.52
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 1.8789866440549474e-07,
+      "fwd_max_rel_vs_fp64": 1.29645241542615e-06,
+      "bwd_max_abs_vs_fp64": 1.2503323962298474e-07,
+      "mass_err": 2.1020581431052676e-07,
+      "min_prob": 1.4128904209792514e-12,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "softmax_300x4096_bf16",
+      "op": "softmax",
+      "shape": [
+        300,
+        4096
+      ],
+      "dim": -1,
+      "dtype": "bfloat16",
+      "kind": "normal",
+      "fwd_us": 13.37,
+      "fwd_bwd_us": 19.19,
+      "fwd_kernels": [
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_8_506fbc30",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 13.37
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_8_506fbc30",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 11.2
+        },
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_8_e2ad3bf2",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 7.98
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 0.001932720553835976,
+      "fwd_max_rel_vs_fp64": 0.003890764884981463,
+      "bwd_max_abs_vs_fp64": 0.0012370236152863534,
+      "mass_err": 0.002010090089399341,
+      "min_prob": 1.4352963262354024e-12,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "log_softmax_300x4096_f32",
+      "op": "log_softmax",
+      "shape": [
+        300,
+        4096
+      ],
+      "dim": -1,
+      "dtype": "float32",
+      "kind": "normal",
+      "fwd_us": 16.05,
+      "fwd_bwd_us": 29.27,
+      "fwd_kernels": [
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_4_2f2cce56",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 16.05
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_4_2f2cce56",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 14.64
+        },
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_4_3258d774",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 14.63
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 2.0390757597965603e-06,
+      "fwd_max_rel_vs_fp64": 1.6515219404617856e-06,
+      "bwd_max_abs_vs_fp64": 1.3662340293763009e-05,
+      "mass_err": null,
+      "min_prob": null,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "softmax_2048x8192_f32",
+      "op": "softmax",
+      "shape": [
+        2048,
+        8192
+      ],
+      "dim": -1,
+      "dtype": "float32",
+      "kind": "normal",
+      "fwd_us": 576.13,
+      "fwd_bwd_us": 1414.35,
+      "fwd_kernels": [
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_4_f16153f1",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 576.13
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_4_09e4ac2a",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 849.6
+        },
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_4_f16153f1",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 564.74
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 1.6579482065015583e-07,
+      "fwd_max_rel_vs_fp64": 1.2998308996105416e-06,
+      "bwd_max_abs_vs_fp64": 2.661649308177694e-07,
+      "mass_err": 2.1445200859560032e-07,
+      "min_prob": 8.12220367460599e-14,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "softmax_2048x8192_bf16",
+      "op": "softmax",
+      "shape": [
+        2048,
+        8192
+      ],
+      "dim": -1,
+      "dtype": "bfloat16",
+      "kind": "normal",
+      "fwd_us": 184.5,
+      "fwd_bwd_us": 560.29,
+      "fwd_kernels": [
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_8_d9bfad90",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 184.5
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_8_0e73b6ad",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 283.61
+        },
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_8_d9bfad90",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 276.68
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 0.0018934285791930572,
+      "fwd_max_rel_vs_fp64": 0.0038909132025258383,
+      "bwd_max_abs_vs_fp64": 0.0023703583249031768,
+      "mass_err": 0.0019311359087907931,
+      "min_prob": 8.748557434046234e-14,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "log_softmax_2048x8192_f32",
+      "op": "log_softmax",
+      "shape": [
+        2048,
+        8192
+      ],
+      "dim": -1,
+      "dtype": "float32",
+      "kind": "normal",
+      "fwd_us": 573.55,
+      "fwd_bwd_us": 1411.94,
+      "fwd_kernels": [
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_4_20d45cad",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 573.55
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_4_d8acd84d",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 841.26
+        },
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_4_20d45cad",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 570.68
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 2.1165494565877907e-06,
+      "fwd_max_rel_vs_fp64": 1.0866528383466736e-06,
+      "bwd_max_abs_vs_fp64": 2.6760556380622802e-05,
+      "mass_err": null,
+      "min_prob": null,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "softmax_8x131072_f32",
+      "op": "softmax",
+      "shape": [
+        8,
+        131072
+      ],
+      "dim": -1,
+      "dtype": "float32",
+      "kind": "normal",
+      "fwd_us": 24.69,
+      "fwd_bwd_us": 36.59,
+      "fwd_kernels": [
+        {
+          "name": "cubecl5_bfcaa94944e0f21e",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 11.29
+        },
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_4_2eba430f",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 10.19
+        },
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_4_2041b1e4",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 3.21
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "cube_composition_kernel_ea_f32_el_f32_er_f32_e_f32_vo_4_601fe52b",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 9.07
+        },
+        {
+          "name": "cubecl5_bfcaa94944e0f21e",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 8.23
+        },
+        {
+          "name": "cubecl5_13d18c3fcafeb528",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 8.23
+        },
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_4_2eba430f",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 7.02
+        },
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_4_2041b1e4",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.24
+        },
+        {
+          "name": "cube_composition_kernel_ea_f32_el_f32_er_f32_e_f32_vo_4_d02ddd89",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 1.79
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 3.6625980998072905e-09,
+      "fwd_max_rel_vs_fp64": 1.1892429672380437e-06,
+      "bwd_max_abs_vs_fp64": 9.418327284738126e-09,
+      "mass_err": 8.794178607551828e-08,
+      "min_prob": 4.7416477482690317e-14,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "softmax_8x131072_bf16",
+      "op": "softmax",
+      "shape": [
+        8,
+        131072
+      ],
+      "dim": -1,
+      "dtype": "bfloat16",
+      "kind": "normal",
+      "fwd_us": 25.14,
+      "fwd_bwd_us": 32.8,
+      "fwd_kernels": [
+        {
+          "name": "cubecl5_dc5b3808ebc344ae",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 11.64
+        },
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_8_8205dd0a",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 10.25
+        },
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_4_2041b1e4",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 3.24
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "cubecl5_dc5b3808ebc344ae",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 8.4
+        },
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_8_8205dd0a",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 7.23
+        },
+        {
+          "name": "cubecl5_9809b95094abbd56",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 6.52
+        },
+        {
+          "name": "cube_composition_kernel_ea_f32_el_f32_er_f32_e_f32_vo_4_53a07d87",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 6.46
+        },
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_4_2041b1e4",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.31
+        },
+        {
+          "name": "cube_composition_kernel_ea_f32_el_f32_er_f32_e_f32_vo_4_d02ddd89",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 1.88
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 0.00010561898645940204,
+      "fwd_max_rel_vs_fp64": 0.0038888327722994046,
+      "bwd_max_abs_vs_fp64": 0.0004443358713871193,
+      "mass_err": 0.00034858921755831496,
+      "min_prob": 4.773959005888173e-14,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "log_softmax_8x131072_f32",
+      "op": "log_softmax",
+      "shape": [
+        8,
+        131072
+      ],
+      "dim": -1,
+      "dtype": "float32",
+      "kind": "normal",
+      "fwd_us": 27.61,
+      "fwd_bwd_us": 37.75,
+      "fwd_kernels": [
+        {
+          "name": "cubecl5_12cf7add9cad4cdc",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 13.88
+        },
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_4_2eba430f",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 10.49
+        },
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_4_2041b1e4",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 3.24
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "cubecl5_12cf7add9cad4cdc",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 10.36
+        },
+        {
+          "name": "cubecl5_1244ab1f8b624dd2",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 9.61
+        },
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_4_2eba430f",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 7.64
+        },
+        {
+          "name": "cube_composition_kernel_ea_f32_el_f32_er_f32_e_f32_vo_4_1947581c",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 5.76
+        },
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_4_2041b1e4",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.43
+        },
+        {
+          "name": "cube_composition_kernel_ea_f32_el_f32_er_f32_e_f32_vo_4_d02ddd89",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 1.96
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 2.214162051927815e-06,
+      "fwd_max_rel_vs_fp64": 1.1024163252078339e-07,
+      "bwd_max_abs_vs_fp64": 4.059407153533812e-06,
+      "mass_err": null,
+      "min_prob": null,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "softmax_8x65539_f32",
+      "op": "softmax",
+      "shape": [
+        8,
+        65539
+      ],
+      "dim": -1,
+      "dtype": "float32",
+      "kind": "normal",
+      "fwd_us": 24.46,
+      "fwd_bwd_us": 31.25,
+      "fwd_kernels": [
+        {
+          "name": "cubecl5_9dccbefb1a58ccc4",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 13.07
+        },
+        {
+          "name": "cubecl5_df7ca87658cd43ed",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 8.3
+        },
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_1_2e6bffd5",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 3.09
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "cubecl5_9dccbefb1a58ccc4",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 9.17
+        },
+        {
+          "name": "cubecl5_d790b975cf01ec0e",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 6.53
+        },
+        {
+          "name": "cubecl5_df7ca87658cd43ed",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 6.02
+        },
+        {
+          "name": "cubecl5_2552804eda1a928b",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 5.49
+        },
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_1_2e6bffd5",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.21
+        },
+        {
+          "name": "cube_composition_kernel_ea_f32_el_f32_er_f32_e_f32_vo_1_e61ad34e",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 1.84
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 4.787731100464043e-09,
+      "fwd_max_rel_vs_fp64": 1.1886133119072215e-06,
+      "bwd_max_abs_vs_fp64": 9.478379719984886e-09,
+      "mass_err": 8.374759552509659e-08,
+      "min_prob": 1.008569042084545e-13,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "softmax_8x65539_bf16",
+      "op": "softmax",
+      "shape": [
+        8,
+        65539
+      ],
+      "dim": -1,
+      "dtype": "bfloat16",
+      "kind": "normal",
+      "fwd_us": 23.43,
+      "fwd_bwd_us": 30.44,
+      "fwd_kernels": [
+        {
+          "name": "cubecl5_c247c8a1e2190c7f",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 12.77
+        },
+        {
+          "name": "cubecl5_c456921848ba0912",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 7.76
+        },
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_1_2e6bffd5",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.9
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "cubecl5_c247c8a1e2190c7f",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 9.38
+        },
+        {
+          "name": "cubecl5_1ab4aa681d9ca595",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 5.95
+        },
+        {
+          "name": "cubecl5_c456921848ba0912",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 5.91
+        },
+        {
+          "name": "cubecl5_9fb3a31c282e7891",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 5.16
+        },
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_1_2e6bffd5",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.21
+        },
+        {
+          "name": "cube_composition_kernel_ea_f32_el_f32_er_f32_e_f32_vo_1_e61ad34e",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 1.84
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 0.000813403606466645,
+      "fwd_max_rel_vs_fp64": 0.0038761073148668845,
+      "bwd_max_abs_vs_fp64": 0.00036398252066079106,
+      "mass_err": 0.0008131692524777634,
+      "min_prob": 1.0169642905566434e-13,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "log_softmax_8x65539_f32",
+      "op": "log_softmax",
+      "shape": [
+        8,
+        65539
+      ],
+      "dim": -1,
+      "dtype": "float32",
+      "kind": "normal",
+      "fwd_us": 22.93,
+      "fwd_bwd_us": 31.11,
+      "fwd_kernels": [
+        {
+          "name": "cubecl5_9dccbefb1a58ccc4",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 11.71
+        },
+        {
+          "name": "cubecl5_4bc7f1d6920224e2",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 8.4
+        },
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_1_2e6bffd5",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.82
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "cubecl5_9dccbefb1a58ccc4",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 9.16
+        },
+        {
+          "name": "cubecl5_4bc7f1d6920224e2",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 6.66
+        },
+        {
+          "name": "cubecl5_fb51623ac65d9dc0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 5.81
+        },
+        {
+          "name": "cubecl5_84e97e0ea09f6f1d",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 5.46
+        },
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_1_2e6bffd5",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.19
+        },
+        {
+          "name": "cube_composition_kernel_ea_f32_el_f32_er_f32_e_f32_vo_1_e61ad34e",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 1.83
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 1.7073321210148151e-06,
+      "fwd_max_rel_vs_fp64": 9.971338045948555e-08,
+      "bwd_max_abs_vs_fp64": 4.482751762679982e-06,
+      "mass_err": null,
+      "min_prob": null,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "softmax_col_1024x128_f32",
+      "op": "softmax",
+      "shape": [
+        1024,
+        128
+      ],
+      "dim": 0,
+      "dtype": "float32",
+      "kind": "normal",
+      "fwd_us": 13.94,
+      "fwd_bwd_us": 19.77,
+      "fwd_kernels": [
+        {
+          "name": "cubecl5_e88ed60dd18b6a53",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 6.55
+        },
+        {
+          "name": "cubecl5_eee272ae818b2c1d",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 4.58
+        },
+        {
+          "name": "cubecl5_3e132d5d35e4be66",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.8
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "cubecl5_e88ed60dd18b6a53",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 4.87
+        },
+        {
+          "name": "cube_composition_kernel_ea_f32_el_f32_er_f32_e_f32_vo_4_aa950bb4",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 3.94
+        },
+        {
+          "name": "cubecl5_eee272ae818b2c1d",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 3.5
+        },
+        {
+          "name": "cubecl5_31f39503f5e36d91",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 3.09
+        },
+        {
+          "name": "cube_composition_kernel_ea_f32_el_f32_er_f32_e_f32_vo_4_023cff73",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.23
+        },
+        {
+          "name": "cubecl5_3e132d5d35e4be66",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.13
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 1.671630515120981e-07,
+      "fwd_max_rel_vs_fp64": 1.2390585757726005e-06,
+      "bwd_max_abs_vs_fp64": 1.5972661621121986e-07,
+      "mass_err": 1.6928254564785306e-07,
+      "min_prob": 3.2426155944370594e-12,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "log_softmax_col_1024x128_f32",
+      "op": "log_softmax",
+      "shape": [
+        1024,
+        128
+      ],
+      "dim": 0,
+      "dtype": "float32",
+      "kind": "normal",
+      "fwd_us": 14.16,
+      "fwd_bwd_us": 19.09,
+      "fwd_kernels": [
+        {
+          "name": "cubecl5_e88ed60dd18b6a53",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 6.69
+        },
+        {
+          "name": "cubecl5_c5ede589d18c0906",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 4.59
+        },
+        {
+          "name": "cubecl5_3e132d5d35e4be66",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.87
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "cubecl5_e88ed60dd18b6a53",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 4.73
+        },
+        {
+          "name": "cube_composition_kernel_ea_f32_el_f32_er_f32_e_f32_vo_4_cdac00aa",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 3.51
+        },
+        {
+          "name": "cubecl5_c5ede589d18c0906",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 3.41
+        },
+        {
+          "name": "cubecl5_e0645aa604a1b356",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 3.11
+        },
+        {
+          "name": "cube_composition_kernel_ea_f32_el_f32_er_f32_e_f32_vo_4_023cff73",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.23
+        },
+        {
+          "name": "cubecl5_3e132d5d35e4be66",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.09
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 2.013591640093182e-06,
+      "fwd_max_rel_vs_fp64": 9.430984030719847e-06,
+      "bwd_max_abs_vs_fp64": 3.570882917358631e-06,
+      "mass_err": null,
+      "min_prob": null,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "softmax_1024x4096_f64",
+      "op": "softmax",
+      "shape": [
+        1024,
+        4096
+      ],
+      "dim": -1,
+      "dtype": "float64",
+      "kind": "normal",
+      "fwd_us": 1489.82,
+      "fwd_bwd_us": 1689.28,
+      "fwd_kernels": [
+        {
+          "name": "cube_compose_held_kernel_acc_f64_n_2_0cc63537",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 1489.82
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "cube_compose_held_kernel_acc_f64_n_2_0cc63537",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 1455.66
+        },
+        {
+          "name": "cube_compose_held_kernel_acc_f64_n_2_0e8a4f95",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 233.62
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 3.3306690738754696e-16,
+      "fwd_max_rel_vs_fp64": 6.833529882494673e-16,
+      "bwd_max_abs_vs_fp64": 2.220446049250313e-16,
+      "mass_err": 6.661338147750939e-16,
+      "min_prob": 1.5388402168363716e-12,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "log_softmax_1024x4096_f64",
+      "op": "log_softmax",
+      "shape": [
+        1024,
+        4096
+      ],
+      "dim": -1,
+      "dtype": "float64",
+      "kind": "normal",
+      "fwd_us": 1101.73,
+      "fwd_bwd_us": 1481.78,
+      "fwd_kernels": [
+        {
+          "name": "cube_compose_held_kernel_acc_f64_n_2_1b9b4b72",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 1101.73
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "cube_compose_held_kernel_acc_f64_n_2_1b9b4b72",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 964.95
+        },
+        {
+          "name": "cube_compose_held_kernel_acc_f64_n_2_7dee1c7a",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 516.83
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 3.552713678800501e-15,
+      "fwd_max_rel_vs_fp64": 1.835778658768602e-15,
+      "bwd_max_abs_vs_fp64": 4.263256414560601e-14,
+      "mass_err": null,
+      "min_prob": null,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "softmax_wide_16x4096_f32",
+      "op": "softmax",
+      "shape": [
+        16,
+        4096
+      ],
+      "dim": -1,
+      "dtype": "float32",
+      "kind": "wide_f32",
+      "fwd_us": 5.31,
+      "fwd_bwd_us": 8.62,
+      "fwd_kernels": [
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_4_ad0717e6",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 5.31
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_4_ad0717e6",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 4.74
+        },
+        {
+          "name": "cube_compose_held_kernel_acc_f32_n_4_bef77557",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 3.89
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 9.079158319255654e-10,
+      "fwd_max_rel_vs_fp64": 2.3069648656103003e-07,
+      "bwd_max_abs_vs_fp64": 1.932312436794814e-09,
+      "mass_err": 9.318006455316663e-08,
+      "min_prob": 1.0042141597443877e-11,
+      "decimal_max_rel": 2.3069648654296014e-07,
+      "finite": true
+    },
+    {
+      "name": "softmax_wide_16x4096_f64",
+      "op": "softmax",
+      "shape": [
+        16,
+        4096
+      ],
+      "dim": -1,
+      "dtype": "float64",
+      "kind": "wide_f64",
+      "fwd_us": 150.3,
+      "fwd_bwd_us": 134.9,
+      "fwd_kernels": [
+        {
+          "name": "cube_compose_held_kernel_acc_f64_n_2_75894f17",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 150.3
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "cube_compose_held_kernel_acc_f64_n_2_75894f17",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 124.33
+        },
+        {
+          "name": "cube_compose_held_kernel_acc_f64_n_2_bf1386fb",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 10.57
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 5.204170427930421e-18,
+      "fwd_max_rel_vs_fp64": 4.433900085862516e-16,
+      "bwd_max_abs_vs_fp64": 1.3877787807814457e-17,
+      "mass_err": 2.220446049250313e-16,
+      "min_prob": 6.737887720456816e-33,
+      "decimal_max_rel": 3.843144562089615e-16,
+      "finite": true
+    }
+  ]
+}

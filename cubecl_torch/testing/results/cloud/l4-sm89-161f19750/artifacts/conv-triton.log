@@ -1,0 +1,13 @@
+<frozen importlib._bootstrap>:491: RuntimeWarning: The global interpreter lock (GIL) has been enabled to load module 'triton._C.libtriton', which has not declared that it can run safely without the GIL. To override this behavior and keep the GIL disabled (at your own risk), run with PYTHON_GIL=0 or -Xgil=0.
+W1231 17:34:51.999000 25131 torch/_inductor/utils.py:1806] [0/0] Not enough SMs to use max_autotune_gemm mode
+[NVIDIA L4 TRITON] sdxl_stem_c4_bf16        GPU: default=  90.7us | autotune= 108.9us [e2e: 199/199us]
+[NVIDIA L4 TRITON] sdxl_l0_res_bf16         GPU: default= 190.9us | autotune= 202.5us [e2e: 248/248us]
+[NVIDIA L4 TRITON] sdxl_l1_res_bf16         GPU: default= 182.2us | autotune= 164.2us [e2e: 239/230us]
+[NVIDIA L4 TRITON] sdxl_l2_res_bf16         GPU: default= 193.0us | autotune= 177.6us [e2e: 249/233us]
+[NVIDIA L4 TRITON] sdxl_down_s2_fp16        GPU: default= 115.5us | autotune= 104.2us [e2e: 151/147us]
+[NVIDIA L4 TRITON] sdxl_l1_tf32             GPU: default= 139.0us | autotune= 127.2us [e2e: 182/179us]
+[NVIDIA L4 TRITON] sdxl_l1_ieee             GPU: default= 202.7us | autotune= 197.7us [e2e: 264/257us]
+[NVIDIA L4 TRITON] sdxl_l0_dx_s1_bf16       GPU: default= 191.3us | autotune= 158.3us [e2e: 235/214us]
+[NVIDIA L4 TRITON] sdxl_l0_dw_s1_bf16       GPU: default= 225.3us | autotune= 217.4us [e2e: 290/283us]
+[NVIDIA L4 TRITON] sdxl_down_dx_s2_bf16     GPU: default= 113.9us | autotune= 111.3us [e2e: 149/151us]
+[NVIDIA L4 TRITON] sdxl_l0_nchw_bf16        GPU: default= 205.8us | autotune= 202.8us [e2e: 268/268us]

@@ -484,7 +484,7 @@ def _phase_pytest(
     env = os.environ.copy()
     # Pin single GPU for subprocess pytest so multi-GPU hosts test the exact requested GPU.
     env["CUDA_VISIBLE_DEVICES"] = str(cuda_index)
-    cmd = [cubecl_python, "-m", "pytest", "-q", "-n", workers, "--tb=short", *files]
+    cmd = [cubecl_python, "-m", "pytest", "-v", "-n", workers, "--tb=short", *files]
     if profile == "smoke":
         cmd.extend(["-k", "not slow and not graph_tree"])
     log_path = artifacts_dir / "pytest.log"

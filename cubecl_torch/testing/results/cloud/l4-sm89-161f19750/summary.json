@@ -1,0 +1,198 @@
+{
+  "overall_status": "pass",
+  "profile": "standard",
+  "effective_skip_ncu": true,
+  "clocks": {
+    "attempted": false,
+    "locked": false
+  },
+  "total_elapsed_s": 1676.24,
+  "provenance": {
+    "timestamp_utc": "2026-12-31T17:10:18.503494+00:00",
+    "hostname": "localhost",
+    "platform": "Linux-6.18.62-x86_64-with-glibc2.39",
+    "glibc": "glibc.2.39",
+    "python": "3.14.5 free-threading build (main, Jun  2 2026, 22:25:39) [Clang 22.1.3 ]",
+    "gil_enabled": false,
+    "triton_in_cubecl_venv": false,
+    "torch_version": "2.14.1+cu130",
+    "torch_cuda_version": "13.0",
+    "triton_env": {
+      "python": "/opt/venv-triton/bin/python",
+      "versions": "torch=2.14.1+cu130 triton=3.8.0"
+    },
+    "gpu": {
+      "requested_spec": "auto",
+      "cuda_index": 0,
+      "name": "NVIDIA L4",
+      "uuid": "GPU-e6e0b8c2-4c5f-ff5a-3282-47373bfe67ae",
+      "sm": "sm_89",
+      "major": 8,
+      "minor": 9,
+      "multi_processor_count": 58,
+      "total_memory_mib": 22563.1,
+      "warp_size": 32,
+      "shared_memory_per_block": 49152,
+      "shared_memory_per_block_optin": 101376
+    },
+    "nvidia_smi_before": [
+      {
+        "index": "0",
+        "name": "NVIDIA L4",
+        "uuid": "GPU-e6e0b8c2-4c5f-ff5a-3282-47373bfe67ae",
+        "driver_version": "580.196.07",
+        "clocks.sm": "210 MHz",
+        "clocks.max.sm": "2040 MHz",
+        "clocks.mem": "405 MHz",
+        "power.draw": "14.20 W",
+        "temperature.gpu": "61",
+        "memory.total": "23034 MiB"
+      }
+    ],
+    "source_state": {
+      "cubecl": {
+        "changes": "",
+        "tree": "892eb2af8c9b5eef3fe269c83b8728bb0c485468",
+        "upstream": "56c1012c571d1ffde8b9dbc95830aad55ef30b02"
+      },
+      "cubek": {
+        "changes": "",
+        "tree": "1a2c82dea630a34a1f574a89a847cc023ae6d638",
+        "upstream": "89e86be8f18d9db2a90cea2a36e1ac13fdb249e4"
+      }
+    },
+    "container_provenance": {
+      "repo_git_sha": "161f197503132138d490e1539684c10cb8544c53",
+      "repo_git_dirty": "0",
+      "built_at_utc": "2026-12-31T17:04:32.871151+00:00"
+    },
+    "compute_sanitizer": {
+      "path": "/usr/local/bin/compute-sanitizer",
+      "version": "Version 2026.4.0.0 (build 39431206) (public-release)"
+    },
+    "ncu": {
+      "available": true,
+      "usable": false,
+      "reason": "skipped_by_flag"
+    },
+    "nvidia_smi_after": [
+      {
+        "index": "0",
+        "name": "NVIDIA L4",
+        "uuid": "GPU-e6e0b8c2-4c5f-ff5a-3282-47373bfe67ae",
+        "driver_version": "580.196.07",
+        "clocks.sm": "660 MHz",
+        "clocks.max.sm": "2040 MHz",
+        "clocks.mem": "6251 MHz",
+        "power.draw": "25.15 W",
+        "temperature.gpu": "73",
+        "memory.total": "23034 MiB"
+      }
+    ]
+  },
+  "phases": {
+    "pytest": {
+      "status": "pass",
+      "returncode": 0,
+      "elapsed_s": 346.58,
+      "files": 14,
+      "summary_tail": [
+        "........................................................................ [ 87%]",
+        "..........sss.s..s...                                                    [100%]",
+        "158 passed, 7 skipped in 345.33s (0:05:45)"
+      ],
+      "log": "artifacts/pytest.log"
+    },
+    "sanitizer": {
+      "status": "pass",
+      "returncode": 0,
+      "elapsed_s": 34.91,
+      "error_summary": "========= ERROR SUMMARY: 0 errors",
+      "checks": {
+        "pointwise_fused_bf16": {
+          "ok": true,
+          "max_abs_err": 0.0625
+        },
+        "composed_rmsnorm_bf16": {
+          "ok": true,
+          "max_abs_err": 0.0
+        },
+        "composed_layernorm_welford_bf16": {
+          "ok": true,
+          "max_abs_err": 0.007812
+        },
+        "online_softmax_bf16": {
+          "ok": true,
+          "max_abs_err": 0.0
+        },
+        "cumsum_f32": {
+          "ok": true,
+          "max_abs_err": 1.5e-05
+        },
+        "sort_f32": {
+          "ok": true,
+          "max_abs_err": 0.0
+        },
+        "matmul_fused_epilogue_bf16": {
+          "ok": true,
+          "max_abs_err": 0.003906
+        },
+        "conv2d_nhwc_fused_bf16": {
+          "ok": true,
+          "max_abs_err": 0.003906
+        },
+        "sm90_bf16_atomic_add": {
+          "ok": true,
+          "skipped": "sm_89 < sm_90"
+        }
+      },
+      "log": "artifacts/sanitizer.log"
+    },
+    "composed": {
+      "status": "pass",
+      "band_rc": 0,
+      "timing_rc": 0,
+      "elapsed_s": 534.89,
+      "cases_timed": 26,
+      "median_ratio_vs_triton": 0.957,
+      "max_ratio_vs_triton": 4.742,
+      "band_json": "artifacts/composed-band.json",
+      "timing_json": "artifacts/composed-timing.json"
+    },
+    "stage3": {
+      "status": "pass",
+      "band_plain_rc": 0,
+      "varied_fused_rc": 0,
+      "timing_plain_rc": 0,
+      "elapsed_s": 45.25,
+      "varied_fused_median_ratio": 0.842
+    },
+    "matmul": {
+      "status": "pass",
+      "cubecl_rc": 0,
+      "triton_rc": 0,
+      "elapsed_s": 265.56,
+      "cases_compared": 11,
+      "median_ratio_vs_triton": 0.893,
+      "default_median_ratio_vs_triton": 2.253,
+      "summary_md": "artifacts/matmul-summary.md"
+    },
+    "conv": {
+      "status": "pass",
+      "cubecl_rc": 0,
+      "triton_rc": 0,
+      "elapsed_s": 277.62,
+      "cases_compared": 11,
+      "median_ratio_vs_triton": 1.117,
+      "default_median_ratio_vs_triton": 0.986,
+      "summary_md": "artifacts/conv-summary.md"
+    },
+    "softmax": {
+      "status": "pass",
+      "cubecl_rc": 0,
+      "triton_rc": 0,
+      "merge_rc": 0,
+      "elapsed_s": 147.25
+    }
+  }
+}

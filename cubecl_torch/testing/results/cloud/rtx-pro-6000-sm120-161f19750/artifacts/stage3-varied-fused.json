@@ -1,0 +1,69 @@
+{
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "device": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "cases": {
+    "affine_3in_row_f32": {
+      "triton_us": 3.356,
+      "cubecl_us": 3.457,
+      "speed_ratio": 1.03,
+      "bridge_launches_per_call": 1.0,
+      "triton_mean_abs_err": 4.8815815006913316e-06,
+      "cubecl_mean_abs_err": 4.8484457704067035e-06,
+      "err_ratio": 0.9932
+    },
+    "mse_col_split_f32": {
+      "triton_us": 8.054,
+      "cubecl_us": 8.494,
+      "speed_ratio": 1.055,
+      "bridge_launches_per_call": 2.0,
+      "triton_mean_abs_err": 0.0002739400851892171,
+      "cubecl_mean_abs_err": 0.0002677976592879716,
+      "err_ratio": 0.9776
+    },
+    "silu_mul_row_f32": {
+      "triton_us": 2.246,
+      "cubecl_us": 2.115,
+      "speed_ratio": 0.942,
+      "bridge_launches_per_call": 1.0,
+      "triton_mean_abs_err": 2.0726989540722357e-06,
+      "cubecl_mean_abs_err": 2.1596192111197204e-06,
+      "err_ratio": 1.0419
+    },
+    "bcast_pro_epi_cast_bf16": {
+      "triton_us": 2.155,
+      "cubecl_us": 2.835,
+      "speed_ratio": 1.316,
+      "bridge_launches_per_call": 1.0,
+      "triton_mean_abs_err": 0.06473063078429267,
+      "cubecl_mean_abs_err": 0.06473063078429267,
+      "err_ratio": 1.0
+    },
+    "rsqrt_epilogue_f32": {
+      "triton_us": 1.54,
+      "cubecl_us": 1.805,
+      "speed_ratio": 1.172,
+      "bridge_launches_per_call": 1.0,
+      "triton_mean_abs_err": 3.478654660377459e-08,
+      "cubecl_mean_abs_err": 3.666277247982644e-08,
+      "err_ratio": 1.0539
+    },
+    "3d_mid_axis_f32": {
+      "triton_us": 5.246,
+      "cubecl_us": 5.66,
+      "speed_ratio": 1.079,
+      "bridge_launches_per_call": 2.0,
+      "triton_mean_abs_err": 9.882034997791054e-07,
+      "cubecl_mean_abs_err": 9.673046490842318e-07,
+      "err_ratio": 0.9789
+    },
+    "3d_multi_axis_f32": {
+      "triton_us": 5.724,
+      "cubecl_us": 5.693,
+      "speed_ratio": 0.995,
+      "bridge_launches_per_call": 2.0,
+      "triton_mean_abs_err": 4.572094330867332e-06,
+      "cubecl_mean_abs_err": 4.737189577174589e-06,
+      "err_ratio": 1.0361
+    }
+  }
+}

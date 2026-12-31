@@ -1,0 +1,1183 @@
+{
+  "backend": "triton",
+  "device": "NVIDIA L4",
+  "torch_version": "2.14.1+cu130",
+  "workloads": [
+    {
+      "name": "softmax_64x128_f32",
+      "op": "softmax",
+      "shape": [
+        64,
+        128
+      ],
+      "dim": -1,
+      "dtype": "float32",
+      "kind": "normal",
+      "fwd_us": 2.13,
+      "fwd_bwd_us": 5.01,
+      "fwd_kernels": [
+        {
+          "name": "triton_per_fused__softmax_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.13
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "triton_per_fused__softmax_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.65
+        },
+        {
+          "name": "triton_per_fused__softmax_backward_data_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.36
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 9.931512656713437e-08,
+      "fwd_max_rel_vs_fp64": 1.1389202479178268e-06,
+      "bwd_max_abs_vs_fp64": 7.736641285949197e-08,
+      "mass_err": 1.227397916636619e-07,
+      "min_prob": 1.8635077925210908e-09,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "softmax_64x128_bf16",
+      "op": "softmax",
+      "shape": [
+        64,
+        128
+      ],
+      "dim": -1,
+      "dtype": "bfloat16",
+      "kind": "normal",
+      "fwd_us": 2.97,
+      "fwd_bwd_us": 5.3,
+      "fwd_kernels": [
+        {
+          "name": "triton_per_fused__softmax_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.97
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "triton_per_fused__softmax_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.79
+        },
+        {
+          "name": "triton_per_fused__softmax_backward_data_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.51
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 0.0019239288841113034,
+      "fwd_max_rel_vs_fp64": 0.0038713026349538886,
+      "bwd_max_abs_vs_fp64": 0.0017850989780857363,
+      "mass_err": 0.002046616980805993,
+      "min_prob": 1.82626536116004e-09,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "log_softmax_64x128_f32",
+      "op": "log_softmax",
+      "shape": [
+        64,
+        128
+      ],
+      "dim": -1,
+      "dtype": "float32",
+      "kind": "normal",
+      "fwd_us": 3.12,
+      "fwd_bwd_us": 5.07,
+      "fwd_kernels": [
+        {
+          "name": "triton_per_fused__log_softmax_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 3.12
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "triton_per_fused__log_softmax_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.77
+        },
+        {
+          "name": "triton_per_fused__log_softmax_backward_data_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.3
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 1.8918343087648282e-06,
+      "fwd_max_rel_vs_fp64": 8.309339565572076e-07,
+      "bwd_max_abs_vs_fp64": 2.992984635241669e-06,
+      "mass_err": null,
+      "min_prob": null,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "softmax_64x512_f32",
+      "op": "softmax",
+      "shape": [
+        64,
+        512
+      ],
+      "dim": -1,
+      "dtype": "float32",
+      "kind": "normal",
+      "fwd_us": 3.34,
+      "fwd_bwd_us": 5.5,
+      "fwd_kernels": [
+        {
+          "name": "triton_per_fused__softmax_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 3.34
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "triton_per_fused__softmax_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.88
+        },
+        {
+          "name": "triton_per_fused__softmax_backward_data_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.62
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 1.08341587035099e-07,
+      "fwd_max_rel_vs_fp64": 1.1455960125557083e-06,
+      "bwd_max_abs_vs_fp64": 1.4584100366255015e-07,
+      "mass_err": 1.7702935561914046e-07,
+      "min_prob": 4.943160464287999e-11,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "softmax_64x512_bf16",
+      "op": "softmax",
+      "shape": [
+        64,
+        512
+      ],
+      "dim": -1,
+      "dtype": "bfloat16",
+      "kind": "normal",
+      "fwd_us": 3.28,
+      "fwd_bwd_us": 5.29,
+      "fwd_kernels": [
+        {
+          "name": "triton_per_fused__softmax_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 3.28
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "triton_per_fused__softmax_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.83
+        },
+        {
+          "name": "triton_per_fused__softmax_backward_data_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.46
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 0.0016685141694792183,
+      "fwd_max_rel_vs_fp64": 0.0038643579971346887,
+      "bwd_max_abs_vs_fp64": 0.0024237343771308373,
+      "mass_err": 0.0016851167856657412,
+      "min_prob": 4.865796654485166e-11,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "log_softmax_64x512_f32",
+      "op": "log_softmax",
+      "shape": [
+        64,
+        512
+      ],
+      "dim": -1,
+      "dtype": "float32",
+      "kind": "normal",
+      "fwd_us": 3.42,
+      "fwd_bwd_us": 5.38,
+      "fwd_kernels": [
+        {
+          "name": "triton_per_fused__log_softmax_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 3.42
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "triton_per_fused__log_softmax_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.86
+        },
+        {
+          "name": "triton_per_fused__log_softmax_backward_data_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.51
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 1.90997446125607e-06,
+      "fwd_max_rel_vs_fp64": 9.905511214460358e-07,
+      "bwd_max_abs_vs_fp64": 4.249566057268339e-06,
+      "mass_err": null,
+      "min_prob": null,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "softmax_300x4096_f32",
+      "op": "softmax",
+      "shape": [
+        300,
+        4096
+      ],
+      "dim": -1,
+      "dtype": "float32",
+      "kind": "normal",
+      "fwd_us": 21.81,
+      "fwd_bwd_us": 34.07,
+      "fwd_kernels": [
+        {
+          "name": "triton_red_fused__softmax_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 21.81
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "triton_red_fused__softmax_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 19.0
+        },
+        {
+          "name": "triton_red_fused__softmax_backward_data_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 15.07
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 1.8789866440549474e-07,
+      "fwd_max_rel_vs_fp64": 1.29645241542615e-06,
+      "bwd_max_abs_vs_fp64": 9.531304828724885e-08,
+      "mass_err": 2.1020581431052676e-07,
+      "min_prob": 1.4128904209792514e-12,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "softmax_300x4096_bf16",
+      "op": "softmax",
+      "shape": [
+        300,
+        4096
+      ],
+      "dim": -1,
+      "dtype": "bfloat16",
+      "kind": "normal",
+      "fwd_us": 20.67,
+      "fwd_bwd_us": 26.29,
+      "fwd_kernels": [
+        {
+          "name": "triton_red_fused__softmax_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 20.67
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "triton_red_fused__softmax_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 17.07
+        },
+        {
+          "name": "triton_red_fused__softmax_backward_data_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 9.22
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 0.001932720553835976,
+      "fwd_max_rel_vs_fp64": 0.003890764884981463,
+      "bwd_max_abs_vs_fp64": 0.0012370236152863534,
+      "mass_err": 0.002010090089399341,
+      "min_prob": 1.4352963262354024e-12,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "log_softmax_300x4096_f32",
+      "op": "log_softmax",
+      "shape": [
+        300,
+        4096
+      ],
+      "dim": -1,
+      "dtype": "float32",
+      "kind": "normal",
+      "fwd_us": 19.11,
+      "fwd_bwd_us": 34.81,
+      "fwd_kernels": [
+        {
+          "name": "triton_red_fused__log_softmax_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 19.11
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "triton_red_fused__log_softmax_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 19.24
+        },
+        {
+          "name": "triton_red_fused__log_softmax_backward_data_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 15.57
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 2.0390757597965603e-06,
+      "fwd_max_rel_vs_fp64": 7.640329768050997e-07,
+      "bwd_max_abs_vs_fp64": 1.3662340293763009e-05,
+      "mass_err": null,
+      "min_prob": null,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "softmax_2048x8192_f32",
+      "op": "softmax",
+      "shape": [
+        2048,
+        8192
+      ],
+      "dim": -1,
+      "dtype": "float32",
+      "kind": "normal",
+      "fwd_us": 567.04,
+      "fwd_bwd_us": 1393.45,
+      "fwd_kernels": [
+        {
+          "name": "triton_red_fused__softmax_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 567.04
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "triton_red_fused__softmax_backward_data_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 849.17
+        },
+        {
+          "name": "triton_red_fused__softmax_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 544.28
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 1.2155530015878213e-07,
+      "fwd_max_rel_vs_fp64": 1.277976276203522e-06,
+      "bwd_max_abs_vs_fp64": 1.7280430253396872e-07,
+      "mass_err": 1.9632526404578243e-07,
+      "min_prob": 8.122202996979633e-14,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "softmax_2048x8192_bf16",
+      "op": "softmax",
+      "shape": [
+        2048,
+        8192
+      ],
+      "dim": -1,
+      "dtype": "bfloat16",
+      "kind": "normal",
+      "fwd_us": 264.28,
+      "fwd_bwd_us": 665.0,
+      "fwd_kernels": [
+        {
+          "name": "triton_red_fused__softmax_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 264.28
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "triton_red_fused__softmax_backward_data_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 396.88
+        },
+        {
+          "name": "triton_red_fused__softmax_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 268.13
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 0.0018934285791930572,
+      "fwd_max_rel_vs_fp64": 0.0038909132025258383,
+      "bwd_max_abs_vs_fp64": 0.0023703583249031768,
+      "mass_err": 0.0019311359087907931,
+      "min_prob": 8.748557434046234e-14,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "log_softmax_2048x8192_f32",
+      "op": "log_softmax",
+      "shape": [
+        2048,
+        8192
+      ],
+      "dim": -1,
+      "dtype": "float32",
+      "kind": "normal",
+      "fwd_us": 566.53,
+      "fwd_bwd_us": 1403.23,
+      "fwd_kernels": [
+        {
+          "name": "triton_red_fused__log_softmax_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 566.53
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "triton_red_fused__log_softmax_backward_data_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 851.3
+        },
+        {
+          "name": "triton_red_fused__log_softmax_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 551.93
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 2.1165494565877907e-06,
+      "fwd_max_rel_vs_fp64": 6.327146582095178e-07,
+      "bwd_max_abs_vs_fp64": 2.0708993304197065e-05,
+      "mass_err": null,
+      "min_prob": null,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "softmax_8x131072_f32",
+      "op": "softmax",
+      "shape": [
+        8,
+        131072
+      ],
+      "dim": -1,
+      "dtype": "float32",
+      "kind": "normal",
+      "fwd_us": 24.73,
+      "fwd_bwd_us": 43.78,
+      "fwd_kernels": [
+        {
+          "name": "triton_red_fused_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 12.53
+        },
+        {
+          "name": "triton_poi_fused__softmax_2",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 9.76
+        },
+        {
+          "name": "triton_per_fused_prepare_softmax_online_1",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.44
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "triton_poi_fused__softmax_backward_data_2",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 11.3
+        },
+        {
+          "name": "triton_red_fused_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 10.52
+        },
+        {
+          "name": "triton_red_fused__softmax_backward_data_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 9.67
+        },
+        {
+          "name": "triton_poi_fused__softmax_2",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 8.3
+        },
+        {
+          "name": "triton_per_fused_prepare_softmax_online_1",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.04
+        },
+        {
+          "name": "triton_per_fused__softmax_backward_data_1",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 1.96
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 8.778916621432487e-09,
+      "fwd_max_rel_vs_fp64": 1.2195331328299193e-06,
+      "bwd_max_abs_vs_fp64": 9.418327284738126e-09,
+      "mass_err": 1.1347190076449465e-07,
+      "min_prob": 4.7416484258953895e-14,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "softmax_8x131072_bf16",
+      "op": "softmax",
+      "shape": [
+        8,
+        131072
+      ],
+      "dim": -1,
+      "dtype": "bfloat16",
+      "kind": "normal",
+      "fwd_us": 23.18,
+      "fwd_bwd_us": 35.47,
+      "fwd_kernels": [
+        {
+          "name": "triton_red_fused__softmax_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 13.68
+        },
+        {
+          "name": "triton_poi_fused__softmax_2",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 6.84
+        },
+        {
+          "name": "triton_per_fused__softmax_prepare_softmax_online_1",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.65
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "triton_red_fused__softmax_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 10.76
+        },
+        {
+          "name": "triton_poi_fused__softmax_2",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 8.04
+        },
+        {
+          "name": "triton_red_fused__softmax_backward_data_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 6.39
+        },
+        {
+          "name": "triton_poi_fused__softmax_backward_data_2",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 6.13
+        },
+        {
+          "name": "triton_per_fused__softmax_prepare_softmax_online_1",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.15
+        },
+        {
+          "name": "triton_per_fused__softmax_backward_data_1",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.0
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 0.00010561898645940204,
+      "fwd_max_rel_vs_fp64": 0.0038888327722994046,
+      "bwd_max_abs_vs_fp64": 0.0004443358713871193,
+      "mass_err": 0.00034858921755831496,
+      "min_prob": 4.773959005888173e-14,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "log_softmax_8x131072_f32",
+      "op": "log_softmax",
+      "shape": [
+        8,
+        131072
+      ],
+      "dim": -1,
+      "dtype": "float32",
+      "kind": "normal",
+      "fwd_us": 26.48,
+      "fwd_bwd_us": 42.78,
+      "fwd_kernels": [
+        {
+          "name": "triton_red_fused_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 13.45
+        },
+        {
+          "name": "triton_poi_fused__log_softmax_2",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 10.46
+        },
+        {
+          "name": "triton_per_fused_prepare_softmax_online_1",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.58
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "triton_poi_fused__log_softmax_backward_data_2",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 12.12
+        },
+        {
+          "name": "triton_red_fused_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 11.34
+        },
+        {
+          "name": "triton_poi_fused__log_softmax_2",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 8.66
+        },
+        {
+          "name": "triton_red_fused__log_softmax_backward_data_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 6.43
+        },
+        {
+          "name": "triton_per_fused_prepare_softmax_online_1",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.18
+        },
+        {
+          "name": "triton_per_fused__log_softmax_backward_data_1",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.06
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 1.6745036539589364e-06,
+      "fwd_max_rel_vs_fp64": 9.299648029331102e-08,
+      "bwd_max_abs_vs_fp64": 7.874104419158812e-06,
+      "mass_err": null,
+      "min_prob": null,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "softmax_8x65539_f32",
+      "op": "softmax",
+      "shape": [
+        8,
+        65539
+      ],
+      "dim": -1,
+      "dtype": "float32",
+      "kind": "normal",
+      "fwd_us": 23.08,
+      "fwd_bwd_us": 35.53,
+      "fwd_kernels": [
+        {
+          "name": "triton_red_fused_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 12.82
+        },
+        {
+          "name": "triton_poi_fused__softmax_2",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 7.69
+        },
+        {
+          "name": "triton_per_fused_prepare_softmax_online_1",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.57
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "triton_red_fused_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 10.54
+        },
+        {
+          "name": "triton_red_fused__softmax_backward_data_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 7.4
+        },
+        {
+          "name": "triton_poi_fused__softmax_backward_data_2",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 6.86
+        },
+        {
+          "name": "triton_poi_fused__softmax_2",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 6.43
+        },
+        {
+          "name": "triton_per_fused_prepare_softmax_online_1",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.27
+        },
+        {
+          "name": "triton_per_fused__softmax_backward_data_1",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.03
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 3.0949504903343694e-09,
+      "fwd_max_rel_vs_fp64": 1.1537676159198128e-06,
+      "bwd_max_abs_vs_fp64": 9.478379719984886e-09,
+      "mass_err": 5.6192529296339444e-08,
+      "min_prob": 1.008569042084545e-13,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "softmax_8x65539_bf16",
+      "op": "softmax",
+      "shape": [
+        8,
+        65539
+      ],
+      "dim": -1,
+      "dtype": "bfloat16",
+      "kind": "normal",
+      "fwd_us": 23.5,
+      "fwd_bwd_us": 33.22,
+      "fwd_kernels": [
+        {
+          "name": "triton_red_fused__softmax_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 13.19
+        },
+        {
+          "name": "triton_poi_fused__softmax_2",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 7.74
+        },
+        {
+          "name": "triton_per_fused__softmax_prepare_softmax_online_1",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.57
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "triton_red_fused__softmax_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 10.7
+        },
+        {
+          "name": "triton_red_fused__softmax_backward_data_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 7.05
+        },
+        {
+          "name": "triton_poi_fused__softmax_2",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 6.33
+        },
+        {
+          "name": "triton_poi_fused__softmax_backward_data_2",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 5.01
+        },
+        {
+          "name": "triton_per_fused__softmax_prepare_softmax_online_1",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.14
+        },
+        {
+          "name": "triton_per_fused__softmax_backward_data_1",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.01
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 0.000813403606466645,
+      "fwd_max_rel_vs_fp64": 0.0038761073148668845,
+      "bwd_max_abs_vs_fp64": 0.00036398252066079106,
+      "mass_err": 0.0008131692524777634,
+      "min_prob": 1.0169642905566434e-13,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "log_softmax_8x65539_f32",
+      "op": "log_softmax",
+      "shape": [
+        8,
+        65539
+      ],
+      "dim": -1,
+      "dtype": "float32",
+      "kind": "normal",
+      "fwd_us": 22.8,
+      "fwd_bwd_us": 32.99,
+      "fwd_kernels": [
+        {
+          "name": "triton_red_fused_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 12.82
+        },
+        {
+          "name": "triton_poi_fused__log_softmax_2",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 7.4
+        },
+        {
+          "name": "triton_per_fused_prepare_softmax_online_1",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.57
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "triton_red_fused_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 10.15
+        },
+        {
+          "name": "triton_poi_fused__log_softmax_backward_data_2",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 7.14
+        },
+        {
+          "name": "triton_poi_fused__log_softmax_2",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 6.8
+        },
+        {
+          "name": "triton_red_fused__log_softmax_backward_data_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 4.69
+        },
+        {
+          "name": "triton_per_fused_prepare_softmax_online_1",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.22
+        },
+        {
+          "name": "triton_per_fused__log_softmax_backward_data_1",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.0
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 1.7073321210148151e-06,
+      "fwd_max_rel_vs_fp64": 9.971338045948555e-08,
+      "bwd_max_abs_vs_fp64": 2.3337529668765455e-06,
+      "mass_err": null,
+      "min_prob": null,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "softmax_col_1024x128_f32",
+      "op": "softmax",
+      "shape": [
+        1024,
+        128
+      ],
+      "dim": 0,
+      "dtype": "float32",
+      "kind": "normal",
+      "fwd_us": 12.45,
+      "fwd_bwd_us": 19.85,
+      "fwd_kernels": [
+        {
+          "name": "triton_red_fused_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 5.42
+        },
+        {
+          "name": "triton_poi_fused__softmax_2",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 3.73
+        },
+        {
+          "name": "triton_per_fused_prepare_softmax_online_1",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 3.3
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "triton_red_fused_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 4.54
+        },
+        {
+          "name": "triton_red_fused__softmax_backward_data_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 3.96
+        },
+        {
+          "name": "triton_poi_fused__softmax_2",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 3.16
+        },
+        {
+          "name": "triton_poi_fused__softmax_backward_data_2",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 3.14
+        },
+        {
+          "name": "triton_per_fused_prepare_softmax_online_1",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.74
+        },
+        {
+          "name": "triton_per_fused__softmax_backward_data_1",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.32
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 1.671630515120981e-07,
+      "fwd_max_rel_vs_fp64": 1.2238687109983506e-06,
+      "bwd_max_abs_vs_fp64": 1.0849428527803795e-07,
+      "mass_err": 1.6928254564785306e-07,
+      "min_prob": 3.2426155944370594e-12,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "log_softmax_col_1024x128_f32",
+      "op": "log_softmax",
+      "shape": [
+        1024,
+        128
+      ],
+      "dim": 0,
+      "dtype": "float32",
+      "kind": "normal",
+      "fwd_us": 11.28,
+      "fwd_bwd_us": 18.63,
+      "fwd_kernels": [
+        {
+          "name": "triton_red_fused_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 4.98
+        },
+        {
+          "name": "triton_poi_fused__log_softmax_2",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 3.23
+        },
+        {
+          "name": "triton_per_fused_prepare_softmax_online_1",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 3.07
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "triton_red_fused_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 4.39
+        },
+        {
+          "name": "triton_red_fused__log_softmax_backward_data_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 3.26
+        },
+        {
+          "name": "triton_poi_fused__log_softmax_backward_data_2",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 3.19
+        },
+        {
+          "name": "triton_poi_fused__log_softmax_2",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.85
+        },
+        {
+          "name": "triton_per_fused_prepare_softmax_online_1",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.68
+        },
+        {
+          "name": "triton_per_fused__log_softmax_backward_data_1",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 2.25
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 2.013591640093182e-06,
+      "fwd_max_rel_vs_fp64": 9.430984030719847e-06,
+      "bwd_max_abs_vs_fp64": 3.570882917358631e-06,
+      "mass_err": null,
+      "min_prob": null,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "softmax_1024x4096_f64",
+      "op": "softmax",
+      "shape": [
+        1024,
+        4096
+      ],
+      "dim": -1,
+      "dtype": "float64",
+      "kind": "normal",
+      "fwd_us": 1800.69,
+      "fwd_bwd_us": 2155.2,
+      "fwd_kernels": [
+        {
+          "name": "triton_red_fused__softmax_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 1800.69
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "triton_red_fused__softmax_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 1753.75
+        },
+        {
+          "name": "triton_red_fused__softmax_backward_data_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 401.45
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 4.440892098500626e-16,
+      "fwd_max_rel_vs_fp64": 7.281640052445992e-16,
+      "bwd_max_abs_vs_fp64": 3.885780586188048e-16,
+      "mass_err": 6.661338147750939e-16,
+      "min_prob": 1.5388402168363716e-12,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "log_softmax_1024x4096_f64",
+      "op": "log_softmax",
+      "shape": [
+        1024,
+        4096
+      ],
+      "dim": -1,
+      "dtype": "float64",
+      "kind": "normal",
+      "fwd_us": 1442.83,
+      "fwd_bwd_us": 1856.9,
+      "fwd_kernels": [
+        {
+          "name": "triton_red_fused__log_softmax_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 1442.83
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "triton_red_fused__log_softmax_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 1347.7
+        },
+        {
+          "name": "triton_red_fused__log_softmax_backward_data_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 509.19
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 3.552713678800501e-15,
+      "fwd_max_rel_vs_fp64": 3.2060999904390143e-15,
+      "bwd_max_abs_vs_fp64": 5.684341886080802e-14,
+      "mass_err": null,
+      "min_prob": null,
+      "decimal_max_rel": null,
+      "finite": true
+    },
+    {
+      "name": "softmax_wide_16x4096_f32",
+      "op": "softmax",
+      "shape": [
+        16,
+        4096
+      ],
+      "dim": -1,
+      "dtype": "float32",
+      "kind": "wide_f32",
+      "fwd_us": 6.25,
+      "fwd_bwd_us": 9.64,
+      "fwd_kernels": [
+        {
+          "name": "triton_red_fused__softmax_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 6.25
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "triton_red_fused__softmax_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 5.56
+        },
+        {
+          "name": "triton_red_fused__softmax_backward_data_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 4.08
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 4.422545446178261e-10,
+      "fwd_max_rel_vs_fp64": 1.490161308730218e-07,
+      "bwd_max_abs_vs_fp64": 1.1653050364934803e-09,
+      "mass_err": 8.923406458194449e-10,
+      "min_prob": 1.0042140730082139e-11,
+      "decimal_max_rel": 1.4901613095270072e-07,
+      "finite": true
+    },
+    {
+      "name": "softmax_wide_16x4096_f64",
+      "op": "softmax",
+      "shape": [
+        16,
+        4096
+      ],
+      "dim": -1,
+      "dtype": "float64",
+      "kind": "wide_f64",
+      "fwd_us": 205.0,
+      "fwd_bwd_us": 215.47,
+      "fwd_kernels": [
+        {
+          "name": "triton_red_fused__softmax_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 205.0
+        }
+      ],
+      "fwd_bwd_kernels": [
+        {
+          "name": "triton_red_fused__softmax_prepare_softmax_online_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 201.13
+        },
+        {
+          "name": "triton_red_fused__softmax_backward_data_0",
+          "calls_per_iter": 1.0,
+          "us_per_iter": 14.34
+        }
+      ],
+      "fwd_max_abs_vs_fp64": 3.469446951953614e-18,
+      "fwd_max_rel_vs_fp64": 2.3962259095245815e-16,
+      "bwd_max_abs_vs_fp64": 1.3877787807814457e-17,
+      "mass_err": 1.1102230246251565e-16,
+      "min_prob": 6.737887720456818e-33,
+      "decimal_max_rel": 2.5279176815827473e-16,
+      "finite": true
+    }
+  ]
+}

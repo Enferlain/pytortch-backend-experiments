@@ -1,0 +1,5 @@
+========= COMPUTE-SANITIZER
+W1231 17:16:25.461000 15031 /opt/venv-triton/lib/python3.14t/site-packages/torch/utils/flop_counter.py:113] triton not found; flop counting will not work for triton kernels
+W1231 17:16:37.593000 15031 cubecl_cache/inductor-overlay/5c4886908584029761b579af026dcfb627c84070/precision-4ce8787947bcc55e/torch/_inductor/utils.py:1806] [0/0] Not enough SMs to use max_autotune_gemm mode
+SANITIZER_PROBE_JSON:{"device": "NVIDIA L4", "sm": 89, "checks": {"pointwise_fused_bf16": {"ok": true, "max_abs_err": 0.0625}, "composed_rmsnorm_bf16": {"ok": true, "max_abs_err": 0.0}, "composed_layernorm_welford_bf16": {"ok": true, "max_abs_err": 0.007812}, "online_softmax_bf16": {"ok": true, "max_abs_err": 0.0}, "cumsum_f32": {"ok": true, "max_abs_err": 1.5e-05}, "sort_f32": {"ok": true, "max_abs_err": 0.0}, "matmul_fused_epilogue_bf16": {"ok": true, "max_abs_err": 0.003906}, "conv2d_nhwc_fused_bf16": {"ok": true, "max_abs_err": 0.003906}, "sm90_bf16_atomic_add": {"ok": true, "skipped": "sm_89 < sm_90"}}}
+========= ERROR SUMMARY: 0 errors

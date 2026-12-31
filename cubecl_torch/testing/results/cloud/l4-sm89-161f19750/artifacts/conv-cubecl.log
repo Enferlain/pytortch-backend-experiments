@@ -1,0 +1,86 @@
+[NVIDIA L4 BIAS CHECK] sdxl_l0_res: no_bias=297.8us (w=8) | with_bias=409.2us (w=8) ratio=1.37x
+W1231 17:30:58.084000 24348 /opt/venv-triton/lib/python3.14t/site-packages/torch/utils/flop_counter.py:113] triton not found; flop counting will not work for triton kernels
+W1231 17:30:59.542000 24348 /tmp/cubecl_torch_cache/inductor-overlay/5c4886908584029761b579af026dcfb627c84070/precision-4ce8787947bcc55e/torch/_inductor/utils.py:1806] [0/0] Not enough SMs to use max_autotune_gemm mode
+[NVIDIA L4] sdxl_stem_c4_bf16        GPU: cuDNN+epi= 119.9us | def=  55.9us (2.14x, tpl=True) | AT=  44.7us (2.68x, tpl=True) [e2e: 274/239/241us]
+[NVIDIA L4] sdxl_l0_res_bf16         GPU: cuDNN+epi= 204.3us | def= 192.3us (1.06x, tpl=False) | AT= 206.5us (0.99x, tpl=False) [e2e: 257/257/263us]
+[NVIDIA L4] sdxl_l1_res_bf16         GPU: cuDNN+epi= 183.3us | def= 162.4us (1.13x, tpl=False) | AT= 202.3us (0.91x, tpl=False) [e2e: 252/258/265us]
+[NVIDIA L4] sdxl_l2_res_bf16         GPU: cuDNN+epi= 192.8us | def= 205.0us (0.94x, tpl=False) | AT= 178.3us (1.08x, tpl=False) [e2e: 254/265/259us]
+[NVIDIA L4] sdxl_down_s2_fp16        GPU: cuDNN+epi= 115.7us | def= 113.9us (1.02x, tpl=False) | AT=  99.3us (1.16x, tpl=False) [e2e: 228/232/230us]
+[NVIDIA L4] sdxl_l1_tf32             GPU: cuDNN+epi= 135.0us | def= 121.2us (1.11x, tpl=False) | AT= 145.8us (0.93x, tpl=False) [e2e: 254/253/262us]
+[NVIDIA L4] sdxl_l1_ieee             GPU: cuDNN+epi= 194.3us | def= 225.3us (0.86x, tpl=False) | AT= 220.8us (0.88x, tpl=False) [e2e: 281/281/284us]
+[NVIDIA L4] sdxl_l0_dx_s1_bf16       GPU: cuDNN+epi= 191.4us | def= 186.9us (1.02x, tpl=False) | AT= 188.0us (1.02x, tpl=False) [e2e: 236/235/249us]
+[NVIDIA L4] sdxl_l0_dw_s1_bf16       GPU: cuDNN+epi= 241.9us | def= 244.1us (0.99x, tpl=False) | AT= 249.2us (0.97x, tpl=False) [e2e: 303/315/328us]
+[NVIDIA L4] sdxl_down_dx_s2_bf16     GPU: cuDNN+epi=  99.1us | def= 100.4us (0.99x, tpl=False) | AT= 119.1us (0.83x, tpl=False) [e2e: 152/153/213us]
+USDT:2026-12-31 17:34:38 24348:24348 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-31 17:34:38 24348:24348 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-31 17:34:38 24348:24348 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-31 17:34:38 24348:24348 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-31 17:34:38 24348:24348 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-31 17:34:38 24348:24348 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-31 17:34:38 24348:24348 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-31 17:34:38 24348:24348 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-31 17:34:38 24348:24348 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-31 17:34:38 24348:24348 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-31 17:34:38 24348:24348 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-31 17:34:38 24348:24348 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-31 17:34:39 24348:24348 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-31 17:34:39 24348:24348 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-31 17:34:39 24348:24348 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-31 17:34:39 24348:24348 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-31 17:34:39 24348:24348 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-31 17:34:39 24348:24348 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-31 17:34:39 24348:24348 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-31 17:34:39 24348:24348 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-31 17:34:39 24348:24348 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-31 17:34:39 24348:24348 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-31 17:34:39 24348:24348 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-31 17:34:39 24348:24348 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-31 17:34:39 24348:24348 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-31 17:34:39 24348:24348 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-31 17:34:39 24348:24348 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-31 17:34:39 24348:24348 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-31 17:34:39 24348:24348 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-31 17:34:39 24348:24348 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-31 17:34:39 24348:24348 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-31 17:34:39 24348:24348 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-31 17:34:39 24348:24348 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-31 17:34:39 24348:24348 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-31 17:34:39 24348:24348 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-31 17:34:39 24348:24348 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-31 17:34:39 24348:24348 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-31 17:34:39 24348:24348 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-31 17:34:39 24348:24348 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-31 17:34:39 24348:24348 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-31 17:34:39 24348:24348 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-31 17:34:39 24348:24348 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-31 17:34:39 24348:24348 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-31 17:34:39 24348:24348 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-31 17:34:39 24348:24348 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-31 17:34:39 24348:24348 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-31 17:34:39 24348:24348 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-31 17:34:39 24348:24348 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-31 17:34:40 24348:24348 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-31 17:34:40 24348:24348 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-31 17:34:40 24348:24348 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-31 17:34:40 24348:24348 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-31 17:34:40 24348:24348 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-31 17:34:40 24348:24348 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-31 17:34:40 24348:24348 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-31 17:34:40 24348:24348 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-31 17:34:40 24348:24348 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-31 17:34:40 24348:24348 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-31 17:34:40 24348:24348 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-31 17:34:40 24348:24348 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-31 17:34:40 24348:24348 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-31 17:34:40 24348:24348 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-31 17:34:40 24348:24348 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-31 17:34:40 24348:24348 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-31 17:34:40 24348:24348 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-31 17:34:40 24348:24348 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-31 17:34:40 24348:24348 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-31 17:34:40 24348:24348 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-31 17:34:40 24348:24348 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-31 17:34:40 24348:24348 SyncActivityProfilerHandler.cpp:46] profiler_stop
+USDT:2026-12-31 17:34:40 24348:24348 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-12-31 17:34:40 24348:24348 SyncActivityProfilerHandler.cpp:46] profiler_stop
+[NVIDIA L4] sdxl_l0_nchw_bf16        GPU: cuDNN+epi= 290.5us | def= 321.7us (0.90x, tpl=False) | AT= 299.1us (0.97x, tpl=False) [e2e: 451/425/450us]

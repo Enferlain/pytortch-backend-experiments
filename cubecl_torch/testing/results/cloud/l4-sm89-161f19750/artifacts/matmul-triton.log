@@ -1,0 +1,13 @@
+<frozen importlib._bootstrap>:491: RuntimeWarning: The global interpreter lock (GIL) has been enabled to load module 'triton._C.libtriton', which has not declared that it can run safely without the GIL. To override this behavior and keep the GIL disabled (at your own risk), run with PYTHON_GIL=0 or -Xgil=0.
+W1231 17:30:30.440000 24268 torch/_inductor/utils.py:1806] [0/0] Not enough SMs to use max_autotune_gemm mode
+[NVIDIA L4 TRITON] moss_mod_tiny_m_bf16         GPU: default=  24.6us | autotune=  25.4us [e2e: 116/116us]
+[NVIDIA L4 TRITON] moss_mod_standalone_m4_bf16  GPU: default=  27.5us | autotune=  25.9us [e2e: 94/97us]
+[NVIDIA L4 TRITON] sdxl_attn_out_bf16           GPU: default=  26.5us | autotune=  25.2us [e2e: 115/116us]
+[NVIDIA L4 TRITON] anima_proj_fp16              GPU: default=  19.5us | autotune=  22.0us [e2e: 112/112us]
+[NVIDIA L4 TRITON] krea2_fp32_res_bf16          GPU: default=  38.2us | autotune=  42.3us [e2e: 122/127us]
+[NVIDIA L4 TRITON] sdxl_dx_nt_bf16              GPU: default=  45.0us | autotune=  45.5us [e2e: 113/115us]
+[NVIDIA L4 TRITON] qwen_dw_skinny_tn_bf16       GPU: default=   9.5us | autotune=  10.1us [e2e: 123/124us]
+[NVIDIA L4 TRITON] moss_large_ffn_bf16          GPU: default= 293.9us | autotune= 290.8us [e2e: 382/369us]
+[NVIDIA L4 TRITON] medium_fp32_tf32             GPU: default=  33.3us | autotune=  36.3us [e2e: 126/124us]
+[NVIDIA L4 TRITON] medium_fp32_ieee             GPU: default=  74.7us | autotune=  72.8us [e2e: 122/121us]
+[NVIDIA L4 TRITON] bmm_heads_fp16               GPU: default=   7.8us | autotune=   9.5us [e2e: 111/116us]

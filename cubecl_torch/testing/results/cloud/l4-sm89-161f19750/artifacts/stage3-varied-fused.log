@@ -1,0 +1,7 @@
+[varied-fused NVIDIA L4] affine_3in_row_f32         triton=  8.65us cubecl=  7.91us (0.91x) bridge=1.0 err_ratio=1.063
+[varied-fused NVIDIA L4] mse_col_split_f32          triton=163.33us cubecl= 19.66us (0.12x) bridge=2.0 err_ratio=0.978
+[varied-fused NVIDIA L4] silu_mul_row_f32           triton=  4.22us cubecl=  3.82us (0.90x) bridge=1.0 err_ratio=0.936
+[varied-fused NVIDIA L4] bcast_pro_epi_cast_bf16    triton=  3.59us cubecl=  3.48us (0.97x) bridge=1.0 err_ratio=1.000
+[varied-fused NVIDIA L4] rsqrt_epilogue_f32         triton=  3.22us cubecl=  2.71us (0.84x) bridge=1.0 err_ratio=1.007
+[varied-fused NVIDIA L4] 3d_mid_axis_f32            triton= 67.08us cubecl=  9.94us (0.15x) bridge=1.0 err_ratio=1.056
+[varied-fused NVIDIA L4] 3d_multi_axis_f32          triton= 81.42us cubecl= 12.23us (0.15x) bridge=2.0 err_ratio=1.036
