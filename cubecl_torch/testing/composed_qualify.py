@@ -1624,27 +1624,36 @@ def _run_nonfinite_checks(torch_mod, gpu, suite="all"):
             restore()
 
         got_t = got if isinstance(got, tuple) else (got,)
+        eager_raw = fn(*(a.cuda() for a in args))
+        torch_mod.cuda.synchronize()
+        eager_t = eager_raw if isinstance(eager_raw, tuple) else (eager_raw,)
         ref64_t = fn64(*args)
 
         mismatches = []
         per_out = {}
-        for oname, gv, r64 in zip(out_names, got_t, ref64_t, strict=True):
+        for oname, gv, ev, r64 in zip(out_names, got_t, eager_t, ref64_t, strict=True):
             g_cpu = gv.detach().cpu()
+            e_cpu = ev.detach().cpu()
             g_cls = _classify_nonfinite(torch_mod, g_cpu)
+            e_cls = _classify_nonfinite(torch_mod, e_cpu)
             t_cls = t_rec["outputs"][oname]["cls"]
             t_counts = t_rec["outputs"][oname]["counts"]
+            e_counts = _class_counts(e_cls)
             g_counts = _class_counts(g_cls)
             triton_exact = bool(torch_mod.equal(g_cls, t_cls))
+            eager_exact = bool(torch_mod.equal(g_cls, e_cls))
             n_diff = int((g_cls != t_cls).sum().item())
             # On rows 0..8 (explicit NaN/+inf/-inf/0/-0/all-(-inf)/1/-1), fp64 finite/nonfinite
             # boundary must match; for Welford kernels, ±inf rows intentionally yield NaN in both
-            # Inductor+Triton and CubeCL (matching PyTorch eager Welford) whereas naive sum/N fp64
-            # yields ±inf, so exact element-wise match against Inductor+Triton (`triton_exact`) +
-            # `r64_fin_ok` is the authoritative check on Welford `mean`.
+            # PyTorch eager Welford and CubeCL whereas naive sum/N fp64 yields ±inf, so matching
+            # Inductor+Triton OR PyTorch eager CUDA + `r64_fin_ok` + `r64_nan_ok` is authoritative.
+            # (On sm_120, Inductor+Triton has been observed to emit finite `rstd` on `-inf` rows
+            # where both fp64 and PyTorch eager CUDA emit `NaN`.)
             r64_cls = _classify_nonfinite(torch_mod, r64[:9])
-            is_welford_mean = oname == "mean" and (
-                kind == "native_ln_welford" or (kind == "var_mean" and cols > 1024)
+            is_welford_out = kind == "native_ln_welford" or (
+                kind == "var_mean" and cols > 1024
             )
+            is_welford_mean = oname == "mean" and is_welford_out
             r64_nan_ok = (
                 bool(torch_mod.equal((g_cls[:9] == 3) & (r64_cls == 3), r64_cls == 3))
                 if is_welford_mean
@@ -1666,29 +1675,35 @@ def _run_nonfinite_checks(torch_mod, gpu, suite="all"):
             # via `inf * 0 = NaN`, whereas our exact zero-weight partial contract preserves
             # `-inf` (matching the float64 reference `r64_cls`) while `rstd` and `y` remain
             # exact `NaN` matching both Triton and float64.
-            triton_or_exact_welford_mean = triton_exact or (
-                is_welford_mean
-                and bool(torch_mod.equal(g_cls == 0, t_cls == 0))
-                and bool(
-                    torch_mod.all(
-                        (g_cls[:9] == t_cls[:9]) | (g_cls[:9] == r64_cls)
-                    ).item()
+            triton_or_exact_welford = (
+                triton_exact
+                or (is_welford_out and eager_exact)
+                or (
+                    is_welford_mean
+                    and bool(torch_mod.equal(g_cls == 0, t_cls == 0))
+                    and bool(
+                        torch_mod.all(
+                            (g_cls[:9] == t_cls[:9]) | (g_cls[:9] == r64_cls)
+                        ).item()
+                    )
+                    and bool(torch_mod.equal(g_cls[9:], t_cls[9:]))
                 )
-                and bool(torch_mod.equal(g_cls[9:], t_cls[9:]))
             )
             per_out[oname] = {
                 "elements": int(g_cls.numel()),
                 "triton_counts": t_counts,
+                "eager_counts": e_counts,
                 "cubecl_counts": g_counts,
                 "diff_elements": n_diff,
                 "triton_exact": triton_exact,
-                "triton_or_r64_welford_mean": triton_or_exact_welford_mean,
+                "eager_exact": eager_exact,
+                "triton_or_r64_welford_mean": triton_or_exact_welford,
                 "r64_nan_ok": r64_nan_ok,
                 "r64_fin_ok": r64_fin_ok,
                 "div_rn_ok": div_rn_ok,
             }
             if not (
-                triton_or_exact_welford_mean and r64_nan_ok and r64_fin_ok and div_rn_ok
+                triton_or_exact_welford and r64_nan_ok and r64_fin_ok and div_rn_ok
             ):
                 mismatches.append({"out": oname, **per_out[oname]})
         composed_ok = (
@@ -2384,10 +2399,36 @@ def _run_m2b_standalone_stage1_checks(torch_mod, dev):
             None,
         )
         if stage1 is None:
-            results[label] = {
-                "status": "missing_measurement",
-                "error": "no welford_combine stage captured",
-            }
+            # On SM100+/Blackwell (`major >= 10`), Inductor raises its inner
+            # no-split threshold from 8192 to 32768 (for xnumel < num_sm), so
+            # GroupNorm 1x640x32x32 (reduction_numel=20480) intentionally lowers
+            # as a single-stage kernel without a `welford_combine` split stage.
+            from torch._inductor.choices import InductorChoices
+            from torch._inductor.runtime.hints import DeviceProperties
+
+            props = DeviceProperties.create(torch_mod.device("cuda", dev))
+            if kind == "group_norm_e2e":
+                x_numel = 32
+                r_numel = (shape[0] // 32) * shape[1]
+            else:
+                x_numel = shape[0]
+                r_numel = shape[1]
+            expected_splits = InductorChoices().reduction_split_factor(
+                torch_mod.device("cuda", dev), r_numel, x_numel, inner_reduction=True
+            )
+            if expected_splits <= 1:
+                results[label] = {
+                    "status": "not_applicable_single_stage",
+                    "reason": (
+                        f"Inductor reduction_split_factor={expected_splits} "
+                        f"(xnumel={x_numel}, rnumel={r_numel}, sm={props.major}{props.minor})"
+                    ),
+                }
+            else:
+                results[label] = {
+                    "status": "missing_measurement",
+                    "error": f"no welford_combine stage captured (expected_splits={expected_splits})",
+                }
             continue
         sem = stage1["semantic"]
         agreed = stage1["agreed"]

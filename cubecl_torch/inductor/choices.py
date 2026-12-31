@@ -164,11 +164,11 @@ class CubeCLChoices(InductorChoices):
             guarded.append([str(enough_outputs), has_outputs])
             if not has_outputs:
                 # Only SM count affects the inherited threshold on major >=10.
+                below_sm_count = False
                 if props.major is not None and props.major >= 10:
                     predicate = sympy.Lt(numel, props.multi_processor_count)
-                    guarded.append(
-                        [str(predicate), bool(sizes.evaluate_expr(predicate))]
-                    )
+                    below_sm_count = bool(sizes.evaluate_expr(predicate))
+                    guarded.append([str(predicate), below_sm_count])
                 threshold = self._inner_reduction_no_split_threshold(
                     props, numel_hint, props.multi_processor_count
                 )
@@ -183,7 +183,20 @@ class CubeCLChoices(InductorChoices):
                 is_small = bool(sizes.evaluate_expr(small_outer))
                 guarded.append([str(small_outer), is_small])
                 if isinstance(numel, sympy.Symbol):
-                    self.planning_hints[numel] = 8 if is_small else 64
+                    if props.major is not None and props.major >= 10:
+                        if below_sm_count:
+                            self.planning_hints[numel] = (
+                                8
+                                if is_small
+                                else min(64, props.multi_processor_count - 1)
+                            )
+                        else:
+                            # Keep planned_x >= multi_processor_count so
+                            # `_inner_reduction_no_split_threshold` does not drop
+                            # from 40960 to 32768 and falsely split `anchor = 40960`.
+                            self.planning_hints[numel] = props.multi_processor_count
+                    else:
+                        self.planning_hints[numel] = 8 if is_small else 64
                 anchor = threshold if short else None
                 if not short:
                     quantum = props.warp_size_or_default**2 * 8

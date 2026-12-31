@@ -333,8 +333,10 @@ fn analyzes_rmsnorm_fwd_f32_and_bf16_narrowing() {
     assert_eq!(bf16_body.storage_elem, ElemType::Float(FloatKind::BF16));
 
     // Verify load cache eviction hints are tagged BEFORE `bind_reduction`:
-    // - full-domain x_raw is streaming (`evict_first`) in Stage 0 HeldRow and Stage 1 Streaming,
-    //   and retained (`evict_last`) in Stage 0 Streaming (reused in Pass 2);
+    // - full-domain x_raw uses normal caching `(false, false)` in single-pass HeldRow
+    //   (avoiding `L1::evict_first` L2 thrashing on large-L2 GPUs like Ada 48 MB / Blackwell 96 MB),
+    //   retained (`evict_last`) in Stage 0 Streaming (reused in Pass 2), and streaming (`evict_first`)
+    //   in final Stage 1 Streaming;
     // - outer-broadcast w_raw (`index: reduction`) is retained (`evict_last`) in Stage 1.
     let load_hint = |stage_ops: &[Value], id: &str| {
         let op = stage_ops
@@ -345,7 +347,7 @@ fn analyzes_rmsnorm_fwd_f32_and_bf16_narrowing() {
     };
     assert_eq!(
         load_hint(&f32_body.retention.barriers[0].held_ops, "x_raw"),
-        (false, true)
+        (false, false)
     );
     assert_eq!(
         load_hint(&f32_body.retention.barriers[0].streaming_ops, "x_raw"),

@@ -32,6 +32,7 @@ import argparse
 import datetime
 import importlib.util
 import json
+import math
 import os
 import platform
 import re
@@ -44,6 +45,7 @@ import tempfile
 import time
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
@@ -473,30 +475,115 @@ def _collect_provenance(
     }
 
 
+def _combine_phase_status(
+    execution_status: str,
+    correctness_status: str,
+    evidence_status: str,
+) -> str:
+    if execution_status == "skipped":
+        return "skipped"
+    if execution_status != "pass" or correctness_status != "pass":
+        return "fail"
+    if evidence_status == "incomplete":
+        return "fail"
+    return "pass"
+
+
+def _parse_pytest_junit(junit_path: Path) -> dict[str, Any]:
+    if not junit_path.is_file():
+        return {}
+    try:
+        root = ET.parse(junit_path).getroot()
+    except ET.ParseError:
+        return {}
+    suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite"))
+    tests = failures = errors = skipped = 0
+    failed_ids: list[str] = []
+    for suite in suites:
+        tests += int(suite.attrib.get("tests", 0))
+        failures += int(suite.attrib.get("failures", 0))
+        errors += int(suite.attrib.get("errors", 0))
+        skipped += int(suite.attrib.get("skipped", 0))
+        for tc in suite.findall("testcase"):
+            if tc.find("failure") is not None or tc.find("error") is not None:
+                cls = tc.attrib.get("classname", "")
+                name = tc.attrib.get("name", "")
+                failed_ids.append(f"{cls}::{name}" if cls else name)
+    return {
+        "tests": tests,
+        "passed": max(0, tests - failures - errors - skipped),
+        "failures": failures,
+        "errors": errors,
+        "skipped": skipped,
+        "failed_tests": failed_ids,
+    }
+
+
 def _phase_pytest(
     cubecl_python: str,
     profile: str,
     cuda_index: int,
     artifacts_dir: Path,
+    *,
+    per_test_timeout: int = 180,
 ) -> dict[str, Any]:
     files = list(SMOKE_PYTEST_FILES if profile == "smoke" else CORE_PYTEST_FILES)
     workers = "2" if profile == "smoke" else "4"
     env = os.environ.copy()
     # Pin single GPU for subprocess pytest so multi-GPU hosts test the exact requested GPU.
     env["CUDA_VISIBLE_DEVICES"] = str(cuda_index)
-    cmd = [cubecl_python, "-m", "pytest", "-v", "-n", workers, "--tb=short", *files]
+    env["PYTHONPATH"] = (
+        f"{REPO}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else str(REPO)
+    )
+    junit_path = artifacts_dir / "pytest-junit.xml"
+    cmd = [
+        cubecl_python,
+        "-m",
+        "pytest",
+        "-v",
+        "-r",
+        "fEs",
+        "-n",
+        workers,
+        "--tb=short",
+        "-p",
+        "scripts._pytest_per_test_timeout",
+        f"--per-test-timeout={per_test_timeout}",
+        "-o",
+        "junit_family=xunit2",
+        f"--junitxml={junit_path}",
+        *files,
+    ]
     if profile == "smoke":
         cmd.extend(["-k", "not slow and not graph_tree"])
     log_path = artifacts_dir / "pytest.log"
     rc, out, elapsed = _run_cmd(cmd, log_path=log_path, env=env, timeout=1800)
     tail = out.strip().splitlines()[-3:] if out.strip() else []
+    junit = _parse_pytest_junit(junit_path)
+    exec_st = "pass" if rc == 0 else "fail"
+    corr_st = (
+        "pass"
+        if rc == 0 and junit.get("failures", 0) == 0 and junit.get("errors", 0) == 0
+        else "fail"
+    )
+    evid_st = "complete" if junit_path.is_file() else "incomplete"
     return {
-        "status": "pass" if rc == 0 else "fail",
+        "status": _combine_phase_status(exec_st, corr_st, evid_st),
+        "execution_status": exec_st,
+        "correctness_status": corr_st,
+        "evidence_status": evid_st,
         "returncode": rc,
         "elapsed_s": round(elapsed, 2),
         "files": len(files),
+        "per_test_timeout_s": per_test_timeout,
+        "junit": junit,
         "summary_tail": tail,
         "log": str(log_path.relative_to(artifacts_dir.parent)),
+        "junit_xml": (
+            str(junit_path.relative_to(artifacts_dir.parent))
+            if junit_path.is_file()
+            else None
+        ),
     }
 
 
@@ -507,7 +594,13 @@ def _phase_sanitizer(
 ) -> dict[str, Any]:
     san = shutil.which("compute-sanitizer")
     if not san:
-        return {"status": "skipped", "reason": "compute-sanitizer not on PATH"}
+        return {
+            "status": "skipped",
+            "execution_status": "skipped",
+            "correctness_status": "skipped",
+            "evidence_status": "incomplete",
+            "reason": "compute-sanitizer not on PATH",
+        }
     with tempfile.TemporaryDirectory(prefix="cloud_qual_san_") as tmp_dir:
         probe_path = Path(tmp_dir) / "sanitizer_probe.py"
         probe_path.write_text(SANITIZER_PROBE_CODE)
@@ -527,6 +620,9 @@ def _phase_sanitizer(
         if rc_warm != 0:
             return {
                 "status": "fail",
+                "execution_status": "fail",
+                "correctness_status": "fail",
+                "evidence_status": "incomplete",
                 "returncode": rc_warm,
                 "elapsed_s": round(el_warm, 2),
                 "error_summary": "sanitizer warmup failed",
@@ -554,14 +650,149 @@ def _phase_sanitizer(
             (line for line in reversed(out.splitlines()) if "ERROR SUMMARY" in line),
             None,
         )
+        checks = parsed["checks"] if parsed else {}
+        zero_errors = error_summary is not None and "0 errors" in error_summary
+        checks_ok = bool(checks) and all(c.get("ok") is True for c in checks.values())
+        exec_st = "pass" if rc == 0 else "fail"
+        corr_st = "pass" if (rc == 0 and zero_errors and checks_ok) else "fail"
+        # Sanitizer covers a curated representative probe set, not the full suite.
+        evid_st = "partial" if parsed is not None else "incomplete"
         return {
-            "status": "pass" if rc == 0 and parsed is not None else "fail",
+            "status": _combine_phase_status(exec_st, corr_st, evid_st),
+            "execution_status": exec_st,
+            "correctness_status": corr_st,
+            "evidence_status": evid_st,
+            "evidence_notes": ["representative_probe_scope_only"],
             "returncode": rc,
             "elapsed_s": round(el_warm + elapsed, 2),
             "error_summary": error_summary,
-            "checks": parsed["checks"] if parsed else {},
+            "checks": checks,
             "log": str(log_path.relative_to(artifacts_dir.parent)),
         }
+
+
+def _evaluate_composed_artifacts(
+    band_out: Path,
+    time_out: Path,
+    *,
+    skip_ncu: bool,
+    clocks_locked: bool,
+) -> dict[str, Any]:
+    band_present = band_out.is_file()
+    time_present = time_out.is_file()
+    selected_total = 0
+    selected_failures: list[dict[str, Any]] = []
+    forced_candidate_failures = 0
+    nonfinite_total = 0
+    nonfinite_failures: list[str] = []
+    dyn_status: str | None = None
+    stage1_total = 0
+    stage1_failures: list[str] = []
+    stage1_missing: list[str] = []
+
+    if band_present:
+        band = json.loads(band_out.read_text())
+        for cid, row in band.get("cases", {}).items():
+            selected_total += 1
+            rule = row.get("cubek_rule") or {}
+            st = rule.get("status")
+            if st != "pass":
+                selected_failures.append(
+                    {
+                        "case": cid,
+                        "status": st,
+                        "outside": rule.get("outside", []),
+                        "selected": row.get("cubek_selected"),
+                        "native_status": (row.get("native_only") or {}).get("status"),
+                    }
+                )
+            for cand_name, cand in (row.get("candidates") or {}).items():
+                if cand_name != row.get("cubek_selected") and cand.get(
+                    "status"
+                ) not in (
+                    "pass",
+                    None,
+                ):
+                    forced_candidate_failures += 1
+
+        for nf in band.get("nonfinite") or []:
+            nonfinite_total += 1
+            if nf.get("status") != "pass":
+                nonfinite_failures.append(f"{nf.get('case')} ({nf.get('status')})")
+
+        dyn = band.get("dynamic_transitions")
+        if isinstance(dyn, dict):
+            dyn_status = dyn.get("status")
+
+        for s1_name, s1 in (band.get("welford_standalone_stage1") or {}).items():
+            st = s1.get("status")
+            if st == "not_applicable_single_stage":
+                continue
+            stage1_total += 1
+            if st == "missing_measurement":
+                stage1_missing.append(s1_name)
+            elif st != "pass":
+                stage1_failures.append(f"{s1_name} ({st})")
+
+    ratios: list[float] = []
+    if time_present:
+        data = json.loads(time_out.read_text())
+        for row in data.get("cases", {}).values():
+            r = row.get("ncu_ratio_vs_triton")
+            if r is None:
+                ct = (row.get("cupti_triton") or {}).get("complete_device_us")
+                cc = (row.get("cupti_cubek_rule") or {}).get("complete_device_us")
+                if ct and cc:
+                    r = cc / ct
+            if r is not None:
+                ratios.append(r)
+
+    corr_ok = (
+        band_present
+        and not selected_failures
+        and not nonfinite_failures
+        and dyn_status in (None, "pass")
+        and not stage1_failures
+    )
+    evidence_notes: list[str] = []
+    if not band_present or not time_present:
+        evidence_notes.append("missing_output_json")
+    if stage1_missing:
+        evidence_notes.append(f"missing_stage1:{','.join(stage1_missing)}")
+    if skip_ncu:
+        evidence_notes.append("ncu_skipped")
+    if not clocks_locked:
+        evidence_notes.append("unlocked_clocks")
+
+    if not band_present or not time_present or stage1_missing:
+        evid_st = "incomplete"
+    elif skip_ncu or not clocks_locked:
+        evid_st = "partial"
+    else:
+        evid_st = "complete"
+
+    return {
+        "correctness_status": "pass" if corr_ok else "fail",
+        "evidence_status": evid_st,
+        "evidence_notes": evidence_notes,
+        "selected_passed": selected_total - len(selected_failures),
+        "selected_total": selected_total,
+        "selected_failures": selected_failures,
+        "forced_candidate_failures": forced_candidate_failures,
+        "nonfinite_passed": nonfinite_total - len(nonfinite_failures),
+        "nonfinite_total": nonfinite_total,
+        "nonfinite_failures": nonfinite_failures,
+        "dynamic_transitions_status": dyn_status,
+        "stage1_passed": stage1_total - len(stage1_failures) - len(stage1_missing),
+        "stage1_total": stage1_total,
+        "stage1_failures": stage1_failures,
+        "stage1_missing": stage1_missing,
+        "cases_timed": len(ratios),
+        "median_ratio_vs_triton": (
+            round(statistics.median(ratios), 3) if ratios else None
+        ),
+        "max_ratio_vs_triton": round(max(ratios), 3) if ratios else None,
+    }
 
 
 def _phase_composed(
@@ -569,6 +800,7 @@ def _phase_composed(
     gpu_name: str,
     profile: str,
     skip_ncu: bool,
+    clocks_locked: bool,
     artifacts_dir: Path,
 ) -> dict[str, Any]:
     band_out = artifacts_dir / "composed-band.json"
@@ -613,29 +845,21 @@ def _phase_composed(
         time_cmd, log_path=artifacts_dir / "composed-timing.log", timeout=1800
     )
 
-    ratios = []
-    if time_out.is_file():
-        data = json.loads(time_out.read_text())
-        for row in data.get("cases", {}).values():
-            r = row.get("ncu_ratio_vs_triton")
-            if r is None:
-                ct = (row.get("cupti_triton") or {}).get("complete_device_us")
-                cc = (row.get("cupti_cubek_rule") or {}).get("complete_device_us")
-                if ct and cc:
-                    r = cc / ct
-            if r is not None:
-                ratios.append(r)
+    exec_st = "pass" if rc_b == 0 and rc_t == 0 else "fail"
+    eval_res = _evaluate_composed_artifacts(
+        band_out, time_out, skip_ncu=skip_ncu, clocks_locked=clocks_locked
+    )
+    corr_st = eval_res["correctness_status"] if exec_st == "pass" else "fail"
+    evid_st = eval_res["evidence_status"]
 
     return {
-        "status": "pass" if rc_b == 0 and rc_t == 0 else "fail",
+        "status": _combine_phase_status(exec_st, corr_st, evid_st),
+        "execution_status": exec_st,
+        **eval_res,
+        "correctness_status": corr_st,
         "band_rc": rc_b,
         "timing_rc": rc_t,
         "elapsed_s": round(el_b + el_t, 2),
-        "cases_timed": len(ratios),
-        "median_ratio_vs_triton": round(statistics.median(ratios), 3)
-        if ratios
-        else None,
-        "max_ratio_vs_triton": round(max(ratios), 3) if ratios else None,
         "band_json": str(band_out.relative_to(artifacts_dir.parent))
         if band_out.is_file()
         else None,
@@ -645,11 +869,85 @@ def _phase_composed(
     }
 
 
+def _evaluate_stage3_artifacts(
+    bp_out: Path,
+    vf_out: Path,
+    *,
+    expect_vf: bool,
+    skip_ncu: bool,
+    clocks_locked: bool,
+) -> dict[str, Any]:
+    selected_total = 0
+    selected_failures: list[dict[str, Any]] = []
+    forced_candidate_failures = 0
+    if bp_out.is_file():
+        bp = json.loads(bp_out.read_text())
+        for cid, row in bp.get("cases", {}).items():
+            selected_total += 1
+            sel_name = row.get("cubek_selected")
+            cands = row.get("candidates") or {}
+            sel_cand = cands.get(sel_name) or {}
+            if sel_cand.get("status") != "pass":
+                selected_failures.append(
+                    {
+                        "case": cid,
+                        "selected": sel_name,
+                        "status": sel_cand.get("status"),
+                        "mean_ratio": sel_cand.get("mean_ratio"),
+                    }
+                )
+            for cname, cand in cands.items():
+                if cname != sel_name and cand.get("status") not in ("pass", None):
+                    forced_candidate_failures += 1
+
+    vf_ratios: list[float] = []
+    vf_ok = True
+    if expect_vf:
+        if vf_out.is_file():
+            for row in json.loads(vf_out.read_text()).get("cases", {}).values():
+                if row.get("speed_ratio") is not None:
+                    vf_ratios.append(row["speed_ratio"])
+                if row.get("error"):
+                    vf_ok = False
+        else:
+            vf_ok = False
+
+    corr_ok = bp_out.is_file() and not selected_failures and vf_ok
+    evidence_notes: list[str] = []
+    if not bp_out.is_file() or (expect_vf and not vf_out.is_file()):
+        evidence_notes.append("missing_output_json")
+    if skip_ncu:
+        evidence_notes.append("ncu_skipped")
+    if not clocks_locked:
+        evidence_notes.append("unlocked_clocks")
+
+    if not bp_out.is_file() or (expect_vf and not vf_out.is_file()):
+        evid_st = "incomplete"
+    elif skip_ncu or not clocks_locked:
+        evid_st = "partial"
+    else:
+        evid_st = "complete"
+
+    return {
+        "correctness_status": "pass" if corr_ok else "fail",
+        "evidence_status": evid_st,
+        "evidence_notes": evidence_notes,
+        "plain_selected_passed": selected_total - len(selected_failures),
+        "plain_selected_total": selected_total,
+        "plain_selected_failures": selected_failures,
+        "forced_candidate_failures": forced_candidate_failures,
+        "varied_fused_median_ratio": (
+            round(statistics.median(vf_ratios), 3) if vf_ratios else None
+        ),
+    }
+
+
 def _phase_stage3(
     cubecl_python: str,
     gpu_name: str,
     profile: str,
     skip_ncu: bool,
+    clocks_locked: bool,
     artifacts_dir: Path,
 ) -> dict[str, Any]:
     bp_out = artifacts_dir / "stage3-band-plain.json"
@@ -672,7 +970,6 @@ def _phase_stage3(
     )
 
     rc_vf, el_vf = 0, 0.0
-    vf_ratios = []
     if profile != "smoke":
         vf_cmd = [
             cubecl_python,
@@ -687,10 +984,6 @@ def _phase_stage3(
         rc_vf, _, el_vf = _run_cmd(
             vf_cmd, log_path=artifacts_dir / "stage3-varied-fused.log", timeout=1200
         )
-        if vf_out.is_file():
-            for row in json.loads(vf_out.read_text()).get("cases", {}).values():
-                if row.get("speed_ratio") is not None:
-                    vf_ratios.append(row["speed_ratio"])
 
     rc_t, el_t = 0, 0.0
     if profile == "full":
@@ -714,16 +1007,34 @@ def _phase_stage3(
             t_cmd, log_path=artifacts_dir / "stage3-timing-plain.log", timeout=1800
         )
 
+    exec_st = "pass" if rc_bp == 0 and rc_vf == 0 and rc_t == 0 else "fail"
+    eval_res = _evaluate_stage3_artifacts(
+        bp_out,
+        vf_out,
+        expect_vf=profile != "smoke",
+        skip_ncu=skip_ncu,
+        clocks_locked=clocks_locked,
+    )
+    corr_st = eval_res["correctness_status"] if exec_st == "pass" else "fail"
+    evid_st = eval_res["evidence_status"]
+
     return {
-        "status": "pass" if rc_bp == 0 and rc_vf == 0 and rc_t == 0 else "fail",
+        "status": _combine_phase_status(exec_st, corr_st, evid_st),
+        "execution_status": exec_st,
+        **eval_res,
+        "correctness_status": corr_st,
         "band_plain_rc": rc_bp,
         "varied_fused_rc": rc_vf,
         "timing_plain_rc": rc_t,
         "elapsed_s": round(el_bp + el_vf + el_t, 2),
-        "varied_fused_median_ratio": (
-            round(statistics.median(vf_ratios), 3) if vf_ratios else None
-        ),
     }
+
+
+def _geomean(vals: list[float]) -> float | None:
+    pos = [v for v in vals if isinstance(v, (int, float)) and v > 0]
+    if not pos:
+        return None
+    return math.exp(sum(math.log(v) for v in pos) / len(pos))
 
 
 def _summarize_matmul_or_conv(
@@ -732,46 +1043,82 @@ def _summarize_matmul_or_conv(
     c_json: Path,
     t_json: Path,
     out_md: Path,
-) -> tuple[int, float | None, float | None]:
+) -> dict[str, Any]:
     cd = json.loads(c_json.read_text())
     td = json.loads(t_json.read_text())
     c_cases = cd.get("cases", {})
     t_cases = td.get("cases", {})
     if not isinstance(c_cases, dict) or not isinstance(t_cases, dict):
-        return 0, None, None
+        return {"cases_compared": 0}
 
     def _fmt(v: Any) -> str:
         return f"{v:.2f}" if isinstance(v, (int, float)) else "-"
 
+    vendor_key = (
+        "cublas_plus_cubecl_epilogue"
+        if kind == "matmul"
+        else "cudnn_plus_cubecl_epilogue"
+    )
     ratios_at: list[float] = []
     ratios_def: list[float] = []
+    def_gpu_speedups_vs_vendor: list[float] = []
+    def_wall_speedups_vs_vendor: list[float] = []
     lines = [
         f"# {kind.capitalize()} Qualification — {gpu_name}",
         "",
-        "| Case | CubeCL Def (us) | CubeCL AT (us) | Triton Def (us) | Triton AT (us) | AT Ratio (C/T) |",
-        "| --- | ---: | ---: | ---: | ---: | ---: |",
+        "| Case | Vendor+Epi GPU (us) | CubeCL Def GPU (us) | Def tpl | CubeCL AT GPU (us) | AT tpl | Triton AT GPU (us) | AT Ratio (C/T) |",
+        "| --- | ---: | ---: | :---: | ---: | :---: | ---: | ---: |",
     ]
     for name, cr in c_cases.items():
         tr = t_cases.get(name, {})
-        c_def = (cr.get("cubecl_default") or {}).get("gpu_median_us")
-        c_at = (cr.get("cubecl_max_autotune") or {}).get("gpu_median_us")
-        t_def = (tr.get("triton_default") or {}).get("gpu_median_us")
-        t_at = (tr.get("triton_max_autotune") or {}).get("gpu_median_us")
+        vend = cr.get(vendor_key) or {}
+        c_def_d = cr.get("cubecl_default") or {}
+        c_at_d = cr.get("cubecl_max_autotune") or {}
+        t_def_d = tr.get("triton_default") or {}
+        t_at_d = tr.get("triton_max_autotune") or {}
+
+        v_gpu = vend.get("gpu_median_us")
+        v_wall = vend.get("median_us")
+        c_def = c_def_d.get("gpu_median_us")
+        c_def_wall = c_def_d.get("median_us")
+        c_at = c_at_d.get("gpu_median_us")
+        t_def = t_def_d.get("gpu_median_us")
+        t_at = t_at_d.get("gpu_median_us")
+
         r_at = (c_at / t_at) if (c_at and t_at) else None
         r_def = (c_def / t_def) if (c_def and t_def) else None
         if r_at is not None:
             ratios_at.append(r_at)
         if r_def is not None:
             ratios_def.append(r_def)
+        if v_gpu and c_def:
+            def_gpu_speedups_vs_vendor.append(v_gpu / c_def)
+        if v_wall and c_def_wall:
+            def_wall_speedups_vs_vendor.append(v_wall / c_def_wall)
+
         r_str = f"{r_at:.3f}x" if r_at is not None else "-"
+        dtpl = "Y" if c_def_d.get("used_cubecl_template") else "N"
+        atpl = "Y" if c_at_d.get("used_cubecl_template") else "N"
         lines.append(
-            f"| `{name}` | {_fmt(c_def)} | {_fmt(c_at)} | {_fmt(t_def)} | {_fmt(t_at)} | {r_str} |"
+            f"| `{name}` | {_fmt(v_gpu)} | {_fmt(c_def)} | {dtpl} | {_fmt(c_at)} | {atpl} | {_fmt(t_at)} | {r_str} |"
         )
     lines.append("")
     out_md.write_text("\n".join(lines))
-    med_at = round(statistics.median(ratios_at), 3) if ratios_at else None
-    med_def = round(statistics.median(ratios_def), 3) if ratios_def else None
-    return len(ratios_at), med_at, med_def
+    gm_gpu = _geomean(def_gpu_speedups_vs_vendor)
+    gm_wall = _geomean(def_wall_speedups_vs_vendor)
+    return {
+        "cases_compared": len(ratios_at),
+        "median_ratio_vs_triton": (
+            round(statistics.median(ratios_at), 3) if ratios_at else None
+        ),
+        "default_median_ratio_vs_triton": (
+            round(statistics.median(ratios_def), 3) if ratios_def else None
+        ),
+        "default_gpu_geomean_speedup_vs_vendor": round(gm_gpu, 3) if gm_gpu else None,
+        "default_wall_geomean_speedup_vs_vendor": (
+            round(gm_wall, 3) if gm_wall else None
+        ),
+    }
 
 
 def _phase_matmul_or_conv(
@@ -780,6 +1127,7 @@ def _phase_matmul_or_conv(
     cubecl_python: str,
     triton_python: str,
     gpu_name: str,
+    clocks_locked: bool,
     artifacts_dir: Path,
 ) -> dict[str, Any]:
     script = REPO / script_rel
@@ -815,20 +1163,29 @@ def _phase_matmul_or_conv(
         log_path=artifacts_dir / f"{kind}-triton.log",
         timeout=1800,
     )
-    compared, med_at, med_def = (0, None, None)
+    stats: dict[str, Any] = {"cases_compared": 0}
     if rc_c == 0 and rc_t == 0 and c_json.is_file() and t_json.is_file():
-        compared, med_at, med_def = _summarize_matmul_or_conv(
-            kind, gpu_name, c_json, t_json, m_md
-        )
+        stats = _summarize_matmul_or_conv(kind, gpu_name, c_json, t_json, m_md)
 
+    exec_st = "pass" if rc_c == 0 and rc_t == 0 else "fail"
+    corr_st = (
+        "pass" if exec_st == "pass" and stats.get("cases_compared", 0) > 0 else "fail"
+    )
+    evid_st = (
+        "incomplete"
+        if not (c_json.is_file() and t_json.is_file())
+        else ("complete" if clocks_locked else "partial")
+    )
     return {
-        "status": "pass" if rc_c == 0 and rc_t == 0 else "fail",
+        "status": _combine_phase_status(exec_st, corr_st, evid_st),
+        "execution_status": exec_st,
+        "correctness_status": corr_st,
+        "evidence_status": evid_st,
+        "evidence_notes": [] if clocks_locked else ["unlocked_clocks"],
         "cubecl_rc": rc_c,
         "triton_rc": rc_t,
         "elapsed_s": round(el_c + el_t, 2),
-        "cases_compared": compared,
-        "median_ratio_vs_triton": med_at,
-        "default_median_ratio_vs_triton": med_def,
+        **stats,
         "summary_md": str(m_md.relative_to(artifacts_dir.parent))
         if m_md.is_file()
         else None,
@@ -839,6 +1196,7 @@ def _phase_softmax(
     cubecl_python: str,
     triton_python: str,
     gpu_name: str,
+    clocks_locked: bool,
     artifacts_dir: Path,
 ) -> dict[str, Any]:
     script = REPO / "cubecl_torch/testing/results/online-softmax-reductions/qualify.py"
@@ -874,6 +1232,9 @@ def _phase_softmax(
         timeout=900,
     )
     rc_m, el_m = 0, 0.0
+    fwd_ratios: list[float] = []
+    fb_ratios: list[float] = []
+    nonfinite_errs = 0
     if rc_c == 0 and rc_t == 0 and c_json.is_file() and t_json.is_file():
         rc_m, _, el_m = _run_cmd(
             [
@@ -888,12 +1249,48 @@ def _phase_softmax(
             log_path=artifacts_dir / "online-softmax-merge.log",
             timeout=120,
         )
+        if rc_m == 0 and m_json.is_file():
+            for row in json.loads(m_json.read_text()).get("comparison", []):
+                fr = row.get("fwd_ratio_c_over_t")
+                fbr = row.get("fwd_bwd_ratio_c_over_t")
+                if isinstance(fr, (int, float)):
+                    fwd_ratios.append(fr)
+                if isinstance(fbr, (int, float)):
+                    fb_ratios.append(fbr)
+                for ek in ("cubecl_fwd_err", "cubecl_bwd_err"):
+                    ev = row.get(ek)
+                    if ev is not None and not math.isfinite(ev):
+                        nonfinite_errs += 1
+
+    exec_st = "pass" if rc_c == 0 and rc_t == 0 and rc_m == 0 else "fail"
+    corr_st = (
+        "pass"
+        if exec_st == "pass" and len(fb_ratios) > 0 and nonfinite_errs == 0
+        else "fail"
+    )
+    evid_st = (
+        "incomplete"
+        if not m_json.is_file()
+        else ("complete" if clocks_locked else "partial")
+    )
     return {
-        "status": "pass" if rc_c == 0 and rc_t == 0 and rc_m == 0 else "fail",
+        "status": _combine_phase_status(exec_st, corr_st, evid_st),
+        "execution_status": exec_st,
+        "correctness_status": corr_st,
+        "evidence_status": evid_st,
+        "evidence_notes": [] if clocks_locked else ["unlocked_clocks"],
         "cubecl_rc": rc_c,
         "triton_rc": rc_t,
         "merge_rc": rc_m,
         "elapsed_s": round(el_c + el_t + el_m, 2),
+        "cases_compared": len(fb_ratios),
+        "median_fwd_ratio_vs_triton": (
+            round(statistics.median(fwd_ratios), 3) if fwd_ratios else None
+        ),
+        "median_ratio_vs_triton": (
+            round(statistics.median(fb_ratios), 3) if fb_ratios else None
+        ),
+        "nonfinite_errors": nonfinite_errs,
     }
 
 
@@ -901,6 +1298,7 @@ def _phase_scan_sort(
     cubecl_python: str,
     triton_python: str,
     gpu_name: str,
+    clocks_locked: bool,
     artifacts_dir: Path,
 ) -> dict[str, Any]:
     script = REPO / "cubecl_torch/testing/results/scan-sort-bucketize/qualify.py"
@@ -944,8 +1342,19 @@ def _phase_scan_sort(
             tu = tr.get("gpu_us")
             if cu and tu:
                 ratios.append(cu / tu)
+    exec_st = "pass" if rc_c == 0 and rc_t == 0 else "fail"
+    corr_st = "pass" if exec_st == "pass" and len(ratios) > 0 else "fail"
+    evid_st = (
+        "incomplete"
+        if not (c_json.is_file() and t_json.is_file())
+        else ("complete" if clocks_locked else "partial")
+    )
     return {
-        "status": "pass" if rc_c == 0 and rc_t == 0 else "fail",
+        "status": _combine_phase_status(exec_st, corr_st, evid_st),
+        "execution_status": exec_st,
+        "correctness_status": corr_st,
+        "evidence_status": evid_st,
+        "evidence_notes": [] if clocks_locked else ["unlocked_clocks"],
         "cubecl_rc": rc_c,
         "triton_rc": rc_t,
         "elapsed_s": round(el_c + el_t, 2),
@@ -962,6 +1371,12 @@ def _render_markdown(summary: dict[str, Any]) -> str:
     lines = [
         f"# Cloud Qualification Report — {gpu['name']} ({gpu['sm']})",
         "",
+        (
+            f"- **Overall Status:** `{summary['overall_status']}` "
+            f"(execution=`{summary.get('execution_status')}`, "
+            f"correctness=`{summary.get('correctness_status')}`, "
+            f"evidence=`{summary.get('evidence_status')}`)"
+        ),
         f"- **Timestamp (UTC):** `{prov['timestamp_utc']}`",
         f"- **Profile:** `{summary['profile']}`",
         f"- **GPU:** `{gpu['name']}` (`{gpu['sm']}`, {gpu['multi_processor_count']} SMs, {gpu['total_memory_mib']} MiB, warp={gpu['warp_size']})",
@@ -975,16 +1390,37 @@ def _render_markdown(summary: dict[str, Any]) -> str:
         "",
         "## Phase Results",
         "",
-        "| Phase | Status | Elapsed (s) | Key Metrics |",
-        "| --- | --- | ---: | --- |",
+        "| Phase | Status | Exec | Corr | Evid | Elapsed (s) | Key Metrics & Findings |",
+        "| --- | --- | --- | --- | --- | ---: | --- |",
     ]
     for name, res in summary["phases"].items():
         details = []
+        if "selected_total" in res:
+            details.append(f"selected {res['selected_passed']}/{res['selected_total']}")
+            if res.get("forced_candidate_failures"):
+                details.append(f"forced_cand_fails={res['forced_candidate_failures']}")
+        if res.get("nonfinite_total"):
+            details.append(
+                f"nonfinite {res['nonfinite_passed']}/{res['nonfinite_total']}"
+            )
+        if res.get("dynamic_transitions_status") is not None:
+            details.append(f"dyn={res['dynamic_transitions_status']}")
+        if res.get("stage1_missing"):
+            details.append(f"stage1_missing={','.join(res['stage1_missing'])}")
+        if "plain_selected_total" in res:
+            details.append(
+                f"plain {res['plain_selected_passed']}/{res['plain_selected_total']}"
+            )
         if (
             "median_ratio_vs_triton" in res
             and res["median_ratio_vs_triton"] is not None
         ):
-            details.append(f"median CubeCL/Triton={res['median_ratio_vs_triton']}x")
+            details.append(f"median C/T={res['median_ratio_vs_triton']}x")
+        if res.get("default_gpu_geomean_speedup_vs_vendor") is not None:
+            details.append(
+                f"def_vs_vendor gpu={res['default_gpu_geomean_speedup_vs_vendor']}x "
+                f"wall={res.get('default_wall_geomean_speedup_vs_vendor')}x"
+            )
         if (
             "varied_fused_median_ratio" in res
             and res["varied_fused_median_ratio"] is not None
@@ -995,7 +1431,9 @@ def _render_markdown(summary: dict[str, Any]) -> str:
         if res.get("summary_tail"):
             details.append(res["summary_tail"][-1])
         lines.append(
-            f"| `{name}` | **{res['status']}** | {res.get('elapsed_s', 0)} | {'; '.join(details) or '-'} |"
+            f"| `{name}` | **{res['status']}** | {res.get('execution_status', '-')} | "
+            f"{res.get('correctness_status', '-')} | {res.get('evidence_status', '-')} | "
+            f"{res.get('elapsed_s', 0)} | {'; '.join(details) or '-'} |"
         )
     lines.append("")
     return "\n".join(lines)
@@ -1088,6 +1526,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         default=os.environ.get("CLOUD_QUAL_SKIP_NCU", "") == "1",
     )
+    parser.add_argument(
+        "--pytest-test-timeout",
+        type=int,
+        default=int(os.environ.get("CLOUD_QUAL_PYTEST_TEST_TIMEOUT", "180")),
+        help="Hard per-test timeout in seconds for pytest workers.",
+    )
     args = parser.parse_args(argv)
 
     t_start = time.perf_counter()
@@ -1149,6 +1593,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.lock_clocks
         else {"attempted": False, "locked": False}
     )
+    clocks_locked = bool(clock_status.get("locked"))
     phase_results: dict[str, Any] = {}
     try:
         for phase in selected_phases:
@@ -1156,7 +1601,11 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 if phase == "pytest":
                     res = _phase_pytest(
-                        cubecl_python, args.profile, cuda_index, artifacts_dir
+                        cubecl_python,
+                        args.profile,
+                        cuda_index,
+                        artifacts_dir,
+                        per_test_timeout=args.pytest_test_timeout,
                     )
                 elif phase == "sanitizer":
                     res = _phase_sanitizer(cubecl_python, gpu_name, artifacts_dir)
@@ -1166,6 +1615,7 @@ def main(argv: list[str] | None = None) -> int:
                         gpu_name,
                         args.profile,
                         effective_skip_ncu,
+                        clocks_locked,
                         artifacts_dir,
                     )
                 elif phase == "stage3":
@@ -1174,6 +1624,7 @@ def main(argv: list[str] | None = None) -> int:
                         gpu_name,
                         args.profile,
                         effective_skip_ncu,
+                        clocks_locked,
                         artifacts_dir,
                     )
                 elif phase == "matmul":
@@ -1183,6 +1634,7 @@ def main(argv: list[str] | None = None) -> int:
                         cubecl_python,
                         triton_python,
                         gpu_name,
+                        clocks_locked,
                         artifacts_dir,
                     )
                 elif phase == "conv":
@@ -1192,15 +1644,24 @@ def main(argv: list[str] | None = None) -> int:
                         cubecl_python,
                         triton_python,
                         gpu_name,
+                        clocks_locked,
                         artifacts_dir,
                     )
                 elif phase == "softmax":
                     res = _phase_softmax(
-                        cubecl_python, triton_python, gpu_name, artifacts_dir
+                        cubecl_python,
+                        triton_python,
+                        gpu_name,
+                        clocks_locked,
+                        artifacts_dir,
                     )
                 elif phase == "scan_sort":
                     res = _phase_scan_sort(
-                        cubecl_python, triton_python, gpu_name, artifacts_dir
+                        cubecl_python,
+                        triton_python,
+                        gpu_name,
+                        clocks_locked,
+                        artifacts_dir,
                     )
                 else:
                     raise AssertionError(f"unhandled phase {phase}")
@@ -1211,10 +1672,18 @@ def main(argv: list[str] | None = None) -> int:
                 subprocess.SubprocessError,
                 json.JSONDecodeError,
             ) as exc:
-                res = {"status": "fail", "error": f"{type(exc).__name__}: {exc}"}
+                res = {
+                    "status": "fail",
+                    "execution_status": "fail",
+                    "correctness_status": "fail",
+                    "evidence_status": "incomplete",
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
             phase_results[phase] = res
             print(
-                f"[cloud_qualify] Phase {phase}: {res['status']} ({res.get('elapsed_s', 0)}s)",
+                f"[cloud_qualify] Phase {phase}: {res['status']} "
+                f"(exec={res.get('execution_status')}, corr={res.get('correctness_status')}, "
+                f"evid={res.get('evidence_status')}, {res.get('elapsed_s', 0)}s)",
                 flush=True,
             )
     finally:
@@ -1223,11 +1692,26 @@ def main(argv: list[str] | None = None) -> int:
 
     provenance["nvidia_smi_after"] = _nvidia_smi_snapshot()
     total_elapsed = round(time.perf_counter() - t_start, 2)
-    overall_ok = all(
-        r.get("status") in ("pass", "skipped") for r in phase_results.values()
+    exec_ok = all(
+        r.get("execution_status") in ("pass", "skipped") for r in phase_results.values()
     )
+    corr_ok = all(
+        r.get("correctness_status") in ("pass", "skipped")
+        for r in phase_results.values()
+    )
+    evid_vals = [r.get("evidence_status", "incomplete") for r in phase_results.values()]
+    if any(v == "incomplete" for v in evid_vals):
+        overall_evid = "incomplete"
+    elif any(v == "partial" for v in evid_vals):
+        overall_evid = "partial"
+    else:
+        overall_evid = "complete"
+    overall_ok = exec_ok and corr_ok and overall_evid != "incomplete"
     summary: dict[str, Any] = {
         "overall_status": "pass" if overall_ok else "fail",
+        "execution_status": "pass" if exec_ok else "fail",
+        "correctness_status": "pass" if corr_ok else "fail",
+        "evidence_status": overall_evid,
         "profile": args.profile,
         "effective_skip_ncu": effective_skip_ncu,
         "clocks": clock_status,

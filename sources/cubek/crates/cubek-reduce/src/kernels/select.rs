@@ -8,7 +8,7 @@ use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::launch::Decline;
 use cubek_compose::PreparedLaunch;
 use cubek_compose::settings::ScopeSettings;
-use cubek_microkernel::reduce::ReduceCarrier;
+use cubek_microkernel::reduce::{ReduceCarrier, ReduceOperation};
 use cubek_std::Hardware;
 
 /// Picks and launches a composable reduce schedule by heuristic over the keyed problem and device.
@@ -294,12 +294,24 @@ fn hypercube_filling_the_device(
         problem.operation.carrier(),
         ReduceCarrier::TopK { .. } | ReduceCarrier::TopValues { .. }
     );
+    // Floating-point additive/multiplicative accumulations in f32/f16/bf16 exceed Triton's
+    // numerical error band when each lane walks a 32-line serial chain (e.g. 256x32768 on
+    // 188-SM Blackwell selecting `planes=4 unit_lines=32`, mean error ratio 1.113x vs 0.953x
+    // at `unit_lines=8`). Cap serial chains to `<= 8` lines for these accumulators.
+    let cap_fp_serial_chain = matches!(
+        problem.elements.accumulator,
+        ElemType::Float(FloatKind::F32 | FloatKind::F16 | FloatKind::BF16)
+    ) && matches!(
+        problem.operation,
+        ReduceOperation::Sum | ReduceOperation::Mean | ReduceOperation::Prod
+    );
     let candidates = ReduceCandidate::list_for(hw, ReduceKernel::HypercubeLastArrival)
         .into_iter()
         .filter(|candidate| match candidate.settings() {
             ScopeSettings::Hypercube(hc) => {
-                !most_lines_only
-                    || hc.unit_line_count == ReduceCandidate::HYPERCUBE_UNIT_LINE_COUNTS[0]
+                (!most_lines_only
+                    || hc.unit_line_count == ReduceCandidate::HYPERCUBE_UNIT_LINE_COUNTS[0])
+                    && (!cap_fp_serial_chain || hc.unit_line_count <= 8)
             }
             _ => false,
         });
@@ -471,6 +483,23 @@ mod tests {
             .expect("no broken decline")
             .expect("the row splits");
         assert_eq!(hypercube_unit_line_count(&candidate), shortest);
+    }
+
+    #[test]
+    fn high_sm_float32_sum_caps_hypercube_serial_chain() {
+        let mut hw = devices::m2_pro();
+        Arc::make_mut(&mut hw.properties)
+            .hardware
+            .num_streaming_multiprocessors = Some(188);
+        let problem = sum_given_scratch(&[256, 32_768]);
+        let candidate = hypercube_filling_the_device(&hw, &problem)
+            .expect("no broken decline")
+            .expect("256 rows split on 188 SMs");
+        assert!(
+            hypercube_unit_line_count(&candidate) <= 8,
+            "expected unit_lines <= 8 for f32 sum on high-SM GPU, got {}",
+            hypercube_unit_line_count(&candidate)
+        );
     }
 
     #[test]

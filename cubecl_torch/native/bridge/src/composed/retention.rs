@@ -786,18 +786,21 @@ impl RetentionPlan {
         // 4. Build minimal dead-op-free per-barrier and optional final op slices, tagging load
         //    cache eviction hints BEFORE `bind_reduction` while `{"op": "reduction"}` nodes exist.
         let has_final_element_stage = !dag.reduction_stores.is_empty();
-        let tag_load_hints = |stage_ops: &mut [Value], full_domain_retained: bool| {
+        let tag_load_hints = |stage_ops: &mut [Value], full_domain_hint: Option<bool>| {
             for op in stage_ops.iter_mut() {
                 if op["op"].as_str() != Some("load") || op["validate"] == true {
                     continue;
                 }
                 let is_bcast = is_outer_broadcast_load(op, has_outer_rows)
                     || !index_uses_reduction(&op["index"]);
-                if is_bcast || full_domain_retained {
+                if is_bcast || full_domain_hint == Some(true) {
                     op["retained"] = Value::Bool(true);
                     op["streaming"] = Value::Bool(false);
-                } else {
+                } else if full_domain_hint == Some(false) {
                     op["streaming"] = Value::Bool(true);
+                    op["retained"] = Value::Bool(false);
+                } else {
+                    op["streaming"] = Value::Bool(false);
                     op["retained"] = Value::Bool(false);
                 }
             }
@@ -859,7 +862,7 @@ impl RetentionPlan {
                 .into_iter()
                 .filter(|s| held_used_ids.contains(s.id.as_str()))
                 .collect();
-            tag_load_hints(&mut held_raw, false);
+            tag_load_hints(&mut held_raw, None);
             let held_ops = replay::bind_reduction(&held_raw, reduction_slot);
 
             // PerElement(k) Streaming slice.
@@ -871,7 +874,7 @@ impl RetentionPlan {
                 stream_indices.iter().map(|&i| ops[i].clone()).collect();
             ensure_no_reduction_in_slice(&format!("barrier[{k}].streaming"), &stream_raw)?;
             let another_pass_follows = k + 1 < k_barriers || has_final_element_stage;
-            tag_load_hints(&mut stream_raw, another_pass_follows);
+            tag_load_hints(&mut stream_raw, Some(another_pass_follows));
             let streaming_ops = replay::bind_reduction(&stream_raw, reduction_slot);
 
             streaming_recompute_ops_per_elem +=
@@ -940,14 +943,14 @@ impl RetentionPlan {
                 .into_iter()
                 .filter(|s| fh_used.contains(s.id.as_str()))
                 .collect();
-            tag_load_hints(&mut fh_raw, false);
+            tag_load_hints(&mut fh_raw, None);
             let fh_ops = replay::bind_reduction(&fh_raw, reduction_slot);
 
             let fs_stop: HashSet<&str> = outer_live_slots.iter().map(|s| s.id.as_str()).collect();
             let fs_indices = backward_closure(ops, &index_by_id, &dag.reduction_stores, &fs_stop);
             let mut fs_raw: Vec<Value> = fs_indices.iter().map(|&i| ops[i].clone()).collect();
             ensure_no_reduction_in_slice("final.streaming", &fs_raw)?;
-            tag_load_hints(&mut fs_raw, false);
+            tag_load_hints(&mut fs_raw, Some(false));
             let fs_ops = replay::bind_reduction(&fs_raw, reduction_slot);
 
             streaming_recompute_ops_per_elem +=
