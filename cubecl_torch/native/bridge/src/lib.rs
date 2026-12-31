@@ -21,6 +21,7 @@ mod composed_ffi;
 mod conv;
 mod conv_ffi;
 mod device;
+mod epilogue;
 mod ffi;
 mod fused;
 mod fusion;

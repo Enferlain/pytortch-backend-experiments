@@ -3,13 +3,14 @@
 //! [`CompiledComposeLaunch`] + [`TileTensorTemplate`].
 
 use crate::device::Bridged;
+use crate::epilogue::{
+    EpilogueBindingSlot, ParsedMatmulEpilogue, build_epilogue_plan, build_epilogue_seq_arg,
+    ranges_overlap,
+};
 use crate::fusion::{
     CoordMapping, RecordedWriteDestination, RecordedWriteOperand, ReplayWriteSpec,
 };
-use crate::matmul::{
-    EpilogueBindingSlot, ParsedMatmulEpilogue, build_epilogue_plan, build_epilogue_seq_arg,
-    default_coefficients, hardware_rates_for, ranges_overlap,
-};
+use crate::matmul::{default_coefficients, hardware_rates_for};
 use cubecl::ir::ElemType;
 use cubecl::prelude::*;
 use cubecl::server::Handle;

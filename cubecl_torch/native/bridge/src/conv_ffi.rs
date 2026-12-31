@@ -4,8 +4,8 @@
 use crate::cache::{PreparedConvEntry, PreparedEntry, PreparedFusedConvEntry};
 use crate::conv::{PreparedConv, PreparedFusedConv, list_conv_candidates, parse_conv_op};
 use crate::device::device;
+use crate::epilogue::ParsedMatmulEpilogue;
 use crate::ffi::{BridgeStatus, fp, guarded, guarded_status, parse_elem, read_cstr};
-use crate::matmul::ParsedMatmulEpilogue;
 use cubecl::with_static_sizes;
 use std::ffi::{CString, c_char};
 

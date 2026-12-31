@@ -2,10 +2,9 @@
 
 use crate::cache::{PreparedEntry, PreparedFusedMatmulEntry, PreparedMatmulEntry};
 use crate::device::device;
+use crate::epilogue::ParsedMatmulEpilogue;
 use crate::ffi::{BridgeStatus, fp, guarded, guarded_status, parse_elem, read_cstr};
-use crate::matmul::{
-    ParsedMatmulEpilogue, PreparedFusedMatmul, PreparedMatmul, list_matmul_candidates,
-};
+use crate::matmul::{PreparedFusedMatmul, PreparedMatmul, list_matmul_candidates};
 use cubecl::with_static_sizes;
 use std::ffi::{CString, c_char};
 
