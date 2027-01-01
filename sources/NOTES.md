@@ -665,3 +665,15 @@ single-barrier 3-trait hook trio to a barrier-indexed, coupled-ready `ComposePro
 - **Fork sync (`matmul-conv-templates`, 2026-12-31):**
   - `sources/cubecl` (upstream `56c1012c571d1ffde8b9dbc95830aad55ef30b02`) → `Enferlain/cubecl` `main` @ `d41fe0b09528c5c7f5657b7941ff52dafc4eb910`
   - `sources/cubek` (upstream `89e86be8f18d9db2a90cea2a36e1ac13fdb249e4`) → `Enferlain/cubek` `main` @ `ad5c871180f33e4a0aa3b654e0e924125f51b599` (includes making `cubek-matmul/tests/analytical_selector_qualification.rs` opt-in via `#[ignore]` / `CUBECL_TORCH_PROBE_DIR` so standalone fork tests pass)
+
+## Cross-architecture qualification fixes (Ada `sm_89` & Blackwell `sm_120`, 2026-12-31)
+
+- **`sources/cubek` (`crates/cubek-reduce/src/kernels/select.rs`, bead `dnf`):**
+  - Capped `hypercube_filling_the_device` to `unit_line_count <= 8` for floating-point (`f32`/`f16`/`bf16`) `Sum`, `Mean`, and `Prod`. On 188-SM Blackwell (`sm_120`), `256x32768` previously split into `hypercube-last-arrival-reduce planes=4 unit_lines=32`, creating long serial per-unit chains outside Triton's FP32 numerical band (`1.1130×`); capping at `unit_lines=8` restored exact parity (`0.9535×` on live Blackwell, `20/20` Stage 3 plain pass). Added a scoped 5-SM virtual hardware matrix (`58, 68, 132, 160, 188` SMs) in `kernels::select::tests`.
+- **`sources/cubek` (`crates/cubek-scan/src/kernels.rs`, bead `arw`):**
+  - Converted `split_scan_decoupled_kernel` lookback polling from per-lane divergent `if active { while flag == 0 { ... } }` to converged plane-wide `sync_plane()` + `plane_any(active && flag == 0u32)` while strictly preserving `Packed32` / `Split64` device Release/Acquire publication ordering and non-commutative combine semantics. Eliminated a deterministic `sm_120` hang (>1800 s → 7.60 s pass; 158/158 core pytest passing on live Blackwell; 0 `synccheck`/`racecheck` hazards on RTX 3080).
+- **Related `cubecl_torch` fixes from the same campaign (outside `sources/`):**
+  - `cubecl_torch/native/bridge/src/composed/retention.rs` (bead `5ue`): switched single-pass `HeldRow` full-domain loads from `streaming=true` (`ld.global.nc.L1::evict_first`) to normal caching (`streaming=false, retained=false`), keeping `evict_last`/`evict_first` for multi-pass `Streaming`. Eliminated L2 thrashing on 48–96 MB L2 GPUs (`var_mean-bfloat16-2048x8192-normal` dropped `23.6 µs (2.79×) → 7.3 µs (0.88×)` on live Blackwell; overall composed median `1.048× → 0.994–1.004×`).
+  - `cubecl_torch/inductor/choices.py`: kept dynamic `planning_hints[numel]` on the same side of `multi_processor_count` on `major >= 10` so Inductor's `32768 → 40960` no-split threshold does not falsely split short dynamic reductions on Blackwell.
+- **Fork sync (Ada/Blackwell qualification, 2027-01-01):**
+  - `sources/cubek` (upstream `89e86be8f18d9db2a90cea2a36e1ac13fdb249e4`) → `Enferlain/cubek` `main` @ `51a0c1902bcff7322e12668fd807b5e012da9497` (`sources/cubecl` unchanged @ `d41fe0b09528c5c7f5657b7941ff52dafc4eb910`)

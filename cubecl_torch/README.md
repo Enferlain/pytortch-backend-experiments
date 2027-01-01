@@ -272,3 +272,23 @@ families stay unchanged.
 with the measured call wrapped in `torch.cuda.nvtx.range_push("target")` / `range_pop()`.
 Nsight Compute fixes clocks, so its durations differ from CUPTI's; use it to compare kernels
 under identical conditions (achieved occupancy, waves per SM, DRAM throughput).
+
+## Cloud GPU and cross-architecture qualification
+
+For architectures not installed locally (Ada `sm_89`, Hopper `sm_90`, Blackwell `sm_100`/`sm_120`):
+
+- **Scoped local extrapolation (`$0`, seconds):** run
+  `.venv/bin/python -m pytest -v cubecl_torch/testing/test_virtual_arch_extrapolation.py`
+  and `cargo test --manifest-path sources/cubek/Cargo.toml -p cubek-reduce kernels::select::tests`
+  when modifying architecture-sensitive selection, split-threshold, cache-hint, or scan/atomic code.
+  They exercise virtual `DeviceProperties` across 58–188 SMs (`sm_86`/`sm_89`/`sm_90`/`sm_100`/`sm_120`)
+  and offline NVRTC compilation across `sm_86`, `sm_89`, `sm_90a`, `sm_100a`, `sm_120a`.
+- **Ephemeral cloud silicon runs:** `Dockerfile.cloud-qual` builds a layered Ubuntu 24.04 + CUDA 13.0
+  image locally (reusing the cached base layer), dry-runs on the local RTX 3080, pushes to a temporary
+  regional Artifact Registry repo, runs `scripts/cloud_qualify.py` on Cloud Run Jobs (or Spot GCE for
+  locked clocks/`ncu`), uploads compact bundles to GCS, and deletes the Artifact Registry repo immediately
+  so idle spend stays `$0.00`. Saved bundles live under `cubecl_torch/testing/results/cloud/`.
+- **Separate verdicts:** `scripts/cloud_qualify.py` reports `execution_status`, `correctness_status`
+  (independent magnitude-invariant RMS/epsilon FP64 contract + nonfinite + dynamic transitions +
+  standalone Stage 1), `triton_band_status` (comparative Triton-relative band preserved verbatim as
+  `pass` / `advisory_drift` / `fail`), and `evidence_status` (`complete` / `partial` / `incomplete`).
