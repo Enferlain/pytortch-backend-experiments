@@ -19,10 +19,10 @@ use crate::kernel::CubeKernel;
 use crate::logging::ServerLogger;
 use crate::memory_management::{ManagedMemoryHandle, MemoryAllocationMode, StreamMemoryReport};
 use crate::server::{
-    BufferBinding, CommunicationTiming, ComputeWait, ConcurrentLaunchOutcome, CopyDescriptor,
-    CubeCount, Handle, KernelArguments, PeerAccess, PreparedKernel, ProfileError, ProfilingToken,
-    Reduction, SendOutcome, SendReport, Server, ServerCommunication, ServerError, ServerStorage,
-    ServerUtilities, StreamAllocator,
+    BufferBinding, CommunicationTiming, ComputeWait, ConcurrentLaunchOutcome,
+    ConcurrentServerAccess, CopyDescriptor, CubeCount, Handle, KernelArguments, PeerAccess,
+    PreparedKernel, ProfileError, ProfilingToken, Reduction, SendOutcome, SendReport, Server,
+    ServerCommunication, ServerError, ServerStorage, ServerUtilities, StreamAllocator,
 };
 use crate::storage::{HostImport, ManagedResource, StorageAllocator};
 
@@ -240,12 +240,31 @@ impl<S: DeferredRunner> Server for DeferredServer<S> {
     }
 
     #[inline]
-    fn try_check_concurrent(&self, handles: &[BufferBinding]) -> Option<Result<(), ServerError>> {
+    fn concurrent_access() -> Option<ConcurrentServerAccess<Self>>
+    where
+        Self: Sized,
+    {
+        S::concurrent_access().map(|_inner| {
+            // SAFETY: `S` explicitly opted into concurrent shared access via
+            // `ConcurrentServerAccess<S>`. `DeferredServer`'s own concurrent
+            // methods only read `self.deferrer.is_idle()`, which reads plain
+            // collection lengths with no unsynchronized interior mutability,
+            // and never re-enter the device handle.
+            unsafe { ConcurrentServerAccess::opt_in() }
+        })
+    }
+
+    #[inline]
+    unsafe fn try_check_concurrent(
+        &self,
+        handles: &[BufferBinding],
+    ) -> Option<Result<(), ServerError>> {
         #[cfg(multi_threading)]
         if !self.deferrer.is_idle() {
             return None;
         }
-        self.inner.try_check_concurrent(handles)
+        // SAFETY: forwarded from caller while deferrer is idle.
+        unsafe { self.inner.try_check_concurrent(handles) }
     }
 
     #[inline]
@@ -367,29 +386,9 @@ impl<S: DeferredRunner> Server for DeferredServer<S> {
     }
 
     #[inline]
-    fn record_concurrent_prepared_failure(
-        &mut self,
-        prepared: &PreparedKernel,
-        bindings: KernelArguments,
-        stream_id: StreamId,
-        error: ServerError,
-    ) {
+    fn drain_concurrent_failures(&mut self) {
+        self.inner.drain_concurrent_failures();
         self.resolve_pending();
-        self.inner
-            .record_concurrent_prepared_failure(prepared, bindings, stream_id, error);
-    }
-
-    #[inline]
-    fn record_concurrent_launch_failure(
-        &mut self,
-        kernel: &dyn CubeKernel,
-        bindings: KernelArguments,
-        stream_id: StreamId,
-        error: ServerError,
-    ) {
-        self.resolve_pending();
-        self.inner
-            .record_concurrent_launch_failure(kernel, bindings, stream_id, error);
     }
 
     #[inline]
@@ -418,7 +417,7 @@ impl<S: DeferredRunner> Server for DeferredServer<S> {
     }
 
     #[inline]
-    fn try_register_external_concurrent(
+    unsafe fn try_register_external_concurrent(
         &self,
         memory: &ManagedMemoryHandle,
         ptr: u64,
@@ -429,8 +428,11 @@ impl<S: DeferredRunner> Server for DeferredServer<S> {
         if !self.deferrer.is_idle() {
             return None;
         }
-        self.inner
-            .try_register_external_concurrent(memory, ptr, size, stream_id)
+        // SAFETY: forwarded from caller while deferrer is idle.
+        unsafe {
+            self.inner
+                .try_register_external_concurrent(memory, ptr, size, stream_id)
+        }
     }
 
     #[inline]

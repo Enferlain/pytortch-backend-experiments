@@ -13,10 +13,11 @@ use cubecl_core::{
     ir::{ElemType, FloatKind, IntKind, MemoryDeviceProperties, UIntKind},
     prelude::*,
     server::{
-        BufferBinding, CommunicationTiming, ComputeWait, ConcurrentLaunchOutcome, CopyDescriptor,
-        Handle, KernelArguments, KernelResource, LaunchError, PeerAccess, PeerBinding,
-        PreparedKernel, ProfileError, ProfilingToken, Reduction, SendOutcome, SendReport,
-        ServerCommunication, ServerError, ServerUtilities, TensorMapBinding, TensorMapMeta,
+        BufferBinding, CommunicationTiming, ComputeWait, ConcurrentLaunchOutcome,
+        ConcurrentServerAccess, CopyDescriptor, Handle, KernelArguments, KernelResource,
+        LaunchError, PeerAccess, PeerBinding, PreparedKernel, ProfileError, ProfilingToken,
+        Reduction, SendOutcome, SendReport, ServerCommunication, ServerError, ServerUtilities,
+        TensorMapBinding, TensorMapMeta,
     },
     zspace::SmallVec,
 };
@@ -480,6 +481,18 @@ impl Server for CudaComputeServer {
         }
     }
 
+    fn concurrent_access() -> Option<ConcurrentServerAccess<Self>>
+    where
+        Self: Sized,
+    {
+        // SAFETY: `CudaComputeServer`'s `try_*_concurrent` methods run only
+        // under the shared device read lock (no `&mut self` active), touch only
+        // immutable device/context/compiled-kernel state, atomic/mutex-guarded
+        // failure queues, and the target stream's per-stream `EventStream`
+        // mutex, and never re-enter any device-handle operation.
+        Some(unsafe { ConcurrentServerAccess::opt_in() })
+    }
+
     unsafe fn try_launch_prepared_concurrent(
         &self,
         prepared: &PreparedKernel,
@@ -526,42 +539,8 @@ impl Server for CudaComputeServer {
         self.dispatch_loaded_concurrent(&id.kernel, loaded, count, bindings, stream_id, launch_mode)
     }
 
-    fn record_concurrent_prepared_failure(
-        &mut self,
-        prepared: &PreparedKernel,
-        bindings: KernelArguments,
-        stream_id: StreamId,
-        error: ServerError,
-    ) {
-        let io = prepared
-            .downcast_backend::<CudaPrepared>(self.device_id)
-            .and_then(|(_, cuda)| cuda.compiled.io.as_deref());
-        let mut written = self.write_set();
-        written.extend(bindings.buffers_written(io).cloned());
-        PeerLaunch::new(&bindings, io).failed(&error);
-        self.fail_writing(stream_id, written, error);
-    }
-
-    fn record_concurrent_launch_failure(
-        &mut self,
-        kernel: &dyn CubeKernel,
-        bindings: KernelArguments,
-        stream_id: StreamId,
-        error: ServerError,
-    ) {
-        let id = ArtifactId {
-            kernel: kernel.id(),
-            variant: (),
-        };
-        let io = self
-            .ctx
-            .get_loaded_concurrent(&id)
-            .and_then(|loaded| loaded.io.clone());
-        let io = io.as_deref();
-        let mut written = self.write_set();
-        written.extend(bindings.buffers_written(io).cloned());
-        PeerLaunch::new(&bindings, io).failed(&error);
-        self.fail_writing(stream_id, written, error);
+    fn drain_concurrent_failures(&mut self) {
+        self.streams.drain_pending_concurrent_failures();
     }
 
     fn check(
@@ -572,7 +551,10 @@ impl Server for CudaComputeServer {
         self.streams.ensure_written(handles.iter())
     }
 
-    fn try_check_concurrent(&self, handles: &[BufferBinding]) -> Option<Result<(), ServerError>> {
+    unsafe fn try_check_concurrent(
+        &self,
+        handles: &[BufferBinding],
+    ) -> Option<Result<(), ServerError>> {
         if !self.streams.has_no_failures() {
             return None;
         }
@@ -626,15 +608,18 @@ impl Server for CudaComputeServer {
         Ok(())
     }
 
-    fn try_register_external_concurrent(
+    unsafe fn try_register_external_concurrent(
         &self,
         memory: &ManagedMemoryHandle,
         ptr: u64,
         size: u64,
         stream_id: StreamId,
     ) -> Option<Result<(), ServerError>> {
+        if !self.streams.has_no_failures() {
+            return None;
+        }
         let mut event_stream = self.streams.lock_stream(&stream_id)?;
-        if event_stream.stream.capturing.is_recording() {
+        if !self.streams.has_no_failures() || event_stream.stream.capturing.is_recording() {
             return None;
         }
         let storage = event_stream
@@ -1291,6 +1276,8 @@ impl CudaComputeServer {
         launch_mode: LaunchMode,
     ) -> ConcurrentLaunchOutcome {
         if launch_mode != LaunchMode::Execute
+            || LaunchPurpose::running() != LaunchPurpose::Work
+            || IssuedLaunch::is_recorded().unwrap_or(false)
             || !self.ctx.profiler.is_empty()
             || !self.streams.has_no_failures()
             || bindings.peers().next().is_some()
@@ -1304,6 +1291,16 @@ impl CudaComputeServer {
             return ConcurrentLaunchOutcome::Fallback;
         }
         if bindings.check_arguments().is_err() {
+            return ConcurrentLaunchOutcome::Fallback;
+        }
+        // Delegate forbidden writes (e.g. read-only imported host memory bound
+        // to a writable slot per compiled IO attributes) to the exclusive
+        // `PeerLaunch::refuse_forbidden_writes` refusal path.
+        if bindings
+            .forbidden_writes(kernel.io.as_deref())
+            .next()
+            .is_some()
+        {
             return ConcurrentLaunchOutcome::Fallback;
         }
         // Every resource must belong to `stream_id`, be allocated, and carry
@@ -1326,7 +1323,10 @@ impl CudaComputeServer {
         let Some(mut event_stream) = self.streams.lock_stream(&stream_id) else {
             return ConcurrentLaunchOutcome::Fallback;
         };
-        if event_stream.stream.capturing.is_recording() {
+        // Re-check after acquiring `event_stream` so a failure published by an
+        // earlier concurrent launch on this stream before releasing its lock
+        // forces fallback to exclusive access (which drains the failure first).
+        if !self.streams.has_no_failures() || event_stream.stream.capturing.is_recording() {
             return ConcurrentLaunchOutcome::Fallback;
         }
         if self.ctx.unsafe_set_current().is_err() {
@@ -1368,6 +1368,15 @@ impl CudaComputeServer {
             }
         }
 
+        let record_failure = |err: ServerError| {
+            let written: Vec<BufferBinding> = bindings
+                .buffers_written(kernel.io.as_deref())
+                .cloned()
+                .collect();
+            self.streams.record_concurrent_failure(written, err);
+            ConcurrentLaunchOutcome::Failed
+        };
+
         let info_by_value = self.ctx.compilation_options().info_by_value;
         let (info_const, _info_guard, info_binding) = if info_by_value {
             let info = &bindings.info;
@@ -1384,7 +1393,7 @@ impl CudaComputeServer {
                         return ConcurrentLaunchOutcome::Fallback;
                     }
                     Err(StageInfoConcurrentError::Failed(err)) => {
-                        return ConcurrentLaunchOutcome::Failed(err);
+                        return record_failure(err);
                     }
                 }
             }
@@ -1405,7 +1414,7 @@ impl CudaComputeServer {
                         return ConcurrentLaunchOutcome::Fallback;
                     }
                     Err(StageInfoConcurrentError::Failed(err)) => {
-                        return ConcurrentLaunchOutcome::Failed(err);
+                        return record_failure(err);
                     }
                 }
             }
@@ -1425,7 +1434,7 @@ impl CudaComputeServer {
             (x, y, z),
             &mut resources,
         ) {
-            return ConcurrentLaunchOutcome::Failed(err.into());
+            return record_failure(err.into());
         }
 
         if !event_stream.stream.capturing.is_recording()

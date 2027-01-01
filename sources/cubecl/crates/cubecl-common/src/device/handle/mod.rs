@@ -49,7 +49,7 @@ pub struct DeviceHandle<S: ?Sized, I: DeviceHandleSpec = Inner> {
     handle: I,
     service: ServiceId,
     cast: fn(&mut dyn Any) -> &mut S,
-    cast_ref: fn(&dyn Any) -> &S,
+    cast_ref: Option<fn(&dyn Any) -> &S>,
 }
 
 impl<S: ?Sized, I: DeviceHandleSpec> Clone for DeviceHandle<S, I> {
@@ -70,13 +70,6 @@ fn downcast<S: 'static>(state: &mut dyn Any) -> &mut S {
         .expect("State type mismatch in the device registry")
 }
 
-/// Shared counterpart to [`downcast`].
-fn downcast_ref<S: 'static>(state: &dyn Any) -> &S {
-    state
-        .downcast_ref::<S>()
-        .expect("State type mismatch in the device registry")
-}
-
 #[allow(missing_docs)]
 impl<S: DeviceService, I: DeviceHandleSpec> DeviceHandle<S, I> {
     pub fn insert(device_id: DeviceId, service: S) -> Result<Self, ServiceCreationError> {
@@ -84,7 +77,7 @@ impl<S: DeviceService, I: DeviceHandleSpec> DeviceHandle<S, I> {
             handle: I::insert::<S>(device_id, service)?,
             service: ServiceId::of::<S>(device_id),
             cast: downcast::<S>,
-            cast_ref: downcast_ref::<S>,
+            cast_ref: None,
         })
     }
 
@@ -93,7 +86,7 @@ impl<S: DeviceService, I: DeviceHandleSpec> DeviceHandle<S, I> {
             handle: I::new::<S>(device_id),
             service: ServiceId::of::<S>(device_id),
             cast: downcast::<S>,
-            cast_ref: downcast_ref::<S>,
+            cast_ref: None,
         }
     }
 
@@ -108,7 +101,7 @@ impl<S: DeviceService, I: DeviceHandleSpec> DeviceHandle<S, I> {
             handle,
             service: ServiceId::of::<S>(device_id),
             cast: downcast::<S>,
-            cast_ref: downcast_ref::<S>,
+            cast_ref: None,
         })
     }
 
@@ -164,12 +157,13 @@ impl<S: ?Sized + 'static, I: DeviceHandleSpec> DeviceHandle<S, I> {
         self.handle.blocks()
     }
 
-    /// The same service, seen as `T`: `cast` and `cast_ref` turn the state this
-    /// handle already reaches into a `T`, once per task, on the thread that runs it.
+    /// The same service, seen as `T`: `cast` turns the state this handle already
+    /// reaches into `&mut T`, and `cast_ref` (when `Some`) enables shared `&T`
+    /// access via [`try_submit_shared`](Self::try_submit_shared).
     pub fn seen_as<T: ?Sized>(
         self,
         cast: fn(&mut dyn Any) -> &mut T,
-        cast_ref: fn(&dyn Any) -> &T,
+        cast_ref: Option<fn(&dyn Any) -> &T>,
     ) -> DeviceHandle<T, I> {
         DeviceHandle {
             handle: self.handle,
@@ -223,8 +217,10 @@ impl<S: ?Sized + 'static, I: DeviceHandleSpec> DeviceHandle<S, I> {
         &self,
         task: T,
     ) -> Option<Result<R, CallError>> {
-        let cast_ref = self.cast_ref;
-        // SAFETY: caller upholds `DeviceHandleSpec::try_submit_shared` contract.
+        let cast_ref = self.cast_ref?;
+        // SAFETY: caller upholds `DeviceHandleSpec::try_submit_shared` contract,
+        // and `cast_ref` is only populated when the concrete service opted into
+        // concurrent shared access.
         unsafe {
             self.handle
                 .try_submit_shared(move |state| task(cast_ref(state)))

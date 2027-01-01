@@ -608,3 +608,279 @@ fn concurrent_same_bound_stream_serializes_cleanly() {
         }
     }
 }
+
+/// F03 regression: warm and prepared concurrent launches on a bound stream must
+/// delegate forbidden writes to read-only imported host memory to the exclusive
+/// refusal path (`IoError::HostMemoryRefused`) and leave host bytes untouched.
+#[test]
+fn concurrent_warm_and_prepared_launch_refuse_forbidden_host_memory_writes() {
+    use cubecl_common::bytes::Bytes;
+    use cubecl_server::server::{IoError, ServerError};
+    use cubecl_server::storage::{HOST_MEMORY_ALIGNMENT_BYTES, HostRange};
+
+    let (client, _context) = setup();
+    if !client.features().host_memory_import {
+        return;
+    }
+
+    let word_count = HOST_MEMORY_ALIGNMENT_BYTES / 4;
+    let owned = Owned::new();
+    let stream_id = unsafe { client.bind_stream(owned.stream as u64) }.unwrap();
+
+    // Warm up and prepare `add_one` on the bound stream so both warm `launch`
+    // and `launch_prepared` enter `dispatch_loaded_concurrent`.
+    let (in_h, out_h, prepared) = stream_id.executes(|| {
+        let in_h = unsafe { client.register_external(owned.input, (N * 4) as u64) }.unwrap();
+        let out_h = unsafe { client.register_external(owned.output, (N * 4) as u64) }.unwrap();
+        let prep = add_one::prepare(
+            &client,
+            CubeDim::new_1d(256),
+            unsafe { BufferArg::from_raw_parts(in_h.clone(), word_count) },
+            unsafe { BufferArg::from_raw_parts(out_h.clone(), word_count) },
+        )
+        .expect("prepare succeeds");
+        unsafe {
+            add_one::launch(
+                &client,
+                CubeCount::new_1d((word_count as u32).div_ceil(256)),
+                CubeDim::new_1d(256),
+                BufferArg::from_raw_parts(in_h.clone(), word_count),
+                BufferArg::from_raw_parts(out_h.clone(), word_count),
+            );
+        }
+        client.check(&[in_h.clone(), out_h.clone()]).unwrap();
+        (in_h, out_h, prep)
+    });
+
+    let mut host_mem =
+        Bytes::zeroed_aligned(HOST_MEMORY_ALIGNMENT_BYTES, HOST_MEMORY_ALIGNMENT_BYTES).unwrap();
+    for (idx, chunk) in host_mem.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        *chunk = (idx as u32 ^ 0x5a5a_a5a5).to_le_bytes();
+    }
+    let expected_bytes = host_mem.to_vec();
+    let host_arc = std::sync::Arc::new(host_mem);
+
+    fn is_host_memory_refused(err: &ServerError) -> bool {
+        match err {
+            ServerError::Io(IoError::HostMemoryRefused { .. }) => true,
+            ServerError::Unwritten { root, .. } => is_host_memory_refused(root),
+            ServerError::Several { errors, .. } => errors.iter().any(is_host_memory_refused),
+            _ => false,
+        }
+    }
+
+    // 1. Warm launch writing to imported read-only host memory must be refused.
+    stream_id.executes(|| {
+        let range =
+            HostRange::new(host_arc.clone(), 0..HOST_MEMORY_ALIGNMENT_BYTES as u64).unwrap();
+        let host_handle = client.import_host_memory(range).unwrap();
+        unsafe {
+            add_one::launch(
+                &client,
+                CubeCount::new_1d((word_count as u32).div_ceil(256)),
+                CubeDim::new_1d(256),
+                BufferArg::from_raw_parts(in_h.clone(), word_count),
+                BufferArg::from_raw_parts(host_handle.clone(), word_count),
+            );
+        }
+        let err = client
+            .check([&host_handle])
+            .expect_err("warm launch writing read-only host memory must be refused");
+        assert!(
+            is_host_memory_refused(&err),
+            "expected HostMemoryRefused for warm launch, got: {err:?}"
+        );
+    });
+    unsafe { result::stream::synchronize(owned.stream).unwrap() };
+    assert_eq!(
+        &host_arc[..],
+        expected_bytes.as_slice(),
+        "warm launch modified read-only host memory"
+    );
+
+    // 2. Prepared launch writing to imported read-only host memory must be refused.
+    stream_id.executes(|| {
+        let range =
+            HostRange::new(host_arc.clone(), 0..HOST_MEMORY_ALIGNMENT_BYTES as u64).unwrap();
+        let host_handle = client.import_host_memory(range).unwrap();
+        unsafe {
+            add_one::launch_prepared(
+                &client,
+                &prepared,
+                CubeCount::new_1d((word_count as u32).div_ceil(256)),
+                BufferArg::from_raw_parts(in_h.clone(), word_count),
+                BufferArg::from_raw_parts(host_handle.clone(), word_count),
+            );
+        }
+        let err = client
+            .check([&host_handle])
+            .expect_err("prepared launch writing read-only host memory must be refused");
+        assert!(
+            is_host_memory_refused(&err),
+            "expected HostMemoryRefused for prepared launch, got: {err:?}"
+        );
+    });
+    unsafe { result::stream::synchronize(owned.stream).unwrap() };
+    assert_eq!(
+        &host_arc[..],
+        expected_bytes.as_slice(),
+        "prepared launch modified read-only host memory"
+    );
+
+    stream_id.executes(|| {
+        client.unregister_external(in_h).unwrap();
+        client.unregister_external(out_h).unwrap();
+    });
+    owned.release();
+}
+
+/// F04 regression: a deterministic post-submission `cuLaunchKernel` failure on
+/// the concurrent path (`CubeCount::Static(u32::MAX, 1, 1)`) publishes its
+/// failure before releasing stream/shared locks, so neither `check()` nor a
+/// downstream consumer launch can observe an empty failure graph or overwrite
+/// downstream memory, and the failed launch is never retried.
+#[test]
+fn concurrent_launch_failure_publishes_without_window_or_retry() {
+    let (client, _context) = setup();
+    let owned = Owned::new();
+    let final_ptr = unsafe { result::malloc_sync(N * 4).unwrap() };
+    let stream_id = unsafe { client.bind_stream(owned.stream as u64) }.unwrap();
+
+    let (in_h, mid_h, final_h, prepared) = stream_id.executes(|| {
+        let in_h = unsafe { client.register_external(owned.input, (N * 4) as u64) }.unwrap();
+        let mid_h = unsafe { client.register_external(owned.output, (N * 4) as u64) }.unwrap();
+        let final_h = unsafe { client.register_external(final_ptr, (N * 4) as u64) }.unwrap();
+        let prep = add_one::prepare(
+            &client,
+            CubeDim::new_1d(256),
+            unsafe { BufferArg::from_raw_parts(in_h.clone(), N) },
+            unsafe { BufferArg::from_raw_parts(mid_h.clone(), N) },
+        )
+        .expect("prepare succeeds");
+        // Warm up once so warm `launch` and `launch_prepared` both take the
+        // concurrent per-stream path.
+        unsafe {
+            add_one::launch(
+                &client,
+                CubeCount::new_1d((N / 256) as u32),
+                CubeDim::new_1d(256),
+                BufferArg::from_raw_parts(in_h.clone(), N),
+                BufferArg::from_raw_parts(mid_h.clone(), N),
+            );
+        }
+        client.check(&[in_h.clone(), mid_h.clone()]).unwrap();
+        (in_h, mid_h, final_h, prep)
+    });
+
+    // Seed `mid` and `final` with distinct sentinel patterns.
+    let mid_sentinel = vec![0x1111_2222u32; N];
+    let final_sentinel = vec![0x3333_4444u32; N];
+    unsafe {
+        result::memcpy_htod_async(owned.output, &mid_sentinel, owned.stream).unwrap();
+        result::memcpy_htod_async(final_ptr, &final_sentinel, owned.stream).unwrap();
+        result::stream::synchronize(owned.stream).unwrap();
+    }
+
+    // 1. Prepared concurrent launch with invalid grid dim fails deterministically
+    // in `cuLaunchKernel`, taints `mid_h`, skips consumer `mid_h -> final_h`, and
+    // propagates the failure to `final_h` without touching `final_ptr`.
+    stream_id.executes(|| {
+        unsafe {
+            add_one::launch_prepared(
+                &client,
+                &prepared,
+                CubeCount::Static(1, u32::MAX, 1),
+                BufferArg::from_raw_parts(in_h.clone(), N),
+                BufferArg::from_raw_parts(mid_h.clone(), N),
+            );
+        }
+        let mid_err = client
+            .check([&mid_h])
+            .expect_err("failed prepared concurrent launch must taint its output");
+        assert!(
+            mid_err.to_string().contains("INVALID") || mid_err.to_string().contains("launch"),
+            "unexpected prepared failure error: {mid_err}"
+        );
+        // Consumer reading tainted `mid_h` must be skipped and propagate error to `final_h`.
+        unsafe {
+            add_one::launch_prepared(
+                &client,
+                &prepared,
+                CubeCount::new_1d((N / 256) as u32),
+                BufferArg::from_raw_parts(mid_h.clone(), N),
+                BufferArg::from_raw_parts(final_h.clone(), N),
+            );
+        }
+        client
+            .check([&final_h])
+            .expect_err("consumer of tainted concurrent output must propagate failure");
+    });
+
+    let mut got_mid = vec![0u32; N];
+    let mut got_final = vec![0u32; N];
+    unsafe {
+        result::memcpy_dtoh_async(&mut got_mid, owned.output, owned.stream).unwrap();
+        result::memcpy_dtoh_async(&mut got_final, final_ptr, owned.stream).unwrap();
+        result::stream::synchronize(owned.stream).unwrap();
+    }
+    assert_eq!(got_mid, mid_sentinel, "failed prepared launch wrote mid");
+    assert_eq!(
+        got_final, final_sentinel,
+        "skipped consumer overwrote final buffer"
+    );
+
+    // 2. Repair `mid_h` and `final_h` with valid launches so failure graph is empty
+    // again, then inject the same deterministic failure through warm `add_one::launch`.
+    stream_id.executes(|| {
+        unsafe {
+            add_one::launch_prepared(
+                &client,
+                &prepared,
+                CubeCount::new_1d((N / 256) as u32),
+                BufferArg::from_raw_parts(in_h.clone(), N),
+                BufferArg::from_raw_parts(mid_h.clone(), N),
+            );
+            add_one::launch_prepared(
+                &client,
+                &prepared,
+                CubeCount::new_1d((N / 256) as u32),
+                BufferArg::from_raw_parts(mid_h.clone(), N),
+                BufferArg::from_raw_parts(final_h.clone(), N),
+            );
+        }
+        client.check(&[mid_h.clone(), final_h.clone()]).unwrap();
+
+        unsafe {
+            add_one::launch(
+                &client,
+                CubeCount::Static(1, u32::MAX, 1),
+                CubeDim::new_1d(256),
+                BufferArg::from_raw_parts(in_h.clone(), N),
+                BufferArg::from_raw_parts(mid_h.clone(), N),
+            );
+        }
+        client
+            .check([&mid_h])
+            .expect_err("failed warm concurrent launch must taint its output");
+        // Repair before exit so subsequent tests in this binary observe a clean failure graph.
+        unsafe {
+            add_one::launch_prepared(
+                &client,
+                &prepared,
+                CubeCount::new_1d((N / 256) as u32),
+                BufferArg::from_raw_parts(in_h.clone(), N),
+                BufferArg::from_raw_parts(mid_h.clone(), N),
+            );
+        }
+        client.check([&mid_h]).unwrap();
+
+        client.unregister_external(in_h).unwrap();
+        client.unregister_external(mid_h).unwrap();
+        client.unregister_external(final_h).unwrap();
+    });
+    unsafe {
+        result::stream::synchronize(owned.stream).unwrap();
+        result::free_sync(final_ptr).unwrap();
+    }
+    owned.release();
+}

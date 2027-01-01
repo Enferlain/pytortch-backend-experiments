@@ -1,6 +1,7 @@
 use alloc::boxed::Box;
 use core::any::{Any, TypeId};
 use core::cell::{Cell, UnsafeCell};
+use core::marker::PhantomData;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use hashbrown::HashMap;
 use parking_lot::RawRwLock;
@@ -49,6 +50,9 @@ unsafe impl<T: Send> Sync for ReentrantRwLock<T> {}
 
 struct ReentrantWriteGuard<'a, T> {
     lock: &'a ReentrantRwLock<T>,
+    /// Thread-affine: `Drop` mutates `writer_depth: Cell<usize>` and must
+    /// release the exclusive lock on the thread that acquired it.
+    _not_send: PhantomData<*const ()>,
 }
 
 impl<T> Drop for ReentrantWriteGuard<'_, T> {
@@ -69,6 +73,8 @@ impl<T> Drop for ReentrantWriteGuard<'_, T> {
 
 struct ReentrantReadGuard<'a, T> {
     lock: &'a ReentrantRwLock<T>,
+    /// Thread-affine: shared lock must be released on the acquiring thread.
+    _not_send: PhantomData<*const ()>,
 }
 
 impl<T> Drop for ReentrantReadGuard<'_, T> {
@@ -92,12 +98,18 @@ impl<T> ReentrantRwLock<T> {
         let tid = current_thread_tag();
         if self.writer_owner.load(Ordering::Relaxed) == tid {
             self.writer_depth.set(self.writer_depth.get() + 1);
-            return ReentrantWriteGuard { lock: self };
+            return ReentrantWriteGuard {
+                lock: self,
+                _not_send: PhantomData,
+            };
         }
         self.raw.lock_exclusive();
         self.writer_owner.store(tid, Ordering::Relaxed);
         self.writer_depth.set(1);
-        ReentrantWriteGuard { lock: self }
+        ReentrantWriteGuard {
+            lock: self,
+            _not_send: PhantomData,
+        }
     }
 
     fn try_read(&self) -> Option<ReentrantReadGuard<'_, T>> {
@@ -106,7 +118,10 @@ impl<T> ReentrantRwLock<T> {
             return None;
         }
         self.raw.lock_shared();
-        Some(ReentrantReadGuard { lock: self })
+        Some(ReentrantReadGuard {
+            lock: self,
+            _not_send: PhantomData,
+        })
     }
 }
 
@@ -291,8 +306,20 @@ impl ReentrantMutexDeviceHandle {
         let id = TypeId::of::<S>();
 
         let state = lock.lock.lock.write();
+        // Check existence without retaining any reference to `map` across
+        // `state_new.utilities()`, which is a service-provided callback that
+        // may reentrantly access the registry on the same device.
+        let already_registered = unsafe { (&*state.lock.data.get()).map.contains_key(&id) };
+        if already_registered {
+            core::mem::drop(state);
+            return Err(alloc::format!(
+                "A server is still registered for device {device:?}"
+            ));
+        }
+        let utilities = state_new.utilities();
+        let any: Box<dyn Any + Send + 'static> = Box::new(state_new);
         // SAFETY: `state` holds the exclusive lock; the `&mut` reference is
-        // confined to this block.
+        // confined to this block after `state_new.utilities()` has returned.
         let result = unsafe {
             let map = &mut (&mut *state.lock.data.get()).map;
             if map.contains_key(&id) {
@@ -300,8 +327,6 @@ impl ReentrantMutexDeviceHandle {
                     "A server is still registered for device {device:?}"
                 ))
             } else {
-                let utilities = state_new.utilities();
-                let any: Box<dyn Any + Send + 'static> = Box::new(state_new);
                 map.insert(
                     id,
                     ReentrantMutexDeviceState {
@@ -637,5 +662,66 @@ mod tests {
             })
         };
         assert_eq!(res.unwrap().unwrap(), 1);
+    }
+
+    /// Compile-time assertion that exclusive/shared guards are thread-affine
+    /// (`!Send`), preventing `Drop` from running on a different thread than the
+    /// acquirer (which would race on `writer_depth: Cell<usize>` and unlock
+    /// `RawRwLock` from the wrong thread).
+    #[test]
+    fn test_guards_are_not_send() {
+        trait NotSendFallback {
+            const IS_SEND: bool = false;
+        }
+        impl<T: ?Sized> NotSendFallback for T {}
+
+        struct SendProbe<T: ?Sized>(PhantomData<T>);
+        impl<T: Send + ?Sized> SendProbe<T> {
+            const IS_SEND: bool = true;
+        }
+
+        const {
+            assert!(SendProbe::<usize>::IS_SEND);
+            assert!(!SendProbe::<ReentrantWriteGuard<'static, ()>>::IS_SEND);
+            assert!(!SendProbe::<ReentrantReadGuard<'static, ()>>::IS_SEND);
+            assert!(!SendProbe::<DeviceGuard<'static>>::IS_SEND);
+        }
+    }
+
+    /// `insert()` must not retain any borrow of the device state map across
+    /// `state_new.utilities()`, which may reentrantly register or access
+    /// another service on the same device.
+    #[test]
+    fn test_insert_utilities_callback_may_reenter_registry() {
+        struct ReentrantUtilitiesSvc {
+            device: DeviceId,
+        }
+
+        impl DeviceService for ReentrantUtilitiesSvc {
+            fn init(device: DeviceId) -> Self {
+                Self { device }
+            }
+
+            fn utilities(&self) -> ServerUtilitiesHandle {
+                // Reentrantly insert and access a sibling service on the same
+                // device while `insert::<ReentrantUtilitiesSvc>` is running.
+                let sibling = ReentrantMutexDeviceHandle::insert(self.device, Svc2)
+                    .expect("sibling insert should succeed");
+                sibling.with_lock(|_| {});
+                Arc::new(())
+            }
+        }
+
+        let device = DeviceId {
+            type_id: 99,
+            index_id: 103,
+        };
+        let handle = ReentrantMutexDeviceHandle::insert(device, ReentrantUtilitiesSvc { device })
+            .expect("outer insert should succeed");
+        handle.with_lock(|any| {
+            let svc = any.downcast_ref::<ReentrantUtilitiesSvc>().unwrap();
+            assert_eq!(svc.device, device);
+        });
+        assert!(ReentrantMutexDeviceHandle::try_get::<Svc2>(device).is_some());
     }
 }

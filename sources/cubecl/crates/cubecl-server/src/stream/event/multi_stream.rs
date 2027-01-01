@@ -6,9 +6,46 @@ use crate::logging::ServerLogger;
 use crate::memory_management::ManagedMemoryBinding;
 use crate::server::{BufferBinding, ServerError};
 use crate::stream::{PoolTainter, StreamPool, TainterLender};
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use cubecl_environment::stream::StreamId;
-use cubecl_environment::sync::MutexGuard;
+use cubecl_environment::sync::{Mutex, MutexGuard};
 use std::sync::Arc;
+
+/// A failure produced on a concurrent per-stream launch path, staged atomically
+/// while the failing thread still holds its target stream mutex and shared
+/// device read lock, and drained into [`PoolTainter`] before any subsequent
+/// exclusive operation runs.
+#[derive(Debug)]
+struct PendingConcurrentFailure {
+    written: Vec<BufferBinding>,
+    error: ServerError,
+}
+
+#[derive(Debug, Default)]
+struct PendingConcurrentFailures {
+    count: AtomicUsize,
+    queue: Mutex<Vec<PendingConcurrentFailure>>,
+}
+
+impl PendingConcurrentFailures {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.count.load(Ordering::Acquire) == 0
+    }
+
+    fn push(&self, written: Vec<BufferBinding>, error: ServerError) {
+        let mut queue = self.queue.lock();
+        queue.push(PendingConcurrentFailure { written, error });
+        self.count.fetch_add(1, Ordering::Release);
+    }
+
+    fn take_all(&mut self) -> Vec<PendingConcurrentFailure> {
+        let items = core::mem::take(self.queue.get_mut());
+        self.count.store(0, Ordering::Release);
+        items
+    }
+}
 
 /// A device's streams, each ordered after the work of the others through the backend's events,
 /// and the failures their memory carries.
@@ -44,6 +81,9 @@ pub struct MultiStream<B: EventStreamSyncer> {
     gc: GarbageCollector<B>,
     tainter: PoolTainter<EventStreamCreator<B>>,
     aligner: Aligner<B>,
+    /// Failures published by concurrent per-stream launches before releasing
+    /// their stream and shared device locks, drained on every exclusive entry.
+    pending_concurrent: PendingConcurrentFailures,
 }
 
 impl<B: EventStreamSyncer> MultiStream<B> {
@@ -58,6 +98,7 @@ impl<B: EventStreamSyncer> MultiStream<B> {
             gc: GarbageCollector::new(),
             tainter: PoolTainter::new(pool, logger),
             aligner: Aligner::new(),
+            pending_concurrent: PendingConcurrentFailures::default(),
         }
     }
 
@@ -69,6 +110,7 @@ impl<B: EventStreamSyncer> MultiStream<B> {
     /// Gives `stream`, built around a stream the caller owns, a slot of its own
     /// (see [`StreamPool::bind`]), and returns the id that reaches it.
     pub fn bind(&mut self, stream: B::Stream) -> StreamId {
+        self.drain_pending_concurrent_failures();
         self.tainter.pool_mut().bind(EventStream::new(stream))
     }
 
@@ -85,12 +127,41 @@ impl<B: EventStreamSyncer> MultiStream<B> {
     /// The backend stream on `stream_id`'s slot, when it was created. Never creates one: on
     /// CUDA and HIP a stream binds to whichever context is current.
     pub fn get_mut(&mut self, stream_id: &StreamId) -> Option<&mut B::Stream> {
+        self.drain_pending_concurrent_failures();
         Some(self.tainter.pool_mut().get_mut(stream_id)?.stream_mut())
     }
 
-    /// Whether the device's failure graph is currently empty (no active failures on any stream).
+    /// Whether the device's failure graph is currently empty and no concurrent
+    /// per-stream failures are waiting to be drained.
+    #[inline]
     pub fn has_no_failures(&self) -> bool {
-        self.tainter.parts().graph.is_empty()
+        self.tainter.parts().graph.is_empty() && self.pending_concurrent.is_empty()
+    }
+
+    /// Publishes a failure encountered on the concurrent per-stream launch path
+    /// while the caller still holds the target stream mutex and shared device
+    /// read lock. Any subsequent concurrent operation sees
+    /// [`has_no_failures`](Self::has_no_failures) == `false` and falls back to
+    /// exclusive access, which drains this failure into the failure graph
+    /// before executing.
+    pub fn record_concurrent_failure(&self, written: Vec<BufferBinding>, error: ServerError) {
+        self.pending_concurrent.push(written, error);
+    }
+
+    /// Applies any failures published on the concurrent per-stream path into
+    /// the device failure graph. Zero-cost on the common path when empty.
+    #[inline]
+    pub fn drain_pending_concurrent_failures(&mut self) {
+        if !self.pending_concurrent.is_empty() {
+            self.drain_pending_concurrent_failures_slow();
+        }
+    }
+
+    #[cold]
+    fn drain_pending_concurrent_failures_slow(&mut self) {
+        for failure in self.pending_concurrent.take_all() {
+            self.tainter.taint(failure.error, failure.written.iter());
+        }
     }
 
     /// Locks the stream on `stream_id`'s slot for concurrent per-stream access under a shared
@@ -110,6 +181,7 @@ impl<B: EventStreamSyncer> MultiStream<B> {
         stream_id: StreamId,
         handles: impl Iterator<Item = &'a BufferBinding>,
     ) -> Result<ResolvedStreams<'_, B>, ServerError> {
+        self.drain_pending_concurrent_failures();
         let (pinned, cursor) = self.aligner.align(&mut self.tainter, stream_id, handles)?;
         Ok(ResolvedStreams::new(
             &mut self.tainter,
@@ -128,9 +200,10 @@ impl<B: EventStreamSyncer> MultiStream<B> {
     /// [`ServerError::Several`] naming every failure the buffers carry, each once however many
     /// buffers carry it, and every buffer that was never allocated.
     pub fn ensure_written<'a>(
-        &self,
+        &mut self,
         handles: impl Iterator<Item = &'a BufferBinding>,
     ) -> Result<(), ServerError> {
+        self.drain_pending_concurrent_failures();
         self.tainter.ensure_written(handles)
     }
 
@@ -141,18 +214,21 @@ impl<B: EventStreamSyncer> MultiStream<B> {
         error: ServerError,
         written: impl Iterator<Item = &'a BufferBinding>,
     ) {
+        self.drain_pending_concurrent_failures();
         self.tainter.taint(error, written);
     }
 
     /// Release every failure on the bytes the bindings in `written` name: work that writes them
     /// has been enqueued.
     pub fn written<'a>(&mut self, written: impl Iterator<Item = &'a BufferBinding>) {
+        self.drain_pending_concurrent_failures();
         self.tainter.written(written);
     }
 
     /// Record `error` as the reason `memory` was never allocated, so a read of it reports that
     /// error.
     pub fn fail_unallocated(&mut self, memory: &ManagedMemoryBinding, error: ServerError) {
+        self.drain_pending_concurrent_failures();
         self.tainter.fail_unallocated(memory, error);
     }
 }
@@ -161,6 +237,7 @@ impl<B: EventStreamSyncer> TainterLender for MultiStream<B> {
     type Creator = EventStreamCreator<B>;
 
     fn lend_tainter(&mut self) -> &mut PoolTainter<Self::Creator> {
+        self.drain_pending_concurrent_failures();
         &mut self.tainter
     }
 }
@@ -269,5 +346,165 @@ mod tests {
         assert!(!retained.is_empty(), "the capture holds the binding");
         drop(retained);
         assert!(observer.is_free(), "the collector held nothing of it");
+    }
+
+    #[cfg(feature = "storage-bytes")]
+    #[test_log::test]
+    fn pending_concurrent_failure_blocks_fast_path_and_drains_before_exclusive_ops() {
+        use crate::memory_management::{
+            ErrorGraph, FailureId, MemoryConfiguration, MemoryManagement, MemoryManagementOptions,
+            PageUpdate,
+        };
+        use crate::storage::BytesStorage;
+        use crate::stream::{StreamCapture, Tainter};
+        use alloc::string::ToString;
+        use alloc::vec;
+        use cubecl_environment::backtrace::BackTrace;
+        use cubecl_ir::MemoryDeviceProperties;
+        use cubecl_runtime::server::DeviceCaptures;
+
+        #[derive(Debug)]
+        struct TaintingStream {
+            memory: MemoryManagement<BytesStorage>,
+            capturing: StreamCapture,
+        }
+
+        impl Tainter for TaintingStream {
+            fn failure(&self, binding: &BufferBinding) -> Option<FailureId> {
+                self.memory.failure(&binding.memory, binding.range())
+            }
+            fn taint(
+                &mut self,
+                binding: &BufferBinding,
+                failure: FailureId,
+                failures: &mut ErrorGraph,
+            ) {
+                self.memory
+                    .taint(&binding.memory, binding.range(), failure, failures);
+            }
+            fn written(&mut self, binding: &BufferBinding, failures: &mut ErrorGraph) {
+                self.memory
+                    .written(&binding.memory, binding.range(), failures);
+            }
+        }
+
+        struct TaintingSyncer {
+            captures: DeviceCaptures,
+            logger: Arc<ServerLogger>,
+        }
+
+        impl EventStreamSyncer for TaintingSyncer {
+            type Stream = TaintingStream;
+            type Event = ();
+            fn create_stream(&self) -> Result<Self::Stream, ServerError> {
+                let properties = MemoryDeviceProperties::new(1024, 16);
+                let memory = MemoryManagement::from_configuration(
+                    BytesStorage::default(),
+                    &properties,
+                    MemoryConfiguration::ExclusivePages,
+                    self.logger.clone(),
+                    MemoryManagementOptions::new("tainting"),
+                );
+                Ok(TaintingStream {
+                    memory,
+                    capturing: StreamCapture::new(&self.captures),
+                })
+            }
+            fn flush(_stream: &mut Self::Stream) -> Self::Event {}
+            fn sync_device(
+                _stream: &mut Self::Stream,
+                _event: Self::Event,
+            ) -> Result<(), ServerError> {
+                Ok(())
+            }
+            fn sync_host(_event: Self::Event) -> Result<(), ServerError> {
+                Ok(())
+            }
+            fn capturing_mut(stream: &mut Self::Stream) -> &mut StreamCapture {
+                &mut stream.capturing
+            }
+            fn handle_cursor(_stream: &Self::Stream, _handle: &BufferBinding) -> u64 {
+                0
+            }
+        }
+
+        let logger = Arc::new(ServerLogger::default());
+        let mut streams = MultiStream::new(
+            logger.clone(),
+            TaintingSyncer {
+                captures: DeviceCaptures::default(),
+                logger,
+            },
+            MAX_STREAM_COUNT,
+        );
+        streams.resolve(PRODUCER, [].into_iter()).unwrap();
+
+        let alloc = |streams: &mut MultiStream<TaintingSyncer>| {
+            let handle = Handle::new(service(), PRODUCER, 16);
+            let mut failures = ErrorGraph::default();
+            let memory = &mut streams.get_mut(&PRODUCER).unwrap().memory;
+            let reserved = memory
+                .reserve(16, PageUpdate::Allow, &mut failures)
+                .unwrap();
+            memory.bind(reserved, handle.memory.clone(), 0, &mut failures);
+            (handle.clone().binding(), handle)
+        };
+
+        let (binding, _keep1) = alloc(&mut streams);
+        assert!(streams.has_no_failures());
+
+        // Publish a concurrent failure WITHOUT calling `drain_pending_concurrent_failures()`,
+        // simulating another thread observing state between read-lock drop and write-lock drain.
+        let err = ServerError::Generic {
+            reason: "injected concurrent launch failure".into(),
+            backtrace: BackTrace::capture(),
+        };
+        streams.record_concurrent_failure(vec![binding.clone()], err.clone());
+        assert!(
+            !streams.has_no_failures(),
+            "pending concurrent failure must immediately close the concurrent fast path"
+        );
+
+        // An exclusive `ensure_written` arriving before the failing thread's drain must
+        // drain and surface the exact failure instead of observing an empty failure graph.
+        let got = streams
+            .ensure_written([&binding].into_iter())
+            .expect_err("ensure_written must observe pending concurrent failure");
+        assert!(
+            got.to_string()
+                .contains("injected concurrent launch failure"),
+            "unexpected error: {got}"
+        );
+
+        // Clear the first failure via `written`, then verify `lend_tainter()` / `read_failure()`
+        // also drains pending concurrent failures before checking inputs.
+        streams.written([&binding].into_iter());
+        assert!(streams.has_no_failures());
+
+        let (binding2, _keep2) = alloc(&mut streams);
+        streams.record_concurrent_failure(vec![binding2.clone()], err.clone());
+        assert!(!streams.has_no_failures());
+        let found = streams
+            .lend_tainter()
+            .read_failure([&binding2].into_iter())
+            .expect("lend_tainter() must drain pending concurrent failures before read_failure()");
+        assert!(
+            found
+                .error
+                .to_string()
+                .contains("injected concurrent launch failure"),
+            "unexpected read_failure error: {}",
+            found.error
+        );
+        streams.written([&binding2].into_iter());
+        assert!(streams.has_no_failures());
+
+        // Verify an exclusive `written()` arriving before the failing thread's drain
+        // drains the earlier failure FIRST and then cleanly repairs the buffer.
+        streams.record_concurrent_failure(vec![binding2.clone()], err);
+        streams.written([&binding2].into_iter());
+        streams.drain_pending_concurrent_failures();
+        assert!(streams.has_no_failures());
+        streams.ensure_written([&binding2].into_iter()).unwrap();
     }
 }

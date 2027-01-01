@@ -290,8 +290,8 @@ impl Launcher<'_> {
         launch_mode: LaunchMode,
     ) {
         let stream_id = self.stream_id;
-        // SAFETY: `try_launch_concurrent` only touches immutable device state
-        // and `stream_id`'s per-stream mutex under the shared device read lock.
+        // SAFETY: `DeviceHandle::try_submit_shared` only invokes the closure
+        // when the concrete server opted in via `Server::concurrent_access()`.
         if let Some(res) = unsafe {
             self.client.device().try_submit_shared(|state| {
                 issued.run(|| {
@@ -307,14 +307,9 @@ impl Launcher<'_> {
         } {
             match res.unwrap_or_resume() {
                 ConcurrentLaunchOutcome::Launched => return,
-                ConcurrentLaunchOutcome::Failed(err) => {
+                ConcurrentLaunchOutcome::Failed => {
                     self.client.device().submit(move |state| {
-                        state.record_concurrent_launch_failure(
-                            kernel.as_ref(),
-                            bindings,
-                            stream_id,
-                            err,
-                        );
+                        state.drain_concurrent_failures();
                     });
                     return;
                 }
@@ -393,9 +388,8 @@ impl Launcher<'_> {
         launch_mode: LaunchMode,
     ) {
         let stream_id = self.stream_id;
-        // SAFETY: `try_launch_prepared_concurrent` only touches immutable
-        // device state and `stream_id`'s per-stream mutex under the shared
-        // device read lock.
+        // SAFETY: `DeviceHandle::try_submit_shared` only invokes the closure
+        // when the concrete server opted in via `Server::concurrent_access()`.
         if let Some(res) = unsafe {
             self.client.device().try_submit_shared(|state| {
                 issued.run(|| {
@@ -411,11 +405,9 @@ impl Launcher<'_> {
         } {
             match res.unwrap_or_resume() {
                 ConcurrentLaunchOutcome::Launched => return,
-                ConcurrentLaunchOutcome::Failed(err) => {
+                ConcurrentLaunchOutcome::Failed => {
                     self.client.device().submit(move |state| {
-                        state.record_concurrent_prepared_failure(
-                            &prepared, bindings, stream_id, err,
-                        );
+                        state.drain_concurrent_failures();
                     });
                     return;
                 }

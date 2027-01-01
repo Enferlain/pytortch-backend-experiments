@@ -419,3 +419,492 @@ fn read_lazy_async_surfaces_parked_check_error() {
         "parked check error should surface, got {result:?}"
     );
 }
+
+#[cfg(all(feature = "std", multi_threading))]
+#[test]
+fn non_participating_server_never_runs_concurrent_shared_methods() {
+    use core::cell::Cell;
+    use cubecl_common::device_handle::{Transport, set_transport};
+
+    /// `!Sync` server with unsynchronized `Cell` interior mutability that
+    /// overrides `try_check_concurrent` WITHOUT opting into `concurrent_access()`.
+    #[derive(Debug)]
+    struct NonParticipatingServer {
+        inner: StubServer,
+        unsync_counter: Cell<usize>,
+        exclusive_checks: Arc<AtomicUsize>,
+    }
+
+    impl DeviceService for NonParticipatingServer {
+        fn init(_device_id: DeviceId) -> Self {
+            unreachable!("initialized via try_init")
+        }
+        fn utilities(&self) -> ServerUtilitiesHandle {
+            self.inner.utilities.clone()
+        }
+    }
+
+    impl ServerCommunication for NonParticipatingServer {}
+
+    impl ServerStorage for NonParticipatingServer {
+        type Storage = StubStorageAllocator;
+        fn get_resource(
+            &mut self,
+            _binding: BufferBinding,
+            _stream_id: StreamId,
+        ) -> Result<ManagedResource<()>, ServerError> {
+            unreachable!()
+        }
+    }
+
+    impl Server for NonParticipatingServer {
+        fn initialize_memory(
+            &mut self,
+            _memory: ManagedMemoryHandle,
+            _size: u64,
+            _stream_id: StreamId,
+        ) -> Result<(), ServerError> {
+            Ok(())
+        }
+        fn utilities(&self) -> Arc<ServerUtilities> {
+            self.inner.utilities.clone()
+        }
+        fn logger(&self) -> Arc<ServerLogger> {
+            self.inner.utilities.logger.clone()
+        }
+        fn read(
+            &mut self,
+            _descriptors: Vec<CopyDescriptor>,
+            _stream_id: StreamId,
+        ) -> DynFut<Result<Vec<Bytes>, ServerError>> {
+            Box::pin(core::future::ready(Ok(Vec::new())))
+        }
+        fn write(&mut self, _descriptors: Vec<(CopyDescriptor, Bytes)>, _stream_id: StreamId) {}
+        fn sync(
+            &mut self,
+            _handles: Vec<BufferBinding>,
+            _stream_id: StreamId,
+        ) -> DynFut<Result<(), ServerError>> {
+            Box::pin(core::future::ready(Ok(())))
+        }
+        fn check(
+            &mut self,
+            _handles: Vec<BufferBinding>,
+            _stream_id: StreamId,
+        ) -> Result<(), ServerError> {
+            self.exclusive_checks.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        unsafe fn try_check_concurrent(
+            &self,
+            _handles: &[BufferBinding],
+        ) -> Option<Result<(), ServerError>> {
+            self.unsync_counter.set(self.unsync_counter.get() + 1);
+            panic!("non-participating server must never invoke try_check_concurrent");
+        }
+        unsafe fn launch(
+            &mut self,
+            _kernel: Box<dyn CubeKernel>,
+            _count: CubeCount,
+            _bindings: KernelArguments,
+            _stream_id: StreamId,
+            _launch_mode: LaunchMode,
+        ) {
+        }
+        fn flush(&mut self, _stream_id: StreamId) -> Result<(), ServerError> {
+            Ok(())
+        }
+        fn memory_report(&mut self, _stream_id: StreamId) -> Option<StreamMemoryReport> {
+            None
+        }
+        fn memory_cleanup(&mut self, _stream_id: StreamId) -> Result<(), ServerError> {
+            Ok(())
+        }
+        fn start_profile(&mut self, _stream_id: StreamId) -> Result<ProfilingToken, ServerError> {
+            Ok(ProfilingToken { id: 0 })
+        }
+        fn end_profile(
+            &mut self,
+            _stream_id: StreamId,
+            _token: ProfilingToken,
+        ) -> Result<ProfileDuration, ProfileError> {
+            unreachable!()
+        }
+        fn allocation_mode(&mut self, _mode: MemoryAllocationMode, _stream_id: StreamId) {}
+    }
+
+    let id = DeviceId::new(TEST_DEVICE_TYPE, 200);
+    set_transport(id, Transport::CallingThread).unwrap();
+    let exclusive_checks = Arc::new(AtomicUsize::new(0));
+    let server = NonParticipatingServer {
+        inner: StubServer::new(
+            id,
+            CheckOutcome::ImmediateOk,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        ),
+        unsync_counter: Cell::new(0),
+        exclusive_checks: exclusive_checks.clone(),
+    };
+    let client = Client::try_init(id, server).unwrap();
+    let handle = Handle::new(client.service_id(), StreamId::current(), STUB_BUFFER_BYTES);
+    client.check([&handle]).unwrap();
+    assert_eq!(exclusive_checks.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(all(feature = "std", multi_threading))]
+#[test]
+fn opted_in_server_runs_try_check_concurrent_on_calling_thread() {
+    use crate::server::ConcurrentServerAccess;
+    use cubecl_common::device_handle::{Transport, set_transport};
+    use std::sync::Barrier;
+
+    #[derive(Debug)]
+    struct ConcurrentOptInServer {
+        inner: StubServer,
+        barrier: Arc<Barrier>,
+        concurrent_checks: Arc<AtomicUsize>,
+    }
+
+    impl DeviceService for ConcurrentOptInServer {
+        fn init(_device_id: DeviceId) -> Self {
+            unreachable!("initialized via try_init")
+        }
+        fn utilities(&self) -> ServerUtilitiesHandle {
+            self.inner.utilities.clone()
+        }
+    }
+
+    impl ServerCommunication for ConcurrentOptInServer {}
+
+    impl ServerStorage for ConcurrentOptInServer {
+        type Storage = StubStorageAllocator;
+        fn get_resource(
+            &mut self,
+            _binding: BufferBinding,
+            _stream_id: StreamId,
+        ) -> Result<ManagedResource<()>, ServerError> {
+            unreachable!()
+        }
+    }
+
+    impl Server for ConcurrentOptInServer {
+        fn concurrent_access() -> Option<ConcurrentServerAccess<Self>>
+        where
+            Self: Sized,
+        {
+            // SAFETY: `try_check_concurrent` touches only `Arc<Barrier>` and
+            // `Arc<AtomicUsize>`, both of which are `Sync`, and never re-enters
+            // the device handle.
+            Some(unsafe { ConcurrentServerAccess::opt_in() })
+        }
+        fn initialize_memory(
+            &mut self,
+            _memory: ManagedMemoryHandle,
+            _size: u64,
+            _stream_id: StreamId,
+        ) -> Result<(), ServerError> {
+            Ok(())
+        }
+        fn utilities(&self) -> Arc<ServerUtilities> {
+            self.inner.utilities.clone()
+        }
+        fn logger(&self) -> Arc<ServerLogger> {
+            self.inner.utilities.logger.clone()
+        }
+        fn read(
+            &mut self,
+            _descriptors: Vec<CopyDescriptor>,
+            _stream_id: StreamId,
+        ) -> DynFut<Result<Vec<Bytes>, ServerError>> {
+            Box::pin(core::future::ready(Ok(Vec::new())))
+        }
+        fn write(&mut self, _descriptors: Vec<(CopyDescriptor, Bytes)>, _stream_id: StreamId) {}
+        fn sync(
+            &mut self,
+            _handles: Vec<BufferBinding>,
+            _stream_id: StreamId,
+        ) -> DynFut<Result<(), ServerError>> {
+            Box::pin(core::future::ready(Ok(())))
+        }
+        fn check(
+            &mut self,
+            _handles: Vec<BufferBinding>,
+            _stream_id: StreamId,
+        ) -> Result<(), ServerError> {
+            panic!("opted-in concurrent check should not fall back");
+        }
+        unsafe fn try_check_concurrent(
+            &self,
+            _handles: &[BufferBinding],
+        ) -> Option<Result<(), ServerError>> {
+            self.barrier.wait();
+            self.concurrent_checks.fetch_add(1, Ordering::SeqCst);
+            Some(Ok(()))
+        }
+        unsafe fn launch(
+            &mut self,
+            _kernel: Box<dyn CubeKernel>,
+            _count: CubeCount,
+            _bindings: KernelArguments,
+            _stream_id: StreamId,
+            _launch_mode: LaunchMode,
+        ) {
+        }
+        fn flush(&mut self, _stream_id: StreamId) -> Result<(), ServerError> {
+            Ok(())
+        }
+        fn memory_report(&mut self, _stream_id: StreamId) -> Option<StreamMemoryReport> {
+            None
+        }
+        fn memory_cleanup(&mut self, _stream_id: StreamId) -> Result<(), ServerError> {
+            Ok(())
+        }
+        fn start_profile(&mut self, _stream_id: StreamId) -> Result<ProfilingToken, ServerError> {
+            Ok(ProfilingToken { id: 0 })
+        }
+        fn end_profile(
+            &mut self,
+            _stream_id: StreamId,
+            _token: ProfilingToken,
+        ) -> Result<ProfileDuration, ProfileError> {
+            unreachable!()
+        }
+        fn allocation_mode(&mut self, _mode: MemoryAllocationMode, _stream_id: StreamId) {}
+    }
+
+    let id = DeviceId::new(TEST_DEVICE_TYPE, 201);
+    set_transport(id, Transport::CallingThread).unwrap();
+    let concurrent_checks = Arc::new(AtomicUsize::new(0));
+    let server = ConcurrentOptInServer {
+        inner: StubServer::new(
+            id,
+            CheckOutcome::ImmediateOk,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        ),
+        barrier: Arc::new(Barrier::new(2)),
+        concurrent_checks: concurrent_checks.clone(),
+    };
+    let client = Client::try_init(id, server).unwrap();
+    let threads: Vec<_> = (0..2)
+        .map(|_| {
+            let c = client.clone();
+            std::thread::spawn(move || {
+                let handle = Handle::new(c.service_id(), StreamId::current(), STUB_BUFFER_BYTES);
+                c.check([&handle]).unwrap();
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+    assert_eq!(concurrent_checks.load(Ordering::SeqCst), 2);
+}
+
+#[cfg(all(feature = "std", multi_threading))]
+#[test]
+fn concurrent_launch_failed_outcome_drains_without_retrying_exclusive_launch() {
+    use crate::id::KernelId;
+    use crate::kernel::{KernelDefinition, KernelMetadata};
+    use crate::server::{ConcurrentLaunchOutcome, ConcurrentServerAccess, PreparedKernel};
+    use cubecl_common::device_handle::{Transport, set_transport};
+
+    #[derive(Debug)]
+    struct DummyKernel;
+
+    impl KernelMetadata for DummyKernel {
+        fn name(&self) -> &'static str {
+            "dummy"
+        }
+        fn id(&self) -> KernelId {
+            KernelId::new::<Self>()
+        }
+        fn address_type(&self) -> cubecl_ir::ElemType {
+            cubecl_ir::ElemType::UInt(cubecl_ir::UIntKind::U32)
+        }
+    }
+
+    impl CubeKernel for DummyKernel {
+        fn define(&self) -> KernelDefinition {
+            unreachable!("dummy kernel never compiles")
+        }
+    }
+
+    #[derive(Debug)]
+    struct FailingConcurrentLaunchServer {
+        inner: StubServer,
+        concurrent_launches: Arc<AtomicUsize>,
+        concurrent_prepared: Arc<AtomicUsize>,
+        drains: Arc<AtomicUsize>,
+    }
+
+    impl DeviceService for FailingConcurrentLaunchServer {
+        fn init(_device_id: DeviceId) -> Self {
+            unreachable!("initialized via try_init")
+        }
+        fn utilities(&self) -> ServerUtilitiesHandle {
+            self.inner.utilities.clone()
+        }
+    }
+
+    impl ServerCommunication for FailingConcurrentLaunchServer {}
+
+    impl ServerStorage for FailingConcurrentLaunchServer {
+        type Storage = StubStorageAllocator;
+        fn get_resource(
+            &mut self,
+            _binding: BufferBinding,
+            _stream_id: StreamId,
+        ) -> Result<ManagedResource<()>, ServerError> {
+            unreachable!()
+        }
+    }
+
+    impl Server for FailingConcurrentLaunchServer {
+        fn concurrent_access() -> Option<ConcurrentServerAccess<Self>>
+        where
+            Self: Sized,
+        {
+            // SAFETY: concurrent methods only update `Arc<AtomicUsize>` counters.
+            Some(unsafe { ConcurrentServerAccess::opt_in() })
+        }
+        fn initialize_memory(
+            &mut self,
+            _memory: ManagedMemoryHandle,
+            _size: u64,
+            _stream_id: StreamId,
+        ) -> Result<(), ServerError> {
+            Ok(())
+        }
+        fn utilities(&self) -> Arc<ServerUtilities> {
+            self.inner.utilities.clone()
+        }
+        fn logger(&self) -> Arc<ServerLogger> {
+            self.inner.utilities.logger.clone()
+        }
+        fn read(
+            &mut self,
+            _descriptors: Vec<CopyDescriptor>,
+            _stream_id: StreamId,
+        ) -> DynFut<Result<Vec<Bytes>, ServerError>> {
+            Box::pin(core::future::ready(Ok(Vec::new())))
+        }
+        fn write(&mut self, _descriptors: Vec<(CopyDescriptor, Bytes)>, _stream_id: StreamId) {}
+        fn sync(
+            &mut self,
+            _handles: Vec<BufferBinding>,
+            _stream_id: StreamId,
+        ) -> DynFut<Result<(), ServerError>> {
+            Box::pin(core::future::ready(Ok(())))
+        }
+        fn check(
+            &mut self,
+            _handles: Vec<BufferBinding>,
+            _stream_id: StreamId,
+        ) -> Result<(), ServerError> {
+            Ok(())
+        }
+        unsafe fn launch(
+            &mut self,
+            _kernel: Box<dyn CubeKernel>,
+            _count: CubeCount,
+            _bindings: KernelArguments,
+            _stream_id: StreamId,
+            _launch_mode: LaunchMode,
+        ) {
+            panic!("exclusive launch must NOT be retried after ConcurrentLaunchOutcome::Failed");
+        }
+        unsafe fn launch_prepared(
+            &mut self,
+            _prepared: &PreparedKernel,
+            _count: CubeCount,
+            _bindings: KernelArguments,
+            _stream_id: StreamId,
+            _launch_mode: LaunchMode,
+        ) {
+            panic!(
+                "exclusive launch_prepared must NOT be retried after ConcurrentLaunchOutcome::Failed"
+            );
+        }
+        unsafe fn try_launch_concurrent(
+            &self,
+            _kernel: &dyn CubeKernel,
+            _count: &CubeCount,
+            _bindings: &KernelArguments,
+            _stream_id: StreamId,
+            _launch_mode: LaunchMode,
+        ) -> ConcurrentLaunchOutcome {
+            self.concurrent_launches.fetch_add(1, Ordering::SeqCst);
+            ConcurrentLaunchOutcome::Failed
+        }
+        unsafe fn try_launch_prepared_concurrent(
+            &self,
+            _prepared: &PreparedKernel,
+            _count: &CubeCount,
+            _bindings: &KernelArguments,
+            _stream_id: StreamId,
+            _launch_mode: LaunchMode,
+        ) -> ConcurrentLaunchOutcome {
+            self.concurrent_prepared.fetch_add(1, Ordering::SeqCst);
+            ConcurrentLaunchOutcome::Failed
+        }
+        fn drain_concurrent_failures(&mut self) {
+            self.drains.fetch_add(1, Ordering::SeqCst);
+        }
+        fn flush(&mut self, _stream_id: StreamId) -> Result<(), ServerError> {
+            Ok(())
+        }
+        fn memory_report(&mut self, _stream_id: StreamId) -> Option<StreamMemoryReport> {
+            None
+        }
+        fn memory_cleanup(&mut self, _stream_id: StreamId) -> Result<(), ServerError> {
+            Ok(())
+        }
+        fn start_profile(&mut self, _stream_id: StreamId) -> Result<ProfilingToken, ServerError> {
+            Ok(ProfilingToken { id: 0 })
+        }
+        fn end_profile(
+            &mut self,
+            _stream_id: StreamId,
+            _token: ProfilingToken,
+        ) -> Result<ProfileDuration, ProfileError> {
+            unreachable!()
+        }
+        fn allocation_mode(&mut self, _mode: MemoryAllocationMode, _stream_id: StreamId) {}
+    }
+
+    let id = DeviceId::new(TEST_DEVICE_TYPE, 202);
+    set_transport(id, Transport::CallingThread).unwrap();
+    let concurrent_launches = Arc::new(AtomicUsize::new(0));
+    let concurrent_prepared = Arc::new(AtomicUsize::new(0));
+    let drains = Arc::new(AtomicUsize::new(0));
+    let server = FailingConcurrentLaunchServer {
+        inner: StubServer::new(
+            id,
+            CheckOutcome::ImmediateOk,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        ),
+        concurrent_launches: concurrent_launches.clone(),
+        concurrent_prepared: concurrent_prepared.clone(),
+        drains: drains.clone(),
+    };
+    let client = Client::try_init(id, server).unwrap();
+    let prepared = client.prepare_kernel(Box::new(DummyKernel)).unwrap();
+
+    client.launch(
+        Box::new(DummyKernel),
+        CubeCount::Static(1, 1, 1),
+        KernelArguments::default(),
+    );
+    client.launch_prepared(
+        &prepared,
+        CubeCount::Static(1, 1, 1),
+        KernelArguments::default(),
+    );
+
+    assert_eq!(concurrent_launches.load(Ordering::SeqCst), 1);
+    assert_eq!(concurrent_prepared.load(Ordering::SeqCst), 1);
+    assert_eq!(drains.load(Ordering::SeqCst), 2);
+}

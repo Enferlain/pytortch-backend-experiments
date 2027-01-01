@@ -1038,6 +1038,46 @@ impl Debug for PreparedKernel {
     }
 }
 
+/// Unforgeable, type-parameterized proof that a [`Server`] implementation `S`
+/// upholds the concurrent shared-access contract required for
+/// `try_submit_shared` on `Transport::CallingThread`: invoking `S`'s
+/// `try_*_concurrent` methods simultaneously from multiple threads through
+/// `&S` (while no `&mut S` exists) is free of data races and unsynchronized
+/// interior mutability, and never re-enters the same device handle.
+#[derive(Debug)]
+pub struct ConcurrentServerAccess<S: ?Sized> {
+    _marker: core::marker::PhantomData<fn() -> *const S>,
+}
+
+impl<S: ?Sized> Copy for ConcurrentServerAccess<S> {}
+
+impl<S: ?Sized> Clone for ConcurrentServerAccess<S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<S: ?Sized> ConcurrentServerAccess<S> {
+    /// Asserts that `S` is sound to access concurrently through `&S` via
+    /// [`Server`]'s `try_*_concurrent` methods while holding a shared device
+    /// read lock.
+    ///
+    /// # Safety
+    ///
+    /// The implementor of `S` must guarantee:
+    /// 1. Every `try_*_concurrent` method on `S` accesses only fields that are
+    ///    sound to read or synchronize concurrently from multiple threads
+    ///    through `&S` (no unsynchronized `Cell`, `RefCell`, or non-atomic
+    ///    interior mutability).
+    /// 2. No `try_*_concurrent` method re-enters any device-handle operation on
+    ///    the same device while executing.
+    pub const unsafe fn opt_in() -> Self {
+        Self {
+            _marker: core::marker::PhantomData,
+        }
+    }
+}
+
 /// Outcome of attempting a concurrent per-stream launch under a shared server
 /// read lock (see [`Server::try_launch_prepared_concurrent`]).
 pub enum ConcurrentLaunchOutcome {
@@ -1047,10 +1087,11 @@ pub enum ConcurrentLaunchOutcome {
     /// error occurred): nothing was enqueued; caller must fall back to the
     /// exclusive `&mut self` launch path.
     Fallback,
-    /// A post-submission GPU enqueue failure occurred: caller must NOT retry
-    /// the launch, and must instead record `error` on the launch's write set
-    /// under the exclusive lock.
-    Failed(ServerError),
+    /// A post-submission GPU enqueue failure occurred and has already been
+    /// published atomically to the server's pending-failure queue while holding
+    /// the target stream and shared device locks: caller must NOT retry the
+    /// launch, and should drain pending failures under exclusive access.
+    Failed,
 }
 
 /// The compute server is responsible for handling resources and computations over resources.
@@ -1060,6 +1101,18 @@ pub enum ConcurrentLaunchOutcome {
 pub trait Server:
     core::any::Any + Send + core::fmt::Debug + ServerCommunication + device::DeviceService + 'static
 {
+    /// Explicit opt-in to concurrent shared-read dispatch on
+    /// `Transport::CallingThread`.
+    ///
+    /// Defaults to `None`, so non-participating servers (including `!Sync`
+    /// servers that safely override `try_*_concurrent` methods) never have
+    /// `&Self` constructed or invoked concurrently across threads.
+    fn concurrent_access() -> Option<ConcurrentServerAccess<Self>>
+    where
+        Self: Sized,
+    {
+        None
+    }
     /// Initializes [memory](ManagedMemoryHandle) on the given [stream](StreamId) with the given size.
     ///
     /// # Errors
@@ -1163,7 +1216,16 @@ pub trait Server:
     /// Concurrent read-only fast path for [`check`](Self::check) under a shared
     /// device read lock. Returns `None` when the caller must fall back to
     /// exclusive [`check`](Self::check).
-    fn try_check_concurrent(&self, _handles: &[BufferBinding]) -> Option<Result<(), ServerError>> {
+    ///
+    /// # Safety
+    ///
+    /// May only be called concurrently across threads on a server whose
+    /// [`concurrent_access`](Self::concurrent_access) returned `Some(_)`, while
+    /// holding a shared device read lock (no `&mut self` active).
+    unsafe fn try_check_concurrent(
+        &self,
+        _handles: &[BufferBinding],
+    ) -> Option<Result<(), ServerError>> {
         None
     }
 
@@ -1304,29 +1366,12 @@ pub trait Server:
         ConcurrentLaunchOutcome::Fallback
     }
 
-    /// Records a post-submission failure returned by
+    /// Drains any post-submission failures published by
     /// [`try_launch_prepared_concurrent`](Self::try_launch_prepared_concurrent)
-    /// on the launch's write set without re-enqueueing the kernel.
-    fn record_concurrent_prepared_failure(
-        &mut self,
-        _prepared: &PreparedKernel,
-        _bindings: KernelArguments,
-        _stream_id: StreamId,
-        _error: ServerError,
-    ) {
-    }
-
-    /// Records a post-submission failure returned by
-    /// [`try_launch_concurrent`](Self::try_launch_concurrent) on the launch's
-    /// write set without re-enqueueing the kernel.
-    fn record_concurrent_launch_failure(
-        &mut self,
-        _kernel: &dyn CubeKernel,
-        _bindings: KernelArguments,
-        _stream_id: StreamId,
-        _error: ServerError,
-    ) {
-    }
+    /// or [`try_launch_concurrent`](Self::try_launch_concurrent) into the
+    /// server's failure graph under exclusive access, without re-enqueueing the
+    /// failed launch.
+    fn drain_concurrent_failures(&mut self) {}
 
     /// Flush all outstanding tasks in the server.
     ///
@@ -1556,7 +1601,13 @@ pub trait Server:
     /// Concurrent per-stream fast path for [`register_external`](Self::register_external)
     /// under a shared device read lock. Returns `None` when the caller must fall
     /// back to exclusive [`register_external`](Self::register_external).
-    fn try_register_external_concurrent(
+    ///
+    /// # Safety
+    ///
+    /// May only be called concurrently across threads on a server whose
+    /// [`concurrent_access`](Self::concurrent_access) returned `Some(_)`, while
+    /// holding a shared device read lock (no `&mut self` active).
+    unsafe fn try_register_external_concurrent(
         &self,
         _memory: &ManagedMemoryHandle,
         _ptr: u64,

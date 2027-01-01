@@ -139,8 +139,8 @@ impl<'a> Reader<'a> {
         handles: impl IntoIterator<Item = &'h Handle>,
     ) -> Result<(), ServerError> {
         let bindings = local_bindings(self.client.service_id(), handles)?;
-        // SAFETY: `try_check_concurrent` only reads immutable failure-graph
-        // emptiness under the shared device read lock.
+        // SAFETY: `DeviceHandle::try_submit_shared` only invokes the closure
+        // when the concrete server opted in via `Server::concurrent_access()`.
         if let Some(res) = unsafe {
             self.client
                 .device()

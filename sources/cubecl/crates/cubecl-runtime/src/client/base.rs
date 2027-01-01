@@ -121,8 +121,10 @@ impl Client {
         server: S,
     ) -> Result<Self, ServiceCreationError> {
         let utilities = Server::utilities(&server);
-        let context = DeviceHandle::<S>::insert(device_id, server)?
-            .seen_as(as_server::<S>, as_server_ref::<S>);
+        let cast_ref =
+            S::concurrent_access().map(|_| as_server_ref::<S> as fn(&dyn Any) -> &dyn Server);
+        let context =
+            DeviceHandle::<S>::insert(device_id, server)?.seen_as(as_server::<S>, cast_ref);
 
         Ok(Self {
             device: context,
@@ -143,7 +145,9 @@ impl Client {
     ///
     /// When a server of another type than `S` runs on `device_id`, which breaks the Assumption.
     pub fn load<S: ServerStorage>(device_id: DeviceId) -> Self {
-        let context = DeviceHandle::<S>::new(device_id).seen_as(as_server::<S>, as_server_ref::<S>);
+        let cast_ref =
+            S::concurrent_access().map(|_| as_server_ref::<S> as fn(&dyn Any) -> &dyn Server);
+        let context = DeviceHandle::<S>::new(device_id).seen_as(as_server::<S>, cast_ref);
         let utilities = context
             .utilities()
             .downcast::<ServerUtilities>()
@@ -857,8 +861,9 @@ impl Client {
         let stream_id = self.stream_id();
         let handle = Handle::new(self.service_id(), stream_id, size);
         let memory = handle.memory.clone();
-        // SAFETY: `try_register_external_concurrent` only locks `stream_id`'s
-        // per-stream mutex under the shared device read lock.
+        // SAFETY: `DeviceHandle::try_submit_shared` only runs when the concrete
+        // server opted in via `Server::concurrent_access()`; `try_register_external_concurrent`
+        // only touches concurrently sound per-stream state under the shared read lock.
         if let Some(res) = unsafe {
             self.device.try_submit_shared(|server| {
                 server.try_register_external_concurrent(&memory, ptr, size, stream_id)
