@@ -1521,3 +1521,566 @@ print(json.dumps({"ok": True, "gil": sys._is_gil_enabled()}))
 """
     res = run_python(code, tmp_path)
     assert res == {"ok": True, "gil": False}
+
+
+# ---------------------------------------------------------------------------
+# Checkpoint 3: Matmul and Convolution Prepared Templates
+# ---------------------------------------------------------------------------
+
+
+def test_matmul_fast_dispatch_standalone_fused_splitk_zerok_and_stale(tmp_path):
+    """Checkpoint 3: standalone & fused matmul fast-dispatch hits, non-capture-safe
+    layout fallback, K==0/zero-extent semantics, split-K F03 conservative fallback,
+    clear_matmul_caches epoch invalidation, stale-handle recovery, non-stale
+    BridgeError non-retry, and cross-device restoration."""
+    code = """
+import torch
+import torch.nn.functional as F
+from cubecl_torch.inductor import matmul_runtime as mr
+from cubecl_torch.inductor.templates import force_cubecl_matmul_template
+from cubecl_torch.runtime import bridge, fast_dispatch
+
+n_devs = torch.cuda.device_count()
+target_idx = 1 if n_devs >= 2 else 0
+other_idx = 0 if target_idx == 1 else 0
+dev = torch.device(f"cuda:{target_idx}")
+torch.cuda.set_device(target_idx)
+mr.clear_matmul_caches()
+
+# 1. Standalone matmul fast hits, zero-extent/K==0, non-capture-safe layout,
+#    epoch invalidation, stale-handle recovery, non-stale BridgeError, cross-device
+a = torch.randn((64, 128), device=dev, dtype=torch.bfloat16) * 0.1
+b = torch.randn((128, 96), device=dev, dtype=torch.bfloat16) * 0.1
+out = torch.empty((64, 96), device=dev, dtype=torch.bfloat16)
+runner = mr.compile_matmul_template(
+    op_name="mm", device_index=target_idx, out_dtype=torch.bfloat16
+)
+runner(a, b, out)
+torch.cuda.synchronize(dev)
+torch.testing.assert_close(out, torch.mm(a, b), atol=2e-2, rtol=2e-2)
+
+assert fast_dispatch.AVAILABLE
+lc0, fb0, tbl0 = runner._fast_stats()
+assert tbl0 >= 1, f"standalone matmul did not register fast contract: {runner._fast_stats()}"
+bc0 = bridge.launch_count()
+for _ in range(6):
+    runner(a, b, out)
+torch.cuda.synchronize(dev)
+lc1, fb1, _ = runner._fast_stats()
+assert lc1 - lc0 == 6 and fb1 == fb0, f"expected 6 fast hits, stats={(lc0, fb0)} -> {(lc1, fb1)}"
+assert bridge.launch_count() - bc0 == 6
+torch.testing.assert_close(out, torch.mm(a, b), atol=2e-2, rtol=2e-2)
+
+# 1b. Non-capture-safe layout fallback (strided non-contiguous copyback out)
+out_bad = torch.empty((64, 96 * 2), device=dev, dtype=torch.bfloat16)[:, ::2]
+fb_before = runner._fast_stats()[1]
+runner(a, b, out_bad)
+torch.cuda.synchronize(dev)
+assert runner._fast_stats()[1] == fb_before + 1
+torch.testing.assert_close(out_bad, torch.mm(a, b), atol=2e-2, rtol=2e-2)
+
+# 1c. Zero-extent & K == 0 semantics
+a_k0 = torch.empty((64, 0), device=dev, dtype=torch.bfloat16)
+b_k0 = torch.empty((0, 96), device=dev, dtype=torch.bfloat16)
+out_k0 = torch.ones((64, 96), device=dev, dtype=torch.bfloat16)
+runner(a_k0, b_k0, out_k0)
+torch.cuda.synchronize(dev)
+assert torch.equal(out_k0, torch.zeros_like(out_k0))
+runner(
+    torch.empty((0, 128), device=dev, dtype=torch.bfloat16),
+    b,
+    torch.empty((0, 96), device=dev, dtype=torch.bfloat16),
+)
+
+# 1d. Cross-device calling-thread CUDA device restoration (F04)
+torch.cuda.set_device(other_idx)
+out.zero_()
+lc_cd0, fb_cd0, _ = runner._fast_stats()
+runner(a, b, out)
+assert torch.cuda.current_device() == other_idx, "device not restored on matmul fast hit"
+assert runner._fast_stats()[0] == lc_cd0 + 1 and runner._fast_stats()[1] == fb_cd0
+torch.cuda.synchronize(dev)
+torch.testing.assert_close(out, torch.mm(a, b), atol=2e-2, rtol=2e-2)
+torch.cuda.set_device(target_idx)
+
+# 1e. clear_matmul_caches() epoch invalidation
+mr.clear_matmul_caches()
+assert runner._fast_stats()[2] == 0, "clear_matmul_caches must invalidate active table"
+runner(a, b, out)
+torch.cuda.synchronize(dev)
+assert runner._fast_stats()[2] >= 1, "runner must re-register after clear_matmul_caches"
+
+# 1f. Stale-handle recovery via bridge.release_prepared
+hid_old = next(iter(mr._STANDALONE_HANDLE_CACHE._snap.values()))[0]
+bridge.release_prepared(target_idx, hid_old)
+bc_st = bridge.launch_count()
+runner(a, b, out)
+torch.cuda.synchronize(dev)
+assert bridge.launch_count() - bc_st == 1, "stale matmul recovery must launch once"
+hid_new = next(iter(mr._STANDALONE_HANDLE_CACHE._snap.values()))[0]
+assert hid_new > hid_old
+lc_s0, fb_s0, _ = runner._fast_stats()
+runner(a, b, out)
+torch.cuda.synchronize(dev)
+assert runner._fast_stats()[0] == lc_s0 + 1 and runner._fast_stats()[1] == fb_s0
+
+# 2. Split-K F03 conservative Python fallback + non-stale BridgeError (rc == 1)
+cands_sk = bridge.matmul.matmul_candidates(
+    target_idx, (16, 4096), (4096, 1), (4096, 16), (16, 1),
+    torch.bfloat16, torch.bfloat16, torch.bfloat16, torch.float32,
+    reading_tf32=False, has_sink=False, budget=0,
+)
+sk_cand = next(
+    (c for c in cands_sk if int(c["partials_bytes"]) > 0 or int(c["arrivals_bytes"]) > 0),
+    None,
+)
+assert sk_cand is not None, "expected a split-K candidate for (16, 4096) @ (4096, 16)"
+
+a_sk = torch.randn((16, 4096), device=dev, dtype=torch.bfloat16) * 0.05
+b_sk = torch.randn((4096, 16), device=dev, dtype=torch.bfloat16) * 0.05
+o_sk = torch.empty((16, 16), device=dev, dtype=torch.bfloat16)
+runner_sk = mr.compile_matmul_template(
+    op_name="mm", device_index=target_idx, out_dtype=torch.bfloat16, candidate_name=sk_cand["name"]
+)
+for _ in range(3):
+    runner_sk(a_sk, b_sk, o_sk)
+torch.cuda.synchronize(dev)
+assert runner_sk._fast_stats()[2] == 0, "split-K workspace path must stay on Python (F03)"
+torch.testing.assert_close(o_sk, torch.mm(a_sk, b_sk), atol=5e-2, rtol=5e-2)
+
+# Non-stale BridgeError (rc == 1): split-K handle invoked with ws=0 must raise
+# BridgeError immediately with ZERO retry and restore calling-thread CUDA device.
+lptr, eptr = mr._matmul_launch_ptrs()
+sk_hid = next(
+    v[0] for k, v in mr._STANDALONE_HANDLE_CACHE._snap.items()
+    if k[1] == (16, 4096) and k[3] == (4096, 16)
+)
+bad_runner = mr.compile_matmul_template(
+    op_name="mm", device_index=target_idx, out_dtype=torch.bfloat16
+)
+assert bad_runner._template_register(
+    fast_dispatch.matmul_cache_epoch(), sk_hid, lptr, eptr, bridge.BridgeError,
+    (), (a_sk, b_sk, o_sk), (), 0
+) is True
+fb_err0 = bad_runner._fast_stats()[1]
+bc_err0 = bridge.launch_count()
+torch.cuda.set_device(other_idx)
+try:
+    bad_runner(a_sk, b_sk, o_sk)
+    raise AssertionError("expected BridgeError on split-K handle with ws=0")
+except bridge.BridgeError as exc:
+    assert "workspace" in str(exc).lower(), str(exc)
+assert torch.cuda.current_device() == other_idx, "device not restored on matmul BridgeError"
+assert bad_runner._fast_stats()[1] == fb_err0, "non-stale BridgeError retried through Python!"
+assert bridge.launch_count() == bc_err0
+torch.cuda.set_device(target_idx)
+
+# 3. Fused-epilogue matmul via Inductor (addmm + silu + residual), fast hits,
+#    alias topology distinction, and stale-handle recovery
+captured_fused = []
+orig_compile_mm = mr.compile_matmul_template
+def spy_compile_mm(*args, **kwargs):
+    r = orig_compile_mm(*args, **kwargs)
+    if kwargs.get("epilogue_descriptor") is not None:
+        captured_fused.append(r)
+    return r
+mr.compile_matmul_template = spy_compile_mm
+try:
+    bias = torch.randn((96,), device=dev, dtype=torch.bfloat16) * 0.1
+    res = torch.randn((64, 96), device=dev, dtype=torch.bfloat16) * 0.1
+    def fused_fn(bi, x, y, r):
+        return F.silu(torch.addmm(bi, x, y)) + r
+    with force_cubecl_matmul_template(True):
+        c_fused = torch.compile(fused_fn, backend=ci.compile_backend)
+        got_f = c_fused(bias, a, b, res)
+    torch.cuda.synchronize(dev)
+finally:
+    mr.compile_matmul_template = orig_compile_mm
+
+torch.testing.assert_close(got_f, fused_fn(bias, a, b, res), atol=2e-2, rtol=2e-2)
+assert len(captured_fused) == 1, f"expected 1 fused matmul runner, got {len(captured_fused)}"
+f_runner = captured_fused[0]
+assert f_runner._fast_stats()[2] >= 1, f"fused matmul did not register fast contract: {f_runner._fast_stats()}"
+
+flc0, ffb0, _ = f_runner._fast_stats()
+fbc0 = bridge.launch_count()
+for _ in range(6):
+    got_f = c_fused(bias, a, b, res)
+torch.cuda.synchronize(dev)
+flc1, ffb1, _ = f_runner._fast_stats()
+assert flc1 - flc0 == 6 and ffb1 == ffb0, f"fused matmul fast hits: {(flc0, ffb0)} -> {(flc1, ffb1)}"
+assert bridge.launch_count() - fbc0 == 6
+torch.testing.assert_close(got_f, fused_fn(bias, a, b, res), atol=2e-2, rtol=2e-2)
+
+# Stale-handle recovery on fused matmul
+f_hid_old = next(iter(mr._FUSED_HANDLE_CACHE._snap.values()))[0]
+bridge.release_prepared(target_idx, f_hid_old)
+fbc_st = bridge.launch_count()
+got_f2 = c_fused(bias, a, b, res)
+torch.cuda.synchronize(dev)
+assert bridge.launch_count() - fbc_st == 1
+torch.testing.assert_close(got_f2, fused_fn(bias, a, b, res), atol=2e-2, rtol=2e-2)
+flc2, ffb2, _ = f_runner._fast_stats()
+got_f3 = c_fused(bias, a, b, res)
+torch.cuda.synchronize(dev)
+assert f_runner._fast_stats()[0] == flc2 + 1 and f_runner._fast_stats()[1] == ffb2
+
+print(json.dumps({"ok": True, "sk_cand": sk_cand["name"]}))
+"""
+    res = run_python(code, tmp_path)
+    assert res["ok"] is True
+
+
+def test_conv_fast_dispatch_standalone_fused_layout_zerok_and_stale(tmp_path):
+    """Checkpoint 3: standalone & fused Conv2d fast-dispatch hits (zero-copy
+    channels-last), contiguous NCHW copyback fallback, empty contraction/zero
+    extent, clear_conv_caches epoch invalidation, stale-handle recovery, and
+    cross-device CUDA device restoration."""
+    code = """
+import torch
+import torch.nn.functional as F
+from cubecl_torch.inductor import conv_runtime as cr
+from cubecl_torch.inductor.templates import force_cubecl_conv_template
+from cubecl_torch.runtime import bridge, fast_dispatch
+
+n_devs = torch.cuda.device_count()
+target_idx = 1 if n_devs >= 2 else 0
+other_idx = 0 if target_idx == 1 else 0
+dev = torch.device(f"cuda:{target_idx}")
+torch.cuda.set_device(target_idx)
+cr.clear_conv_caches()
+
+# 1. Standalone Conv2d fast hits on channels-last tensors
+x = (torch.randn((2, 32, 16, 16), device=dev, dtype=torch.bfloat16) * 0.1).to(
+    memory_format=torch.channels_last
+)
+w = (torch.randn((32, 32, 3, 3), device=dev, dtype=torch.bfloat16) * 0.1).to(
+    memory_format=torch.channels_last
+)
+out = torch.empty(
+    (2, 32, 16, 16), device=dev, dtype=torch.bfloat16, memory_format=torch.channels_last
+)
+runner = cr.compile_conv_template(
+    op_name="conv2d",
+    device_index=target_idx,
+    stride=(1, 1),
+    padding=(1, 1),
+    dilation=(1, 1),
+    groups=1,
+    out_dtype="bfloat16",
+)
+runner(x, w, out)
+torch.cuda.synchronize(dev)
+ref = F.conv2d(x, w, padding=1)
+torch.testing.assert_close(out, ref, atol=3e-2, rtol=3e-2)
+
+assert fast_dispatch.AVAILABLE
+lc0, fb0, tbl0 = runner._fast_stats()
+assert tbl0 >= 1, f"standalone conv did not register fast contract: {runner._fast_stats()}"
+bc0 = bridge.launch_count()
+for _ in range(6):
+    runner(x, w, out)
+torch.cuda.synchronize(dev)
+lc1, fb1, _ = runner._fast_stats()
+assert lc1 - lc0 == 6 and fb1 == fb0
+assert bridge.launch_count() - bc0 == 6
+torch.testing.assert_close(out, ref, atol=3e-2, rtol=3e-2)
+
+# 1b. Contiguous NCHW (non-channels-last) fallback & copyback
+x_nchw = x.contiguous()
+w_nchw = w.contiguous()
+out_nchw = torch.empty((2, 32, 16, 16), device=dev, dtype=torch.bfloat16)
+fb_nchw = runner._fast_stats()[1]
+runner(x_nchw, w_nchw, out_nchw)
+torch.cuda.synchronize(dev)
+assert runner._fast_stats()[1] == fb_nchw + 1
+torch.testing.assert_close(out_nchw, ref, atol=3e-2, rtol=3e-2)
+
+# 1c. Zero-extent & empty contraction semantics
+x_c0 = torch.empty((2, 0, 16, 16), device=dev, dtype=torch.bfloat16)
+w_c0 = torch.empty((32, 0, 3, 3), device=dev, dtype=torch.bfloat16)
+out_c0 = torch.ones((2, 32, 16, 16), device=dev, dtype=torch.bfloat16)
+runner(x_c0, w_c0, out_c0)
+torch.cuda.synchronize(dev)
+assert torch.equal(out_c0, torch.zeros_like(out_c0))
+
+# 1d. Cross-device calling-thread CUDA device restoration (F04)
+torch.cuda.set_device(other_idx)
+out.zero_()
+lc_cd0, fb_cd0, _ = runner._fast_stats()
+runner(x, w, out)
+assert torch.cuda.current_device() == other_idx, "device not restored on conv fast hit"
+assert runner._fast_stats()[0] == lc_cd0 + 1 and runner._fast_stats()[1] == fb_cd0
+torch.cuda.synchronize(dev)
+torch.testing.assert_close(out, ref, atol=3e-2, rtol=3e-2)
+torch.cuda.set_device(target_idx)
+
+# 1e. clear_conv_caches() epoch invalidation
+cr.clear_conv_caches()
+assert runner._fast_stats()[2] == 0
+runner(x, w, out)
+torch.cuda.synchronize(dev)
+assert runner._fast_stats()[2] >= 1
+
+# 1f. Stale-handle recovery via bridge.release_prepared
+hid_old = next(iter(cr._STANDALONE_CONV_HANDLE_CACHE._snap.values()))
+bridge.release_prepared(target_idx, hid_old)
+bc_st = bridge.launch_count()
+runner(x, w, out)
+torch.cuda.synchronize(dev)
+assert bridge.launch_count() - bc_st == 1
+assert next(iter(cr._STANDALONE_CONV_HANDLE_CACHE._snap.values())) > hid_old
+lc_s0, fb_s0, _ = runner._fast_stats()
+runner(x, w, out)
+torch.cuda.synchronize(dev)
+assert runner._fast_stats()[0] == lc_s0 + 1 and runner._fast_stats()[1] == fb_s0
+
+# 2. Fused-epilogue Conv2d via Inductor (conv2d + bias + silu + residual)
+captured_fused = []
+orig_compile_conv = cr.compile_conv_template
+def spy_compile_conv(*args, **kwargs):
+    r = orig_compile_conv(*args, **kwargs)
+    if kwargs.get("epilogue_descriptor") is not None:
+        captured_fused.append(r)
+    return r
+cr.compile_conv_template = spy_compile_conv
+try:
+    bias = torch.randn((32,), device=dev, dtype=torch.bfloat16) * 0.1
+    res = (torch.randn((2, 32, 16, 16), device=dev, dtype=torch.bfloat16) * 0.1).to(
+        memory_format=torch.channels_last
+    )
+    def fused_conv(inp, wt, bi, r):
+        return F.silu(F.conv2d(inp, wt, bi, padding=1)) + r
+    with force_cubecl_conv_template(True):
+        c_conv = torch.compile(fused_conv, backend=ci.compile_backend)
+        got_fc = c_conv(x, w, bias, res)
+    torch.cuda.synchronize(dev)
+finally:
+    cr.compile_conv_template = orig_compile_conv
+
+torch.testing.assert_close(got_fc, fused_conv(x, w, bias, res), atol=3e-2, rtol=3e-2)
+assert len(captured_fused) == 1, f"expected 1 fused conv runner, got {len(captured_fused)}"
+fc_runner = captured_fused[0]
+assert fc_runner._fast_stats()[2] >= 1, f"fused conv did not register fast contract: {fc_runner._fast_stats()}"
+
+flc0, ffb0, _ = fc_runner._fast_stats()
+fbc0 = bridge.launch_count()
+for _ in range(6):
+    got_fc = c_conv(x, w, bias, res)
+torch.cuda.synchronize(dev)
+flc1, ffb1, _ = fc_runner._fast_stats()
+assert flc1 - flc0 == 6 and ffb1 == ffb0
+assert bridge.launch_count() - fbc0 == 6
+torch.testing.assert_close(got_fc, fused_conv(x, w, bias, res), atol=3e-2, rtol=3e-2)
+
+# Stale-handle recovery on fused conv
+f_hid_old = next(iter(cr._FUSED_CONV_HANDLE_CACHE._snap.values()))
+bridge.release_prepared(target_idx, f_hid_old)
+fbc_st = bridge.launch_count()
+got_fc2 = c_conv(x, w, bias, res)
+torch.cuda.synchronize(dev)
+assert bridge.launch_count() - fbc_st == 1
+torch.testing.assert_close(got_fc2, fused_conv(x, w, bias, res), atol=3e-2, rtol=3e-2)
+flc2, ffb2, _ = fc_runner._fast_stats()
+got_fc3 = c_conv(x, w, bias, res)
+torch.cuda.synchronize(dev)
+assert fc_runner._fast_stats()[0] == flc2 + 1 and fc_runner._fast_stats()[1] == ffb2
+
+print(json.dumps({"ok": True}))
+"""
+    res = run_python(code, tmp_path)
+    assert res["ok"] is True
+
+
+def test_matmul_conv_cuda_graph_and_4thread_gil_off_stress(tmp_path):
+    """Checkpoint 3: CUDA graph capture + interleaved replay and 4-thread GIL-off
+    concurrent launch + cache-clear + stale-release stress across standalone &
+    fused matmul and standalone & fused conv."""
+    code = """
+import threading
+import torch
+import torch.nn.functional as F
+from cubecl_torch.inductor import conv_runtime as cr
+from cubecl_torch.inductor import matmul_runtime as mr
+from cubecl_torch.inductor.templates import (
+    force_cubecl_conv_template,
+    force_cubecl_matmul_template,
+)
+from cubecl_torch.runtime import bridge
+
+dev = torch.device("cuda")
+dev_idx = torch.cuda.current_device()
+mr.clear_matmul_caches()
+cr.clear_conv_caches()
+
+# Prepare all 4 template runners (standalone & fused matmul, standalone & fused conv)
+a = torch.randn((64, 128), device=dev, dtype=torch.bfloat16) * 0.1
+b = torch.randn((128, 96), device=dev, dtype=torch.bfloat16) * 0.1
+o_mm = torch.empty((64, 96), device=dev, dtype=torch.bfloat16)
+mm_runner = mr.compile_matmul_template(
+    op_name="mm", device_index=dev_idx, out_dtype=torch.bfloat16
+)
+mm_runner(a, b, o_mm)
+
+bias_mm = torch.randn((96,), device=dev, dtype=torch.bfloat16) * 0.1
+res_mm = torch.randn((64, 96), device=dev, dtype=torch.bfloat16) * 0.1
+def fused_mm_fn(bi, x, y, r):
+    return F.silu(torch.addmm(bi, x, y)) + r
+with force_cubecl_matmul_template(True):
+    c_fmm = torch.compile(fused_mm_fn, backend=ci.compile_backend)
+    _ = c_fmm(bias_mm, a, b, res_mm)
+
+cx = (torch.randn((2, 32, 16, 16), device=dev, dtype=torch.bfloat16) * 0.1).to(
+    memory_format=torch.channels_last
+)
+cw = (torch.randn((32, 32, 3, 3), device=dev, dtype=torch.bfloat16) * 0.1).to(
+    memory_format=torch.channels_last
+)
+co = torch.empty(
+    (2, 32, 16, 16), device=dev, dtype=torch.bfloat16, memory_format=torch.channels_last
+)
+conv_runner = cr.compile_conv_template(
+    op_name="conv2d",
+    device_index=dev_idx,
+    stride=(1, 1),
+    padding=(1, 1),
+    dilation=(1, 1),
+    groups=1,
+    out_dtype="bfloat16",
+)
+conv_runner(cx, cw, co)
+
+bias_c = torch.randn((32,), device=dev, dtype=torch.bfloat16) * 0.1
+res_c = (torch.randn((2, 32, 16, 16), device=dev, dtype=torch.bfloat16) * 0.1).to(
+    memory_format=torch.channels_last
+)
+def fused_conv_fn(inp, wt, bi, r):
+    return F.silu(F.conv2d(inp, wt, bi, padding=1)) + r
+with force_cubecl_conv_template(True):
+    c_fconv = torch.compile(fused_conv_fn, backend=ci.compile_backend)
+    _ = c_fconv(cx, cw, bias_c, res_c)
+
+torch.cuda.synchronize(dev)
+assert mm_runner._fast_stats()[2] >= 1
+assert conv_runner._fast_stats()[2] >= 1
+
+# 1. CUDA graph capture + interleaved replay across all 4 template kinds
+ga = a.clone()
+gb = b.clone()
+go_mm = torch.empty_like(o_mm)
+gres_mm = res_mm.clone()
+gcx = cx.clone()
+gcw = cw.clone()
+gco = torch.empty_like(co)
+gres_c = res_c.clone()
+
+s_cap = torch.cuda.Stream(device=dev)
+with torch.cuda.stream(s_cap):
+    mm_runner(ga, gb, go_mm)
+    _ = c_fmm(bias_mm, ga, gb, gres_mm)
+    conv_runner(gcx, gcw, gco)
+    _ = c_fconv(gcx, gcw, bias_c, gres_c)
+s_cap.synchronize()
+
+g = torch.cuda.CUDAGraph()
+with torch.cuda.graph(g, stream=s_cap):
+    mm_runner(ga, gb, go_mm)
+    go_fmm = c_fmm(bias_mm, ga, gb, gres_mm)
+    conv_runner(gcx, gcw, gco)
+    go_fconv = c_fconv(gcx, gcw, bias_c, gres_c)
+
+for _ in range(4):
+    ga.normal_(0, 0.1)
+    gcx.normal_(0, 0.1)
+    g.replay()
+    # Interleave eager fast-path launches between replays
+    mm_runner(a, b, o_mm)
+    conv_runner(cx, cw, co)
+    torch.cuda.synchronize(dev)
+    torch.testing.assert_close(go_mm, torch.mm(ga, gb), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(go_fmm, fused_mm_fn(bias_mm, ga, gb, gres_mm), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(gco, F.conv2d(gcx, gcw, padding=1), atol=3e-2, rtol=3e-2)
+    torch.testing.assert_close(go_fconv, fused_conv_fn(gcx, gcw, bias_c, gres_c), atol=3e-2, rtol=3e-2)
+
+# 2. 4-thread GIL-off concurrent launch + cache-clear + stale-handle release stress
+errors = []
+stop = threading.Event()
+barrier = threading.Barrier(5)
+
+def worker(tid):
+    try:
+        st = torch.cuda.Stream(device=dev)
+        la = torch.randn((64, 128), device=dev, dtype=torch.bfloat16) * 0.1
+        lb = torch.randn((128, 96), device=dev, dtype=torch.bfloat16) * 0.1
+        lo = torch.empty((64, 96), device=dev, dtype=torch.bfloat16)
+        lr = torch.randn((64, 96), device=dev, dtype=torch.bfloat16) * 0.1
+        lcx = (torch.randn((2, 32, 16, 16), device=dev, dtype=torch.bfloat16) * 0.1).to(
+            memory_format=torch.channels_last
+        )
+        lcw = (torch.randn((32, 32, 3, 3), device=dev, dtype=torch.bfloat16) * 0.1).to(
+            memory_format=torch.channels_last
+        )
+        lco = torch.empty(
+            (2, 32, 16, 16), device=dev, dtype=torch.bfloat16, memory_format=torch.channels_last
+        )
+        lcr = (torch.randn((2, 32, 16, 16), device=dev, dtype=torch.bfloat16) * 0.1).to(
+            memory_format=torch.channels_last
+        )
+        barrier.wait()
+        with torch.cuda.stream(st):
+            for _ in range(30):
+                mm_runner(la, lb, lo)
+                out_fm = c_fmm(bias_mm, la, lb, lr)
+                conv_runner(lcx, lcw, lco)
+                out_fc = c_fconv(lcx, lcw, bias_c, lcr)
+        st.synchronize()
+        torch.testing.assert_close(lo, torch.mm(la, lb), atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(out_fm, fused_mm_fn(bias_mm, la, lb, lr), atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(lco, F.conv2d(lcx, lcw, padding=1), atol=3e-2, rtol=3e-2)
+        torch.testing.assert_close(out_fc, fused_conv_fn(lcx, lcw, bias_c, lcr), atol=3e-2, rtol=3e-2)
+    except Exception as exc:
+        errors.append((tid, repr(exc)))
+
+def disruptor():
+    try:
+        barrier.wait()
+        for step in range(6):
+            if stop.is_set():
+                break
+            if step % 2 == 0:
+                mr.clear_matmul_caches()
+                cr.clear_conv_caches()
+            else:
+                for snap in (
+                    mr._STANDALONE_HANDLE_CACHE._snap,
+                    mr._FUSED_HANDLE_CACHE._snap,
+                ):
+                    if snap:
+                        v = next(iter(snap.values()))
+                        bridge.release_prepared(dev_idx, v[0])
+                for snap in (
+                    cr._STANDALONE_CONV_HANDLE_CACHE._snap,
+                    cr._FUSED_CONV_HANDLE_CACHE._snap,
+                ):
+                    if snap:
+                        hid = next(iter(snap.values()))
+                        bridge.release_prepared(dev_idx, hid)
+    except Exception as exc:
+        errors.append(("disruptor", repr(exc)))
+
+threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+dis = threading.Thread(target=disruptor)
+for t in threads:
+    t.start()
+dis.start()
+for t in threads:
+    t.join()
+stop.set()
+dis.join()
+assert not errors, f"concurrent matmul/conv errors: {errors}"
+assert not sys._is_gil_enabled()
+
+print(json.dumps({"ok": True, "gil": sys._is_gil_enabled()}))
+"""
+    res = run_python(code, tmp_path)
+    assert res == {"ok": True, "gil": False}

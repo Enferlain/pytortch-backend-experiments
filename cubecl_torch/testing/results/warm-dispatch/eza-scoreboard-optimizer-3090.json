@@ -1,0 +1,970 @@
+{
+ "path": "cubecl",
+ "workload": "optimizer",
+ "on_reject": "fallback",
+ "status": "ok",
+ "environment": {
+  "python": "3.14.5 free-threading build (main, Jun  2 2026, 22:25:39) [Clang 22.1.3 ]",
+  "platform": "Linux-6.18.40.1-microsoft-standard-WSL2-x86_64-with-glibc2.44",
+  "gil": {
+   "start": false,
+   "after_backend_import": false,
+   "after_build": false,
+   "after_first_step": false,
+   "end": false
+  },
+  "torch": "2.14.1+cu130",
+  "device": "NVIDIA GeForce RTX 3090",
+  "cubecl_backend": "cubecl_torch.inductor (native release build)",
+  "revisions": {
+   "experiments": "d4b85a6e0a804e99d57c99f439caf2806813521f",
+   "optimizer_source": "c6367d93ac713ff0f9068125e148c6de69072829"
+  },
+  "worktree": {
+   "experiments": {
+    "dirty": true,
+    "changed_files": 14,
+    "worktree_sha256": "b5259ee8af97cd3dd24494ce373f282f4ac5d7590bf90b3bbf3c62d69729ff21"
+   }
+  }
+ },
+ "config_deviations": [],
+ "compile_requested": {
+  "fullgraph": true,
+  "mode": "reduce-overhead"
+ },
+ "settings": {
+  "shapes": [
+   [
+    1280,
+    1280
+   ],
+   [
+    10240,
+    1280
+   ],
+   [
+    1280,
+    5120
+   ],
+   [
+    640,
+    640
+   ],
+   [
+    5120,
+    640
+   ],
+   [
+    640,
+    2560
+   ],
+   [
+    1280,
+    2048
+   ]
+  ],
+  "dtype": "bf16",
+  "excluded": "paper_orthograd_compile: fails under fullgraph=True with Triton too (data-dependent branch)"
+ },
+ "clocks_before": [
+  "NVIDIA GeForce RTX 3090, 1710 MHz, 9501 MHz, P2, 39.30, 108.59 W",
+  "NVIDIA GeForce RTX 3080, 210 MHz, 405 MHz, P8, 41.00, 7.96 W"
+ ],
+ "compile_applied": {
+  "backend": "<function cubecl_backend at 0x379da18f480>",
+  "fullgraph": true,
+  "mode": "reduce-overhead"
+ },
+ "first_step_s": 96.7946843180107,
+ "correctness": {
+  "output_rel_l2_max": 0.004391008988022804,
+  "output_rel_l2": {
+   "ns6.0": 9.619462844057125e-07,
+   "bias.0": 0.0015604827785864472,
+   "ns6.1": 3.1048557502799667e-06,
+   "bias.1": 0.0025180699303746223,
+   "ns6.2": 1.6272440461762017e-06,
+   "bias.2": 0.0005969768390059471,
+   "ns6.3": 1.0821034948094166e-06,
+   "bias.3": 0.003407916519790888,
+   "ns6.4": 2.248315695396741e-06,
+   "bias.4": 0.0016265586018562317,
+   "ns6.5": 1.006588718155399e-06,
+   "bias.5": 0.0007622602279298007,
+   "ns6.6": 1.786596385500161e-06,
+   "bias.6": 0.004391008988022804
+  }
+ },
+ "steady_gpu_ms": {
+  "median": 71.46619415283203,
+  "min": 68.7343978881836,
+  "max": 72.44985961914062,
+  "p10": 69.82550048828125,
+  "p90": 72.44985961914062,
+  "n": 10
+ },
+ "steady_wall_ms": {
+  "median": 71.7720580068999,
+  "min": 68.93488499918021,
+  "max": 72.66043500567321,
+  "p10": 70.0168589974055,
+  "p90": 72.66043500567321,
+  "n": 10
+ },
+ "fallback_steady_per_step": {},
+ "gpu_kernels": {
+  "total_us": 70740.314,
+  "kernels": 381,
+  "by_class": {
+   "aten_other": {
+    "calls": 23,
+    "us": 826.735
+   },
+   "cubecl": {
+    "calls": 218,
+    "us": 4154.853000000004
+   },
+   "vendor_library": {
+    "calls": 140,
+    "us": 65758.72600000001
+   }
+  },
+  "cuda_graph_launches": 14,
+  "attention_kernels": [],
+  "top_kernels": [
+   {
+    "name": "ampere_sgemm_128x64_tn",
+    "class": "vendor_library",
+    "calls": 31,
+    "us": 21219.245000000003
+   },
+   {
+    "name": "ampere_sgemm_128x64_nn",
+    "class": "vendor_library",
+    "calls": 41,
+    "us": 11698.33
+   },
+   {
+    "name": "void cutlass::Kernel2<cutlass_80_simt_sgemm_256x128_8x4_nn_align1>(cutlass_80_simt_sgemm_256x128_8x4_nn_align1::Params)",
+    "class": "vendor_library",
+    "calls": 11,
+    "us": 11359.962999999998
+   },
+   {
+    "name": "ampere_sgemm_128x128_tn",
+    "class": "vendor_library",
+    "calls": 5,
+    "us": 10534.607
+   },
+   {
+    "name": "void cutlass::Kernel2<cutlass_80_simt_sgemm_128x64_8x5_nn_align1>(cutlass_80_simt_sgemm_128x64_8x5_nn_align1::Params)",
+    "class": "vendor_library",
+    "calls": 6,
+    "us": 6105.780000000001
+   },
+   {
+    "name": "void cutlass::Kernel2<cutlass_80_simt_sgemm_256x128_8x4_nt_align1>(cutlass_80_simt_sgemm_256x128_8x4_nt_align1::Params)",
+    "class": "vendor_library",
+    "calls": 1,
+    "us": 1916.113
+   },
+   {
+    "name": "ampere_sgemm_128x32_nn",
+    "class": "vendor_library",
+    "calls": 24,
+    "us": 1184.27
+   },
+   {
+    "name": "std::enable_if<true, void>::type internal::gemvx::kernel<int, int, float, float, float, float, true, true, false, false, 7, false, cublasGemvParamsEx<int, cublasGemvTensorStridedBatched<float const>, ",
+    "class": "vendor_library",
+    "calls": 1,
+    "us": 632.474
+   },
+   {
+    "name": "ampere_sgemm_128x32_tn",
+    "class": "vendor_library",
+    "calls": 6,
+    "us": 625.7539999999999
+   },
+   {
+    "name": "cubecl5_d101daf10b3f4854",
+    "class": "cubecl",
+    "calls": 2,
+    "us": 443.496
+   },
+   {
+    "name": "void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda()#3}::operator()() const::{lambda()#7}::operator()(",
+    "class": "aten_other",
+    "calls": 2,
+    "us": 394.693
+   },
+   {
+    "name": "cubecl5_86d24193fc3dd481",
+    "class": "cubecl",
+    "calls": 2,
+    "us": 325.438
+   },
+   {
+    "name": "cubecl5_c028864154662809",
+    "class": "cubecl",
+    "calls": 2,
+    "us": 323.51800000000003
+   },
+   {
+    "name": "cubecl5_0dda6a52ec1be79a",
+    "class": "cubecl",
+    "calls": 2,
+    "us": 293.115
+   },
+   {
+    "name": "void cutlass::Kernel2<cutlass_80_simt_sgemm_128x64_8x5_nt_align1>(cutlass_80_simt_sgemm_128x64_8x5_nt_align1::Params)",
+    "class": "vendor_library",
+    "calls": 1,
+    "us": 263.384
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<4, at::native::bfloat16_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda(float)#1}, std::array<char*, 2ul>, false>(int, at::native::bfloat16_copy_kerne",
+    "class": "aten_other",
+    "calls": 7,
+    "us": 223.66800000000003
+   },
+   {
+    "name": "cubecl5_bbe90d8124803c89",
+    "class": "cubecl",
+    "calls": 4,
+    "us": 217.493
+   },
+   {
+    "name": "void at::native::(anonymous namespace)::multi_tensor_apply_kernel<at::native::(anonymous namespace)::TensorListMetadata<2>, at::native::(anonymous namespace)::UnaryOpFunctor<c10::BFloat16, 2, 1, 1>, a",
+    "class": "aten_other",
+    "calls": 14,
+    "us": 208.37400000000002
+   },
+   {
+    "name": "cubecl5_b0a4ef24dda72eb6",
+    "class": "cubecl",
+    "calls": 2,
+    "us": 162.256
+   },
+   {
+    "name": "cubecl5_d14e49aac403ea69",
+    "class": "cubecl",
+    "calls": 2,
+    "us": 161.104
+   },
+   {
+    "name": "cubecl5_5f696bdd8bae86ae",
+    "class": "cubecl",
+    "calls": 2,
+    "us": 160.303
+   },
+   {
+    "name": "cubecl5_03ab010909a5d759",
+    "class": "cubecl",
+    "calls": 2,
+    "us": 159.631
+   },
+   {
+    "name": "cubecl5_90004135c76c421e",
+    "class": "cubecl",
+    "calls": 2,
+    "us": 156.591
+   },
+   {
+    "name": "cubecl_stage5_write_words",
+    "class": "cubecl",
+    "calls": 102,
+    "us": 140.00899999999996
+   },
+   {
+    "name": "cubecl5_a521ff125431edbf",
+    "class": "cubecl",
+    "calls": 5,
+    "us": 132.429
+   },
+   {
+    "name": "cubecl5_48ef14962c4ca67e",
+    "class": "cubecl",
+    "calls": 5,
+    "us": 131.278
+   },
+   {
+    "name": "cubecl5_e259a8559abacda6",
+    "class": "cubecl",
+    "calls": 4,
+    "us": 128.107
+   },
+   {
+    "name": "cubecl5_4ba83a9765850dc8",
+    "class": "cubecl",
+    "calls": 4,
+    "us": 126.668
+   },
+   {
+    "name": "cubecl5_baa30afd461dff8b",
+    "class": "cubecl",
+    "calls": 4,
+    "us": 126.60399999999998
+   },
+   {
+    "name": "cubecl5_1dcee24870b86fcc",
+    "class": "cubecl",
+    "calls": 5,
+    "us": 117.35499999999999
+   },
+   {
+    "name": "void dot_kernel<float, 128, 0, cublasDotParams<cublasGemvTensorStridedBatched<float const>, cublasGemvTensorStridedBatched<float> > >(cublasDotParams<cublasGemvTensorStridedBatched<float const>, cubla",
+    "class": "vendor_library",
+    "calls": 5,
+    "us": 115.019
+   },
+   {
+    "name": "cubecl5_32fa76ea8acb69a1",
+    "class": "cubecl",
+    "calls": 7,
+    "us": 112.46000000000001
+   },
+   {
+    "name": "cubecl5_2b541824edf4fdae",
+    "class": "cubecl",
+    "calls": 4,
+    "us": 102.153
+   },
+   {
+    "name": "cubecl5_df5f90d6e5c31eb3",
+    "class": "cubecl",
+    "calls": 4,
+    "us": 102.153
+   },
+   {
+    "name": "cubecl5_60032619c10042db",
+    "class": "cubecl",
+    "calls": 4,
+    "us": 101.929
+   },
+   {
+    "name": "cubecl5_c21d990b18ecd573",
+    "class": "cubecl",
+    "calls": 4,
+    "us": 100.17
+   },
+   {
+    "name": "cubecl5_8b6c2fa4bf50fe04",
+    "class": "cubecl",
+    "calls": 4,
+    "us": 100.138
+   },
+   {
+    "name": "cubecl5_e071c5e1bd4e5be9",
+    "class": "cubecl",
+    "calls": 4,
+    "us": 97.12799999999999
+   },
+   {
+    "name": "std::enable_if<!(false), void>::type internal::gemvx::kernel<int, int, float, float, float, float, false, true, false, false, 6, false, cublasGemvParamsEx<int, cublasGemvTensorStridedBatched<float con",
+    "class": "vendor_library",
+    "calls": 1,
+    "us": 71.079
+   },
+   {
+    "name": "void cublasLt::splitKreduce_kernel<32, 16, int, float, float, float, float, false, float, float, float, true, false, false, false>(cublasLt::cublasSplitKParams<float>, float const*, float const*, floa",
+    "class": "vendor_library",
+    "calls": 2,
+    "us": 19.394
+   }
+  ]
+ },
+ "peak_memory_gib": 0.6425004005432129,
+ "clocks_after": [
+  "NVIDIA GeForce RTX 3090, 1710 MHz, 9501 MHz, P2, 47.40, 251.99 W",
+  "NVIDIA GeForce RTX 3080, 210 MHz, 405 MHz, P8, 37.70, 8.49 W"
+ ],
+ "dynamo": {
+  "unique_graphs": 5,
+  "graph_breaks": {},
+  "inductor_counters": {
+   "cudagraph_recorded_non_static_inputs": 29
+  }
+ },
+ "coverage": {
+  "regions": 5,
+  "by_status": {
+   "cubecl": 5
+  },
+  "rejection_reasons": {},
+  "regions_detail": [
+   {
+    "index": 0,
+    "inputs": {
+     "Tensor:cuda:0:torch.bfloat16": 1
+    },
+    "ops": {
+     "<built-in function _set_grad_enabled>": 2,
+     "view": 2,
+     "float": 1,
+     "norm": 1,
+     "add": 1,
+     "div": 1,
+     "aten.numpy_T": 6,
+     "<built-in function matmul>": 18,
+     "<built-in function mul>": 19,
+     "<built-in function add>": 12,
+     "type_as": 1,
+     "<function einsum at 0x379d07c8dc0>": 1,
+     "clamp": 1
+    },
+    "status": "cubecl"
+   },
+   {
+    "index": 1,
+    "inputs": {
+     "SymInt::": 1,
+     "Tensor:cuda:0:torch.bfloat16": 1
+    },
+    "ops": {
+     "<built-in function _set_grad_enabled>": 2,
+     "pow": 1,
+     "<built-in method sum of type object at 0x75de27a9f740>": 1,
+     "<built-in method sqrt of type object at 0x75de27a9f740>": 1,
+     "add_": 1,
+     "div": 1
+    },
+    "status": "cubecl"
+   },
+   {
+    "index": 2,
+    "inputs": {
+     "SymInt::": 2,
+     "Tensor:cuda:0:torch.bfloat16": 1
+    },
+    "ops": {
+     "<built-in function _set_grad_enabled>": 2,
+     "size": 1,
+     "view": 2,
+     "float": 1,
+     "aten.numpy_T": 8,
+     "norm": 1,
+     "add": 1,
+     "div": 1,
+     "<built-in function matmul>": 18,
+     "<built-in function mul>": 19,
+     "<built-in function add>": 12,
+     "type_as": 1,
+     "<function einsum at 0x379d07c8dc0>": 1,
+     "clamp": 1
+    },
+    "status": "cubecl"
+   },
+   {
+    "index": 3,
+    "inputs": {
+     "SymInt::": 1,
+     "Tensor:cuda:0:torch.bfloat16": 1
+    },
+    "ops": {
+     "<built-in function _set_grad_enabled>": 2,
+     "pow": 1,
+     "<built-in method sum of type object at 0x75de27a9f740>": 1,
+     "<built-in method sqrt of type object at 0x75de27a9f740>": 1,
+     "add_": 1,
+     "div": 1
+    },
+    "status": "cubecl"
+   },
+   {
+    "index": 4,
+    "inputs": {
+     "SymInt::": 2,
+     "Tensor:cuda:0:torch.bfloat16": 1
+    },
+    "ops": {
+     "<built-in function _set_grad_enabled>": 2,
+     "size": 1,
+     "view": 2,
+     "float": 1,
+     "norm": 1,
+     "add": 1,
+     "div": 1,
+     "aten.numpy_T": 6,
+     "<built-in function matmul>": 18,
+     "<built-in function mul>": 19,
+     "<built-in function add>": 12,
+     "type_as": 1,
+     "<function einsum at 0x379d07c8dc0>": 1,
+     "clamp": 1
+    },
+    "status": "cubecl"
+   }
+  ]
+ },
+ "fallback_provenance": {
+  "by_category": {
+   "inductor_extern": {
+    "events": 57,
+    "count": 57
+   }
+  },
+  "by_reason": {},
+  "execution": {},
+  "events": [
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 0
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.addmm.out",
+    "count": 1,
+    "region_index": 0
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.addmm.out",
+    "count": 1,
+    "region_index": 0
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 0
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.addmm.out",
+    "count": 1,
+    "region_index": 0
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.addmm.out",
+    "count": 1,
+    "region_index": 0
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 0
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.addmm.out",
+    "count": 1,
+    "region_index": 0
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.addmm.out",
+    "count": 1,
+    "region_index": 0
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 0
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.addmm.out",
+    "count": 1,
+    "region_index": 0
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.addmm.out",
+    "count": 1,
+    "region_index": 0
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 0
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.addmm.out",
+    "count": 1,
+    "region_index": 0
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.addmm.out",
+    "count": 1,
+    "region_index": 0
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 0
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.addmm.out",
+    "count": 1,
+    "region_index": 0
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.addmm.out",
+    "count": 1,
+    "region_index": 0
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 0
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 2
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.addmm.out",
+    "count": 1,
+    "region_index": 2
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.addmm.out",
+    "count": 1,
+    "region_index": 2
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 2
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.addmm.out",
+    "count": 1,
+    "region_index": 2
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.addmm.out",
+    "count": 1,
+    "region_index": 2
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 2
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.addmm.out",
+    "count": 1,
+    "region_index": 2
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.addmm.out",
+    "count": 1,
+    "region_index": 2
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 2
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.addmm.out",
+    "count": 1,
+    "region_index": 2
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.addmm.out",
+    "count": 1,
+    "region_index": 2
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 2
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.addmm.out",
+    "count": 1,
+    "region_index": 2
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.addmm.out",
+    "count": 1,
+    "region_index": 2
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 2
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.addmm.out",
+    "count": 1,
+    "region_index": 2
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.addmm.out",
+    "count": 1,
+    "region_index": 2
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 2
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 4
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.addmm.out",
+    "count": 1,
+    "region_index": 4
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.addmm.out",
+    "count": 1,
+    "region_index": 4
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 4
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.addmm.out",
+    "count": 1,
+    "region_index": 4
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.addmm.out",
+    "count": 1,
+    "region_index": 4
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 4
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.addmm.out",
+    "count": 1,
+    "region_index": 4
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.addmm.out",
+    "count": 1,
+    "region_index": 4
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 4
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.addmm.out",
+    "count": 1,
+    "region_index": 4
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.addmm.out",
+    "count": 1,
+    "region_index": 4
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 4
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.addmm.out",
+    "count": 1,
+    "region_index": 4
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.addmm.out",
+    "count": 1,
+    "region_index": 4
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 4
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.addmm.out",
+    "count": 1,
+    "region_index": 4
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.addmm.out",
+    "count": 1,
+    "region_index": 4
+   },
+   {
+    "category": "inductor_extern",
+    "phase": "inference",
+    "reason": "inductor_extern",
+    "target": "aten.mm.out",
+    "count": 1,
+    "region_index": 4
+   }
+  ],
+  "recovery_attempts": []
+ }
+}

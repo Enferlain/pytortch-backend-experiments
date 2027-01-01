@@ -71,7 +71,31 @@ class _FallbackDispatchBase:
         return 0
 
 
+class _FallbackTemplateDispatchBase:
+    """Pure-Python base matching TemplateDispatcher's helper surface when disabled."""
+
+    def __call__(self, *args, **kwargs):
+        return self._call_slow(*args, **kwargs)
+
+    def _template_init(self, *args):
+        return False
+
+    def _template_register(self, *args):
+        return False
+
+    def _fast_stats(self):
+        return (0, 0, 0)
+
+
 FastDispatchBase = _EXT.FastDispatcher if AVAILABLE else _FallbackDispatchBase
+TemplateDispatchBase = (
+    _EXT.TemplateDispatcher if AVAILABLE else _FallbackTemplateDispatchBase
+)
+
+TEMPLATE_MATMUL_STANDALONE = 0
+TEMPLATE_MATMUL_FUSED = 1
+TEMPLATE_CONV_STANDALONE = 2
+TEMPLATE_CONV_FUSED = 3
 
 
 def tracing_enter():
@@ -90,6 +114,22 @@ def tracing_active():
 
 def bridge_launch_count():
     return int(_EXT.bridge_launch_count()) if _EXT is not None else 0
+
+
+def invalidate_matmul_caches():
+    return int(_EXT.invalidate_matmul_caches()) if _EXT is not None else 0
+
+
+def invalidate_conv_caches():
+    return int(_EXT.invalidate_conv_caches()) if _EXT is not None else 0
+
+
+def matmul_cache_epoch():
+    return int(_EXT.matmul_cache_epoch()) if _EXT is not None else 0
+
+
+def conv_cache_epoch():
+    return int(_EXT.conv_cache_epoch()) if _EXT is not None else 0
 
 
 _SCALAR_TYPE_CODES = None

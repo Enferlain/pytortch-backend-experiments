@@ -873,15 +873,21 @@ def should_fuse_matmul_epilogue_default(
     caller: CubeCLMatmulTemplateCaller,
     epilogue_nodes: list[SchedulerNode],
 ) -> bool:
-    """Default-mode analytical cost gate for fusing an epilogue into CubeK matmul.
+    """Default-mode conservative analytical gate for fusing an epilogue into
+    CubeK matmul (re-evaluated post-``eza`` native vectorcall dispatch, bead
+    ``44m``).
 
-    - In eager (non-CUDA-graph) execution, fusing saves a full intermediate
-      write+read plus one Python/CUDA launch (~40-60 us on free-threaded 3.14t),
-      delivering 1.15-1.6x end-to-end speedups on small/medium fused workloads.
-    - When CUDA graphs are enabled (``config.triton.cudagraphs``), host launch
-      overhead is amortized to ~0 so intrinsic GPU kernel time dominates; in
-      that regime keep default mode conservative (proven small batched BMM
-      wins) and defer general fusion decisions to ``max_autotune``.
+    - With native PEP 590 vectorcall dispatch (~7-14 us/launch), ``cuBLAS +
+      fast-dispatched CubeCL epilogue`` overlaps asynchronously on the GPU and
+      beats CubeK's analytical top-1 matmul by 1.79x-2.22x on medium/large
+      non-graph async blocks (e.g. 8-layer B=1024 H=1024 BF16: 445.6 vs 987.1
+      us on RTX 3080, 455.1 vs 816.5 us on RTX 3090) and by 1.52x-2.48x under
+      CUDA graphs.
+    - Keep default-mode fusion conservative: fuse only where CubeK's intrinsic
+      GPU path reliably matches or beats cuBLAS+epilogue without autotuning
+      (small batched BMM ``b > 1, m/n/k <= 128`` in fp16/bf16, and tiny-M
+      ``m <= 16`` in eager non-graph fp16/bf16), deferring general GEMM fusion
+      to competitive ``max_autotune``.
     """
     if _FORCE_CUBECL_MATMUL_TEMPLATE.get():
         return True
@@ -890,33 +896,14 @@ def should_fuse_matmul_epilogue_default(
         return False
 
     lhs_dt = caller.lhs_node.get_dtype()
-    if lhs_dt == torch.float32 and not caller.allow_tf32:
+    if lhs_dt not in (torch.float16, torch.bfloat16):
         return False
 
+    small_bmm = b > 1 and m <= 128 and n <= 128 and k <= 128
     if config.triton.cudagraphs:
-        # In CUDA-graph replay mode, only fuse in default mode where CubeK's
-        # intrinsic GPU time matches or beats cuBLAS+epilogue without autotuning.
-        return (
-            b > 1
-            and m <= 128
-            and n <= 128
-            and k <= 128
-            and lhs_dt in (torch.float16, torch.bfloat16)
-        )
+        return small_bmm
 
-    if m <= 16 and lhs_dt in (torch.float16, torch.bfloat16):
-        return True
-
-    out_bytes = _elem_bytes(caller.out_dtype)
-    in_bytes = _elem_bytes(lhs_dt)
-    flops = 2.0 * b * m * n * k
-    peak_flops = 120e12 if lhs_dt in (torch.float16, torch.bfloat16) else 60e12
-    mem_bw = 760e9
-    gemm_bytes = b * (m * k + k * n) * in_bytes + b * m * n * out_bytes
-    est_gemm_ns = max((flops / peak_flops) * 1e9, (gemm_bytes / mem_bw) * 1e9)
-    saved_bytes = 2.0 * b * m * n * out_bytes
-    est_saved_ns = (saved_bytes / mem_bw) * 1e9 + 12_000.0
-    return est_saved_ns >= 0.14 * est_gemm_ns
+    return m <= 16 or small_bmm
 
 
 def can_fuse_template_epilogue(

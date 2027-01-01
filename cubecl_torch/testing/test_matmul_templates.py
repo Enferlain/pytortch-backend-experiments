@@ -400,24 +400,39 @@ out_tiny = torch.compile(lambda x, y: x @ y, backend=compile_backend)(a_tiny, b_
 torch.testing.assert_close(out_tiny, a_tiny @ b_tiny, atol=2e-2, rtol=2e-2)
 assert len(_STANDALONE_HANDLE_CACHE) == 0
 
-# 3. Default mode fusible epilogue on medium shape -> fused CubeCL template!
+# 3. Default mode conservative gate (44m post-eza):
+#    - Tiny-M (m <= 16, bf16) fusible epilogue -> fused CubeCL template!
+#    - Medium/large GEMM (128x256x256) -> cuBLAS extern + fast-dispatched CubeCL
+#      epilogue in default mode (defers template fusion to competitive max_autotune).
 torch._dynamo.reset()
 clear_matmul_caches()
-a_med = torch.randn(128, 256, device=dev, dtype=torch.bfloat16) * 0.1
+a_small = torch.randn(16, 256, device=dev, dtype=torch.bfloat16) * 0.1
 b_med = torch.randn(256, 256, device=dev, dtype=torch.bfloat16) * 0.1
 bias_med = torch.randn(256, device=dev, dtype=torch.bfloat16) * 0.1
-res_med = torch.randn(128, 256, device=dev, dtype=torch.bfloat16) * 0.1
+res_small = torch.randn(16, 256, device=dev, dtype=torch.bfloat16) * 0.1
 
 def fn_fused(bi, x, y, r):
     return F.silu(torch.addmm(bi, x, y)) + r
 
+out_def_small = torch.compile(fn_fused, backend=compile_backend)(
+    bias_med, a_small, b_med, res_small
+)
+torch.testing.assert_close(
+    out_def_small, fn_fused(bias_med, a_small, b_med, res_small), atol=2e-2, rtol=2e-2
+)
+assert len(_FUSED_HANDLE_CACHE) >= 1
+
+torch._dynamo.reset()
+clear_matmul_caches()
+a_med = torch.randn(128, 256, device=dev, dtype=torch.bfloat16) * 0.1
+res_med = torch.randn(128, 256, device=dev, dtype=torch.bfloat16) * 0.1
 out_def = torch.compile(fn_fused, backend=compile_backend)(
     bias_med, a_med, b_med, res_med
 )
 torch.testing.assert_close(
     out_def, fn_fused(bias_med, a_med, b_med, res_med), atol=2e-2, rtol=2e-2
 )
-assert len(_FUSED_HANDLE_CACHE) >= 1
+assert len(_FUSED_HANDLE_CACHE) == 0
 
 # 4. max-autotune-no-cudagraphs and options={"max_autotune_gemm": True}
 torch._dynamo.reset()

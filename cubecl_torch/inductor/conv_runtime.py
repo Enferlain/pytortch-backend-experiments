@@ -3,6 +3,7 @@ interleaved CUDA-graph autotuning for CubeCL native NHWC Conv2d templates."""
 
 from __future__ import annotations
 
+import ctypes as C
 import hashlib
 import json
 from typing import Any
@@ -18,7 +19,8 @@ from cubecl_torch.inductor.matmul_runtime import (
     benchmark_cuda_callable_ms,
     specialize_epilogue_descriptor,
 )
-from cubecl_torch.runtime import bridge
+from cubecl_torch.runtime import bridge, fast_dispatch, trace
+from cubecl_torch.runtime.bridge import ffi as _bridge_ffi
 from cubecl_torch.runtime.bridge.caches import _BoundedSnapshotCache
 from cubecl_torch.runtime.bridge.conv import (
     DEFAULT_CONV_SHORTLIST_BUDGET,
@@ -32,6 +34,22 @@ from cubecl_torch.runtime.bridge.conv import (
     _launch_prepared_conv_unchecked as launch_prepared_conv,
 )
 from cubecl_torch.runtime.bridge.ffi import STALE_HANDLE_ERROR, BridgeError
+
+_ORIG_LAUNCH_PREPARED_CONV = launch_prepared_conv
+_CONV_LAUNCH_PTRS: tuple[int, int] | None = None
+
+
+def _conv_launch_ptrs() -> tuple[int, int]:
+    """Lazily resolve C function pointers for direct conv prepared launches."""
+    global _CONV_LAUNCH_PTRS
+    if _CONV_LAUNCH_PTRS is None:
+        lib = _bridge_ffi._LIBRARY or _bridge_ffi.library()
+        _CONV_LAUNCH_PTRS = (
+            int(C.cast(lib.bridge_launch_prepared_conv, C.c_void_p).value),
+            int(C.cast(lib.bridge_last_error, C.c_void_p).value),
+        )
+    return _CONV_LAUNCH_PTRS
+
 
 _DTYPE_FROM_NAME: dict[str, torch.dtype] = {
     "float16": torch.float16,
@@ -55,6 +73,7 @@ def clear_conv_caches() -> None:
     _STANDALONE_CONV_HANDLE_CACHE.clear()
     _FUSED_CONV_HANDLE_CACHE.clear()
     _CONV_AUTOTUNE_BENCH_CACHE.clear()
+    fast_dispatch.invalidate_conv_caches()
 
 
 def _to_nhwc_view(t: torch.Tensor) -> tuple[torch.Tensor, bool]:
@@ -178,6 +197,389 @@ def _pick_conv_candidate_info(
     return cands[0]
 
 
+class _ConvStandaloneRunner(fast_dispatch.TemplateDispatchBase):
+    """PEP 590 vectorcall callable for standalone CubeK NHWC Conv2d templates."""
+
+    def __init__(
+        self,
+        *,
+        bridge_op: str,
+        device_index: int,
+        out_dt: torch.dtype,
+        acc_dt: torch.dtype,
+        num: Numerics,
+        stride_2: tuple[int, int],
+        padding_2: tuple[int, int],
+        dilation_2: tuple[int, int],
+        allow_tf32: bool,
+        candidate_name: str | None,
+    ) -> None:
+        self._bridge_op = bridge_op
+        self._device_index = int(device_index)
+        self._out_dt = out_dt
+        self._acc_dt = acc_dt
+        self._num = num
+        self._stride_2 = stride_2
+        self._padding_2 = padding_2
+        self._dilation_2 = dilation_2
+        self._allow_tf32 = bool(allow_tf32)
+        self._candidate_name = candidate_name
+        self._fast_enabled = bool(
+            self._template_init(
+                fast_dispatch.TEMPLATE_CONV_STANDALONE,
+                self._device_index,
+                3,
+                0,
+                0,
+            )
+        )
+
+    def _call_slow(
+        self, lhs: torch.Tensor, rhs: torch.Tensor, out: torch.Tensor
+    ) -> None:
+        epoch = fast_dispatch.conv_cache_epoch()
+        if out.numel() == 0:
+            return
+        lhs_nhwc, lhs_copied = _to_nhwc_view(lhs)
+        rhs_nhwc, rhs_copied = _to_nhwc_view(rhs)
+        if _contraction_is_empty(self._bridge_op, lhs_nhwc, rhs_nhwc):
+            out.zero_()
+            return
+        out_view = out.permute(0, 2, 3, 1)
+        if is_capture_safe_conv_layout(out_view) and (
+            out_view.shape[3] <= 1 or out_view.stride(3) == 1
+        ):
+            out_nhwc = out_view
+            out_copied = False
+        else:
+            out_nhwc = torch.empty(
+                (out.shape[0], out.shape[2], out.shape[3], out.shape[1]),
+                device=out.device,
+                dtype=out.dtype,
+            )
+            out_copied = True
+
+        dev = lhs_nhwc.device.index
+        reading_tf32 = bool(self._allow_tf32 and lhs_nhwc.dtype == torch.float32)
+        cache_key = (
+            dev,
+            self._bridge_op,
+            tuple(lhs_nhwc.shape),
+            tuple(lhs_nhwc.stride()),
+            tuple(rhs_nhwc.shape),
+            tuple(rhs_nhwc.stride()),
+            tuple(out_nhwc.shape),
+            tuple(out_nhwc.stride()),
+            self._stride_2,
+            self._padding_2,
+            self._dilation_2,
+            lhs_nhwc.dtype,
+            rhs_nhwc.dtype,
+            out_nhwc.dtype,
+            reading_tf32,
+            self._candidate_name,
+            bool(self._num.fp_contract),
+            bool(self._num.exact_division),
+            _ptr_align_bucket(lhs_nhwc),
+            _ptr_align_bucket(rhs_nhwc),
+            _ptr_align_bucket(out_nhwc),
+        )
+
+        def _prepare() -> int:
+            if _is_device_capturing(dev):
+                raise BridgeError(
+                    "cold CubeK conv template preparation inside CUDA graph capture is refused; "
+                    "warm up outside capture first"
+                )
+            cand = _pick_conv_candidate_info(
+                dev,
+                self._bridge_op,
+                lhs_nhwc,
+                rhs_nhwc,
+                tuple(out_nhwc.shape),
+                tuple(out_nhwc.stride()),
+                self._stride_2,
+                self._padding_2,
+                self._dilation_2,
+                self._out_dt,
+                self._acc_dt,
+                allow_tf32=self._allow_tf32,
+                has_sink=False,
+                preferred_name=self._candidate_name,
+            )
+            return prepare_conv(
+                self._bridge_op,
+                lhs_nhwc,
+                rhs_nhwc,
+                out_nhwc,
+                self._stride_2,
+                self._padding_2,
+                self._dilation_2,
+                cand["name"],
+                reading_tf32=reading_tf32,
+                numerics=self._num,
+            )
+
+        handle_id = _STANDALONE_CONV_HANDLE_CACHE.get_or_compute(cache_key, _prepare)
+        status = launch_prepared_conv(handle_id, lhs_nhwc, rhs_nhwc, out=out_nhwc)
+        if status == STALE_HANDLE_ERROR:
+            _STANDALONE_CONV_HANDLE_CACHE.pop(cache_key, None)
+            handle_id = _STANDALONE_CONV_HANDLE_CACHE.get_or_compute(
+                cache_key, _prepare
+            )
+            status = launch_prepared_conv(handle_id, lhs_nhwc, rhs_nhwc, out=out_nhwc)
+            if status != 0:
+                raise BridgeError("conv launch failed after stale-handle reprepare")
+        if out_copied:
+            out.copy_(out_nhwc.permute(0, 3, 1, 2))
+            return
+
+        # Register immutable zero-copy channels-last contract (original NCHW
+        # tensors share exact data_ptr and span_bytes with their NHWC permute).
+        if (
+            self._fast_enabled
+            and not lhs_copied
+            and not rhs_copied
+            and dev == self._device_index
+            and launch_prepared_conv is _ORIG_LAUNCH_PREPARED_CONV
+            and not trace.enabled()
+            and not _is_device_capturing(dev)
+        ):
+            lptr, eptr = _conv_launch_ptrs()
+            self._template_register(
+                epoch,
+                int(handle_id),
+                lptr,
+                eptr,
+                BridgeError,
+                (),
+                (lhs, rhs, out),
+                (),
+                1 if bridge.RECORD_STREAM else 0,
+            )
+
+
+class _ConvFusedRunner(fast_dispatch.TemplateDispatchBase):
+    """PEP 590 vectorcall callable for fused-epilogue CubeK NHWC Conv2d templates."""
+
+    def __init__(
+        self,
+        *,
+        bridge_op: str,
+        device_index: int,
+        out_dt: torch.dtype,
+        acc_dt: torch.dtype,
+        num: Numerics,
+        stride_2: tuple[int, int],
+        padding_2: tuple[int, int],
+        dilation_2: tuple[int, int],
+        allow_tf32: bool,
+        candidate_name: str | None,
+        epilogue_descriptor: dict[str, Any],
+        epilogue_input_id: str,
+        zero_k_descriptor: dict[str, Any] | None,
+    ) -> None:
+        self._bridge_op = bridge_op
+        self._device_index = int(device_index)
+        self._out_dt = out_dt
+        self._acc_dt = acc_dt
+        self._num = num
+        self._stride_2 = stride_2
+        self._padding_2 = padding_2
+        self._dilation_2 = dilation_2
+        self._allow_tf32 = bool(allow_tf32)
+        self._candidate_name = candidate_name
+        self._epilogue_descriptor = epilogue_descriptor
+        self._epilogue_input_id = epilogue_input_id
+        self._zero_k_descriptor = zero_k_descriptor
+        desc_has_scalars = bool(epilogue_descriptor.get("scalars"))
+        template_desc_json = json.dumps(epilogue_descriptor, sort_keys=True)
+        self._template_desc_hash = hashlib.sha256(
+            template_desc_json.encode()
+        ).hexdigest()
+        self._static_desc_json = None if desc_has_scalars else template_desc_json
+        self._static_desc_hash = None if desc_has_scalars else self._template_desc_hash
+        self._num_epilogue = len(epilogue_descriptor.get("buffers") or ())
+        self._num_user_scalars = len(epilogue_descriptor.get("scalars") or ())
+        self._fast_enabled = bool(
+            self._template_init(
+                fast_dispatch.TEMPLATE_CONV_FUSED,
+                self._device_index,
+                2 + self._num_epilogue,
+                4 + self._num_user_scalars,
+                self._num_epilogue,
+            )
+        )
+
+    def _call_slow(
+        self,
+        lhs: torch.Tensor,
+        rhs: torch.Tensor,
+        out_nchw_shape: tuple[int, int, int, int],
+        scalars: tuple[int, ...],
+        *epilogue_tensors: torch.Tensor,
+    ) -> None:
+        epoch = fast_dispatch.conv_cache_epoch()
+        out_nchw_int = (
+            int(out_nchw_shape[0]),
+            int(out_nchw_shape[1]),
+            int(out_nchw_shape[2]),
+            int(out_nchw_shape[3]),
+        )
+        out_nhwc_shape = (
+            out_nchw_int[0],
+            out_nchw_int[2],
+            out_nchw_int[3],
+            out_nchw_int[1],
+        )
+        if 0 in out_nhwc_shape:
+            return
+        lhs_nhwc, lhs_copied = _to_nhwc_view(lhs)
+        rhs_nhwc, rhs_copied = _to_nhwc_view(rhs)
+        if _contraction_is_empty(self._bridge_op, lhs_nhwc, rhs_nhwc):
+            if self._zero_k_descriptor is None:
+                raise BridgeError("zero-K fused conv missing zero_k_descriptor")
+            zk = _get_or_compile_zero_k_kernel(
+                self._zero_k_descriptor, lhs_nhwc.device.index, self._num
+            )
+            zk(tuple(int(s) for s in scalars), *epilogue_tensors)
+            return
+
+        dev = lhs_nhwc.device.index
+        reading_tf32 = bool(self._allow_tf32 and lhs_nhwc.dtype == torch.float32)
+        alias_sig, align_sig, ep_ptrs, ep_bytes = _alias_and_align_signature(
+            lhs_nhwc, rhs_nhwc, epilogue_tensors
+        )
+        scalar_vals = tuple(int(s) for s in scalars)
+        if self._static_desc_hash is not None:
+            desc_key: Any = self._static_desc_hash
+        else:
+            desc_key = (self._template_desc_hash, scalar_vals)
+        cache_key = (
+            dev,
+            self._bridge_op,
+            tuple(lhs_nhwc.shape),
+            tuple(lhs_nhwc.stride()),
+            tuple(rhs_nhwc.shape),
+            tuple(rhs_nhwc.stride()),
+            out_nhwc_shape,
+            self._stride_2,
+            self._padding_2,
+            self._dilation_2,
+            lhs_nhwc.dtype,
+            rhs_nhwc.dtype,
+            self._acc_dt,
+            reading_tf32,
+            self._candidate_name,
+            bool(self._num.fp_contract),
+            bool(self._num.exact_division),
+            _ptr_align_bucket(lhs_nhwc),
+            _ptr_align_bucket(rhs_nhwc),
+            desc_key,
+            tuple(tuple(t.shape) for t in epilogue_tensors),
+            tuple(tuple(t.stride()) for t in epilogue_tensors),
+            tuple(t.dtype for t in epilogue_tensors),
+            alias_sig,
+            align_sig,
+        )
+
+        def _prepare() -> int:
+            if _is_device_capturing(dev):
+                raise BridgeError(
+                    "cold CubeK fused conv preparation inside CUDA graph capture is refused; "
+                    "warm up outside capture first"
+                )
+            desc_json = (
+                self._static_desc_json
+                if self._static_desc_json is not None
+                else specialize_epilogue_descriptor(
+                    self._epilogue_descriptor, scalar_vals
+                )
+            )
+            _, ho_, wo_, co_ = out_nhwc_shape
+            out_nhwc_strides = (ho_ * wo_ * co_, wo_ * co_, co_, 1)
+            cand = _pick_conv_candidate_info(
+                dev,
+                self._bridge_op,
+                lhs_nhwc,
+                rhs_nhwc,
+                out_nhwc_shape,
+                out_nhwc_strides,
+                self._stride_2,
+                self._padding_2,
+                self._dilation_2,
+                self._out_dt,
+                self._acc_dt,
+                allow_tf32=self._allow_tf32,
+                has_sink=True,
+                preferred_name=self._candidate_name,
+            )
+            return prepare_fused_conv(
+                self._bridge_op,
+                lhs_nhwc,
+                rhs_nhwc,
+                out_nhwc_shape,
+                self._stride_2,
+                self._padding_2,
+                self._dilation_2,
+                desc_json,
+                self._epilogue_input_id,
+                epilogue_tensors,
+                cand["name"],
+                acc_dtype=self._acc_dt,
+                reading_tf32=reading_tf32,
+                numerics=self._num,
+            )
+
+        handle_id = _FUSED_CONV_HANDLE_CACHE.get_or_compute(cache_key, _prepare)
+        status = launch_prepared_conv(
+            handle_id,
+            lhs_nhwc,
+            rhs_nhwc,
+            epilogue_tensors=epilogue_tensors,
+            epilogue_ptrs_bytes=(ep_ptrs, ep_bytes),
+        )
+        if status == STALE_HANDLE_ERROR:
+            _FUSED_CONV_HANDLE_CACHE.pop(cache_key, None)
+            handle_id = _FUSED_CONV_HANDLE_CACHE.get_or_compute(cache_key, _prepare)
+            status = launch_prepared_conv(
+                handle_id,
+                lhs_nhwc,
+                rhs_nhwc,
+                epilogue_tensors=epilogue_tensors,
+                epilogue_ptrs_bytes=(ep_ptrs, ep_bytes),
+            )
+            if status != 0:
+                raise BridgeError(
+                    "fused conv launch failed after stale-handle reprepare"
+                )
+
+        if (
+            self._fast_enabled
+            and not lhs_copied
+            and not rhs_copied
+            and dev == self._device_index
+            and len(epilogue_tensors) == self._num_epilogue
+            and len(scalar_vals) == self._num_user_scalars
+            and launch_prepared_conv is _ORIG_LAUNCH_PREPARED_CONV
+            and not trace.enabled()
+            and not _is_device_capturing(dev)
+        ):
+            lptr, eptr = _conv_launch_ptrs()
+            alias_zero = tuple(None if a is None else (a - 2) for a in alias_sig)
+            self._template_register(
+                epoch,
+                int(handle_id),
+                lptr,
+                eptr,
+                BridgeError,
+                (*out_nchw_int, *scalar_vals),
+                (lhs, rhs, *epilogue_tensors),
+                alias_zero,
+                1 if bridge.RECORD_STREAM else 0,
+            )
+
+
 def compile_conv_template(
     *,
     op_name: str,
@@ -206,252 +608,34 @@ def compile_conv_template(
     del groups  # Implicit in lhs/rhs channel shapes for cubek-convolution.
 
     if epilogue_descriptor is None:
-        # Standalone conv (forward, dX, or dW) writing directly into `out`.
-        def _run_standalone(
-            lhs: torch.Tensor, rhs: torch.Tensor, out: torch.Tensor
-        ) -> None:
-            if out.numel() == 0:
-                return
-            lhs_nhwc, _ = _to_nhwc_view(lhs)
-            rhs_nhwc, _ = _to_nhwc_view(rhs)
-            if _contraction_is_empty(bridge_op, lhs_nhwc, rhs_nhwc):
-                out.zero_()
-                return
-            out_view = out.permute(0, 2, 3, 1)
-            if is_capture_safe_conv_layout(out_view) and (
-                out_view.shape[3] <= 1 or out_view.stride(3) == 1
-            ):
-                out_nhwc = out_view
-                out_copied = False
-            else:
-                out_nhwc = torch.empty(
-                    (out.shape[0], out.shape[2], out.shape[3], out.shape[1]),
-                    device=out.device,
-                    dtype=out.dtype,
-                )
-                out_copied = True
-
-            dev = lhs_nhwc.device.index
-            reading_tf32 = bool(allow_tf32 and lhs_nhwc.dtype == torch.float32)
-            cache_key = (
-                dev,
-                bridge_op,
-                tuple(lhs_nhwc.shape),
-                tuple(lhs_nhwc.stride()),
-                tuple(rhs_nhwc.shape),
-                tuple(rhs_nhwc.stride()),
-                tuple(out_nhwc.shape),
-                tuple(out_nhwc.stride()),
-                stride_2,
-                padding_2,
-                dilation_2,
-                lhs_nhwc.dtype,
-                rhs_nhwc.dtype,
-                out_nhwc.dtype,
-                reading_tf32,
-                candidate_name,
-                bool(num.fp_contract),
-                bool(num.exact_division),
-                _ptr_align_bucket(lhs_nhwc),
-                _ptr_align_bucket(rhs_nhwc),
-                _ptr_align_bucket(out_nhwc),
-            )
-
-            def _prepare() -> int:
-                if _is_device_capturing(dev):
-                    raise BridgeError(
-                        "cold CubeK conv template preparation inside CUDA graph capture is refused; "
-                        "warm up outside capture first"
-                    )
-                cand = _pick_conv_candidate_info(
-                    dev,
-                    bridge_op,
-                    lhs_nhwc,
-                    rhs_nhwc,
-                    tuple(out_nhwc.shape),
-                    tuple(out_nhwc.stride()),
-                    stride_2,
-                    padding_2,
-                    dilation_2,
-                    out_dt,
-                    acc_dt,
-                    allow_tf32=allow_tf32,
-                    has_sink=False,
-                    preferred_name=candidate_name,
-                )
-                return prepare_conv(
-                    bridge_op,
-                    lhs_nhwc,
-                    rhs_nhwc,
-                    out_nhwc,
-                    stride_2,
-                    padding_2,
-                    dilation_2,
-                    cand["name"],
-                    reading_tf32=reading_tf32,
-                    numerics=num,
-                )
-
-            handle_id = _STANDALONE_CONV_HANDLE_CACHE.get_or_compute(
-                cache_key, _prepare
-            )
-            status = launch_prepared_conv(handle_id, lhs_nhwc, rhs_nhwc, out=out_nhwc)
-            if status == STALE_HANDLE_ERROR:
-                _STANDALONE_CONV_HANDLE_CACHE.pop(cache_key, None)
-                handle_id = _STANDALONE_CONV_HANDLE_CACHE.get_or_compute(
-                    cache_key, _prepare
-                )
-                status = launch_prepared_conv(
-                    handle_id, lhs_nhwc, rhs_nhwc, out=out_nhwc
-                )
-                if status != 0:
-                    raise BridgeError("conv launch failed after stale-handle reprepare")
-            if out_copied:
-                out.copy_(out_nhwc.permute(0, 3, 1, 2))
-
-        return _run_standalone
-
-    # Fused-epilogue conv on RecordedWriteDestination.
-    desc_has_scalars = bool(epilogue_descriptor.get("scalars"))
-    template_desc_json = json.dumps(epilogue_descriptor, sort_keys=True)
-    template_desc_hash = hashlib.sha256(template_desc_json.encode()).hexdigest()
-    static_desc_json = None if desc_has_scalars else template_desc_json
-    static_desc_hash = None if desc_has_scalars else template_desc_hash
-
-    def _run_fused(
-        lhs: torch.Tensor,
-        rhs: torch.Tensor,
-        out_nchw_shape: tuple[int, int, int, int],
-        scalars: tuple[int, ...],
-        *epilogue_tensors: torch.Tensor,
-    ) -> None:
-        out_nhwc_shape = (
-            int(out_nchw_shape[0]),
-            int(out_nchw_shape[2]),
-            int(out_nchw_shape[3]),
-            int(out_nchw_shape[1]),
-        )
-        if 0 in out_nhwc_shape:
-            return
-        lhs_nhwc, _ = _to_nhwc_view(lhs)
-        rhs_nhwc, _ = _to_nhwc_view(rhs)
-        if _contraction_is_empty(bridge_op, lhs_nhwc, rhs_nhwc):
-            if zero_k_descriptor is None:
-                raise BridgeError("zero-K fused conv missing zero_k_descriptor")
-            zk = _get_or_compile_zero_k_kernel(
-                zero_k_descriptor, lhs_nhwc.device.index, num
-            )
-            zk(tuple(int(s) for s in scalars), *epilogue_tensors)
-            return
-
-        dev = lhs_nhwc.device.index
-        reading_tf32 = bool(allow_tf32 and lhs_nhwc.dtype == torch.float32)
-        alias_sig, align_sig, ep_ptrs, ep_bytes = _alias_and_align_signature(
-            lhs_nhwc, rhs_nhwc, epilogue_tensors
-        )
-        scalar_vals = tuple(int(s) for s in scalars)
-        if static_desc_hash is not None:
-            desc_key: Any = static_desc_hash
-        else:
-            desc_key = (template_desc_hash, scalar_vals)
-        cache_key = (
-            dev,
-            bridge_op,
-            tuple(lhs_nhwc.shape),
-            tuple(lhs_nhwc.stride()),
-            tuple(rhs_nhwc.shape),
-            tuple(rhs_nhwc.stride()),
-            out_nhwc_shape,
-            stride_2,
-            padding_2,
-            dilation_2,
-            lhs_nhwc.dtype,
-            rhs_nhwc.dtype,
-            acc_dt,
-            reading_tf32,
-            candidate_name,
-            bool(num.fp_contract),
-            bool(num.exact_division),
-            _ptr_align_bucket(lhs_nhwc),
-            _ptr_align_bucket(rhs_nhwc),
-            desc_key,
-            tuple(tuple(t.shape) for t in epilogue_tensors),
-            tuple(tuple(t.stride()) for t in epilogue_tensors),
-            tuple(t.dtype for t in epilogue_tensors),
-            alias_sig,
-            align_sig,
+        return _ConvStandaloneRunner(
+            bridge_op=bridge_op,
+            device_index=device_index,
+            out_dt=out_dt,
+            acc_dt=acc_dt,
+            num=num,
+            stride_2=stride_2,
+            padding_2=padding_2,
+            dilation_2=dilation_2,
+            allow_tf32=allow_tf32,
+            candidate_name=candidate_name,
         )
 
-        def _prepare() -> int:
-            if _is_device_capturing(dev):
-                raise BridgeError(
-                    "cold CubeK fused conv preparation inside CUDA graph capture is refused; "
-                    "warm up outside capture first"
-                )
-            desc_json = (
-                static_desc_json
-                if static_desc_json is not None
-                else specialize_epilogue_descriptor(epilogue_descriptor, scalar_vals)
-            )
-            _, ho_, wo_, co_ = out_nhwc_shape
-            out_nhwc_strides = (ho_ * wo_ * co_, wo_ * co_, co_, 1)
-            cand = _pick_conv_candidate_info(
-                dev,
-                bridge_op,
-                lhs_nhwc,
-                rhs_nhwc,
-                out_nhwc_shape,
-                out_nhwc_strides,
-                stride_2,
-                padding_2,
-                dilation_2,
-                out_dt,
-                acc_dt,
-                allow_tf32=allow_tf32,
-                has_sink=True,
-                preferred_name=candidate_name,
-            )
-            return prepare_fused_conv(
-                bridge_op,
-                lhs_nhwc,
-                rhs_nhwc,
-                out_nhwc_shape,
-                stride_2,
-                padding_2,
-                dilation_2,
-                desc_json,
-                epilogue_input_id,
-                epilogue_tensors,
-                cand["name"],
-                acc_dtype=acc_dt,
-                reading_tf32=reading_tf32,
-                numerics=num,
-            )
-
-        handle_id = _FUSED_CONV_HANDLE_CACHE.get_or_compute(cache_key, _prepare)
-        status = launch_prepared_conv(
-            handle_id,
-            lhs_nhwc,
-            rhs_nhwc,
-            epilogue_tensors=epilogue_tensors,
-            epilogue_ptrs_bytes=(ep_ptrs, ep_bytes),
-        )
-        if status == STALE_HANDLE_ERROR:
-            _FUSED_CONV_HANDLE_CACHE.pop(cache_key, None)
-            handle_id = _FUSED_CONV_HANDLE_CACHE.get_or_compute(cache_key, _prepare)
-            status = launch_prepared_conv(
-                handle_id,
-                lhs_nhwc,
-                rhs_nhwc,
-                epilogue_tensors=epilogue_tensors,
-                epilogue_ptrs_bytes=(ep_ptrs, ep_bytes),
-            )
-            if status != 0:
-                raise BridgeError(
-                    "fused conv launch failed after stale-handle reprepare"
-                )
-
-    return _run_fused
+    return _ConvFusedRunner(
+        bridge_op=bridge_op,
+        device_index=device_index,
+        out_dt=out_dt,
+        acc_dt=acc_dt,
+        num=num,
+        stride_2=stride_2,
+        padding_2=padding_2,
+        dilation_2=dilation_2,
+        allow_tf32=allow_tf32,
+        candidate_name=candidate_name,
+        epilogue_descriptor=epilogue_descriptor,
+        epilogue_input_id=epilogue_input_id,
+        zero_k_descriptor=zero_k_descriptor,
+    )
 
 
 def autotune_conv_candidates(

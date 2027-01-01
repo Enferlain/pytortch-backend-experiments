@@ -1,0 +1,324 @@
+{
+  "device": "NVIDIA GeForce RTX 3080",
+  "mode": "cubecl",
+  "fast_dispatch_env": "1",
+  "templates": {
+    "matmul_standalone_wrapper": {
+      "median_us": 26.336,
+      "min_us": 25.884,
+      "max_us": 45.355,
+      "rounds": 7,
+      "iters": 100
+    },
+    "matmul_standalone_stats": [
+      705,
+      1,
+      1
+    ],
+    "matmul_fused_e2e": {
+      "median_us": 114.244,
+      "min_us": 109.412,
+      "max_us": 129.417,
+      "rounds": 7,
+      "iters": 100
+    },
+    "matmul_fused_stats": [
+      705,
+      1,
+      1
+    ],
+    "conv_standalone_wrapper": {
+      "median_us": 55.087,
+      "min_us": 54.917,
+      "max_us": 58.469,
+      "rounds": 7,
+      "iters": 100
+    },
+    "conv_standalone_stats": [
+      705,
+      1,
+      1
+    ],
+    "conv_fused_e2e": {
+      "median_us": 124.148,
+      "min_us": 117.538,
+      "max_us": 133.576,
+      "rounds": 7,
+      "iters": 100
+    },
+    "conv_fused_stats": [
+      705,
+      1,
+      1
+    ]
+  },
+  "async_and_44m": {
+    "async_8layer_add_ln": {
+      "median_us": 197.546,
+      "min_us": 181.467,
+      "max_us": 406.316,
+      "rounds": 7,
+      "iters": 60
+    },
+    "async_8layer_matmul_44m": {
+      "B=256": {
+        "eager_forced_fused": {
+          "median_us": 484.022,
+          "min_us": 339.222,
+          "max_us": 1975.494,
+          "rounds": 7,
+          "iters": 40
+        },
+        "eager_default_cublas_epi": {
+          "median_us": 407.186,
+          "min_us": 367.414,
+          "max_us": 755.549,
+          "rounds": 7,
+          "iters": 40
+        },
+        "cudagraph_default_cublas_epi": {
+          "median_us": 193.673,
+          "min_us": 192.4,
+          "max_us": 305.475,
+          "rounds": 7,
+          "iters": 60
+        },
+        "cudagraph_forced_fused": {
+          "median_us": 294.68,
+          "min_us": 291.112,
+          "max_us": 295.192,
+          "rounds": 7,
+          "iters": 60
+        }
+      },
+      "B=1024": {
+        "eager_forced_fused": {
+          "median_us": 987.103,
+          "min_us": 684.144,
+          "max_us": 989.48,
+          "rounds": 7,
+          "iters": 40
+        },
+        "eager_default_cublas_epi": {
+          "median_us": 445.611,
+          "min_us": 422.502,
+          "max_us": 482.324,
+          "rounds": 7,
+          "iters": 40
+        },
+        "cudagraph_default_cublas_epi": {
+          "median_us": 418.858,
+          "min_us": 398.011,
+          "max_us": 583.18,
+          "rounds": 7,
+          "iters": 60
+        },
+        "cudagraph_forced_fused": {
+          "median_us": 730.798,
+          "min_us": 730.025,
+          "max_us": 741.528,
+          "rounds": 7,
+          "iters": 60
+        }
+      }
+    },
+    "train_step_4layer_mlp_ln": {
+      "median_us": 8365.918,
+      "min_us": 7759.357,
+      "max_us": 9380.924,
+      "rounds": 7,
+      "iters": 20
+    },
+    "gil_enabled": false
+  },
+  "cubecl_fast_dispatch_0": {
+    "device": "NVIDIA GeForce RTX 3080",
+    "mode": "cubecl",
+    "fast_dispatch_env": "0",
+    "templates": {
+      "matmul_standalone_wrapper": {
+        "median_us": 41.598,
+        "min_us": 40.701,
+        "max_us": 43.289,
+        "rounds": 7,
+        "iters": 100
+      },
+      "matmul_standalone_stats": [
+        0,
+        0,
+        0
+      ],
+      "matmul_fused_e2e": {
+        "median_us": 166.822,
+        "min_us": 164.904,
+        "max_us": 172.048,
+        "rounds": 7,
+        "iters": 100
+      },
+      "matmul_fused_stats": [
+        0,
+        0,
+        0
+      ],
+      "conv_standalone_wrapper": {
+        "median_us": 93.303,
+        "min_us": 79.582,
+        "max_us": 108.424,
+        "rounds": 7,
+        "iters": 100
+      },
+      "conv_standalone_stats": [
+        0,
+        0,
+        0
+      ],
+      "conv_fused_e2e": {
+        "median_us": 202.814,
+        "min_us": 198.836,
+        "max_us": 277.722,
+        "rounds": 7,
+        "iters": 100
+      },
+      "conv_fused_stats": [
+        0,
+        0,
+        0
+      ]
+    },
+    "async_and_44m": {
+      "async_8layer_add_ln": {
+        "median_us": 494.495,
+        "min_us": 484.767,
+        "max_us": 535.883,
+        "rounds": 7,
+        "iters": 60
+      },
+      "async_8layer_matmul_44m": {
+        "B=256": {
+          "eager_forced_fused": {
+            "median_us": 1132.819,
+            "min_us": 745.038,
+            "max_us": 1976.972,
+            "rounds": 7,
+            "iters": 40
+          },
+          "eager_default_cublas_epi": {
+            "median_us": 1178.468,
+            "min_us": 1131.126,
+            "max_us": 1384.461,
+            "rounds": 7,
+            "iters": 40
+          },
+          "cudagraph_default_cublas_epi": {
+            "median_us": 273.288,
+            "min_us": 191.186,
+            "max_us": 372.095,
+            "rounds": 7,
+            "iters": 60
+          },
+          "cudagraph_forced_fused": {
+            "median_us": 501.514,
+            "min_us": 486.818,
+            "max_us": 502.423,
+            "rounds": 7,
+            "iters": 60
+          }
+        },
+        "B=1024": {
+          "eager_forced_fused": {
+            "median_us": 1140.812,
+            "min_us": 769.692,
+            "max_us": 1698.626,
+            "rounds": 7,
+            "iters": 40
+          },
+          "eager_default_cublas_epi": {
+            "median_us": 1047.85,
+            "min_us": 989.756,
+            "max_us": 1205.149,
+            "rounds": 7,
+            "iters": 40
+          },
+          "cudagraph_default_cublas_epi": {
+            "median_us": 414.689,
+            "min_us": 392.047,
+            "max_us": 422.222,
+            "rounds": 7,
+            "iters": 60
+          },
+          "cudagraph_forced_fused": {
+            "median_us": 729.871,
+            "min_us": 727.668,
+            "max_us": 741.728,
+            "rounds": 7,
+            "iters": 60
+          }
+        }
+      },
+      "train_step_4layer_mlp_ln": {
+        "median_us": 8938.269,
+        "min_us": 8064.101,
+        "max_us": 9312.843,
+        "rounds": 7,
+        "iters": 20
+      },
+      "gil_enabled": false
+    }
+  },
+  "triton": {
+    "device": "NVIDIA GeForce RTX 3080",
+    "mode": "triton",
+    "fast_dispatch_env": "1",
+    "async_and_44m": {
+      "async_8layer_add_ln": {
+        "median_us": 111.941,
+        "min_us": 108.092,
+        "max_us": 113.265,
+        "rounds": 7,
+        "iters": 60
+      },
+      "async_8layer_matmul_44m": {
+        "B=256": {
+          "triton_eager": {
+            "median_us": 427.468,
+            "min_us": 423.925,
+            "max_us": 635.747,
+            "rounds": 7,
+            "iters": 40
+          },
+          "triton_cudagraph": {
+            "median_us": 211.084,
+            "min_us": 183.179,
+            "max_us": 289.636,
+            "rounds": 7,
+            "iters": 60
+          }
+        },
+        "B=1024": {
+          "triton_eager": {
+            "median_us": 840.116,
+            "min_us": 702.491,
+            "max_us": 976.202,
+            "rounds": 7,
+            "iters": 40
+          },
+          "triton_cudagraph": {
+            "median_us": 408.567,
+            "min_us": 394.906,
+            "max_us": 412.913,
+            "rounds": 7,
+            "iters": 60
+          }
+        }
+      },
+      "train_step_4layer_mlp_ln": {
+        "median_us": 7020.439,
+        "min_us": 6308.061,
+        "max_us": 8101.973,
+        "rounds": 7,
+        "iters": 20
+      },
+      "gil_enabled": true
+    }
+  }
+}
