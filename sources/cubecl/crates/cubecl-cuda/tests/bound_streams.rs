@@ -735,7 +735,7 @@ fn concurrent_warm_and_prepared_launch_refuse_forbidden_host_memory_writes() {
 }
 
 /// F04 regression: a deterministic post-submission `cuLaunchKernel` failure on
-/// the concurrent path (`CubeCount::Static(u32::MAX, 1, 1)`) publishes its
+/// the concurrent path (`CubeCount::Static(1, u32::MAX, 1)`) publishes its
 /// failure before releasing stream/shared locks, so neither `check()` nor a
 /// downstream consumer launch can observe an empty failure graph or overwrite
 /// downstream memory, and the failed launch is never retried.
@@ -883,4 +883,270 @@ fn concurrent_launch_failure_publishes_without_window_or_retry() {
         result::free_sync(final_ptr).unwrap();
     }
     owned.release();
+}
+
+/// F04 two-thread regression: two competing OS threads on `Transport::CallingThread`
+/// share a bound stream while Thread A injects deterministic `cuLaunchKernel`
+/// failures (`CubeCount::Static(1, u32::MAX, 1)`) and Thread B races `check()`
+/// and downstream consumer launches against it across repeated barriers.
+///
+/// Asserts:
+/// 1. Monotonicity: once Thread B observes `Err` during a round, it never
+///    observes `Ok(())` again before repair.
+/// 2. Immediate post-return visibility: once Thread A's failing launch returns,
+///    Thread B's `check()` immediately observes `Err`, and a competing consumer
+///    launch (both with and without a preceding `check()`) is skipped with
+///    taint propagated and downstream memory left untouched.
+#[test]
+fn concurrent_two_thread_launch_failure_publication_is_monotonic_and_skips_consumer() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    const ELEMS: usize = 4096;
+    const ROUNDS: u32 = 24;
+
+    let (client, context) = setup();
+    let stream = result::stream::create(result::stream::StreamKind::NonBlocking).unwrap();
+    let stream_raw = stream as usize;
+    let stream_id = unsafe { client.bind_stream(stream as u64) }.unwrap();
+
+    let in_ptr = unsafe { result::malloc_sync(ELEMS * 4).unwrap() };
+    let mid_ptr = unsafe { result::malloc_sync(ELEMS * 4).unwrap() };
+    let final_ptr = unsafe { result::malloc_sync(ELEMS * 4).unwrap() };
+    let final2_ptr = unsafe { result::malloc_sync(ELEMS * 4).unwrap() };
+
+    let input_vals = vec![7u32; ELEMS];
+    unsafe {
+        result::memcpy_htod_async(in_ptr, &input_vals, stream).unwrap();
+        result::stream::synchronize(stream).unwrap();
+    }
+
+    let (in_h, mid_h, final_h, final2_h, prepared) = stream_id.executes(|| {
+        let in_h = unsafe { client.register_external(in_ptr, (ELEMS * 4) as u64) }.unwrap();
+        let mid_h = unsafe { client.register_external(mid_ptr, (ELEMS * 4) as u64) }.unwrap();
+        let final_h = unsafe { client.register_external(final_ptr, (ELEMS * 4) as u64) }.unwrap();
+        let final2_h = unsafe { client.register_external(final2_ptr, (ELEMS * 4) as u64) }.unwrap();
+        let prep = add_one::prepare(
+            &client,
+            CubeDim::new_1d(256),
+            unsafe { BufferArg::from_raw_parts(in_h.clone(), ELEMS) },
+            unsafe { BufferArg::from_raw_parts(mid_h.clone(), ELEMS) },
+        )
+        .expect("prepare succeeds");
+        // Warm up once so subsequent launches hit `dispatch_loaded_concurrent`.
+        unsafe {
+            add_one::launch_prepared(
+                &client,
+                &prep,
+                CubeCount::new_1d((ELEMS / 256) as u32),
+                BufferArg::from_raw_parts(in_h.clone(), ELEMS),
+                BufferArg::from_raw_parts(mid_h.clone(), ELEMS),
+            );
+        }
+        client.check(&[in_h.clone(), mid_h.clone()]).unwrap();
+        (in_h, mid_h, final_h, final2_h, prep)
+    });
+
+    let start_barrier = Arc::new(Barrier::new(2));
+    let round_done_barrier = Arc::new(Barrier::new(2));
+    let launch_returned = Arc::new(AtomicBool::new(false));
+
+    let observer = {
+        let client = client.clone();
+        let context = context.clone();
+        let prepared = prepared.clone();
+        let mid_h = mid_h.clone();
+        let final_h = final_h.clone();
+        let final2_h = final2_h.clone();
+        let start_barrier = Arc::clone(&start_barrier);
+        let round_done_barrier = Arc::clone(&round_done_barrier);
+        let launch_returned = Arc::clone(&launch_returned);
+
+        std::thread::spawn(move || {
+            context.bind_to_thread().unwrap();
+            for round in 0..ROUNDS {
+                start_barrier.wait();
+
+                if round % 2 == 0 {
+                    // Even rounds: continuously race `check([&mid_h])` against Thread A's
+                    // failing concurrent launch, asserting strict monotonicity and immediate
+                    // post-return error visibility, then launch a consumer and verify skip.
+                    let mut saw_err = false;
+                    while !launch_returned.load(Ordering::Acquire) {
+                        let res = stream_id.executes(|| client.check([&mid_h]));
+                        match res {
+                            Ok(()) => {
+                                assert!(
+                                    !saw_err,
+                                    "round {round}: check() regressed from Err back to Ok during concurrent failure race"
+                                );
+                            }
+                            Err(_) => {
+                                saw_err = true;
+                            }
+                        }
+                    }
+                    stream_id.executes(|| {
+                        client.check([&mid_h]).expect_err(
+                            "round: post-return check() must immediately observe failure",
+                        );
+                        unsafe {
+                            add_one::launch_prepared(
+                                &client,
+                                &prepared,
+                                CubeCount::new_1d((ELEMS / 256) as u32),
+                                BufferArg::from_raw_parts(mid_h.clone(), ELEMS),
+                                BufferArg::from_raw_parts(final_h.clone(), ELEMS),
+                            );
+                        }
+                        client.check([&final_h]).expect_err(
+                            "round: consumer launch after failed producer must propagate failure",
+                        );
+                    });
+                } else {
+                    // Odd rounds: race a competing consumer launch (`mid_h -> final2_h`)
+                    // directly against Thread A's failing launch (overlapping the exact
+                    // read-drop -> write-drain window). Linearizability requires either:
+                    // - Consumer serialized strictly before failure: `check(&final2_h)` is
+                    //   `Ok` and `final2_ptr` contains `mid + 1` (8), OR
+                    // - Consumer serialized strictly after failure: `check(&final2_h)` is
+                    //   `Err` and `final2_ptr` still holds the untouched sentinel.
+                    stream_id.executes(|| unsafe {
+                        add_one::launch_prepared(
+                            &client,
+                            &prepared,
+                            CubeCount::new_1d((ELEMS / 256) as u32),
+                            BufferArg::from_raw_parts(mid_h.clone(), ELEMS),
+                            BufferArg::from_raw_parts(final2_h.clone(), ELEMS),
+                        );
+                    });
+                    // Wait until Thread A's failing launch returns, then launch a second
+                    // consumer (`mid_h -> final_h`) directly without any intervening `check`
+                    // on `mid_h`, which must unconditionally skip and propagate failure.
+                    while !launch_returned.load(Ordering::Acquire) {
+                        std::hint::spin_loop();
+                    }
+                    stream_id.executes(|| {
+                        unsafe {
+                            add_one::launch_prepared(
+                                &client,
+                                &prepared,
+                                CubeCount::new_1d((ELEMS / 256) as u32),
+                                BufferArg::from_raw_parts(mid_h.clone(), ELEMS),
+                                BufferArg::from_raw_parts(final_h.clone(), ELEMS),
+                            );
+                        }
+                        client.check([&final_h]).expect_err(
+                            "round: post-failure direct consumer launch must propagate failure",
+                        );
+                    });
+                }
+
+                round_done_barrier.wait();
+            }
+        })
+    };
+
+    let expected_consumer_vals = vec![9u32; ELEMS]; // in=7 -> mid=8 -> final2=9
+
+    for round in 0..ROUNDS {
+        let sentinel = 0xA000_0000u32 + round;
+        let sentinel_buf = vec![sentinel; ELEMS];
+        unsafe {
+            result::memcpy_htod_async(final_ptr, &sentinel_buf, stream).unwrap();
+            result::memcpy_htod_async(final2_ptr, &sentinel_buf, stream).unwrap();
+            result::stream::synchronize(stream).unwrap();
+        }
+        launch_returned.store(false, Ordering::Release);
+
+        start_barrier.wait();
+        stream_id.executes(|| unsafe {
+            add_one::launch_prepared(
+                &client,
+                &prepared,
+                CubeCount::Static(1, u32::MAX, 1),
+                BufferArg::from_raw_parts(in_h.clone(), ELEMS),
+                BufferArg::from_raw_parts(mid_h.clone(), ELEMS),
+            );
+        });
+        launch_returned.store(true, Ordering::Release);
+        round_done_barrier.wait();
+
+        let mut got_final = vec![0u32; ELEMS];
+        unsafe {
+            result::memcpy_dtoh_async(&mut got_final, final_ptr, stream).unwrap();
+            result::stream::synchronize(stream).unwrap();
+        }
+        assert_eq!(
+            got_final, sentinel_buf,
+            "round {round}: skipped post-failure consumer overwrote final_ptr"
+        );
+
+        if round % 2 == 1 {
+            let final2_check = stream_id.executes(|| client.check([&final2_h]));
+            let mut got_final2 = vec![0u32; ELEMS];
+            unsafe {
+                result::memcpy_dtoh_async(&mut got_final2, final2_ptr, stream).unwrap();
+                result::stream::synchronize(stream).unwrap();
+            }
+            match final2_check {
+                Ok(()) => assert_eq!(
+                    got_final2, expected_consumer_vals,
+                    "round {round}: competing consumer reported Ok but did not produce clean pre-failure output"
+                ),
+                Err(_) => assert_eq!(
+                    got_final2, sentinel_buf,
+                    "round {round}: competing consumer reported Err but still overwrote final2_ptr"
+                ),
+            }
+        }
+
+        // Repair `mid_h`, `final_h`, and `final2_h` before the next round so each
+        // round begins with an empty failure graph and takes the concurrent path.
+        stream_id.executes(|| {
+            unsafe {
+                add_one::launch_prepared(
+                    &client,
+                    &prepared,
+                    CubeCount::new_1d((ELEMS / 256) as u32),
+                    BufferArg::from_raw_parts(in_h.clone(), ELEMS),
+                    BufferArg::from_raw_parts(mid_h.clone(), ELEMS),
+                );
+                add_one::launch_prepared(
+                    &client,
+                    &prepared,
+                    CubeCount::new_1d((ELEMS / 256) as u32),
+                    BufferArg::from_raw_parts(mid_h.clone(), ELEMS),
+                    BufferArg::from_raw_parts(final_h.clone(), ELEMS),
+                );
+                add_one::launch_prepared(
+                    &client,
+                    &prepared,
+                    CubeCount::new_1d((ELEMS / 256) as u32),
+                    BufferArg::from_raw_parts(mid_h.clone(), ELEMS),
+                    BufferArg::from_raw_parts(final2_h.clone(), ELEMS),
+                );
+            }
+            client
+                .check(&[mid_h.clone(), final_h.clone(), final2_h.clone()])
+                .unwrap();
+        });
+    }
+
+    observer.join().expect("observer thread panicked");
+    stream_id.executes(|| {
+        client.unregister_external(in_h).unwrap();
+        client.unregister_external(mid_h).unwrap();
+        client.unregister_external(final_h).unwrap();
+        client.unregister_external(final2_h).unwrap();
+    });
+    unsafe {
+        let stream = stream_raw as CUstream;
+        result::stream::synchronize(stream).unwrap();
+        result::stream::destroy(stream).unwrap();
+        result::free_sync(in_ptr).unwrap();
+        result::free_sync(mid_ptr).unwrap();
+        result::free_sync(final_ptr).unwrap();
+        result::free_sync(final2_ptr).unwrap();
+    }
 }
