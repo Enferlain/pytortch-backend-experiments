@@ -197,9 +197,11 @@ def test_cloud_qualify_uses_conftest_gpu_core_tier():
 
 
 def test_unified_runner_dry_run_all_tiers():
-    """scripts/test.py resolves every tier cleanly in dry-run/list mode without GPU."""
+    """scripts/test.py resolves every tier cleanly in dry-run/list mode without GPU
+    and scopes cpu / gpu-core collection to explicit file paths."""
     runner = REPO / "scripts" / "test.py"
     assert runner.is_file()
+    outputs = {}
     for args in (
         ["list"],
         ["cpu", "--lint", "--dry-run"],
@@ -218,3 +220,26 @@ def test_unified_runner_dry_run_all_tiers():
             f"scripts/test.py {' '.join(args)} failed ({proc.returncode}):\n"
             f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
         )
+        outputs[args[0]] = proc.stdout
+
+    # Genuine collection isolation: cpu and gpu-core must pass explicit file paths
+    # rather than collecting the entire cubecl_torch/testing directory.
+    cpu_line = next(
+        line for line in outputs["cpu"].splitlines() if "pytest: cpu tier:" in line
+    )
+    for name in conftest.CPU_TEST_FILES:
+        assert f"cubecl_torch/testing/{name}" in cpu_line
+    for name in conftest.GPU_CORE_TEST_FILES[:3]:
+        assert f"cubecl_torch/testing/{name}" not in cpu_line
+    assert not cpu_line.rstrip().endswith(" cubecl_torch/testing")
+
+    core_line = next(
+        line
+        for line in outputs["gpu-core"].splitlines()
+        if "pytest: gpu_core tier:" in line
+    )
+    for name in conftest.GPU_CORE_TEST_FILES:
+        assert f"cubecl_torch/testing/{name}" in core_line
+    for name in conftest.GPU_FULL_TEST_FILES[:3]:
+        assert f"cubecl_torch/testing/{name}" not in core_line
+    assert not core_line.rstrip().endswith(" cubecl_torch/testing")

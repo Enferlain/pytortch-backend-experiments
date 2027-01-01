@@ -900,10 +900,103 @@ fn concurrent_launch_failure_publishes_without_window_or_retry() {
 #[test]
 fn concurrent_two_thread_launch_failure_publication_is_monotonic_and_skips_consumer() {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Barrier};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    /// Two-party rendezvous with bounded wait and immediate peer wake-up on abort/panic,
+    /// so an assertion failure on either thread never hangs the other on a barrier.
+    struct AbortableRendezvous {
+        state: Mutex<(usize, usize, bool)>,
+        cv: Condvar,
+    }
+
+    impl AbortableRendezvous {
+        fn new() -> Self {
+            Self {
+                state: Mutex::new((0, 0, false)),
+                cv: Condvar::new(),
+            }
+        }
+
+        fn abort(&self) {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.2 = true;
+            self.cv.notify_all();
+        }
+
+        fn is_aborted(&self) -> bool {
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).2
+        }
+
+        fn wait(&self, timeout: Duration) -> Result<(), &'static str> {
+            let deadline = Instant::now() + timeout;
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.2 {
+                return Err("peer aborted");
+            }
+            let epoch = guard.1;
+            guard.0 += 1;
+            if guard.0 == 2 {
+                guard.0 = 0;
+                guard.1 = epoch.wrapping_add(1);
+                self.cv.notify_all();
+                return Ok(());
+            }
+            loop {
+                if guard.2 {
+                    return Err("peer aborted");
+                }
+                if guard.1 != epoch {
+                    return Ok(());
+                }
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    guard.2 = true;
+                    self.cv.notify_all();
+                    return Err("rendezvous timed out");
+                };
+                let (next_guard, wait_res) = self
+                    .cv
+                    .wait_timeout(guard, rem)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next_guard;
+                if wait_res.timed_out() && !guard.2 && guard.1 == epoch {
+                    guard.2 = true;
+                    self.cv.notify_all();
+                    return Err("rendezvous timed out");
+                }
+            }
+        }
+    }
+
+    struct AbortOnDrop {
+        rendezvous: Arc<AbortableRendezvous>,
+        armed: bool,
+    }
+
+    impl AbortOnDrop {
+        fn new(rendezvous: Arc<AbortableRendezvous>) -> Self {
+            Self {
+                rendezvous,
+                armed: true,
+            }
+        }
+
+        fn disarm(&mut self) {
+            self.armed = false;
+        }
+    }
+
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            if self.armed {
+                self.rendezvous.abort();
+            }
+        }
+    }
 
     const ELEMS: usize = 4096;
     const ROUNDS: u32 = 24;
+    const SYNC_TIMEOUT: Duration = Duration::from_secs(10);
 
     let (client, context) = setup();
     let stream = result::stream::create(result::stream::StreamKind::NonBlocking).unwrap();
@@ -947,8 +1040,7 @@ fn concurrent_two_thread_launch_failure_publication_is_monotonic_and_skips_consu
         (in_h, mid_h, final_h, final2_h, prep)
     });
 
-    let start_barrier = Arc::new(Barrier::new(2));
-    let round_done_barrier = Arc::new(Barrier::new(2));
+    let rendezvous = Arc::new(AbortableRendezvous::new());
     let launch_returned = Arc::new(AtomicBool::new(false));
 
     let observer = {
@@ -958,38 +1050,62 @@ fn concurrent_two_thread_launch_failure_publication_is_monotonic_and_skips_consu
         let mid_h = mid_h.clone();
         let final_h = final_h.clone();
         let final2_h = final2_h.clone();
-        let start_barrier = Arc::clone(&start_barrier);
-        let round_done_barrier = Arc::clone(&round_done_barrier);
+        let rendezvous = Arc::clone(&rendezvous);
         let launch_returned = Arc::clone(&launch_returned);
 
-        std::thread::spawn(move || {
-            context.bind_to_thread().unwrap();
+        std::thread::spawn(move || -> Result<(), String> {
+            let mut abort_guard = AbortOnDrop::new(Arc::clone(&rendezvous));
+            context
+                .bind_to_thread()
+                .map_err(|e| format!("observer bind_to_thread failed: {e:?}"))?;
+
             for round in 0..ROUNDS {
-                start_barrier.wait();
+                if let Err(reason) = rendezvous.wait(SYNC_TIMEOUT) {
+                    if reason == "peer aborted" {
+                        abort_guard.disarm();
+                        return Ok(());
+                    }
+                    return Err(format!(
+                        "round {round}: observer start wait failed: {reason}"
+                    ));
+                }
 
                 if round % 2 == 0 {
                     // Even rounds: continuously race `check([&mid_h])` against Thread A's
                     // failing concurrent launch, asserting strict monotonicity and immediate
                     // post-return error visibility, then launch a consumer and verify skip.
+                    let deadline = Instant::now() + SYNC_TIMEOUT;
                     let mut saw_err = false;
                     while !launch_returned.load(Ordering::Acquire) {
+                        if rendezvous.is_aborted() {
+                            abort_guard.disarm();
+                            return Ok(());
+                        }
+                        if Instant::now() >= deadline {
+                            return Err(format!(
+                                "round {round}: timed out waiting for producer launch_returned"
+                            ));
+                        }
                         let res = stream_id.executes(|| client.check([&mid_h]));
                         match res {
                             Ok(()) => {
-                                assert!(
-                                    !saw_err,
-                                    "round {round}: check() regressed from Err back to Ok during concurrent failure race"
-                                );
+                                if saw_err {
+                                    return Err(format!(
+                                        "round {round}: check() regressed from Err back to Ok during concurrent failure race"
+                                    ));
+                                }
                             }
                             Err(_) => {
                                 saw_err = true;
                             }
                         }
                     }
-                    stream_id.executes(|| {
-                        client.check([&mid_h]).expect_err(
-                            "round: post-return check() must immediately observe failure",
-                        );
+                    stream_id.executes(|| -> Result<(), String> {
+                        if client.check([&mid_h]).is_ok() {
+                            return Err(format!(
+                                "round {round}: post-return check() must immediately observe failure"
+                            ));
+                        }
                         unsafe {
                             add_one::launch_prepared(
                                 &client,
@@ -999,16 +1115,19 @@ fn concurrent_two_thread_launch_failure_publication_is_monotonic_and_skips_consu
                                 BufferArg::from_raw_parts(final_h.clone(), ELEMS),
                             );
                         }
-                        client.check([&final_h]).expect_err(
-                            "round: consumer launch after failed producer must propagate failure",
-                        );
-                    });
+                        if client.check([&final_h]).is_ok() {
+                            return Err(format!(
+                                "round {round}: consumer launch after failed producer must propagate failure"
+                            ));
+                        }
+                        Ok(())
+                    })?;
                 } else {
                     // Odd rounds: race a competing consumer launch (`mid_h -> final2_h`)
                     // directly against Thread A's failing launch (overlapping the exact
                     // read-drop -> write-drain window). Linearizability requires either:
                     // - Consumer serialized strictly before failure: `check(&final2_h)` is
-                    //   `Ok` and `final2_ptr` contains `mid + 1` (8), OR
+                    //   `Ok` and `final2_ptr` contains `mid + 1` (9), OR
                     // - Consumer serialized strictly after failure: `check(&final2_h)` is
                     //   `Err` and `final2_ptr` still holds the untouched sentinel.
                     stream_id.executes(|| unsafe {
@@ -1023,10 +1142,20 @@ fn concurrent_two_thread_launch_failure_publication_is_monotonic_and_skips_consu
                     // Wait until Thread A's failing launch returns, then launch a second
                     // consumer (`mid_h -> final_h`) directly without any intervening `check`
                     // on `mid_h`, which must unconditionally skip and propagate failure.
+                    let deadline = Instant::now() + SYNC_TIMEOUT;
                     while !launch_returned.load(Ordering::Acquire) {
+                        if rendezvous.is_aborted() {
+                            abort_guard.disarm();
+                            return Ok(());
+                        }
+                        if Instant::now() >= deadline {
+                            return Err(format!(
+                                "round {round}: timed out waiting for producer launch_returned"
+                            ));
+                        }
                         std::hint::spin_loop();
                     }
-                    stream_id.executes(|| {
+                    stream_id.executes(|| -> Result<(), String> {
                         unsafe {
                             add_one::launch_prepared(
                                 &client,
@@ -1036,117 +1165,174 @@ fn concurrent_two_thread_launch_failure_publication_is_monotonic_and_skips_consu
                                 BufferArg::from_raw_parts(final_h.clone(), ELEMS),
                             );
                         }
-                        client.check([&final_h]).expect_err(
-                            "round: post-failure direct consumer launch must propagate failure",
-                        );
-                    });
+                        if client.check([&final_h]).is_ok() {
+                            return Err(format!(
+                                "round {round}: post-failure direct consumer launch must propagate failure"
+                            ));
+                        }
+                        Ok(())
+                    })?;
                 }
 
-                round_done_barrier.wait();
+                if let Err(reason) = rendezvous.wait(SYNC_TIMEOUT) {
+                    if reason == "peer aborted" {
+                        abort_guard.disarm();
+                        return Ok(());
+                    }
+                    return Err(format!(
+                        "round {round}: observer round-done wait failed: {reason}"
+                    ));
+                }
             }
+            abort_guard.disarm();
+            Ok(())
         })
     };
 
     let expected_consumer_vals = vec![9u32; ELEMS]; // in=7 -> mid=8 -> final2=9
+    let mut main_error: Option<String> = None;
+    {
+        let mut main_abort = AbortOnDrop::new(Arc::clone(&rendezvous));
 
-    for round in 0..ROUNDS {
-        let sentinel = 0xA000_0000u32 + round;
-        let sentinel_buf = vec![sentinel; ELEMS];
-        unsafe {
-            result::memcpy_htod_async(final_ptr, &sentinel_buf, stream).unwrap();
-            result::memcpy_htod_async(final2_ptr, &sentinel_buf, stream).unwrap();
-            result::stream::synchronize(stream).unwrap();
-        }
-        launch_returned.store(false, Ordering::Release);
-
-        start_barrier.wait();
-        stream_id.executes(|| unsafe {
-            add_one::launch_prepared(
-                &client,
-                &prepared,
-                CubeCount::Static(1, u32::MAX, 1),
-                BufferArg::from_raw_parts(in_h.clone(), ELEMS),
-                BufferArg::from_raw_parts(mid_h.clone(), ELEMS),
-            );
-        });
-        launch_returned.store(true, Ordering::Release);
-        round_done_barrier.wait();
-
-        let mut got_final = vec![0u32; ELEMS];
-        unsafe {
-            result::memcpy_dtoh_async(&mut got_final, final_ptr, stream).unwrap();
-            result::stream::synchronize(stream).unwrap();
-        }
-        assert_eq!(
-            got_final, sentinel_buf,
-            "round {round}: skipped post-failure consumer overwrote final_ptr"
-        );
-
-        if round % 2 == 1 {
-            let final2_check = stream_id.executes(|| client.check([&final2_h]));
-            let mut got_final2 = vec![0u32; ELEMS];
+        for round in 0..ROUNDS {
+            let sentinel = 0xA000_0000u32 + round;
+            let sentinel_buf = vec![sentinel; ELEMS];
             unsafe {
-                result::memcpy_dtoh_async(&mut got_final2, final2_ptr, stream).unwrap();
+                result::memcpy_htod_async(final_ptr, &sentinel_buf, stream).unwrap();
+                result::memcpy_htod_async(final2_ptr, &sentinel_buf, stream).unwrap();
                 result::stream::synchronize(stream).unwrap();
             }
-            match final2_check {
-                Ok(()) => assert_eq!(
-                    got_final2, expected_consumer_vals,
-                    "round {round}: competing consumer reported Ok but did not produce clean pre-failure output"
-                ),
-                Err(_) => assert_eq!(
-                    got_final2, sentinel_buf,
-                    "round {round}: competing consumer reported Err but still overwrote final2_ptr"
-                ),
-            }
-        }
+            launch_returned.store(false, Ordering::Release);
 
-        // Repair `mid_h`, `final_h`, and `final2_h` before the next round so each
-        // round begins with an empty failure graph and takes the concurrent path.
-        stream_id.executes(|| {
-            unsafe {
+            if let Err(reason) = rendezvous.wait(SYNC_TIMEOUT) {
+                if reason != "peer aborted" {
+                    main_error = Some(format!(
+                        "round {round}: producer start wait failed: {reason}"
+                    ));
+                }
+                break;
+            }
+            stream_id.executes(|| unsafe {
                 add_one::launch_prepared(
                     &client,
                     &prepared,
-                    CubeCount::new_1d((ELEMS / 256) as u32),
+                    CubeCount::Static(1, u32::MAX, 1),
                     BufferArg::from_raw_parts(in_h.clone(), ELEMS),
                     BufferArg::from_raw_parts(mid_h.clone(), ELEMS),
                 );
-                add_one::launch_prepared(
-                    &client,
-                    &prepared,
-                    CubeCount::new_1d((ELEMS / 256) as u32),
-                    BufferArg::from_raw_parts(mid_h.clone(), ELEMS),
-                    BufferArg::from_raw_parts(final_h.clone(), ELEMS),
-                );
-                add_one::launch_prepared(
-                    &client,
-                    &prepared,
-                    CubeCount::new_1d((ELEMS / 256) as u32),
-                    BufferArg::from_raw_parts(mid_h.clone(), ELEMS),
-                    BufferArg::from_raw_parts(final2_h.clone(), ELEMS),
-                );
+            });
+            launch_returned.store(true, Ordering::Release);
+            if let Err(reason) = rendezvous.wait(SYNC_TIMEOUT) {
+                if reason != "peer aborted" {
+                    main_error = Some(format!(
+                        "round {round}: producer round-done wait failed: {reason}"
+                    ));
+                }
+                break;
             }
-            client
-                .check(&[mid_h.clone(), final_h.clone(), final2_h.clone()])
-                .unwrap();
-        });
+
+            let mut got_final = vec![0u32; ELEMS];
+            unsafe {
+                result::memcpy_dtoh_async(&mut got_final, final_ptr, stream).unwrap();
+                result::stream::synchronize(stream).unwrap();
+            }
+            if got_final != sentinel_buf {
+                main_error = Some(format!(
+                    "round {round}: skipped post-failure consumer overwrote final_ptr"
+                ));
+                break;
+            }
+
+            if round % 2 == 1 {
+                let final2_check = stream_id.executes(|| client.check([&final2_h]));
+                let mut got_final2 = vec![0u32; ELEMS];
+                unsafe {
+                    result::memcpy_dtoh_async(&mut got_final2, final2_ptr, stream).unwrap();
+                    result::stream::synchronize(stream).unwrap();
+                }
+                match final2_check {
+                    Ok(()) if got_final2 != expected_consumer_vals => {
+                        main_error = Some(format!(
+                            "round {round}: competing consumer reported Ok but did not produce clean pre-failure output"
+                        ));
+                        break;
+                    }
+                    Err(_) if got_final2 != sentinel_buf => {
+                        main_error = Some(format!(
+                            "round {round}: competing consumer reported Err but still overwrote final2_ptr"
+                        ));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+
+            // Repair `mid_h`, `final_h`, and `final2_h` before the next round so each
+            // round begins with an empty failure graph and takes the concurrent path.
+            stream_id.executes(|| {
+                unsafe {
+                    add_one::launch_prepared(
+                        &client,
+                        &prepared,
+                        CubeCount::new_1d((ELEMS / 256) as u32),
+                        BufferArg::from_raw_parts(in_h.clone(), ELEMS),
+                        BufferArg::from_raw_parts(mid_h.clone(), ELEMS),
+                    );
+                    add_one::launch_prepared(
+                        &client,
+                        &prepared,
+                        CubeCount::new_1d((ELEMS / 256) as u32),
+                        BufferArg::from_raw_parts(mid_h.clone(), ELEMS),
+                        BufferArg::from_raw_parts(final_h.clone(), ELEMS),
+                    );
+                    add_one::launch_prepared(
+                        &client,
+                        &prepared,
+                        CubeCount::new_1d((ELEMS / 256) as u32),
+                        BufferArg::from_raw_parts(mid_h.clone(), ELEMS),
+                        BufferArg::from_raw_parts(final2_h.clone(), ELEMS),
+                    );
+                }
+                client
+                    .check(&[mid_h.clone(), final_h.clone(), final2_h.clone()])
+                    .unwrap();
+            });
+        }
+
+        if main_error.is_none() {
+            main_abort.disarm();
+        }
     }
 
-    observer.join().expect("observer thread panicked");
+    let observer_res = observer.join();
     stream_id.executes(|| {
-        client.unregister_external(in_h).unwrap();
-        client.unregister_external(mid_h).unwrap();
-        client.unregister_external(final_h).unwrap();
-        client.unregister_external(final2_h).unwrap();
+        let _ = client.unregister_external(in_h);
+        let _ = client.unregister_external(mid_h);
+        let _ = client.unregister_external(final_h);
+        let _ = client.unregister_external(final2_h);
     });
     unsafe {
         let stream = stream_raw as CUstream;
-        result::stream::synchronize(stream).unwrap();
-        result::stream::destroy(stream).unwrap();
-        result::free_sync(in_ptr).unwrap();
-        result::free_sync(mid_ptr).unwrap();
-        result::free_sync(final_ptr).unwrap();
-        result::free_sync(final2_ptr).unwrap();
+        let _ = result::stream::synchronize(stream);
+        let _ = result::stream::destroy(stream);
+        let _ = result::free_sync(in_ptr);
+        let _ = result::free_sync(mid_ptr);
+        let _ = result::free_sync(final_ptr);
+        let _ = result::free_sync(final2_ptr);
+    }
+
+    match observer_res {
+        Err(payload) => std::panic::resume_unwind(payload),
+        Ok(Err(observer_err)) => {
+            if let Some(main_err) = main_error {
+                panic!("observer failed ({observer_err}); producer also failed ({main_err})");
+            }
+            panic!("{observer_err}");
+        }
+        Ok(Ok(())) => {
+            if let Some(main_err) = main_error {
+                panic!("{main_err}");
+            }
+        }
     }
 }

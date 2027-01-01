@@ -286,6 +286,7 @@ def _build_steps(args: argparse.Namespace) -> list[Step]:
 
     if args.tier == "cpu":
         if not args.skip_python:
+            cpu_paths = tuple(f"cubecl_torch/testing/{name}" for name in CPU_TEST_FILES)
             steps.append(
                 Step(
                     "pytest: cpu tier",
@@ -298,7 +299,7 @@ def _build_steps(args: argparse.Namespace) -> list[Step]:
                         str(args.workers),
                         "-m",
                         "cpu",
-                        "cubecl_torch/testing",
+                        *cpu_paths,
                     ),
                 )
             )
@@ -308,6 +309,9 @@ def _build_steps(args: argparse.Namespace) -> list[Step]:
 
     if args.tier == "gpu-core":
         if not args.skip_python:
+            gpu_core_paths = tuple(
+                f"cubecl_torch/testing/{name}" for name in GPU_CORE_TEST_FILES
+            )
             steps.append(
                 Step(
                     "pytest: gpu_core tier",
@@ -320,7 +324,7 @@ def _build_steps(args: argparse.Namespace) -> list[Step]:
                         str(args.workers),
                         "-m",
                         "gpu_core and not gpu_traps and not slow",
-                        "cubecl_torch/testing",
+                        *gpu_core_paths,
                     ),
                     env_overrides={"PYTHON_GIL": "0"},
                 )
