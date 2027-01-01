@@ -94,7 +94,7 @@ print('isolated .venv + TorchDynamo ABI OK:', sys.version, 'torch', torch.__vers
 
 # ---------------------------------------------------------------------------
 # Stage 2: Native Rust/C builder on matching Ubuntu 24.04 (glibc 2.39).
-# Produces cubecl-stage0, libcubecl_stage0.so, libcubecl_torch_bridge.so,
+# Produces cubecl-torch-compiler, libcubecl_torch_compiler.so, libcubecl_torch_bridge.so,
 # libcubecl_torch_launcher.so, and source-state.json.
 # ---------------------------------------------------------------------------
 FROM ubuntu:24.04 AS rust-builder
@@ -160,11 +160,11 @@ COPY --from=rust-builder \
      /workspace/cubecl_torch/native/target/source-state.json \
      /workspace/cubecl_torch/native/target/source-state.json
 COPY --from=rust-builder \
-     /workspace/cubecl_torch/native/target/release/cubecl-stage0 \
-     /workspace/cubecl_torch/native/target/release/cubecl-stage0
+     /workspace/cubecl_torch/native/target/release/cubecl-torch-compiler \
+     /workspace/cubecl_torch/native/target/release/cubecl-torch-compiler
 COPY --from=rust-builder \
-     /workspace/cubecl_torch/native/target/release/libcubecl_stage0.so \
-     /workspace/cubecl_torch/native/target/release/libcubecl_stage0.so
+     /workspace/cubecl_torch/native/target/release/libcubecl_torch_compiler.so \
+     /workspace/cubecl_torch/native/target/release/libcubecl_torch_compiler.so
 COPY --from=rust-builder \
      /workspace/cubecl_torch/native/bridge/target/release/libcubecl_torch_bridge.so \
      /workspace/cubecl_torch/native/bridge/target/release/libcubecl_torch_bridge.so

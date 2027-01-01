@@ -275,7 +275,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(d) = &descriptor
         && (d["schema"] == 2 || d["schema"] == 3 || d["schema"] == 4 || d["schema"] == 5)
     {
-        // Inspectable ABI template only; actual launch values come from stage2_metadata.
+        // Inspectable ABI template only; actual launch values come from cubecl_torch_metadata.
         let column =
             d["schema"] == 5 && d["physical_plan"]["strategy"] == "bounded_column_pointwise";
         let count = d["scalars"].as_array().unwrap().len() + 1 + if column { 4 } else { 0 };

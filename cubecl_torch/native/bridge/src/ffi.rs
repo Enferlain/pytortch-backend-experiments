@@ -189,7 +189,7 @@ pub(crate) unsafe fn read_cstr(ptr: *const c_char, label: &str) -> Result<&str, 
 pub(crate) fn parse_elem(ptr: *const c_char, label: &str) -> Result<ElemType, String> {
     // SAFETY: forwarded from C ABI caller.
     let name = unsafe { read_cstr(ptr, label)? };
-    cubecl_stage0::replay::elem(name).map_err(|e| format!("{label} {name:?}: {e}"))
+    cubecl_torch_compiler::replay::elem(name).map_err(|e| format!("{label} {name:?}: {e}"))
 }
 
 pub(crate) fn cube_count_json(count: &CubeCount) -> Value {

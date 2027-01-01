@@ -1,7 +1,7 @@
 //! Layer 1: Pure Semantic Stage-DAG & Liveness Analysis.
 
 use super::Error;
-use cubecl_stage0::replay;
+use cubecl_torch_compiler::replay;
 use cubek_reduce::ReduceOperation;
 use cubek_reduce::compose::ReduceItemSpec;
 use serde_json::Value;

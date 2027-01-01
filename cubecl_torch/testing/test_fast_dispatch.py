@@ -352,7 +352,7 @@ assert built is not None
 assert raw_d._fast_register_native(
     0, 1, ln, (), (16, 16, 16), specs, hval, s5ptr, grid, blk, sh, mt, rec, 1, object()
 ) is False
-# Zero stage5_fn_ptr must be rejected
+# Zero launch_fn_ptr must be rejected
 assert raw_d._fast_register_native(
     0, 1, ln, (), (16, 16, 16), specs, hval, 0, grid, blk, sh, mt, rec, 1, None
 ) is False
@@ -362,7 +362,7 @@ published_stale = ak._fast_register_native(
 assert published_stale is False, "stale-generation publication succeeded!"
 assert ak._fast_stats()[3] == 0
 
-# 3. Post-submission EXEC_ERROR (null handle -> stage5_launch returns -1) must
+# 3. Post-submission EXEC_ERROR (null handle -> cuda_ptx_launch returns -1) must
 #    raise RuntimeError immediately with ZERO fallback retry to _call_slow.
 cur_ver = ak._selection_version
 ok_bad = ak._fast_register_native(

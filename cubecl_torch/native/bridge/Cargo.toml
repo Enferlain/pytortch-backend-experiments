@@ -26,7 +26,7 @@ cubek-sort = { path = "../../../sources/cubek/crates/cubek-sort" }
 cubek-std = { path = "../../../sources/cubek/crates/cubek-std" }
 # The descriptor compiler, as a library: its op emitter replays a recorded
 # body inside CubeK's reduce (fused-reduction-bridge 3.1).
-cubecl-stage0 = { path = ".." }
+cubecl-torch-compiler = { path = ".." }
 serde_json = "1"
 # The calling thread's CUDA context, restored after each call. CubeCL's own
 # requirement, so the same build of it.

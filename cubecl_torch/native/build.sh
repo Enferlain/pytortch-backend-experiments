@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the live native pieces: the cubecl-stage0 descriptor compiler (release),
+# Build the live native pieces: the cubecl-torch-compiler descriptor compiler (release),
 # the CUDA driver launcher, the runtime bridge (CubeCL's CUDA client and
 # CubeK in the torch process), and the PEP 590 vectorcall fast-dispatch C++
 # extension, from sources/cubecl and sources/cubek in this repository. Records

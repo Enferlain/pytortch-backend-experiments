@@ -18,7 +18,7 @@ use cubecl::ir::{
 };
 use cubecl::prelude::*;
 use cubecl::unexpanded;
-use cubecl_stage0::replay;
+use cubecl_torch_compiler::replay;
 use cubek_reduce::compose::{ComposeProgram, HeldLineFamily, HeldSlotSpec};
 use serde_json::Value;
 use std::collections::HashMap;

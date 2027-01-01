@@ -173,17 +173,18 @@ fn required_buf_aligns(
             required[desc_idx] = elem.size().max(1);
         }
     }
-    let mut accumulate = |ops: &[serde_json::Value], plans: &[cubecl_stage0::replay::OpVecPlan]| {
-        for (op, &plan) in ops.iter().zip(plans) {
-            let w = plan.vector_width();
-            if w > 1
-                && let Some(b) = op["buffer"].as_u64().map(|v| v as usize)
-                && let Some(elem) = semantic.declared_elems.get(b)
-            {
-                required[b] = required[b].max(w.saturating_mul(elem.size()));
+    let mut accumulate =
+        |ops: &[serde_json::Value], plans: &[cubecl_torch_compiler::replay::OpVecPlan]| {
+            for (op, &plan) in ops.iter().zip(plans) {
+                let w = plan.vector_width();
+                if w > 1
+                    && let Some(b) = op["buffer"].as_u64().map(|v| v as usize)
+                    && let Some(elem) = semantic.declared_elems.get(b)
+                {
+                    required[b] = required[b].max(w.saturating_mul(elem.size()));
+                }
             }
-        }
-    };
+        };
     for (k, barrier) in spec.barriers.iter().enumerate() {
         let stage = &semantic.retention.barriers[k];
         let ops = if is_held {

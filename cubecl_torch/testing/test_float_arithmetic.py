@@ -550,7 +550,7 @@ def test_log_rejects_non_float_operands(tmp_path):
             reasons,
         )
 
-    # 2. Native semantic validator (cubecl-stage0): non-float log descriptor refused.
+    # 2. Native semantic validator (cubecl-torch-compiler): non-float log descriptor refused.
     for bad_dtype, val in (("int32", 3), ("int64", 3), ("bool", True)):
         bad = pointwise(
             [

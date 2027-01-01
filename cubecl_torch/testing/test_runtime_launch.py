@@ -30,7 +30,7 @@ def test_stage0_source_matches_audited_build(tmp_path):
     """The frozen Stage 0 PTX is what the audited build's source compiles to, under
     the frozen artifact's NVRTC flags. The CUDA text may change across CubeCL pins
     (at fed6c0c0 it declares an unused flag local) while the PTX stays the same."""
-    compiler = NATIVE / "target/release/cubecl-stage0"
+    compiler = NATIVE / "target/release/cubecl-torch-compiler"
     subprocess.run(
         [str(compiler), str(tmp_path), "cpp"], check=True, capture_output=True
     )

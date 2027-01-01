@@ -4,7 +4,7 @@ Measures warm host dispatch latency across three distinct layers (plus
 free-threaded concurrent dispatch) for static, repeated dynamic, and previously
 unseen dynamic geometries, with optional matched Inductor+Triton comparison:
 
-  1. ``raw_ffi``: raw C/Rust FFI launch loops (``stage5_launch``,
+  1. ``raw_ffi``: raw C/Rust FFI launch loops (``cuda_ptx_launch``,
      ``bridge_test_add_one``, ``bridge_reduce_launch``,
      ``bridge_composed_reduce_launch``, plus ATen ``torch.add(out=)`` floor).
   2. ``wrapper``: direct calls to Inductor's ``AutotunedKernel`` and its
@@ -63,7 +63,7 @@ WRAPPER_WORKLOADS = (
 )
 RAW_FFI_WORKLOADS = (
     "aten_add_out",
-    "stage5_launch_add",
+    "cuda_ptx_launch_add",
     "bridge_test_add_one",
     "bridge_reduce_launch_static",
     "bridge_reduce_launch_dynamic",
@@ -271,7 +271,7 @@ def _measure_raw_ffi(torch, device, *, rounds, launches, cuda_profiler=False):
     out2d = torch.empty_like(x)
     out1d = torch.empty((64,), device=device, dtype=torch.float32)
 
-    # 2. Raw stage5_launch on compiled add kernel
+    # 2. Raw cuda_ptx_launch on compiled add kernel
     sem_add = captured("add-float32")
     plan_add = PhysicalCandidate("scalar_pointwise_baseline").to_dict()
     ck_add = CompiledKernel(sem_add, dev_idx, plan_add, numerics=STAGE5).kernel
@@ -281,8 +281,8 @@ def _measure_raw_ffi(torch, device, *, rounds, launches, cuda_profiler=False):
     args_add = ck_add._pointer_type(*ptrs_add, info_add.data_ptr())
     err_buf = C.create_string_buffer(2048)
 
-    def raw_stage5():
-        rc = ck_add.native.stage5_launch(
+    def raw_cuda_ptx():
+        rc = ck_add.native.cuda_ptx_launch(
             ck_add.handle,
             args_add,
             len(args_add),
@@ -509,7 +509,7 @@ def _measure_raw_ffi(torch, device, *, rounds, launches, cuda_profiler=False):
 
         cases = [
             ("aten_add_out", lambda: torch.add(x, y, out=out2d)),
-            ("stage5_launch_add", raw_stage5),
+            ("cuda_ptx_launch_add", raw_cuda_ptx),
             ("bridge_test_add_one", raw_add_one),
             ("bridge_reduce_launch_static", lambda: raw_reduce(1)),
             ("bridge_reduce_launch_dynamic", lambda: raw_reduce(0)),

@@ -1191,7 +1191,7 @@ SURFACES = {
             "and config.patch({'triton.cudagraphs': True}) via Inductor cudagraph_trees "
             "with compile_backend.reset() and configure_backend(...) (4z8.10); native "
             "LoadedKernel capture-pool metadata via per-context parameter-only "
-            "stage5_write_words (zero host memory/events, eviction & GC safe), audited "
+            "cuda_ptx_write_words (zero host memory/events, eviction & GC safe), audited "
             "bridged CubeK capture (including HypercubeLastArrival workspace reset), "
             "capture-safe policy-preserving TunedKernel cold-selection bypass, upfront "
             "refusal of cold compile_backend or manual-capture eager fallback, static-input "

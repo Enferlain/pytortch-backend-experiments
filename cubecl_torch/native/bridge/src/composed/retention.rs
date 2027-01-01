@@ -6,7 +6,7 @@ use super::dag::{
 };
 use super::{Error, MAX_OUTER_LIVE_WORDS};
 use cubecl::ir::{ElemType, FloatKind, IntKind, UIntKind};
-use cubecl_stage0::replay;
+use cubecl_torch_compiler::replay;
 use cubek_reduce::compose::HeldSlotSpec;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};

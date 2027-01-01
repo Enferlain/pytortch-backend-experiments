@@ -30,11 +30,11 @@ static constexpr int32_t STALE_HANDLE_ERROR = 2;
 static constexpr uint8_t ALIGN_CLASS[16] = {
     16, 1, 2, 1, 4, 1, 2, 1, 8, 1, 2, 1, 4, 1, 2, 1};
 
-using stage5_launch_fn = int (*)(void* handle, const uint64_t* pointers,
-                                 size_t count, uint64_t grid,
-                                 const unsigned* block, unsigned shared,
-                                 unsigned repeat, void* stream, char* error,
-                                 size_t cap);
+using cuda_ptx_launch_fn = int (*)(void* handle, const uint64_t* pointers,
+                                   size_t count, uint64_t grid,
+                                   const unsigned* block, unsigned shared,
+                                   unsigned repeat, void* stream, char* error,
+                                   size_t cap);
 
 using bridge_launch_prepared_fn = int (*)(
     uint32_t device_index, uint64_t stream, uint64_t handle_id,
@@ -136,7 +136,7 @@ struct ResolvedContract {
 
     // Native PTX fields (kind == NativePtx)
     void* native_handle = nullptr;
-    stage5_launch_fn stage5_launch = nullptr;
+    cuda_ptx_launch_fn cuda_ptx_launch = nullptr;
     uint64_t grid = 0;
     unsigned block[3] = {1, 1, 1};
     unsigned shared = 0;
@@ -627,7 +627,7 @@ static PyObject* FastDispatcher_vectorcall(PyObject* callable,
                 }
             }
             ptrs[impl->num_tensors] = contract->meta_data_ptr;
-            int rc = contract->stage5_launch(
+            int rc = contract->cuda_ptx_launch(
                 contract->native_handle, ptrs, impl->num_tensors + 1,
                 contract->grid, contract->block, contract->shared, 1,
                 raw_stream, err_buf, sizeof(err_buf));
@@ -749,7 +749,7 @@ static PyObject* FastDispatcher_vectorcall(PyObject* callable,
     }
     if (native_failed) {
         PyErr_SetString(PyExc_RuntimeError,
-                        err_buf[0] ? err_buf : "stage5_launch failed");
+                        err_buf[0] ? err_buf : "cuda_ptx_launch failed");
         return nullptr;
     }
     if (bridge_failed) {
@@ -1150,7 +1150,7 @@ static PyObject* FastDispatcher_register_native(PyObject* self_obj,
     PyObject* key_vals_obj = nullptr;
     PyObject* align_key_obj = nullptr;
     PyObject* tensor_specs_obj = nullptr;
-    unsigned long long native_handle = 0, stage5_fn_ptr = 0, grid = 0;
+    unsigned long long native_handle = 0, launch_fn_ptr = 0, grid = 0;
     unsigned int bx = 1, by = 1, bz = 1, shared = 0;
     PyObject* meta_tensor_obj = nullptr;
     int record_stream_default = 0;
@@ -1159,13 +1159,13 @@ static PyObject* FastDispatcher_register_native(PyObject* self_obj,
 
     if (!PyArg_ParseTuple(args, "KKKOOOKKK(III)IOiiO", &expected_version,
                           &winner_id, &logical_n, &key_vals_obj, &align_key_obj,
-                          &tensor_specs_obj, &native_handle, &stage5_fn_ptr,
+                          &tensor_specs_obj, &native_handle, &launch_fn_ptr,
                           &grid, &bx, &by, &bz, &shared, &meta_tensor_obj,
                           &record_stream_default, &count_selection_hit,
                           &target_kernel_obj)) {
         return nullptr;
     }
-    if (stage5_fn_ptr == 0) {
+    if (launch_fn_ptr == 0) {
         Py_RETURN_FALSE;
     }
     const at::Tensor* meta_t = unpack_exact_tensor(meta_tensor_obj);
@@ -1201,7 +1201,7 @@ static PyObject* FastDispatcher_register_native(PyObject* self_obj,
     contract->count_selection_hit = (count_selection_hit != 0);
     contract->return_last_tensor = true;
     contract->native_handle = reinterpret_cast<void*>(native_handle);
-    contract->stage5_launch = reinterpret_cast<stage5_launch_fn>(stage5_fn_ptr);
+    contract->cuda_ptx_launch = reinterpret_cast<cuda_ptx_launch_fn>(launch_fn_ptr);
     contract->grid = grid;
     contract->block[0] = bx;
     contract->block[1] = by;

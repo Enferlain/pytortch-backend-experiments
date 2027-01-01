@@ -16,7 +16,7 @@ def geometry_error(block, shared):
     pointers = (C.c_uint64 * 2)(0, 0)
     dims = (C.c_uint * 3)(*block)
     error = C.create_string_buffer(256)
-    rc = native.launcher().stage5_launch(
+    rc = native.launcher().cuda_ptx_launch(
         None, pointers, 2, 1, dims, shared, 1, None, error, len(error)
     )
     assert rc != 0

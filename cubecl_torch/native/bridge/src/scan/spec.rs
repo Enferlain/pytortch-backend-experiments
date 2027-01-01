@@ -1,7 +1,7 @@
 //! Scan descriptor parser, purity validator, and prologue/epilogue live-carry analysis.
 
 use cubecl::ir::ElemType;
-use cubecl_stage0::replay;
+use cubecl_torch_compiler::replay;
 use cubek_scan::{MAX_SCAN_TUPLE_ARITY, ScanProblem};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};

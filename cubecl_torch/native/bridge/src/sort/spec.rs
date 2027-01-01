@@ -1,7 +1,7 @@
 //! Sort descriptor parser and prologue/epilogue live-carry analysis.
 
 use cubecl::ir::{ElemType, FloatKind, IntKind, UIntKind};
-use cubecl_stage0::replay;
+use cubecl_torch_compiler::replay;
 use cubek_sort::SortProblem;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};

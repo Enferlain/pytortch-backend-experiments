@@ -1241,7 +1241,7 @@ fn gpu_launches_captured_multi_reduction_vertical_slice() {
 /// and chunk 1 (`r_base + 2`) are separated by a physical poison-filled stride gap.
 #[test]
 fn gpu_segmented_vector_width2_inside_lane4_poison_gap_load_and_store() {
-    use cubecl_stage0::replay::OpVecPlan;
+    use cubecl_torch_compiler::replay::OpVecPlan;
     use cubek_std::Hardware;
 
     const POISON: f32 = 1.0e9;

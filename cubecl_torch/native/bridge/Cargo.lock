@@ -1092,20 +1092,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cubecl-stage0"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "cubecl-core",
- "cubecl-cpp",
- "cubecl-runtime",
- "cubecl-std",
- "linkme",
- "pliron",
- "serde_json",
-]
-
-[[package]]
 name = "cubecl-std"
 version = "0.12.0-pre.4"
 dependencies = [
@@ -1140,7 +1126,7 @@ dependencies = [
  "cubecl",
  "cubecl-common",
  "cubecl-environment",
- "cubecl-stage0",
+ "cubecl-torch-compiler",
  "cubek-compose",
  "cubek-convolution",
  "cubek-matmul",
@@ -1150,6 +1136,20 @@ dependencies = [
  "cubek-sort",
  "cubek-std",
  "cudarc",
+ "serde_json",
+]
+
+[[package]]
+name = "cubecl-torch-compiler"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "cubecl-core",
+ "cubecl-cpp",
+ "cubecl-runtime",
+ "cubecl-std",
+ "linkme",
+ "pliron",
  "serde_json",
 ]
 

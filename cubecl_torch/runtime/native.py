@@ -42,7 +42,7 @@ def metadata_library_path():
     return Path(
         os.environ.get(
             "CUBECL_TORCH_METADATA_LIB",
-            NATIVE / "target" / "release" / _shared("cubecl_stage0"),
+            NATIVE / "target" / "release" / _shared("cubecl_torch_compiler"),
         )
     )
 
@@ -74,15 +74,15 @@ def _read_state(path):
 def launcher():
     with _LOCK:
         lib = C.CDLL(str(_require(launcher_path())))
-        lib.stage0_load.argtypes = [
+        lib.cuda_ptx_load.argtypes = [
             C.c_char_p,
             C.c_char_p,
             C.POINTER(C.c_void_p),
             C.c_void_p,
             C.c_size_t,
         ]
-        lib.stage0_load.restype = C.c_int
-        lib.stage5_launch.argtypes = [
+        lib.cuda_ptx_load.restype = C.c_int
+        lib.cuda_ptx_launch.argtypes = [
             C.c_void_p,
             C.POINTER(C.c_uint64),
             C.c_size_t,
@@ -94,8 +94,8 @@ def launcher():
             C.c_void_p,
             C.c_size_t,
         ]
-        lib.stage5_launch.restype = C.c_int
-        lib.stage5_write_words.argtypes = [
+        lib.cuda_ptx_launch.restype = C.c_int
+        lib.cuda_ptx_write_words.argtypes = [
             C.c_uint64,
             C.POINTER(C.c_uint64),
             C.c_size_t,
@@ -103,8 +103,8 @@ def launcher():
             C.c_void_p,
             C.c_size_t,
         ]
-        lib.stage5_write_words.restype = C.c_int
-        lib.stage5_resources.argtypes = [
+        lib.cuda_ptx_write_words.restype = C.c_int
+        lib.cuda_ptx_resources.argtypes = [
             C.c_void_p,
             C.c_uint,
             C.c_uint,
@@ -112,14 +112,16 @@ def launcher():
             C.c_void_p,
             C.c_size_t,
         ]
-        lib.stage5_resources.restype = C.c_int
-        lib.stage0_kernel_attributes.argtypes = [
+        lib.cuda_ptx_resources.restype = C.c_int
+        lib.cuda_ptx_kernel_attributes.argtypes = [
             C.c_void_p,
             C.POINTER(C.c_int),
             C.c_void_p,
             C.c_size_t,
         ]
-        lib.stage0_kernel_attributes.restype = C.c_int
+        lib.cuda_ptx_kernel_attributes.restype = C.c_int
+        lib.cuda_ptx_kernel_launches.argtypes = []
+        lib.cuda_ptx_kernel_launches.restype = C.c_uint64
         return lib
 
 
@@ -144,7 +146,7 @@ def metadata_library():
 def dtype_facts():
     """Return the authoritative Rust static dtype-fact table as a list of dicts.
 
-    Pure CPU read-only query against the metadata library (``libcubecl_stage0``);
+    Pure CPU read-only query against the metadata library (``libcubecl_torch_compiler``);
     does not load the CUDA bridge, NVRTC, or initialize a CUDA context.
     """
     lib = metadata_library()

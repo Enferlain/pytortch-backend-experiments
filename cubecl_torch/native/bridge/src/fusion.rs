@@ -34,7 +34,7 @@ use cubecl::tile::launch::{Destination, DestinationLaunch, TileOperand, Unbound}
 use cubecl::tile::layout::RuntimeGeometry;
 use cubecl::tile::{Partitioning, Tile, TileSpec};
 use cubecl::unexpanded;
-use cubecl_stage0::replay;
+use cubecl_torch_compiler::replay;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;

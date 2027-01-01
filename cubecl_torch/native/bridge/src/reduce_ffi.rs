@@ -451,7 +451,7 @@ pub(crate) fn parsed_fused(desc_str: &str, layout_str: &str) -> Result<Arc<Parse
     let elems = declared
         .iter()
         .map(|b| {
-            cubecl_stage0::replay::elem(b["dtype"].as_str().unwrap_or_default())
+            cubecl_torch_compiler::replay::elem(b["dtype"].as_str().unwrap_or_default())
                 .map_err(|e| e.to_string())
         })
         .collect::<Result<Vec<_>, _>>()?;

@@ -9,7 +9,7 @@ cross-stream handoffs). Opt-in recording of caller tensors is enabled via
 metadata buffers are always recorded on the launching stream so they remain
 valid across ``LoadedKernel`` destruction and metadata cache eviction while GPU
 work is queued. CUDA graph capture is supported via capture-pool metadata
-allocation and parameter-only device writes (``stage5_write_words``).
+allocation and parameter-only device writes (``cuda_ptx_write_words``).
 """
 
 import contextlib
@@ -281,7 +281,7 @@ class LoadedKernel(fast_dispatch.FastDispatchBase):
                 with _use_metadata_pool(self._device_index):
                     torch.empty(1, device=self.device)
             started = time.perf_counter()
-            if self.native.stage0_load(
+            if self.native.cuda_ptx_load(
                 artifact.ptx,
                 artifact.entry.encode(),
                 C.byref(self.handle),
@@ -291,7 +291,7 @@ class LoadedKernel(fast_dispatch.FastDispatchBase):
                 raise RuntimeError(error.value.decode())
             self.load_ms = (time.perf_counter() - started) * 1000
             values = (C.c_int * 3)()
-            if self.native.stage0_kernel_attributes(
+            if self.native.cuda_ptx_kernel_attributes(
                 self.handle, values, error, len(error)
             ):
                 raise RuntimeError(error.value.decode())
@@ -307,7 +307,7 @@ class LoadedKernel(fast_dispatch.FastDispatchBase):
                 )
             )
             values = (C.c_int * 6)()
-            if self.native.stage5_resources(
+            if self.native.cuda_ptx_resources(
                 self.handle,
                 artifact.threads,
                 artifact.launch.shared_bytes,
@@ -364,8 +364,8 @@ class LoadedKernel(fast_dispatch.FastDispatchBase):
         self._in_prepared = False
         self._for_batch_tid = 0
         self._fast_key_slots = _native_key_slots(artifact)
-        self._stage5_launch_ptr = int(
-            C.cast(self.native.stage5_launch, C.c_void_p).value
+        self._cuda_ptx_launch_ptr = int(
+            C.cast(self.native.cuda_ptx_launch, C.c_void_p).value
         )
         self._fast_enabled = bool(
             self._fast_init(
@@ -501,7 +501,7 @@ class LoadedKernel(fast_dispatch.FastDispatchBase):
             n,
             specs,
             int(self.handle.value),
-            self._stage5_launch_ptr,
+            self._cuda_ptx_launch_ptr,
             grid,
             tuple(int(d) for d in self.artifact.launch.block),
             int(self._shared),
@@ -876,7 +876,7 @@ class LoadedKernel(fast_dispatch.FastDispatchBase):
                             logical_n,
                             specs,
                             handle_val,
-                            stage5_ptr,
+                            launch_ptr,
                             grid_val,
                             block_val,
                             shared_val,
@@ -891,7 +891,7 @@ class LoadedKernel(fast_dispatch.FastDispatchBase):
                             align_key,
                             specs,
                             handle_val,
-                            stage5_ptr,
+                            launch_ptr,
                             grid_val,
                             block_val,
                             shared_val,
@@ -954,12 +954,12 @@ class LoadedKernel(fast_dispatch.FastDispatchBase):
             if len(words) != self.artifact.metadata_words:
                 raise RuntimeError("InfoBuilder metadata ABI mismatch")
             meta = torch.empty(len(words), dtype=torch.uint64, device=self.device)
-            if self.native.stage5_write_words(
+            if self.native.cuda_ptx_write_words(
                 meta.data_ptr(), words, len(words), raw_stream, error, len(error)
             ):
                 raise RuntimeError(error.value.decode())
             args = self._pointer_type(*pointers, meta.data_ptr())
-            if self.native.stage5_launch(
+            if self.native.cuda_ptx_launch(
                 self.handle,
                 args,
                 len(args),
@@ -991,7 +991,7 @@ class LoadedKernel(fast_dispatch.FastDispatchBase):
         if self._for_batch_tid and self._for_batch_tid == threading.get_ident():
             # Kept alive explicitly for prepared timing on the owning thread only.
             self._prepared = (tensors, entry.tensor, args, grid, stream)
-        if self.native.stage5_launch(
+        if self.native.cuda_ptx_launch(
             self.handle,
             args,
             len(args),
@@ -1047,7 +1047,7 @@ class LoadedKernel(fast_dispatch.FastDispatchBase):
         if torch.cuda.current_stream(self.device).cuda_stream != stream.cuda_stream:
             raise ValueError("prepare again after changing current stream")
         error = _tls_error_buf()
-        if self.native.stage5_launch(
+        if self.native.cuda_ptx_launch(
             self.handle,
             args,
             len(args),

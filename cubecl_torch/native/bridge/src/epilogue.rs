@@ -7,7 +7,7 @@ use crate::fusion::RecordedBuffer;
 use cubecl::ir::ElemType;
 use cubecl::prelude::*;
 use cubecl::server::Handle;
-use cubecl_stage0::replay;
+use cubecl_torch_compiler::replay;
 use serde_json::Value;
 use std::collections::HashMap;
 

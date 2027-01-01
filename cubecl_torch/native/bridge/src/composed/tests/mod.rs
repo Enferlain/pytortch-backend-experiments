@@ -7,7 +7,7 @@ use super::retention::*;
 use super::semantic::*;
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::prelude::*;
-use cubecl_stage0::replay;
+use cubecl_torch_compiler::replay;
 use serde_json::{Value, json};
 
 pub(super) fn idx_2d(cols: usize) -> Value {

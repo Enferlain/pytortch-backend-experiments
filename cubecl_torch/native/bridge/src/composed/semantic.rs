@@ -8,7 +8,7 @@ use super::dag::{
 use super::retention::RetentionPlan;
 use cubecl::ir::{ElemType, UIntKind};
 use cubecl::tile::Geometry;
-use cubecl_stage0::replay;
+use cubecl_torch_compiler::replay;
 use cubek_reduce::compose::{BarrierSpec, ComposeRoutineProblem, ComposeSpec, RetentionSummary};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};

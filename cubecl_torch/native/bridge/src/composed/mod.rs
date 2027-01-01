@@ -18,7 +18,7 @@
 //!    semantic analysis.
 //!
 //! Reuses [`crate::fusion`] (`RecordedBuffer`, `build_array_table`,
-//! `int64`, `to_int64`) and [`cubecl_stage0::replay`] for multi-stage IR
+//! `int64`, `to_int64`) and [`cubecl_torch_compiler::replay`] for multi-stage IR
 //! emission over CubeK's [`cubek_reduce::compose::ComposeProgram`] and
 //! [`cubek_reduce::compose::HeldLineFamily`] extension traits.
 

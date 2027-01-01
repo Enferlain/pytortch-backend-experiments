@@ -1,6 +1,6 @@
 """Descriptor -> CubeCL IR -> CUDA -> PTX -> ``KernelArtifact``, cached.
 
-The Rust ``cubecl-stage0`` binary replays the schema-5 packet into CubeCL IR and
+The Rust ``cubecl-torch-compiler`` binary replays the schema-5 packet into CubeCL IR and
 emits CUDA through ``CppCompiler<Cuda>``; NVRTC produces PTX. The cache key
 covers the packet and the compiler provenance only (no selection policy).
 """
@@ -48,7 +48,7 @@ def compiler_path():
     return Path(
         os.environ.get(
             "CUBECL_TORCH_COMPILER",
-            native.NATIVE / "target" / "release" / "cubecl-stage0",
+            native.NATIVE / "target" / "release" / "cubecl-torch-compiler",
         )
     )
 

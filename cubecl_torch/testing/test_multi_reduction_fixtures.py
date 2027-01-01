@@ -150,7 +150,7 @@ def test_fixture_bundle_completeness_and_schema():
 
 def test_fixture_native_compiler_validation(tmp_path):
     """Every captured schema-3 fixture passes Rust analysis::validate_description
-    and compiles through cubecl-stage0 to CubeCL IR and CUDA C++."""
+    and compiles through cubecl-torch-compiler to CubeCL IR and CUDA C++."""
     fixtures = mf.load()["fixtures"]
     for name, fx in fixtures.items():
         plan = _native_plan_for(fx)

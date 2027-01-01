@@ -559,8 +559,8 @@ def test_record_stream_prevents_early_reuse(scalar):
     torch.testing.assert_close(retained, expected)
 
 
-def test_stage5_write_words_all_chunks_and_devices():
-    """stage5_write_words writes exact 64-bit metadata words across empty,
+def test_cuda_ptx_write_words_all_chunks_and_devices():
+    """cuda_ptx_write_words writes exact 64-bit metadata words across empty,
     single-word, chunk-boundary (256), and multi-chunk (257, 600) sizes on
     every CUDA device both eagerly and inside CUDA graph capture."""
     import ctypes as C
@@ -571,20 +571,20 @@ def test_stage5_write_words_all_chunks_and_devices():
     err = C.create_string_buffer(512)
     # Explicit NULL/0 no-op and invalid-arg/misaligned destination checks.
     stream0 = torch.cuda.current_stream(torch.device("cuda", 0))
-    assert lib.stage5_write_words(0, None, 0, stream0.cuda_stream, err, len(err)) == 0
+    assert lib.cuda_ptx_write_words(0, None, 0, stream0.cuda_stream, err, len(err)) == 0
     one = (C.c_uint64 * 1)(123)
-    assert lib.stage5_write_words(0, one, 1, stream0.cuda_stream, err, len(err)) != 0
+    assert lib.cuda_ptx_write_words(0, one, 1, stream0.cuda_stream, err, len(err)) != 0
     assert "null" in err.value.decode().lower()
     valid_dst = torch.empty(2, dtype=torch.uint64, device="cuda:0")
     assert (
-        lib.stage5_write_words(
+        lib.cuda_ptx_write_words(
             valid_dst.data_ptr(), None, 1, stream0.cuda_stream, err, len(err)
         )
         != 0
     )
     assert "null" in err.value.decode().lower()
     assert (
-        lib.stage5_write_words(
+        lib.cuda_ptx_write_words(
             valid_dst.data_ptr() + 4, one, 1, stream0.cuda_stream, err, len(err)
         )
         != 0
@@ -604,7 +604,7 @@ def test_stage5_write_words_all_chunks_and_devices():
                     (max(count, 1),), 0xDEAD, dtype=torch.uint64, device=dev
                 )
                 stream = torch.cuda.current_stream(dev)
-                rc = lib.stage5_write_words(
+                rc = lib.cuda_ptx_write_words(
                     dst.data_ptr(), arr, count, stream.cuda_stream, err, len(err)
                 )
                 assert rc == 0, err.value.decode()
@@ -621,7 +621,7 @@ def test_stage5_write_words_all_chunks_and_devices():
                 cap = torch.cuda.Stream(device=dev)
                 cap.wait_stream(torch.cuda.current_stream(dev))
                 with torch.cuda.graph(g, stream=cap):
-                    rc = lib.stage5_write_words(
+                    rc = lib.cuda_ptx_write_words(
                         dst_g.data_ptr(), arr, count, cap.cuda_stream, err, len(err)
                     )
                     assert rc == 0, err.value.decode()
@@ -796,7 +796,7 @@ def test_native_cuda_graph_capture_and_replay(scalar, vector):
         torch.cuda.synchronize(dev1)
         torch.testing.assert_close(y1, x1 + 1, rtol=0, atol=0)
 
-    # 5b. Cold LoadedKernel construction (stage0_load) + first launch inside capture.
+    # 5b. Cold LoadedKernel construction (cuda_ptx_load) + first launch inside capture.
     from cubecl_torch.runtime.launch import LoadedKernel
 
     cold_x = torch.randn(193, device="cuda")

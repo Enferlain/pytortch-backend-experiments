@@ -13,7 +13,7 @@ use crate::fusion::{
 use cubecl::ir::{ElemType, UIntKind};
 use cubecl::prelude::*;
 use cubecl::tile::Geometry;
-use cubecl_stage0::replay;
+use cubecl_torch_compiler::replay;
 use cubek_reduce::ReduceOperation;
 use cubek_reduce::kernels::{
     PreparedReduceUnboundLaunch, ReduceCandidate, ReduceElements, ReduceTensors, ReduceWorkspace,
