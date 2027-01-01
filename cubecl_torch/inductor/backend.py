@@ -145,6 +145,11 @@ def _resolve_mode_options(mode, options):
 TRACE = admission.TRACE
 _registered = False
 _register_lock = threading.Lock()
+# Serializes Inductor compilation (including lazy AOT backward lowering) across
+# threads so shared compiler/registration/hook state (device_codegens, lowering
+# patches, _schedulers, _registered, synchronous_box) never races, while warm
+# kernel execution stays completely lock-free.
+_COMPILE_LOCK = threading.RLock()
 # Inductor's cuda_backend name -> scheduling factory, one per tuning policy.
 _schedulers = {}
 # Set while Inductor's two-step variance rule runs (_install_two_step_variance).
@@ -211,8 +216,13 @@ def compile_backend(
     return compiled
 
 
+def compiler_lock() -> threading.RLock:
+    """Return the re-entrant lock serializing Inductor compilation."""
+    return _COMPILE_LOCK
+
+
 compile_backend.reset = reset_cudagraphs
-__all__ = ["compile_backend", "configure_backend", "reset_cudagraphs"]
+__all__ = ["compile_backend", "compiler_lock", "configure_backend", "reset_cudagraphs"]
 
 
 def _compile_with_policy(gm, inputs, **options):
@@ -609,7 +619,6 @@ def _compile(
 
     global _registered
     backend_name = "cubecl_torch_" + tuning
-    _schedulers[backend_name] = partial(CubeCLScheduling, tuning=tuning)
     guarded_splits = split_policy == "guarded"
     choices_factory = partial(CubeCLChoices, guarded_splits=guarded_splits)
     allow_cpu = cpu_policy != "strict"
@@ -617,113 +626,122 @@ def _compile(
     from torch._inductor.codegen.common import init_backend_registration
     from torch._inductor.compile_fx import compile_fx, compile_fx_inner
 
-    init_backend_registration()
-    with _register_lock:
-        if not _registered:
-            previous = device_codegens["cuda"]
-            register_backend_for_device(
-                "cuda",
-                lambda scheduler: (
-                    _schedulers[config.cuda_backend](scheduler)
-                    if config.cuda_backend in _schedulers
-                    else previous.scheduling(scheduler)
-                ),
-                previous.wrapper_codegen,
-                previous.cpp_wrapper_codegen,
-                previous.fx_wrapper_codegen,
+    with _COMPILE_LOCK:
+        init_backend_registration()
+        with _register_lock:
+            _schedulers[backend_name] = partial(CubeCLScheduling, tuning=tuning)
+            if not _registered:
+                previous = device_codegens["cuda"]
+                register_backend_for_device(
+                    "cuda",
+                    lambda scheduler: (
+                        _schedulers[config.cuda_backend](scheduler)
+                        if config.cuda_backend in _schedulers
+                        else previous.scheduling(scheduler)
+                    ),
+                    previous.wrapper_codegen,
+                    previous.cpp_wrapper_codegen,
+                    previous.fx_wrapper_codegen,
+                )
+                _install_two_step_variance()
+                _install_arg_with_value()
+                _registered = True
+        if diagnostics.tracing():
+            TRACE.append({"event": "graph", "graph": str(gm.graph)})
+        previous_pass = config._pre_fusion_custom_pass
+
+        def pre_fusion(nodes):
+            nodes = previous_pass(nodes) if previous_pass else nodes
+            staged = _staged_nodes.get()
+            if staged is not None:
+                staged.extend(nodes)
+            widened = widen_mask_indices(nodes)
+            if _node_fallback.is_pass2_collecting():
+                rejected = _node_fallback.scan_prefusion_rejections(widened)
+                if rejected:
+                    raise _node_fallback.PreFusionRejected(rejected)
+                return widened
+            return admission.pre_fusion(widened)
+
+        extra_patches = {"inductor_choices_class": choices_factory}
+        if allow_cpu and _fallback.graph_needs_cpu_dispatch(gm, inputs):
+            cpu_backend = _fallback.resolve_cpu_backend(cpu_policy)
+            extra_patches["disable_cpp_codegen"] = cpu_backend == "aten"
+        if fallback == "graceful":
+            extra_patches.update(_fallback.GRACEFUL_LAYOUT_PATCHES)
+
+        patches = {
+            **extra_patches,
+            **(mode_patches or {}),
+            "cuda_backend": backend_name,
+            "compile_threads": 1,
+            "fx_graph_cache": False,
+            "fallback_random": rng_policy == "aten_extern",
+            "_pre_fusion_custom_pass": pre_fusion,
+            "inplace_buffers": True,
+            "benchmark_kernel": False,
+            "combo_kernels": False,
+            "triton.coalesce_tiling_analysis": False,
+            "joint_graph_constant_folding": False,
+        }
+
+        compile_options = {}
+        # Initialize the caller's lazy handler before compile_fx patches the
+        # factory; a scoped bind must not leave that temporary factory cached.
+        _ = V.choices
+
+        def inner_with_choices(*args, **kwargs):
+            with V.set_choices_handler(choices_factory()):
+                return compile_fx_inner(*args, **kwargs)
+
+        compile_options["inner_compile"] = inner_with_choices
+        if allow_cpu:
+            compile_options["inner_compile"] = _with_cpu_dispatch(
+                compile_options.get("inner_compile", compile_fx_inner),
+                cpu_policy=cpu_policy,
             )
-            _install_two_step_variance()
-            _install_arg_with_value()
-            _registered = True
-    if diagnostics.tracing():
-        TRACE.append({"event": "graph", "graph": str(gm.graph)})
-    previous_pass = config._pre_fusion_custom_pass
-
-    def pre_fusion(nodes):
-        nodes = previous_pass(nodes) if previous_pass else nodes
-        staged = _staged_nodes.get()
-        if staged is not None:
-            staged.extend(nodes)
-        widened = widen_mask_indices(nodes)
-        if _node_fallback.is_pass2_collecting():
-            rejected = _node_fallback.scan_prefusion_rejections(widened)
-            if rejected:
-                raise _node_fallback.PreFusionRejected(rejected)
-            return widened
-        return admission.pre_fusion(widened)
-
-    extra_patches = {"inductor_choices_class": choices_factory}
-    if allow_cpu and _fallback.graph_needs_cpu_dispatch(gm, inputs):
-        cpu_backend = _fallback.resolve_cpu_backend(cpu_policy)
-        extra_patches["disable_cpp_codegen"] = cpu_backend == "aten"
-    if fallback == "graceful":
-        extra_patches.update(_fallback.GRACEFUL_LAYOUT_PATCHES)
-
-    compile_options = {}
-    # Initialize the caller's lazy handler before compile_fx patches the
-    # factory; a scoped bind must not leave that temporary factory cached.
-    _ = V.choices
-
-    def inner_with_choices(*args, **kwargs):
-        with V.set_choices_handler(choices_factory()):
-            return compile_fx_inner(*args, **kwargs)
-
-    compile_options["inner_compile"] = inner_with_choices
-    if allow_cpu:
-        compile_options["inner_compile"] = _with_cpu_dispatch(
-            compile_options.get("inner_compile", compile_fx_inner),
-            cpu_policy=cpu_policy,
-        )
-    if _rejections.recording():
-        compile_options["inner_compile"] = _record_graph(
-            compile_options.get("inner_compile", compile_fx_inner)
-        )
-    synchronous_box = [True]
-    if fallback == "graceful":
-        compile_options["decompositions"] = _node_fallback.graceful_decompositions(
-            rng_policy
-        )
-        compile_options["inner_compile"] = _graceful_graph(
-            compile_options.get("inner_compile", compile_fx_inner),
-            recorder=provenance,
-            staged_recorder=staged_recorder,
-            region_index=region_index,
-            synchronous_box=synchronous_box,
-            escalation_box=escalation_box,
-            cpu_policy=cpu_policy,
-            rng_policy=rng_policy,
-        )
-    base_inner = compile_options.get("inner_compile", compile_fx_inner)
-
-    def _capture_guarded_inner(sub_gm, example_inputs, *args, **kwargs):
-        if _any_cuda_stream_capturing(example_inputs):
-            raise RuntimeError(
-                "cannot compile a graph (including lazy AOT backward) inside an "
-                "active CUDA graph capture; compile or warm up forward and "
-                "backward before capture"
+        if _rejections.recording():
+            compile_options["inner_compile"] = _record_graph(
+                compile_options.get("inner_compile", compile_fx_inner)
             )
-        return base_inner(sub_gm, example_inputs, *args, **kwargs)
+        synchronous_box = [True]
+        if fallback == "graceful":
+            compile_options["decompositions"] = _node_fallback.graceful_decompositions(
+                rng_policy
+            )
+            compile_options["inner_compile"] = _graceful_graph(
+                compile_options.get("inner_compile", compile_fx_inner),
+                recorder=provenance,
+                staged_recorder=staged_recorder,
+                region_index=region_index,
+                synchronous_box=synchronous_box,
+                escalation_box=escalation_box,
+                cpu_policy=cpu_policy,
+                rng_policy=rng_policy,
+            )
+        base_inner = compile_options.get("inner_compile", compile_fx_inner)
 
-    compile_options["inner_compile"] = _capture_guarded_inner
-    try:
-        return compile_fx(
-            gm,
-            inputs,
-            **compile_options,
-            config_patches={
-                **extra_patches,
-                **(mode_patches or {}),
-                "cuda_backend": backend_name,
-                "compile_threads": 1,
-                "fx_graph_cache": False,
-                "fallback_random": rng_policy == "aten_extern",
-                "_pre_fusion_custom_pass": pre_fusion,
-                "inplace_buffers": True,
-                "benchmark_kernel": False,
-                "combo_kernels": False,
-                "triton.coalesce_tiling_analysis": False,
-                "joint_graph_constant_folding": False,
-            },
-        )
-    finally:
-        synchronous_box[0] = False
+        # Apply patches inside _COMPILE_LOCK (instead of via compile_fx's
+        # config_patches argument) so lazy AOT backward lowering acquires
+        # _COMPILE_LOCK before entering Inductor compilation and patching config.
+        def _capture_guarded_inner(sub_gm, example_inputs, *args, **kwargs):
+            with _COMPILE_LOCK:
+                if _any_cuda_stream_capturing(example_inputs):
+                    raise RuntimeError(
+                        "cannot compile a graph (including lazy AOT backward) inside an "
+                        "active CUDA graph capture; compile or warm up forward and "
+                        "backward before capture"
+                    )
+                with config.patch(patches):
+                    return base_inner(sub_gm, example_inputs, *args, **kwargs)
+
+        compile_options["inner_compile"] = _capture_guarded_inner
+        try:
+            with config.patch(patches):
+                return compile_fx(
+                    gm,
+                    inputs,
+                    **compile_options,
+                )
+        finally:
+            synchronous_box[0] = False

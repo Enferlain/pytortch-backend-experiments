@@ -50,6 +50,7 @@ _STANDALONE_HANDLE_CACHE = _BoundedSnapshotCache(1024)
 _FUSED_HANDLE_CACHE = _BoundedSnapshotCache(1024)
 _ZERO_K_KERNEL_CACHE = _BoundedSnapshotCache(256)
 _AUTOTUNE_CACHE_LOCK = threading.Lock()
+_AUTOTUNE_BENCH_LOCK = threading.Lock()
 _AUTOTUNE_BENCH_CACHE: dict[tuple[Any, ...], tuple[str | None, float]] = {}
 
 _CANONICAL_DTYPES: dict[str, torch.dtype] = {
@@ -733,7 +734,7 @@ def benchmark_cuda_callable_ms(
     to eager CUDA-event timing if graph capture is unavailable.
     """
     dev = torch.device("cuda", device_index)
-    with torch.cuda.device(dev):
+    with _AUTOTUNE_BENCH_LOCK, torch.cuda.device(dev):
         for _ in range(warmup_iters):
             fn()
         torch.cuda.synchronize(dev)
@@ -742,6 +743,8 @@ def benchmark_cuda_callable_ms(
         e0 = torch.cuda.Event(enable_timing=True)
 
         # Prefer CUDA Graph replay to measure true intrinsic GPU time.
+        # Use capture_error_mode="thread_local" so unrelated threads executing
+        # CUDA work on the same device are never rejected during mid-run tuning.
         if not torch.cuda.is_current_stream_capturing():
             try:
                 graph_reps = 16
@@ -751,7 +754,11 @@ def benchmark_cuda_callable_ms(
                 with torch.cuda.stream(cap_stream):
                     for _ in range(2):
                         fn()
-                    with torch.cuda.graph(g, stream=cap_stream):
+                    with torch.cuda.graph(
+                        g,
+                        stream=cap_stream,
+                        capture_error_mode="thread_local",
+                    ):
                         for _ in range(graph_reps):
                             fn()
                     g.replay()

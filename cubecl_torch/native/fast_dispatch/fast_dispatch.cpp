@@ -288,6 +288,27 @@ static inline bool pack_scalar(PyObject* obj, bool is_float, bool is_positive,
     return true;
 }
 
+// RAII CPython thread-state detachment around native/bridge FFI launches.
+// Detaching prevents a 3-way free-threaded CPython Stop-The-World (STW)
+// deadlock when a concurrent compiler thread holds CubeCL's per-device write
+// lock and invokes Python callbacks (CallerAllocator / CallerObserver) while
+// another thread triggers an STW pause (gc.collect(), type mutation, etc.) and
+// this runner thread waits on CubeCL's read lock. Zero Python C API calls or
+// PyObject* touches are permitted while ScopedAllowThreads is live.
+struct ScopedAllowThreads {
+    PyThreadState* saved = nullptr;
+
+    ScopedAllowThreads() noexcept : saved(PyEval_SaveThread()) {}
+    ~ScopedAllowThreads() noexcept {
+        if (saved != nullptr) {
+            PyEval_RestoreThread(saved);
+        }
+    }
+
+    ScopedAllowThreads(const ScopedAllowThreads&) = delete;
+    ScopedAllowThreads& operator=(const ScopedAllowThreads&) = delete;
+};
+
 struct DispatchImpl {
     int32_t device_index = 0;
     uint32_t num_tensors = 0;
@@ -627,10 +648,14 @@ static PyObject* FastDispatcher_vectorcall(PyObject* callable,
                 }
             }
             ptrs[impl->num_tensors] = contract->meta_data_ptr;
-            int rc = contract->cuda_ptx_launch(
-                contract->native_handle, ptrs, impl->num_tensors + 1,
-                contract->grid, contract->block, contract->shared, 1,
-                raw_stream, err_buf, sizeof(err_buf));
+            int rc = 0;
+            {
+                ScopedAllowThreads allow_threads;
+                rc = contract->cuda_ptx_launch(
+                    contract->native_handle, ptrs, impl->num_tensors + 1,
+                    contract->grid, contract->block, contract->shared, 1,
+                    raw_stream, err_buf, sizeof(err_buf));
+            }
             if (rc != 0) {
                 native_failed = true;
             }
@@ -640,33 +665,44 @@ static PyObject* FastDispatcher_vectorcall(PyObject* callable,
                                                                   : nullptr;
             const uint32_t sc_cnt =
                 contract->pass_scalars ? impl->num_scalars : 0;
-            int rc = 0;
+            uint64_t l_ptrs[MAX_BUFS];
+            const uint32_t l_cnt = contract->launch_buf_count;
             if (contract->kind == ContractKind::BridgedReduce) {
-                uint64_t l_ptrs[MAX_BUFS];
-                const uint32_t l_cnt = contract->launch_buf_count;
                 for (uint32_t i = 0; i < l_cnt; ++i) {
                     l_ptrs[i] = ptrs[contract->launch_buf_indices[i]];
                 }
-                rc = contract->bridge_launch_prepared(
-                    static_cast<uint32_t>(contract->device_index),
-                    reinterpret_cast<uint64_t>(raw_stream),
-                    contract->prepared_handle_id, l_ptrs,
-                    contract->launch_spans, l_cnt, sc_ptr, sc_cnt, 0, 0, 0, 0,
-                    0, 0);
-            } else if (contract->kind == ContractKind::BridgedScan) {
-                rc = contract->bridge_launch_prepared_scan(
-                    static_cast<uint32_t>(contract->device_index),
-                    reinterpret_cast<uint64_t>(raw_stream),
-                    contract->prepared_handle_id, ptrs, avail_arr,
-                    impl->num_tensors, sc_ptr, sc_cnt, contract->outer_numel,
-                    contract->axis_extent, 0, 0);
-            } else {
-                rc = contract->bridge_launch_prepared_sort(
-                    static_cast<uint32_t>(contract->device_index),
-                    reinterpret_cast<uint64_t>(raw_stream),
-                    contract->prepared_handle_id, ptrs, avail_arr,
-                    impl->num_tensors, sc_ptr, sc_cnt, contract->outer_numel,
-                    contract->axis_extent);
+            }
+            int rc = 0;
+            {
+                ScopedAllowThreads allow_threads;
+                if (contract->kind == ContractKind::BridgedReduce) {
+                    rc = contract->bridge_launch_prepared(
+                        static_cast<uint32_t>(contract->device_index),
+                        reinterpret_cast<uint64_t>(raw_stream),
+                        contract->prepared_handle_id, l_ptrs,
+                        contract->launch_spans, l_cnt, sc_ptr, sc_cnt, 0, 0, 0,
+                        0, 0, 0);
+                } else if (contract->kind == ContractKind::BridgedScan) {
+                    rc = contract->bridge_launch_prepared_scan(
+                        static_cast<uint32_t>(contract->device_index),
+                        reinterpret_cast<uint64_t>(raw_stream),
+                        contract->prepared_handle_id, ptrs, avail_arr,
+                        impl->num_tensors, sc_ptr, sc_cnt,
+                        contract->outer_numel, contract->axis_extent, 0, 0);
+                } else {
+                    rc = contract->bridge_launch_prepared_sort(
+                        static_cast<uint32_t>(contract->device_index),
+                        reinterpret_cast<uint64_t>(raw_stream),
+                        contract->prepared_handle_id, ptrs, avail_arr,
+                        impl->num_tensors, sc_ptr, sc_cnt,
+                        contract->outer_numel, contract->axis_extent);
+                }
+                if (rc != 0 && rc != STALE_HANDLE_ERROR) {
+                    const char* msg = contract->bridge_last_error
+                                          ? contract->bridge_last_error()
+                                          : nullptr;
+                    err_msg = msg ? msg : "prepared bridge launch failed";
+                }
             }
             if (rc == STALE_HANDLE_ERROR) {
                 // Guaranteed pre-enqueue by Rust prepared table lookup: zero
@@ -674,10 +710,6 @@ static PyObject* FastDispatcher_vectorcall(PyObject* callable,
                 stale_handle = true;
             } else if (rc != 0) {
                 bridge_failed = true;
-                const char* msg = contract->bridge_last_error
-                                      ? contract->bridge_last_error()
-                                      : nullptr;
-                err_msg = msg ? msg : "prepared bridge launch failed";
             } else if (contract->record_stream_default) {
                 for (uint32_t i = 0; i < impl->num_tensors; ++i) {
                     guard_impl->recordDataPtrOnStream(
@@ -2182,45 +2214,52 @@ static PyObject* TemplateDispatcher_vectorcall(PyObject* callable,
             fallback_capturing = true;
         } else {
             int rc = 0;
-            if (kind == TemplateKind::MatmulStandalone) {
-                rc = contract->bridge_launch_matmul(
-                    static_cast<uint32_t>(contract->device_index),
-                    reinterpret_cast<uint64_t>(raw_stream),
-                    contract->prepared_handle_id, ptrs[0], spans[0], ptrs[1],
-                    spans[1], ptrs[2], spans[2], nullptr, nullptr, 0, 0, 0, 0,
-                    0);
-            } else if (kind == TemplateKind::MatmulFused) {
-                const uint32_t ec = contract->num_epilogue;
-                rc = contract->bridge_launch_matmul(
-                    static_cast<uint32_t>(contract->device_index),
-                    reinterpret_cast<uint64_t>(raw_stream),
-                    contract->prepared_handle_id, ptrs[0], spans[0], ptrs[1],
-                    spans[1], 0, 0, ec ? &ptrs[2] : nullptr,
-                    ec ? &spans[2] : nullptr, ec, 0, 0, 0, 0);
-            } else if (kind == TemplateKind::ConvStandalone) {
-                rc = contract->bridge_launch_conv(
-                    static_cast<uint32_t>(contract->device_index),
-                    reinterpret_cast<uint64_t>(raw_stream),
-                    contract->prepared_handle_id, ptrs[0], spans[0], ptrs[1],
-                    spans[1], 0, 0, ptrs[2], spans[2], nullptr, nullptr, 0);
-            } else {
-                const uint32_t ec = contract->num_epilogue;
-                rc = contract->bridge_launch_conv(
-                    static_cast<uint32_t>(contract->device_index),
-                    reinterpret_cast<uint64_t>(raw_stream),
-                    contract->prepared_handle_id, ptrs[0], spans[0], ptrs[1],
-                    spans[1], 0, 0, 0, 0, ec ? &ptrs[2] : nullptr,
-                    ec ? &spans[2] : nullptr, ec);
+            {
+                ScopedAllowThreads allow_threads;
+                if (kind == TemplateKind::MatmulStandalone) {
+                    rc = contract->bridge_launch_matmul(
+                        static_cast<uint32_t>(contract->device_index),
+                        reinterpret_cast<uint64_t>(raw_stream),
+                        contract->prepared_handle_id, ptrs[0], spans[0],
+                        ptrs[1], spans[1], ptrs[2], spans[2], nullptr, nullptr,
+                        0, 0, 0, 0, 0);
+                } else if (kind == TemplateKind::MatmulFused) {
+                    const uint32_t ec = contract->num_epilogue;
+                    rc = contract->bridge_launch_matmul(
+                        static_cast<uint32_t>(contract->device_index),
+                        reinterpret_cast<uint64_t>(raw_stream),
+                        contract->prepared_handle_id, ptrs[0], spans[0],
+                        ptrs[1], spans[1], 0, 0, ec ? &ptrs[2] : nullptr,
+                        ec ? &spans[2] : nullptr, ec, 0, 0, 0, 0);
+                } else if (kind == TemplateKind::ConvStandalone) {
+                    rc = contract->bridge_launch_conv(
+                        static_cast<uint32_t>(contract->device_index),
+                        reinterpret_cast<uint64_t>(raw_stream),
+                        contract->prepared_handle_id, ptrs[0], spans[0],
+                        ptrs[1], spans[1], 0, 0, ptrs[2], spans[2], nullptr,
+                        nullptr, 0);
+                } else {
+                    const uint32_t ec = contract->num_epilogue;
+                    rc = contract->bridge_launch_conv(
+                        static_cast<uint32_t>(contract->device_index),
+                        reinterpret_cast<uint64_t>(raw_stream),
+                        contract->prepared_handle_id, ptrs[0], spans[0],
+                        ptrs[1], spans[1], 0, 0, 0, 0, ec ? &ptrs[2] : nullptr,
+                        ec ? &spans[2] : nullptr, ec);
+                }
+                if (rc != 0 && rc != STALE_HANDLE_ERROR) {
+                    const char* msg = contract->bridge_last_error
+                                          ? contract->bridge_last_error()
+                                          : nullptr;
+                    err_msg =
+                        msg ? msg : "prepared template bridge launch failed";
+                }
             }
 
             if (rc == STALE_HANDLE_ERROR) {
                 stale_handle = true;
             } else if (rc != 0) {
                 bridge_failed = true;
-                const char* msg = contract->bridge_last_error
-                                      ? contract->bridge_last_error()
-                                      : nullptr;
-                err_msg = msg ? msg : "prepared template bridge launch failed";
             } else if (contract->record_stream_default) {
                 for (uint32_t i = 0; i < impl->num_tensors; ++i) {
                     guard_impl->recordDataPtrOnStream(

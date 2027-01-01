@@ -488,19 +488,17 @@ class BridgedKernel(fast_dispatch.FastDispatchBase):
         arrival-counter memsets are excluded)."""
         key = tuple(scalars)
         if key not in self._entries:
+            from cubecl_torch.inductor.timing import profile_scoped_cuda_events
+
             device_index = self._device_index
-            torch.cuda.synchronize(self.device)
-            with torch.profiler.profile(
-                activities=[torch.profiler.ProfilerActivity.CUDA]
-            ) as profiler:
-                self(scalars, *tensors)
-                torch.cuda.synchronize(self.device)
-            cuda_events = {
-                e.name()
-                for e in profiler.profiler.kineto_results.events()
-                if e.device_type() == torch.autograd.DeviceType.CUDA
-                and e.activity_type() != "gpu_user_annotation"
-            }
+            scoped_events = profile_scoped_cuda_events(
+                device_index,
+                lambda: self(scalars, *tensors),
+                scope_name="__cubecl_entry__",
+                sync_before=True,
+                sync_inside=True,
+            )
+            cuda_events = {e.name() for e in scoped_events}
             observed = {
                 name
                 for name in cuda_events

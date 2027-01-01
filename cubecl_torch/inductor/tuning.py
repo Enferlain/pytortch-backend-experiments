@@ -18,7 +18,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import torch
-from torch._inductor import config
 from torch._inductor.codecache import PersistentCache
 
 from cubecl_torch.compiler import build, descriptor
@@ -1198,7 +1197,10 @@ class AutotunedKernel(fast_dispatch.FastDispatchBase):
                 # Compile all before timing, then validate every candidate on
                 # isolated destinations. Pure kernels neither mutate inputs nor
                 # consume RNG; user output is not touched until final launch.
-                before = torch.cuda.get_rng_state().clone()
+                # Verify purity structurally instead of comparing process-global
+                # torch.cuda.get_rng_state(), which concurrent training threads
+                # on the same GPU legitimately advance.
+                assert not (self.semantic.get("effects") or {}).get("rng")
                 model_expected = None
                 excluded = {}
                 strict = os.environ.get(STRICT_ENV) == "1"
@@ -1286,7 +1288,6 @@ class AutotunedKernel(fast_dispatch.FastDispatchBase):
                                 **excluded[choice],
                             }
                         )
-                assert torch.equal(before, torch.cuda.get_rng_state())
                 del expected
                 compiled = [(ch, c) for ch, c in compiled if ch not in excluded]
                 items = [ch for ch in items if ch not in excluded]
@@ -1304,17 +1305,14 @@ class AutotunedKernel(fast_dispatch.FastDispatchBase):
                             timings[choice].append(list(map(float, samples)))
                             continue
                         with c.kernel.prepared(scalars, *args):
-                            with config.patch(
-                                {"autotune_cudagraph_benchmarking": False}
-                            ):
-                                measurement = bm.benchmark_kernel_gpu(c.kernel)
-                                samples = measurement["kernel_ms"]
-                                interval_timings[choice].append(
-                                    measurement["enqueue_interval_ms"]
-                                )
-                                profile_counts[choice].append(
-                                    measurement["profile_attempt_counts"]
-                                )
+                            measurement = bm.benchmark_kernel_gpu(c.kernel)
+                            samples = measurement["kernel_ms"]
+                            interval_timings[choice].append(
+                                measurement["enqueue_interval_ms"]
+                            )
+                            profile_counts[choice].append(
+                                measurement["profile_attempt_counts"]
+                            )
                         timings[choice].append(list(map(float, samples)))
                 # Paired by round (bead 4z8.28): the SM clock drifts between
                 # and within rounds (up to 2-3x in the first), moving every
