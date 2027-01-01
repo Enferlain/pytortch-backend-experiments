@@ -1,23 +1,35 @@
 """Backend readiness, separate from compilation: never invokes a compiler."""
 
+import os
+import threading
+
 import torch
 
 from cubecl_torch.compiler import build, source
 from cubecl_torch.runtime import native
+
+_ORIG_SOURCE_CHECK = source.check
+_VERIFIED_SOURCE_KEYS: set[tuple[str, str, str, str]] = set()
+_VERIFIED_LOCK = threading.Lock()
 
 
 class CubeCLBackendUnavailable(RuntimeError):
     """Missing compiler/runtime dependency, distinct from unsupported semantics."""
 
 
+def clear_cache() -> None:
+    """Clear the per-process verified ``source.check()`` availability cache."""
+    with _VERIFIED_LOCK:
+        _VERIFIED_SOURCE_KEYS.clear()
+
+
 def check_available(device):
     if device.type != "cuda" or not torch.cuda.is_available():
         raise CubeCLBackendUnavailable("CubeCL backend requires available PyTorch CUDA")
-    for path in (
-        build.compiler_path(),
-        native.metadata_library_path(),
-        native.launcher_path(),
-    ):
+    compiler = build.compiler_path()
+    meta_lib = native.metadata_library_path()
+    launcher = native.launcher_path()
+    for path in (compiler, meta_lib, launcher):
         if not path.is_file():
             raise CubeCLBackendUnavailable(
                 f"CubeCL native component missing: {path}; run cubecl_torch/native/build.sh"
@@ -31,9 +43,24 @@ def check_available(device):
         raise CubeCLBackendUnavailable(
             f"CubeCL native component unusable: {error}; run cubecl_torch/native/build.sh"
         ) from error
+    source_state_env = os.environ.get("CUBECL_TORCH_SOURCE_STATE", "")
+    cache_key = (
+        os.path.abspath(str(compiler)),
+        os.path.abspath(str(meta_lib)),
+        os.path.abspath(str(launcher)),
+        os.path.abspath(source_state_env) if source_state_env else "",
+    )
+    use_cache = source.check is _ORIG_SOURCE_CHECK
+    if use_cache:
+        with _VERIFIED_LOCK:
+            if cache_key in _VERIFIED_SOURCE_KEYS:
+                return
     try:
         source.check()
     except source.SourceMismatch as error:
         raise CubeCLBackendUnavailable(
             f"CubeCL native build does not match its sources: {error}"
         ) from error
+    if use_cache:
+        with _VERIFIED_LOCK:
+            _VERIFIED_SOURCE_KEYS.add(cache_key)

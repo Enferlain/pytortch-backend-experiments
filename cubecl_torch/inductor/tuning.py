@@ -15,6 +15,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 
 import torch
@@ -77,6 +78,7 @@ from cubecl_torch.runtime import cache as artifact_cache
 from cubecl_torch.runtime import fast_dispatch, validation
 from cubecl_torch.runtime.bridge import BridgeError
 from cubecl_torch.runtime.launch import _capturing
+from cubecl_torch.runtime.rules import RuleDomainError
 from cubecl_torch.runtime.validation import ALIGN_CLASS, I64_LIMIT
 
 # A candidate failing its comparison is excluded and the selection continues
@@ -102,9 +104,53 @@ POLICY_SOURCES = (
 # A test hook: ``(plan_identity, round) -> list[float]`` replacing measured
 # kernel times with deterministic ones. None measures on the GPU.
 INJECTED_TIMINGS = None
+# Pure pointwise kernels (schema 4, no cross-element reduction) compute the
+# exact same scalar arithmetic per element (0 ULP) under vector_pointwise.
+# Selecting the max-legal 16B vector_pointwise(wg=256, epu=1) plan matches
+# read_write_deterministic / pure_rng_deterministic and avoids compiling +
+# benchmarking 10-12 native candidates on every pointwise kernel (bead zah.11).
+# Set False in tests that specifically exercise empirical select() on pointwise.
+POINTWISE_DETERMINISTIC = True
 CACHE = {}
 LOCK = threading.RLock()
 MAX_DISPATCH_CACHE = 256
+
+
+@cache
+def _device_resources_cached(device_index: int) -> tuple[tuple[str, int], ...]:
+    props = torch.cuda.get_device_properties(device_index)
+    return (
+        ("device_index", device_index),
+        ("device_max_threads", int(props.max_threads_per_block)),
+        ("plane_width", int(props.warp_size)),
+        ("multiprocessors", int(props.multi_processor_count)),
+        ("threads_per_sm", int(props.max_threads_per_multi_processor)),
+        ("function_max_threads", int(props.max_threads_per_block)),
+        ("active_blocks_per_sm", 1),
+    )
+
+
+def _device_resources(device_index: int) -> dict:
+    """Return a fresh device-level topology dict for legality.candidates without
+    compiling PTX."""
+    return dict(_device_resources_cached(device_index))
+
+
+def pointwise_deterministic_plan(plans):
+    """Deterministic max-legal 16B vector_pointwise(wg=256, epu=1) plan,
+    falling back to scalar_pointwise_baseline when vector loads/stores are
+    illegal (e.g. unaligned or broadcast)."""
+    pw_plans = [
+        p
+        for p in plans
+        if p.strategy == "scalar_pointwise_baseline"
+        or (
+            p.strategy == "vector_pointwise"
+            and p.workgroup == (256, 1, 1)
+            and p.elements_per_unit == 1
+        )
+    ]
+    return max(pw_plans or plans, key=lambda p: (p.vector_width, p.units))
 
 
 class _VersionedSelections(dict):
@@ -390,6 +436,7 @@ class AutotunedKernel(fast_dispatch.FastDispatchBase):
         self._legality = {}
         self._legality_order = deque()
         self._bypass_recorded = False
+        self._bridge_contract_cache = None
         self.baseline_plan = frozen(semantic)
         effects = semantic.get("effects", {})
         all_ops = list(_iter_semantic_ops(semantic["ops"]))
@@ -750,6 +797,28 @@ class AutotunedKernel(fast_dispatch.FastDispatchBase):
     def directory(self):
         return self.last.directory
 
+    def _bridge_contract(self):
+        """Lightweight validation-only LoadedKernel contract built directly from
+        ``self.semantic`` and ``self.baseline_plan`` without invoking Rust/NVRTC
+        or loading a CUDA module."""
+        if self._bridge_contract_cache is None:
+            from cubecl_torch.compiler import binding
+            from cubecl_torch.runtime.artifact import KernelArtifact
+            from cubecl_torch.runtime.launch import LoadedKernel
+
+            dev_idx = kernels.device_index(self.device)
+            descriptor.validate(self.semantic)
+            fields = binding.bind(self.semantic, self.baseline_plan.to_dict())
+            contract_artifact = KernelArtifact(
+                ptx=b"", entry="", provenance={}, **fields
+            )
+            self._bridge_contract_cache = LoadedKernel.contract_only(
+                contract_artifact,
+                self.device,
+                resources=_device_resources(dev_idx),
+            )
+        return self._bridge_contract_cache
+
     def compile(self, plan):
         compiled = self.compiled.get(plan)
         if compiled is not None:
@@ -762,7 +831,7 @@ class AutotunedKernel(fast_dispatch.FastDispatchBase):
                     self.semantic,
                     plan,
                     self.layouts,
-                    self.compile(self.baseline_plan).kernel,
+                    self._bridge_contract(),
                     numerics=self.numerics,
                 )
             elif plan.strategy == FUSED_REDUCE:
@@ -770,7 +839,7 @@ class AutotunedKernel(fast_dispatch.FastDispatchBase):
                     self.semantic,
                     plan,
                     self.layouts,
-                    self.compile(self.baseline_plan).kernel,
+                    self._bridge_contract(),
                     numerics=self.numerics,
                 )
             elif plan.strategy == CUBEK_REDUCE:
@@ -778,7 +847,7 @@ class AutotunedKernel(fast_dispatch.FastDispatchBase):
                 self.compiled[plan] = bridged.BridgedCompiled(
                     self.semantic,
                     plan,
-                    self.compile(self.baseline_plan).kernel,
+                    self._bridge_contract(),
                     numerics=self.numerics,
                 )
             else:
@@ -879,7 +948,7 @@ class AutotunedKernel(fast_dispatch.FastDispatchBase):
                         )
                     from cubecl_torch.inductor.legality import structural_reason
 
-                    target = self.compile(self.baseline_plan).kernel.resources
+                    target = _device_resources(kernels.device_index(self.device))
                     why = structural_reason(
                         plan, self.semantic, scalars, tensors, target
                     )
@@ -888,7 +957,6 @@ class AutotunedKernel(fast_dispatch.FastDispatchBase):
                     self.last = self.compile(plan)
                     return self.last(scalars, *tensors)
 
-            baseline = self.compile(self.baseline_plan)
             version = self._selection_version
             bypass = True
             store_selection = False
@@ -897,6 +965,7 @@ class AutotunedKernel(fast_dispatch.FastDispatchBase):
             # baseline's unified contract validator so exact LaunchContractError
             # is always raised rather than leaking raw TypeError/ValueError.
             if len(scalars) != self._num_scalars or len(tensors) != self._num_tensors:
+                baseline = self.compile(self.baseline_plan)
                 self.last = baseline
                 compiled_winner = baseline
                 launch_scalars = scalars
@@ -904,11 +973,12 @@ class AutotunedKernel(fast_dispatch.FastDispatchBase):
                 try:
                     packed = validation.pack_scalars(
                         scalars,
-                        baseline.kernel._float,
-                        baseline.kernel._positive,
+                        self._scalar_is_float,
+                        self._scalar_is_positive,
                         check_domain=True,
                     )
                 except (TypeError, ValueError, OverflowError):
+                    baseline = self.compile(self.baseline_plan)
                     self.last = baseline
                     compiled_winner = baseline
                     launch_scalars = scalars
@@ -919,16 +989,31 @@ class AutotunedKernel(fast_dispatch.FastDispatchBase):
                     norm_scalars = tuple(
                         float(v) if flt else packed[i]
                         for i, (v, flt) in enumerate(
-                            zip(scalars, baseline.kernel._float, strict=True)
+                            zip(scalars, self._scalar_is_float, strict=True)
                         )
                     )
                     launch_scalars = norm_scalars
-                    bypass = (
-                        policy == "baseline"
-                        or baseline.kernel.geometry(norm_scalars) == 0
-                        or self.effect_bypass
-                    )
-                    if bypass:
+                    domain_error = False
+                    if policy == "baseline" or self.effect_bypass:
+                        bypass = True
+                        contract = None
+                    else:
+                        contract = self._bridge_contract()
+                        try:
+                            zero_geom = contract.geometry(norm_scalars) == 0
+                        except RuleDomainError:
+                            domain_error = True
+                            zero_geom = False
+                        bypass = zero_geom
+                    if domain_error:
+                        # Delegate RuleDomainError directly to baseline's launch
+                        # validator without recording a misleading tuning_bypass.
+                        baseline = self.compile(self.baseline_plan)
+                        self.last = baseline
+                        compiled_winner = baseline
+                        bypass = True
+                    elif bypass:
+                        baseline = self.compile(self.baseline_plan)
                         self.last = baseline
                         if not self._bypass_recorded:
                             EVENTS.append(
@@ -986,7 +1071,7 @@ class AutotunedKernel(fast_dispatch.FastDispatchBase):
                                         self.semantic,
                                         norm_scalars,
                                         tensors,
-                                        baseline.kernel.resources,
+                                        contract.resources,
                                         reduction_context=self.reduction_context,
                                         layouts=self.layouts,
                                     )
@@ -1047,20 +1132,7 @@ class AutotunedKernel(fast_dispatch.FastDispatchBase):
                                         )
                                         rw_reason = "read_write/partial_write deterministic native reduction plan"
                                     else:
-                                        rw_plans = [
-                                            p
-                                            for p in plans
-                                            if p.strategy == "scalar_pointwise_baseline"
-                                            or (
-                                                p.strategy == "vector_pointwise"
-                                                and p.workgroup == (256, 1, 1)
-                                                and p.elements_per_unit == 1
-                                            )
-                                        ]
-                                        winner = max(
-                                            rw_plans or plans,
-                                            key=lambda p: (p.vector_width, p.units),
-                                        )
+                                        winner = pointwise_deterministic_plan(plans)
                                         rw_reason = "read_write/partial_write deterministic max-legal 16B vector plan"
                                     EVENTS.append(
                                         {
@@ -1110,7 +1182,23 @@ class AutotunedKernel(fast_dispatch.FastDispatchBase):
                                             "winner": winner.to_dict(),
                                         }
                                     )
+                                elif (
+                                    self.semantic["schema"] != 3
+                                    and not self._column_template
+                                    and POINTWISE_DETERMINISTIC
+                                    and INJECTED_TIMINGS is None
+                                ):
+                                    winner = pointwise_deterministic_plan(plans)
+                                    EVENTS.append(
+                                        {
+                                            "event": "tuning_bypass",
+                                            "key": key,
+                                            "reason": "pure pointwise deterministic max-legal 16B vector plan",
+                                            "winner": winner.to_dict(),
+                                        }
+                                    )
                                 else:
+                                    baseline = self.compile(self.baseline_plan)
                                     with torch.cuda.device(self.device):
                                         winner = self.select(
                                             key,

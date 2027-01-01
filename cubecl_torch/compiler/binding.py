@@ -137,8 +137,14 @@ def _buffer_has_indirect_store(ops, buffer_idx):
     return False
 
 
-def bind(semantic, plan, manifest):
-    """Contract fields for ``KernelArtifact`` (everything but PTX, entry, provenance)."""
+def bind(semantic, plan, manifest=None):
+    """Contract fields for ``KernelArtifact`` (everything but PTX, entry, provenance).
+
+    When ``manifest`` is ``None``, derives the exact InfoBuilder metadata byte
+    count and zero dynamic shared memory directly from ``semantic`` and ``plan``
+    so bridged kernels can build their contract validator without invoking the
+    native Rust/NVRTC pipeline.
+    """
     effects = semantic.get("effects", {})
     reduction = semantic["schema"] == 3
     ops = semantic["ops"]
@@ -273,9 +279,16 @@ def bind(semantic, plan, manifest):
             )
         )
         info += _column_rules()
-    metadata = manifest["metadata"]
-    if metadata["bytes"] != 8 * (len(semantic["buffers"]) + len(info)):
-        raise MalformedDescriptor("InfoBuilder metadata ABI mismatch")
+    expected_meta_bytes = 8 * (len(semantic["buffers"]) + len(info))
+    if manifest is None:
+        meta_bytes = expected_meta_bytes
+        shared_bytes = 0
+    else:
+        metadata = manifest["metadata"]
+        if metadata["bytes"] != expected_meta_bytes:
+            raise MalformedDescriptor("InfoBuilder metadata ABI mismatch")
+        meta_bytes = metadata["bytes"]
+        shared_bytes = manifest["dynamic_shared_bytes"]
     x, y, z = plan["workgroup"]
     write_by_buf = validation.collect_write_indices(semantic["ops"])
     alignments = _buffer_alignments(semantic, plan)
@@ -305,8 +318,8 @@ def bind(semantic, plan, manifest):
         ),
         "extent": n,
         "info_scalars": tuple(info),
-        "metadata_words": metadata["bytes"] // 8,
-        "launch": LaunchShape(grid, (x, y, z), manifest["dynamic_shared_bytes"]),
+        "metadata_words": meta_bytes // 8,
+        "launch": LaunchShape(grid, (x, y, z), shared_bytes),
         "guards": tuple(guards),
         "threads": x * y * z,
         "plane_width": plan["plane_width"],

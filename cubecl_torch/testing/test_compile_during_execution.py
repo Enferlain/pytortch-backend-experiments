@@ -474,21 +474,20 @@ for t in t_comp:
 stop.set()
 t_runner.join(timeout=15.0)
 
-# Verify no config cross-contamination for any inner_compile invocation whose
-# thread id matches one of the compiler threads (lazy backward may execute on
-# the autograd engine thread with its captured baseline/generated config).
+# Verify no config cross-contamination for any inner_compile invocation. Check
+# is_backward first because PyTorch's autograd engine thread can reuse the tid
+# of an exited forward compiler thread.
 config_mismatches = []
 for entry in observed_configs:
-    expected = thread_roles.get(entry["tid"])
-    if expected is not None:
-        if (entry["cuda_backend"], entry["fallback_random"]) != expected:
-            config_mismatches.append((entry, expected))
-    elif entry["is_backward"]:
+    if entry["is_backward"]:
         if (entry["cuda_backend"], entry["fallback_random"]) != (
             "cubecl_torch_baseline",
             False,
         ):
             config_mismatches.append((entry, ("cubecl_torch_baseline", False)))
+    elif (expected := thread_roles.get(entry["tid"])) is not None:
+        if (entry["cuda_backend"], entry["fallback_random"]) != expected:
+            config_mismatches.append((entry, expected))
 
 guard.state("after_serialized_compiler_service")
 print(json.dumps({
@@ -535,8 +534,12 @@ guard.install()
 import cubecl_torch.inductor as ci
 ci.install()
 import torch
-from cubecl_torch.inductor import compile_backend
+from cubecl_torch.inductor import compile_backend, tuning
 from cubecl_torch.inductor.timing import KernelBenchmarker
+
+# Explicitly opt pointwise kernels into empirical select() so this concurrency
+# test exercises real cold CUPTI KernelBenchmarker + _PROFILER_LOCK contention.
+tuning.POINTWISE_DETERMINISTIC = False
 
 dev = torch.device("cuda:0")
 torch.cuda.set_device(dev)

@@ -23,6 +23,7 @@ from cubecl_torch.testing.fixtures import captured
 
 def test_deterministic_cold_cache_and_failed_selection_retry(tmp_path):
     code = """
+tuning.POINTWISE_DETERMINISTIC = False
 cold = captured("add-float32")
 next(o for o in cold["ops"] if o["op"] == "constant")["value"] = 1.125
 x = torch.randn(1001, device="cuda")
@@ -84,6 +85,7 @@ print(json.dumps({
 
 
 CACHE_PROBE = """
+tuning.POINTWISE_DETERMINISTIC = False
 c = tuning.compile_kernel(captured("add-float32"), 0)
 x = torch.randn(1001, device="cuda")
 y = torch.empty_like(x)
@@ -543,3 +545,174 @@ def test_compare_chunked_preserves_semantics_and_bounds_memory(monkeypatch):
         assert peak_delta < 96 * 1024 * 1024, (
             f"compare() allocated {peak_delta / (1024 * 1024):.1f} MiB temporary VRAM"
         )
+
+
+def test_adaptive_cupti_budget_scales_with_kernel_duration():
+    """Bead zah.11: KernelBenchmarker smoothly scales CUPTI launch counts
+    inversely with estimated single-launch duration and guards NaN/inf inputs."""
+    from cubecl_torch.inductor.timing import KernelBenchmarker
+
+    # Fast (<= ~21 us) keeps 3 * 128 = 384 launches.
+    assert KernelBenchmarker._adaptive_cupti_plan(0.01) == (3, 128, 384)
+    # ~25 us smoothly scales to 3 * 107 = 321 (~8 ms).
+    assert KernelBenchmarker._adaptive_cupti_plan(0.025) == (3, 107, 321)
+    # ~50 us smoothly scales to 2 * 80 = 160 (~8 ms).
+    assert KernelBenchmarker._adaptive_cupti_plan(0.05) == (2, 80, 160)
+    # ~0.5 ms -> 16 launches (~8 ms pass).
+    assert KernelBenchmarker._adaptive_cupti_plan(0.5) == (1, 16, 16)
+    # ~1.0 ms -> 8 launches (~8 ms pass).
+    assert KernelBenchmarker._adaptive_cupti_plan(1.0) == (1, 8, 8)
+    # Slow video/DiT kernels (~5-50 ms) clamp to MIN_LAUNCHES = 4.
+    assert KernelBenchmarker._adaptive_cupti_plan(5.0) == (1, 4, 4)
+    assert KernelBenchmarker._adaptive_cupti_plan(50.0) == (1, 4, 4)
+    # Non-finite or non-positive durations fall back safely to MAX_LAUNCHES.
+    assert KernelBenchmarker._adaptive_cupti_plan(float("nan")) == (3, 128, 384)
+    assert KernelBenchmarker._adaptive_cupti_plan(float("inf")) == (3, 128, 384)
+    assert KernelBenchmarker._adaptive_cupti_plan(0.0) == (3, 128, 384)
+
+
+def test_zero_tuning_pointwise_and_bridged_skip_unused_baseline_and_git_churn(
+    tmp_path,
+):
+    """Bead zah.11: pure pointwise uses deterministic 16B vector_pointwise
+    (1 native compile, 0 select() calls), zero-tuning CubeK reductions compile
+    0 native baseline PTX modules, and availability.check_available caches
+    source.check() across repeated compiles while still catching env changes."""
+    code = r"""
+import os, subprocess, torch
+from cubecl_torch.compiler import source
+from cubecl_torch.inductor import availability, kernels, timing, tuning
+
+dev = torch.device("cuda:0")
+torch.cuda.set_device(dev)
+
+# 1. Pure pointwise: deterministic 16B vector_pointwise, exactly 1 compile (no unused baseline).
+before_pw = kernels.COMPILER_INVOCATIONS
+c_pw = torch.compile(lambda a, b: a + b * 2.0, backend=ci.compile_backend, fullgraph=True)
+x = torch.randn(4096, device=dev)
+y = torch.randn(4096, device=dev)
+out_pw = c_pw(x, y)
+assert torch.allclose(out_pw, x + y * 2.0, atol=1e-5, rtol=1e-5)
+pw_compiles = kernels.COMPILER_INVOCATIONS - before_pw
+pw_ak = next(iter(tuning.CACHE.values()))
+pw_winner = pw_ak.last.plan
+
+# Unaligned pointwise falls back cleanly to scalar_pointwise_baseline (1 compile, 0 select()).
+before_pwu = kernels.COMPILER_INVOCATIONS
+xu = torch.randn(4097, device=dev)[1:]
+yu = torch.randn(4097, device=dev)[1:]
+c_pwu = torch.compile(lambda a, b: a - b, backend=ci.compile_backend, fullgraph=True)
+out_pwu = c_pwu(xu, yu)
+assert torch.allclose(out_pwu, xu - yu, atol=1e-5, rtol=1e-5)
+pwu_compiles = kernels.COMPILER_INVOCATIONS - before_pwu
+pwu_ak = list(tuning.CACHE.values())[-1]
+pwu_strategy = pwu_ak.last.plan.strategy
+
+# 2. Zero-tuning CubeK bridged reduction: 0 native Rust/NVRTC baseline compiles,
+# and its contract-only LoadedKernel refuses direct launches cleanly.
+before_red = kernels.COMPILER_INVOCATIONS
+xr = torch.randn(128, 2048, device=dev)
+wr = torch.randn(2048, device=dev)
+c_rms = torch.compile(
+    lambda t, w: t * torch.rsqrt((t * t).mean(-1, keepdim=True) + 1e-6) * w,
+    backend=ci.compile_backend,
+    fullgraph=True,
+)
+out_rms = c_rms(xr, wr)
+ref_rms = xr * torch.rsqrt((xr * xr).mean(-1, keepdim=True) + 1e-6) * wr
+assert torch.allclose(out_rms, ref_rms, atol=1e-4, rtol=1e-4)
+red_compiles = kernels.COMPILER_INVOCATIONS - before_red
+rms_ak = list(tuning.CACHE.values())[-1]
+contract_refused = False
+try:
+    rms_ak._bridge_contract()((), xr, wr, out_rms)
+except RuntimeError as exc:
+    contract_refused = "contract-only" in str(exc)
+
+# 3. availability.check_available caches source.check() across repeated calls
+# (0 subprocesses on hit) while still catching env changes and monkeypatches.
+availability.clear_cache()
+availability.check_available(dev)
+orig_sub_run = subprocess.run
+hit_subprocs = [0]
+def spy_sub(*a, **kw):
+    hit_subprocs[0] += 1
+    return orig_sub_run(*a, **kw)
+subprocess.run = spy_sub
+try:
+    availability.check_available(dev)
+finally:
+    subprocess.run = orig_sub_run
+
+os.environ["CUBECL_TORCH_SOURCE_STATE"] = "/nonexistent/source-state.json"
+env_caught = False
+try:
+    availability.check_available(dev)
+except availability.CubeCLBackendUnavailable:
+    env_caught = True
+finally:
+    del os.environ["CUBECL_TORCH_SOURCE_STATE"]
+
+orig_check = source.check
+calls = [0]
+def spy_check(*a, **kw):
+    calls[0] += 1
+    return orig_check(*a, **kw)
+source.check = spy_check
+try:
+    availability.check_available(dev)
+finally:
+    source.check = orig_check
+
+# 4. Cross-device KernelBenchmarker (when >= 2 GPUs exist): benchmarking a
+# cuda:1 kernel while cuda:0 is the current device must measure on cuda:1's
+# stream and restore current device cleanly.
+cross_dev_ok = True
+if torch.cuda.device_count() >= 2:
+    from cubecl_torch.compiler.plan import PhysicalCandidate
+    from cubecl_torch.testing.fixtures import captured
+    k1 = kernels.CompiledKernel(
+        captured("add-float32"), 1, PhysicalCandidate("scalar_pointwise_baseline").to_dict()
+    ).kernel
+    x1 = torch.randn(4096, device="cuda:1")
+    y1 = torch.empty_like(x1)
+    torch.cuda.set_device(0)
+    with k1.prepared((4096,), x1, y1):
+        m1 = timing.KernelBenchmarker().benchmark_kernel_gpu(k1)
+    cross_dev_ok = (
+        torch.cuda.current_device() == 0
+        and m1["kernel_count"] == m1["expected_count"]
+        and 4 <= m1["kernel_count"] <= 384
+        and m1["estimated_launch_ms"] > 0
+    )
+
+print(json.dumps({
+    "pw_compiles": pw_compiles,
+    "pw_strategy": pw_winner.strategy,
+    "pw_vw": pw_winner.vector_width,
+    "pw_wg": list(pw_winner.workgroup),
+    "pwu_compiles": pwu_compiles,
+    "pwu_strategy": pwu_strategy,
+    "red_compiles": red_compiles,
+    "contract_refused": contract_refused,
+    "hit_subprocs": hit_subprocs[0],
+    "env_caught": env_caught,
+    "spy_calls": calls[0],
+    "cross_dev_ok": cross_dev_ok,
+}))
+"""
+    res = run_python(code, tmp_path)
+    assert res == {
+        "pw_compiles": 1,
+        "pw_strategy": "vector_pointwise",
+        "pw_vw": 4,
+        "pw_wg": [256, 1, 1],
+        "pwu_compiles": 1,
+        "pwu_strategy": "scalar_pointwise_baseline",
+        "red_compiles": 0,
+        "contract_refused": True,
+        "hit_subprocs": 0,
+        "env_caught": True,
+        "spy_calls": 1,
+        "cross_dev_ok": True,
+    }, res

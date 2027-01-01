@@ -324,6 +324,52 @@ class LoadedKernel(fast_dispatch.FastDispatchBase):
         self.resources["theoretical_occupancy"] = (
             values[5] * artifact.threads / values[3]
         )
+        self._init_contract_state(artifact, launch_check)
+        self._fast_key_slots = _native_key_slots(artifact)
+        self._cuda_ptx_launch_ptr = int(
+            C.cast(self.native.cuda_ptx_launch, C.c_void_p).value
+        )
+        self._fast_enabled = bool(
+            self._fast_init(
+                self._device_index,
+                self._num_tensors,
+                self._num_scalars,
+                self._fast_key_slots,
+                self._float,
+                self._positive,
+            )
+        )
+
+    @classmethod
+    def contract_only(cls, artifact, device=0, *, resources=None, launch_check=None):
+        """Construct a validation-only ``LoadedKernel`` contract without loading
+        PTX or a CUDA module (used by zero-tuning bridged CubeK kernels)."""
+        self = cls.__new__(cls)
+        self.artifact = artifact
+        self._launch_check_fn = None
+        self._provable_aligns = None
+        self._external_launch_check = False
+        self._fast_version = 0
+        if isinstance(device, int):
+            self.device = torch.device("cuda", device)
+        elif device.index is None:
+            torch.cuda.init()
+            self.device = torch.device("cuda", torch.cuda.current_device())
+        else:
+            self.device = device
+        self._device_index = self.device.index
+        self.native = None
+        self.handle = None
+        self.load_ms = 0.0
+        self.attributes = {}
+        self.resources = dict(resources) if resources is not None else {}
+        self._init_contract_state(artifact, launch_check)
+        self._fast_key_slots = ()
+        self._cuda_ptx_launch_ptr = 0
+        self._fast_enabled = False
+        return self
+
+    def _init_contract_state(self, artifact, launch_check):
         self._lock = threading.RLock()
         self._launch_counter = validation.ShardedCounter()
         # Bounded FIFO caches with atomic immutable snapshot publication for
@@ -363,20 +409,6 @@ class LoadedKernel(fast_dispatch.FastDispatchBase):
         self._prepared = None
         self._in_prepared = False
         self._for_batch_tid = 0
-        self._fast_key_slots = _native_key_slots(artifact)
-        self._cuda_ptx_launch_ptr = int(
-            C.cast(self.native.cuda_ptx_launch, C.c_void_p).value
-        )
-        self._fast_enabled = bool(
-            self._fast_init(
-                self._device_index,
-                self._num_tensors,
-                self._num_scalars,
-                self._fast_key_slots,
-                self._float,
-                self._positive,
-            )
-        )
         self.launch_check = launch_check
 
         # Precompute geometry-invariant layout when no geometry/guard/grid rule
@@ -941,6 +973,8 @@ class LoadedKernel(fast_dispatch.FastDispatchBase):
     def _enqueue(
         self, tensors, key, pointers, grid, *, record_stream=None, capturing=False
     ):
+        if self.native is None:
+            raise RuntimeError("contract-only LoadedKernel cannot be launched")
         stream, raw_stream = _tls_current_stream(self._device_index)
         error = _tls_error_buf()
         if capturing:
@@ -1009,6 +1043,8 @@ class LoadedKernel(fast_dispatch.FastDispatchBase):
     @contextmanager
     def prepared(self, scalars, *tensors):
         """Offline timing scope; ordinary launches retain no user tensor refs."""
+        if self.native is None:
+            raise RuntimeError("contract-only LoadedKernel cannot be launched")
         if not self.artifact.repeatable:
             raise ValueError("prepared repeated launch only permits pure kernels")
         with self._lock, torch.cuda.device(self.device):
@@ -1033,6 +1069,8 @@ class LoadedKernel(fast_dispatch.FastDispatchBase):
                 self._prepared = None
 
     def batch(self, repeat=1):
+        if self.native is None:
+            raise RuntimeError("contract-only LoadedKernel cannot be launched")
         if not self.artifact.repeatable:
             raise ValueError("prepared repeated launch only permits pure kernels")
         if _capturing(self.device):
