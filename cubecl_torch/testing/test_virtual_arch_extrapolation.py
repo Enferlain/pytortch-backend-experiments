@@ -131,7 +131,9 @@ def test_prepare_reduction_split_virtual_sm_matrix(
 def test_independent_fp64_contract_magnitude_invariance():
     """F01: RMS/epsilon-normalized contract accepts large-magnitude sub-ULP sums
     (e.g., sum_x ~ 4.1e5 under +100 offset) while rejecting genuine numerical blowups."""
-    from cubecl_torch.testing.composed_qualify import evaluate_independent_fp64_contract
+    from cubecl_torch.testing.harnesses.composed_qualify import (
+        evaluate_independent_fp64_contract,
+    )
 
     # Observed Blackwell sum_x on welford_plus_sum-float32-2048x4096-offset:
     assert (

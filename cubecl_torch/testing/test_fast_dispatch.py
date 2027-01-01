@@ -59,7 +59,7 @@ print(json.dumps({"available": fast_dispatch.AVAILABLE, "gil": sys._is_gil_enabl
 def test_native_fast_hits_static_vector_dynamic_and_baseline(tmp_path):
     code = """
 import torch
-from cubecl_torch.testing.dispatch_benchmark import _compile_and_capture
+from cubecl_torch.testing.harnesses.dispatch_benchmark import _compile_and_capture
 
 dev = torch.device("cuda")
 
@@ -136,7 +136,7 @@ def test_f01_signed_fp64_zero_canonical_bit_keys(tmp_path):
     patterns and must never alias in resolved native contracts."""
     code = """
 import torch
-from cubecl_torch.testing.dispatch_benchmark import _compile_and_capture
+from cubecl_torch.testing.harnesses.dispatch_benchmark import _compile_and_capture
 
 dev = torch.device("cuda")
 # IEEE-754: (-0.0) + (+0.0) == +0.0 (sign bit 0); (-0.0) + (-0.0) == -0.0 (sign bit 1)
@@ -145,8 +145,13 @@ x = torch.full((32, 256), -0.0, device=dev, dtype=torch.float32)
 c_fn, ak = _compile_and_capture(
     torch, ci.compile_backend, lambda a, s: a + s, (x, 0.0), device=dev, dynamic=True
 )
-# Warm both +0.0 and -0.0 into fast contracts
-for _ in range(4):
+# Warm both +0.0 and -0.0 into fast contracts; synchronize after the initial
+# pair so both metadata copy events retire before the promotion launches (even
+# under heavy -n 4 GPU contention).
+c_fn(x, 0.0)
+c_fn(x, -0.0)
+torch.cuda.synchronize()
+for _ in range(2):
     op = c_fn(x, 0.0)
     on = c_fn(x, -0.0)
 torch.cuda.synchronize()
@@ -178,7 +183,7 @@ def test_differential_contract_parity_fast_vs_python(tmp_path):
     code = """
 import torch
 from cubecl_torch.runtime.launch import LaunchContractError
-from cubecl_torch.testing.dispatch_benchmark import _compile_and_capture
+from cubecl_torch.testing.harnesses.dispatch_benchmark import _compile_and_capture
 
 dev = torch.device("cuda")
 a = torch.randn(32, 64, device=dev, dtype=torch.float32)
@@ -311,7 +316,7 @@ def test_f02_generation_checked_pub_no_cycles_and_no_exec_retry(tmp_path):
 import gc
 import weakref
 import torch
-from cubecl_torch.testing.dispatch_benchmark import _compile_and_capture
+from cubecl_torch.testing.harnesses.dispatch_benchmark import _compile_and_capture
 
 dev = torch.device("cuda")
 a = torch.randn(64, 64, device=dev)
@@ -431,7 +436,7 @@ def test_f04_prepared_batch_and_cross_device_restoration(tmp_path):
     code = """
 import torch
 from cubecl_torch.runtime.launch import LaunchContractError
-from cubecl_torch.testing.dispatch_benchmark import _compile_and_capture
+from cubecl_torch.testing.harnesses.dispatch_benchmark import _compile_and_capture
 
 n_devs = torch.cuda.device_count()
 target_idx = 1 if n_devs >= 2 else 0
@@ -538,7 +543,7 @@ def test_metadata_eviction_tracing_capture_and_4thread_stress(tmp_path):
 import threading
 import torch
 from cubecl_torch.runtime import fast_dispatch, trace
-from cubecl_torch.testing.dispatch_benchmark import _compile_and_capture
+from cubecl_torch.testing.harnesses.dispatch_benchmark import _compile_and_capture
 
 dev = torch.device("cuda")
 a = torch.randn(128, 256, device=dev)
@@ -663,7 +668,7 @@ def test_optin_record_stream_on_fast_path(tmp_path):
     code = """
 import torch
 from cubecl_torch.runtime import launch
-from cubecl_torch.testing.dispatch_benchmark import _compile_and_capture
+from cubecl_torch.testing.harnesses.dispatch_benchmark import _compile_and_capture
 
 assert launch.RECORD_STREAM is True
 dev = torch.device("cuda")
@@ -719,7 +724,7 @@ import weakref
 import torch
 from cubecl_torch.inductor import bridged
 from cubecl_torch.runtime import bridge
-from cubecl_torch.testing.dispatch_benchmark import _compile_and_capture
+from cubecl_torch.testing.harnesses.dispatch_benchmark import _compile_and_capture
 
 dev = torch.device("cuda")
 
@@ -1009,7 +1014,7 @@ def test_bridged_differential_contract_parity_and_cross_device(tmp_path):
     code = """
 import torch
 from cubecl_torch.runtime.launch import LaunchContractError
-from cubecl_torch.testing.dispatch_benchmark import _compile_and_capture
+from cubecl_torch.testing.harnesses.dispatch_benchmark import _compile_and_capture
 
 n_devs = torch.cuda.device_count()
 target_idx = 1 if n_devs >= 2 else 0
@@ -1155,7 +1160,7 @@ def test_bridged_stale_handle_recovery_and_non_stale_no_retry(tmp_path):
 import torch
 from cubecl_torch.inductor import bridged, tuning
 from cubecl_torch.runtime import bridge
-from cubecl_torch.testing.dispatch_benchmark import _compile_and_capture
+from cubecl_torch.testing.harnesses.dispatch_benchmark import _compile_and_capture
 
 dev = torch.device("cuda")
 dev_idx = torch.cuda.current_device()
@@ -1338,7 +1343,7 @@ import threading
 import torch
 from cubecl_torch.inductor import bridged, tuning
 from cubecl_torch.runtime import bridge
-from cubecl_torch.testing.dispatch_benchmark import _compile_and_capture, _ordered_ln_tensors
+from cubecl_torch.testing.harnesses.dispatch_benchmark import _compile_and_capture, _ordered_ln_tensors
 
 dev = torch.device("cuda")
 dev_idx = torch.cuda.current_device()
@@ -2100,7 +2105,7 @@ from cubecl_torch.inductor import conv_runtime as cr
 from cubecl_torch.inductor import matmul_runtime as mr
 from cubecl_torch.inductor.templates import force_cubecl_matmul_template
 from cubecl_torch.runtime import bridge, fast_dispatch
-from cubecl_torch.testing.dispatch_benchmark import _compile_and_capture
+from cubecl_torch.testing.harnesses.dispatch_benchmark import _compile_and_capture
 
 assert fast_dispatch.AVAILABLE
 dev = torch.device("cuda")
@@ -2337,7 +2342,7 @@ import sys, threading
 import torch
 import torch.nn.functional as F
 import cubecl_torch.inductor as ci
-from cubecl_torch.testing.dispatch_benchmark import _compile_and_capture, _ordered_ln_tensors
+from cubecl_torch.testing.harnesses.dispatch_benchmark import _compile_and_capture, _ordered_ln_tensors
 
 assert not sys._is_gil_enabled(), "expected free-threaded PYTHON_GIL=0"
 dev = torch.device("cuda", 0)

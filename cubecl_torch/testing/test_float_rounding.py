@@ -9,8 +9,8 @@ flushes float32/bfloat16 subnormal operands; there the reference is eager.
 import pytest
 import torch
 
-from cubecl_torch.testing import rounding_remainder_reference as ref
 from cubecl_torch.testing.fixtures import run_python
+from cubecl_torch.testing.harnesses import rounding_remainder_reference as ref
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
@@ -87,7 +87,7 @@ def test_rounding_to_integer_dtypes(tmp_path):
     """Ops-level *_to_int (no aten lowering emits them) through test ops: the
     rounding op, then the cast, as eager rounds and casts."""
     code = """
-from cubecl_torch.testing import rounding_remainder_reference as ref
+from cubecl_torch.testing.harnesses import rounding_remainder_reference as ref
 ops = ref.register_to_int()
 x = torch.tensor([0.5, 1.5, 2.5, -0.5, -2.5, -0.0, 3.7, -3.7, 1e9, -1e9, 7.0], device="cuda")
 # An integer operand: the rounding op returns it unchanged (Inductor's aten

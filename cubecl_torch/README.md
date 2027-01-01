@@ -16,7 +16,7 @@ Dependencies point downwards only; `testing/test_layers.py` enforces it.
 | `inductor/` | `install()` (pinned overlay), `compile_backend` (`mode="default"\|"reduce-overhead"\|"max-autotune"\|"max-autotune-no-cudagraphs"`, validated CUDA-graph and `max_autotune`/`max_autotune_gemm` `options`, `.reset()`), and `configure_backend(...)` (`backend`); admission at backend selection, pre-fusion and fusion with the shared op table (`admission`); explicit strict/graceful fallback policy, decoupled CPU dispatch policy, Gate A/B eligibility, `EagerFallbackOutputCode`, and 5-way `FallbackRecorder` (`fallback.py`); targeted Pass 1 pre-lowering and bounded Pass 2 origin-guided ATen `FallbackKernel` recovery (`node_fallback.py`); the Inductor kernel, ops handler and scheduling (`codegen`); deferred matmul (`mm`/`addmm`/`bmm`/`baddbmm`) and native NHWC `conv2d` (`fwd`/`dX`/`dW`) templates with fused epilogues and competitive `max_autotune` (`templates.py`, `matmul_runtime.py`, `conv_runtime.py`, `choices.py`); generic CubeK candidate integration (`bridged.py`, `operand_layout.py`); candidate legality, reduction policy, legacy plans, capture-safe first-use tuning |
 | `ops/` | `torch.library` registration over artifacts; proof op `cubecl_torch::sin_plus_one` |
 | `native/` | Rust descriptor compiler (`cubecl-torch-compiler`), CUDA driver launcher, free-threaded PEP 590 vectorcall C++20 fast-dispatch extension (`native/fast_dispatch/`, consuming immutable Python-precomputed execution contracts with pinned PyTorch 2.14 interop), and in-process runtime bridge (`native/bridge/`, driving unified `cubek-compose` `CompiledComposeLaunch` across `cubek-reduce` via generic `ReduceCandidate` + `fusion.rs` and `ComposeCandidate` + `composed/`, `cubek-matmul` via `matmul.rs` + `matmul_ffi.rs`, `cubek-convolution` via `conv.rs` + `conv_ffi.rs`, `cubek-scan` via `scan/` + `scan_ffi.rs`, and `cubek-sort` via `sort/` + `sort_ffi.rs`); built from `sources/cubecl` and `sources/cubek` |
-| `testing/` | tests, corpus runner (`equivalence.py`), structural manifest, gate contract inventory, and tile-stack qualification harnesses (`stage3_qualify.py`, `composed_qualify.py`) |
+| `testing/` | tiered pytest suite (`test_*.py`, `conftest.py`, `fixtures.py`), structural manifest (`manifest_check.py`), live contract/coverage inventories, and standalone qualification/timing/reference harnesses (`harnesses/`: `stage3_qualify.py`, `composed_qualify.py`, `dispatch_benchmark.py`, `equivalence.py`, `native_matrix.py`, etc.) |
 
 The descriptor compiler in `native/src/`. The JSON `schema` numbers (1–5) are data-format
 versions; `main.rs` dispatches on them.
@@ -144,7 +144,7 @@ checks determinism across processes (the suite does this); for a refactor or Cub
 build the old revision in a worktree with its own `CARGO_TARGET_DIR` and compare:
 
 ```bash
-.venv/bin/python -m cubecl_torch.testing.native_matrix OLD_BIN \
+.venv/bin/python -m cubecl_torch.testing.harnesses.native_matrix OLD_BIN \
     cubecl_torch/native/target/release/cubecl-torch-compiler
 ```
 
@@ -162,7 +162,7 @@ Structural equivalence against the Stage 5 backend was retired when CubeCL moved
 Warm per-launch host overhead against Stage 5, and regeneration of the gate contract inventory:
 
 ```bash
-.venv/bin/python -m cubecl_torch.testing.host_overhead \
+.venv/bin/python -m cubecl_torch.testing.harnesses.host_overhead \
     --out cubecl_torch/testing/results/host-overhead.json
 .venv/bin/python -m cubecl_torch.testing.contract_inventory
 ```
@@ -238,10 +238,10 @@ Triton runs only in the reference environment, `/home/imi/Projects/sd-scripts/.v
   4096×1280: `R0_BLOCK` 2048 static, 1024 dynamic), and that changes the arithmetic.
 
 Compare at matched settings and kernel to kernel (comparing each fused CubeCL kernel against
-Triton's corresponding kernel, as well as whole-graph totals). The reference generators (`welford_reference.py`, `extrema_reference.py`) store
-Triton's results, so accuracy runs need only this venv. `welford_band.py` decides accuracy per
+Triton's corresponding kernel, as well as whole-graph totals). The reference generators (`testing/harnesses/welford_reference.py`, `testing/harnesses/extrema_reference.py`) store
+Triton's results, so accuracy runs need only this venv. `testing/harnesses/welford_band.py` decides accuracy per
 reduced row (sign test plus paired mean difference, p < 0.01, no tolerance margin);
-`welford_timing.py` alternates backends in separate processes and records per-kernel times.
+`testing/harnesses/welford_timing.py` alternates backends in separate processes and records per-kernel times.
 
 ## Reduction plans
 

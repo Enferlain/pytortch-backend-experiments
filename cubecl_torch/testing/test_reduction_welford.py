@@ -568,7 +568,7 @@ def test_welford_admission_is_float32_only():
 
 SPECIAL = """
 import math
-from cubecl_torch.testing import welford_reference as ref
+from cubecl_torch.testing.harnesses import welford_reference as ref
 data = torch.load(ref.DATA, weights_only=False)["cases"]
 bad = {}
 for case in ref.cases():
@@ -661,7 +661,7 @@ def test_accuracy_within_tritons_band(tmp_path):
     per-row sign and paired mean-difference tests); the full sweeps are recorded
     in results/welford-band-3090.json and results/welford-band-3080.json."""
     code = f"""
-from cubecl_torch.testing import welford_band
+from cubecl_torch.testing.harnesses import welford_band
 rows = welford_band.measure({set(BAND)!r})
 print(json.dumps({{k: r.get("outside") or r.get("error") for k, r in rows.items()}}))
 """
@@ -678,7 +678,7 @@ def test_vector_chain_plan_reproduces_triton(tmp_path):
     code = """
 from cubecl_torch.compiler.plan import PhysicalCandidate
 from cubecl_torch.inductor import legality, tuning
-from cubecl_torch.testing import welford_band
+from cubecl_torch.testing.harnesses import welford_band
 # Exercise the legacy native 8-wide vector-chain plan directly (Milestone 2B
 # coupled Welford CubeK composed reductions otherwise supersede LayerNorm).
 legality.cubek_candidates = lambda *a, **k: ([], [])

@@ -1,7 +1,7 @@
 # FP8 Conversion Contracts & CubeCL Capability Registration Audit (`uaj.3`, `uaj.1`)
 
 - **Status:** Research accepted; design revised per external review (`44746f3c2` F01–F08). **Revised Option A** (reusing CubeCL's `LowerMinifloatCastPass` / `Fp8Format` / `f32_to_fp8_bits` / `fp8_bits_to_f32` with explicit IR conversion policy) selected for Change B (`4x9.11.2`). Both `uaj.1` and `uaj.3` remain open for their broader cross-backend, native-hardware, and non-RNE research scope.
-- **Executable probe & exact reference codec:** [`cubecl_torch/testing/fp8_probe.py`](../../cubecl_torch/testing/fp8_probe.py)
+- **Executable probe & exact reference codec:** [`cubecl_torch/testing/harnesses/fp8_probe.py`](../../cubecl_torch/testing/harnesses/fp8_probe.py)
 - **Complete raw probe results & provenance:** [`cubecl_torch/testing/results/research/fp8-probe-results.json`](../../cubecl_torch/testing/results/research/fp8-probe-results.json)
 - **Measured baseline:** Repo `41425ff3e`, `sources/cubecl @ 831ada82c`, `sources/cubek @ c43230fd4`, PyTorch `2.14.1+cu130`, CUDA `13.0` NVRTC (`cuda_fp8.hpp`), Triton `3.8.0`, Driver `621.14`, NVIDIA GeForce RTX 3080 (`sm_86`, `GPU-510ddc27-95ac-c62f-d49b-242cc5183c72`).
 - **Related:** [`docs/numerical-types-audit.md`](../numerical-types-audit.md), Track B beads `uaj.3`, `uaj.1`, `uaj.4`, Track A bead `4x9.11.2` (Change B: FP8 storage).

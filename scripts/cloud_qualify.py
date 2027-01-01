@@ -98,7 +98,7 @@ import sys
 import torch
 import torch.nn.functional as F
 import cubecl_torch.inductor as ci
-from cubecl_torch.testing.extrema_timing import resolve_cuda_device
+from cubecl_torch.testing.harnesses.extrema_timing import resolve_cuda_device
 
 gpu_spec = sys.argv[1]
 ci.install()
@@ -283,7 +283,7 @@ def _probe_ncu(cubecl_python: str, gpu_name: str) -> dict[str, Any]:
     )
     probe = (
         "import torch; "
-        "from cubecl_torch.testing.extrema_timing import resolve_cuda_device; "
+        "from cubecl_torch.testing.harnesses.extrema_timing import resolve_cuda_device; "
         f"d = resolve_cuda_device(torch, {gpu_name!r}); "
         "torch.cuda.set_device(d); "
         "x = torch.ones(1024, device='cuda'); _ = (x + x).sum(); torch.cuda.synchronize()"
@@ -373,7 +373,7 @@ def _collect_provenance(
     import torch
 
     from cubecl_torch.compiler import source as src_mod
-    from cubecl_torch.testing.extrema_timing import resolve_cuda_device
+    from cubecl_torch.testing.harnesses.extrema_timing import resolve_cuda_device
 
     dev_idx = resolve_cuda_device(torch, gpu_spec)
     props = torch.cuda.get_device_properties(dev_idx)
@@ -673,7 +673,7 @@ def _reeval_case_fp64_contract(cid: str, rule: dict[str, Any]) -> str | None:
     ``composed_qualify.evaluate_independent_fp64_contract`` so existing
     captured bundles can be validated consistently under the canonical contract.
     """
-    from cubecl_torch.testing.composed_qualify import (
+    from cubecl_torch.testing.harnesses.composed_qualify import (
         evaluate_independent_fp64_contract,
     )
 
@@ -896,7 +896,7 @@ def _phase_composed(
     band_cmd = [
         cubecl_python,
         "-m",
-        "cubecl_torch.testing.composed_qualify",
+        "cubecl_torch.testing.harnesses.composed_qualify",
         "band",
         "--gpu",
         gpu_name,
@@ -908,7 +908,7 @@ def _phase_composed(
     time_cmd = [
         cubecl_python,
         "-m",
-        "cubecl_torch.testing.composed_qualify",
+        "cubecl_torch.testing.harnesses.composed_qualify",
         "timing",
         "--gpu",
         gpu_name,
@@ -1041,7 +1041,7 @@ def _phase_stage3(
     bp_cmd = [
         cubecl_python,
         "-m",
-        "cubecl_torch.testing.stage3_qualify",
+        "cubecl_torch.testing.harnesses.stage3_qualify",
         "band-plain",
         "--gpu",
         gpu_name,
@@ -1060,7 +1060,7 @@ def _phase_stage3(
         vf_cmd = [
             cubecl_python,
             "-m",
-            "cubecl_torch.testing.stage3_qualify",
+            "cubecl_torch.testing.harnesses.stage3_qualify",
             "varied-fused",
             "--gpu",
             gpu_name,
@@ -1077,7 +1077,7 @@ def _phase_stage3(
         t_cmd = [
             cubecl_python,
             "-m",
-            "cubecl_torch.testing.stage3_qualify",
+            "cubecl_torch.testing.harnesses.stage3_qualify",
             "timing",
             "--gpu",
             gpu_name,

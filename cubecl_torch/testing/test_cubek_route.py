@@ -30,8 +30,8 @@ import cubecl_torch.inductor as ci
 ci.install()
 import torch
 from cubecl_torch.inductor import tuning
-from cubecl_torch.testing.cubek_band import pin
-from cubecl_torch.testing.welford_band import plan_label
+from cubecl_torch.testing.harnesses.cubek_band import pin
+from cubecl_torch.testing.harnesses.welford_band import plan_label
 
 # First check that default Stage 3 selection chooses CubeK's ``select.rs`` rule
 # candidate with zero runtime tuning.

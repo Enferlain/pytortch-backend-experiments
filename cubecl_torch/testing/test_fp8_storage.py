@@ -32,8 +32,8 @@ from cubecl_torch.inductor import tuning
 from cubecl_torch.runtime import rules
 from cubecl_torch.runtime.cache import ArtifactCache
 from cubecl_torch.runtime.launch import LaunchContractError, LoadedKernel
-from cubecl_torch.testing import fp8_probe
 from cubecl_torch.testing.fixtures import run_python
+from cubecl_torch.testing.harnesses import fp8_probe
 
 FP8_DTYPES = (
     ("float8_e4m3fn", torch.float8_e4m3fn),
@@ -591,7 +591,7 @@ def test_fp8_all_256_decode_and_storage_ops(tmp_path):
         + """
 import math
 import torch.nn.functional as F
-from cubecl_torch.testing import fp8_probe
+from cubecl_torch.testing.harnesses import fp8_probe
 
 codes_u8 = torch.arange(256, dtype=torch.uint8, device=DEV)
 
@@ -696,7 +696,7 @@ def test_fp8_exhaustive_16bit_and_symmetric_f32_encodes(tmp_path):
     code = (
         _SUBPROCESS_DEVICE_HELPER
         + """
-from cubecl_torch.testing import fp8_probe
+from cubecl_torch.testing.harnesses import fp8_probe
 
 all16_u16 = torch.arange(65536, device=DEV, dtype=torch.int32).to(torch.uint16)
 
@@ -2139,7 +2139,7 @@ from fractions import Fraction
 import torch
 import torch.nn.functional as F
 import cubecl_torch.inductor as ci
-from cubecl_torch.testing import fp8_probe
+from cubecl_torch.testing.harnesses import fp8_probe
 
 ci.install()
 """

@@ -10,8 +10,8 @@ libdevice flushes) the reference is eager.
 import pytest
 import torch
 
-from cubecl_torch.testing import rounding_remainder_reference as ref
 from cubecl_torch.testing.fixtures import run_python
+from cubecl_torch.testing.harnesses import rounding_remainder_reference as ref
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 

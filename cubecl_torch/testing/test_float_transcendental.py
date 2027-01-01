@@ -19,8 +19,8 @@ float16, and bfloat16:
 import pytest
 import torch
 
-from cubecl_torch.testing import transcendental_reference as ref
 from cubecl_torch.testing.fixtures import run_python
+from cubecl_torch.testing.harnesses import transcendental_reference as ref
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 

@@ -241,7 +241,7 @@ def test_autotuned_multi_class_alignment_transitions(tmp_path):
     2-byte alignment produces distinct fast-dispatch entries and exact results."""
     code = """
 from cubecl_torch.runtime import validation
-from cubecl_torch.testing.dispatch_benchmark import _compile_and_capture
+from cubecl_torch.testing.harnesses.dispatch_benchmark import _compile_and_capture
 
 device = torch.device("cuda")
 base_a = torch.randn(512, device=device, dtype=torch.float16)
@@ -296,7 +296,7 @@ def test_autotuned_operand_scalar_changes_do_not_miss_cache(tmp_path):
     call hits AutotunedKernel's fast dispatch cache without growing entries or
     re-running legality, while binding each new scalar accurately."""
     code = """
-from cubecl_torch.testing.dispatch_benchmark import _compile_and_capture
+from cubecl_torch.testing.harnesses.dispatch_benchmark import _compile_and_capture
 
 device = torch.device("cuda")
 x = torch.randn((32, 256), device=device, dtype=torch.float32)
@@ -745,7 +745,7 @@ def test_free_threaded_concurrent_autotuned_and_bridged_dispatch(tmp_path):
 import sys
 import threading
 from cubecl_torch.runtime import bridge
-from cubecl_torch.testing.dispatch_benchmark import (
+from cubecl_torch.testing.harnesses.dispatch_benchmark import (
     _compile_and_capture,
     _ordered_ln_tensors,
 )

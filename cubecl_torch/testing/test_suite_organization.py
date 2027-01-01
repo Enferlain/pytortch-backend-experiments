@@ -1,7 +1,9 @@
-"""Structural guards for pytest tiering, CPU isolation, and the unified runner."""
+"""Structural guards for pytest tiering, CPU isolation, harness organization, and the unified runner."""
 
 from __future__ import annotations
 
+import ast
+import importlib
 import importlib.util
 import re
 import subprocess
@@ -11,12 +13,41 @@ from pathlib import Path
 from cubecl_torch.testing import conftest
 
 HERE = Path(__file__).resolve().parent
+HARNESSES = HERE / "harnesses"
 REPO = HERE.parents[1]
+
+# Only core pytest infrastructure, live inventories, and shared test libraries
+# belong directly under cubecl_torch/testing/; standalone qualification,
+# timing, benchmark, and Triton-reference scripts belong in testing/harnesses/.
+CORE_NON_TEST_FILES: frozenset[str] = frozenset(
+    {
+        "__init__.py",
+        "conftest.py",
+        "contract_inventory.py",
+        "corpus.py",
+        "coverage_inventory.py",
+        "fixtures.py",
+        "gate_assertions.py",
+        "manifest_check.py",
+        "multi_reduction_fixtures.py",
+        "philox.py",
+        "ptx_equivalence.py",
+    }
+)
 
 
 def test_every_test_file_has_exactly_one_tier():
     """Every ``test_*.py`` under ``cubecl_torch/testing/`` must belong to one tier."""
     on_disk = {p.name for p in HERE.glob("test_*.py")}
+    nested_tests = sorted(
+        str(p.relative_to(HERE))
+        for p in HERE.rglob("test_*.py")
+        if p.parent != HERE and "results" not in p.parts
+    )
+    assert not nested_tests, (
+        f"Unexpected nested test_*.py outside cubecl_torch/testing/: {nested_tests}"
+    )
+
     cpu = set(conftest.CPU_TEST_FILES)
     gpu_core = set(conftest.GPU_CORE_TEST_FILES)
     gpu_full = set(conftest.GPU_FULL_TEST_FILES)
@@ -43,6 +74,95 @@ def test_every_test_file_has_exactly_one_tier():
         f"or GPU_FULL_TEST_FILES in conftest.py): {unclassified}"
     )
     assert not stale, f"Stale entries in conftest.py tier tables: {stale}"
+
+
+def test_non_test_harnesses_live_in_harnesses_subpackage():
+    """Keep cubecl_torch/testing/ focused on pytest tests and core test infrastructure."""
+    top_level_non_tests = {
+        p.name for p in HERE.glob("*.py") if not p.name.startswith("test_")
+    }
+    unexpected = sorted(top_level_non_tests - CORE_NON_TEST_FILES)
+    missing = sorted(CORE_NON_TEST_FILES - top_level_non_tests)
+    assert not unexpected, (
+        "Non-test helper/harness files belong in cubecl_torch/testing/harnesses/ "
+        f"(or add explicitly to CORE_NON_TEST_FILES if core test infra): {unexpected}"
+    )
+    assert not missing, f"Stale entries in CORE_NON_TEST_FILES: {missing}"
+
+    harness_files = sorted(p for p in HARNESSES.glob("*.py") if p.name != "__init__.py")
+    assert harness_files, "expected standalone harnesses under testing/harnesses/"
+    for path in harness_files:
+        assert not path.name.startswith("test_"), (
+            f"pytest file must live in cubecl_torch/testing/, not harnesses/: {path.name}"
+        )
+        # Ensure every harness parses cleanly as Python.
+        ast.parse(path.read_text(), filename=str(path))
+
+    # Ensure no active Python file still references moved harnesses at the old top-level path
+    # (covering dotted refs, subprocess -m strings, and single/multi-import from statements).
+    moved = {p.stem for p in harness_files}
+    stale_pat = re.compile(
+        r"\bcubecl_torch\.testing\.("
+        + "|".join(sorted(moved, key=len, reverse=True))
+        + r")\b"
+    )
+    stale_refs = []
+    for base in ("cubecl_torch/testing", "scripts", "scoreboard"):
+        for py in (REPO / base).rglob("*.py"):
+            if "results" in py.parts or "__pycache__" in py.parts:
+                continue
+            text = py.read_text(errors="ignore")
+            hit = bool(stale_pat.search(text))
+            if not hit:
+                tree = ast.parse(text, filename=str(py))
+                for node in ast.walk(tree):
+                    if (
+                        isinstance(node, ast.ImportFrom)
+                        and node.module == "cubecl_torch.testing"
+                        and any(alias.name in moved for alias in node.names)
+                    ):
+                        hit = True
+                        break
+            if hit:
+                stale_refs.append(str(py.relative_to(REPO)))
+    assert not stale_refs, (
+        f"Stale imports of moved harnesses via cubecl_torch.testing.*: {stale_refs}"
+    )
+
+
+def test_harness_paths_resolve_after_organization():
+    """Key harness path constants (REPO/DATA/DIRECTORY) still point at live repo locations."""
+    for mod_name in (
+        "dispatch_benchmark",
+        "equivalence",
+        "extrema_timing",
+        "fp8_probe",
+        "host_overhead",
+    ):
+        mod = importlib.import_module(f"cubecl_torch.testing.harnesses.{mod_name}")
+        assert mod.REPO == REPO, f"{mod_name}.REPO={mod.REPO} != {REPO}"
+
+    for mod_name in (
+        "extrema_reference",
+        "float_arithmetic_reference",
+        "integer_reference",
+        "rounding_remainder_reference",
+        "welford_reference",
+    ):
+        mod = importlib.import_module(f"cubecl_torch.testing.harnesses.{mod_name}")
+        assert mod.DATA.parent == HERE / "data", (
+            f"{mod_name}.DATA={mod.DATA} not under {HERE / 'data'}"
+        )
+
+    fused_ref = importlib.import_module(
+        "cubecl_torch.testing.harnesses.fused_reduction_reference"
+    )
+    assert fused_ref.DIRECTORY == HERE / "data"
+
+    trans_ref = importlib.import_module(
+        "cubecl_torch.testing.harnesses.transcendental_reference"
+    )
+    assert trans_ref.DATA.parent == HERE / "results" / "transcendental-float-math"
 
 
 def test_cpu_tier_files_do_not_require_cuda():

@@ -290,7 +290,7 @@ def numerical_reason(plan, semantic, scalars):
             # invested in). Measured: the uncompensated native plans, 64 to
             # 512 units, were outside Triton's band on float32 sums over
             # 2048x8192 and 256x32768 rows (wide-reduction-workgroups 3.2) and,
-            # in the plan qualification (testing/qualification.py, both GPUs),
+            # in the plan qualification (testing/harnesses/qualification.py, both GPUs),
             # on float32 loads over 300x4096, 2048x4096, 4096x2048 and 7x2049
             # rows, row sums and sum consumers. Deleted with those families.
             # Bridged plans are qualified by their own rules above.

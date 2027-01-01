@@ -202,7 +202,7 @@ print(json.dumps(mismatches(cases)))
 # Integer edge cases against eager and the recorded Inductor+Triton outputs
 # (integer_reference.py): per case, the indices where CubeCL differs from each.
 REFERENCE = """
-from cubecl_torch.testing import integer_reference as ref
+from cubecl_torch.testing.harnesses import integer_reference as ref
 def against_reference(kind):
     data = torch.load(ref.DATA)["cases"]
     rows = {}

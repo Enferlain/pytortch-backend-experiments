@@ -13,7 +13,7 @@ from cubecl_torch.testing.fixtures import run_python
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
 COMPARE = """
-from cubecl_torch.testing import extrema_reference as ref
+from cubecl_torch.testing.harnesses import extrema_reference as ref
 BITS = {torch.float32: torch.int32, torch.float16: torch.int16, torch.bfloat16: torch.int16}
 def mismatch(y, t):
     if y.dtype != t.dtype or y.shape != t.shape:
@@ -111,7 +111,7 @@ def test_isinf(tmp_path):
     """isinf (float-extrema delta of x3c) against eager and the Triton outputs
     recorded by rounding_remainder_reference.py, bit for bit; integer operands
     (Inductor's lowering gives false) and a finite mask fused into a sum."""
-    from cubecl_torch.testing import rounding_remainder_reference as ref
+    from cubecl_torch.testing.harnesses import rounding_remainder_reference as ref
 
     names = [f"isinf-{ref.name(d)}" for d in ref.FLOATS]
     out = tmp_path / "ours.pt"

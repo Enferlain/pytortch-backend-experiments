@@ -15,8 +15,8 @@ import pytest
 import torch
 
 from cubecl_torch.runtime import bridge, native
-from cubecl_torch.testing import launch_cost
 from cubecl_torch.testing.fixtures import REPO
+from cubecl_torch.testing.harnesses import launch_cost
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 

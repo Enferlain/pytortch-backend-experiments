@@ -246,7 +246,7 @@ ci.install()
 from cubecl_torch.inductor import bridged, legality, tuning
 from cubecl_torch.inductor.tuning import AutotunedKernel
 from cubecl_torch.runtime import bridge
-from cubecl_torch.testing.composed_qualify import _run_dynamic_transition_check
+from cubecl_torch.testing.harnesses.composed_qualify import _run_dynamic_transition_check
 
 # 1. Verify full AutotunedKernel dynamic HeldRow <-> Streaming transitions AND
 #    supported (contig) -> unsupported (agreeing noncontig) -> supported (extent-1)

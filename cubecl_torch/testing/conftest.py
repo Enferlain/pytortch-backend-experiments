@@ -60,6 +60,8 @@ GPU_CORE_TEST_FILES: tuple[str, ...] = (
     "test_bridge_conv.py",
     "test_conv_templates.py",
     "test_contracts_effects.py",
+    "test_cross_feature_interactions.py",
+    "test_ops.py",
     "test_virtual_arch_extrapolation.py",
 )
 
@@ -106,7 +108,6 @@ GPU_FULL_TEST_FILES: tuple[str, ...] = (
     "test_narrow_integer_storage.py",
     "test_node_fallback.py",
     "test_operand_layout.py",
-    "test_ops.py",
     "test_reduction_argmax_argmin.py",
     "test_reduction_combiners.py",
     "test_reduction_extrema.py",

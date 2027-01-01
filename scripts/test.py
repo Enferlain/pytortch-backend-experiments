@@ -169,7 +169,7 @@ def _rust_cpu_steps() -> list[Step]:
             ),
         ),
         Step(
-            "rust: cubecl-{common,runtime,server}",
+            "rust: cubecl-common",
             (
                 "cargo",
                 "test",
@@ -177,13 +177,30 @@ def _rust_cpu_steps() -> list[Step]:
                 "sources/cubecl/Cargo.toml",
                 "-p",
                 "cubecl-common",
+                "--lib",
+            ),
+        ),
+        # cubecl-runtime and cubecl-server lib tests include cases that mutate
+        # process-global cubecl_environment::environment::set_root(), racing
+        # generation-sensitive tests under parallel threads.
+        Step(
+            "rust: cubecl-{runtime,server}",
+            (
+                "cargo",
+                "test",
+                "--manifest-path",
+                "sources/cubecl/Cargo.toml",
                 "-p",
                 "cubecl-runtime",
                 "-p",
                 "cubecl-server",
                 "--lib",
+                "--",
+                "--test-threads=1",
             ),
         ),
+        # Pure-CPU select tests only: skip `launched` and `a_call_given_too_little_scratch_runs_another_routine`
+        # because both boot wgpu TestRuntime (Mesa/Vulkan ICD segfaults on teardown under WSL2).
         Step(
             "rust: cubek-reduce select tests (CPU)",
             (
@@ -198,6 +215,8 @@ def _rust_cpu_steps() -> list[Step]:
                 "--",
                 "--skip",
                 "launched",
+                "--skip",
+                "a_call_given_too_little_scratch_runs_another_routine",
             ),
         ),
     ]

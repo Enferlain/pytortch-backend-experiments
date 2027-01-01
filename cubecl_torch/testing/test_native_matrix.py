@@ -1,7 +1,7 @@
 """The native compiler is byte-deterministic across processes over the reduction matrix."""
 
 from cubecl_torch.compiler.build import compiler_path
-from cubecl_torch.testing import native_matrix
+from cubecl_torch.testing.harnesses import native_matrix
 
 
 def test_matrix_is_identical_across_compiler_processes(tmp_path):

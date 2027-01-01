@@ -93,7 +93,7 @@ def diff(manifest, current):
 
 
 def check(names=None, policies=("baseline", "first_use"), jobs=6, work=None):
-    from cubecl_torch.testing import equivalence
+    from cubecl_torch.testing.harnesses import equivalence
 
     manifest = json.loads(MANIFEST.read_text())["cases"]
     if names:
@@ -116,8 +116,8 @@ def check(names=None, policies=("baseline", "first_use"), jobs=6, work=None):
 
 def compile_corpus(policies=("baseline", "first_use"), jobs=6, work=None):
     """Package results for every corpus case, as ``record`` takes them."""
-    from cubecl_torch.testing import equivalence
     from cubecl_torch.testing.corpus import cases
+    from cubecl_torch.testing.harnesses import equivalence
 
     names = [c.name for c in cases()]
     return equivalence.run(

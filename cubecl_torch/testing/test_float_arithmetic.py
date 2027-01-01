@@ -17,7 +17,7 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUD
 # are not storage dtypes here, so those cases read and write int64 and convert
 # inside the kernel, which leaves every value unchanged.
 REFERENCE = """
-from cubecl_torch.testing import float_arithmetic_reference as ref
+from cubecl_torch.testing.harnesses import float_arithmetic_reference as ref
 data = torch.load(ref.DATA)["cases"]
 NARROW = (torch.int8, torch.int16, torch.int32, torch.uint8)
 def widened(fn, args):
@@ -162,7 +162,7 @@ def test_short_row_variance_within_tritons_band(tmp_path):
     code = (
         REFERENCE
         + """
-from cubecl_torch.testing import welford_band as band
+from cubecl_torch.testing.harnesses import welford_band as band
 out = {}
 for case in ref.cases():
     if case["kind"] != "short_rows":
@@ -408,7 +408,7 @@ def test_log_pointwise_fused_reduction_and_indirect(tmp_path):
         REFERENCE
         + """
 from cubecl_torch.runtime import trace
-from cubecl_torch.testing import welford_band as band
+from cubecl_torch.testing.harnesses import welford_band as band
 
 out = {"reductions": {}}
 for case in ref.cases():
