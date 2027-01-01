@@ -109,12 +109,13 @@ import torch
 FALLBACK_RECORDER = None
 if args.path == "cubecl":
     import cubecl_torch.inductor
+
+    # Must precede any torch._inductor import (including cubecl_torch.inductor submodules).
+    cubecl_torch.inductor.install()
     from cubecl_torch.inductor import tuning as cubecl_tuning
     from cubecl_torch.inductor.fallback import FallbackRecorder
     from cubecl_torch.runtime import fast_dispatch as cubecl_fast_dispatch
 
-    # Must precede any torch._inductor import (model imports pull it in).
-    cubecl_torch.inductor.install()
     cubecl_tuning.POINTWISE_DETERMINISTIC = args.pointwise_tuning == "deterministic"
     if args.on_reject == "fallback":
         FALLBACK_RECORDER = FallbackRecorder(nvtx=True)
