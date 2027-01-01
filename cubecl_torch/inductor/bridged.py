@@ -110,6 +110,7 @@ class BridgedKernel(fast_dispatch.FastDispatchBase):
         self._cand_bytes = self._candidate.encode()
         self.artifact = SimpleNamespace(entry=None, repeatable=True)
         self._entries = {}
+        self._entries_order = deque()
         self._prepared = None
         self._prepared_handles = bridge._PreparedHandleCache(
             self._device_index, MAX_BRIDGED_CACHE
@@ -487,30 +488,35 @@ class BridgedKernel(fast_dispatch.FastDispatchBase):
         launch (filtering to entries observed compiling by CubeCL so workspace
         arrival-counter memsets are excluded)."""
         key = tuple(scalars)
-        if key not in self._entries:
-            from cubecl_torch.inductor.timing import profile_scoped_cuda_events
+        with self._lock:
+            if key not in self._entries:
+                from cubecl_torch.inductor.timing import profile_scoped_cuda_events
 
-            device_index = self._device_index
-            scoped_events = profile_scoped_cuda_events(
-                device_index,
-                lambda: self(scalars, *tensors),
-                scope_name="__cubecl_entry__",
-                sync_before=True,
-                sync_inside=True,
-            )
-            cuda_events = {e.name() for e in scoped_events}
-            observed = {
-                name
-                for name in cuda_events
-                if bridge.compiled_kernel(device_index, name) is not None
-            }
-            names = observed or cuda_events
-            if len(names) != 1:
-                raise RuntimeError(
-                    f"bridged launch expected one CUDA kernel, observed {sorted(names)}"
+                device_index = self._device_index
+                scoped_events = profile_scoped_cuda_events(
+                    device_index,
+                    lambda: self(scalars, *tensors),
+                    scope_name="__cubecl_entry__",
+                    sync_before=True,
+                    sync_inside=True,
                 )
-            self._entries[key] = names.pop()
-        return self._entries[key]
+                cuda_events = {e.name() for e in scoped_events}
+                observed = {
+                    name
+                    for name in cuda_events
+                    if bridge.compiled_kernel(device_index, name) is not None
+                }
+                names = observed or cuda_events
+                if len(names) != 1:
+                    raise RuntimeError(
+                        f"bridged launch expected one CUDA kernel, observed {sorted(names)}"
+                    )
+                if len(self._entries) >= MAX_BRIDGED_CACHE:
+                    oldest = self._entries_order.popleft()
+                    self._entries.pop(oldest, None)
+                self._entries[key] = names.pop()
+                self._entries_order.append(key)
+            return self._entries[key]
 
     @contextmanager
     def prepared(self, scalars, *tensors):
@@ -542,8 +548,10 @@ class BridgedKernel(fast_dispatch.FastDispatchBase):
         launched, as NVRTC took and returned them (``bridge.compiled_kernel``),
         in entry order: the files a compiled plan's directory would hold."""
         device = self._device_index
+        with self._lock:
+            entry_names = sorted(set(self._entries.values()))
         kernels = []
-        for entry in sorted(set(self._entries.values())):
+        for entry in entry_names:
             kernel = bridge.compiled_kernel(device, entry)
             if kernel is None:
                 raise RuntimeError(f"bridged kernel {entry} was not observed compiling")
@@ -626,6 +634,7 @@ class FusedKernel(BridgedKernel):
         }
         self.artifact = SimpleNamespace(entry=None, repeatable=True)
         self._entries = {}
+        self._entries_order = deque()
         self._prepared = None
         self._prepared_handles = bridge._PreparedHandleCache(
             self._device_index, MAX_BRIDGED_CACHE
@@ -805,6 +814,7 @@ class ComposedKernel(BridgedKernel):
         }
         self.artifact = SimpleNamespace(entry=None, repeatable=True)
         self._entries = {}
+        self._entries_order = deque()
         self._resolved = {}
         self._resolved_order = deque()
         self._resolved_snap = {}

@@ -915,7 +915,7 @@ class LoadedKernel(fast_dispatch.FastDispatchBase):
             entry = self._metadata.get(key)
             if entry is not None:
                 return entry
-            if torch._C._cuda_isCurrentStreamCapturing():
+            if _capturing(self._device_index):
                 raise RuntimeError("prepare metadata before capture")
             words = native.metadata_words(*key)
             if len(words) != self.artifact.metadata_words:

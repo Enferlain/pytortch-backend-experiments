@@ -1286,3 +1286,299 @@ print(json.dumps({
         "bridge_bad_stride_refused": True,
         "bridge_bad_shift_refused": True,
     }, res
+
+
+def test_metadata_eviction_invalidates_completion_and_preserves_cross_stream_readiness():
+    """Evicting a completed metadata key must invalidate completion for that
+    generation: re-inserting the key on a delayed stream creates a fresh
+    incomplete _MetadataEntry whose ready event a concurrent stream waits on,
+    and FastDispatcher only re-registers after the new generation completes."""
+    from cubecl_torch.testing.test_contracts_scalar_values import add_scalar
+
+    sem = add_scalar()
+    plan = PhysicalCandidate("scalar_pointwise_baseline").to_dict()
+    artifact = compile_descriptor(sem, plan).artifact
+    lk = LoadedKernel(artifact, device=0)
+    cap = launch.MAX_METADATA_CACHE
+
+    x = torch.ones(4096, device="cuda:0", dtype=torch.float32)
+    y_a = torch.empty_like(x)
+    y_b = torch.empty_like(x)
+    alpha0 = 1.25
+
+    # 1. Warm key K0 until its generation is marked complete and fast-dispatched.
+    lk((4096, alpha0), x, y_a)
+    torch.cuda.synchronize(0)
+    lk((4096, alpha0), x, y_a)
+    torch.cuda.synchronize(0)
+    assert len(lk._metadata_snap) == 1
+    k0, entry_gen1 = next(iter(lk._metadata_snap.items()))
+    assert entry_gen1.complete is True
+    dyn_hits_before = lk._fast_stats()[1]
+    fallbacks_before = lk._fast_stats()[2]
+    lk((4096, alpha0), x, y_a)
+    torch.cuda.synchronize(0)
+    assert lk._fast_stats()[1] > dyn_hits_before
+    assert lk._fast_stats()[2] == fallbacks_before
+
+    # 2. Force eviction of K0 from BOTH _metadata (cap 256) and FastDispatcher
+    # (cap 256) by warming distinct float64 scalar keys in batches smaller than
+    # cap so every key completes while still in _metadata and registers into
+    # FastDispatcher, evicting K0 from both caches.
+    batch = 64
+    total_evict = cap + 32
+    for base in range(1, total_evict + 1, batch):
+        hi = min(base + batch, total_evict + 1)
+        for i in range(base, hi):
+            lk((4096, 10.0 + 0.01 * i), x, y_a)
+        torch.cuda.synchronize(0)
+        for i in range(base, hi):
+            lk((4096, 10.0 + 0.01 * i), x, y_a)
+    torch.cuda.synchronize(0)
+    assert k0 not in lk._metadata_snap
+    assert len(lk._metadata) == cap
+    assert len(lk._metadata_snap) == cap
+    assert lk._fast_stats()[3] == cap
+
+    # 3. Re-insert K0 after eviction: eviction must have invalidated completion
+    # so a brand-new incomplete _MetadataEntry is created.
+    stream_a = torch.cuda.Stream(device=0)
+    stream_b = torch.cuda.Stream(device=0)
+    with torch.cuda.stream(stream_a):
+        entry_gen2 = lk._info_entry(k0)
+    assert entry_gen2 is not entry_gen1
+    assert entry_gen2.complete is False
+
+    # Attach a deterministic in-flight CUDA event on stream A so ready.query()
+    # is guaranteed False when stream B launches (pageable H2D in torch.tensor
+    # can otherwise finish before stream B runs).
+    delayed_ready = torch.cuda.Event()
+    with torch.cuda.stream(stream_a):
+        torch.cuda._sleep(100_000_000)
+        delayed_ready.record(stream_a)
+    entry_gen2.ready = delayed_ready
+
+    waits_observed = []
+    orig_wait = torch.cuda.Stream.wait_event
+
+    def tracked_wait(self_stream, event):
+        waits_observed.append((self_stream.cuda_stream, event))
+        return orig_wait(self_stream, event)
+
+    torch.cuda.Stream.wait_event = tracked_wait
+    try:
+        # 4. Stream B immediately launches K0 while entry_gen2 is still pending:
+        # _enqueue must wait on entry_gen2.ready, keep complete == False, and
+        # NOT register into FastDispatcher prematurely.
+        dyn_hits_mid = lk._fast_stats()[1]
+        with torch.cuda.stream(stream_b):
+            lk((4096, alpha0), x, y_b)
+        assert entry_gen2.complete is False
+        assert lk._fast_stats()[1] == dyn_hits_mid
+        stream_b.synchronize()
+        stream_a.synchronize()
+    finally:
+        torch.cuda.Stream.wait_event = orig_wait
+
+    assert any(
+        s_ptr == stream_b.cuda_stream and ev is delayed_ready
+        for s_ptr, ev in waits_observed
+    ), "stream B did not wait on re-inserted metadata generation's ready event"
+    torch.testing.assert_close(y_b, torch.full_like(y_b, 1.0 + alpha0))
+
+    # 5. Once stream A has finished, next call marks gen2 complete & re-registers fast.
+    lk((4096, alpha0), x, y_a)
+    assert entry_gen2.complete is True
+    dyn_hits_after = lk._fast_stats()[1]
+    fallbacks_after = lk._fast_stats()[2]
+    lk((4096, alpha0), x, y_a)
+    torch.cuda.synchronize(0)
+    assert lk._fast_stats()[1] > dyn_hits_after
+    assert lk._fast_stats()[2] == fallbacks_after
+    torch.testing.assert_close(y_a, torch.full_like(y_a, 1.0 + alpha0))
+
+
+def test_prepared_batch_survives_metadata_fifo_eviction_and_exit_under_pressure():
+    """LoadedKernel.prepared() retains ownership of its metadata tensor across
+    FIFO eviction, and record_stream keeps it valid after prepared() exits while
+    batch() launches are still queued on a delayed stream."""
+    from cubecl_torch.testing.test_contracts_scalar_values import add_scalar
+
+    sem = add_scalar()
+    plan = PhysicalCandidate("scalar_pointwise_baseline").to_dict()
+    artifact = compile_descriptor(sem, plan).artifact
+    lk = LoadedKernel(artifact, device=0)
+    cap = launch.MAX_METADATA_CACHE
+
+    x = torch.ones(4096, device="cuda:0", dtype=torch.float32)
+    y = torch.empty_like(x)
+    y_evict = torch.empty_like(x)
+    alpha0 = 2.75
+
+    delayed = torch.cuda.Stream(device=0)
+    evict_stream = torch.cuda.Stream(device=0)
+
+    # Allocate alpha0's metadata on evict_stream so post-exit churn on
+    # evict_stream genuinely tests cross-stream record_stream(delayed) safety
+    # (if record_stream were missing, evict_stream would immediately recycle
+    # alpha0's metadata block while delayed's batch(32) is still queued).
+    with torch.cuda.stream(evict_stream):
+        lk((4096, alpha0), x, y_evict)
+    evict_stream.synchronize()
+    k0 = next(iter(lk._metadata_snap.keys()))
+
+    with torch.cuda.stream(delayed):
+        torch.cuda._sleep(15_000_000)
+        with lk.prepared((4096, alpha0), x, y):
+            # Evict alpha0's metadata entry on evict_stream while prepared() is open.
+            with torch.cuda.stream(evict_stream):
+                for i in range(1, cap + 32):
+                    lk((4096, 100.0 + 0.01 * i), x, y_evict)
+            evict_stream.synchronize()
+            assert k0 not in lk._metadata_snap
+            assert len(lk._metadata) == cap
+            # Pressure _metadata_pool on evict_stream while prepared() holds entry.
+            with torch.cuda.stream(evict_stream), launch._use_metadata_pool(0):
+                for _ in range(32):
+                    torch.full((16,), 0xDEAD, dtype=torch.uint64, device="cuda:0")
+            evict_stream.synchronize()
+            y.zero_()
+            lk.batch(32)
+    # prepared() has exited (self._prepared = None) while 32 batch launches
+    # remain queued behind the sleep on `delayed`. Churn _metadata_pool on
+    # evict_stream (the allocating stream, NOT delayed) to verify record_stream.
+    with torch.cuda.stream(evict_stream), launch._use_metadata_pool(0):
+        for _ in range(64):
+            torch.full((16,), 0xBEEF, dtype=torch.uint64, device="cuda:0")
+    evict_stream.synchronize()
+
+    delayed.synchronize()
+    torch.testing.assert_close(y, torch.full_like(y, 1.0 + alpha0))
+
+
+def test_metadata_retention_bounded_under_changing_float64_scalars_and_signed_zero(
+    tmp_path,
+):
+    """Per-step changing float64 runtime scalars (e.g. decaying lr in an
+    optimizer step, plus +0.0/-0.0 InfoBuilder identity) keep CUDA metadata
+    allocations and reserved memory strictly bounded without re-tuning."""
+    from cubecl_torch.testing.fixtures import run_python
+
+    code = r"""
+import gc, json, math, torch
+from cubecl_torch.inductor import tuning
+from cubecl_torch.runtime import launch, native
+
+dev = torch.device("cuda:0")
+torch.cuda.set_device(dev)
+cap = launch.MAX_METADATA_CACHE
+
+# 1. Compiled optimizer-like step with 1,500 distinct per-step float64 lr values.
+def opt_step(w, g, lr):
+    return w - g * lr
+
+c_opt = torch.compile(opt_step, backend=ci.compile_backend, dynamic=True)
+w = torch.randn(4096, device=dev, dtype=torch.float32)
+g = torch.randn(4096, device=dev, dtype=torch.float32)
+_ = c_opt(w, g, 0.01)
+torch.cuda.synchronize(dev)
+gc.collect()
+baseline_alloc = torch.cuda.memory_allocated(dev)
+
+mems = {}
+for step in range(1500):
+    lr = 1e-3 * (0.9995 ** step)
+    out = c_opt(w, g, lr)
+    if step in (300, 900, 1499):
+        torch.cuda.synchronize(dev)
+        gc.collect()
+        assert torch.allclose(out, w - g * lr, atol=1e-6, rtol=1e-6)
+        mems[step] = (torch.cuda.memory_allocated(dev), torch.cuda.memory_reserved(dev))
+
+opt_aks = [
+    ak for ak in tuning.CACHE.values() if hasattr(ak.last.kernel, "_metadata")
+]
+assert opt_aks, "expected native LoadedKernel for opt_step"
+ak = opt_aks[-1]
+lk = ak.last.kernel
+
+# 2. Signed-zero (+0.0 vs -0.0) InfoBuilder identity produces distinct metadata keys
+# and distinct encoded metadata words (canonical float64 bit pattern).
+before_keys = set(lk._metadata_snap.keys())
+_ = c_opt(w, g, 0.0)
+after_pos = set(lk._metadata_snap.keys()) - before_keys
+_ = c_opt(w, g, -0.0)
+after_neg = set(lk._metadata_snap.keys()) - before_keys - after_pos
+assert len(after_pos) == 1 and len(after_neg) == 1
+k_pos = next(iter(after_pos))
+k_neg = next(iter(after_neg))
+signed_zero_distinct = (
+    k_pos != k_neg
+    and native.metadata_words(*k_pos) != native.metadata_words(*k_neg)
+    and math.copysign(1.0, 0.0) != math.copysign(1.0, -0.0)
+)
+
+# 3. Composed CubeK reduction with 350 distinct float64 scalars stays flat.
+def rms_scale(x, weight, sc):
+    return x * torch.rsqrt((x * x).mean(dim=-1, keepdim=True) + 1e-6) * weight * sc
+
+c_rms = torch.compile(rms_scale, backend=ci.compile_backend)
+xr = torch.randn(64, 2048, device=dev, dtype=torch.float32)
+wr = torch.randn(2048, device=dev, dtype=torch.float32)
+_ = c_rms(xr, wr, 1.0)
+torch.cuda.synchronize(dev)
+gc.collect()
+rms_alloc_start = torch.cuda.memory_allocated(dev)
+for step in range(350):
+    sc = 1.0 + 0.001 * step
+    r_out = c_rms(xr, wr, sc)
+torch.cuda.synchronize(dev)
+assert torch.allclose(r_out, rms_scale(xr, wr, 1.0 + 0.001 * 349), atol=1e-4, rtol=1e-4)
+del r_out
+gc.collect()
+rms_alloc_end = torch.cuda.memory_allocated(dev)
+composed_fast_hits = max(
+    (
+        ak._fast_stats()[0] + ak._fast_stats()[1]
+        for ak in tuning.CACHE.values()
+        if type(ak.last.kernel).__name__ == "ComposedKernel"
+    ),
+    default=0,
+)
+
+print(json.dumps({
+    "cap": cap,
+    "baseline_alloc": baseline_alloc,
+    "alloc_300": mems[300][0],
+    "alloc_900": mems[900][0],
+    "alloc_1499": mems[1499][0],
+    "reserved_300": mems[300][1],
+    "reserved_1499": mems[1499][1],
+    "meta_len": len(lk._metadata),
+    "meta_snap_len": len(lk._metadata_snap),
+    "layout_len": len(lk._layouts),
+    "sel_len": len(ak._selections),
+    "lk_fast_entries": lk._fast_stats()[3],
+    "ak_fast_entries": ak._fast_stats()[3],
+    "signed_zero_distinct": signed_zero_distinct,
+    "rms_alloc_delta": rms_alloc_end - rms_alloc_start,
+    "composed_fast_hits": composed_fast_hits,
+}))
+"""
+    res = run_python(code, tmp_path)
+    cap = res["cap"]
+    assert res["meta_len"] <= cap, res
+    assert res["meta_snap_len"] <= cap, res
+    assert res["layout_len"] == 1, res
+    assert res["sel_len"] == 1, res
+    assert res["lk_fast_entries"] <= cap, res
+    assert res["ak_fast_entries"] <= cap, res
+    # Hard ceiling: at most cap entries in _metadata + cap entries in FastDispatcher
+    # (512-byte allocator granularity per small metadata tensor + tiny slack).
+    max_expected_alloc = res["baseline_alloc"] + (cap * 2 + 16) * 512
+    assert res["alloc_1499"] <= max_expected_alloc, res
+    # Allow at most one 2 MiB small-pool segment boundary crossing as FastDispatcher fills.
+    assert res["reserved_1499"] - res["reserved_300"] <= 2 * 1024 * 1024, res
+    assert res["signed_zero_distinct"] is True, res
+    assert res["rms_alloc_delta"] <= 4096, res
+    assert res["composed_fast_hits"] >= 300, res
