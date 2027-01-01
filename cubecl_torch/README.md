@@ -169,12 +169,26 @@ Warm per-launch host overhead against Stage 5, and regeneration of the gate cont
 
 ## Running the checks
 
-The suite runs in parallel with `pytest-xdist`: about 7 minutes with four workers, against 18
-serially. The slowest tests compile many graphs in fresh subprocesses and compare them with
-stored Triton data (`test_reduction_extrema`, `test_float_extrema`, the Welford front-end,
-special-value and band tests, each 40–90 s).
+Tests are organized into explicit pytest tiers in `pyproject.toml` and `cubecl_torch/testing/conftest.py`
+(`cpu`, `gpu_core`, `gpu_full`, plus capability markers `virtual_arch`, `multi_gpu`, `slow`, `gpu_traps`,
+`triton_ref`), enforced by `test_suite_organization.py`. Use the unified runner `scripts/test.py`
+to run Python pytest + Rust crates (`native`, `native/bridge`, `sources/cubecl`, `sources/cubek` with
+automatic `CUDA_PATH`/`LD_LIBRARY_PATH` from `runtime.toolkit`) + local `compute-sanitizer`:
 
 ```bash
+.venv/bin/python scripts/test.py list                  # tier summary & wired Rust suites
+.venv/bin/python scripts/test.py cpu --lint            # fast CPU pytest + ruff/cargo fmt/clippy + Rust CPU tests
+.venv/bin/python scripts/test.py gpu-core              # core GPU pytest (-m gpu_core) + bridge & cubecl-cuda Rust tests
+.venv/bin/python scripts/test.py gpu-full              # full pytest + all Rust tests + manifest_check
+.venv/bin/python scripts/test.py sanitizer --device 3080  # local compute-sanitizer memcheck + synccheck probe
+```
+
+Or invoke pytest directly with `-n 4` (about 7 minutes full suite with four workers, ~15–20 s for `-m cpu`,
+against 18 minutes serially):
+
+```bash
+.venv/bin/python -m pytest -q -n 4 -m cpu cubecl_torch/testing
+.venv/bin/python -m pytest -q -n 4 -m gpu_core cubecl_torch/testing
 .venv/bin/python -m pytest -q -n 4 cubecl_torch/testing
 ```
 

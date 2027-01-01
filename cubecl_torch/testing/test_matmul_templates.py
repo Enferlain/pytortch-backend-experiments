@@ -517,12 +517,14 @@ with force_cubecl_matmul_template(True):
     ref_s0 = c_s0(a_s0, b_s0, r_s0).clone()
     torch.cuda.synchronize(dev)
 
+    cap_stream = torch.cuda.Stream(device=dev)
+    cap_stream.wait_stream(torch.cuda.current_stream(dev))
     g_a = torch.cuda.CUDAGraph()
-    with torch.cuda.device(dev), torch.cuda.graph(g_a):
+    with torch.cuda.device(dev), torch.cuda.graph(g_a, stream=cap_stream):
         out_a = c_sk(a_sk, b_sk, r_sk)
 
     g_b = torch.cuda.CUDAGraph()
-    with torch.cuda.device(dev), torch.cuda.graph(g_b):
+    with torch.cuda.device(dev), torch.cuda.graph(g_b, stream=cap_stream):
         out_b = c_s0(a_s0, b_s0, r_s0)
 
     for _ in range(5):

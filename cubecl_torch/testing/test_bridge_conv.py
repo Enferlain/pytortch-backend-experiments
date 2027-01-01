@@ -771,14 +771,17 @@ def test_conv_cudagraph_interleaved_and_multistream_concurrency():
         ref1 = out1.clone()
         ref2 = dx2.clone()
 
-        # Interleaved CUDA graphs
+        # Interleaved CUDA graphs (explicit capture stream on `dev` so we never
+        # pin PyTorch's process-global `torch.cuda.graph.default_capture_stream`).
+        cap_stream = torch.cuda.Stream(device=dev)
+        cap_stream.wait_stream(torch.cuda.current_stream(dev))
         g_a = torch.cuda.CUDAGraph()
-        with torch.cuda.device(dev), torch.cuda.graph(g_a):
+        with torch.cuda.device(dev), torch.cuda.graph(g_a, stream=cap_stream):
             bridge.launch_prepared_conv(
                 hid_fwd, x1, w1, epilogue_tensors=(b1, r1, out1)
             )
         g_b = torch.cuda.CUDAGraph()
-        with torch.cuda.device(dev), torch.cuda.graph(g_b):
+        with torch.cuda.device(dev), torch.cuda.graph(g_b, stream=cap_stream):
             bridge.launch_prepared_conv(hid_dx, go2, w1, out=dx2)
 
         for _ in range(5):

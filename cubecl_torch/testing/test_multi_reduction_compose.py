@@ -954,7 +954,7 @@ def test_m2a_cuda_graph_capture_and_replay(fixture_name):
     torch.cuda.synchronize()
 
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    with torch.cuda.graph(graph, stream=s):
         bridge.composed_reduce_launch(
             desc, layout, (x, y), CUBEK_RULE, static_sizes=True
         )

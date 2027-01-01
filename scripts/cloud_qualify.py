@@ -64,21 +64,10 @@ ALL_PHASES = (
     "scan_sort",
 )
 
-CORE_PYTEST_FILES = (
-    "cubecl_torch/testing/test_runtime_trace_gil.py",
-    "cubecl_torch/testing/test_bridge.py",
-    "cubecl_torch/testing/test_cubek_bridged.py",
-    "cubecl_torch/testing/test_composed_reduce_bridge.py",
-    "cubecl_torch/testing/test_welford_compose.py",
-    "cubecl_torch/testing/test_online_softmax.py",
-    "cubecl_torch/testing/test_scan.py",
-    "cubecl_torch/testing/test_sort.py",
-    "cubecl_torch/testing/test_cuda_graph_capture.py",
-    "cubecl_torch/testing/test_bridge_matmul.py",
-    "cubecl_torch/testing/test_matmul_templates.py",
-    "cubecl_torch/testing/test_bridge_conv.py",
-    "cubecl_torch/testing/test_conv_templates.py",
-    "cubecl_torch/testing/test_contracts_effects.py",
+from cubecl_torch.testing.conftest import GPU_CORE_TEST_FILES  # noqa: E402
+
+CORE_PYTEST_FILES = tuple(
+    f"cubecl_torch/testing/{name}" for name in GPU_CORE_TEST_FILES
 )
 
 SMOKE_PYTEST_FILES = (

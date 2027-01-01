@@ -12,11 +12,36 @@ def cache_dir(tmp_path_factory):
     return tmp_path_factory.mktemp("fallback-policy-cache")
 
 
-def test_resolve_policies_and_invalid_configs(cache_dir):
-    result = run_python(
-        """
-from cubecl_torch.inductor import fallback as fb
+@pytest.fixture(scope="module")
+def policy_batch_results(cache_dir):
+    """Run the 6 stateless policy/Gate-A/Gate-B/recorder checks in one isolated subprocess.
 
+    Avoids 5 redundant Python+PyTorch boots while keeping the overlay-installed
+    environment completely isolated from the pytest parent process.
+    """
+    return run_python(
+        """
+import threading
+import torch._inductor.lowering  # registers prims.inductor_*
+from torch._dynamo.exc import RestartAnalysis
+from torch._higher_order_ops.triton_kernel_wrap import (
+    triton_kernel_wrapper_functional,
+)
+from torch._inductor.exc import InductorError, TritonMissing
+from torch._ops import HigherOrderOperator
+from cubecl_torch.compiler.errors import (
+    MalformedDescriptor,
+    UnsupportedCubeCL,
+    UnsupportedPolicyContract,
+)
+from cubecl_torch.inductor import fallback as fb, rejections
+from cubecl_torch.inductor.availability import CubeCLBackendUnavailable
+from cubecl_torch.inductor.fallback import FallbackRecorder
+from cubecl_torch.runtime.launch import LaunchContractError
+
+out = {}
+
+# --- 1. resolve_policies and invalid configs ---
 assert fb.resolve_policies() == ("strict", "strict")
 assert fb.resolve_policies(fallback="graceful") == ("graceful", "auto")
 assert fb.resolve_policies(fallback="strict", cpu_policy="aten") == ("strict", "aten")
@@ -34,27 +59,9 @@ for kw in (
         fb.resolve_policies(**kw)
     except ValueError as exc:
         errors.append(str(exc))
-print(json.dumps({"n_errors": len(errors)}))
-""",
-        cache_dir,
-    )
-    assert result == {"n_errors": 4}
+out["resolve_policies"] = {"n_errors": len(errors)}
 
-
-def test_gate_a_exception_eligibility(cache_dir):
-    result = run_python(
-        """
-from torch._dynamo.exc import RestartAnalysis
-from torch._inductor.exc import InductorError, TritonMissing
-from cubecl_torch.compiler.errors import (
-    MalformedDescriptor,
-    UnsupportedCubeCL,
-    UnsupportedPolicyContract,
-)
-from cubecl_torch.inductor import fallback as fb, rejections
-from cubecl_torch.inductor.availability import CubeCLBackendUnavailable
-from cubecl_torch.runtime.launch import LaunchContractError
-
+# --- 2. Gate A exception eligibility ---
 def wrap(exc):
     err = InductorError.__new__(InductorError)
     err.inner_exception = exc
@@ -79,33 +86,12 @@ non_recoverable = [
     fb.classify_recoverable_exception(RuntimeError("internal bug")),
     fb.classify_recoverable_exception(ValueError("bad arg")),
 ]
-print(json.dumps({
+out["gate_a"] = {
     "recoverable": [r[0] if r else None for r in recoverable],
     "non_recoverable": non_recoverable,
-}))
-""",
-        cache_dir,
-    )
-    assert result["recoverable"] == [
-        "unsupported_cubecl",
-        "unsupported_cubecl",
-        "triton_missing",
-        "triton_missing",
-    ]
-    assert all(x is None for x in result["non_recoverable"])
+}
 
-
-def test_gate_b_replacement_path_eligibility(cache_dir):
-    result = run_python(
-        """
-import torch._inductor.lowering  # registers prims.inductor_*
-from torch._higher_order_ops.triton_kernel_wrap import (
-    triton_kernel_wrapper_functional,
-)
-from torch._ops import HigherOrderOperator
-from cubecl_torch.inductor import fallback as fb
-
-# 1. Clean ATen graph -> eligible
+# --- 3. Gate B replacement path eligibility ---
 g_clean = torch.fx.Graph()
 x = g_clean.placeholder("x")
 y = g_clean.call_function(torch.ops.aten.add.Tensor, (x, x))
@@ -113,7 +99,6 @@ g_clean.output((y,))
 gm_clean = torch.fx.GraphModule({}, g_clean)
 ok_clean, _ = fb.verify_eager_replacement(gm_clean)
 
-# 2. Triton kernel wrapper -> rejected
 g_triton = torch.fx.Graph()
 x = g_triton.placeholder("x")
 y = g_triton.call_function(triton_kernel_wrapper_functional, (), {"kernel_idx": 0})
@@ -121,7 +106,6 @@ g_triton.output((y,))
 gm_triton = torch.fx.GraphModule({}, g_triton)
 ok_triton, why_triton = fb.verify_eager_replacement(gm_triton)
 
-# 3. Inductor-internal prims.inductor_random -> rejected
 g_prim = torch.fx.Graph()
 s = g_prim.placeholder("seed")
 y = g_prim.call_function(torch.ops.prims.inductor_random.default, ((4,), s, "randn"))
@@ -129,7 +113,6 @@ g_prim.output((y,))
 gm_prim = torch.fx.GraphModule({}, g_prim)
 ok_prim, why_prim = fb.verify_eager_replacement(gm_prim)
 
-# 4. Unverified HigherOrderOperator -> rejected
 class _UnverifiedHOP(HigherOrderOperator):
     def __call__(self, *args, **kwargs):
         return args
@@ -142,7 +125,6 @@ g_hop.output((y,))
 gm_hop = torch.fx.GraphModule({}, g_hop)
 ok_hop, why_hop = fb.verify_eager_replacement(gm_hop)
 
-# 5. Verified Triton-free HOP (flex_attention) with clean nested subgraph -> eligible
 g_score = torch.fx.Graph()
 a = g_score.placeholder("score")
 g_score.output((a,))
@@ -155,7 +137,6 @@ g_flex.output((y,))
 gm_flex = torch.fx.GraphModule({"score_mod": gm_score}, g_flex)
 ok_flex, _ = fb.verify_eager_replacement(gm_flex)
 
-# 6. Nested subgraph with Inductor prim -> rejected recursively
 g_outer = torch.fx.Graph()
 q = g_outer.placeholder("q")
 sub_bad = g_outer.get_attr("bad_sub")
@@ -164,36 +145,16 @@ g_outer.output((y,))
 gm_outer = torch.fx.GraphModule({"bad_sub": gm_prim}, g_outer)
 ok_nested, why_nested = fb.verify_eager_replacement(gm_outer)
 
-print(json.dumps({
+out["gate_b_replacement"] = {
     "ok_clean": ok_clean,
     "ok_triton": ok_triton, "why_triton": why_triton,
     "ok_prim": ok_prim, "why_prim": why_prim,
     "ok_hop": ok_hop, "why_hop": why_hop,
     "ok_flex": ok_flex,
     "ok_nested": ok_nested, "why_nested": why_nested,
-}))
-""",
-        cache_dir,
-    )
-    assert result["ok_clean"] is True
-    assert result["ok_triton"] is False
-    assert "Triton" in result["why_triton"]
-    assert result["ok_prim"] is False
-    assert "inductor_random" in result["why_prim"]
-    assert result["ok_hop"] is False
-    assert "custom_unverified_hop" in result["why_hop"]
-    assert result["ok_flex"] is True
-    assert result["ok_nested"] is False
-    assert "inductor_random" in result["why_nested"]
+}
 
-
-def test_gate_b_device_aware_and_conservative_callables(cache_dir):
-    """F01: Gate B verifies device-applicable dispatch keys and rejects unknown Python callables/modules."""
-    result = run_python(
-        """
-from cubecl_torch.inductor import fallback as fb
-
-# 1. CPU-only custom op: accepted on CPU, rejected on CUDA.
+# --- 4. Gate B device-aware & conservative callables ---
 lib = torch.library.Library("cubecl_test_cpu_only", "DEF")
 lib.define("cpu_only_op(Tensor x) -> Tensor")
 lib_cpu = torch.library.Library("cubecl_test_cpu_only", "IMPL", "CPU")
@@ -209,7 +170,6 @@ g_cpu.output((yc,))
 gm_cpu = torch.fx.GraphModule({}, g_cpu)
 ok_cpu_on_cpu, _ = fb.verify_eager_replacement(gm_cpu)
 
-# Same op without meta, checked via example_inputs on CPU.
 g_nometa = torch.fx.Graph()
 xn = g_nometa.placeholder("x")
 yn = g_nometa.call_function(cpu_op, (xn,))
@@ -222,7 +182,6 @@ ok_op_cuda, why_op_cuda = fb.verify_op_eager_replacement(cpu_op, frozenset(("cud
 ok_op_mixed, why_op_mixed = fb.verify_op_eager_replacement(
     cpu_op, frozenset(("cuda", "cpu")), exact_devices=True
 )
-# Multi-overload OpOverloadPacket: CUDA default + CPU-only .other -> rejected on CUDA.
 lib_pkt = torch.library.Library("cubecl_test_pkt", "DEF")
 lib_pkt.define("pkt(Tensor x) -> Tensor")
 lib_pkt.define("pkt.other(Tensor x, int n) -> Tensor")
@@ -238,12 +197,10 @@ gm_pkt = torch.fx.GraphModule({}, g_pkt)
 ok_pkt_cuda, why_pkt_cuda = fb.verify_eager_replacement(
     gm_pkt, default_devices=frozenset(("cuda",))
 )
-# CUDA-only op (FlashAttention): accepted on CUDA (and mixed CUDA+CPU), rejected on CPU.
 fa_op = torch.ops.aten._scaled_dot_product_flash_attention.default
 ok_fa_cuda, _ = fb.verify_op_eager_replacement(fa_op, frozenset(("cuda", "cpu")), exact_devices=True)
 ok_fa_cpu, why_fa_cpu = fb.verify_op_eager_replacement(fa_op, frozenset(("cpu",)))
 
-# 2. Unknown user Python callable -> rejected; torch.nn.functional.relu -> accepted.
 def user_mystery_fn(x):
     return x
 
@@ -261,7 +218,6 @@ g_builtin_fn.output((yb,))
 gm_builtin_fn = torch.fx.GraphModule({}, g_builtin_fn)
 ok_builtin_fn, _ = fb.verify_eager_replacement(gm_builtin_fn)
 
-# 3. Custom non-FX nn.Module subclass -> rejected; built-in nn.Linear -> accepted.
 class _CustomMod(torch.nn.Module):
     def forward(self, x):
         return x
@@ -280,7 +236,6 @@ g_lin.output((yl,))
 gm_lin = torch.fx.GraphModule({"lin": torch.nn.Linear(4, 4)}, g_lin)
 ok_lin, _ = fb.verify_eager_replacement(gm_lin)
 
-# 4. Unverified method OR call_method on custom non-Tensor receiver -> rejected; Tensor method -> accepted.
 g_meth_bad = torch.fx.Graph()
 xmb = g_meth_bad.placeholder("x")
 ymb = g_meth_bad.call_method("launch_custom_triton_kernel", (xmb,))
@@ -323,7 +278,7 @@ g_to_mps.output((ytm,))
 gm_to_mps = torch.fx.GraphModule({}, g_to_mps)
 ok_to_mps, why_to_mps = fb.verify_eager_replacement(gm_to_mps)
 
-print(json.dumps({
+out["gate_b_device"] = {
     "ok_cpu_on_cpu": ok_cpu_on_cpu,
     "ok_nometa_cpu": ok_nometa_cpu,
     "ok_op_cuda": ok_op_cuda, "why_op_cuda": why_op_cuda,
@@ -340,10 +295,88 @@ print(json.dumps({
     "ok_meth_ok": ok_meth_ok,
     "ok_tdesc": ok_tdesc,
     "ok_to_mps": ok_to_mps, "why_to_mps": why_to_mps,
-}))
+}
+
+# --- 5. cpu_auto probe caching ---
+calls = []
+def fake_probe_fail():
+    calls.append("fail")
+    return False
+
+def fake_probe_ok():
+    calls.append("ok")
+    return True
+
+fb._reset_cpu_probe_cache()
+orig = fb._probe_cpp_codegen_usable
+try:
+    fb._probe_cpp_codegen_usable = fake_probe_fail
+    r1 = fb.resolve_cpu_backend("auto")
+    r2 = fb.resolve_cpu_backend("auto")
+    fb._reset_cpu_probe_cache()
+    fb._probe_cpp_codegen_usable = fake_probe_ok
+    r3 = fb.resolve_cpu_backend("auto")
+    r4 = fb.resolve_cpu_backend("auto")
+finally:
+    fb._probe_cpp_codegen_usable = orig
+    fb._reset_cpu_probe_cache()
+out["cpu_auto_cache"] = {"r": [r1, r2, r3, r4], "calls": calls}
+
+# --- 6. FallbackRecorder thread safety & diagnostic isolation ---
+rec = FallbackRecorder()
+
+def worker(i):
+    rec.record_accepted("inductor_extern", phase="fwd", reason="inductor_extern", target="mm", region_index=i)
+    rec.record_accepted("cpu_execution", phase="fwd", reason="cpu_device_dispatch", target="DeviceCopy", region_index=i)
+    rec.record_accepted("inner_graph_fallback", phase="bwd", reason="multi-dim", target="bwd_gm.forward", region_index=i)
+    rec.record_execution("inner_graph_fallback", 1.5)
+    rec.record_recovery_attempt(phase="bwd", attempt=1, outcome="failed", reasons=["bad origin"], region_index=i)
+
+threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+for t in threads:
+    t.start()
+for t in threads:
+    t.join()
+out["recorder"] = rec.summary()
+
+print(json.dumps(out))
 """,
         cache_dir,
     )
+
+
+def test_resolve_policies_and_invalid_configs(policy_batch_results):
+    assert policy_batch_results["resolve_policies"] == {"n_errors": 4}
+
+
+def test_gate_a_exception_eligibility(policy_batch_results):
+    result = policy_batch_results["gate_a"]
+    assert result["recoverable"] == [
+        "unsupported_cubecl",
+        "unsupported_cubecl",
+        "triton_missing",
+        "triton_missing",
+    ]
+    assert all(x is None for x in result["non_recoverable"])
+
+
+def test_gate_b_replacement_path_eligibility(policy_batch_results):
+    result = policy_batch_results["gate_b_replacement"]
+    assert result["ok_clean"] is True
+    assert result["ok_triton"] is False
+    assert "Triton" in result["why_triton"]
+    assert result["ok_prim"] is False
+    assert "inductor_random" in result["why_prim"]
+    assert result["ok_hop"] is False
+    assert "custom_unverified_hop" in result["why_hop"]
+    assert result["ok_flex"] is True
+    assert result["ok_nested"] is False
+    assert "inductor_random" in result["why_nested"]
+
+
+def test_gate_b_device_aware_and_conservative_callables(policy_batch_results):
+    """F01: Gate B verifies device-applicable dispatch keys and rejects unknown Python callables/modules."""
+    result = policy_batch_results["gate_b_device"]
     assert result["ok_cpu_on_cpu"] is True
     assert result["ok_nometa_cpu"] is True
     assert result["ok_op_cuda"] is False
@@ -371,39 +404,11 @@ print(json.dumps({
     assert "mps" in result["why_to_mps"]
 
 
-def test_cpu_auto_probes_usable_compilation_and_caches(cache_dir):
-    result = run_python(
-        """
-from cubecl_torch.inductor import fallback as fb
-
-calls = []
-def fake_probe_fail():
-    calls.append("fail")
-    return False
-
-def fake_probe_ok():
-    calls.append("ok")
-    return True
-
-fb._reset_cpu_probe_cache()
-orig = fb._probe_cpp_codegen_usable
-try:
-    fb._probe_cpp_codegen_usable = fake_probe_fail
-    r1 = fb.resolve_cpu_backend("auto")
-    r2 = fb.resolve_cpu_backend("auto")
-    fb._reset_cpu_probe_cache()
-    fb._probe_cpp_codegen_usable = fake_probe_ok
-    r3 = fb.resolve_cpu_backend("auto")
-    r4 = fb.resolve_cpu_backend("auto")
-finally:
-    fb._probe_cpp_codegen_usable = orig
-    fb._reset_cpu_probe_cache()
-
-print(json.dumps({"r": [r1, r2, r3, r4], "calls": calls}))
-""",
-        cache_dir,
-    )
-    assert result == {"r": ["aten", "aten", "cpp", "cpp"], "calls": ["fail", "ok"]}
+def test_cpu_auto_probes_usable_compilation_and_caches(policy_batch_results):
+    assert policy_batch_results["cpu_auto_cache"] == {
+        "r": ["aten", "aten", "cpp", "cpp"],
+        "calls": ["fail", "ok"],
+    }
 
 
 def test_cpu_auto_unmocked_probe_and_nop_node_and_meta_only_op(cache_dir):
@@ -542,33 +547,8 @@ print(json.dumps({
     assert "meta_only_op" in result["why_meta"]
 
 
-def test_recorder_thread_safety_and_diagnostic_isolation(cache_dir):
-    result = run_python(
-        """
-import threading
-from cubecl_torch.inductor.fallback import FallbackRecorder
-
-rec = FallbackRecorder()
-
-def worker(i):
-    rec.record_accepted("inductor_extern", phase="fwd", reason="inductor_extern", target="mm", region_index=i)
-    rec.record_accepted("cpu_execution", phase="fwd", reason="cpu_device_dispatch", target="DeviceCopy", region_index=i)
-    rec.record_accepted("inner_graph_fallback", phase="bwd", reason="multi-dim", target="bwd_gm.forward", region_index=i)
-    rec.record_execution("inner_graph_fallback", 1.5)
-    # Failed attempts must stay strictly in recovery_attempts diagnostics.
-    rec.record_recovery_attempt(phase="bwd", attempt=1, outcome="failed", reasons=["bad origin"], region_index=i)
-
-threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
-for t in threads:
-    t.start()
-for t in threads:
-    t.join()
-
-summary = rec.summary()
-print(json.dumps(summary))
-""",
-        cache_dir,
-    )
+def test_recorder_thread_safety_and_diagnostic_isolation(policy_batch_results):
+    result = policy_batch_results["recorder"]
     assert result["by_category"] == {
         "inductor_extern": {"events": 8, "count": 8},
         "cpu_execution": {"events": 8, "count": 8},

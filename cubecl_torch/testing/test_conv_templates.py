@@ -384,8 +384,10 @@ with force_cubecl_conv_template(True):
     c_man = torch.compile(fn_fused_cl, backend=compile_backend)
     ref_man = c_man(x_cl, w_cl, b_64, r_cl).clone()
     torch.cuda.synchronize(dev)
+    cap_stream = torch.cuda.Stream(device=dev)
+    cap_stream.wait_stream(torch.cuda.current_stream(dev))
     g = torch.cuda.CUDAGraph()
-    with torch.cuda.device(dev), torch.cuda.graph(g):
+    with torch.cuda.device(dev), torch.cuda.graph(g, stream=cap_stream):
         out_g = c_man(x_cl, w_cl, b_64, r_cl)
     for _ in range(4):
         out_g.zero_()

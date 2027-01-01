@@ -442,8 +442,9 @@ def test_prepared_cross_stream_workspace_lifetime_under_memory_pressure():
         ),
         None,
     )
-    if ws_cand is None:
-        pytest.skip("no workspace-requiring non-atomic reduce candidate available")
+    assert ws_cand is not None, (
+        "expected a workspace-requiring non-atomic reduce candidate for (4, 65536)"
+    )
 
     _, hid, req_ws, ws_bytes = bridge.prepare_reduce(
         x0, y0, 1, ws_cand, static_sizes=False

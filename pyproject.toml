@@ -26,7 +26,17 @@ extend-exclude = [".stage0-sources", "sources", ".agents"]
 # The isolated venv cannot take an editable install; run from the repository root.
 pythonpath = ["."]
 testpaths = ["cubecl_torch/testing"]
-addopts = "-p no:cacheprovider"
+addopts = "-p no:cacheprovider --strict-markers"
+markers = [
+    "cpu: pure CPU / offline tests requiring no CUDA GPU",
+    "gpu_core: core GPU contract, bridge, fast-dispatch, graph-capture, and template suite",
+    "gpu_full: extended GPU dtype, op-family, and heavy compilation coverage",
+    "slow: expensive suites gated by CUBECL_TORCH_SLOW=1 (e.g. cubecl-llvm)",
+    "gpu_traps: intentional device-trap tests gated by CUBECL_TORCH_GPU_TRAPS=1",
+    "multi_gpu: tests requiring at least two CUDA devices",
+    "triton_ref: differential parity tests requiring the pinned Triton reference venv",
+    "virtual_arch: offline cross-architecture and virtual hardware profile extrapolation tests",
+]
 
 [tool.ruff.lint]
 # Ruff's default set plus the families used in sd-scripts and data-processing.
