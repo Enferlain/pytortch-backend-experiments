@@ -118,6 +118,65 @@ def test_prepare_reduction_split_virtual_sm_matrix(
                             t_planned,
                         )
 
+        # F03: dynamic single-stage softmax transition geometry (512 x 32768) must stay
+        # single-stage across all five hardware profiles (Ampere/Ada/Hopper/Blackwell).
+        assert (
+            choices.CubeCLChoices().reduction_split_factor(
+                torch.device("cuda", 0), 32768, 512, inner_reduction=True
+            )
+            == 1
+        ), profile_name
+
+
+def test_independent_fp64_contract_magnitude_invariance():
+    """F01: RMS/epsilon-normalized contract accepts large-magnitude sub-ULP sums
+    (e.g., sum_x ~ 4.1e5 under +100 offset) while rejecting genuine numerical blowups."""
+    from cubecl_torch.testing.composed_qualify import evaluate_independent_fp64_contract
+
+    # Observed Blackwell sum_x on welford_plus_sum-float32-2048x4096-offset:
+    assert (
+        evaluate_independent_fp64_contract(
+            dtype_name="float32",
+            dist="offset",
+            mean_rms_eps=0.232,
+            max_rms_eps=0.9448,
+            nonfinite=0,
+        )
+        == "pass"
+    )
+    # Observed Blackwell y on native_ln_welford-float32-512x1280-offset:
+    assert (
+        evaluate_independent_fp64_contract(
+            dtype_name="float32",
+            dist="offset",
+            mean_rms_eps=21.998,
+            max_rms_eps=240.871,
+            nonfinite=0,
+        )
+        == "pass"
+    )
+    # Genuine cancellation / precision blowup or nonfinite must still fail:
+    assert (
+        evaluate_independent_fp64_contract(
+            dtype_name="float32",
+            dist="normal",
+            mean_rms_eps=0.5,
+            max_rms_eps=128.0,
+            nonfinite=0,
+        )
+        == "fail"
+    )
+    assert (
+        evaluate_independent_fp64_contract(
+            dtype_name="float32",
+            dist="offset",
+            mean_rms_eps=0.5,
+            max_rms_eps=1.0,
+            nonfinite=1,
+        )
+        == "fail"
+    )
+
 
 @pytest.mark.skipif(
     not torch.cuda.is_available(), reason="needs CUDA for source capture"

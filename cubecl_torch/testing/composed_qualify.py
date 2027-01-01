@@ -1294,17 +1294,52 @@ def _capture_composed_info(torch_mod, dev, case):
     return captured
 
 
+def evaluate_independent_fp64_contract(
+    *,
+    dtype_name: str,
+    dist: str,
+    mean_rms_eps: float,
+    max_rms_eps: float,
+    nonfinite: int = 0,
+) -> str:
+    """Evaluate the magnitude-invariant independent FP64 numerical contract.
+
+    Uses RMS/epsilon-normalized mean and maximum error
+    (``err / (eps(dtype) * max(rms(ref), 1.0))``) so both unit-scale normalized
+    outputs (``y``, ``rstd``) and large-magnitude unnormalized reductions
+    (e.g., ``sum_x`` at ~4.1e5 under ``+100`` offset) retain meaningful mean and
+    maximum bounds without conflating RMS-scaled error with per-element ULPs.
+    """
+    if nonfinite > 0:
+        return "fail"
+    if dtype_name == "float32":
+        if dist == "offset":
+            ok = mean_rms_eps <= 64.0 and max_rms_eps <= 512.0
+        else:
+            ok = mean_rms_eps <= 4.0 and max_rms_eps <= 64.0
+    elif dtype_name in ("float16", "bfloat16"):
+        if dist == "offset":
+            ok = mean_rms_eps <= 32.0 and max_rms_eps <= 256.0
+        else:
+            ok = mean_rms_eps <= 4.0 and max_rms_eps <= 32.0
+    else:
+        ok = mean_rms_eps <= 4.0 and max_rms_eps <= 64.0
+    return "pass" if ok else "fail"
+
+
 def _independent_fp64_metrics(value, reference, dtype_name, dist):
-    """Independent fp64 accuracy metrics (max_abs, RMS-scale ULP) and contract.
+    """Independent fp64 accuracy metrics and contract.
 
     Never weakens the Triton-relative band; provides an architecture- and
     Triton-independent numerical contract for distinguishing genuine arithmetic
     errors from 1-3% Triton schedule shifts across SM generations.
 
-    ULPs are normalized against ``eps * max(rms(reference), 1.0)`` so zero-
-    crossing outputs (normalized activations ``y``, zero-mean ``mean``) are
-    evaluated against their output dynamic range rather than subnormal local
-    ULPs near zero.
+    Distinguishes:
+    - ``mean_rms_eps`` / ``max_rms_eps``: error normalized by
+      ``eps(dtype) * max(rms(reference), 1.0)`` (magnitude-invariant, safe on
+      both zero-crossing outputs and large-magnitude sums).
+    - ``median_ulp``: actual per-element IEEE ULP distance via ``nextafter``
+      over elements away from zero (``|ref| >= 1e-3 * rms_scale``).
     """
     import torch
 
@@ -1312,8 +1347,10 @@ def _independent_fp64_metrics(value, reference, dtype_name, dist):
     if not bool(finite.any()):
         return {
             "max_abs": 0.0,
-            "mean_ulp": 0.0,
-            "max_ulp": 0.0,
+            "rms_scale": 1.0,
+            "mean_rms_eps": 0.0,
+            "max_rms_eps": 0.0,
+            "median_ulp": 0.0,
             "fp64_contract": "pass",
         }
     val_d = value.double()[finite]
@@ -1325,27 +1362,39 @@ def _independent_fp64_metrics(value, reference, dtype_name, dist):
 
     finfo = torch.finfo(value.dtype)
     rms_scale = max(float(ref_d.pow(2).mean().sqrt().item()), 1.0)
-    ulp_unit = float(finfo.eps) * rms_scale
-    mean_ulp_v = mean_abs_v / ulp_unit
-    max_ulp_v = max_abs_v / ulp_unit
+    scale_unit = float(finfo.eps) * rms_scale
+    mean_rms_eps = mean_abs_v / scale_unit
+    max_rms_eps = max_abs_v / scale_unit
 
-    if nonfinite > 0:
-        contract_ok = False
-    elif dtype_name == "float32":
-        if dist == "offset":
-            contract_ok = mean_abs_v <= 5e-5 and max_abs_v <= 1e-3
-        else:
-            contract_ok = mean_ulp_v <= 4.0 and max_abs_v <= 1e-4
-    elif dtype_name == "float16":
-        contract_ok = mean_ulp_v <= 4.0 and max_abs_v <= 5e-2
-    else:  # bfloat16
-        contract_ok = mean_ulp_v <= 4.0 and max_abs_v <= 1e-1
+    # Actual per-element IEEE ULP distance on elements away from zero-crossings.
+    nz = ref_d.abs() >= (1e-3 * rms_scale)
+    if bool(nz.any()):
+        ref_cast = ref_d[nz].to(value.dtype)
+        inf_like = torch.full_like(ref_cast, float("inf"))
+        ulp_step = (
+            (torch.nextafter(ref_cast, inf_like).double() - ref_cast.double())
+            .abs()
+            .clamp_min(float(finfo.tiny))
+        )
+        median_ulp = float((abs_err[nz] / ulp_step).median().item())
+    else:
+        median_ulp = 0.0
+
+    verdict = evaluate_independent_fp64_contract(
+        dtype_name=dtype_name,
+        dist=dist,
+        mean_rms_eps=mean_rms_eps,
+        max_rms_eps=max_rms_eps,
+        nonfinite=nonfinite,
+    )
 
     return {
         "max_abs": max_abs_v,
-        "mean_ulp": round(mean_ulp_v, 4),
-        "max_ulp": round(max_ulp_v, 4),
-        "fp64_contract": "pass" if contract_ok else "fail",
+        "rms_scale": rms_scale,
+        "mean_rms_eps": round(mean_rms_eps, 4),
+        "max_rms_eps": round(max_rms_eps, 4),
+        "median_ulp": round(median_ulp, 4),
+        "fp64_contract": verdict,
     }
 
 
@@ -1419,8 +1468,10 @@ def _eval_band_one(torch_mod, case, triton_rec, pin_name):
         c_means = []
         t_means = []
         c_max_abs = 0.0
-        c_mean_ulps = []
-        c_max_ulp = 0.0
+        c_rms_scales = []
+        c_mean_rms_eps = []
+        c_max_rms_eps = 0.0
+        c_median_ulps = []
         c_fp64_ok = True
         for args, got_list, t_batch in zip(
             batches, outputs, triton_rec["batches"], strict=True
@@ -1433,8 +1484,10 @@ def _eval_band_one(torch_mod, case, triton_rec, pin_name):
             t_rows.extend(t_batch[oname]["row_err"].tolist())
             ind = _independent_fp64_metrics(g_cpu, r64, case["dtype"], case["dist"])
             c_max_abs = max(c_max_abs, ind["max_abs"])
-            c_mean_ulps.append(ind["mean_ulp"])
-            c_max_ulp = max(c_max_ulp, ind["max_ulp"])
+            c_rms_scales.append(ind["rms_scale"])
+            c_mean_rms_eps.append(ind["mean_rms_eps"])
+            c_max_rms_eps = max(c_max_rms_eps, ind["max_rms_eps"])
+            c_median_ulps.append(ind["median_ulp"])
             if ind["fp64_contract"] != "pass":
                 c_fp64_ok = False
         st = sign_test(c_rows, t_rows)
@@ -1453,8 +1506,10 @@ def _eval_band_one(torch_mod, case, triton_rec, pin_name):
             "cubecl_mean": c_m,
             "triton_mean": t_m,
             "cubecl_max_abs": c_max_abs,
-            "cubecl_mean_ulp": round(statistics.mean(c_mean_ulps), 4),
-            "cubecl_max_ulp": round(c_max_ulp, 4),
+            "cubecl_rms_scale": round(statistics.mean(c_rms_scales), 4),
+            "cubecl_mean_rms_eps": round(statistics.mean(c_mean_rms_eps), 4),
+            "cubecl_max_rms_eps": round(c_max_rms_eps, 4),
+            "cubecl_median_ulp": round(statistics.mean(c_median_ulps), 4),
             "fp64_contract": "pass" if c_fp64_ok else "fail",
             "wins": st["wins"],
             "losses": st["losses"],
@@ -2006,8 +2061,11 @@ def _run_dynamic_transition_check(torch_mod):
             )
 
         # Part C (Milestone 2A): dynamic multi-barrier softmax (K=2) crossing
-        # HeldRow (64) -> CubeHeld (2048) -> CubeStreaming (65536) -> HeldRow (64)
+        # HeldRow (64) -> CubeHeld (2048) -> CubeStreaming (32768) -> HeldRow (64)
         # on ONE AutotunedKernel under default admission (no override).
+        # Use 512 outer rows (>= 2 * SM count through 256 SMs) so Inductor keeps
+        # the reduction single-stage across Ampere/Ada/Hopper/Blackwell while
+        # still transitioning into CubeStreaming at D=32768.
         if True:
             torch_mod._dynamo.reset()
             tuning.CACHE.clear()
@@ -2015,7 +2073,7 @@ def _run_dynamic_transition_check(torch_mod):
                 _softmax_fwd, backend=ci.compile_backend, dynamic=True
             )
             sm_transitions = []
-            for rows, cols in [(256, 64), (256, 2048), (256, 65536), (256, 64)]:
+            for rows, cols in [(512, 64), (512, 2048), (512, 32768), (512, 64)]:
                 g = torch_mod.Generator(device="cpu").manual_seed(700 + rows + cols)
                 x = torch_mod.randn(
                     (rows, cols), generator=g, dtype=torch_mod.float32

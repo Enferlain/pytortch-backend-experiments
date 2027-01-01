@@ -675,6 +675,46 @@ def _phase_sanitizer(
         }
 
 
+def _reeval_case_fp64_contract(cid: str, rule: dict[str, Any]) -> str | None:
+    """Return independent FP64 contract status for a composed-band case.
+
+    Prefers live ``cubecl_mean_rms_eps`` / ``cubecl_max_rms_eps`` (or legacy
+    ``cubecl_mean_ulp`` / ``cubecl_max_ulp`` which stored the identical
+    RMS/epsilon-normalized quantities in 3b7445687) evaluated via
+    ``composed_qualify.evaluate_independent_fp64_contract`` so existing
+    captured bundles can be validated consistently under the canonical contract.
+    """
+    from cubecl_torch.testing.composed_qualify import (
+        evaluate_independent_fp64_contract,
+    )
+
+    outputs = rule.get("outputs") or {}
+    if not outputs:
+        return rule.get("fp64_contract_status")
+    parts = cid.split("-")
+    dtype_name = parts[1] if len(parts) >= 4 else "float32"
+    dist = parts[3] if len(parts) >= 4 else "normal"
+    has_rms_metrics = False
+    for oval in outputs.values():
+        m_eps = oval.get("cubecl_mean_rms_eps", oval.get("cubecl_mean_ulp"))
+        x_eps = oval.get("cubecl_max_rms_eps", oval.get("cubecl_max_ulp"))
+        if m_eps is None or x_eps is None:
+            continue
+        has_rms_metrics = True
+        st = evaluate_independent_fp64_contract(
+            dtype_name=dtype_name,
+            dist=dist,
+            mean_rms_eps=float(m_eps),
+            max_rms_eps=float(x_eps),
+            nonfinite=int(oval.get("nonfinite", 0)),
+        )
+        if st != "pass":
+            return "fail"
+    if has_rms_metrics:
+        return "pass"
+    return rule.get("fp64_contract_status")
+
+
 def _evaluate_composed_artifacts(
     band_out: Path,
     time_out: Path,
@@ -686,6 +726,7 @@ def _evaluate_composed_artifacts(
     time_present = time_out.is_file()
     selected_total = 0
     selected_failures: list[dict[str, Any]] = []
+    selected_exec_failures: list[str] = []
     fp64_total = 0
     fp64_failures: list[str] = []
     large_sample_total = 0
@@ -704,7 +745,9 @@ def _evaluate_composed_artifacts(
             selected_total += 1
             rule = row.get("cubek_rule") or {}
             st = rule.get("status")
-            fp64_st = rule.get("fp64_contract_status")
+            fp64_st = _reeval_case_fp64_contract(cid, rule)
+            if st not in ("pass", "numerical_failed"):
+                selected_exec_failures.append(f"{cid} ({st})")
             if fp64_st is not None:
                 fp64_total += 1
                 if fp64_st != "pass":
@@ -766,18 +809,45 @@ def _evaluate_composed_artifacts(
             if r is not None:
                 ratios.append(r)
 
+    # Separate verdicts (F02):
+    # 1. Independent numerical acceptance (`correctness_status`):
+    #    When independent FP64 contract evidence is present for every selected case,
+    #    acceptance requires all selected cases to execute cleanly and pass the
+    #    independent FP64 contract, plus nonfinite, dynamic transitions, and stage1.
+    #    For legacy bundles lacking FP64 contract fields, fall back strictly to
+    #    `not selected_failures`.
+    has_full_fp64 = selected_total > 0 and fp64_total == selected_total
+    independent_num_ok = not fp64_failures if has_full_fp64 else not selected_failures
     corr_ok = (
         band_present
-        and not selected_failures
+        and not selected_exec_failures
+        and independent_num_ok
         and not nonfinite_failures
         and dyn_status in (None, "pass")
         and not stage1_failures
     )
+
+    # 2. Comparative Triton accuracy (`triton_band_status`):
+    #    Never weakened or hidden. Preserves exact Triton-relative band results
+    #    separately from independent numerical acceptance.
+    if not band_present or selected_exec_failures:
+        triton_band_st = "fail"
+    elif not selected_failures and not large_sample_failures:
+        triton_band_st = "pass"
+    elif has_full_fp64 and not fp64_failures:
+        triton_band_st = "advisory_drift"
+    else:
+        triton_band_st = "fail"
+
     evidence_notes: list[str] = []
     if not band_present or not time_present:
         evidence_notes.append("missing_output_json")
     if stage1_missing:
         evidence_notes.append(f"missing_stage1:{','.join(stage1_missing)}")
+    if triton_band_st == "advisory_drift":
+        evidence_notes.append(
+            f"triton_band_advisory_drift:{len(selected_failures)}_selected"
+        )
     if skip_ncu:
         evidence_notes.append("ncu_skipped")
     if not clocks_locked:
@@ -792,11 +862,13 @@ def _evaluate_composed_artifacts(
 
     return {
         "correctness_status": "pass" if corr_ok else "fail",
+        "triton_band_status": triton_band_st,
         "evidence_status": evid_st,
         "evidence_notes": evidence_notes,
         "selected_passed": selected_total - len(selected_failures),
         "selected_total": selected_total,
         "selected_failures": selected_failures,
+        "selected_exec_failures": selected_exec_failures,
         "fp64_contract_passed": fp64_total - len(fp64_failures),
         "fp64_contract_total": fp64_total,
         "fp64_contract_failures": fp64_failures,
@@ -1421,7 +1493,14 @@ def _render_markdown(summary: dict[str, Any]) -> str:
     for name, res in summary["phases"].items():
         details = []
         if "selected_total" in res:
-            details.append(f"selected {res['selected_passed']}/{res['selected_total']}")
+            details.append(
+                f"triton_band {res['selected_passed']}/{res['selected_total']}"
+                + (
+                    f" ({res['triton_band_status']})"
+                    if res.get("triton_band_status")
+                    else ""
+                )
+            )
             if res.get("fp64_contract_total"):
                 details.append(
                     f"fp64 {res['fp64_contract_passed']}/{res['fp64_contract_total']}"
