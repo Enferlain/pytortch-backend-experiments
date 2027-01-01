@@ -228,7 +228,7 @@ struct DispatchKeyHash {
 // shapes must match, negative strides are always rejected (even on size <= 1),
 // and strides must match on all dims with size > 1.
 static inline bool layout_matches(const at::Tensor& t,
-                                  const TensorContract& tc) noexcept {
+                                  const TensorContract& tc) {
     if (t.dim() != static_cast<int64_t>(tc.ndim)) return false;
     auto sizes = t.sizes();
     auto strides = t.strides();
@@ -394,7 +394,11 @@ static PyObject* FastDispatcher_vectorcall(PyObject* callable,
         }
     }
 
-    // 2. Unpack exact torch.Tensor / Parameter arguments and extract alignment.
+    // 2-5. Pre-submission ATen tensor inspection, generation-checked lookup,
+    //      full metadata/layout/span/alignment validation, and aliasing check.
+    //      Strictly guarded by try/catch so unsupported representations (e.g.
+    //      sparse, nested, quantized, meta) never escape C++ exceptions into
+    //      CPython and conservatively delegate pre-submission to Python.
     const at::Tensor* tensors[MAX_BUFS];
     uint64_t ptrs[MAX_BUFS];
     uint64_t storage_ptrs[MAX_BUFS];
@@ -402,170 +406,197 @@ static PyObject* FastDispatcher_vectorcall(PyObject* callable,
     uint64_t avail_arr[MAX_BUFS];
     uint8_t aligns[MAX_BUFS];
 
-    for (uint32_t i = 0; i < impl->num_tensors; ++i) {
-        const at::Tensor* t = unpack_exact_tensor(args[1 + i]);
-        if (!t) {
-            return call_slow(callable, impl, args, nargsf, kwnames);
-        }
-        tensors[i] = t;
-        const uint64_t ptr = reinterpret_cast<uint64_t>(t->data_ptr());
-        ptrs[i] = ptr;
-        aligns[i] = ALIGN_CLASS[ptr & 15ULL];
-    }
-
-    // 3. Generation-checked lookup of immutable resolved contract (F02).
-    const bool try_bridged =
-        impl->has_bridged_entries.load(std::memory_order_acquire);
-    const bool try_native =
-        impl->has_native_entries.load(std::memory_order_acquire);
-
     DispatchKey matched_key;
-    const uint64_t cur_ver = impl->version.load(std::memory_order_acquire);
     std::shared_ptr<ResolvedContract> contract;
+    const c10::impl::DeviceGuardImplInterface* guard_impl = nullptr;
+    bool pre_submit_ok = true;
 
-    auto build_key = [&](bool is_bridged) -> DispatchKey {
-        DispatchKey k;
-        k.is_bridged = is_bridged ? 1 : 0;
-        k.n_bufs = impl->num_tensors;
+    try {
         for (uint32_t i = 0; i < impl->num_tensors; ++i) {
-            k.align[i] = aligns[i];
-        }
-        if (is_bridged) {
-            k.n_key_scalars = impl->num_bridged_key_slots;
-            for (uint32_t i = 0; i < impl->num_bridged_key_slots; ++i) {
-                k.key_scalars[i] = packed[impl->bridged_key_slots[i]];
+            const at::Tensor* t = unpack_exact_tensor(args[1 + i]);
+            if (!t || !is_plain_strided_cuda_tensor(*t)) {
+                pre_submit_ok = false;
+                break;
             }
-        } else {
-            k.n_key_scalars = impl->num_key_slots;
-            for (uint32_t i = 0; i < impl->num_key_slots; ++i) {
-                k.key_scalars[i] = packed[impl->key_slots[i]];
-            }
+            tensors[i] = t;
+            const uint64_t ptr = reinterpret_cast<uint64_t>(t->data_ptr());
+            ptrs[i] = ptr;
+            aligns[i] = ALIGN_CLASS[ptr & 15ULL];
         }
-        return k;
-    };
 
-    {
-        std::shared_lock<std::shared_mutex> lock(impl->mu);
-        if (try_bridged) {
-            DispatchKey bkey = build_key(true);
-            if (impl->has_single && impl->single_key == bkey &&
-                impl->single_entry->version == cur_ver) {
-                contract = impl->single_entry;
-                matched_key = bkey;
-            } else {
-                auto it = impl->entries.find(bkey);
-                if (it != impl->entries.end() &&
-                    it->second->version == cur_ver) {
-                    contract = it->second;
-                    matched_key = bkey;
+        if (pre_submit_ok) {
+            const bool try_bridged =
+                impl->has_bridged_entries.load(std::memory_order_acquire);
+            const bool try_native =
+                impl->has_native_entries.load(std::memory_order_acquire);
+            const uint64_t cur_ver =
+                impl->version.load(std::memory_order_acquire);
+
+            auto build_key = [&](bool is_bridged) -> DispatchKey {
+                DispatchKey k;
+                k.is_bridged = is_bridged ? 1 : 0;
+                k.n_bufs = impl->num_tensors;
+                for (uint32_t i = 0; i < impl->num_tensors; ++i) {
+                    k.align[i] = aligns[i];
+                }
+                if (is_bridged) {
+                    k.n_key_scalars = impl->num_bridged_key_slots;
+                    for (uint32_t i = 0; i < impl->num_bridged_key_slots; ++i) {
+                        k.key_scalars[i] = packed[impl->bridged_key_slots[i]];
+                    }
+                } else {
+                    k.n_key_scalars = impl->num_key_slots;
+                    for (uint32_t i = 0; i < impl->num_key_slots; ++i) {
+                        k.key_scalars[i] = packed[impl->key_slots[i]];
+                    }
+                }
+                return k;
+            };
+
+            {
+                std::shared_lock<std::shared_mutex> lock(impl->mu);
+                if (try_bridged) {
+                    DispatchKey bkey = build_key(true);
+                    if (impl->has_single && impl->single_key == bkey &&
+                        impl->single_entry->version == cur_ver) {
+                        contract = impl->single_entry;
+                        matched_key = bkey;
+                    } else {
+                        auto it = impl->entries.find(bkey);
+                        if (it != impl->entries.end() &&
+                            it->second->version == cur_ver) {
+                            contract = it->second;
+                            matched_key = bkey;
+                        }
+                    }
+                }
+                if (!contract && try_native) {
+                    DispatchKey nkey = build_key(false);
+                    if (impl->has_single && impl->single_key == nkey &&
+                        impl->single_entry->version == cur_ver) {
+                        contract = impl->single_entry;
+                        matched_key = nkey;
+                    } else {
+                        auto it = impl->entries.find(nkey);
+                        if (it != impl->entries.end() &&
+                            it->second->version == cur_ver) {
+                            contract = it->second;
+                            matched_key = nkey;
+                        }
+                    }
                 }
             }
-        }
-        if (!contract && try_native) {
-            DispatchKey nkey = build_key(false);
-            if (impl->has_single && impl->single_key == nkey &&
-                impl->single_entry->version == cur_ver) {
-                contract = impl->single_entry;
-                matched_key = nkey;
-            } else {
-                auto it = impl->entries.find(nkey);
-                if (it != impl->entries.end() &&
-                    it->second->version == cur_ver) {
-                    contract = it->second;
-                    matched_key = nkey;
-                }
+            if (!contract ||
+                (contract->target_bypass_counter &&
+                 contract->target_bypass_counter->load(
+                     std::memory_order_acquire) != 0)) {
+                pre_submit_ok = false;
             }
         }
-    }
-    if (!contract) {
-        return call_slow(callable, impl, args, nargsf, kwnames);
-    }
-    if (contract->target_bypass_counter &&
-        contract->target_bypass_counter->load(std::memory_order_acquire) != 0) {
-        return call_slow(callable, impl, args, nargsf, kwnames);
-    }
 
-    // 4. Full per-invocation tensor metadata, layout, overflow-safe byte-span,
-    //    numel, and alignment validation. Any mismatch bails pre-submission so
-    //    Python raises the exact formatted LaunchContractError / ValueError.
-    for (uint32_t i = 0; i < impl->num_tensors; ++i) {
-        const at::Tensor& t = *tensors[i];
-        const TensorContract& tc = contract->tensors[i];
+        if (pre_submit_ok) {
+            for (uint32_t i = 0; i < impl->num_tensors; ++i) {
+                const at::Tensor& t = *tensors[i];
+                const TensorContract& tc = contract->tensors[i];
 
-        if (!t.device().is_cuda() ||
-            t.device().index() !=
-                static_cast<c10::DeviceIndex>(contract->device_index)) {
-            return call_slow(callable, impl, args, nargsf, kwnames);
-        }
-        if (static_cast<int8_t>(t.scalar_type()) != tc.scalar_type) {
-            return call_slow(callable, impl, args, nargsf, kwnames);
-        }
-        if (!layout_matches(t, tc)) {
-            return call_slow(callable, impl, args, nargsf, kwnames);
-        }
-        if (tc.expected_numel >= 0 && t.numel() != tc.expected_numel) {
-            return call_slow(callable, impl, args, nargsf, kwnames);
-        }
-        const int64_t storage_off = t.storage_offset();
-        if (storage_off < 0) {
-            return call_slow(callable, impl, args, nargsf, kwnames);
-        }
-        const auto& storage = t.storage();
-        const uint64_t nbytes_u = static_cast<uint64_t>(storage.nbytes());
-        const uint64_t off_u = static_cast<uint64_t>(storage_off);
-        const uint64_t elem_u = static_cast<uint64_t>(tc.elem_size);
-        if (off_u > nbytes_u / elem_u) {
-            return call_slow(callable, impl, args, nargsf, kwnames);
-        }
-        const uint64_t avail_bytes = nbytes_u - off_u * elem_u;
-        if (avail_bytes < tc.span_bytes) {
-            return call_slow(callable, impl, args, nargsf, kwnames);
-        }
-        if (tc.min_avail_elems >= 0 &&
-            (avail_bytes / elem_u) <
-                static_cast<uint64_t>(tc.min_avail_elems)) {
-            return call_slow(callable, impl, args, nargsf, kwnames);
-        }
-        if (tc.required_alignment > 1 &&
-            (ptrs[i] % static_cast<uint64_t>(tc.required_alignment)) != 0) {
-            return call_slow(callable, impl, args, nargsf, kwnames);
-        }
-        storage_ptrs[i] =
-            reinterpret_cast<uint64_t>(storage.data_ptr().get());
-        spans[i] = tc.span_bytes;
-        avail_arr[i] = avail_bytes;
-    }
-
-    // 5. Unified aliasing check (when logical_n > 0).
-    if (contract->logical_n > 0 && contract->num_outputs > 0) {
-        for (uint32_t oi = 0; oi < contract->num_outputs; ++oi) {
-            const uint32_t out_idx = contract->output_indices[oi];
-            const uint64_t out_sptr = storage_ptrs[out_idx];
-            const uint64_t out_ptr = ptrs[out_idx];
-            const uint64_t out_span = spans[out_idx];
-            for (uint32_t j = 0; j < impl->num_tensors; ++j) {
-                if (j == out_idx) continue;
-                if (storage_ptrs[j] != out_sptr) continue;
-                if (!contract->tensors[j].is_output) {
-                    return call_slow(callable, impl, args, nargsf, kwnames);
+                if (t.device().index() !=
+                    static_cast<c10::DeviceIndex>(contract->device_index)) {
+                    pre_submit_ok = false;
+                    break;
                 }
-                if (j > out_idx && out_span > 0 && spans[j] > 0) {
-                    const uint64_t out_end = out_ptr + out_span;
-                    const uint64_t j_end = ptrs[j] + spans[j];
-                    if (out_ptr < j_end && ptrs[j] < out_end) {
-                        return call_slow(callable, impl, args, nargsf, kwnames);
+                if (static_cast<int8_t>(t.scalar_type()) != tc.scalar_type) {
+                    pre_submit_ok = false;
+                    break;
+                }
+                if (!layout_matches(t, tc)) {
+                    pre_submit_ok = false;
+                    break;
+                }
+                if (tc.expected_numel >= 0 && t.numel() != tc.expected_numel) {
+                    pre_submit_ok = false;
+                    break;
+                }
+                const int64_t storage_off = t.storage_offset();
+                if (storage_off < 0) {
+                    pre_submit_ok = false;
+                    break;
+                }
+                const auto& storage = t.storage();
+                const uint64_t nbytes_u =
+                    static_cast<uint64_t>(storage.nbytes());
+                const uint64_t off_u = static_cast<uint64_t>(storage_off);
+                const uint64_t elem_u = static_cast<uint64_t>(tc.elem_size);
+                if (off_u > nbytes_u / elem_u) {
+                    pre_submit_ok = false;
+                    break;
+                }
+                const uint64_t avail_bytes = nbytes_u - off_u * elem_u;
+                if (avail_bytes < tc.span_bytes) {
+                    pre_submit_ok = false;
+                    break;
+                }
+                if (tc.min_avail_elems >= 0 &&
+                    (avail_bytes / elem_u) <
+                        static_cast<uint64_t>(tc.min_avail_elems)) {
+                    pre_submit_ok = false;
+                    break;
+                }
+                if (tc.required_alignment > 1 &&
+                    (ptrs[i] % static_cast<uint64_t>(tc.required_alignment)) !=
+                        0) {
+                    pre_submit_ok = false;
+                    break;
+                }
+                storage_ptrs[i] =
+                    reinterpret_cast<uint64_t>(storage.data_ptr().get());
+                spans[i] = tc.span_bytes;
+                avail_arr[i] = avail_bytes;
+            }
+        }
+
+        if (pre_submit_ok && contract->logical_n > 0 &&
+            contract->num_outputs > 0) {
+            for (uint32_t oi = 0; oi < contract->num_outputs && pre_submit_ok;
+                 ++oi) {
+                const uint32_t out_idx = contract->output_indices[oi];
+                const uint64_t out_sptr = storage_ptrs[out_idx];
+                const uint64_t out_ptr = ptrs[out_idx];
+                const uint64_t out_span = spans[out_idx];
+                for (uint32_t j = 0; j < impl->num_tensors; ++j) {
+                    if (j == out_idx) continue;
+                    if (storage_ptrs[j] != out_sptr) continue;
+                    if (!contract->tensors[j].is_output) {
+                        pre_submit_ok = false;
+                        break;
+                    }
+                    if (j > out_idx && out_span > 0 && spans[j] > 0) {
+                        const uint64_t out_end = out_ptr + out_span;
+                        const uint64_t j_end = ptrs[j] + spans[j];
+                        if (out_ptr < j_end && ptrs[j] < out_end) {
+                            pre_submit_ok = false;
+                            break;
+                        }
                     }
                 }
             }
         }
+
+        if (pre_submit_ok) {
+            guard_impl = cuda_guard_impl();
+            if (!guard_impl) {
+                pre_submit_ok = false;
+            }
+        }
+    } catch (...) {
+        pre_submit_ok = false;
+    }
+
+    if (!pre_submit_ok) {
+        return call_slow(callable, impl, args, nargsf, kwnames);
     }
 
     // 6. Device selection (unconditionally restored on success, error, and
     //    fallback via ScopedDeviceGuard, F04), stream lookup, and capture guard.
-    const auto* guard_impl = cuda_guard_impl();
-    if (!guard_impl) {
-        return call_slow(callable, impl, args, nargsf, kwnames);
-    }
 
     bool fallback_capturing = false;
     bool stale_handle = false;
@@ -1138,9 +1169,19 @@ static PyObject* FastDispatcher_register_native(PyObject* self_obj,
         Py_RETURN_FALSE;
     }
     const at::Tensor* meta_t = unpack_exact_tensor(meta_tensor_obj);
-    if (!meta_t || !meta_t->device().is_cuda() ||
-        meta_t->device().index() !=
-            static_cast<c10::DeviceIndex>(impl->device_index)) {
+    uint64_t meta_data_ptr = 0;
+    bool meta_ok = false;
+    try {
+        if (meta_t && is_plain_strided_cuda_tensor(*meta_t) &&
+            meta_t->device().index() ==
+                static_cast<c10::DeviceIndex>(impl->device_index)) {
+            meta_data_ptr = reinterpret_cast<uint64_t>(meta_t->data_ptr());
+            meta_ok = true;
+        }
+    } catch (...) {
+        meta_ok = false;
+    }
+    if (!meta_ok) {
         Py_RETURN_FALSE;
     }
 
@@ -1168,7 +1209,7 @@ static PyObject* FastDispatcher_register_native(PyObject* self_obj,
     contract->shared = shared;
     contract->meta_tensor_obj = Py_NewRef(meta_tensor_obj);
     contract->meta_tensor = meta_t;
-    contract->meta_data_ptr = reinterpret_cast<uint64_t>(meta_t->data_ptr());
+    contract->meta_data_ptr = meta_data_ptr;
 
     return publish_contract(impl, expected_version, key, std::move(contract));
 }
@@ -1489,7 +1530,15 @@ static PyObject* scalar_type_code(PyObject* Py_UNUSED(self), PyObject* arg) {
         PyErr_SetString(PyExc_TypeError, "expected exact Tensor");
         return nullptr;
     }
-    return PyLong_FromLong(static_cast<long>(t->scalar_type()));
+    try {
+        return PyLong_FromLong(static_cast<long>(t->scalar_type()));
+    } catch (const std::exception& exc) {
+        PyErr_SetString(PyExc_RuntimeError, exc.what());
+        return nullptr;
+    } catch (...) {
+        PyErr_SetString(PyExc_RuntimeError, "failed to read tensor scalar_type");
+        return nullptr;
+    }
 }
 
 static PyMethodDef FastDispatcher_methods[] = {
@@ -1561,7 +1610,7 @@ static inline std::atomic<uint64_t>& template_epoch_atomic(
 }
 
 static inline bool compute_tensor_span_bytes(const at::Tensor& t,
-                                             uint64_t* out_span) noexcept {
+                                             uint64_t* out_span) {
     const int64_t numel = t.numel();
     if (numel < 0) return false;
     if (numel == 0) {
@@ -1605,7 +1654,7 @@ static inline bool compute_tensor_span_bytes(const at::Tensor& t,
 }
 
 static inline uint64_t hash_tensor_layouts(const at::Tensor* const* tensors,
-                                           uint32_t count) noexcept {
+                                           uint32_t count) {
     uint64_t h = 14695981039346656037ULL;
     auto mix = [&](uint64_t v) {
         h ^= v;
@@ -1802,7 +1851,7 @@ static inline bool unpack_exact_int64(PyObject* obj, int64_t* out) noexcept {
 static inline bool template_contract_matches(
     const TemplateContract& c, const at::Tensor* const* tensors,
     const uint64_t* ptrs, const uint8_t* aligns, const int64_t* scalars,
-    const int8_t* alias, uint64_t* storage_ptrs) noexcept {
+    const int8_t* alias, uint64_t* storage_ptrs) {
     for (uint32_t i = 0; i < c.num_scalars; ++i) {
         if (scalars[i] != c.expected_scalars[i]) return false;
     }
@@ -1880,7 +1929,11 @@ static PyObject* TemplateDispatcher_vectorcall(PyObject* callable,
         return call_template_slow(callable, impl, args, nargsf, kwnames);
     }
 
-    // 1. Validate argument shape and unpack tensors + key scalars per kind.
+    // 1-3. Pre-submission ATen tensor inspection, epilogue alias signature,
+    //      contract lookup, and exact metadata/layout/span/aliasing checks.
+    //      Strictly wrapped in try/catch so unsupported tensor representations
+    //      (sparse, nested, quantized, meta, etc.) never escape C++ exceptions
+    //      into CPython and conservatively delegate pre-submission to Python.
     const at::Tensor* tensors[MAX_BUFS];
     uint64_t ptrs[MAX_BUFS];
     uint64_t spans[MAX_BUFS];
@@ -1890,190 +1943,226 @@ static PyObject* TemplateDispatcher_vectorcall(PyObject* callable,
     int8_t alias[MAX_BUFS];
 
     const TemplateKind kind = impl->kind;
-    if (kind == TemplateKind::MatmulStandalone ||
-        kind == TemplateKind::ConvStandalone) {
-        if (nargs != 3) {
-            return call_template_slow(callable, impl, args, nargsf, kwnames);
-        }
-        for (uint32_t i = 0; i < 3; ++i) {
-            const at::Tensor* t = unpack_exact_tensor(args[i]);
-            if (!t || t->numel() <= 0) {
-                return call_template_slow(callable, impl, args, nargsf, kwnames);
-            }
-            tensors[i] = t;
-            const uint64_t p = reinterpret_cast<uint64_t>(t->data_ptr());
-            ptrs[i] = p;
-            aligns[i] = ALIGN_CLASS[p & 15ULL];
-        }
-    } else if (kind == TemplateKind::MatmulFused) {
-        // (lhs, rhs, scalar_values, *epilogue_tensors)
-        if (nargs != static_cast<Py_ssize_t>(3 + impl->num_epilogue)) {
-            return call_template_slow(callable, impl, args, nargsf, kwnames);
-        }
-        const at::Tensor* lhs = unpack_exact_tensor(args[0]);
-        const at::Tensor* rhs = unpack_exact_tensor(args[1]);
-        if (!lhs || !rhs || lhs->numel() <= 0 || rhs->numel() <= 0) {
-            return call_template_slow(callable, impl, args, nargsf, kwnames);
-        }
-        tensors[0] = lhs;
-        tensors[1] = rhs;
-        PyObject* sc_obj = args[2];
-        if (!PyTuple_CheckExact(sc_obj) ||
-            PyTuple_GET_SIZE(sc_obj) !=
-                static_cast<Py_ssize_t>(impl->num_scalars)) {
-            return call_template_slow(callable, impl, args, nargsf, kwnames);
-        }
-        for (uint32_t i = 0; i < impl->num_scalars; ++i) {
-            if (!unpack_exact_int64(PyTuple_GET_ITEM(sc_obj, i), &scalars[i])) {
-                return call_template_slow(callable, impl, args, nargsf, kwnames);
-            }
-        }
-        for (uint32_t ei = 0; ei < impl->num_epilogue; ++ei) {
-            const at::Tensor* et = unpack_exact_tensor(args[3 + ei]);
-            if (!et) {
-                return call_template_slow(callable, impl, args, nargsf, kwnames);
-            }
-            tensors[2 + ei] = et;
-        }
-        for (uint32_t i = 0; i < impl->num_tensors; ++i) {
-            const uint64_t p =
-                reinterpret_cast<uint64_t>(tensors[i]->data_ptr());
-            ptrs[i] = p;
-            aligns[i] = ALIGN_CLASS[p & 15ULL];
-        }
-    } else {
-        // ConvFused: (lhs, rhs, out_nchw_shape, scalars, *epilogue_tensors)
-        if (nargs != static_cast<Py_ssize_t>(4 + impl->num_epilogue)) {
-            return call_template_slow(callable, impl, args, nargsf, kwnames);
-        }
-        const at::Tensor* lhs = unpack_exact_tensor(args[0]);
-        const at::Tensor* rhs = unpack_exact_tensor(args[1]);
-        if (!lhs || !rhs || lhs->numel() <= 0 || rhs->numel() <= 0) {
-            return call_template_slow(callable, impl, args, nargsf, kwnames);
-        }
-        tensors[0] = lhs;
-        tensors[1] = rhs;
-        PyObject* shape_obj = args[2];
-        if (!PyTuple_CheckExact(shape_obj) ||
-            PyTuple_GET_SIZE(shape_obj) != 4) {
-            return call_template_slow(callable, impl, args, nargsf, kwnames);
-        }
-        for (uint32_t i = 0; i < 4; ++i) {
-            if (!unpack_exact_int64(PyTuple_GET_ITEM(shape_obj, i),
-                                    &scalars[i]) ||
-                scalars[i] <= 0) {
-                return call_template_slow(callable, impl, args, nargsf, kwnames);
-            }
-        }
-        PyObject* sc_obj = args[3];
-        const uint32_t user_sc = impl->num_scalars - 4;
-        if (!PyTuple_CheckExact(sc_obj) ||
-            PyTuple_GET_SIZE(sc_obj) != static_cast<Py_ssize_t>(user_sc)) {
-            return call_template_slow(callable, impl, args, nargsf, kwnames);
-        }
-        for (uint32_t i = 0; i < user_sc; ++i) {
-            if (!unpack_exact_int64(PyTuple_GET_ITEM(sc_obj, i),
-                                    &scalars[4 + i])) {
-                return call_template_slow(callable, impl, args, nargsf, kwnames);
-            }
-        }
-        for (uint32_t ei = 0; ei < impl->num_epilogue; ++ei) {
-            const at::Tensor* et = unpack_exact_tensor(args[4 + ei]);
-            if (!et) {
-                return call_template_slow(callable, impl, args, nargsf, kwnames);
-            }
-            tensors[2 + ei] = et;
-        }
-        for (uint32_t i = 0; i < impl->num_tensors; ++i) {
-            const uint64_t p =
-                reinterpret_cast<uint64_t>(tensors[i]->data_ptr());
-            ptrs[i] = p;
-            aligns[i] = ALIGN_CLASS[p & 15ULL];
-        }
-    }
-
-    // 2. Compute exact epilogue alias signature (mirrors _alias_and_align_signature).
-    if (impl->num_epilogue > 0) {
-        uint64_t ep_spans[MAX_BUFS];
-        int8_t ep_dtypes[MAX_BUFS];
-        for (uint32_t ei = 0; ei < impl->num_epilogue; ++ei) {
-            const at::Tensor& et = *tensors[2 + ei];
-            if (!compute_tensor_span_bytes(et, &ep_spans[ei])) {
-                return call_template_slow(callable, impl, args, nargsf, kwnames);
-            }
-            ep_dtypes[ei] = static_cast<int8_t>(et.scalar_type());
-            int8_t found = -1;
-            for (uint32_t ej = 0; ej < ei; ++ej) {
-                if (ptrs[2 + ej] == ptrs[2 + ei] &&
-                    ep_spans[ej] == ep_spans[ei] &&
-                    ep_dtypes[ej] == ep_dtypes[ei]) {
-                    found = static_cast<int8_t>(ej);
-                    break;
-                }
-            }
-            alias[ei] = found;
-        }
-    }
-
-    // 3. Single-entry fast lookup or multi-entry TemplateKey lookup.
     std::shared_ptr<TemplateContract> contract;
     TemplateKey matched_key;
-    bool used_single = false;
-    {
-        std::shared_lock<std::shared_mutex> lock(impl->mu);
-        if (impl->has_single && impl->single_entry &&
-            impl->single_entry->cache_epoch == cur_epoch) {
-            contract = impl->single_entry;
-            matched_key = impl->single_key;
-            used_single = true;
-        }
-    }
-    if (used_single) {
-        if (!template_contract_matches(*contract, tensors, ptrs, aligns,
-                                       scalars, alias, storage_ptrs)) {
-            return call_template_slow(callable, impl, args, nargsf, kwnames);
-        }
-    } else {
-        TemplateKey tkey;
-        tkey.n_tensors = impl->num_tensors;
-        tkey.n_scalars = impl->num_scalars;
-        tkey.n_epilogue = impl->num_epilogue;
-        tkey.layout_hash = hash_tensor_layouts(tensors, impl->num_tensors);
-        for (uint32_t i = 0; i < impl->num_scalars; ++i) {
-            tkey.scalars[i] = scalars[i];
-        }
-        for (uint32_t i = 0; i < impl->num_tensors; ++i) {
-            tkey.align[i] = aligns[i];
-        }
-        for (uint32_t i = 0; i < impl->num_epilogue; ++i) {
-            tkey.alias[i] = alias[i];
-        }
-        {
-            std::shared_lock<std::shared_mutex> lock(impl->mu);
-            auto it = impl->entries.find(tkey);
-            if (it != impl->entries.end() &&
-                it->second->cache_epoch == cur_epoch) {
-                contract = it->second;
-                matched_key = tkey;
+    const c10::impl::DeviceGuardImplInterface* guard_impl = nullptr;
+    bool pre_submit_ok = true;
+
+    try {
+        if (kind == TemplateKind::MatmulStandalone ||
+            kind == TemplateKind::ConvStandalone) {
+            if (nargs != 3) {
+                pre_submit_ok = false;
+            } else {
+                for (uint32_t i = 0; i < 3; ++i) {
+                    const at::Tensor* t = unpack_exact_tensor(args[i]);
+                    if (!t || !is_plain_strided_cuda_tensor(*t) ||
+                        t->numel() <= 0) {
+                        pre_submit_ok = false;
+                        break;
+                    }
+                    tensors[i] = t;
+                    const uint64_t p =
+                        reinterpret_cast<uint64_t>(t->data_ptr());
+                    ptrs[i] = p;
+                    aligns[i] = ALIGN_CLASS[p & 15ULL];
+                }
+            }
+        } else if (kind == TemplateKind::MatmulFused) {
+            // (lhs, rhs, scalar_values, *epilogue_tensors)
+            if (nargs != static_cast<Py_ssize_t>(3 + impl->num_epilogue)) {
+                pre_submit_ok = false;
+            } else {
+                const at::Tensor* lhs = unpack_exact_tensor(args[0]);
+                const at::Tensor* rhs = unpack_exact_tensor(args[1]);
+                PyObject* sc_obj = args[2];
+                if (!lhs || !rhs || !is_plain_strided_cuda_tensor(*lhs) ||
+                    !is_plain_strided_cuda_tensor(*rhs) || lhs->numel() <= 0 ||
+                    rhs->numel() <= 0 || !PyTuple_CheckExact(sc_obj) ||
+                    PyTuple_GET_SIZE(sc_obj) !=
+                        static_cast<Py_ssize_t>(impl->num_scalars)) {
+                    pre_submit_ok = false;
+                } else {
+                    tensors[0] = lhs;
+                    tensors[1] = rhs;
+                    for (uint32_t i = 0; i < impl->num_scalars; ++i) {
+                        if (!unpack_exact_int64(PyTuple_GET_ITEM(sc_obj, i),
+                                                &scalars[i])) {
+                            pre_submit_ok = false;
+                            break;
+                        }
+                    }
+                    for (uint32_t ei = 0;
+                         ei < impl->num_epilogue && pre_submit_ok; ++ei) {
+                        const at::Tensor* et =
+                            unpack_exact_tensor(args[3 + ei]);
+                        if (!et || !is_plain_strided_cuda_tensor(*et)) {
+                            pre_submit_ok = false;
+                            break;
+                        }
+                        tensors[2 + ei] = et;
+                    }
+                    if (pre_submit_ok) {
+                        for (uint32_t i = 0; i < impl->num_tensors; ++i) {
+                            const uint64_t p = reinterpret_cast<uint64_t>(
+                                tensors[i]->data_ptr());
+                            ptrs[i] = p;
+                            aligns[i] = ALIGN_CLASS[p & 15ULL];
+                        }
+                    }
+                }
+            }
+        } else {
+            // ConvFused: (lhs, rhs, out_nchw_shape, scalars, *epilogue_tensors)
+            if (nargs != static_cast<Py_ssize_t>(4 + impl->num_epilogue)) {
+                pre_submit_ok = false;
+            } else {
+                const at::Tensor* lhs = unpack_exact_tensor(args[0]);
+                const at::Tensor* rhs = unpack_exact_tensor(args[1]);
+                PyObject* shape_obj = args[2];
+                PyObject* sc_obj = args[3];
+                const uint32_t user_sc = impl->num_scalars - 4;
+                if (!lhs || !rhs || !is_plain_strided_cuda_tensor(*lhs) ||
+                    !is_plain_strided_cuda_tensor(*rhs) || lhs->numel() <= 0 ||
+                    rhs->numel() <= 0 || !PyTuple_CheckExact(shape_obj) ||
+                    PyTuple_GET_SIZE(shape_obj) != 4 ||
+                    !PyTuple_CheckExact(sc_obj) ||
+                    PyTuple_GET_SIZE(sc_obj) !=
+                        static_cast<Py_ssize_t>(user_sc)) {
+                    pre_submit_ok = false;
+                } else {
+                    tensors[0] = lhs;
+                    tensors[1] = rhs;
+                    for (uint32_t i = 0; i < 4; ++i) {
+                        if (!unpack_exact_int64(PyTuple_GET_ITEM(shape_obj, i),
+                                                &scalars[i]) ||
+                            scalars[i] <= 0) {
+                            pre_submit_ok = false;
+                            break;
+                        }
+                    }
+                    for (uint32_t i = 0; i < user_sc && pre_submit_ok; ++i) {
+                        if (!unpack_exact_int64(PyTuple_GET_ITEM(sc_obj, i),
+                                                &scalars[4 + i])) {
+                            pre_submit_ok = false;
+                            break;
+                        }
+                    }
+                    for (uint32_t ei = 0;
+                         ei < impl->num_epilogue && pre_submit_ok; ++ei) {
+                        const at::Tensor* et =
+                            unpack_exact_tensor(args[4 + ei]);
+                        if (!et || !is_plain_strided_cuda_tensor(*et)) {
+                            pre_submit_ok = false;
+                            break;
+                        }
+                        tensors[2 + ei] = et;
+                    }
+                    if (pre_submit_ok) {
+                        for (uint32_t i = 0; i < impl->num_tensors; ++i) {
+                            const uint64_t p = reinterpret_cast<uint64_t>(
+                                tensors[i]->data_ptr());
+                            ptrs[i] = p;
+                            aligns[i] = ALIGN_CLASS[p & 15ULL];
+                        }
+                    }
+                }
             }
         }
-        if (!contract ||
-            !template_contract_matches(*contract, tensors, ptrs, aligns,
-                                       scalars, alias, storage_ptrs)) {
-            return call_template_slow(callable, impl, args, nargsf, kwnames);
+
+        // 2. Compute exact epilogue alias signature (mirrors _alias_and_align_signature).
+        if (pre_submit_ok && impl->num_epilogue > 0) {
+            uint64_t ep_spans[MAX_BUFS];
+            int8_t ep_dtypes[MAX_BUFS];
+            for (uint32_t ei = 0; ei < impl->num_epilogue; ++ei) {
+                const at::Tensor& et = *tensors[2 + ei];
+                if (!compute_tensor_span_bytes(et, &ep_spans[ei])) {
+                    pre_submit_ok = false;
+                    break;
+                }
+                ep_dtypes[ei] = static_cast<int8_t>(et.scalar_type());
+                int8_t found = -1;
+                for (uint32_t ej = 0; ej < ei; ++ej) {
+                    if (ptrs[2 + ej] == ptrs[2 + ei] &&
+                        ep_spans[ej] == ep_spans[ei] &&
+                        ep_dtypes[ej] == ep_dtypes[ei]) {
+                        found = static_cast<int8_t>(ej);
+                        break;
+                    }
+                }
+                alias[ei] = found;
+            }
         }
+
+        // 3. Single-entry fast lookup or multi-entry TemplateKey lookup.
+        if (pre_submit_ok) {
+            bool used_single = false;
+            {
+                std::shared_lock<std::shared_mutex> lock(impl->mu);
+                if (impl->has_single && impl->single_entry &&
+                    impl->single_entry->cache_epoch == cur_epoch) {
+                    contract = impl->single_entry;
+                    matched_key = impl->single_key;
+                    used_single = true;
+                }
+            }
+            if (used_single) {
+                if (!template_contract_matches(*contract, tensors, ptrs, aligns,
+                                               scalars, alias, storage_ptrs)) {
+                    pre_submit_ok = false;
+                }
+            } else {
+                TemplateKey tkey;
+                tkey.n_tensors = impl->num_tensors;
+                tkey.n_scalars = impl->num_scalars;
+                tkey.n_epilogue = impl->num_epilogue;
+                tkey.layout_hash =
+                    hash_tensor_layouts(tensors, impl->num_tensors);
+                for (uint32_t i = 0; i < impl->num_scalars; ++i) {
+                    tkey.scalars[i] = scalars[i];
+                }
+                for (uint32_t i = 0; i < impl->num_tensors; ++i) {
+                    tkey.align[i] = aligns[i];
+                }
+                for (uint32_t i = 0; i < impl->num_epilogue; ++i) {
+                    tkey.alias[i] = alias[i];
+                }
+                {
+                    std::shared_lock<std::shared_mutex> lock(impl->mu);
+                    auto it = impl->entries.find(tkey);
+                    if (it != impl->entries.end() &&
+                        it->second->cache_epoch == cur_epoch) {
+                        contract = it->second;
+                        matched_key = tkey;
+                    }
+                }
+                if (!contract ||
+                    !template_contract_matches(*contract, tensors, ptrs, aligns,
+                                               scalars, alias, storage_ptrs)) {
+                    pre_submit_ok = false;
+                }
+            }
+        }
+
+        if (pre_submit_ok) {
+            for (uint32_t i = 0; i < impl->num_tensors; ++i) {
+                spans[i] = contract->tensors[i].span_bytes;
+            }
+            guard_impl = cuda_guard_impl();
+            if (!guard_impl) {
+                pre_submit_ok = false;
+            }
+        }
+    } catch (...) {
+        pre_submit_ok = false;
     }
 
-    for (uint32_t i = 0; i < impl->num_tensors; ++i) {
-        spans[i] = contract->tensors[i].span_bytes;
+    if (!pre_submit_ok) {
+        return call_template_slow(callable, impl, args, nargsf, kwnames);
     }
 
     // 4. Device guard (unconditional restoration, F04), stream, capture check,
     //    and direct Rust prepared matmul/conv launch.
-    const auto* guard_impl = cuda_guard_impl();
-    if (!guard_impl) {
-        return call_template_slow(callable, impl, args, nargsf, kwnames);
-    }
 
     bool fallback_capturing = false;
     bool stale_handle = false;
@@ -2346,53 +2435,60 @@ static PyObject* TemplateDispatcher_register(PyObject* self_obj,
 
     const at::Tensor* unpacked[MAX_BUFS];
     if (ok) {
-        for (uint32_t i = 0; i < impl->num_tensors; ++i) {
-            const at::Tensor* t =
-                unpack_exact_tensor(PySequence_Fast_GET_ITEM(t_seq, i));
-            if (!t || !t->device().is_cuda() ||
-                t->device().index() !=
-                    static_cast<c10::DeviceIndex>(impl->device_index) ||
-                t->dim() > static_cast<int64_t>(MAX_DIMS)) {
-                ok = false;
-                break;
+        try {
+            for (uint32_t i = 0; i < impl->num_tensors; ++i) {
+                const at::Tensor* t =
+                    unpack_exact_tensor(PySequence_Fast_GET_ITEM(t_seq, i));
+                if (!t || !is_plain_strided_cuda_tensor(*t) ||
+                    t->device().index() !=
+                        static_cast<c10::DeviceIndex>(impl->device_index) ||
+                    t->dim() > static_cast<int64_t>(MAX_DIMS)) {
+                    ok = false;
+                    break;
+                }
+                if ((i < 2 || impl->kind == TemplateKind::MatmulStandalone ||
+                     impl->kind == TemplateKind::ConvStandalone) &&
+                    t->numel() <= 0) {
+                    ok = false;
+                    break;
+                }
+                uint64_t sp = 0;
+                if (!compute_tensor_span_bytes(*t, &sp)) {
+                    ok = false;
+                    break;
+                }
+                const int64_t es = t->element_size();
+                if (es <= 0 || es > 255) {
+                    ok = false;
+                    break;
+                }
+                unpacked[i] = t;
+                const uint64_t ptr = reinterpret_cast<uint64_t>(t->data_ptr());
+                const uint8_t ab = ALIGN_CLASS[ptr & 15ULL];
+                key.align[i] = ab;
+                TemplateTensorSpec& ts = contract->tensors[i];
+                ts.scalar_type = static_cast<int8_t>(t->scalar_type());
+                ts.elem_size = static_cast<uint8_t>(es);
+                ts.ndim = static_cast<uint8_t>(t->dim());
+                ts.align_bucket = ab;
+                ts.span_bytes = sp;
+                const auto sz = t->sizes();
+                const auto st = t->strides();
+                for (uint8_t d = 0; d < ts.ndim; ++d) {
+                    ts.expected_size[d] = sz[d];
+                    ts.expected_stride[d] = st[d];
+                }
             }
-            if ((i < 2 || impl->kind == TemplateKind::MatmulStandalone ||
-                 impl->kind == TemplateKind::ConvStandalone) &&
-                t->numel() <= 0) {
-                ok = false;
-                break;
+            if (ok) {
+                key.layout_hash =
+                    hash_tensor_layouts(unpacked, impl->num_tensors);
             }
-            uint64_t sp = 0;
-            if (!compute_tensor_span_bytes(*t, &sp)) {
-                ok = false;
-                break;
-            }
-            const int64_t es = t->element_size();
-            if (es <= 0 || es > 255) {
-                ok = false;
-                break;
-            }
-            unpacked[i] = t;
-            const uint64_t ptr = reinterpret_cast<uint64_t>(t->data_ptr());
-            const uint8_t ab = ALIGN_CLASS[ptr & 15ULL];
-            key.align[i] = ab;
-            TemplateTensorSpec& ts = contract->tensors[i];
-            ts.scalar_type = static_cast<int8_t>(t->scalar_type());
-            ts.elem_size = static_cast<uint8_t>(es);
-            ts.ndim = static_cast<uint8_t>(t->dim());
-            ts.align_bucket = ab;
-            ts.span_bytes = sp;
-            const auto sz = t->sizes();
-            const auto st = t->strides();
-            for (uint8_t d = 0; d < ts.ndim; ++d) {
-                ts.expected_size[d] = sz[d];
-                ts.expected_stride[d] = st[d];
-            }
+        } catch (...) {
+            ok = false;
         }
     }
 
     if (ok) {
-        key.layout_hash = hash_tensor_layouts(unpacked, impl->num_tensors);
         for (uint32_t i = 0; i < impl->num_epilogue; ++i) {
             PyObject* item = PySequence_Fast_GET_ITEM(al_seq, i);
             int8_t av = -1;

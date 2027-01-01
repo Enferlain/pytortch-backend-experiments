@@ -2084,3 +2084,242 @@ print(json.dumps({"ok": True, "gil": sys._is_gil_enabled()}))
 """
     res = run_python(code, tmp_path)
     assert res == {"ok": True, "gil": False}
+
+
+def test_warm_cache_unsupported_tensor_representations_exception_safety(tmp_path):
+    """External review regression: unsupported exact torch.Tensor representations
+    (CUDA sparse COO, sparse CSR, meta, nested, lazy neg view) on warm caches for
+    BOTH FastDispatcher and TemplateDispatcher must never escape C++ exceptions
+    or abort CPython, must delegate pre-submission to Python raising ordinary
+    Python exceptions with zero user-operation submission, and must leave warm
+    fast paths healthy for subsequent normal calls."""
+    code = """
+import torch
+import torch.nn.functional as F
+from cubecl_torch.inductor import conv_runtime as cr
+from cubecl_torch.inductor import matmul_runtime as mr
+from cubecl_torch.inductor.templates import force_cubecl_matmul_template
+from cubecl_torch.runtime import bridge, fast_dispatch
+from cubecl_torch.testing.dispatch_benchmark import _compile_and_capture
+
+assert fast_dispatch.AVAILABLE
+dev = torch.device("cuda")
+dev_idx = torch.cuda.current_device()
+mr.clear_matmul_caches()
+cr.clear_conv_caches()
+
+# ---- 1. FastDispatcher (native PTX AutotunedKernel/LoadedKernel + BridgedKernel) ----
+a = torch.randn((32, 64), device=dev, dtype=torch.float32)
+b = torch.randn((32, 64), device=dev, dtype=torch.float32)
+out = torch.empty_like(a)
+c_add, ak_add = _compile_and_capture(
+    torch, ci.compile_backend, lambda x, y: x + y, (a, b), device=dev
+)
+c_add(a, b)
+torch.cuda.synchronize(dev)
+ak_add((), a, b, out)
+torch.cuda.synchronize(dev)
+lk_add = ak_add.last.kernel
+lk_add((), a, b, out)
+torch.cuda.synchronize(dev)
+assert ak_add._fast_stats()[3] >= 1 and lk_add._fast_stats()[3] >= 1
+
+x_sum = torch.randn((32, 256), device=dev, dtype=torch.float32)
+y_sum = torch.empty((32,), device=dev, dtype=torch.float32)
+c_sum, ak_sum = _compile_and_capture(
+    torch, ci.compile_backend, lambda x: x.sum(dim=-1), (x_sum,), device=dev
+)
+for _ in range(3):
+    _ = c_sum(x_sum)
+torch.cuda.synchronize(dev)
+ak_sum((), x_sum, y_sum)
+torch.cuda.synchronize(dev)
+bk_sum = ak_sum.last.kernel
+assert ak_sum._fast_stats()[3] >= 1 and bk_sum._fast_stats()[3] >= 1
+
+# Construct unsupported exact torch.Tensor representations (all type(t) is torch.Tensor)
+sparse_coo = torch.sparse_coo_tensor(
+    torch.tensor([[0, 1], [0, 1]], device=dev),
+    torch.tensor([1.0, 2.0], device=dev, dtype=torch.float32),
+    size=(32, 64),
+    device=dev,
+)
+sparse_csr = a.to_sparse_csr()
+meta_t = torch.empty((32, 64), device="meta", dtype=torch.float32)
+nested_t = torch.nested.nested_tensor(
+    [torch.randn(64, device=dev), torch.randn(32, device=dev)],
+    device=dev,
+    dtype=torch.float32,
+)
+neg_view = torch._neg_view(a)
+for label, bad in [
+    ("sparse_coo", sparse_coo),
+    ("sparse_csr", sparse_csr),
+    ("meta", meta_t),
+    ("nested", nested_t),
+]:
+    assert type(bad) is torch.Tensor, f"{label} expected exact torch.Tensor"
+    for disp_name, disp, call_fn, lc_fn in [
+        ("ak_add", ak_add, lambda t=bad: ak_add((), t, b, out), lambda: lk_add.launch_count),
+        ("lk_add", lk_add, lambda t=bad: lk_add((), t, b, out), lambda: lk_add.launch_count),
+        ("ak_sum", ak_sum, lambda t=bad: ak_sum((), t, y_sum), lambda: bk_sum.launch_count),
+        ("bk_sum", bk_sum, lambda t=bad: bk_sum((), t, y_sum), lambda: bk_sum.launch_count),
+    ]:
+        fb0 = disp._fast_stats()[2]
+        lc0 = lc_fn()
+        bc0 = bridge.launch_count()
+        raised = None
+        try:
+            call_fn()
+        except Exception as exc:
+            raised = type(exc).__name__
+        assert raised is not None, f"{disp_name} unexpectedly accepted {label}"
+        assert disp._fast_stats()[2] == fb0 + 1, f"{disp_name} did not fallback pre-submission on {label}"
+        assert lc_fn() == lc0, f"{disp_name} submitted kernel on {label}!"
+        assert bridge.launch_count() == bc0, f"{disp_name} submitted bridged launch on {label}!"
+
+# Lazy neg view: must conservatively bail pre-submission (never hit C++ fast path directly)
+fb_nv = ak_add._fast_stats()[2]
+try:
+    ak_add((), neg_view, b, out)
+except Exception:
+    pass
+assert ak_add._fast_stats()[2] == fb_nv + 1, "neg_view did not delegate pre-submission"
+
+# Subsequent normal calls still hit FastDispatcher fast path with 0 fallback
+sh0, _, fb0, _ = ak_add._fast_stats()
+out.zero_()
+ak_add((), a, b, out)
+torch.cuda.synchronize(dev)
+assert ak_add._fast_stats()[0] == sh0 + 1 and ak_add._fast_stats()[2] == fb0
+torch.testing.assert_close(out, a + b)
+
+bsh0, _, bfb0, _ = ak_sum._fast_stats()
+y_sum.zero_()
+ak_sum((), x_sum, y_sum)
+torch.cuda.synchronize(dev)
+assert ak_sum._fast_stats()[0] == bsh0 + 1 and ak_sum._fast_stats()[2] == bfb0
+torch.testing.assert_close(y_sum, x_sum.sum(dim=-1), rtol=1e-4, atol=1e-4)
+
+# ---- 2. TemplateDispatcher (MatmulStandalone, MatmulFused, ConvStandalone) ----
+ma = torch.randn((64, 128), device=dev, dtype=torch.bfloat16) * 0.1
+mb = torch.randn((128, 96), device=dev, dtype=torch.bfloat16) * 0.1
+mo = torch.empty((64, 96), device=dev, dtype=torch.bfloat16)
+mm_runner = mr.compile_matmul_template(
+    op_name="mm", device_index=dev_idx, out_dtype=torch.bfloat16
+)
+mm_runner(ma, mb, mo)
+torch.cuda.synchronize(dev)
+assert mm_runner._fast_stats()[2] >= 1
+
+captured_fmm = []
+orig_cm = mr.compile_matmul_template
+def spy_cm(*args, **kwargs):
+    r = orig_cm(*args, **kwargs)
+    if kwargs.get("epilogue_descriptor") is not None:
+        captured_fmm.append(r)
+    return r
+mr.compile_matmul_template = spy_cm
+try:
+    mbias = torch.randn((96,), device=dev, dtype=torch.bfloat16) * 0.1
+    mres = torch.randn((64, 96), device=dev, dtype=torch.bfloat16) * 0.1
+    with force_cubecl_matmul_template(True):
+        c_fmm = torch.compile(
+            lambda bi, x, y, r: F.silu(torch.addmm(bi, x, y)) + r,
+            backend=ci.compile_backend,
+        )
+        _ = c_fmm(mbias, ma, mb, mres)
+    torch.cuda.synchronize(dev)
+finally:
+    mr.compile_matmul_template = orig_cm
+assert len(captured_fmm) == 1
+fmm_runner = captured_fmm[0]
+assert fmm_runner._fast_stats()[2] >= 1
+
+cx = (torch.randn((2, 32, 16, 16), device=dev, dtype=torch.bfloat16) * 0.1).to(
+    memory_format=torch.channels_last
+)
+cw = (torch.randn((32, 32, 3, 3), device=dev, dtype=torch.bfloat16) * 0.1).to(
+    memory_format=torch.channels_last
+)
+co = torch.empty(
+    (2, 32, 16, 16), device=dev, dtype=torch.bfloat16, memory_format=torch.channels_last
+)
+conv_runner = cr.compile_conv_template(
+    op_name="conv2d",
+    device_index=dev_idx,
+    stride=(1, 1),
+    padding=(1, 1),
+    dilation=(1, 1),
+    groups=1,
+    out_dtype="bfloat16",
+)
+conv_runner(cx, cw, co)
+torch.cuda.synchronize(dev)
+assert conv_runner._fast_stats()[2] >= 1
+
+sparse_mm = torch.sparse_coo_tensor(
+    torch.tensor([[0, 1], [0, 1]], device=dev),
+    torch.tensor([1.0, 2.0], device=dev, dtype=torch.bfloat16),
+    size=(64, 128),
+    device=dev,
+)
+sparse_mm_csr = ma.to_sparse_csr()
+meta_mm = torch.empty((64, 128), device="meta", dtype=torch.bfloat16)
+nested_mm = torch.nested.nested_tensor(
+    [torch.randn(128, device=dev, dtype=torch.bfloat16)],
+    device=dev,
+    dtype=torch.bfloat16,
+)
+sparse_cv = torch.sparse_coo_tensor(
+    torch.tensor([[0], [0], [0], [0]], device=dev),
+    torch.tensor([1.0], device=dev, dtype=torch.bfloat16),
+    size=(2, 32, 16, 16),
+    device=dev,
+)
+meta_cv = torch.empty((2, 32, 16, 16), device="meta", dtype=torch.bfloat16)
+
+for label, disp, call_fn in [
+    ("mm_sparse_coo", mm_runner, lambda: mm_runner(sparse_mm, mb, mo)),
+    ("mm_sparse_csr", mm_runner, lambda: mm_runner(sparse_mm_csr, mb, mo)),
+    ("mm_meta", mm_runner, lambda: mm_runner(meta_mm, mb, mo)),
+    ("mm_nested", mm_runner, lambda: mm_runner(nested_mm, mb, mo)),
+    ("fmm_sparse_coo", fmm_runner, lambda: fmm_runner(sparse_mm, mb, (), mbias, mres, mo)),
+    ("fmm_ep_sparse_coo", fmm_runner, lambda: fmm_runner(ma, mb, (), sparse_mm, mres, mo)),
+    ("fmm_meta", fmm_runner, lambda: fmm_runner(meta_mm, mb, (), mbias, mres, mo)),
+    ("conv_sparse_coo", conv_runner, lambda: conv_runner(sparse_cv, cw, co)),
+    ("conv_meta", conv_runner, lambda: conv_runner(meta_cv, cw, co)),
+    ("conv_nested", conv_runner, lambda: conv_runner(nested_mm, cw, co)),
+]:
+    lc0, fb0, _ = disp._fast_stats()
+    bc0 = bridge.launch_count()
+    raised = None
+    try:
+        call_fn()
+    except Exception as exc:
+        raised = type(exc).__name__
+    assert raised is not None, f"{label} unexpectedly succeeded"
+    lc1, fb1, _ = disp._fast_stats()
+    assert fb1 == fb0 + 1, f"{label} did not delegate pre-submission"
+    assert lc1 == lc0, f"{label} incremented fast launch_count!"
+    assert bridge.launch_count() == bc0, f"{label} submitted GPU bridge launch!"
+
+# Subsequent normal TemplateDispatcher calls still hit fast path with 0 fallback
+lc_m0, fb_m0, _ = mm_runner._fast_stats()
+mo.zero_()
+mm_runner(ma, mb, mo)
+torch.cuda.synchronize(dev)
+assert mm_runner._fast_stats()[0] == lc_m0 + 1 and mm_runner._fast_stats()[1] == fb_m0
+torch.testing.assert_close(mo, torch.mm(ma, mb), atol=2e-2, rtol=2e-2)
+
+lc_c0, fb_c0, _ = conv_runner._fast_stats()
+co.zero_()
+conv_runner(cx, cw, co)
+torch.cuda.synchronize(dev)
+assert conv_runner._fast_stats()[0] == lc_c0 + 1 and conv_runner._fast_stats()[1] == fb_c0
+torch.testing.assert_close(co, F.conv2d(cx, cw, padding=1), atol=3e-2, rtol=3e-2)
+
+print(json.dumps({"ok": True}))
+"""
+    res = run_python(code, tmp_path)
+    assert res == {"ok": True}

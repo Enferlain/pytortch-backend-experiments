@@ -42,7 +42,9 @@ The artifact cache root is resolved in this order: `cubecl_torch.runtime.cache.c
 then `CUBECL_TORCH_CACHE_DIR`, then `$XDG_CACHE_HOME/cubecl_torch` (`%LOCALAPPDATA%` on
 Windows). Set `CUBECL_TORCH_TRACE=1` to record bounded evidence events, or
 `CUBECL_TORCH_FAST_DISPATCH=0` to disable the native PEP 590 vectorcall fast-dispatch
-extension and run pure-Python launch dispatch for A/B diagnostics.
+extension and run pure-Python launch dispatch for A/B diagnostics (restores the Python
+launch execution path only; it does not revert the conservative post-`44m` default
+matmul template selection policy).
 `CUBECL_TORCH_COMPILER`, `CUBECL_TORCH_LAUNCHER`, `CUBECL_TORCH_METADATA_LIB` and
 `CUBECL_TORCH_NVRTC` override the native compiler binary, launcher library, metadata library
 and NVRTC library; their digests are part of every artifact key.

@@ -3,7 +3,9 @@
 Imports only standard library modules and ``torch`` (never Inductor, Dynamo, or
 the descriptor compiler), preserving ``kernel-runtime`` layer independence.
 Set ``CUBECL_TORCH_FAST_DISPATCH=0`` before import to disable the native fast
-path and run pure Python dispatch for A/B diagnostics or rollback.
+path and run pure-Python launch dispatch for A/B diagnostics or rollback
+(note: this restores the Python launch execution path only; it does not revert
+the conservative post-``44m`` default matmul template selection policy).
 """
 
 import os

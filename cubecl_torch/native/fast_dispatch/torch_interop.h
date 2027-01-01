@@ -15,6 +15,7 @@
 #include <ATen/core/Tensor.h>
 #include <c10/core/Device.h>
 #include <c10/core/DeviceType.h>
+#include <c10/core/Layout.h>
 #include <c10/core/ScalarType.h>
 #include <c10/core/Stream.h>
 #include <c10/core/impl/DeviceGuardImplInterface.h>
@@ -42,7 +43,17 @@ inline const at::Tensor* unpack_exact_tensor(PyObject* obj) noexcept {
     return &THPVariable_Unpack(obj);
 }
 
-inline const c10::impl::DeviceGuardImplInterface* cuda_guard_impl() noexcept {
+// Conservative pre-submission predicate for ordinary dense strided CUDA
+// tensors with backing storage. Rejects sparse, nested, quantized, meta/CPU,
+// undefined, and lazy conj/neg views before touching data_ptr() or storage().
+// Intentionally non-noexcept: callers must invoke inside a try/catch boundary.
+inline bool is_plain_strided_cuda_tensor(const at::Tensor& t) {
+    return t.defined() && t.device().is_cuda() &&
+           t.layout() == c10::kStrided && t.has_storage() && !t.is_nested() &&
+           !t.is_quantized() && !t.is_conj() && !t.is_neg();
+}
+
+inline const c10::impl::DeviceGuardImplInterface* cuda_guard_impl() {
     return c10::impl::getDeviceGuardImpl(c10::DeviceType::CUDA);
 }
 
