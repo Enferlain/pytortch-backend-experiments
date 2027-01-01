@@ -61,6 +61,7 @@ GPU_CORE_TEST_FILES: tuple[str, ...] = (
     "test_conv_templates.py",
     "test_contracts_effects.py",
     "test_cross_feature_interactions.py",
+    "test_multi_gpu.py",
     "test_ops.py",
     "test_virtual_arch_extrapolation.py",
 )

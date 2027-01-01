@@ -559,3 +559,35 @@ def test_recorder_thread_safety_and_diagnostic_isolation(policy_batch_results):
     assert result["execution"]["inner_graph_fallback"]["calls"] == 8
     assert result["execution"]["inner_graph_fallback"]["host_ms"] == pytest.approx(12.0)
     assert len(result["recovery_attempts"]) == 8
+
+
+def test_device_copy_touches_cpu_classification():
+    """CUDA-to-CUDA DeviceCopy does not touch CPU, whereas CPU<->CUDA DeviceCopy does."""
+    import torch
+
+    from cubecl_torch.inductor.fallback import _device_copy_touches_cpu
+
+    class _FakeInput:
+        def __init__(self, dev):
+            self._dev = dev
+
+        def get_device(self):
+            return self._dev
+
+    class _FakeCopy:
+        def __init__(self, src_dev):
+            self.inputs = [_FakeInput(src_dev)]
+
+    cuda0 = torch.device("cuda", 0)
+    cuda1 = torch.device("cuda", 1)
+    cpu = torch.device("cpu")
+
+    class _EmptyCopy:
+        inputs = ()
+
+    assert _device_copy_touches_cpu(_FakeCopy(cuda0), cuda1) is False
+    assert _device_copy_touches_cpu(_FakeCopy(cpu), cuda0) is True
+    assert _device_copy_touches_cpu(_FakeCopy(cuda0), cpu) is True
+    assert _device_copy_touches_cpu(_FakeCopy(cpu), cpu) is True
+    assert _device_copy_touches_cpu(_FakeCopy(None), cuda1) is False
+    assert _device_copy_touches_cpu(_EmptyCopy(), None) is False

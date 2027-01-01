@@ -1173,6 +1173,18 @@ class RegionEagerWrapper:
         return out
 
 
+def _device_copy_touches_cpu(ir_node: Any, dst_device: Any) -> bool:
+    """Return True when a ``DeviceCopy`` has CPU as either source or destination."""
+    if dst_device is not None and dst_device.type == "cpu":
+        return True
+    for inp in getattr(ir_node, "inputs", ()) or ():
+        get_dev = getattr(inp, "get_device", None)
+        src_dev = get_dev() if callable(get_dev) else None
+        if src_dev is not None and src_dev.type == "cpu":
+            return True
+    return False
+
+
 def classify_scheduler_nodes(
     nodes: list[Any],
 ) -> tuple[list[tuple[str, str]], list[str], list[str]]:
@@ -1181,14 +1193,16 @@ def classify_scheduler_nodes(
     Uses Inductor's own node/device types and ``NODE_FALLBACK_META_KEY`` origins:
       - ``NopKernelSchedulerNode`` and ``MultiOutput`` alias wrappers are ignored.
       - CPU-device ``SchedulerNode`` (``CppScheduling``), CPU-device
-        ``ExternKernelSchedulerNode``, and ``DeviceCopy`` belong to
+        ``ExternKernelSchedulerNode``, and CPU-touching ``DeviceCopy`` belong to
         ``cpu_execution``.
+      - CUDA-to-CUDA ``DeviceCopy`` (neither source nor destination is CPU)
+        belongs to ``inductor_extern``.
       - ``ExternKernelSchedulerNode``s whose ``ir_node.origins`` carry
         ``cubecl_node_fallback`` metadata belong to ``node_fallback`` as
         ``(target_name, reason)`` pairs.
       - All other ``ExternKernelSchedulerNode``s (cuBLAS, cuDNN, FlashAttention,
-        native Inductor fallbacks such as ``aten.sort`` or ``RandomSeeds``)
-        belong to ``inductor_extern``.
+        ``_c10d_functional`` collectives, native Inductor fallbacks such as
+        ``aten.sort`` or ``RandomSeeds``) belong to ``inductor_extern``.
     """
     from torch._inductor import ir as inductor_ir
     from torch._inductor.scheduler import (
@@ -1232,9 +1246,12 @@ def classify_scheduler_nodes(
             or type(ir_node).__name__
         )
         device = n.get_device()
-        if isinstance(ir_node, inductor_ir.DeviceCopy) or (
-            device is not None and device.type == "cpu"
-        ):
+        if isinstance(ir_node, inductor_ir.DeviceCopy):
+            if _device_copy_touches_cpu(ir_node, device):
+                cpu_targets.append(op_name)
+            else:
+                extern_targets.append(op_name)
+        elif device is not None and device.type == "cpu":
             cpu_targets.append(op_name)
         else:
             extern_targets.append(op_name)
