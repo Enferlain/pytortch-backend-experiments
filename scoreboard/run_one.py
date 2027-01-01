@@ -33,8 +33,10 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import traceback
 from collections import Counter
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -49,6 +51,12 @@ parser.add_argument("--warmup", type=int, default=3)
 parser.add_argument("--steps", type=int, default=10)
 parser.add_argument(
     "--on-reject", choices=("fail", "record", "fallback"), default="fail"
+)
+parser.add_argument(
+    "--pointwise-tuning",
+    choices=("deterministic", "empirical"),
+    default="deterministic",
+    help="CubeCL pointwise plan policy: deterministic (default) or empirical CUPTI tuning",
 )
 parser.add_argument("--batch", type=int)
 parser.add_argument("--resolution", type=int)
@@ -72,7 +80,13 @@ result = {
     "workload": args.workload,
     "on_reject": args.on_reject if args.path == "cubecl" else None,
     "status": "running",
-    "environment": {"python": sys.version, "platform": platform.platform(), "gil": {}},
+    "environment": {
+        "python": sys.version,
+        "platform": platform.platform(),
+        "timestamp": datetime.now().astimezone().isoformat(),
+        "command": list(sys.argv),
+        "gil": {},
+    },
     "config_deviations": [],
 }
 
@@ -95,10 +109,13 @@ import torch
 FALLBACK_RECORDER = None
 if args.path == "cubecl":
     import cubecl_torch.inductor
+    from cubecl_torch.inductor import tuning as cubecl_tuning
     from cubecl_torch.inductor.fallback import FallbackRecorder
+    from cubecl_torch.runtime import fast_dispatch as cubecl_fast_dispatch
 
     # Must precede any torch._inductor import (model imports pull it in).
     cubecl_torch.inductor.install()
+    cubecl_tuning.POINTWISE_DETERMINISTIC = args.pointwise_tuning == "deterministic"
     if args.on_reject == "fallback":
         FALLBACK_RECORDER = FallbackRecorder(nvtx=True)
         cubecl_compile = functools.partial(
@@ -123,12 +140,36 @@ options = {
     for k in ("batch", "resolution", "blocks")
     if (v := getattr(args, k)) is not None
 }
+triton_version = None
+if args.path == "triton":
+    import triton
+
+    triton_version = getattr(triton, "__version__", None)
+sources_lock = None
+if args.path == "cubecl":
+    lock_path = ROOT / "sources/LOCK.toml"
+    if lock_path.is_file():
+        sources_lock = {
+            k: v.get("revision")
+            for k, v in tomllib.loads(lock_path.read_text()).items()
+            if isinstance(v, dict)
+        }
 result["environment"].update(
     torch=torch.__version__,
+    cuda=torch.version.cuda,
+    triton=triton_version,
     device=torch.cuda.get_device_name(device),
+    device_index=device.index,
     cubecl_backend="cubecl_torch.inductor (native release build)"
     if args.path == "cubecl"
     else None,
+    pointwise_deterministic=(
+        bool(cubecl_tuning.POINTWISE_DETERMINISTIC) if args.path == "cubecl" else None
+    ),
+    fast_dispatch_available=(
+        bool(cubecl_fast_dispatch.AVAILABLE) if args.path == "cubecl" else None
+    ),
+    sources_lock=sources_lock,
     revisions={
         "experiments": source_revision(ROOT),
         workload.name + "_source": source_revision(workload.source),
@@ -315,7 +356,7 @@ def relative(a, b):
 
 
 def timed_steps(step, count):
-    gpu, wall = [], []
+    gpu, wall, submit = [], [], []
     for _ in range(count):
         start, end = (
             torch.cuda.Event(enable_timing=True),
@@ -326,10 +367,13 @@ def timed_steps(step, count):
         start.record()
         step()
         end.record()
+        t_submit = time.perf_counter()
         torch.cuda.synchronize(device)
-        wall.append((time.perf_counter() - t0) * 1000)
+        t1 = time.perf_counter()
+        submit.append((t_submit - t0) * 1000)
+        wall.append((t1 - t0) * 1000)
         gpu.append(start.elapsed_time(end))
-    return summarize(gpu), summarize(wall)
+    return summarize(gpu), summarize(wall), summarize(submit)
 
 
 def kernel_census(step):
@@ -444,6 +488,9 @@ try:
         correctness = {
             "output_rel_l2_max": max(errors.values()),
             "output_rel_l2": errors,
+            "nonfinite_outputs": sum(
+                int((~torch.isfinite(outputs[k])).sum()) for k in reference["outputs"]
+            ),
         }
         if reference["grad_norms"] is not None:
             g = grad_norms(instance.parameters)
@@ -463,14 +510,24 @@ try:
     for _ in range(args.warmup):
         instance.step()
     stage = "steady_state"
+    pre_steady_alloc = torch.cuda.max_memory_allocated(device)
+    pre_steady_reserved = torch.cuda.max_memory_reserved(device)
+    torch.cuda.reset_peak_memory_stats(device)
     fb_before = (
         FALLBACK_RECORDER.summary()["execution"]
         if FALLBACK_RECORDER is not None
         else None
     )
-    result["steady_gpu_ms"], result["steady_wall_ms"] = timed_steps(
-        instance.step, args.steps
-    )
+    (
+        result["steady_gpu_ms"],
+        result["steady_wall_ms"],
+        result["steady_submit_ms"],
+    ) = timed_steps(instance.step, args.steps)
+    steady_alloc = torch.cuda.max_memory_allocated(device)
+    steady_reserved = torch.cuda.max_memory_reserved(device)
+    result["steady_peak_memory_gib"] = steady_alloc / 2**30
+    result["steady_peak_reserved_gib"] = steady_reserved / 2**30
+    result["clocks_steady"] = clocks()
     if FALLBACK_RECORDER is not None and fb_before is not None:
         fb_after = FALLBACK_RECORDER.summary()["execution"]
         result["fallback_steady_per_step"] = {
@@ -489,7 +546,23 @@ try:
         }
     stage = "kernel_census"
     result["gpu_kernels"] = kernel_census(instance.step)
-    result["peak_memory_gib"] = torch.cuda.max_memory_allocated(device) / 2**30
+    gpu_med = result["steady_gpu_ms"]["median"]
+    kernel_ms = result["gpu_kernels"]["total_us"] / 1000.0
+    idle_gap_ms = max(0.0, gpu_med - kernel_ms)
+    result["dispatch_overhead"] = {
+        "submit_ms_median": result["steady_submit_ms"]["median"],
+        "gpu_elapsed_ms_median": gpu_med,
+        "kernel_sum_ms": kernel_ms,
+        "gpu_idle_gap_ms": idle_gap_ms,
+        "gpu_idle_gap_pct": (idle_gap_ms / gpu_med * 100.0) if gpu_med > 0 else 0.0,
+        "wall_minus_gpu_ms": result["steady_wall_ms"]["median"] - gpu_med,
+    }
+    post_alloc = torch.cuda.max_memory_allocated(device)
+    post_reserved = torch.cuda.max_memory_reserved(device)
+    result["peak_memory_gib"] = max(pre_steady_alloc, steady_alloc, post_alloc) / 2**30
+    result["peak_reserved_gib"] = (
+        max(pre_steady_reserved, steady_reserved, post_reserved) / 2**30
+    )
     result["status"] = "ok"
 except Exception as e:  # noqa: BLE001 - any failure is recorded in the result
     result["status"] = "failed"

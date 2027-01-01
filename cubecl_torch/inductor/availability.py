@@ -1,4 +1,12 @@
-"""Backend readiness, separate from compilation: never invokes a compiler."""
+"""Backend readiness, separate from compilation: never invokes a compiler.
+
+Process-lifetime assumption: native builds (launcher, metadata library,
+compiler binary, bridge shared library) and ecosystem source revisions are
+assumed fixed for the lifetime of a Python process. Rebuilding native
+components or modifying checked-in sources requires starting a fresh process;
+calling :func:`clear_cache` only discards cached ``source.check()`` metadata
+and does not reload already-loaded native shared libraries.
+"""
 
 import os
 import threading
@@ -18,7 +26,14 @@ class CubeCLBackendUnavailable(RuntimeError):
 
 
 def clear_cache() -> None:
-    """Clear the per-process verified ``source.check()`` availability cache."""
+    """Clear the per-process verified ``source.check()`` availability cache.
+
+    Intended for tests and diagnostics only. Clearing this metadata forces
+    ``source.check()`` to run again on the next ``check_available()`` call,
+    but does **not** unload or reload native shared libraries already mapped
+    into the process; rebuilding native artifacts or changing sources requires
+    a fresh process.
+    """
     with _VERIFIED_LOCK:
         _VERIFIED_SOURCE_KEYS.clear()
 

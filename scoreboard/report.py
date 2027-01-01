@@ -147,24 +147,32 @@ def cost_table(results):
         or r.get("fallback_provenance")
         for r in results.values()
     )
+    has_dispatch = any(
+        r.get("dispatch_overhead") or r.get("steady_submit_ms")
+        for r in results.values()
+    )
+    has_steady_mem = any(
+        r.get("steady_peak_memory_gib") is not None for r in results.values()
+    )
+    cols = [
+        "Workload",
+        "Path",
+        "Step GPU-elapsed ms (median)",
+        "Kernel sum ms",
+    ]
+    if has_dispatch:
+        cols.extend(["Submit ms", "Idle gap ms"])
+    cols.extend(["Generated ms", "Vendor-library ms", "Attention ms"])
     if has_fallback:
-        lines = [
-            (
-                "| Workload | Path | Step GPU-elapsed ms (median) | Kernel sum ms | Generated ms | Vendor-library ms "
-                "| Attention ms | Fallback ms | ATen/other ms | vs eager | vs Triton | First step s | Peak GiB | Output rel err "
-                "| Grad-norm rel err (max) |"
-            ),
-            "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
-        ]
-    else:
-        lines = [
-            (
-                "| Workload | Path | Step GPU-elapsed ms (median) | Kernel sum ms | Generated ms | Vendor-library ms "
-                "| Attention ms | ATen/other ms | vs eager | vs Triton | First step s | Peak GiB | Output rel err "
-                "| Grad-norm rel err (max) |"
-            ),
-            "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
-        ]
+        cols.append("Fallback ms")
+    cols.extend(["ATen/other ms", "vs eager", "vs Triton", "First step s", "Peak GiB"])
+    if has_steady_mem:
+        cols.append("Steady GiB")
+    cols.extend(["Output rel err", "Grad-norm rel err (max)"])
+    lines = [
+        "| " + " | ".join(cols) + " |",
+        "|" + "|".join("---" for _ in cols) + "|",
+    ]
     for (w, p), r in sorted(
         results.items(), key=lambda kv: (kv[0][0], PATHS.index(kv[0][1]))
     ):
@@ -176,15 +184,46 @@ def cost_table(results):
         ratio = {q: f"{step / v:.2f}×" if step and v else "–" for q, v in ref.items()}
         kernels = r.get("gpu_kernels") or {}
         c = r.get("correctness") or {}
-        fb_col = (
-            f" {ms(class_us(r, lambda k: k == 'fallback'))} |" if has_fallback else ""
+        disp = r.get("dispatch_overhead") or {}
+        row = [
+            w,
+            p,
+            fmt(step, ".1f"),
+            ms(kernels.get("total_us")),
+        ]
+        if has_dispatch:
+            submit_med = disp.get("submit_ms_median")
+            if submit_med is None:
+                submit_med = (r.get("steady_submit_ms") or {}).get("median")
+            idle_ms = disp.get("gpu_idle_gap_ms")
+            row.extend([fmt(submit_med, ".1f"), fmt(idle_ms, ".1f")])
+        row.extend(
+            [
+                ms(class_us(r, lambda k: k.startswith(("triton_", "cubecl")))),
+                ms(class_us(r, lambda k: k == "vendor_library")),
+                ms(class_us(r, lambda k: k == "attention")),
+            ]
         )
-        lines.append(
-            f"| {w} | {p} | {fmt(step, '.1f')} | {ms(kernels.get('total_us'))} | "
-            f"{ms(class_us(r, lambda k: k.startswith(('triton_', 'cubecl'))))} | {ms(class_us(r, lambda k: k == 'vendor_library'))} | "
-            f"{ms(class_us(r, lambda k: k == 'attention'))} |{fb_col} {ms(class_us(r, lambda k: k == 'aten_other'))} | {ratio['eager']} | {ratio['triton']} | {fmt(r.get('first_step_s'), '.1f')} | "
-            f"{fmt(r.get('peak_memory_gib'), '.1f')} | {fmt(c.get('output_rel_l2_max'))} | {fmt(c.get('grad_norm_rel_max'))} |"
+        if has_fallback:
+            row.append(ms(class_us(r, lambda k: k == "fallback")))
+        row.extend(
+            [
+                ms(class_us(r, lambda k: k == "aten_other")),
+                ratio["eager"],
+                ratio["triton"],
+                fmt(r.get("first_step_s"), ".1f"),
+                fmt(r.get("peak_memory_gib"), ".1f"),
+            ]
         )
+        if has_steady_mem:
+            row.append(fmt(r.get("steady_peak_memory_gib"), ".1f"))
+        row.extend(
+            [
+                fmt(c.get("output_rel_l2_max")),
+                fmt(c.get("grad_norm_rel_max")),
+            ]
+        )
+        lines.append("| " + " | ".join(row) + " |")
     return "\n".join(lines)
 
 
@@ -233,6 +272,12 @@ def notes(results):
         if kernels.get("cuda_graph_launches"):
             out.append(
                 f"- {w}/{p}: {kernels['cuda_graph_launches']} cudaGraphLaunch calls in the profiled step"
+            )
+        env = r.get("environment") or {}
+        if p == "cubecl" and env.get("pointwise_deterministic") is not None:
+            out.append(
+                f"- {w}/{p}: pointwise_deterministic={env['pointwise_deterministic']}, "
+                f"fast_dispatch={env.get('fast_dispatch_available')}"
             )
     devices = {r["environment"].get("device") for r in results.values()}
     clocks = {
