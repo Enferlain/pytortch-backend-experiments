@@ -75,7 +75,7 @@ from cubecl_torch.inductor.reduction_policy import (
 )
 from cubecl_torch.inductor.timing import KernelBenchmarker
 from cubecl_torch.runtime import cache as artifact_cache
-from cubecl_torch.runtime import validation
+from cubecl_torch.runtime import fast_dispatch, validation
 from cubecl_torch.runtime.bridge import BridgeError
 from cubecl_torch.runtime.launch import _capturing
 from cubecl_torch.runtime.validation import ALIGN_CLASS, I64_LIMIT
@@ -308,7 +308,32 @@ def _policy_fallback_plan(semantic, plans):
     return fallback
 
 
-class AutotunedKernel:
+def _collect_expr_scalar_slots(expr, slots):
+    if isinstance(expr, dict):
+        if expr.get("op") in ("scalar", "scalar_value") and "slot" in expr:
+            slot = int(expr["slot"])
+            if slot >= 0:
+                slots.add(slot)
+        for v in expr.values():
+            _collect_expr_scalar_slots(v, slots)
+    elif isinstance(expr, (list, tuple)):
+        for item in expr:
+            _collect_expr_scalar_slots(item, slots)
+
+
+def _semantic_key_slots(semantic, geom_slots):
+    """Full union of scalar slots affecting layout, extent, guards, grid,
+    write-confinement, info-scalars, and legality proofs (F01)."""
+    slots = set(geom_slots)
+    _collect_expr_scalar_slots(semantic.get("ops"), slots)
+    _collect_expr_scalar_slots(semantic.get("buffers"), slots)
+    for k in ("numel", "outer", "reduction_extent"):
+        if k in semantic:
+            _collect_expr_scalar_slots(semantic[k], slots)
+    return tuple(sorted(slots))
+
+
+class AutotunedKernel(fast_dispatch.FastDispatchBase):
     def __init__(
         self,
         semantic,
@@ -330,7 +355,9 @@ class AutotunedKernel:
             semantic.get("ops", []),
             reduction=semantic.get("schema") == 3,
         )
-        self.semantic, self.device, self.policy = semantic, device, policy
+        self.semantic, self.device = semantic, device
+        self._policy = policy
+        self._diagnostic_bypass = policy.endswith("_diagnostic")
         self.numerics = numerics
         from cubecl_torch.compiler.column_plan import semantic_reason as column_reason
 
@@ -355,7 +382,9 @@ class AutotunedKernel:
         self._fast_dispatch_order = deque()
         self._fast_dispatch_snap = (0, {})
         self._selections = _VersionedSelections(self._lock, self._on_selection_mutate)
-        self.last = None
+        self._last = None
+        self._winners_by_id = [None]
+        self._winner_ids = {}
         self._baseline_fast = None
         self._local_keys = {}
         self._local_keys_order = deque()
@@ -397,6 +426,7 @@ class AutotunedKernel:
         self._num_scalars = len(scalar_decls)
         self._num_tensors = len(semantic.get("buffers") or ())
         self._scalar_is_positive = tuple(bool(s.get("positive")) for s in scalar_decls)
+        self._scalar_is_float = tuple(s.get("dtype") == "float64" for s in scalar_decls)
         extra_slots = (
             (0, 1)
             if (self._column_template or self.reduction_context is not None)
@@ -406,6 +436,65 @@ class AutotunedKernel:
         self._geom_slots = validation.geometry_scalar_slots(
             semantic, self.layouts, extra_slots=extra_slots
         )
+        self._fast_key_slots = _semantic_key_slots(semantic, self._geom_slots)
+        self._fast_enabled = bool(
+            self._fast_init(
+                kernels.device_index(device),
+                self._num_tensors,
+                self._num_scalars,
+                self._fast_key_slots,
+                self._scalar_is_float,
+                self._scalar_is_positive,
+            )
+        )
+        if self._diagnostic_bypass:
+            self._fast_bypass_enter()
+
+    @property
+    def policy(self):
+        return self._policy
+
+    @policy.setter
+    def policy(self, value):
+        with self._lock:
+            if value == self._policy:
+                return
+            self._policy = value
+            is_diag = value.endswith("_diagnostic")
+            if is_diag != self._diagnostic_bypass:
+                if is_diag:
+                    self._fast_bypass_enter()
+                else:
+                    self._fast_bypass_exit()
+                self._diagnostic_bypass = is_diag
+            self._on_selection_mutate()
+
+    def _winner_id(self, compiled_winner):
+        wid = self._winner_ids.get(compiled_winner)
+        if wid is not None:
+            return wid
+        with self._lock:
+            wid = self._winner_ids.get(compiled_winner)
+            if wid is None:
+                wid = len(self._winners_by_id)
+                self._winners_by_id.append(compiled_winner)
+                self._winner_ids[compiled_winner] = wid
+            return wid
+
+    @property
+    def last(self):
+        wid = self._fast_last_winner_id()
+        if wid:
+            return self._winners_by_id[wid]
+        return self._last
+
+    @last.setter
+    def last(self, value):
+        self._last = value
+        if value is None:
+            self._fast_set_last_winner(0)
+        else:
+            self._fast_set_last_winner(self._winner_id(value))
 
     @property
     def selections(self):
@@ -421,11 +510,12 @@ class AutotunedKernel:
 
     @property
     def selection_hits(self):
-        return self._selection_hits_counter.value
+        return self._selection_hits_counter.value + self._fast_selection_hits()
 
     @selection_hits.setter
     def selection_hits(self, value):
         self._selection_hits_counter.set(value)
+        self._fast_reset_selection_hits()
 
     def _on_selection_mutate(self):
         with self._lock:
@@ -433,6 +523,89 @@ class AutotunedKernel:
             self._fast_dispatch.clear()
             self._fast_dispatch_order.clear()
             self._fast_dispatch_snap = (self._selection_version, {})
+            self._baseline_fast = None
+            self._fast_invalidate(self._selection_version)
+
+    def _try_register_native_fast(
+        self,
+        expected_version,
+        compiled_winner,
+        scalars,
+        tensors,
+        *,
+        count_selection_hit,
+    ):
+        if (
+            not self._fast_enabled
+            or self._diagnostic_bypass
+            or not isinstance(compiled_winner, kernels.CompiledKernel)
+            or tracing()
+        ):
+            return
+        lk = compiled_winner.kernel
+        if (
+            not lk._fast_enabled
+            or lk._external_launch_check
+            or not set(lk._fast_key_slots).issubset(self._fast_key_slots)
+        ):
+            return
+        if len(scalars) != self._num_scalars or len(tensors) != self._num_tensors:
+            return
+        try:
+            packed = validation.pack_scalars(
+                scalars, lk._float, lk._positive, check_domain=True
+            )
+        except (TypeError, ValueError, OverflowError):
+            return
+        (
+            _layouts,
+            n,
+            _expected,
+            _storage_spans,
+            span_elems_tuple,
+            grid,
+            _span_bytes,
+            _views,
+        ) = lk._layout(packed)
+        if not n or not grid:
+            return
+        info = lk._eval_info_scalars(packed)
+        entry = lk._metadata_snap.get((span_elems_tuple, info))
+        if entry is None or not entry.complete:
+            return
+        built = lk._build_native_contract(packed, entry)
+        if built is None:
+            return
+        key_vals = tuple(packed[i] for i in self._fast_key_slots)
+        align_key = tuple(ALIGN_CLASS[t.data_ptr() & 15] for t in tensors)
+        (
+            logical_n,
+            specs,
+            handle_val,
+            stage5_ptr,
+            grid_val,
+            block_val,
+            shared_val,
+            meta_tensor,
+            rec_default,
+        ) = built
+        self._fast_register_native(
+            expected_version,
+            self._winner_id(compiled_winner),
+            logical_n,
+            key_vals,
+            align_key,
+            specs,
+            handle_val,
+            stage5_ptr,
+            grid_val,
+            block_val,
+            shared_val,
+            meta_tensor,
+            rec_default,
+            1 if count_selection_hit else 0,
+            lk,
+        )
 
     def _extract_geom_key(self, scalars):
         if not self._geom_slots:
@@ -513,7 +686,7 @@ class AutotunedKernel:
                 )
             return self.compiled[plan]
 
-    def __call__(self, scalars, *tensors):
+    def _call_slow(self, scalars, *tensors):
         policy = self.policy
         if policy == "first_use" and not self.effect_bypass:
             snap_version, snap_table = self._fast_dispatch_snap
@@ -536,15 +709,31 @@ class AutotunedKernel:
                             EVENTS.append({"event": "selection_hit", "key": key})
                         if self.last is not compiled_winner:
                             self.last = compiled_winner
+                        self._try_register_native_fast(
+                            snap_version,
+                            compiled_winner,
+                            scalars,
+                            tensors,
+                            count_selection_hit=True,
+                        )
                         return result
         elif (policy == "baseline" or self.effect_bypass) and not policy.endswith(
             "_diagnostic"
         ):
             baseline_fast = self._baseline_fast
             if baseline_fast is not None:
+                ver = self._selection_version
                 if self.last is not baseline_fast:
                     self.last = baseline_fast
-                return baseline_fast(scalars, *tensors)
+                result = baseline_fast(scalars, *tensors)
+                self._try_register_native_fast(
+                    ver,
+                    baseline_fast,
+                    scalars,
+                    tensors,
+                    count_selection_hit=False,
+                )
+                return result
 
         with self._lock:
             policy = self.policy
@@ -596,6 +785,10 @@ class AutotunedKernel:
                     return self.last(scalars, *tensors)
 
             baseline = self.compile(self.baseline_plan)
+            version = self._selection_version
+            bypass = True
+            store_selection = False
+            fast_key = None
             # Delegate malformed argument counts or runtime scalars directly to
             # baseline's unified contract validator so exact LaunchContractError
             # is always raised rather than leaking raw TypeError/ValueError.
@@ -840,7 +1033,28 @@ class AutotunedKernel:
                                 )
                             if self.last is not compiled_winner:
                                 self.last = compiled_winner
-        return compiled_winner(launch_scalars, *tensors)
+        result = compiled_winner(launch_scalars, *tensors)
+        if policy == "first_use" and not self.effect_bypass:
+            if not bypass and store_selection and fast_key is not None:
+                self._try_register_native_fast(
+                    version,
+                    compiled_winner,
+                    launch_scalars,
+                    tensors,
+                    count_selection_hit=True,
+                )
+        elif (policy == "baseline" or self.effect_bypass) and not policy.endswith(
+            "_diagnostic"
+        ):
+            if self._baseline_fast is compiled_winner:
+                self._try_register_native_fast(
+                    version,
+                    compiled_winner,
+                    launch_scalars,
+                    tensors,
+                    count_selection_hit=False,
+                )
+        return result
 
     def select(self, key, key_data, plans, rejected, scalars, tensors, baseline):
         directory = artifact_cache.cache_root() / "tuning" / key

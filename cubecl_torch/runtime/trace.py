@@ -10,11 +10,15 @@ from collections import deque
 from contextlib import contextmanager
 from contextvars import ContextVar
 
+from cubecl_torch.runtime import fast_dispatch
+
 LIMIT = 10000
 EVENTS = deque(maxlen=LIMIT)
-_ENABLED = ContextVar(
-    "cubecl_torch_trace", default=os.environ.get("CUBECL_TORCH_TRACE") == "1"
-)
+_DEFAULT_ENABLED = os.environ.get("CUBECL_TORCH_TRACE") == "1"
+_ENABLED = ContextVar("cubecl_torch_trace", default=_DEFAULT_ENABLED)
+
+if _DEFAULT_ENABLED:
+    fast_dispatch.tracing_enter()
 
 
 def enabled():
@@ -28,8 +32,13 @@ def record(event):
 
 @contextmanager
 def scoped(on=True):
-    token = _ENABLED.set(bool(on))
+    flag = bool(on)
+    if flag:
+        fast_dispatch.tracing_enter()
+    token = _ENABLED.set(flag)
     try:
         yield
     finally:
         _ENABLED.reset(token)
+        if flag:
+            fast_dispatch.tracing_exit()

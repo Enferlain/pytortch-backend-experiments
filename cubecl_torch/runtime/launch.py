@@ -22,9 +22,10 @@ from contextlib import contextmanager
 
 import torch
 
-from cubecl_torch.runtime import dtypes, native, trace, validation
+from cubecl_torch.runtime import dtypes, fast_dispatch, native, trace, validation
 from cubecl_torch.runtime.artifact import check_provenance
 from cubecl_torch.runtime.rules import RuleDomainError, evaluate
+from cubecl_torch.runtime.validation import ALIGN_CLASS
 
 _STORAGE_DTYPE_NAMES = (
     "float32",
@@ -233,7 +234,16 @@ def _geometry_scalar_slots(artifact):
     return tuple(sorted(slots))
 
 
-class LoadedKernel:
+def _native_key_slots(artifact):
+    """Full union of scalar slots affecting layout, extent, guards, grid,
+    write-confinement, and metadata info words (F01)."""
+    slots = set(_geometry_scalar_slots(artifact))
+    for rule in artifact.info_scalars:
+        validation.rule_scalar_slots(rule, slots)
+    return tuple(sorted(slots))
+
+
+class LoadedKernel(fast_dispatch.FastDispatchBase):
     """An artifact loaded on one device.
 
     ``launch_check(scalars, tensors)`` is an optional front-end admission hook
@@ -245,7 +255,10 @@ class LoadedKernel:
         check_provenance(artifact.provenance)
         _check_signature(artifact)
         self.artifact = artifact
-        self.launch_check = launch_check
+        self._launch_check_fn = None
+        self._provable_aligns = None
+        self._external_launch_check = False
+        self._fast_version = 0
         if isinstance(device, int):
             self.device = torch.device("cuda", device)
         elif device.index is None:
@@ -350,6 +363,21 @@ class LoadedKernel:
         self._prepared = None
         self._in_prepared = False
         self._for_batch_tid = 0
+        self._fast_key_slots = _native_key_slots(artifact)
+        self._stage5_launch_ptr = int(
+            C.cast(self.native.stage5_launch, C.c_void_p).value
+        )
+        self._fast_enabled = bool(
+            self._fast_init(
+                self._device_index,
+                self._num_tensors,
+                self._num_scalars,
+                self._fast_key_slots,
+                self._float,
+                self._positive,
+            )
+        )
+        self.launch_check = launch_check
 
         # Precompute geometry-invariant layout when no geometry/guard/grid rule
         # depends on runtime scalars (static kernels and operand-scalar-only kernels).
@@ -361,8 +389,113 @@ class LoadedKernel:
                 self._static_layout = None
 
     @property
+    def launch_check(self):
+        return self._launch_check_fn
+
+    @launch_check.setter
+    def launch_check(self, hook):
+        with self._lock:
+            provable = (
+                getattr(hook, "_cubecl_provable_aligns", None)
+                if hook is not None
+                else None
+            )
+            is_external = hook is not None and provable is None
+            if is_external != self._external_launch_check:
+                if is_external:
+                    self._fast_bypass_enter()
+                else:
+                    self._fast_bypass_exit()
+                self._external_launch_check = is_external
+            if provable != self._provable_aligns or is_external:
+                self._fast_version += 1
+                self._fast_invalidate(self._fast_version)
+            self._launch_check_fn = hook
+            self._provable_aligns = provable
+
+    @property
     def launch_count(self):
-        return self._launch_counter.value
+        return self._launch_counter.value + self._fast_launch_count()
+
+    def _build_native_contract(self, packed_scalars, entry):
+        """Build immutable resolved native PTX contract tuple for C++ fast
+        dispatch, or ``None`` if the contract form is unsupported."""
+        if (
+            not self._fast_enabled
+            or self._external_launch_check
+            or entry is None
+            or not entry.complete
+        ):
+            return None
+        (
+            layouts,
+            n,
+            expected,
+            storage_spans,
+            _span_elems,
+            grid,
+            _span_bytes,
+            views_tuple,
+        ) = self._layout(packed_scalars)
+        if not n or not grid:
+            return None
+        exp_map = {}
+        for buf, numel, _msg in expected:
+            idx = self._num_tensors + buf if buf < 0 else buf
+            val = int(numel)
+            if idx in exp_map and exp_map[idx] != val:
+                return None
+            exp_map[idx] = val
+        sspan_map = {}
+        for buf, declared, _msg in storage_spans:
+            prev = sspan_map.get(buf, -1)
+            sspan_map[buf] = max(prev, int(declared))
+        provable = self._provable_aligns
+        specs = []
+        for i, (
+            size,
+            stride,
+            _off,
+            _se,
+            s_bytes,
+            dtype,
+            elem_size,
+            lay_err,
+            align,
+        ) in enumerate(layouts):
+            if lay_err is not None or len(size) > 8:
+                return None
+            st_code = fast_dispatch.scalar_type_code(dtype)
+            if st_code is None:
+                return None
+            req_align = int(align)
+            if provable is not None:
+                req_align = max(req_align, int(provable[i]))
+            specs.append(
+                (
+                    st_code,
+                    int(elem_size),
+                    req_align,
+                    1 if i in self._outputs_set else 0,
+                    1 if views_tuple[i] is not None else 0,
+                    tuple(int(s) for s in size),
+                    tuple(int(s) for s in stride),
+                    int(s_bytes),
+                    int(exp_map.get(i, -1)),
+                    int(sspan_map.get(i, -1)),
+                )
+            )
+        return (
+            int(n),
+            tuple(specs),
+            int(self.handle.value),
+            self._stage5_launch_ptr,
+            int(grid),
+            tuple(int(d) for d in self.artifact.launch.block),
+            int(self._shared),
+            entry.tensor,
+            1 if RECORD_STREAM else 0,
+        )
 
     def slots(self, scalars):
         """Launch scalars as i64 metadata slot values (float64 values as their bits)."""
@@ -670,7 +803,8 @@ class LoadedKernel:
         )
         return packed, n, pointers, span_bytes
 
-    def __call__(self, scalars, *tensors, record_stream=None):
+    def _call_slow(self, scalars, *tensors, record_stream=None):
+        fast_version = self._fast_version
         dev_idx = self._device_index
         prev = torch._C._cuda_getDevice()
         bound = _tls_bound_devices()
@@ -679,7 +813,9 @@ class LoadedKernel:
             bound.add(dev_idx)
         try:
             capturing = torch._C._cuda_isCurrentStreamCapturing()
-            key, n, pointers, grid = self._validate(scalars, tensors)
+            packed, key, n, pointers, _span_bytes, grid = self._validate_core(
+                scalars, tensors
+            )
             if self.launch_check is not None:
                 self.launch_check(scalars, tensors)
             result = self._enqueue(
@@ -704,6 +840,49 @@ class LoadedKernel:
                         "pointers": list(pointers),
                     }
                 )
+            elif (
+                not capturing
+                and record_stream is None
+                and not self._for_batch_tid
+                and self._fast_enabled
+                and not self._external_launch_check
+                and n
+                and grid
+            ):
+                entry = self._metadata_snap.get(key)
+                if entry is not None and entry.complete:
+                    built = self._build_native_contract(packed, entry)
+                    if built is not None:
+                        key_vals = tuple(packed[i] for i in self._fast_key_slots)
+                        align_key = tuple(ALIGN_CLASS[p & 15] for p in pointers)
+                        (
+                            logical_n,
+                            specs,
+                            handle_val,
+                            stage5_ptr,
+                            grid_val,
+                            block_val,
+                            shared_val,
+                            meta_tensor,
+                            rec_default,
+                        ) = built
+                        self._fast_register_native(
+                            fast_version,
+                            0,
+                            logical_n,
+                            key_vals,
+                            align_key,
+                            specs,
+                            handle_val,
+                            stage5_ptr,
+                            grid_val,
+                            block_val,
+                            shared_val,
+                            meta_tensor,
+                            rec_default,
+                            0,
+                            None,
+                        )
             return result
         finally:
             if prev != dev_idx:
@@ -823,12 +1002,14 @@ class LoadedKernel:
             if self._in_prepared:
                 raise ValueError("nested prepared timing scope")
             self._in_prepared = True
+            self._fast_bypass_enter()
             self._for_batch_tid = threading.get_ident()
             try:
                 try:
                     self(scalars, *tensors)
                 finally:
                     self._for_batch_tid = 0
+                    self._fast_bypass_exit()
                 yield self
             finally:
                 self._in_prepared = False

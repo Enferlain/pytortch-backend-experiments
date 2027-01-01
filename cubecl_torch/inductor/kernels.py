@@ -23,6 +23,41 @@ _LOCK = threading.Lock()
 COMPILER_INVOCATIONS = 0
 
 
+def _provable_vector_aligns(plan, semantic):
+    """Per-buffer pointer alignments required by ``legality.reason`` for
+    vector/final plans, or ``None`` if not provable by alignment + key slots."""
+    num_buffers = len(semantic["buffers"])
+    if plan.vector_width == 1:
+        # FINAL9 structural/numerical legality depends only on static semantic
+        # facts and geometry scalars (no pointer alignment beyond artifact).
+        return (1,) * num_buffers
+    from cubecl_torch.inductor.legality import vector_element_stores
+    from cubecl_torch.runtime import dtypes
+
+    width = plan.vector_width
+    reduction = semantic["schema"] == 3
+    vec_stores = vector_element_stores(semantic) if reduction else True
+    req = [1] * num_buffers
+    for op in semantic["ops"]:
+        if op["op"] not in ("load", "store"):
+            continue
+        if (
+            reduction
+            and op["op"] == "store"
+            and (op.get("iteration_scope") == "outer" or not vec_stores)
+        ):
+            continue
+        if not reduction and op["op"] == "load" and op["index"]["op"] == "constant":
+            continue
+        dtype_name = op.get("dtype")
+        if dtype_name not in dtypes.BY_NAME:
+            return None
+        elem_size = dtypes.BY_NAME[dtype_name].itemsize
+        buf = op["buffer"]
+        req[buf] = max(req[buf], min(16, width * elem_size))
+    return tuple(req)
+
+
 def _launch_check(plan, semantic):
     if plan.vector_width == 1 and plan.strategy != FINAL9:
         return None
@@ -41,6 +76,7 @@ def _launch_check(plan, semantic):
         if why:
             raise ValueError(f"unsupported {kind} physical contract: " + why)
 
+    check._cubecl_provable_aligns = _provable_vector_aligns(plan, semantic)
     return check, state
 
 

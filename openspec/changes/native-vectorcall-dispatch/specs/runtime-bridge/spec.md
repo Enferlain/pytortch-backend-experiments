@@ -16,8 +16,8 @@ stale-handle recovery, workspace binding, stream ordering, and capture safety.
 
 #### Scenario: Guaranteed pre-enqueue stale-handle invalidation and recovery
 
-- **WHEN** a prepared handle referenced by a fast-dispatch entry has been evicted or released from the bridge handle table before invocation
-- **THEN** the native bridge rejects the handle strictly before stream binding, allocator work, or GPU submission, the fast path evicts the stale entry and falls back to Python to re-prepare and launch once, and the resulting output is exact with no duplicate kernel execution
+- **WHEN** a prepared handle referenced by a fast-dispatch entry has been evicted or released from the bridge handle table before invocation (including workspace-bearing paths where internal throwaway workspace allocation/zeroing may precede handle lookup under PyTorch caching-allocator stream lifetime)
+- **THEN** the native bridge rejects the handle strictly before submitting any user-operation kernel or user-visible effects, the fast path evicts the stale entry and falls back to Python to re-prepare and launch once, and the resulting output is exact with zero duplicate user-operation execution
 
 #### Scenario: Non-stale bridge execution errors are never retried
 
