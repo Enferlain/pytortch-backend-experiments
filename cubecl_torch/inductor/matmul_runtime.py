@@ -327,6 +327,8 @@ class _MatmulStandaloneRunner(fast_dispatch.TemplateDispatchBase):
         self, lhs: torch.Tensor, rhs: torch.Tensor, out: torch.Tensor
     ) -> None:
         epoch = fast_dispatch.matmul_cache_epoch()
+        if any(t.is_neg() or t.is_conj() for t in (lhs, rhs, out)):
+            raise BridgeError("matmul tensors cannot be lazy neg or conj views")
         if out.numel() == 0:
             return
         k_dim = lhs.shape[-1]
@@ -502,6 +504,14 @@ class _MatmulFusedRunner(fast_dispatch.TemplateDispatchBase):
         *epilogue_tensors: torch.Tensor,
     ) -> None:
         epoch = fast_dispatch.matmul_cache_epoch()
+        if (
+            lhs.is_neg()
+            or lhs.is_conj()
+            or rhs.is_neg()
+            or rhs.is_conj()
+            or any(t.is_neg() or t.is_conj() for t in epilogue_tensors)
+        ):
+            raise BridgeError("matmul tensors cannot be lazy neg or conj views")
         m_dim = lhs.shape[-2]
         k_dim = lhs.shape[-1]
         n_dim = rhs.shape[-1]

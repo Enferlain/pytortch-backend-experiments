@@ -740,6 +740,11 @@ class LoadedKernel(fast_dispatch.FastDispatchBase):
                     "device",
                     f"runtime tensor on {tensor.device}, kernel loaded on {target_device}",
                 )
+            if tensor.is_neg() or tensor.is_conj():
+                raise LaunchContractError(
+                    "layout",
+                    "runtime tensor cannot be a lazy neg or conj view",
+                )
             if tensor.dtype != dtype:
                 raise LaunchContractError(
                     "dtype",

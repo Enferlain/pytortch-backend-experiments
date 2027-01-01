@@ -238,6 +238,8 @@ class _ConvStandaloneRunner(fast_dispatch.TemplateDispatchBase):
         self, lhs: torch.Tensor, rhs: torch.Tensor, out: torch.Tensor
     ) -> None:
         epoch = fast_dispatch.conv_cache_epoch()
+        if any(t.is_neg() or t.is_conj() for t in (lhs, rhs, out)):
+            raise BridgeError("conv tensors cannot be lazy neg or conj views")
         if out.numel() == 0:
             return
         lhs_nhwc, lhs_copied = _to_nhwc_view(lhs)
@@ -420,6 +422,14 @@ class _ConvFusedRunner(fast_dispatch.TemplateDispatchBase):
         *epilogue_tensors: torch.Tensor,
     ) -> None:
         epoch = fast_dispatch.conv_cache_epoch()
+        if (
+            lhs.is_neg()
+            or lhs.is_conj()
+            or rhs.is_neg()
+            or rhs.is_conj()
+            or any(t.is_neg() or t.is_conj() for t in epilogue_tensors)
+        ):
+            raise BridgeError("conv tensors cannot be lazy neg or conj views")
         out_nchw_int = (
             int(out_nchw_shape[0]),
             int(out_nchw_shape[1]),

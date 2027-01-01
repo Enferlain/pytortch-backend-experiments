@@ -1306,6 +1306,10 @@ class BridgedScanKernel(fast_dispatch.FastDispatchBase):
                     raise ValueError(
                         f"scan tensor {idx} on {tensor.device}, expected {target_dev}"
                     )
+                if tensor.is_neg() or tensor.is_conj():
+                    raise ValueError(
+                        f"scan tensor {idx} cannot be a lazy neg or conj view"
+                    )
                 if tensor.dtype != expected_dt:
                     raise ValueError(
                         f"scan tensor {idx} dtype {tensor.dtype}, expected {expected_dt}"
@@ -1361,6 +1365,10 @@ class BridgedScanKernel(fast_dispatch.FastDispatchBase):
                 if tensor.device != target_dev:
                     raise ValueError(
                         f"scan tensor {idx} on {tensor.device}, expected {target_dev}"
+                    )
+                if tensor.is_neg() or tensor.is_conj():
+                    raise ValueError(
+                        f"scan tensor {idx} cannot be a lazy neg or conj view"
                     )
                 if tensor.dtype != expected_dt:
                     raise ValueError(
@@ -1755,6 +1763,10 @@ class BridgedSortKernel(fast_dispatch.FastDispatchBase):
                     raise ValueError(
                         f"sort tensor {idx} on {tensor.device}, expected {target_dev}"
                     )
+                if tensor.is_neg() or tensor.is_conj():
+                    raise ValueError(
+                        f"sort tensor {idx} cannot be a lazy neg or conj view"
+                    )
                 if tensor.dtype != expected_dt:
                     raise ValueError(
                         f"sort tensor {idx} dtype {tensor.dtype}, expected {expected_dt}"
@@ -1810,6 +1822,10 @@ class BridgedSortKernel(fast_dispatch.FastDispatchBase):
                 if tensor.device != target_dev:
                     raise ValueError(
                         f"sort tensor {idx} on {tensor.device}, expected {target_dev}"
+                    )
+                if tensor.is_neg() or tensor.is_conj():
+                    raise ValueError(
+                        f"sort tensor {idx} cannot be a lazy neg or conj view"
                     )
                 if tensor.dtype != expected_dt:
                     raise ValueError(

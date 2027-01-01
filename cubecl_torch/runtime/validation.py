@@ -1408,6 +1408,10 @@ def validate_bridged_direct_launch(
             raise error_cls(
                 f"{kind} tensor {idx} on {tensor.device}, expected {target_dev}"
             )
+        if tensor.is_neg() or tensor.is_conj():
+            raise error_cls(f"{kind} tensor {idx} cannot be a lazy neg or conj view")
+        if tensor.is_neg() or tensor.is_conj():
+            raise error_cls(f"{kind} tensor {idx} cannot be a lazy neg or conj view")
         dt_name = buf.get("dtype")
         if dt_name not in dtypes_mod.BY_NAME:
             raise error_cls(f"{kind} buffer {idx} unknown dtype {dt_name!r}")
@@ -1586,6 +1590,10 @@ def validate_fused_epilogue_contract(
     for idx, (t, buf) in enumerate(zip(epilogue_tensors, buffers, strict=True)):
         if not t.is_cuda or t.device.index != device_index:
             raise error_cls(f"epilogue tensor {idx} must be on cuda:{device_index}")
+        if t.is_neg() or t.is_conj():
+            raise error_cls(f"epilogue tensor {idx} cannot be a lazy neg or conj view")
+        if t.is_neg() or t.is_conj():
+            raise error_cls(f"epilogue tensor {idx} cannot be a lazy neg or conj view")
         dt_name = buf.get("dtype") if isinstance(buf, dict) else None
         if dt_name not in dtypes_mod.BY_NAME:
             raise error_cls(f"epilogue buffer {idx} unknown dtype {dt_name!r}")

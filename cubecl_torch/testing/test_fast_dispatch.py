@@ -2152,18 +2152,20 @@ nested_t = torch.nested.nested_tensor(
     dtype=torch.float32,
 )
 neg_view = torch._neg_view(a)
-for label, bad in [
-    ("sparse_coo", sparse_coo),
-    ("sparse_csr", sparse_csr),
-    ("meta", meta_t),
-    ("nested", nested_t),
+neg_sum = torch._neg_view(x_sum)
+for label, bad_add, bad_sum in [
+    ("sparse_coo", sparse_coo, sparse_coo),
+    ("sparse_csr", sparse_csr, sparse_csr),
+    ("meta", meta_t, meta_t),
+    ("nested", nested_t, nested_t),
+    ("neg_view", neg_view, neg_sum),
 ]:
-    assert type(bad) is torch.Tensor, f"{label} expected exact torch.Tensor"
+    assert type(bad_add) is torch.Tensor, f"{label} expected exact torch.Tensor"
     for disp_name, disp, call_fn, lc_fn in [
-        ("ak_add", ak_add, lambda t=bad: ak_add((), t, b, out), lambda: lk_add.launch_count),
-        ("lk_add", lk_add, lambda t=bad: lk_add((), t, b, out), lambda: lk_add.launch_count),
-        ("ak_sum", ak_sum, lambda t=bad: ak_sum((), t, y_sum), lambda: bk_sum.launch_count),
-        ("bk_sum", bk_sum, lambda t=bad: bk_sum((), t, y_sum), lambda: bk_sum.launch_count),
+        ("ak_add", ak_add, lambda t=bad_add: ak_add((), t, b, out), lambda: lk_add.launch_count),
+        ("lk_add", lk_add, lambda t=bad_add: lk_add((), t, b, out), lambda: lk_add.launch_count),
+        ("ak_sum", ak_sum, lambda t=bad_sum: ak_sum((), t, y_sum), lambda: bk_sum.launch_count),
+        ("bk_sum", bk_sum, lambda t=bad_sum: bk_sum((), t, y_sum), lambda: bk_sum.launch_count),
     ]:
         fb0 = disp._fast_stats()[2]
         lc0 = lc_fn()
@@ -2177,14 +2179,6 @@ for label, bad in [
         assert disp._fast_stats()[2] == fb0 + 1, f"{disp_name} did not fallback pre-submission on {label}"
         assert lc_fn() == lc0, f"{disp_name} submitted kernel on {label}!"
         assert bridge.launch_count() == bc0, f"{disp_name} submitted bridged launch on {label}!"
-
-# Lazy neg view: must conservatively bail pre-submission (never hit C++ fast path directly)
-fb_nv = ak_add._fast_stats()[2]
-try:
-    ak_add((), neg_view, b, out)
-except Exception:
-    pass
-assert ak_add._fast_stats()[2] == fb_nv + 1, "neg_view did not delegate pre-submission"
 
 # Subsequent normal calls still hit FastDispatcher fast path with 0 fallback
 sh0, _, fb0, _ = ak_add._fast_stats()
@@ -2278,18 +2272,23 @@ sparse_cv = torch.sparse_coo_tensor(
     device=dev,
 )
 meta_cv = torch.empty((2, 32, 16, 16), device="meta", dtype=torch.bfloat16)
+neg_mm = torch._neg_view(ma)
+neg_cv = torch._neg_view(cx)
 
 for label, disp, call_fn in [
     ("mm_sparse_coo", mm_runner, lambda: mm_runner(sparse_mm, mb, mo)),
     ("mm_sparse_csr", mm_runner, lambda: mm_runner(sparse_mm_csr, mb, mo)),
     ("mm_meta", mm_runner, lambda: mm_runner(meta_mm, mb, mo)),
     ("mm_nested", mm_runner, lambda: mm_runner(nested_mm, mb, mo)),
+    ("mm_neg_view", mm_runner, lambda: mm_runner(neg_mm, mb, mo)),
     ("fmm_sparse_coo", fmm_runner, lambda: fmm_runner(sparse_mm, mb, (), mbias, mres, mo)),
     ("fmm_ep_sparse_coo", fmm_runner, lambda: fmm_runner(ma, mb, (), sparse_mm, mres, mo)),
     ("fmm_meta", fmm_runner, lambda: fmm_runner(meta_mm, mb, (), mbias, mres, mo)),
+    ("fmm_neg_view", fmm_runner, lambda: fmm_runner(neg_mm, mb, (), mbias, mres, mo)),
     ("conv_sparse_coo", conv_runner, lambda: conv_runner(sparse_cv, cw, co)),
     ("conv_meta", conv_runner, lambda: conv_runner(meta_cv, cw, co)),
     ("conv_nested", conv_runner, lambda: conv_runner(nested_mm, cw, co)),
+    ("conv_neg_view", conv_runner, lambda: conv_runner(neg_cv, cw, co)),
 ]:
     lc0, fb0, _ = disp._fast_stats()
     bc0 = bridge.launch_count()

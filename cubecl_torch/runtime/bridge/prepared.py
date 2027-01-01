@@ -77,6 +77,8 @@ def validate_tensor_contract(name: str, tensor, dev: int, expected_spec: tuple) 
     exp_dtype, exp_shape, exp_stride = expected_spec
     if not tensor.is_cuda or tensor.device.index != dev:
         raise BridgeError(f"{name} tensor on {tensor.device}, expected cuda:{dev}")
+    if tensor.is_neg() or tensor.is_conj():
+        raise BridgeError(f"{name} tensor cannot be a lazy neg or conj view")
     if tensor.dtype != exp_dtype:
         raise BridgeError(
             f"{name} tensor dtype {tensor.dtype}, expected prepared dtype {exp_dtype}"
