@@ -437,6 +437,7 @@ class AutotunedKernel(fast_dispatch.FastDispatchBase):
             semantic, self.layouts, extra_slots=extra_slots
         )
         self._fast_key_slots = _semantic_key_slots(semantic, self._geom_slots)
+        self._bridged_key_slots = self._geom_slots
         self._fast_enabled = bool(
             self._fast_init(
                 kernels.device_index(device),
@@ -445,6 +446,7 @@ class AutotunedKernel(fast_dispatch.FastDispatchBase):
                 self._fast_key_slots,
                 self._scalar_is_float,
                 self._scalar_is_positive,
+                self._bridged_key_slots,
             )
         )
         if self._diagnostic_bypass:
@@ -525,6 +527,109 @@ class AutotunedKernel(fast_dispatch.FastDispatchBase):
             self._fast_dispatch_snap = (self._selection_version, {})
             self._baseline_fast = None
             self._fast_invalidate(self._selection_version)
+
+    def _try_register_fast(
+        self,
+        expected_version,
+        compiled_winner,
+        scalars,
+        tensors,
+        *,
+        count_selection_hit,
+    ):
+        if not self._fast_enabled or self._diagnostic_bypass or tracing():
+            return
+        if isinstance(compiled_winner, kernels.CompiledKernel):
+            self._try_register_native_fast(
+                expected_version,
+                compiled_winner,
+                scalars,
+                tensors,
+                count_selection_hit=count_selection_hit,
+            )
+        elif isinstance(compiled_winner, bridged.BridgedCompiled):
+            self._try_register_bridged_fast(
+                expected_version,
+                compiled_winner,
+                scalars,
+                tensors,
+                count_selection_hit=count_selection_hit,
+            )
+
+    def _try_register_bridged_fast(
+        self,
+        expected_version,
+        compiled_winner,
+        scalars,
+        tensors,
+        *,
+        count_selection_hit,
+    ):
+        bk = compiled_winner.kernel
+        if (
+            not bk._fast_enabled
+            or bk._external_launch_check
+            or not set(bk._fast_key_slots).issubset(self._bridged_key_slots)
+            or _capturing(self.device)
+        ):
+            return
+        if len(scalars) != self._num_scalars or len(tensors) != self._num_tensors:
+            return
+        lk = bk.contract
+        try:
+            packed = validation.pack_scalars(
+                scalars, lk._float, lk._positive, check_domain=True
+            )
+        except (TypeError, ValueError, OverflowError):
+            return
+        (
+            _layouts,
+            n,
+            _expected,
+            _storage_spans,
+            _span_elems,
+            _grid,
+            span_bytes,
+            _views,
+        ) = lk._layout(packed)
+        if not n:
+            return
+        ptrs = tuple(t.data_ptr() for t in tensors)
+        built = bk._build_bridged_fast_contract(packed, tensors, ptrs, span_bytes)
+        if built is None:
+            return
+        key_vals = tuple(packed[i] for i in self._bridged_key_slots)
+        align_key = tuple(ALIGN_CLASS[p & 15] for p in ptrs)
+        (
+            logical_n,
+            tensor_specs,
+            hid,
+            launch_ptr,
+            err_ptr,
+            err_cls,
+            launch_indices,
+            launch_spans,
+            pass_scalars,
+            rec_default,
+        ) = built
+        self._fast_register_bridged(
+            expected_version,
+            self._winner_id(compiled_winner),
+            logical_n,
+            key_vals,
+            align_key,
+            tensor_specs,
+            hid,
+            launch_ptr,
+            err_ptr,
+            err_cls,
+            launch_indices,
+            launch_spans,
+            pass_scalars,
+            rec_default,
+            1 if count_selection_hit else 0,
+            bk,
+        )
 
     def _try_register_native_fast(
         self,
@@ -709,7 +814,7 @@ class AutotunedKernel(fast_dispatch.FastDispatchBase):
                             EVENTS.append({"event": "selection_hit", "key": key})
                         if self.last is not compiled_winner:
                             self.last = compiled_winner
-                        self._try_register_native_fast(
+                        self._try_register_fast(
                             snap_version,
                             compiled_winner,
                             scalars,
@@ -726,7 +831,7 @@ class AutotunedKernel(fast_dispatch.FastDispatchBase):
                 if self.last is not baseline_fast:
                     self.last = baseline_fast
                 result = baseline_fast(scalars, *tensors)
-                self._try_register_native_fast(
+                self._try_register_fast(
                     ver,
                     baseline_fast,
                     scalars,
@@ -1036,7 +1141,7 @@ class AutotunedKernel(fast_dispatch.FastDispatchBase):
         result = compiled_winner(launch_scalars, *tensors)
         if policy == "first_use" and not self.effect_bypass:
             if not bypass and store_selection and fast_key is not None:
-                self._try_register_native_fast(
+                self._try_register_fast(
                     version,
                     compiled_winner,
                     launch_scalars,
@@ -1047,7 +1152,7 @@ class AutotunedKernel(fast_dispatch.FastDispatchBase):
             "_diagnostic"
         ):
             if self._baseline_fast is compiled_winner:
-                self._try_register_native_fast(
+                self._try_register_fast(
                     version,
                     compiled_winner,
                     launch_scalars,

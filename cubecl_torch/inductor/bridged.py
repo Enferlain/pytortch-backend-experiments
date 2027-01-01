@@ -11,6 +11,7 @@ CubeK routine strictly by its opaque ``plan.candidate`` name.
 """
 
 import copy
+import ctypes as C
 import json
 import threading
 from collections import deque
@@ -22,11 +23,31 @@ import torch
 from cubecl_torch.compiler.indexing import evaluate
 from cubecl_torch.compiler.plan import COMPOSED_REDUCE, CUBEK_RULE, PhysicalCandidate
 from cubecl_torch.inductor import legality
-from cubecl_torch.runtime import bridge, dtypes, rules, validation
-from cubecl_torch.runtime.launch import LaunchContractError
+from cubecl_torch.runtime import bridge, dtypes, fast_dispatch, rules, trace, validation
+from cubecl_torch.runtime.bridge import ffi as _bridge_ffi
+from cubecl_torch.runtime.launch import LaunchContractError, _capturing
+from cubecl_torch.runtime.validation import ALIGN_CLASS
 
 MAX_BRIDGED_CACHE = 256
 _NARROW_MAX_BYTES = 1 << 32
+_BRIDGE_LAUNCH_PTRS = None
+_ORIG_LAUNCH_PREPARED_RAW = bridge._launch_prepared_raw
+_ORIG_LAUNCH_PREPARED_SCAN = bridge._launch_prepared_scan_validated
+_ORIG_LAUNCH_PREPARED_SORT = bridge._launch_prepared_sort_validated
+
+
+def _bridge_launch_ptrs():
+    """Lazily resolve C function pointers for direct bridged prepared launches."""
+    global _BRIDGE_LAUNCH_PTRS
+    if _BRIDGE_LAUNCH_PTRS is None:
+        lib = _bridge_ffi._LIBRARY or _bridge_ffi.library()
+        _BRIDGE_LAUNCH_PTRS = (
+            int(C.cast(lib.bridge_launch_prepared, C.c_void_p).value),
+            int(C.cast(lib.bridge_launch_prepared_scan, C.c_void_p).value),
+            int(C.cast(lib.bridge_launch_prepared_sort, C.c_void_p).value),
+            int(C.cast(lib.bridge_last_error, C.c_void_p).value),
+        )
+    return _BRIDGE_LAUNCH_PTRS
 
 
 def _ptr_align_tuple(ptrs):
@@ -38,7 +59,7 @@ def _narrow_mask(span_bytes):
     return tuple(b <= _NARROW_MAX_BYTES for b in span_bytes)
 
 
-class BridgedKernel:
+class BridgedKernel(fast_dispatch.FastDispatchBase):
     """``LoadedKernel``'s interface over ``bridge.sum_rows_unchecked``.
 
     ``contract`` is the frozen plan's ``LoadedKernel`` for the same descriptor:
@@ -53,7 +74,6 @@ class BridgedKernel:
         self._device_index = contract._device_index
         self.resources = contract.resources
         self.attributes = {}
-        self.launch_check = contract.launch_check
         ops = semantic["ops"]
         self._input = next(op["buffer"] for op in ops if op["op"] == "load")
         self._output = next(op["buffer"] for op in ops if op["op"] == "store")
@@ -96,10 +116,50 @@ class BridgedKernel:
         )
         self._lock = threading.RLock()
         self._launch_counter = validation.ShardedCounter()
+        self._init_fast_bridged(contract.launch_check)
+
+    def _init_fast_bridged(self, launch_check):
+        self._launch_check_fn = None
+        self._external_launch_check = False
+        self._fast_version = 0
+        self._fast_key_slots = tuple(
+            sorted(set(self._geom_slots) | set(self.contract._geom_slots))
+        )
+        self._fast_enabled = bool(
+            self._fast_init(
+                self._device_index,
+                self.contract._num_tensors,
+                self.contract._num_scalars,
+                self._fast_key_slots,
+                self.contract._float,
+                self.contract._positive,
+                self._fast_key_slots,
+            )
+        )
+        self.launch_check = launch_check
+
+    @property
+    def launch_check(self):
+        return self._launch_check_fn
+
+    @launch_check.setter
+    def launch_check(self, hook):
+        with self._lock:
+            is_ext = hook is not None
+            if is_ext != self._external_launch_check:
+                if is_ext:
+                    self._fast_bypass_enter()
+                else:
+                    self._fast_bypass_exit()
+                self._external_launch_check = is_ext
+            if is_ext or hook is not self._launch_check_fn:
+                self._fast_version += 1
+                self._fast_invalidate(self._fast_version)
+            self._launch_check_fn = hook
 
     @property
     def launch_count(self):
-        return self._launch_counter.value
+        return self._launch_counter.value + self._fast_launch_count()
 
     def geometry(self, scalars):
         return self.contract.geometry(scalars)
@@ -285,15 +345,141 @@ class BridgedKernel:
         ptrs = tuple(t.data_ptr() for t in tensors)
         self._check_validated(packed, tensors, ptrs)
 
-    def __call__(self, scalars, *tensors, record_stream=None):
+    def _fast_bridged_spec(self, packed, tensors, ptrs, span_bytes):
+        """Return ``(handle_id, launch_indices, launch_spans, pass_scalars,
+        extra_req_aligns)`` for immutable fast-dispatch registration, or ``None``
+        when workspace-bearing (F03) or otherwise ineligible."""
+        rows = (
+            self._static_rows
+            if self._static_rows is not None
+            else evaluate(self._outer, packed)
+        )
+        if not rows:
+            return None
+        cols = (
+            self._static_cols
+            if self._static_cols is not None
+            else evaluate(self._extent, packed)
+        )
+        cname, _ = self._resolve_candidate(tensors, rows, cols)
+        if cname is None:
+            return None
+        inp = tensors[self._input]
+        out = tensors[self._output]
+        in_bytes = rows * cols * inp.element_size()
+        out_bytes = rows * out.element_size()
+        prep_key = (
+            rows,
+            cols,
+            inp.dtype,
+            self._acc_dtype,
+            out.dtype,
+            cname,
+            in_bytes <= _NARROW_MAX_BYTES,
+            out_bytes <= _NARROW_MAX_BYTES,
+        )
+        cached = self._prepared_handles.get(prep_key)
+        if cached is None:
+            return None
+        hid, (req_ws, _ws_bytes) = cached
+        if req_ws:
+            return None  # F03: conservatively delegate per-launch workspace paths
+        req_aligns = [1] * self.contract._num_tensors
+        req_aligns[self._input] = bridge.ALIGNMENT
+        req_aligns[self._output] = bridge.ALIGNMENT
+        return (
+            int(hid),
+            (self._input, self._output),
+            (int(in_bytes), int(out_bytes)),
+            False,
+            tuple(req_aligns),
+        )
+
+    def _build_bridged_fast_contract(self, packed, tensors, ptrs, span_bytes):
+        if (
+            not self._fast_enabled
+            or self._external_launch_check
+            or bridge._launch_prepared_raw is not _ORIG_LAUNCH_PREPARED_RAW
+        ):
+            return None
+        spec = self._fast_bridged_spec(packed, tensors, ptrs, span_bytes)
+        if spec is None:
+            return None
+        hid, launch_indices, launch_spans, pass_scalars, extra_req_aligns = spec
+        built = self.contract._build_tensor_specs(
+            packed, extra_req_aligns=extra_req_aligns
+        )
+        if built is None:
+            return None
+        logical_n, _grid, tensor_specs, _ = built
+        launch_ptr, _scan_ptr, _sort_ptr, err_ptr = _bridge_launch_ptrs()
+        return (
+            logical_n,
+            tensor_specs,
+            hid,
+            launch_ptr,
+            err_ptr,
+            bridge.BridgeError,
+            launch_indices,
+            launch_spans,
+            1 if pass_scalars else 0,
+            1 if bridge.RECORD_STREAM else 0,
+        )
+
+    def _call_slow(self, scalars, *tensors, record_stream=None):
+        fast_version = self._fast_version
         packed, _n, ptrs, span_bytes = self.contract._validate_bridge(scalars, tensors)
         self._check_validated(packed, tensors, ptrs)
         if self.launch_check is not None:
             self.launch_check(scalars, tensors)
-        if self._launch_validated(
+        launched = self._launch_validated(
             packed, tensors, ptrs, span_bytes, record_stream=record_stream
-        ):
+        )
+        if launched:
             self._launch_counter.inc()
+            if (
+                record_stream is None
+                and self._fast_enabled
+                and not self._external_launch_check
+                and not trace.enabled()
+                and not _capturing(self.device)
+            ):
+                built = self._build_bridged_fast_contract(
+                    packed, tensors, ptrs, span_bytes
+                )
+                if built is not None:
+                    key_vals = tuple(packed[i] for i in self._fast_key_slots)
+                    align_key = tuple(ALIGN_CLASS[p & 15] for p in ptrs)
+                    (
+                        logical_n,
+                        tensor_specs,
+                        hid,
+                        launch_ptr,
+                        err_ptr,
+                        err_cls,
+                        launch_indices,
+                        launch_spans,
+                        pass_scalars,
+                        rec_default,
+                    ) = built
+                    self._fast_register_bridged(
+                        fast_version,
+                        0,
+                        logical_n,
+                        key_vals,
+                        align_key,
+                        tensor_specs,
+                        hid,
+                        launch_ptr,
+                        err_ptr,
+                        err_cls,
+                        launch_indices,
+                        launch_spans,
+                        pass_scalars,
+                        rec_default,
+                        0,
+                        None,
+                    )
         return tensors[-1]
 
     def _entry(self, scalars, tensors):
@@ -334,20 +520,24 @@ class BridgedKernel:
         with self._lock, torch.cuda.device(self.device):
             if self._prepared is not None:
                 raise ValueError("nested prepared timing scope")
-            packed, _n, ptrs, span_bytes = self.contract._validate_bridge(
-                scalars, tensors
-            )
-            self._check_validated(packed, tensors, ptrs)
-            if self.launch_check is not None:
-                self.launch_check(scalars, tensors)
-            if self._launch_validated(packed, tensors, ptrs, span_bytes):
-                self._launch_counter.inc()
-            self.artifact.entry = self._entry(scalars, tensors)
-            self._prepared = (packed, tensors, ptrs, span_bytes)
+            self._fast_bypass_enter()
             try:
-                yield self
+                packed, _n, ptrs, span_bytes = self.contract._validate_bridge(
+                    scalars, tensors
+                )
+                self._check_validated(packed, tensors, ptrs)
+                if self.launch_check is not None:
+                    self.launch_check(scalars, tensors)
+                if self._launch_validated(packed, tensors, ptrs, span_bytes):
+                    self._launch_counter.inc()
+                self.artifact.entry = self._entry(scalars, tensors)
+                self._prepared = (packed, tensors, ptrs, span_bytes)
+                try:
+                    yield self
+                finally:
+                    self._prepared = None
             finally:
-                self._prepared = None
+                self._fast_bypass_exit()
 
     def observed(self):
         """The CUDA source and PTX of each kernel this kernel's prepared shapes
@@ -406,8 +596,8 @@ class FusedKernel(BridgedKernel):
         self._device_index = contract._device_index
         self.resources = contract.resources
         self.attributes = {}
-        self.launch_check = contract.launch_check
         self._semantic = semantic
+        self._geom_slots = validation.geometry_scalar_slots(semantic, layouts)
         self._outer = semantic["outer"]
         self._static_rows = (
             self._outer["value"] if self._outer.get("op") == "constant" else None
@@ -444,6 +634,30 @@ class FusedKernel(BridgedKernel):
         )
         self._lock = threading.RLock()
         self._launch_counter = validation.ShardedCounter()
+        self._init_fast_bridged(contract.launch_check)
+
+    def _fast_bridged_spec(self, packed, tensors, ptrs, span_bytes):
+        rows = (
+            self._static_rows
+            if self._static_rows is not None
+            else evaluate(self._outer, packed)
+        )
+        if not rows:
+            return None
+        prep_key = _narrow_mask(span_bytes)
+        cached = self._prepared_handles.get(prep_key)
+        if cached is None:
+            return None
+        hid, (req_ws, _ws_bytes) = cached
+        if req_ws:
+            return None  # F03: conservatively delegate per-launch workspace paths
+        return (
+            int(hid),
+            tuple(range(len(ptrs))),
+            tuple(int(b) for b in span_bytes),
+            False,
+            None,
+        )
 
     def _launch_validated(
         self, packed, tensors, ptrs, span_bytes, *, record_stream=None
@@ -543,7 +757,6 @@ class ComposedKernel(BridgedKernel):
         self._device_index = contract._device_index
         self.resources = contract.resources
         self.attributes = {}
-        self.launch_check = contract.launch_check
         self._semantic = semantic
         self._outer = semantic["outer"]
         self._raw_layouts = layouts or {}
@@ -606,6 +819,34 @@ class ComposedKernel(BridgedKernel):
         )
         self._lock = threading.RLock()
         self._launch_counter = validation.ShardedCounter()
+        self._init_fast_bridged(contract.launch_check)
+
+    def _fast_bridged_spec(self, packed, tensors, ptrs, span_bytes):
+        effects = self._semantic.get("effects")
+        if effects and (effects.get("rng") or effects.get("mutation")):
+            return None
+        align_key = _ptr_align_tuple(ptrs)
+        narrow_key = _narrow_mask(span_bytes)
+        if self._static_layout is not None:
+            if not self._static_rows:
+                return None
+            prep_key = (align_key, narrow_key)
+        else:
+            geom_key = tuple(packed[i] for i in self._geom_slots)
+            prep_key = (geom_key, align_key, narrow_key)
+        cached = self._prepared_handles.get(prep_key)
+        if cached is None:
+            return None
+        hid, rows = cached
+        if not rows:
+            return None
+        return (
+            int(hid),
+            tuple(range(len(ptrs))),
+            tuple(int(b) for b in span_bytes),
+            True,
+            None,
+        )
 
     def _resolve_candidate_fast(
         self, device, resolved_layout, lay_json, packed, *, lay_bytes=None
@@ -840,7 +1081,7 @@ class ComposedCompiled(BridgedCompiled):
         self.load_compile_ms = 0.0
 
 
-class BridgedScanKernel:
+class BridgedScanKernel(fast_dispatch.FastDispatchBase):
     """Zero-tuning deterministic CubeK scan kernel (``SingleCube``, ``SplitScan``, ``MultiPass``).
 
     Validates runtime scalars, tensor devices/dtypes/layouts/spans, and output
@@ -896,6 +1137,19 @@ class BridgedScanKernel:
         self._prepared_handles = bridge._PreparedHandleCache(self._device_index)
         self._launch_counter = validation.ShardedCounter()
         self._target_dev = torch.device("cuda", self._device_index)
+        self._fast_version = 0
+        self._fast_key_slots = validation.geometry_scalar_slots(self.semantic)
+        self._fast_enabled = bool(
+            self._fast_init(
+                self._device_index,
+                self._num_buffers,
+                self._num_scalars,
+                self._fast_key_slots,
+                self._is_float,
+                self._is_positive,
+                self._fast_key_slots,
+            )
+        )
         self._static_meta = None
         if self._num_scalars == 0:
             outer0 = int(rules.evaluate(self._outer_rule, ()))
@@ -958,9 +1212,62 @@ class BridgedScanKernel:
 
     @property
     def launch_count(self):
-        return self._launch_counter.value
+        return self._launch_counter.value + self._fast_launch_count()
 
-    def __call__(self, scalars, *tensors, record_stream=None):
+    def _try_register_scan_fast(
+        self, fast_version, packed, ptrs, outer, extent, hid, ws_words, buf_specs
+    ):
+        if (
+            ws_words != 0
+            or not self._fast_enabled
+            or outer <= 0
+            or extent <= 0
+            or bridge._launch_prepared_scan_validated is not _ORIG_LAUNCH_PREPARED_SCAN
+            or trace.enabled()
+            or _capturing(self.device)
+        ):
+            return
+        specs = []
+        for idx, (dt, es, sz, st, s_bytes, view) in enumerate(buf_specs):
+            if len(sz) > 8:
+                return
+            st_code = fast_dispatch.scalar_type_code(dt)
+            if st_code is None:
+                return
+            specs.append(
+                (
+                    st_code,
+                    int(es),
+                    1,
+                    1 if idx in self._outputs_set else 0,
+                    1 if view is not None else 0,
+                    tuple(int(s) for s in sz),
+                    tuple(int(s) for s in st),
+                    int(s_bytes),
+                    -1,
+                    -1,
+                )
+            )
+        _red_ptr, scan_ptr, _sort_ptr, err_ptr = _bridge_launch_ptrs()
+        key_vals = tuple(packed[i] for i in self._fast_key_slots)
+        align_key = tuple(ALIGN_CLASS[p & 15] for p in ptrs)
+        self._fast_register_scan(
+            fast_version,
+            int(outer * extent),
+            key_vals,
+            align_key,
+            tuple(specs),
+            int(hid),
+            scan_ptr,
+            err_ptr,
+            bridge.BridgeError,
+            int(outer),
+            int(extent),
+            1 if bridge.RECORD_STREAM else 0,
+        )
+
+    def _call_slow(self, scalars, *tensors, record_stream=None):
+        fast_version = self._fast_version
         if len(tensors) != self._num_buffers:
             raise ValueError(
                 f"scan runtime buffer count {len(tensors)} != declared {self._num_buffers}"
@@ -975,6 +1282,7 @@ class BridgedScanKernel:
         storage_ptrs = []
         span_bytes = []
         views = []
+        buf_specs = []
         if self._static_meta is not None:
             packed = ()
             outer, extent, buf_meta = self._static_meta
@@ -1021,6 +1329,9 @@ class BridgedScanKernel:
                 storage_ptrs.append(storage.data_ptr())
                 span_bytes.append(s_bytes)
                 views.append(view)
+                buf_specs.append(
+                    (expected_dt, elem_size, exp_size, exp_stride, s_bytes, view)
+                )
         else:
             packed = validation.pack_scalars(
                 scalars, self._is_float, self._is_positive, check_domain=True
@@ -1125,9 +1436,13 @@ class BridgedScanKernel:
                     outer,
                     extent,
                 ):
-                    views.append((exp_size, exp_stride, elem_size, exp_offset))
+                    v_item = (exp_size, exp_stride, elem_size, exp_offset)
                 else:
-                    views.append(None)
+                    v_item = None
+                views.append(v_item)
+                buf_specs.append(
+                    (expected_dt, elem_size, exp_size, exp_stride, s_bytes, v_item)
+                )
 
         if outer == 0 or extent == 0:
             return
@@ -1165,6 +1480,17 @@ class BridgedScanKernel:
             )
             if code == 0:
                 self._launch_counter.inc()
+                if record_stream is None:
+                    self._try_register_scan_fast(
+                        fast_version,
+                        packed,
+                        ptrs,
+                        outer,
+                        extent,
+                        hid,
+                        ws_words,
+                        buf_specs,
+                    )
                 return
             self._prepared_handles.invalidate(prep_key, hid)
 
@@ -1200,9 +1526,13 @@ class BridgedScanKernel:
                 "prepared scan handle evicted immediately before launch"
             )
         self._launch_counter.inc()
+        if record_stream is None:
+            self._try_register_scan_fast(
+                fast_version, packed, ptrs, outer, extent, hid, ws_words, buf_specs
+            )
 
 
-class BridgedSortKernel:
+class BridgedSortKernel(fast_dispatch.FastDispatchBase):
     """Zero-tuning launcher for `cubek-sort` persistent bitonic sort kernels.
 
     Validates runtime scalars, tensor devices/dtypes/layouts/spans, and output
@@ -1257,6 +1587,19 @@ class BridgedSortKernel:
         self._prepared_handles = bridge._PreparedHandleCache(self._device_index)
         self._launch_counter = validation.ShardedCounter()
         self._target_dev = torch.device("cuda", self._device_index)
+        self._fast_version = 0
+        self._fast_key_slots = validation.geometry_scalar_slots(self.semantic)
+        self._fast_enabled = bool(
+            self._fast_init(
+                self._device_index,
+                self._num_buffers,
+                self._num_scalars,
+                self._fast_key_slots,
+                self._is_float,
+                self._is_positive,
+                self._fast_key_slots,
+            )
+        )
         self._static_meta = None
         if self._num_scalars == 0:
             outer0 = int(rules.evaluate(self._outer_rule, ()))
@@ -1319,9 +1662,61 @@ class BridgedSortKernel:
 
     @property
     def launch_count(self):
-        return self._launch_counter.value
+        return self._launch_counter.value + self._fast_launch_count()
 
-    def __call__(self, scalars, *tensors, record_stream=None):
+    def _try_register_sort_fast(
+        self, fast_version, packed, ptrs, outer, extent, hid, buf_specs
+    ):
+        if (
+            not self._fast_enabled
+            or outer <= 0
+            or extent <= 0
+            or bridge._launch_prepared_sort_validated is not _ORIG_LAUNCH_PREPARED_SORT
+            or trace.enabled()
+            or _capturing(self.device)
+        ):
+            return
+        specs = []
+        for idx, (dt, es, sz, st, s_bytes, view) in enumerate(buf_specs):
+            if len(sz) > 8:
+                return
+            st_code = fast_dispatch.scalar_type_code(dt)
+            if st_code is None:
+                return
+            specs.append(
+                (
+                    st_code,
+                    int(es),
+                    1,
+                    1 if idx in self._outputs_set else 0,
+                    1 if view is not None else 0,
+                    tuple(int(s) for s in sz),
+                    tuple(int(s) for s in st),
+                    int(s_bytes),
+                    -1,
+                    -1,
+                )
+            )
+        _red_ptr, _scan_ptr, sort_ptr, err_ptr = _bridge_launch_ptrs()
+        key_vals = tuple(packed[i] for i in self._fast_key_slots)
+        align_key = tuple(ALIGN_CLASS[p & 15] for p in ptrs)
+        self._fast_register_sort(
+            fast_version,
+            int(outer * extent),
+            key_vals,
+            align_key,
+            tuple(specs),
+            int(hid),
+            sort_ptr,
+            err_ptr,
+            bridge.BridgeError,
+            int(outer),
+            int(extent),
+            1 if bridge.RECORD_STREAM else 0,
+        )
+
+    def _call_slow(self, scalars, *tensors, record_stream=None):
+        fast_version = self._fast_version
         if len(tensors) != self._num_buffers:
             raise ValueError(
                 f"sort runtime buffer count {len(tensors)} != declared {self._num_buffers}"
@@ -1336,6 +1731,7 @@ class BridgedSortKernel:
         storage_ptrs = []
         span_bytes = []
         views = []
+        buf_specs = []
         if self._static_meta is not None:
             packed = ()
             outer, extent, buf_meta = self._static_meta
@@ -1382,6 +1778,9 @@ class BridgedSortKernel:
                 storage_ptrs.append(storage.data_ptr())
                 span_bytes.append(s_bytes)
                 views.append(view)
+                buf_specs.append(
+                    (expected_dt, elem_size, exp_size, exp_stride, s_bytes, view)
+                )
         else:
             packed = validation.pack_scalars(
                 scalars, self._is_float, self._is_positive, check_domain=True
@@ -1486,9 +1885,13 @@ class BridgedSortKernel:
                     outer,
                     extent,
                 ):
-                    views.append((exp_size, exp_stride, elem_size, exp_offset))
+                    v_item = (exp_size, exp_stride, elem_size, exp_offset)
                 else:
-                    views.append(None)
+                    v_item = None
+                views.append(v_item)
+                buf_specs.append(
+                    (expected_dt, elem_size, exp_size, exp_stride, s_bytes, v_item)
+                )
 
         if outer == 0 or extent == 0:
             return
@@ -1528,6 +1931,10 @@ class BridgedSortKernel:
             )
             if code == 0:
                 self._launch_counter.inc()
+                if record_stream is None:
+                    self._try_register_sort_fast(
+                        fast_version, packed, ptrs, outer, extent, hid, buf_specs
+                    )
                 return
             self._prepared_handles.invalidate(prep_key, hid)
 
@@ -1562,3 +1969,7 @@ class BridgedSortKernel:
                 "prepared sort handle evicted immediately before launch"
             )
         self._launch_counter.inc()
+        if record_stream is None:
+            self._try_register_sort_fast(
+                fast_version, packed, ptrs, outer, extent, hid, buf_specs
+            )

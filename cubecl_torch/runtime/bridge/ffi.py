@@ -10,7 +10,7 @@ from pathlib import Path
 
 import torch
 
-from cubecl_torch.runtime import dtypes, native, toolkit, validation
+from cubecl_torch.runtime import dtypes, fast_dispatch, native, toolkit, validation
 
 
 def _bridge_pkg():
@@ -566,7 +566,7 @@ _LAUNCH_COUNTER = validation.ShardedCounter()
 
 def launch_count():
     """Process-wide count of successful bridged CubeK kernel launches."""
-    return _LAUNCH_COUNTER.value
+    return _LAUNCH_COUNTER.value + fast_dispatch.bridge_launch_count()
 
 
 def _stream_is_capturing(stream):

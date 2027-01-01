@@ -417,16 +417,9 @@ class LoadedKernel(fast_dispatch.FastDispatchBase):
     def launch_count(self):
         return self._launch_counter.value + self._fast_launch_count()
 
-    def _build_native_contract(self, packed_scalars, entry):
-        """Build immutable resolved native PTX contract tuple for C++ fast
-        dispatch, or ``None`` if the contract form is unsupported."""
-        if (
-            not self._fast_enabled
-            or self._external_launch_check
-            or entry is None
-            or not entry.complete
-        ):
-            return None
+    def _build_tensor_specs(self, packed_scalars, *, extra_req_aligns=None):
+        """Build per-tensor fast-dispatch specs from this kernel's resolved
+        layout contract, or return ``None`` if the contract form is unsupported."""
         (
             layouts,
             n,
@@ -434,10 +427,10 @@ class LoadedKernel(fast_dispatch.FastDispatchBase):
             storage_spans,
             _span_elems,
             grid,
-            _span_bytes,
+            span_bytes_tuple,
             views_tuple,
         ) = self._layout(packed_scalars)
-        if not n or not grid:
+        if not n:
             return None
         exp_map = {}
         for buf, numel, _msg in expected:
@@ -450,7 +443,6 @@ class LoadedKernel(fast_dispatch.FastDispatchBase):
         for buf, declared, _msg in storage_spans:
             prev = sspan_map.get(buf, -1)
             sspan_map[buf] = max(prev, int(declared))
-        provable = self._provable_aligns
         specs = []
         for i, (
             size,
@@ -469,8 +461,8 @@ class LoadedKernel(fast_dispatch.FastDispatchBase):
             if st_code is None:
                 return None
             req_align = int(align)
-            if provable is not None:
-                req_align = max(req_align, int(provable[i]))
+            if extra_req_aligns is not None:
+                req_align = max(req_align, int(extra_req_aligns[i]))
             specs.append(
                 (
                     st_code,
@@ -485,12 +477,32 @@ class LoadedKernel(fast_dispatch.FastDispatchBase):
                     int(sspan_map.get(i, -1)),
                 )
             )
+        return int(n), int(grid), tuple(specs), span_bytes_tuple
+
+    def _build_native_contract(self, packed_scalars, entry):
+        """Build immutable resolved native PTX contract tuple for C++ fast
+        dispatch, or ``None`` if the contract form is unsupported."""
+        if (
+            not self._fast_enabled
+            or self._external_launch_check
+            or entry is None
+            or not entry.complete
+        ):
+            return None
+        built = self._build_tensor_specs(
+            packed_scalars, extra_req_aligns=self._provable_aligns
+        )
+        if built is None:
+            return None
+        n, grid, specs, _span_bytes = built
+        if not grid:
+            return None
         return (
-            int(n),
-            tuple(specs),
+            n,
+            specs,
             int(self.handle.value),
             self._stage5_launch_ptr,
-            int(grid),
+            grid,
             tuple(int(d) for d in self.artifact.launch.block),
             int(self._shared),
             entry.tensor,

@@ -34,6 +34,15 @@ class _FallbackDispatchBase:
     def _fast_register_native(self, *args):
         return False
 
+    def _fast_register_bridged(self, *args):
+        return False
+
+    def _fast_register_scan(self, *args):
+        return False
+
+    def _fast_register_sort(self, *args):
+        return False
+
     def _fast_invalidate(self, _version):
         return None
 
@@ -77,6 +86,10 @@ def tracing_exit():
 
 def tracing_active():
     return int(_EXT.tracing_active()) if _EXT is not None else 0
+
+
+def bridge_launch_count():
+    return int(_EXT.bridge_launch_count()) if _EXT is not None else 0
 
 
 _SCALAR_TYPE_CODES = None

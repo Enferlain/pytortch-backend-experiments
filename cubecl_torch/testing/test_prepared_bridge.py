@@ -682,6 +682,10 @@ def test_prepared_fused_column_and_bridged_stale_retry_and_no_retry_on_error(
 
     monkeypatch.setattr(bridge, "_prepare_reduce_raw", spy_prep)
     monkeypatch.setattr(bridge, "_launch_prepared_raw", fail_launch)
+    for ak in sum_aks:
+        ak._on_selection_mutate()
+    bk._fast_version += 1
+    bk._fast_invalidate(bk._fast_version)
     with pytest.raises(bridge.BridgeError, match="simulated post-enqueue failure"):
         compiled_sum(x2)
     assert prepare_calls == [], "non-stale BridgeError must never re-prepare/retry"
