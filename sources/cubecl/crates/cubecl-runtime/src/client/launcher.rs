@@ -9,7 +9,10 @@ use crate::{
     execution::{IssuedLaunch, LaunchMode, LaunchPurpose},
     kernel::CubeKernel,
     logging::{ExecutionKind, ExecutionPlace, ReportedExecution, StreamRole},
-    server::{CubeCount, KernelArguments, PreparedKernel, ProfileError, Server, ServerError},
+    server::{
+        ConcurrentLaunchOutcome, CubeCount, KernelArguments, PreparedKernel, ProfileError, Server,
+        ServerError,
+    },
 };
 use alloc::{boxed::Box, sync::Arc};
 use cubecl_common::device_handle::{CallResultExt, DeviceHandle};
@@ -287,6 +290,37 @@ impl Launcher<'_> {
         launch_mode: LaunchMode,
     ) {
         let stream_id = self.stream_id;
+        // SAFETY: `try_launch_concurrent` only touches immutable device state
+        // and `stream_id`'s per-stream mutex under the shared device read lock.
+        if let Some(res) = unsafe {
+            self.client.device().try_submit_shared(|state| {
+                issued.run(|| {
+                    state.try_launch_concurrent(
+                        kernel.as_ref(),
+                        &count,
+                        &bindings,
+                        stream_id,
+                        launch_mode,
+                    )
+                })
+            })
+        } {
+            match res.unwrap_or_resume() {
+                ConcurrentLaunchOutcome::Launched => return,
+                ConcurrentLaunchOutcome::Failed(err) => {
+                    self.client.device().submit(move |state| {
+                        state.record_concurrent_launch_failure(
+                            kernel.as_ref(),
+                            bindings,
+                            stream_id,
+                            err,
+                        );
+                    });
+                    return;
+                }
+                ConcurrentLaunchOutcome::Fallback => {}
+            }
+        }
         self.client.device().submit(move |state| {
             issued.run(|| unsafe { state.launch(kernel, count, bindings, stream_id, launch_mode) });
         });
@@ -359,6 +393,35 @@ impl Launcher<'_> {
         launch_mode: LaunchMode,
     ) {
         let stream_id = self.stream_id;
+        // SAFETY: `try_launch_prepared_concurrent` only touches immutable
+        // device state and `stream_id`'s per-stream mutex under the shared
+        // device read lock.
+        if let Some(res) = unsafe {
+            self.client.device().try_submit_shared(|state| {
+                issued.run(|| {
+                    state.try_launch_prepared_concurrent(
+                        &prepared,
+                        &count,
+                        &bindings,
+                        stream_id,
+                        launch_mode,
+                    )
+                })
+            })
+        } {
+            match res.unwrap_or_resume() {
+                ConcurrentLaunchOutcome::Launched => return,
+                ConcurrentLaunchOutcome::Failed(err) => {
+                    self.client.device().submit(move |state| {
+                        state.record_concurrent_prepared_failure(
+                            &prepared, bindings, stream_id, err,
+                        );
+                    });
+                    return;
+                }
+                ConcurrentLaunchOutcome::Fallback => {}
+            }
+        }
         self.client.device().submit(move |state| {
             issued.run(|| unsafe {
                 state.launch_prepared(&prepared, count, bindings, stream_id, launch_mode)

@@ -21,9 +21,17 @@ use cubek_std::Hardware;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
+/// Per-bound-stream state: its CubeCL [`StreamId`] and its own handle cache so
+/// external pointer registration/lookup on one stream never contends with
+/// concurrent launches on other streams.
+pub(crate) struct BoundStream {
+    pub(crate) id: StreamId,
+    handles: RwLock<HashMap<(u64, u64), Handle>>,
+}
+
 /// A device's client, its generic CubeK reduce and composed-reduce candidates,
-/// the ids its bound streams were given, the handles registered for external
-/// memory, and its bounded prepared-launch state.
+/// the bound streams with per-stream external handle caches, and its bounded
+/// prepared-launch state.
 pub(crate) struct Bridged {
     pub(crate) index: u32,
     pub(crate) client: Client,
@@ -37,8 +45,7 @@ pub(crate) struct Bridged {
     pub(crate) matmul_by_name: HashMap<String, MatmulCandidate>,
     pub(crate) conv_candidates: Vec<CubeStagedConvCandidate>,
     pub(crate) conv_by_name: HashMap<String, CubeStagedConvCandidate>,
-    pub(crate) streams: RwLock<HashMap<u64, StreamId>>,
-    handles: RwLock<HashMap<(u64, u64, u64), Handle>>,
+    pub(crate) streams: RwLock<HashMap<u64, Arc<BoundStream>>>,
     pub(crate) prepared: PreparedTable,
     pub(crate) composed_physical: ComposedPhysicalCache,
 }
@@ -105,7 +112,6 @@ pub(crate) fn device(index: u32) -> Result<&'static Bridged, String> {
         conv_candidates,
         conv_by_name,
         streams: RwLock::new(HashMap::new()),
-        handles: RwLock::new(HashMap::new()),
         prepared: PreparedTable::new(MAX_PREPARED_HANDLES),
         composed_physical: ComposedPhysicalCache::new(MAX_COMPOSED_PHYSICAL_CACHE),
     });
@@ -145,14 +151,14 @@ impl Bridged {
             .ok_or_else(|| format!("unknown cubek conv candidate {name:?}"))
     }
 
-    /// The id of `stream`, bound on first use with the caller's allocator.
-    pub(crate) fn stream(&self, stream: u64) -> Result<StreamId, String> {
-        if let Some(id) = self.streams.read().map_err(|e| e.to_string())?.get(&stream) {
-            return Ok(*id);
+    /// The bound stream entry for `stream`, bound on first use with the caller's allocator.
+    pub(crate) fn bound_stream(&self, stream: u64) -> Result<Arc<BoundStream>, String> {
+        if let Some(bound) = self.streams.read().map_err(|e| e.to_string())?.get(&stream) {
+            return Ok(Arc::clone(bound));
         }
         let mut streams = self.streams.write().map_err(|e| e.to_string())?;
-        if let Some(id) = streams.get(&stream) {
-            return Ok(*id);
+        if let Some(bound) = streams.get(&stream) {
+            return Ok(Arc::clone(bound));
         }
         let callbacks = *CALLBACKS
             .get()
@@ -165,32 +171,36 @@ impl Bridged {
         // process (PyTorch's default and pooled streams).
         let id = unsafe { self.client.bind_stream_with(stream, Some(allocator)) }
             .map_err(|e| e.to_string())?;
-        streams.insert(stream, id);
-        Ok(id)
+        let bound = Arc::new(BoundStream {
+            id,
+            handles: RwLock::new(HashMap::new()),
+        });
+        streams.insert(stream, Arc::clone(&bound));
+        Ok(bound)
     }
 
-    /// The handles for `memory` on `id`, registered as needed, and those
+    /// The handles for `memory` on `bound`, registered as needed, and those
     /// registered for this call only (the cache is full), to release after it.
     pub(crate) fn handles(
         &self,
-        id: StreamId,
+        bound: &BoundStream,
         memory: &[(u64, u64)],
     ) -> Result<(Vec<Handle>, Vec<Handle>), String> {
-        // Fast path: single-pass read-only concurrent lookup when every handle is cached.
+        // Fast path: single-pass per-stream read-only lookup when every handle is cached.
         {
-            let cache = self.handles.read().map_err(|e| e.to_string())?;
+            let cache = bound.handles.read().map_err(|e| e.to_string())?;
             if let Some(handles) = memory
                 .iter()
-                .map(|&(ptr, bytes)| cache.get(&(id.value, ptr, bytes)).cloned())
+                .map(|&(ptr, bytes)| cache.get(&(ptr, bytes)).cloned())
                 .collect::<Option<Vec<_>>>()
             {
                 return Ok((handles, Vec::new()));
             }
         }
-        let mut cache = self.handles.write().map_err(|e| e.to_string())?;
+        let mut cache = bound.handles.write().map_err(|e| e.to_string())?;
         let (mut handles, mut temporary) = (Vec::with_capacity(memory.len()), Vec::new());
         for &(ptr, bytes) in memory {
-            if let Some(handle) = cache.get(&(id.value, ptr, bytes)) {
+            if let Some(handle) = cache.get(&(ptr, bytes)) {
                 handles.push(handle.clone());
                 continue;
             }
@@ -206,7 +216,7 @@ impl Bridged {
                 }
             };
             if cache.len() < HANDLE_CACHE {
-                cache.insert((id.value, ptr, bytes), handle.clone());
+                cache.insert((ptr, bytes), handle.clone());
             } else {
                 temporary.push(handle.clone());
             }
@@ -215,13 +225,13 @@ impl Bridged {
         Ok((handles, temporary))
     }
 
-    /// Releases the handles of `memory` on `id`, after a failed call, so no
+    /// Releases the handles of `memory` on `bound`, after a failed call, so no
     /// failure claim outlives it. Another thread's call on the same stream
     /// with the same memory, at the same moment, then fails too.
-    pub(crate) fn forget(&self, id: StreamId, memory: &[(u64, u64)]) {
-        if let Ok(mut cache) = self.handles.write() {
+    pub(crate) fn forget(&self, bound: &BoundStream, memory: &[(u64, u64)]) {
+        if let Ok(mut cache) = bound.handles.write() {
             for &(ptr, bytes) in memory {
-                if let Some(handle) = cache.remove(&(id.value, ptr, bytes)) {
+                if let Some(handle) = cache.remove(&(ptr, bytes)) {
                     let _ = self.client.unregister_external(handle);
                 }
             }
@@ -237,10 +247,10 @@ impl Bridged {
         memory: &[(u64, u64)],
         f: impl FnOnce(&Client, &[Handle]) -> Result<(), String>,
     ) -> Result<(), String> {
-        let id = self.stream(stream)?;
-        id.executes(|| {
+        let bound = self.bound_stream(stream)?;
+        bound.id.executes(|| {
             let client = &self.client;
-            let (handles, temporary) = self.handles(id, memory)?;
+            let (handles, temporary) = self.handles(&bound, memory)?;
             let result = with_fp_compilation(fp, || f(client, &handles))
                 // A launch that failed to enqueue claims what it was given
                 // instead of returning an error: ask, so it is raised here.
@@ -249,7 +259,7 @@ impl Bridged {
                 let _ = client.unregister_external(handle);
             }
             if result.is_err() {
-                self.forget(id, memory);
+                self.forget(&bound, memory);
             }
             result
         })

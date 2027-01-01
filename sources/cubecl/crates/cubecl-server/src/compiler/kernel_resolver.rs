@@ -194,6 +194,20 @@ impl<L: DeviceLoader> KernelResolver<L> {
     pub fn evict_unrecorded(&mut self) {
         self.loaded.evict_unrecorded();
     }
+
+    /// Looks up a previously loaded, work-recorded, spill-free kernel without
+    /// mutating resolver state (for concurrent shared-server dispatch).
+    pub fn get_loaded_concurrent(&self, id: &ArtifactId<VariantOf<L>>) -> Option<&L::Loaded> {
+        if self.queue.queued_count() != 0 || self.work.is_some() {
+            return None;
+        }
+        let entry = self.loaded.get(id)?;
+        if entry.recorded && entry.spill.is_none() {
+            Some(&entry.kernel)
+        } else {
+            None
+        }
+    }
 }
 
 #[cfg(test)]

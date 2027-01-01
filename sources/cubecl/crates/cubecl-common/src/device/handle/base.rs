@@ -253,6 +253,30 @@ pub trait DeviceHandleSpec: Sized + Clone {
 
     fn submit<T: FnOnce(&mut dyn Any) + Send + 'static>(&self, task: T);
 
+    /// Runs `task` with shared (`&dyn Any`) access to the service when the
+    /// transport supports concurrent shared access on the calling thread.
+    ///
+    /// Returns `None` when the transport does not support shared access, when
+    /// the service is not yet initialized, or when the calling thread already
+    /// holds an exclusive lock on the device; callers fall back to
+    /// [`submit`](Self::submit) / [`submit_blocking`](Self::submit_blocking).
+    ///
+    /// # Safety
+    ///
+    /// The caller must guarantee:
+    /// - `task` only accesses fields of the concrete service that are sound to
+    ///   access concurrently from multiple threads through `&dyn Any`.
+    /// - `task` does not re-enter any handle operation (`submit`,
+    ///   `submit_blocking`, `try_submit_shared`, `exclusive`, `utilities`, or
+    ///   `try_get`) on the same device while holding the shared read lock, which
+    ///   would deadlock on a non-reentrant read lock.
+    unsafe fn try_submit_shared<'a, R: Send, T: FnOnce(&dyn Any) -> R + Send + 'a>(
+        &self,
+        _task: T,
+    ) -> Option<Result<R, CallError>> {
+        None
+    }
+
     /// Runs `task` without waiting for it to return.
     ///
     /// A transport whose calls run on the caller's thread has run it by the time this returns.

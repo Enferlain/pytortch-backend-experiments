@@ -1,14 +1,12 @@
 #[cfg(not(feature = "std"))]
-use spin::{Mutex as MutexImported, MutexGuard, Once as OnceImported, RwLock as RwLockImported};
+use spin::{Mutex as MutexImported, Once as OnceImported, RwLock as RwLockImported};
 #[cfg(feature = "std")]
-use std::sync::{
-    Mutex as MutexImported, MutexGuard, OnceLock as OnceImported, RwLock as RwLockImported,
-};
+use std::sync::{Mutex as MutexImported, OnceLock as OnceImported, RwLock as RwLockImported};
 
 #[cfg(not(feature = "std"))]
-pub use spin::{LazyLock, RwLockReadGuard, RwLockWriteGuard};
+pub use spin::{LazyLock, MutexGuard, RwLockReadGuard, RwLockWriteGuard};
 #[cfg(feature = "std")]
-pub use std::sync::{LazyLock, RwLockReadGuard, RwLockWriteGuard};
+pub use std::sync::{LazyLock, MutexGuard, RwLockReadGuard, RwLockWriteGuard};
 
 /// A spin-based one-time initialization cell, identical on every target.
 ///
@@ -88,6 +86,23 @@ impl<T: ?Sized> Mutex<T> {
         {
             self.inner
                 .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        }
+    }
+
+    /// Returns a mutable reference to the underlying data without locking,
+    /// since `&mut self` guarantees exclusive access. Recovers from poisoning.
+    #[inline(always)]
+    pub fn get_mut(&mut self) -> &mut T {
+        #[cfg(not(feature = "std"))]
+        {
+            self.inner.get_mut()
+        }
+
+        #[cfg(feature = "std")]
+        {
+            self.inner
+                .get_mut()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
         }
     }

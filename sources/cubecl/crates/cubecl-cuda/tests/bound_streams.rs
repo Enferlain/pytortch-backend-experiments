@@ -45,6 +45,11 @@ struct Owned {
     output: u64,
 }
 
+// SAFETY: `CUstream` is a driver handle valid from any thread in the context,
+// and tests synchronize before releasing.
+unsafe impl Send for Owned {}
+unsafe impl Sync for Owned {}
+
 impl Owned {
     fn new() -> Self {
         let stream = result::stream::create(result::stream::StreamKind::NonBlocking).unwrap();
@@ -379,4 +384,227 @@ fn a_launch_first_seen_inside_the_callers_capture_replays() {
         }
     }
     owned.release();
+}
+
+/// Concurrent launches across 4 distinct bound streams on `Transport::CallingThread`
+/// run through per-stream locking while interleaved with exclusive server calls
+/// (`bind_stream`, `register_external`, `unregister_external`) on a 5th thread.
+#[test]
+fn concurrent_bound_streams_launch_prepared_and_warm_launch_with_exclusive_interleaving() {
+    use std::sync::{Arc, Barrier};
+
+    let (client, context) = setup();
+    let owned: Vec<Arc<Owned>> = (0..4).map(|_| Arc::new(Owned::new())).collect();
+    let ids: Vec<_> = owned
+        .iter()
+        .map(|o| unsafe { client.bind_stream(o.stream as u64) }.unwrap())
+        .collect();
+
+    // Prepare once and warm up once so both `launch_prepared` and warm `launch`
+    // hit the concurrent per-stream path.
+    let prepared = ids[0].executes(|| {
+        let in_h = unsafe { client.register_external(owned[0].input, (N * 4) as u64) }.unwrap();
+        let out_h = unsafe { client.register_external(owned[0].output, (N * 4) as u64) }.unwrap();
+        let prep = add_one::prepare(
+            &client,
+            CubeDim::new_1d(256),
+            unsafe { BufferArg::from_raw_parts(in_h.clone(), N) },
+            unsafe { BufferArg::from_raw_parts(out_h.clone(), N) },
+        )
+        .expect("prepare succeeds");
+        add_one::launch(
+            &client,
+            CubeCount::new_1d((N / 256) as u32),
+            CubeDim::new_1d(256),
+            unsafe { BufferArg::from_raw_parts(in_h.clone(), N) },
+            unsafe { BufferArg::from_raw_parts(out_h.clone(), N) },
+        );
+        client.check(&[in_h.clone(), out_h.clone()]).unwrap();
+        client.unregister_external(in_h).unwrap();
+        client.unregister_external(out_h).unwrap();
+        prep
+    });
+
+    let barrier = Arc::new(Barrier::new(5));
+    let mut workers = Vec::with_capacity(5);
+    for (tid, (o, id)) in owned.iter().cloned().zip(ids.iter().copied()).enumerate() {
+        let client = client.clone();
+        let context = context.clone();
+        let prepared = prepared.clone();
+        let barrier = Arc::clone(&barrier);
+        workers.push(std::thread::spawn(move || {
+            context.bind_to_thread().unwrap();
+            let input: Vec<u32> = (0..N as u32)
+                .map(|i| i.wrapping_add(tid as u32 * 17))
+                .collect();
+            let expected: Vec<u32> = input.iter().map(|v| v + 1).collect();
+            o.write(o.input, &input);
+            let (in_h, out_h) = id.executes(|| {
+                let in_h = unsafe { client.register_external(o.input, (N * 4) as u64) }.unwrap();
+                let out_h = unsafe { client.register_external(o.output, (N * 4) as u64) }.unwrap();
+                (in_h, out_h)
+            });
+            barrier.wait();
+            for iter in 0..40 {
+                id.executes(|| {
+                    if iter % 2 == 0 {
+                        unsafe {
+                            add_one::launch_prepared(
+                                &client,
+                                &prepared,
+                                CubeCount::new_1d((N / 256) as u32),
+                                BufferArg::from_raw_parts(in_h.clone(), N),
+                                BufferArg::from_raw_parts(out_h.clone(), N),
+                            );
+                        }
+                    } else {
+                        add_one::launch(
+                            &client,
+                            CubeCount::new_1d((N / 256) as u32),
+                            CubeDim::new_1d(256),
+                            unsafe { BufferArg::from_raw_parts(in_h.clone(), N) },
+                            unsafe { BufferArg::from_raw_parts(out_h.clone(), N) },
+                        );
+                    }
+                    client.check(&[in_h.clone(), out_h.clone()]).unwrap();
+                });
+            }
+            let got = o.read(o.output);
+            assert_eq!(got, expected, "thread {tid} stream output mismatch");
+            id.executes(|| {
+                client.unregister_external(in_h).unwrap();
+                client.unregister_external(out_h).unwrap();
+            });
+        }));
+    }
+
+    // 5th thread periodically exercises exclusive write-lock paths while the 4
+    // streams launch concurrently.
+    {
+        let client = client.clone();
+        let context = context.clone();
+        let barrier = Arc::clone(&barrier);
+        let extra = Owned::new();
+        let extra_id = unsafe { client.bind_stream(extra.stream as u64) }.unwrap();
+        workers.push(std::thread::spawn(move || {
+            context.bind_to_thread().unwrap();
+            barrier.wait();
+            for _ in 0..10 {
+                assert_eq!(
+                    unsafe { client.bind_stream(extra.stream as u64) }.unwrap(),
+                    extra_id
+                );
+                extra_id.executes(|| {
+                    let h =
+                        unsafe { client.register_external(extra.input, (N * 4) as u64) }.unwrap();
+                    client.unregister_external(h).unwrap();
+                });
+                std::thread::yield_now();
+            }
+            extra.release();
+        }));
+    }
+
+    for w in workers {
+        w.join().expect("worker thread panicked");
+    }
+    for o in owned {
+        Arc::try_unwrap(o).ok().expect("unique owner").release();
+    }
+}
+
+/// Multiple threads launching concurrently onto the SAME bound stream serialize
+/// cleanly via that stream's per-stream mutex with zero data corruption.
+#[test]
+fn concurrent_same_bound_stream_serializes_cleanly() {
+    use std::sync::{Arc, Barrier};
+
+    let (client, context) = setup();
+    let shared_stream = result::stream::create(result::stream::StreamKind::NonBlocking).unwrap();
+    let shared_stream_raw = shared_stream as usize;
+    let shared_id = unsafe { client.bind_stream(shared_stream as u64) }.unwrap();
+
+    // Disjoint buffers per thread, all launched on `shared_stream`.
+    let bufs: Vec<(u64, u64)> = (0..4)
+        .map(|_| unsafe {
+            (
+                result::malloc_sync(N * 4).unwrap(),
+                result::malloc_sync(N * 4).unwrap(),
+            )
+        })
+        .collect();
+
+    let prepared = shared_id.executes(|| {
+        let in_h = unsafe { client.register_external(bufs[0].0, (N * 4) as u64) }.unwrap();
+        let out_h = unsafe { client.register_external(bufs[0].1, (N * 4) as u64) }.unwrap();
+        let prep = add_one::prepare(
+            &client,
+            CubeDim::new_1d(256),
+            unsafe { BufferArg::from_raw_parts(in_h.clone(), N) },
+            unsafe { BufferArg::from_raw_parts(out_h.clone(), N) },
+        )
+        .expect("prepare succeeds");
+        client.unregister_external(in_h).unwrap();
+        client.unregister_external(out_h).unwrap();
+        prep
+    });
+
+    let barrier = Arc::new(Barrier::new(4));
+    let mut workers = Vec::with_capacity(4);
+    for (tid, &(in_ptr, out_ptr)) in bufs.iter().enumerate() {
+        let client = client.clone();
+        let context = context.clone();
+        let prepared = prepared.clone();
+        let barrier = Arc::clone(&barrier);
+        workers.push(std::thread::spawn(move || {
+            let shared_stream = shared_stream_raw as CUstream;
+            context.bind_to_thread().unwrap();
+            let input: Vec<u32> = (0..N as u32)
+                .map(|i| i.wrapping_add(tid as u32 * 31))
+                .collect();
+            let expected: Vec<u32> = input.iter().map(|v| v + 1).collect();
+            unsafe { result::memcpy_htod_async(in_ptr, &input, shared_stream).unwrap() };
+            let (in_h, out_h) = shared_id.executes(|| {
+                let in_h = unsafe { client.register_external(in_ptr, (N * 4) as u64) }.unwrap();
+                let out_h = unsafe { client.register_external(out_ptr, (N * 4) as u64) }.unwrap();
+                (in_h, out_h)
+            });
+            barrier.wait();
+            for _ in 0..30 {
+                shared_id.executes(|| {
+                    unsafe {
+                        add_one::launch_prepared(
+                            &client,
+                            &prepared,
+                            CubeCount::new_1d((N / 256) as u32),
+                            BufferArg::from_raw_parts(in_h.clone(), N),
+                            BufferArg::from_raw_parts(out_h.clone(), N),
+                        );
+                    }
+                    client.check(&[in_h.clone(), out_h.clone()]).unwrap();
+                });
+            }
+            let mut got = vec![0u32; N];
+            unsafe {
+                result::memcpy_dtoh_async(&mut got, out_ptr, shared_stream).unwrap();
+                result::stream::synchronize(shared_stream).unwrap();
+            }
+            assert_eq!(got, expected, "same-stream thread {tid} output mismatch");
+            shared_id.executes(|| {
+                client.unregister_external(in_h).unwrap();
+                client.unregister_external(out_h).unwrap();
+            });
+        }));
+    }
+
+    for w in workers {
+        w.join().expect("worker thread panicked");
+    }
+    unsafe {
+        result::stream::destroy(shared_stream).unwrap();
+        for (in_ptr, out_ptr) in bufs {
+            result::free_sync(in_ptr).unwrap();
+            result::free_sync(out_ptr).unwrap();
+        }
+    }
 }

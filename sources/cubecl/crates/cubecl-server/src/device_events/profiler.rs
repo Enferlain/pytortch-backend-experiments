@@ -204,6 +204,11 @@ impl<A: EventApi> EventProfiler<A> {
         })))
     }
 
+    /// Whether no profiling windows are currently open.
+    pub fn is_empty(&self) -> bool {
+        self.windows.is_empty()
+    }
+
     /// A kernel is about to be launched on `stream`: every window waiting for
     /// that launch starts here. Free when no window is open.
     ///

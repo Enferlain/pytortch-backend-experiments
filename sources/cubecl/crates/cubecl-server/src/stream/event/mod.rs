@@ -9,6 +9,7 @@ mod syncer;
 #[cfg(test)]
 mod test_backend;
 
+pub use event_stream::EventStreamInner;
 pub use multi_stream::MultiStream;
 pub use resolved::ResolvedStreams;
 pub use syncer::EventStreamSyncer;

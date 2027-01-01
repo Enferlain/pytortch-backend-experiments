@@ -63,6 +63,15 @@ impl<V: Eq + Hash, L> KernelCacher<V, L> {
 
     /// Borrows the loaded entry for `id` without mutating cache state, returning `None` if the
     /// bound environment generation is stale.
+    pub fn get(&self, id: &ArtifactId<V>) -> Option<&LoadedKernel<L>> {
+        if self.is_stale() {
+            return None;
+        }
+        self.entries.get(id)
+    }
+
+    /// Borrows the loaded entry for `id` without mutating cache state, returning `None` if the
+    /// bound environment generation is stale.
     pub fn get_mut(&mut self, id: &ArtifactId<V>) -> Option<&mut LoadedKernel<L>> {
         if self.is_stale() {
             return None;

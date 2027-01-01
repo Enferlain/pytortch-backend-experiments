@@ -134,6 +134,12 @@ impl CudaContext {
         self.kernels.load(kernel, id)
     }
 
+    /// Looks up a previously loaded, work-recorded, spill-free kernel without
+    /// mutating loader state (for concurrent shared-server dispatch).
+    pub fn get_loaded_concurrent(&self, id: &ArtifactId<()>) -> Option<&CudaCompiledKernel> {
+        self.kernels.get_loaded_concurrent(id)
+    }
+
     /// Loads an owned `kernel`, whose id is `id`, on the device, compiling it on the compilation
     /// service when no store holds it.
     pub fn load_owned_kernel(
@@ -156,6 +162,20 @@ impl CudaContext {
         dispatch_count: (u32, u32, u32),
         resources: &mut [*mut c_void],
     ) -> Result<(), LaunchError> {
+        // Every argument is ready: a window waiting for this launch starts here.
+        self.profiler.launching(stream.sys);
+        self.launch_loaded_no_profiler(stream, kernel, dispatch_count, resources)
+    }
+
+    /// Enqueues `kernel` on `stream` without touching `profiler` (caller must
+    /// have verified `self.profiler.is_empty()`).
+    pub fn launch_loaded_no_profiler(
+        &self,
+        stream: &Stream,
+        kernel: &CudaCompiledKernel,
+        dispatch_count: (u32, u32, u32),
+        resources: &mut [*mut c_void],
+    ) -> Result<(), LaunchError> {
         let cube_dim = kernel.cube_dim;
         // SAFETY: `kernel.func` is a valid function handle from a loaded module
         // whose max dynamic shared memory attribute was configured once at load.
@@ -163,8 +183,6 @@ impl CudaContext {
         // pointers for all kernel arguments. The dispatch and cube dimensions
         // are validated by the caller.
         unsafe {
-            // Every argument is ready: a window waiting for this launch starts here.
-            self.profiler.launching(stream.sys);
             cudarc::driver::result::launch_kernel(
                 kernel.func,
                 dispatch_count,

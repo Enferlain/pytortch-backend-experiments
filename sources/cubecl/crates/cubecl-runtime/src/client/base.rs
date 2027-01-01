@@ -85,6 +85,13 @@ fn as_server<S: Server>(state: &mut dyn Any) -> &mut dyn Server {
         .expect("the state of a device should be the server type it was registered with")
 }
 
+/// Shared counterpart to [`as_server`].
+fn as_server_ref<S: Server>(state: &dyn Any) -> &dyn Server {
+    state
+        .downcast_ref::<S>()
+        .expect("the state of a device should be the server type it was registered with")
+}
+
 impl Client {
     /// The runtime name on this device, as logs and cache keys show it.
     pub fn name(&self) -> &'static str {
@@ -114,7 +121,8 @@ impl Client {
         server: S,
     ) -> Result<Self, ServiceCreationError> {
         let utilities = Server::utilities(&server);
-        let context = DeviceHandle::<S>::insert(device_id, server)?.seen_as(as_server::<S>);
+        let context = DeviceHandle::<S>::insert(device_id, server)?
+            .seen_as(as_server::<S>, as_server_ref::<S>);
 
         Ok(Self {
             device: context,
@@ -135,7 +143,7 @@ impl Client {
     ///
     /// When a server of another type than `S` runs on `device_id`, which breaks the Assumption.
     pub fn load<S: ServerStorage>(device_id: DeviceId) -> Self {
-        let context = DeviceHandle::<S>::new(device_id).seen_as(as_server::<S>);
+        let context = DeviceHandle::<S>::new(device_id).seen_as(as_server::<S>, as_server_ref::<S>);
         let utilities = context
             .utilities()
             .downcast::<ServerUtilities>()
@@ -849,6 +857,24 @@ impl Client {
         let stream_id = self.stream_id();
         let handle = Handle::new(self.service_id(), stream_id, size);
         let memory = handle.memory.clone();
+        // SAFETY: `try_register_external_concurrent` only locks `stream_id`'s
+        // per-stream mutex under the shared device read lock.
+        if let Some(res) = unsafe {
+            self.device.try_submit_shared(|server| {
+                server.try_register_external_concurrent(&memory, ptr, size, stream_id)
+            })
+        } {
+            match res {
+                Ok(Some(result)) => {
+                    result?;
+                    return Ok(handle);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    answer_or_closed::<(), ServerError>(Err(err))?;
+                }
+            }
+        }
         answer_or_closed(self.device.submit_blocking(move |server| {
             server.register_external(memory, ptr, size, stream_id)
         }))?;

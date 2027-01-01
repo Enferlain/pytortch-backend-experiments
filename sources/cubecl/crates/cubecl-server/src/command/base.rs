@@ -266,7 +266,7 @@ impl<'a, D: Driver> Command<'a, D> {
 
     /// Whether making room may let a reservation refused with `err` succeed: the current
     /// stream's pages may update, and `err` is not one no room fixes.
-    fn reclaim_may_fix(&self, err: &IoError) -> bool {
+    fn reclaim_may_fix(&mut self, err: &IoError) -> bool {
         self.streams.current().capturing().page_update() == PageUpdate::Allow
             && err.may_succeed_after_reclaim()
     }
@@ -1020,14 +1020,16 @@ impl<D: Driver> Command<'_, D> {
     }
 
     /// The kind of allocation a reservation placed at `placement` makes on the current stream.
-    fn kind_at(&self, placement: Placement) -> AllocationKind {
+    fn kind_at(&mut self, placement: Placement) -> AllocationKind {
         match placement {
             Placement::Output => AllocationKind::GraphOutput,
-            Placement::Pools => self
-                .streams
-                .current()
-                .capturing()
-                .allocation_kind(self.streams.current_id()),
+            Placement::Pools => {
+                let current_id = self.streams.current_id();
+                self.streams
+                    .current()
+                    .capturing()
+                    .allocation_kind(current_id)
+            }
         }
     }
 

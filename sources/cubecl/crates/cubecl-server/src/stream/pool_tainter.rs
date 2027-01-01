@@ -112,6 +112,28 @@ impl<F: StreamCreator<Stream: Tainter>> PoolTainter<F> {
         &self,
         handles: impl Iterator<Item = &'a BufferBinding>,
     ) -> Result<(), ServerError> {
+        if self.graph.is_empty() {
+            let mut failed: Option<Vec<Claim>> = None;
+            for handle in handles {
+                let memory = handle.memory.id();
+                if !handle.memory.descriptor().is_allocated() {
+                    failed
+                        .get_or_insert_with(Vec::new)
+                        .push(Claim::Unallocated(memory));
+                } else if let Some(error) = handle
+                    .write_failures()
+                    .and_then(|record| record.failure(handle.range()))
+                {
+                    failed
+                        .get_or_insert_with(Vec::new)
+                        .push(Claim::Shared(error, memory));
+                }
+            }
+            return match failed {
+                None => Ok(()),
+                Some(claims) => self.graph.reports(claims.into_iter()),
+            };
+        }
         self.graph.reports(handles.filter_map(|handle| {
             let memory = handle.memory.id();
             if !handle.memory.descriptor().is_allocated() {

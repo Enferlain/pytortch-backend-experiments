@@ -163,6 +163,13 @@ impl<S: DeferredRunner> LaunchDeferrer<S> {
         }
     }
 
+    /// Whether no launches are deferred, no waiters are parked, and no profiling
+    /// windows are open.
+    #[inline]
+    pub fn is_idle(&self) -> bool {
+        self.launches.is_empty() && self.waiters.is_empty() && self.open_profiles.is_empty()
+    }
+
     /// Records the window `start_profile` or `start_profile_at_launch` opened, when it did.
     #[inline]
     pub fn record_profile_open(&mut self, opened: &Result<ProfilingToken, ServerError>) {
@@ -399,7 +406,7 @@ impl<S: DeferredRunner> LaunchDeferrer<S> {
 
     /// Whether a launch with `bindings` on `stream_id` may wait for its kernel: nothing observes
     /// the work while it waits, it is not on a caller-owned bound stream (whose owner enqueues
-    /// external GPU work directly on the same stream without synchronizing through CubeCL), and it
+    /// external GPU work directly on the same stream without synchronizing through `CubeCL`), and it
     /// is the work's, under no override.
     fn may_defer(
         &self,

@@ -1,11 +1,13 @@
 use super::{
-    Aligner, EventStream, EventStreamCreator, EventStreamSyncer, GarbageCollector, ResolvedStreams,
+    Aligner, EventStream, EventStreamCreator, EventStreamInner, EventStreamSyncer,
+    GarbageCollector, ResolvedStreams,
 };
 use crate::logging::ServerLogger;
 use crate::memory_management::ManagedMemoryBinding;
 use crate::server::{BufferBinding, ServerError};
 use crate::stream::{PoolTainter, StreamPool, TainterLender};
 use cubecl_environment::stream::StreamId;
+use cubecl_environment::sync::MutexGuard;
 use std::sync::Arc;
 
 /// A device's streams, each ordered after the work of the others through the backend's events,
@@ -84,6 +86,17 @@ impl<B: EventStreamSyncer> MultiStream<B> {
     /// CUDA and HIP a stream binds to whichever context is current.
     pub fn get_mut(&mut self, stream_id: &StreamId) -> Option<&mut B::Stream> {
         Some(self.tainter.pool_mut().get_mut(stream_id)?.stream_mut())
+    }
+
+    /// Whether the device's failure graph is currently empty (no active failures on any stream).
+    pub fn has_no_failures(&self) -> bool {
+        self.tainter.parts().graph.is_empty()
+    }
+
+    /// Locks the stream on `stream_id`'s slot for concurrent per-stream access under a shared
+    /// server read lock. Returns `None` if the stream has not been created or bound yet.
+    pub fn lock_stream(&self, stream_id: &StreamId) -> Option<MutexGuard<'_, EventStreamInner<B>>> {
+        Some(self.tainter.parts().pool.get(stream_id)?.lock())
     }
 
     /// The streams, with `stream_id`'s ordered after the other streams' work its `handles` need.

@@ -93,23 +93,20 @@ impl<B: EventStreamSyncer> Aligner<B> {
         let current = pool
             .get_mut(&stream_id)
             .expect("the stream should be created before it is aligned");
-        let unsynced = self.shared.iter().filter(|(_, slot, cursor)| {
-            current
-                .last_synced_slot(*slot)
-                .is_none_or(|synced| synced < *cursor)
-        });
-        for &(stream, slot, cursor) in unsynced {
-            let synced = current.last_synced_slot(slot);
-            logger.log_streaming(
-                |level| matches!(level, StreamingLogLevel::Full),
-                || {
-                    format!(
-                        "Binding on {stream} is shared on {stream_id}: synced up to {synced:?}, \
-                         written at {cursor}"
-                    )
-                },
-            );
-            self.origins.insert(slot);
+        for &(stream, slot, cursor) in &self.shared {
+            let synced = current.last_synced_slot_mut(slot);
+            if synced.is_none_or(|synced| synced < cursor) {
+                logger.log_streaming(
+                    |level| matches!(level, StreamingLogLevel::Full),
+                    || {
+                        format!(
+                            "Binding on {stream} is shared on {stream_id}: synced up to {synced:?}, \
+                             written at {cursor}"
+                        )
+                    },
+                );
+                self.origins.insert(slot);
+            }
         }
         pinned
     }
@@ -134,7 +131,7 @@ impl<B: EventStreamSyncer> Aligner<B> {
                 .get_mut_slot(origin)
                 .expect("an origin stream should already exist when analysed");
             let event = B::flush(stream.stream_mut());
-            self.events.push((origin, stream.cursor(), event));
+            self.events.push((origin, stream.cursor_mut(), event));
         }
         let current = pool
             .get_mut(&stream_id)
@@ -159,7 +156,7 @@ impl<B: EventStreamSyncer> Aligner<B> {
     /// ordered by that stream already, and an uncreated slot has no prior work.
     fn note_foreign(
         &mut self,
-        pool: &StreamPool<EventStreamCreator<B>>,
+        pool: &mut StreamPool<EventStreamCreator<B>>,
         current: usize,
         handle: &BufferBinding,
         pinned: &mut SharedMemoryBindings,
@@ -170,10 +167,10 @@ impl<B: EventStreamSyncer> Aligner<B> {
         if slot == current {
             return;
         }
-        let Some(stream) = pool.get(&handle.stream) else {
+        let Some(stream) = pool.get_mut(&handle.stream) else {
             return;
         };
-        let cursor = B::handle_cursor(stream.stream(), handle);
+        let cursor = B::handle_cursor(stream.stream_mut(), handle);
         self.shared.push((handle.stream, slot, cursor));
         pinned.push(handle.memory.clone());
     }

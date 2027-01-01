@@ -33,13 +33,12 @@ impl<'a, B: EventStreamSyncer> ResolvedStreams<'a, B> {
     }
 
     /// The current stream.
-    pub fn current(&self) -> &B::Stream {
+    pub fn current(&mut self) -> &B::Stream {
         self.tainter
-            .parts()
-            .pool
-            .get(&self.current)
+            .pool_mut()
+            .get_mut(&self.current)
             .expect("the current stream should be created by resolving it")
-            .stream()
+            .stream_mut()
     }
 
     /// The current stream, mutably.
@@ -57,8 +56,8 @@ impl<'a, B: EventStreamSyncer> ResolvedStreams<'a, B> {
     }
 
     /// The stream on `stream_id`'s slot, when it was created.
-    pub fn get(&self, stream_id: &StreamId) -> Option<&B::Stream> {
-        Some(self.tainter.parts().pool.get(stream_id)?.stream())
+    pub fn get(&mut self, stream_id: &StreamId) -> Option<&B::Stream> {
+        Some(self.tainter.pool_mut().get_mut(stream_id)?.stream_mut())
     }
 
     /// The stream on `stream_id`'s slot, mutably, when it was created.
@@ -88,12 +87,11 @@ impl<'a, B: EventStreamSyncer> ResolvedStreams<'a, B> {
     }
 
     /// Every created stream; never creates one.
-    pub fn all(&self) -> impl Iterator<Item = &B::Stream> {
+    pub fn all(&mut self) -> impl Iterator<Item = &B::Stream> {
         self.tainter
-            .parts()
-            .pool
-            .streams()
-            .map(|stream| stream.stream())
+            .pool_mut()
+            .streams_mut()
+            .map(|stream| &*stream.stream_mut())
     }
 }
 

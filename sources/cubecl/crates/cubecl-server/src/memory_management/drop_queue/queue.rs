@@ -98,7 +98,7 @@ impl<F: StreamSyncer> PendingDropQueue<F> {
     }
 
     /// Whether the staged batch has reached the policy's thresholds.
-    pub(crate) fn should_flush(&self) -> bool {
+    pub fn should_flush(&self) -> bool {
         self.flusher.should_flush()
     }
 
@@ -121,7 +121,7 @@ impl<F: StreamSyncer> PendingDropQueue<F> {
     /// Batches the device has not passed stay held behind their own fences,
     /// unless they reach a held limit of the policy: the flush then waits on
     /// the oldest of them until they are below it.
-    pub(crate) fn flush<Factory: Fn() -> F>(&mut self, factory: Factory) {
+    pub fn flush<Factory: Fn() -> F>(&mut self, factory: Factory) {
         self.flusher.flush(factory);
     }
 }

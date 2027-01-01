@@ -6,7 +6,7 @@ use crate::{
     config::memory::MemoryLogLevel,
     logging::ServerLogger,
     memory_management::{
-        ErrorGraph, EXTERNAL_POOL_POS, ManagedMemoryBinding, ManagedMemoryHandle, MemoryPoolReport,
+        EXTERNAL_POOL_POS, ErrorGraph, ManagedMemoryBinding, ManagedMemoryHandle, MemoryPoolReport,
         memory_pool::{
             ExclusiveLayout, ExclusiveSliceReserver, PageMapping, PagedLayout, PagedSliceReserver,
             PinnedRoom, SliceBinder, SliceReserver,

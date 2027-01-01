@@ -19,9 +19,9 @@ use crate::kernel::CubeKernel;
 use crate::logging::ServerLogger;
 use crate::memory_management::{ManagedMemoryHandle, MemoryAllocationMode, StreamMemoryReport};
 use crate::server::{
-    BufferBinding, CommunicationTiming, ComputeWait, CopyDescriptor, CubeCount, Handle,
-    KernelArguments, PeerAccess, PreparedKernel, ProfileError, ProfilingToken, Reduction,
-    SendOutcome, SendReport, Server, ServerCommunication, ServerError, ServerStorage,
+    BufferBinding, CommunicationTiming, ComputeWait, ConcurrentLaunchOutcome, CopyDescriptor,
+    CubeCount, Handle, KernelArguments, PeerAccess, PreparedKernel, ProfileError, ProfilingToken,
+    Reduction, SendOutcome, SendReport, Server, ServerCommunication, ServerError, ServerStorage,
     ServerUtilities, StreamAllocator,
 };
 use crate::storage::{HostImport, ManagedResource, StorageAllocator};
@@ -240,6 +240,15 @@ impl<S: DeferredRunner> Server for DeferredServer<S> {
     }
 
     #[inline]
+    fn try_check_concurrent(&self, handles: &[BufferBinding]) -> Option<Result<(), ServerError>> {
+        #[cfg(multi_threading)]
+        if !self.deferrer.is_idle() {
+            return None;
+        }
+        self.inner.try_check_concurrent(handles)
+    }
+
+    #[inline]
     fn check_async(
         &mut self,
         handles: Vec<BufferBinding>,
@@ -313,6 +322,82 @@ impl<S: DeferredRunner> Server for DeferredServer<S> {
     }
 
     #[inline]
+    unsafe fn try_launch_prepared_concurrent(
+        &self,
+        prepared: &PreparedKernel,
+        count: &CubeCount,
+        bindings: &KernelArguments,
+        stream_id: StreamId,
+        launch_mode: LaunchMode,
+    ) -> ConcurrentLaunchOutcome {
+        #[cfg(multi_threading)]
+        if !self.deferrer.is_idle() {
+            return ConcurrentLaunchOutcome::Fallback;
+        }
+        // SAFETY: forwarded from caller while deferrer is idle.
+        unsafe {
+            self.inner.try_launch_prepared_concurrent(
+                prepared,
+                count,
+                bindings,
+                stream_id,
+                launch_mode,
+            )
+        }
+    }
+
+    #[inline]
+    unsafe fn try_launch_concurrent(
+        &self,
+        kernel: &dyn CubeKernel,
+        count: &CubeCount,
+        bindings: &KernelArguments,
+        stream_id: StreamId,
+        launch_mode: LaunchMode,
+    ) -> ConcurrentLaunchOutcome {
+        #[cfg(multi_threading)]
+        if !self.deferrer.is_idle() {
+            return ConcurrentLaunchOutcome::Fallback;
+        }
+        // SAFETY: forwarded from caller while deferrer is idle.
+        unsafe {
+            self.inner
+                .try_launch_concurrent(kernel, count, bindings, stream_id, launch_mode)
+        }
+    }
+
+    #[inline]
+    fn record_concurrent_prepared_failure(
+        &mut self,
+        prepared: &PreparedKernel,
+        bindings: KernelArguments,
+        stream_id: StreamId,
+        error: ServerError,
+    ) {
+        self.resolve_pending();
+        self.inner
+            .record_concurrent_prepared_failure(prepared, bindings, stream_id, error);
+    }
+
+    #[inline]
+    fn record_concurrent_launch_failure(
+        &mut self,
+        kernel: &dyn CubeKernel,
+        bindings: KernelArguments,
+        stream_id: StreamId,
+        error: ServerError,
+    ) {
+        self.resolve_pending();
+        self.inner
+            .record_concurrent_launch_failure(kernel, bindings, stream_id, error);
+    }
+
+    #[inline]
+    fn bind_stream(&mut self, external: u64) -> Result<StreamId, ServerError> {
+        self.inner.bind_stream(external)
+    }
+
+    #[inline]
     fn bind_stream_with(
         &mut self,
         external: u64,
@@ -330,6 +415,22 @@ impl<S: DeferredRunner> Server for DeferredServer<S> {
         stream_id: StreamId,
     ) -> Result<(), ServerError> {
         self.inner.register_external(memory, ptr, size, stream_id)
+    }
+
+    #[inline]
+    fn try_register_external_concurrent(
+        &self,
+        memory: &ManagedMemoryHandle,
+        ptr: u64,
+        size: u64,
+        stream_id: StreamId,
+    ) -> Option<Result<(), ServerError>> {
+        #[cfg(multi_threading)]
+        if !self.deferrer.is_idle() {
+            return None;
+        }
+        self.inner
+            .try_register_external_concurrent(memory, ptr, size, stream_id)
     }
 
     #[inline]

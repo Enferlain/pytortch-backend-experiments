@@ -739,7 +739,10 @@ impl<Storage: StorageAllocator> MemoryReserver<Storage> {
     /// The allocation behind `binding`.
     fn find(&self, binding: &ManagedMemoryBinding) -> Result<&Slice, IoError> {
         let location = allocated(binding.descriptor())?;
-        if matches!(PoolPosition::from_pool_index(location.pool), PoolPosition::External) {
+        if matches!(
+            PoolPosition::from_pool_index(location.pool),
+            PoolPosition::External
+        ) {
             return Err(IoError::NotFound {
                 backtrace: BackTrace::capture(),
                 reason: "external memory is held by no pool".into(),
@@ -757,7 +760,10 @@ impl<Storage: StorageAllocator> MemoryReserver<Storage> {
     /// [`written`](Self::written) take to reach the slice.
     fn find_mut(&mut self, binding: &ManagedMemoryBinding) -> Result<&mut Slice, IoError> {
         let location = allocated(binding.descriptor())?;
-        if matches!(PoolPosition::from_pool_index(location.pool), PoolPosition::External) {
+        if matches!(
+            PoolPosition::from_pool_index(location.pool),
+            PoolPosition::External
+        ) {
             return Err(IoError::NotFound {
                 backtrace: BackTrace::capture(),
                 reason: "external memory is held by no pool".into(),

@@ -13,10 +13,10 @@ use cubecl_core::{
     ir::{ElemType, FloatKind, IntKind, MemoryDeviceProperties, UIntKind},
     prelude::*,
     server::{
-        BufferBinding, CommunicationTiming, ComputeWait, CopyDescriptor, Handle, KernelArguments,
-        KernelResource, LaunchError, PeerAccess, PeerBinding, PreparedKernel, ProfileError,
-        ProfilingToken, Reduction, SendOutcome, SendReport, ServerCommunication, ServerError,
-        ServerUtilities, TensorMapBinding, TensorMapMeta,
+        BufferBinding, CommunicationTiming, ComputeWait, ConcurrentLaunchOutcome, CopyDescriptor,
+        Handle, KernelArguments, KernelResource, LaunchError, PeerAccess, PeerBinding,
+        PreparedKernel, ProfileError, ProfilingToken, Reduction, SendOutcome, SendReport,
+        ServerCommunication, ServerError, ServerUtilities, TensorMapBinding, TensorMapMeta,
     },
     zspace::SmallVec,
 };
@@ -33,7 +33,7 @@ use cubecl_server::info_memory::StagedInfo;
 use cubecl_server::server::IoError;
 use cubecl_server::{
     config::{CubeClRuntimeConfig, RuntimeConfig},
-    execution::LaunchMode,
+    execution::{IssuedLaunch, LaunchMode, LaunchPurpose},
     id::GraphId,
     kernel::CubeKernel,
     logging::ServerLogger,
@@ -67,7 +67,7 @@ fn owner_capturing(stream: cudarc::driver::sys::CUstream) -> Result<bool, Server
 /// `cuLaunchKernel` and releases it immediately afterwards.
 ///
 /// Single-stream capture invariant: `Caller` relies on CUDA stream ordering
-/// (`WordWriter_1 -> Kernel_1 -> WordWriter_2 -> Kernel_2`) when PyTorch's
+/// (`WordWriter_1 -> Kernel_1 -> WordWriter_2 -> Kernel_2`) when `PyTorch`'s
 /// capture pool recycles `ptr` on the same stream; multi-stream fork/join
 /// graph capture sharing one pool across parallel branches would require an
 /// event-synced release rather than immediate `caller.free`.
@@ -100,7 +100,7 @@ impl Drop for StagedInfoGuard {
 ///   by writing misses with `WordWriter`; while the caller's stream is capturing a CUDA graph,
 ///   bypasses `InfoMemory` caching and allocates a fresh graph-owned device buffer populated by
 ///   the `WordWriter` kernel node (directly from `caller` when installed, and freed right after
-///   `cuLaunchKernel` so capture-pool blocks never leak into CubeCL's pool or fail PyTorch
+///   `cuLaunchKernel` so capture-pool blocks never leak into `CubeCL`'s pool or fail `PyTorch`
 ///   `cudagraph_trees` pool checks).
 fn stage_info_resource(
     command: &mut Command<'_>,
@@ -171,6 +171,77 @@ fn stage_info_resource(
     {
         stream.info_memory.release(slot);
         return Err(err);
+    }
+    match keep {
+        true => stream.info_memory.keep(words, slot),
+        false => stream.info_memory.release(slot),
+    }
+    Ok((None, resource))
+}
+
+/// Result of staging info words on a single locked bound stream.
+enum StageInfoConcurrentError {
+    /// Failed before any GPU work was enqueued (e.g. non-bound stream, OOM,
+    /// no caller allocator during capture): safe to fall back to exclusive path.
+    Fallback,
+    /// GPU `WordWriter::write` failed: must NOT retry; propagate failure.
+    Failed(ServerError),
+}
+
+/// Stages `words` directly on a per-stream-locked bound `Stream` without
+/// touching device-wide server state.
+fn stage_info_on_bound_stream(
+    stream: &mut crate::compute::stream::Stream,
+    words: Vec<u64>,
+) -> Result<(Option<StagedInfoGuard>, GpuResource), StageInfoConcurrentError> {
+    if stream.words.is_none() {
+        return Err(StageInfoConcurrentError::Fallback);
+    }
+    let capturing = owner_capturing(stream.sys).map_err(|_| StageInfoConcurrentError::Fallback)?;
+    if capturing {
+        let bytes = core::mem::size_of_val(words.as_slice()) as u64;
+        let Some(caller) = stream.caller.as_ref().map(|c| c.0.clone()) else {
+            return Err(StageInfoConcurrentError::Fallback);
+        };
+        let sys = stream.sys;
+        let Some(dst) = caller.allocate(bytes, sys as u64) else {
+            return Err(StageInfoConcurrentError::Fallback);
+        };
+        let mut boxed = Box::new(dst);
+        let binding = boxed.as_mut() as *mut u64 as *mut c_void;
+        let guard = StagedInfoGuard::Caller {
+            caller,
+            stream: sys as u64,
+            ptr: boxed,
+        };
+        stream
+            .words
+            .as_mut()
+            .expect("checked above")
+            .write(sys, dst, &words)
+            .map_err(StageInfoConcurrentError::Failed)?;
+        return Ok((Some(guard), GpuResource::new(dst, binding, bytes)));
+    }
+    let mode = stream.capturing.cache_mode();
+    let update = stream.capturing.page_update();
+    let staged = stream
+        .info_memory
+        .stage(&words, mode, update)
+        .map_err(|_| StageInfoConcurrentError::Fallback)?;
+    let (slot, keep) = match staged {
+        StagedInfo::Hit(slot) => return Ok((None, stream.info_memory.resolve(slot))),
+        StagedInfo::Miss { slot, keep } => (slot, keep),
+    };
+    let resource = stream.info_memory.resolve(slot);
+    let sys = stream.sys;
+    if let Err(err) = stream
+        .words
+        .as_mut()
+        .expect("checked above")
+        .write(sys, resource.ptr, &words)
+    {
+        stream.info_memory.release(slot);
+        return Err(StageInfoConcurrentError::Failed(err));
     }
     match keep {
         true => stream.info_memory.keep(words, slot),
@@ -409,12 +480,108 @@ impl Server for CudaComputeServer {
         }
     }
 
+    unsafe fn try_launch_prepared_concurrent(
+        &self,
+        prepared: &PreparedKernel,
+        count: &CubeCount,
+        bindings: &KernelArguments,
+        stream_id: StreamId,
+        launch_mode: LaunchMode,
+    ) -> ConcurrentLaunchOutcome {
+        let Some((kernel_id, cuda)) = prepared.downcast_backend::<CudaPrepared>(self.device_id)
+        else {
+            return ConcurrentLaunchOutcome::Fallback;
+        };
+        self.dispatch_loaded_concurrent(
+            kernel_id,
+            &cuda.compiled,
+            count,
+            bindings,
+            stream_id,
+            launch_mode,
+        )
+    }
+
+    unsafe fn try_launch_concurrent(
+        &self,
+        kernel: &dyn CubeKernel,
+        count: &CubeCount,
+        bindings: &KernelArguments,
+        stream_id: StreamId,
+        launch_mode: LaunchMode,
+    ) -> ConcurrentLaunchOutcome {
+        if launch_mode != LaunchMode::Execute
+            || LaunchPurpose::running() != LaunchPurpose::Work
+            || IssuedLaunch::is_recorded().unwrap_or(false)
+        {
+            return ConcurrentLaunchOutcome::Fallback;
+        }
+        let id = ArtifactId {
+            kernel: kernel.id(),
+            variant: (),
+        };
+        let Some(loaded) = self.ctx.get_loaded_concurrent(&id) else {
+            return ConcurrentLaunchOutcome::Fallback;
+        };
+        self.dispatch_loaded_concurrent(&id.kernel, loaded, count, bindings, stream_id, launch_mode)
+    }
+
+    fn record_concurrent_prepared_failure(
+        &mut self,
+        prepared: &PreparedKernel,
+        bindings: KernelArguments,
+        stream_id: StreamId,
+        error: ServerError,
+    ) {
+        let io = prepared
+            .downcast_backend::<CudaPrepared>(self.device_id)
+            .and_then(|(_, cuda)| cuda.compiled.io.as_deref());
+        let mut written = self.write_set();
+        written.extend(bindings.buffers_written(io).cloned());
+        PeerLaunch::new(&bindings, io).failed(&error);
+        self.fail_writing(stream_id, written, error);
+    }
+
+    fn record_concurrent_launch_failure(
+        &mut self,
+        kernel: &dyn CubeKernel,
+        bindings: KernelArguments,
+        stream_id: StreamId,
+        error: ServerError,
+    ) {
+        let id = ArtifactId {
+            kernel: kernel.id(),
+            variant: (),
+        };
+        let io = self
+            .ctx
+            .get_loaded_concurrent(&id)
+            .and_then(|loaded| loaded.io.clone());
+        let io = io.as_deref();
+        let mut written = self.write_set();
+        written.extend(bindings.buffers_written(io).cloned());
+        PeerLaunch::new(&bindings, io).failed(&error);
+        self.fail_writing(stream_id, written, error);
+    }
+
     fn check(
         &mut self,
         handles: Vec<BufferBinding>,
         _stream_id: StreamId,
     ) -> Result<(), ServerError> {
         self.streams.ensure_written(handles.iter())
+    }
+
+    fn try_check_concurrent(&self, handles: &[BufferBinding]) -> Option<Result<(), ServerError>> {
+        if !self.streams.has_no_failures() {
+            return None;
+        }
+        for handle in handles {
+            if !handle.memory.descriptor().is_allocated() || handle.write_failures().is_some() {
+                return None;
+            }
+        }
+        Some(Ok(()))
     }
 
     fn compile_queued(&mut self) {
@@ -457,6 +624,29 @@ impl Server for CudaComputeServer {
             .memory_management_gpu
             .register_external(&memory, storage);
         Ok(())
+    }
+
+    fn try_register_external_concurrent(
+        &self,
+        memory: &ManagedMemoryHandle,
+        ptr: u64,
+        size: u64,
+        stream_id: StreamId,
+    ) -> Option<Result<(), ServerError>> {
+        let mut event_stream = self.streams.lock_stream(&stream_id)?;
+        if event_stream.stream.capturing.is_recording() {
+            return None;
+        }
+        let storage = event_stream
+            .stream
+            .memory_management_gpu
+            .storage()
+            .register_external(ptr, size);
+        event_stream
+            .stream
+            .memory_management_gpu
+            .register_external(memory, storage);
+        Some(Ok(()))
     }
 
     fn set_compilation_observer(
@@ -1086,6 +1276,170 @@ impl CudaComputeServer {
                 Ok((data[0], data[1], data[2]))
             }
         }
+    }
+
+    /// Concurrent per-stream launch path executed under the device shared read
+    /// lock and `stream_id`'s own per-stream mutex. Falls back cleanly before
+    /// any GPU submission whenever device-wide state is needed.
+    fn dispatch_loaded_concurrent(
+        &self,
+        kernel_id: &KernelId,
+        kernel: &CudaCompiledKernel,
+        count: &CubeCount,
+        bindings: &KernelArguments,
+        stream_id: StreamId,
+        launch_mode: LaunchMode,
+    ) -> ConcurrentLaunchOutcome {
+        if launch_mode != LaunchMode::Execute
+            || !self.ctx.profiler.is_empty()
+            || !self.streams.has_no_failures()
+            || bindings.peers().next().is_some()
+        {
+            return ConcurrentLaunchOutcome::Fallback;
+        }
+        let CubeCount::Static(x, y, z) = *count else {
+            return ConcurrentLaunchOutcome::Fallback;
+        };
+        if x == 0 || y == 0 || z == 0 {
+            return ConcurrentLaunchOutcome::Fallback;
+        }
+        if bindings.check_arguments().is_err() {
+            return ConcurrentLaunchOutcome::Fallback;
+        }
+        // Every resource must belong to `stream_id`, be allocated, and carry
+        // no shared peer write-failure record so no cross-stream alignment or
+        // ErrorGraph lookup is needed.
+        for resource in &bindings.resources {
+            let binding = match resource {
+                KernelResource::Buffer(binding) => binding,
+                KernelResource::TensorMap(TensorMapBinding { binding, .. }) => binding,
+                KernelResource::Peer(_) => return ConcurrentLaunchOutcome::Fallback,
+            };
+            if binding.stream != stream_id
+                || !binding.memory.descriptor().is_allocated()
+                || binding.write_failures().is_some()
+            {
+                return ConcurrentLaunchOutcome::Fallback;
+            }
+        }
+
+        let Some(mut event_stream) = self.streams.lock_stream(&stream_id) else {
+            return ConcurrentLaunchOutcome::Fallback;
+        };
+        if event_stream.stream.capturing.is_recording() {
+            return ConcurrentLaunchOutcome::Fallback;
+        }
+        if self.ctx.unsafe_set_current().is_err() {
+            return ConcurrentLaunchOutcome::Fallback;
+        }
+
+        let address_type = kernel_id.address_type();
+        let mut resources = SmallVec::<[_; 5]>::with_capacity(bindings.resources.len() + 2);
+        let mut tensor_maps = Vec::new();
+        for resource in &bindings.resources {
+            match resource {
+                KernelResource::Buffer(binding) => {
+                    let Ok(res) = event_stream.stream.memory_management_gpu.get_resource(
+                        binding.memory.clone(),
+                        binding.offset_start,
+                        binding.offset_end,
+                    ) else {
+                        return ConcurrentLaunchOutcome::Fallback;
+                    };
+                    resources.push(res.binding);
+                }
+                KernelResource::TensorMap(TensorMapBinding { map, binding }) => {
+                    let Ok(res) = event_stream.stream.memory_management_gpu.get_resource(
+                        binding.memory.clone(),
+                        binding.offset_start,
+                        binding.offset_end,
+                    ) else {
+                        return ConcurrentLaunchOutcome::Fallback;
+                    };
+                    let device_ptr = res.ptr as *mut c_void;
+                    let Ok(tensor_map) = create_tensor_map(map.clone(), device_ptr, address_type)
+                    else {
+                        return ConcurrentLaunchOutcome::Fallback;
+                    };
+                    resources.push(&*tensor_map as *const _ as *mut c_void);
+                    tensor_maps.push(tensor_map);
+                }
+                KernelResource::Peer(_) => return ConcurrentLaunchOutcome::Fallback,
+            }
+        }
+
+        let info_by_value = self.ctx.compilation_options().info_by_value;
+        let (info_const, _info_guard, info_binding) = if info_by_value {
+            let info = &bindings.info;
+            let mut guard = Option::None;
+            let mut resource = Option::None;
+            if info.dynamic_metadata_offset < info.data.len() {
+                let dyn_meta = &info.data[info.dynamic_metadata_offset..];
+                match stage_info_on_bound_stream(&mut event_stream.stream, dyn_meta.to_vec()) {
+                    Ok((g, r)) => {
+                        guard = g;
+                        resource = Some(r);
+                    }
+                    Err(StageInfoConcurrentError::Fallback) => {
+                        return ConcurrentLaunchOutcome::Fallback;
+                    }
+                    Err(StageInfoConcurrentError::Failed(err)) => {
+                        return ConcurrentLaunchOutcome::Failed(err);
+                    }
+                }
+            }
+            (Some(info.data.as_ptr() as *mut c_void), guard, resource)
+        } else {
+            let mut guard = Option::None;
+            let mut resource = Option::None;
+            if !bindings.info.data.is_empty() {
+                match stage_info_on_bound_stream(
+                    &mut event_stream.stream,
+                    bindings.info.data.clone(),
+                ) {
+                    Ok((g, r)) => {
+                        guard = g;
+                        resource = Some(r);
+                    }
+                    Err(StageInfoConcurrentError::Fallback) => {
+                        return ConcurrentLaunchOutcome::Fallback;
+                    }
+                    Err(StageInfoConcurrentError::Failed(err)) => {
+                        return ConcurrentLaunchOutcome::Failed(err);
+                    }
+                }
+            }
+            (None, guard, resource)
+        };
+
+        if let Some(info) = info_binding {
+            resources.push(info.binding);
+        }
+        resources.extend(info_const);
+
+        event_stream.advance();
+
+        if let Err(err) = self.ctx.launch_loaded_no_profiler(
+            &event_stream.stream,
+            kernel,
+            (x, y, z),
+            &mut resources,
+        ) {
+            return ConcurrentLaunchOutcome::Failed(err.into());
+        }
+
+        if !event_stream.stream.capturing.is_recording()
+            && event_stream.stream.drop_queue.should_flush()
+            && !owner_capturing(event_stream.stream.sys).unwrap_or(true)
+        {
+            let sys = event_stream.stream.sys;
+            event_stream
+                .stream
+                .drop_queue
+                .flush(|| crate::compute::events::Fence::new(sys));
+        }
+
+        ConcurrentLaunchOutcome::Launched
     }
 
     /// Dispatches an already-loaded `CudaCompiledKernel` through the shared

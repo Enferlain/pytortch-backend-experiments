@@ -1,0 +1,122 @@
+{
+  "schema": "warm-dispatch-benchmark-v1",
+  "timestamp_utc": "2027-01-01T16:03:41.785197+00:00",
+  "git_head": "f996341f5da2",
+  "git_dirty": true,
+  "mode": "cubecl",
+  "device": "NVIDIA GeForce RTX 3090",
+  "device_index": 0,
+  "python": "3.14.5",
+  "gil_enabled_before": false,
+  "gil_enabled": false,
+  "torch": "2.14.1+cu130",
+  "config": {
+    "rounds": 9,
+    "launches": 200,
+    "unseen_count": 64,
+    "threads": 4
+  },
+  "layers": {
+    "threaded": {
+      "add_f32_static": {
+        "threads": 4,
+        "per_launch_wall": {
+          "median_us": 10.366,
+          "min_us": 8.522,
+          "max_us": 68.977,
+          "iqr_us": [
+            9.632,
+            12.305
+          ],
+          "rounds": 36
+        },
+        "aggregate_us_per_launch": {
+          "median_us": 15.713,
+          "min_us": 3.158,
+          "max_us": 17.244,
+          "iqr_us": [
+            5.749,
+            16.876
+          ],
+          "rounds": 9
+        },
+        "aggregate_launches_per_s": {
+          "median": 63642.3,
+          "min": 57990.5,
+          "max": 316629.7,
+          "iqr": [
+            59262.9,
+            174069.9
+          ],
+          "rounds": 9
+        }
+      },
+      "row_sum_f32_static": {
+        "threads": 4,
+        "per_launch_wall": {
+          "median_us": 19.83,
+          "min_us": 16.353,
+          "max_us": 63.768,
+          "iqr_us": [
+            18.295,
+            22.978
+          ],
+          "rounds": 36
+        },
+        "aggregate_us_per_launch": {
+          "median_us": 8.174,
+          "min_us": 4.571,
+          "max_us": 16.058,
+          "iqr_us": [
+            6.21,
+            10.643
+          ],
+          "rounds": 9
+        },
+        "aggregate_launches_per_s": {
+          "median": 122342.1,
+          "min": 62272.7,
+          "max": 218755.7,
+          "iqr": [
+            96389.4,
+            165823.2
+          ],
+          "rounds": 9
+        }
+      },
+      "ln_welford_f32_static": {
+        "threads": 4,
+        "per_launch_wall": {
+          "median_us": 17.289,
+          "min_us": 15.45,
+          "max_us": 41.367,
+          "iqr_us": [
+            16.604,
+            18.682
+          ],
+          "rounds": 36
+        },
+        "aggregate_us_per_launch": {
+          "median_us": 4.776,
+          "min_us": 4.383,
+          "max_us": 10.497,
+          "iqr_us": [
+            4.533,
+            7.352
+          ],
+          "rounds": 9
+        },
+        "aggregate_launches_per_s": {
+          "median": 209392.6,
+          "min": 95266.4,
+          "max": 228174.1,
+          "iqr": [
+            138362.8,
+            220624.1
+          ],
+          "rounds": 9
+        }
+      }
+    }
+  }
+}

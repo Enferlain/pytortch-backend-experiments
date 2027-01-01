@@ -57,6 +57,11 @@ pub struct Stream {
     pub info_memory: InfoMemory<GpuStorage>,
 }
 
+// SAFETY: A `Stream` exclusively owns its `CUstream` handle and memory managers
+// and is only accessed from one thread at a time via either the device write
+// lock or its per-stream `EventStream` mutex.
+unsafe impl Send for Stream {}
+
 impl Tainter for Stream {
     fn failure(&self, binding: &BufferBinding) -> Option<FailureId> {
         self.memory_management_gpu

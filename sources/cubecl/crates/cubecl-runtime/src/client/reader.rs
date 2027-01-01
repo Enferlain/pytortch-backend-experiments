@@ -1,6 +1,6 @@
 use super::{
     Client,
-    call::{future_on_stream, on_stream, only},
+    call::{answer_or_closed, future_on_stream, on_stream, only},
     locality::{flat_bytes, local, local_bindings},
 };
 #[cfg(not(target_family = "wasm"))]
@@ -139,6 +139,19 @@ impl<'a> Reader<'a> {
         handles: impl IntoIterator<Item = &'h Handle>,
     ) -> Result<(), ServerError> {
         let bindings = local_bindings(self.client.service_id(), handles)?;
+        // SAFETY: `try_check_concurrent` only reads immutable failure-graph
+        // emptiness under the shared device read lock.
+        if let Some(res) = unsafe {
+            self.client
+                .device()
+                .try_submit_shared(|server| server.try_check_concurrent(&bindings))
+        } {
+            match res {
+                Ok(Some(result)) => return result,
+                Ok(None) => {}
+                Err(err) => return answer_or_closed(Err(err)),
+            }
+        }
         on_stream(self.client, move |server, stream_id| {
             server.check(bindings, stream_id)
         })

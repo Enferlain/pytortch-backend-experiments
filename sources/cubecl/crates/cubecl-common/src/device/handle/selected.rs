@@ -177,6 +177,14 @@ impl DeviceHandleSpec for SelectedDeviceHandle {
         dispatch!(self, handle => handle.submit(task))
     }
 
+    unsafe fn try_submit_shared<'a, R: Send, T: FnOnce(&dyn Any) -> R + Send + 'a>(
+        &self,
+        task: T,
+    ) -> Option<Result<R, CallError>> {
+        // SAFETY: forwarded from caller.
+        dispatch!(self, handle => unsafe { handle.try_submit_shared(task) })
+    }
+
     fn spawn<R: Send + 'static, T: FnOnce(&mut dyn Any) -> R + Send + 'static>(
         &self,
         task: T,

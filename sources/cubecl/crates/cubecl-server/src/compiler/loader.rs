@@ -129,6 +129,12 @@ impl<L: DeviceLoader> KernelLoader<L> {
         self.resolver.resolve_owned(kernel, id)
     }
 
+    /// Looks up a previously loaded, work-recorded, spill-free kernel without
+    /// mutating loader state (for concurrent shared-server dispatch).
+    pub fn get_loaded_concurrent(&self, id: &ArtifactId<VariantOf<L>>) -> Option<&L::Loaded> {
+        self.resolver.get_loaded_concurrent(id)
+    }
+
     /// Queues a boxed `kernel` under `variant` to compile with the next batch.
     pub fn enqueue(&mut self, kernel: Box<dyn CubeKernel>, variant: VariantOf<L>) {
         self.resolver.enqueue_kernel(kernel, variant);

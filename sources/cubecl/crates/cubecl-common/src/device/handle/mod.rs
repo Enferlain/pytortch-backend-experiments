@@ -49,6 +49,7 @@ pub struct DeviceHandle<S: ?Sized, I: DeviceHandleSpec = Inner> {
     handle: I,
     service: ServiceId,
     cast: fn(&mut dyn Any) -> &mut S,
+    cast_ref: fn(&dyn Any) -> &S,
 }
 
 impl<S: ?Sized, I: DeviceHandleSpec> Clone for DeviceHandle<S, I> {
@@ -57,6 +58,7 @@ impl<S: ?Sized, I: DeviceHandleSpec> Clone for DeviceHandle<S, I> {
             handle: self.handle.clone(),
             service: self.service,
             cast: self.cast,
+            cast_ref: self.cast_ref,
         }
     }
 }
@@ -68,6 +70,13 @@ fn downcast<S: 'static>(state: &mut dyn Any) -> &mut S {
         .expect("State type mismatch in the device registry")
 }
 
+/// Shared counterpart to [`downcast`].
+fn downcast_ref<S: 'static>(state: &dyn Any) -> &S {
+    state
+        .downcast_ref::<S>()
+        .expect("State type mismatch in the device registry")
+}
+
 #[allow(missing_docs)]
 impl<S: DeviceService, I: DeviceHandleSpec> DeviceHandle<S, I> {
     pub fn insert(device_id: DeviceId, service: S) -> Result<Self, ServiceCreationError> {
@@ -75,6 +84,7 @@ impl<S: DeviceService, I: DeviceHandleSpec> DeviceHandle<S, I> {
             handle: I::insert::<S>(device_id, service)?,
             service: ServiceId::of::<S>(device_id),
             cast: downcast::<S>,
+            cast_ref: downcast_ref::<S>,
         })
     }
 
@@ -83,6 +93,7 @@ impl<S: DeviceService, I: DeviceHandleSpec> DeviceHandle<S, I> {
             handle: I::new::<S>(device_id),
             service: ServiceId::of::<S>(device_id),
             cast: downcast::<S>,
+            cast_ref: downcast_ref::<S>,
         }
     }
 
@@ -97,6 +108,7 @@ impl<S: DeviceService, I: DeviceHandleSpec> DeviceHandle<S, I> {
             handle,
             service: ServiceId::of::<S>(device_id),
             cast: downcast::<S>,
+            cast_ref: downcast_ref::<S>,
         })
     }
 
@@ -152,13 +164,18 @@ impl<S: ?Sized + 'static, I: DeviceHandleSpec> DeviceHandle<S, I> {
         self.handle.blocks()
     }
 
-    /// The same service, seen as `T`: `cast` turns the state this handle
-    /// already reaches into a `T`, once per task, on the thread that runs it.
-    pub fn seen_as<T: ?Sized>(self, cast: fn(&mut dyn Any) -> &mut T) -> DeviceHandle<T, I> {
+    /// The same service, seen as `T`: `cast` and `cast_ref` turn the state this
+    /// handle already reaches into a `T`, once per task, on the thread that runs it.
+    pub fn seen_as<T: ?Sized>(
+        self,
+        cast: fn(&mut dyn Any) -> &mut T,
+        cast_ref: fn(&dyn Any) -> &T,
+    ) -> DeviceHandle<T, I> {
         DeviceHandle {
             handle: self.handle,
             service: self.service,
             cast,
+            cast_ref,
         }
     }
 
@@ -187,6 +204,31 @@ impl<S: ?Sized + 'static, I: DeviceHandleSpec> DeviceHandle<S, I> {
     pub fn submit<T: FnOnce(&mut S) + Send + 'static>(&self, task: T) {
         let cast = self.cast;
         self.handle.submit(move |state| task(cast(state)))
+    }
+
+    /// Runs `task` with shared (`&S`) access when the transport supports
+    /// concurrent shared reads on the calling thread. Returns `None` when the
+    /// caller should fall back to exclusive access.
+    ///
+    /// # Safety
+    ///
+    /// The caller must guarantee:
+    /// - `task` only accesses fields of `S` that are sound to access
+    ///   concurrently from multiple threads through `&S`.
+    /// - `task` does not re-enter any handle operation (`submit`,
+    ///   `submit_blocking`, `try_submit_shared`, `exclusive`, `utilities`, or
+    ///   `try_get`) on the same device while holding the shared read lock, which
+    ///   would deadlock on a non-reentrant read lock.
+    pub unsafe fn try_submit_shared<'a, R: Send, T: FnOnce(&S) -> R + Send + 'a>(
+        &self,
+        task: T,
+    ) -> Option<Result<R, CallError>> {
+        let cast_ref = self.cast_ref;
+        // SAFETY: caller upholds `DeviceHandleSpec::try_submit_shared` contract.
+        unsafe {
+            self.handle
+                .try_submit_shared(move |state| task(cast_ref(state)))
+        }
     }
 
     /// Runs `task` without waiting for it, so calls to several devices can run at once.

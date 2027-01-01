@@ -1,14 +1,114 @@
-use crate::sync::reentrant::{ReentrantMutex, ReentrantMutexGuard};
 use alloc::boxed::Box;
 use core::any::{Any, TypeId};
-use core::cell::{Cell, RefCell};
+use core::cell::{Cell, UnsafeCell};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use hashbrown::HashMap;
+use parking_lot::RawRwLock;
+use parking_lot::lock_api::RawRwLock as _;
 use std::sync::Arc;
 
 use crate::device::handle::{
     DeviceHandleSpec, ServerUtilitiesHandle, ServiceCreationError, SpawnedCall,
 };
 use crate::device::{DeviceId, DeviceService};
+
+/// Unique non-zero thread identifier for reentrant exclusive lock tracking.
+fn current_thread_tag() -> usize {
+    static NEXT_TID: AtomicUsize = AtomicUsize::new(1);
+    std::thread_local! {
+        static TID: usize = NEXT_TID.fetch_add(1, Ordering::Relaxed);
+    }
+    TID.with(|&tid| tid)
+}
+
+/// Reentrant exclusive / concurrent shared read-write lock over `T`.
+///
+/// - Multiple threads may hold shared read guards concurrently when no thread
+///   holds an exclusive write guard.
+/// - One thread may acquire the exclusive write guard reentrantly (supporting
+///   nested calls to distinct services on the same device or `exclusive()`).
+/// - `try_read()` returns `None` if the calling thread already holds the
+///   exclusive write guard, preventing read-after-write deadlock and `&T`/`&mut T`
+///   aliasing; callers fall back to the exclusive reentrant path.
+struct ReentrantRwLock<T> {
+    raw: RawRwLock,
+    /// `0` when unlocked or shared-locked; non-zero thread tag of the owning
+    /// exclusive writer while exclusively locked.
+    writer_owner: AtomicUsize,
+    /// Reentrant nesting depth of the exclusive writer. Only read/written by
+    /// the thread currently holding the exclusive lock.
+    writer_depth: Cell<usize>,
+    data: UnsafeCell<T>,
+}
+
+// SAFETY: `ReentrantRwLock` provides exclusive access for `&mut` operations and
+// synchronized shared access for `try_read` (which callers of `try_submit_shared`
+// must ensure only touches concurrently sound fields).
+unsafe impl<T: Send> Send for ReentrantRwLock<T> {}
+unsafe impl<T: Send> Sync for ReentrantRwLock<T> {}
+
+struct ReentrantWriteGuard<'a, T> {
+    lock: &'a ReentrantRwLock<T>,
+}
+
+impl<T> Drop for ReentrantWriteGuard<'_, T> {
+    fn drop(&mut self) {
+        let depth = self.lock.writer_depth.get();
+        debug_assert!(depth > 0);
+        if depth == 1 {
+            self.lock.writer_depth.set(0);
+            self.lock.writer_owner.store(0, Ordering::Relaxed);
+            // SAFETY: this thread acquired the exclusive lock at depth 1 and
+            // is releasing the outermost guard.
+            unsafe { self.lock.raw.unlock_exclusive() };
+        } else {
+            self.lock.writer_depth.set(depth - 1);
+        }
+    }
+}
+
+struct ReentrantReadGuard<'a, T> {
+    lock: &'a ReentrantRwLock<T>,
+}
+
+impl<T> Drop for ReentrantReadGuard<'_, T> {
+    fn drop(&mut self) {
+        // SAFETY: this guard was constructed immediately after `lock_shared()`.
+        unsafe { self.lock.raw.unlock_shared() };
+    }
+}
+
+impl<T> ReentrantRwLock<T> {
+    fn new(data: T) -> Self {
+        Self {
+            raw: RawRwLock::INIT,
+            writer_owner: AtomicUsize::new(0),
+            writer_depth: Cell::new(0),
+            data: UnsafeCell::new(data),
+        }
+    }
+
+    fn write(&self) -> ReentrantWriteGuard<'_, T> {
+        let tid = current_thread_tag();
+        if self.writer_owner.load(Ordering::Relaxed) == tid {
+            self.writer_depth.set(self.writer_depth.get() + 1);
+            return ReentrantWriteGuard { lock: self };
+        }
+        self.raw.lock_exclusive();
+        self.writer_owner.store(tid, Ordering::Relaxed);
+        self.writer_depth.set(1);
+        ReentrantWriteGuard { lock: self }
+    }
+
+    fn try_read(&self) -> Option<ReentrantReadGuard<'_, T>> {
+        let tid = current_thread_tag();
+        if self.writer_owner.load(Ordering::Relaxed) == tid {
+            return None;
+        }
+        self.raw.lock_shared();
+        Some(ReentrantReadGuard { lock: self })
+    }
+}
 
 /// Handle for accessing a [`DeviceState`] associated with a specific device.
 pub struct ReentrantMutexDeviceHandle {
@@ -27,7 +127,7 @@ fn init_state<S: DeviceService>(device_id: DeviceId) -> ReentrantMutexDeviceStat
     let service = S::init(device_id);
     let utilities = service.utilities();
     ReentrantMutexDeviceState {
-        service: Cell::new(Some(Box::new(service))),
+        service: Some(Box::new(service)),
         utilities,
     }
 }
@@ -55,11 +155,17 @@ impl DeviceHandleSpec for ReentrantMutexDeviceHandle {
                 .and_then(|state| state.states.get(&device_id))
                 .cloned()?
         };
-        let state = lock.lock.lock();
-        if !state.map.borrow().contains_key(&TypeId::of::<S>()) {
+        let state = lock.lock.write();
+        // SAFETY: `state` holds the exclusive lock and no inner `&mut` exists.
+        let present = unsafe {
+            (&*state.lock.data.get())
+                .map
+                .contains_key(&TypeId::of::<S>())
+        };
+        core::mem::drop(state);
+        if !present {
             return None;
         }
-        core::mem::drop(state);
         Some(Self {
             lock,
             device_id,
@@ -74,15 +180,26 @@ impl DeviceHandleSpec for ReentrantMutexDeviceHandle {
     }
 
     fn utilities(&self) -> ServerUtilitiesHandle {
-        let state = self.lock.lock.lock();
-        // Built on first use, as `with_lock` builds it.
-        state
-            .map
-            .borrow_mut()
-            .entry(self.type_id)
-            .or_insert_with(|| (self.init)(self.device_id))
-            .utilities
-            .clone()
+        let state = self.lock.lock.write();
+        // SAFETY: `state` holds the exclusive lock; `map` is never borrowed
+        // across `(self.init)(self.device_id)` so reentrant init of another
+        // service on the same device cannot alias `map`.
+        let existing = unsafe {
+            (&*state.lock.data.get())
+                .map
+                .get(&self.type_id)
+                .map(|entry| entry.utilities.clone())
+        };
+        if let Some(utilities) = existing {
+            return utilities;
+        }
+        let initialized = (self.init)(self.device_id);
+        let utilities = initialized.utilities.clone();
+        unsafe {
+            let map = &mut (&mut *state.lock.data.get()).map;
+            map.entry(self.type_id).or_insert(initialized);
+        }
+        utilities
     }
 
     fn flush_queue(&self) {}
@@ -96,6 +213,23 @@ impl DeviceHandleSpec for ReentrantMutexDeviceHandle {
 
     fn submit<T: FnOnce(&mut dyn Any) + Send + 'static>(&self, task: T) {
         self.with_lock(task);
+    }
+
+    unsafe fn try_submit_shared<'a, R: Send, T: FnOnce(&dyn Any) -> R + Send + 'a>(
+        &self,
+        task: T,
+    ) -> Option<Result<R, super::CallError>> {
+        let guard = self.lock.lock.try_read()?;
+        // SAFETY: `guard` holds the shared read lock on `self.lock.lock`, so no
+        // exclusive writer exists on any thread, `map` is immutable, and every
+        // initialized service entry has `service == Some(boxed)`. The caller
+        // guarantees `task` only accesses concurrently sound fields via `&dyn Any`.
+        let service_ref: &dyn Any = unsafe {
+            let map = &(&*guard.lock.data.get()).map;
+            let entry = map.get(&self.type_id)?;
+            entry.service.as_deref()?
+        };
+        Some(Ok(task(service_ref)))
     }
 
     fn spawn<R: Send + 'static, T: FnOnce(&mut dyn Any) -> R + Send + 'static>(
@@ -127,10 +261,10 @@ impl Clone for ReentrantMutexDeviceHandle {
 
 /// Guard making sure only the locked device can be used.
 pub struct DeviceGuard<'a> {
-    _guard_mutex: Option<ReentrantMutexGuard<'a, DeviceStateMap>>,
+    _guard_mutex: Option<ReentrantWriteGuard<'a, DeviceStateMap>>,
 }
 
-impl<'a> Drop for DeviceGuard<'a> {
+impl Drop for DeviceGuard<'_> {
     fn drop(&mut self) {
         self._guard_mutex = None;
     }
@@ -156,34 +290,37 @@ impl ReentrantMutexDeviceHandle {
         let lock = Self::locate::<S>(device);
         let id = TypeId::of::<S>();
 
-        let state = lock.lock.lock.lock();
-        let mut map = state.map.borrow_mut();
-
-        if map.contains_key(&id) {
-            return Err(alloc::format!(
-                "A server is still registered for device {device:?}"
-            ));
-        }
-
-        let utilities = state_new.utilities();
-        let any: Box<dyn Any + Send + 'static> = Box::new(state_new);
-        map.insert(
-            id,
-            ReentrantMutexDeviceState {
-                service: Cell::new(Some(any)),
-                utilities,
-            },
-        );
-
-        core::mem::drop(map);
+        let state = lock.lock.lock.write();
+        // SAFETY: `state` holds the exclusive lock; the `&mut` reference is
+        // confined to this block.
+        let result = unsafe {
+            let map = &mut (&mut *state.lock.data.get()).map;
+            if map.contains_key(&id) {
+                Err(alloc::format!(
+                    "A server is still registered for device {device:?}"
+                ))
+            } else {
+                let utilities = state_new.utilities();
+                let any: Box<dyn Any + Send + 'static> = Box::new(state_new);
+                map.insert(
+                    id,
+                    ReentrantMutexDeviceState {
+                        service: Some(any),
+                        utilities,
+                    },
+                );
+                Ok(())
+            }
+        };
         core::mem::drop(state);
+        result?;
 
         Ok(lock)
     }
 
     /// Locks the current device making sure this device can be used.
     pub fn lock_device(&self) -> DeviceGuard<'_> {
-        let state = self.lock.lock.lock();
+        let state = self.lock.lock.write();
 
         DeviceGuard {
             _guard_mutex: Some(state),
@@ -199,17 +336,29 @@ impl ReentrantMutexDeviceHandle {
     /// If the same state type is locked multiple times on the same thread.
     fn with_lock<R>(&self, f: impl FnOnce(&mut dyn Any) -> R) -> R {
         let key = self.type_id;
-        let state = self.lock.lock.lock();
+        let state = self.lock.lock.write();
+
+        // Ensure the entry exists without holding a borrow of `map` across
+        // `(self.init)(self.device_id)` in case `S::init` reentrantly accesses
+        // another service on the same device.
+        let needs_init = unsafe { !(&*state.lock.data.get()).map.contains_key(&key) };
+        if needs_init {
+            let initialized = (self.init)(self.device_id);
+            unsafe {
+                let map = &mut (&mut *state.lock.data.get()).map;
+                map.entry(key).or_insert(initialized);
+            }
+        }
 
         // Take the entry out of the map. This gives us owned data with
         // no lifetime tied to the map borrow, so re-entrant calls for
-        // different service types can access the map freely.
-        let entry = {
-            let mut map = state.map.borrow_mut();
-            map.entry(key)
-                .or_insert_with(|| (self.init)(self.device_id))
-                .service
-                .take()
+        // different service types can access (and even resize) the map freely.
+        //
+        // SAFETY: `state` holds the exclusive lock on this thread and the `&mut`
+        // borrow of `map` ends before `f` runs (and before any reentrant call).
+        let entry = unsafe {
+            let map = &mut (&mut *state.lock.data.get()).map;
+            map.get_mut(&key).expect("initialized above").service.take()
         };
 
         let entry = entry.unwrap_or_else(|| {
@@ -224,7 +373,7 @@ impl ReentrantMutexDeviceHandle {
         // reason for every later call on this device to find the service
         // "already borrowed". The panic itself keeps propagating.
         let mut restore = Restore {
-            map: &state.map,
+            data: &state.lock.data,
             key,
             entry: Some(entry),
         };
@@ -236,7 +385,7 @@ impl ReentrantMutexDeviceHandle {
 /// Returns a service taken out of its [`DeviceStateMap`] on drop, whether the
 /// task holding it returned or unwound.
 struct Restore<'a> {
-    map: &'a RefCell<HashMap<TypeId, ReentrantMutexDeviceState>>,
+    data: &'a UnsafeCell<DeviceStateMap>,
     key: TypeId,
     entry: Option<Box<dyn Any + Send>>,
 }
@@ -244,12 +393,12 @@ struct Restore<'a> {
 impl Drop for Restore<'_> {
     fn drop(&mut self) {
         let entry = self.entry.take().expect("restored once");
-        self.map
-            .borrow()
-            .get(&self.key)
-            .expect("Entry still exists")
-            .service
-            .replace(Some(entry));
+        // SAFETY: `Restore` is dropped while its enclosing `ReentrantWriteGuard`
+        // is still alive on this thread, and no other borrow of `map` is active.
+        unsafe {
+            let map = &mut (&mut *self.data.get()).map;
+            map.get_mut(&self.key).expect("Entry still exists").service = Some(entry);
+        }
     }
 }
 
@@ -266,16 +415,16 @@ struct DeviceLocator {
 
 #[derive(Clone)]
 struct DeviceStateLock {
-    lock: Arc<ReentrantMutex<DeviceStateMap>>,
+    lock: Arc<ReentrantRwLock<DeviceStateMap>>,
 }
 
 struct DeviceStateMap {
-    map: RefCell<HashMap<TypeId, ReentrantMutexDeviceState>>,
+    map: HashMap<TypeId, ReentrantMutexDeviceState>,
 }
 
 struct ReentrantMutexDeviceState {
     /// `None` means the state is currently borrowed by a `with_lock` call.
-    service: Cell<Option<Box<dyn Any + Send + 'static>>>,
+    service: Option<Box<dyn Any + Send + 'static>>,
     utilities: ServerUtilitiesHandle,
 }
 
@@ -297,7 +446,7 @@ impl DeviceStateLock {
                 let state = DeviceStateMap::new();
 
                 let value = DeviceStateLock {
-                    lock: Arc::new(ReentrantMutex::new(state)),
+                    lock: Arc::new(ReentrantRwLock::new(state)),
                 };
 
                 locator_state.states.insert(device, value);
@@ -322,7 +471,7 @@ impl DeviceStateLock {
 impl DeviceStateMap {
     fn new() -> Self {
         Self {
-            map: RefCell::new(HashMap::new()),
+            map: HashMap::new(),
         }
     }
 }
@@ -330,7 +479,9 @@ impl DeviceStateMap {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+    use alloc::vec::Vec;
+    use core::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Barrier};
 
     macro_rules! make_service {
         ($name:ident) => {
@@ -389,5 +540,102 @@ mod tests {
                 });
             });
         });
+    }
+
+    struct ConcurrentSvc {
+        counter: AtomicUsize,
+    }
+
+    impl DeviceService for ConcurrentSvc {
+        fn init(_: DeviceId) -> Self {
+            Self {
+                counter: AtomicUsize::new(0),
+            }
+        }
+        fn utilities(&self) -> ServerUtilitiesHandle {
+            Arc::new(())
+        }
+    }
+
+    /// Four threads enter `try_submit_shared` simultaneously and synchronize on
+    /// a `Barrier(4)` inside the closure. If the handle serialized callers,
+    /// this test would deadlock.
+    #[test]
+    fn test_try_submit_shared_runs_concurrently() {
+        let device = DeviceId {
+            type_id: 99,
+            index_id: 101,
+        };
+        let handle = ReentrantMutexDeviceHandle::new::<ConcurrentSvc>(device);
+        // Before initialization, try_submit_shared returns None.
+        let uninit = unsafe { handle.try_submit_shared(|_| 1usize) };
+        assert!(uninit.is_none());
+        // Lazily initialize via exclusive submit.
+        handle.with_lock(|_| {});
+
+        let barrier = Arc::new(Barrier::new(4));
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let h = handle.clone();
+                let b = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    let res = unsafe {
+                        h.try_submit_shared(|any| {
+                            let svc = any.downcast_ref::<ConcurrentSvc>().unwrap();
+                            b.wait();
+                            svc.counter.fetch_add(1, Ordering::Relaxed)
+                        })
+                    };
+                    assert!(res.is_some());
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let total = handle.with_lock(|any| {
+            any.downcast_ref::<ConcurrentSvc>()
+                .unwrap()
+                .counter
+                .load(Ordering::Relaxed)
+        });
+        assert_eq!(total, 4);
+    }
+
+    /// Calling `try_submit_shared` from a thread that already holds `exclusive()`
+    /// returns `None` immediately (no deadlock), allowing fallback to reentrant
+    /// exclusive access.
+    #[test]
+    fn test_try_submit_shared_returns_none_under_exclusive() {
+        let device = DeviceId {
+            type_id: 99,
+            index_id: 102,
+        };
+        let handle = ReentrantMutexDeviceHandle::new::<ConcurrentSvc>(device);
+        handle.with_lock(|_| {});
+        handle
+            .exclusive(|| {
+                let res = unsafe { handle.try_submit_shared(|_| 42usize) };
+                assert!(res.is_none());
+                // Reentrant exclusive access still works.
+                let v = handle.with_lock(|any| {
+                    any.downcast_ref::<ConcurrentSvc>()
+                        .unwrap()
+                        .counter
+                        .fetch_add(1, Ordering::Relaxed)
+                });
+                assert_eq!(v, 0);
+            })
+            .unwrap();
+        // After exclusive drops, try_submit_shared succeeds again.
+        let res = unsafe {
+            handle.try_submit_shared(|any| {
+                any.downcast_ref::<ConcurrentSvc>()
+                    .unwrap()
+                    .counter
+                    .load(Ordering::Relaxed)
+            })
+        };
+        assert_eq!(res.unwrap().unwrap(), 1);
     }
 }

@@ -2322,3 +2322,142 @@ print(json.dumps({"ok": True}))
 """
     res = run_python(code, tmp_path)
     assert res == {"ok": True}
+
+
+def test_zah3_concurrent_multi_stream_bridged_families_and_dynamic_registration(
+    tmp_path,
+):
+    """Per-stream CubeCL server locking (zah.3): 4 GIL-free threads on distinct
+    CUDA streams concurrently launch bridged reductions, composed LayerNorm,
+    scan, and sort while a 5th thread registers unseen external buffers on its
+    own stream, verifying exact numerical accuracy and zero fast-path fallbacks
+    on warm threads."""
+    code = """
+import sys, threading
+import torch
+import torch.nn.functional as F
+import cubecl_torch.inductor as ci
+from cubecl_torch.testing.dispatch_benchmark import _compile_and_capture, _ordered_ln_tensors
+
+assert not sys._is_gil_enabled(), "expected free-threaded PYTHON_GIL=0"
+dev = torch.device("cuda", 0)
+torch.cuda.set_device(dev)
+
+# Compile and warm up one representative per bridged family.
+x = torch.randn((32, 1024), device=dev, dtype=torch.float32)
+w = torch.randn((1024,), device=dev, dtype=torch.float32)
+b = torch.randn((1024,), device=dev, dtype=torch.float32)
+
+_, ak_sum = _compile_and_capture(torch, ci.compile_backend, lambda a: a.sum(dim=-1), (x,), device=dev)
+_, ak_ln = _compile_and_capture(
+    torch, ci.compile_backend,
+    lambda a, wt, bs: F.layer_norm(a, (a.shape[-1],), wt, bs, 1e-5),
+    (x, w, b), device=dev,
+)
+_, ak_scan = _compile_and_capture(torch, ci.compile_backend, lambda a: torch.cumsum(a, dim=-1), (x,), device=dev)
+_, ak_sort = _compile_and_capture(torch, ci.compile_backend, lambda a: torch.sort(a, dim=-1).values, (x[:, :256].contiguous(),), device=dev)
+
+# Pre-warm once on default stream.
+ak_sum((), x, torch.empty((32,), device=dev))
+ak_ln((), *_ordered_ln_tensors(ak_ln.semantic, x, w, b, torch.empty_like(x), torch.empty((32, 1), device=dev), torch.empty((32, 1), device=dev)))
+ak_scan((), x, torch.empty_like(x))
+ak_sort((), x[:, :256].contiguous(), torch.empty((32, 256), device=dev))
+torch.cuda.synchronize(dev)
+
+streams = [torch.cuda.Stream(device=dev) for _ in range(5)]
+xs = [torch.randn((32, 1024), device=dev, dtype=torch.float32) for _ in range(4)]
+xs_sort = [torch.randn((32, 256), device=dev, dtype=torch.float32) for _ in range(4)]
+outs_sum = [torch.empty((32,), device=dev) for _ in range(4)]
+outs_ln = [
+    (torch.empty_like(xs[i]), torch.empty((32, 1), device=dev), torch.empty((32, 1), device=dev))
+    for i in range(4)
+]
+outs_scan = [torch.empty_like(xs[i]) for i in range(4)]
+outs_sort = [torch.empty((32, 256), device=dev) for _ in range(4)]
+
+# Bind each worker stream and warm its external handles once.
+for i in range(4):
+    with torch.cuda.stream(streams[i]):
+        ak_sum((), xs[i], outs_sum[i])
+        ak_ln((), *_ordered_ln_tensors(ak_ln.semantic, xs[i], w, b, *outs_ln[i]))
+        ak_scan((), xs[i], outs_scan[i])
+        ak_sort((), xs_sort[i], outs_sort[i])
+torch.cuda.synchronize(dev)
+
+fb_before = {
+    "sum": ak_sum._fast_stats()[2],
+    "ln": ak_ln._fast_stats()[2],
+    "scan": ak_scan._fast_stats()[2],
+    "sort": ak_sort._fast_stats()[2],
+}
+
+barrier = threading.Barrier(5)
+errors = []
+
+def warm_worker(i):
+    try:
+        torch.cuda.set_device(dev)
+        with torch.cuda.stream(streams[i]):
+            ln_args = _ordered_ln_tensors(ak_ln.semantic, xs[i], w, b, *outs_ln[i])
+            barrier.wait()
+            for _ in range(60):
+                ak_sum((), xs[i], outs_sum[i])
+                ak_ln((), *ln_args)
+                ak_scan((), xs[i], outs_scan[i])
+                ak_sort((), xs_sort[i], outs_sort[i])
+    except BaseException as exc:
+        errors.append(exc)
+        barrier.abort()
+
+def registrar_worker():
+    try:
+        torch.cuda.set_device(dev)
+        with torch.cuda.stream(streams[4]):
+            barrier.wait()
+            # Hold live references across iterations so PyTorch's caching
+            # allocator hands out distinct device pointers every step,
+            # continuously exercising external-handle registration on stream 4
+            # while streams 0..3 hammer warm paths.
+            kept = []
+            for _ in range(40):
+                fresh_x = torch.randn((32, 1024), device=dev, dtype=torch.float32)
+                fresh_o = torch.empty((32,), device=dev, dtype=torch.float32)
+                ak_sum((), fresh_x, fresh_o)
+                kept.append((fresh_x, fresh_o))
+            streams[4].synchronize()
+            for fresh_x, fresh_o in kept:
+                torch.testing.assert_close(
+                    fresh_o, fresh_x.sum(dim=-1), rtol=1e-4, atol=1e-4
+                )
+            kept.clear()
+    except BaseException as exc:
+        errors.append(exc)
+        barrier.abort()
+
+pool = [threading.Thread(target=warm_worker, args=(i,)) for i in range(4)]
+pool.append(threading.Thread(target=registrar_worker))
+for t in pool:
+    t.start()
+for t in pool:
+    t.join()
+if errors:
+    raise errors[0]
+torch.cuda.synchronize(dev)
+
+for i in range(4):
+    torch.testing.assert_close(outs_sum[i], xs[i].sum(dim=-1), rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(
+        outs_ln[i][0], F.layer_norm(xs[i], (1024,), w, b, 1e-5), rtol=1e-4, atol=1e-4
+    )
+    torch.testing.assert_close(outs_scan[i], torch.cumsum(xs[i], dim=-1), rtol=1e-3, atol=1e-3)
+    torch.testing.assert_close(outs_sort[i], torch.sort(xs_sort[i], dim=-1).values, rtol=0, atol=0)
+
+assert ak_sum._fast_stats()[2] == fb_before["sum"]
+assert ak_ln._fast_stats()[2] == fb_before["ln"]
+assert ak_scan._fast_stats()[2] == fb_before["scan"]
+assert ak_sort._fast_stats()[2] == fb_before["sort"]
+
+print(json.dumps({"ok": True}))
+"""
+    res = run_python(code, tmp_path)
+    assert res == {"ok": True}

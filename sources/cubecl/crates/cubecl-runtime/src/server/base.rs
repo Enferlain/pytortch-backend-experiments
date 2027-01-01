@@ -1038,6 +1038,21 @@ impl Debug for PreparedKernel {
     }
 }
 
+/// Outcome of attempting a concurrent per-stream launch under a shared server
+/// read lock (see [`Server::try_launch_prepared_concurrent`]).
+pub enum ConcurrentLaunchOutcome {
+    /// Kernel was successfully enqueued on the target stream.
+    Launched,
+    /// Preconditions for concurrent dispatch were not met (or a pre-submission
+    /// error occurred): nothing was enqueued; caller must fall back to the
+    /// exclusive `&mut self` launch path.
+    Fallback,
+    /// A post-submission GPU enqueue failure occurred: caller must NOT retry
+    /// the launch, and must instead record `error` on the launch's write set
+    /// under the exclusive lock.
+    Failed(ServerError),
+}
+
 /// The compute server is responsible for handling resources and computations over resources.
 ///
 /// Everything in the server is mutable, therefore it should be solely accessed through the
@@ -1145,6 +1160,13 @@ pub trait Server:
         stream_id: StreamId,
     ) -> Result<(), ServerError>;
 
+    /// Concurrent read-only fast path for [`check`](Self::check) under a shared
+    /// device read lock. Returns `None` when the caller must fall back to
+    /// exclusive [`check`](Self::check).
+    fn try_check_concurrent(&self, _handles: &[BufferBinding]) -> Option<Result<(), ServerError>> {
+        None
+    }
+
     /// Like [`check`](Self::check), parking behind deferred launches when the server batches
     /// compilation instead of resolving them on arrival.
     ///
@@ -1246,6 +1268,64 @@ pub trait Server:
                 prepared.device_id(),
             );
         }
+    }
+
+    /// Concurrent per-stream fast path for [`launch_prepared`](Self::launch_prepared)
+    /// under a shared device read lock.
+    ///
+    /// # Safety
+    ///
+    /// Same safety contract as [`launch_prepared`](Self::launch_prepared).
+    unsafe fn try_launch_prepared_concurrent(
+        &self,
+        _prepared: &PreparedKernel,
+        _count: &CubeCount,
+        _bindings: &KernelArguments,
+        _stream_id: StreamId,
+        _launch_mode: LaunchMode,
+    ) -> ConcurrentLaunchOutcome {
+        ConcurrentLaunchOutcome::Fallback
+    }
+
+    /// Concurrent per-stream fast path for warm [`launch`](Self::launch) hits
+    /// under a shared device read lock.
+    ///
+    /// # Safety
+    ///
+    /// Same safety contract as [`launch`](Self::launch).
+    unsafe fn try_launch_concurrent(
+        &self,
+        _kernel: &dyn CubeKernel,
+        _count: &CubeCount,
+        _bindings: &KernelArguments,
+        _stream_id: StreamId,
+        _launch_mode: LaunchMode,
+    ) -> ConcurrentLaunchOutcome {
+        ConcurrentLaunchOutcome::Fallback
+    }
+
+    /// Records a post-submission failure returned by
+    /// [`try_launch_prepared_concurrent`](Self::try_launch_prepared_concurrent)
+    /// on the launch's write set without re-enqueueing the kernel.
+    fn record_concurrent_prepared_failure(
+        &mut self,
+        _prepared: &PreparedKernel,
+        _bindings: KernelArguments,
+        _stream_id: StreamId,
+        _error: ServerError,
+    ) {
+    }
+
+    /// Records a post-submission failure returned by
+    /// [`try_launch_concurrent`](Self::try_launch_concurrent) on the launch's
+    /// write set without re-enqueueing the kernel.
+    fn record_concurrent_launch_failure(
+        &mut self,
+        _kernel: &dyn CubeKernel,
+        _bindings: KernelArguments,
+        _stream_id: StreamId,
+        _error: ServerError,
+    ) {
     }
 
     /// Flush all outstanding tasks in the server.
@@ -1471,6 +1551,19 @@ pub trait Server:
             backtrace: BackTrace::capture(),
         }
         .into())
+    }
+
+    /// Concurrent per-stream fast path for [`register_external`](Self::register_external)
+    /// under a shared device read lock. Returns `None` when the caller must fall
+    /// back to exclusive [`register_external`](Self::register_external).
+    fn try_register_external_concurrent(
+        &self,
+        _memory: &ManagedMemoryHandle,
+        _ptr: u64,
+        _size: u64,
+        _stream_id: StreamId,
+    ) -> Option<Result<(), ServerError>> {
+        None
     }
 
     /// Forgets the external `memory` registered on `stream_id`, freeing nothing.

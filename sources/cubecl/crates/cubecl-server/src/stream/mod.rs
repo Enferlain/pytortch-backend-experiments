@@ -22,7 +22,7 @@ pub use scheduler::{
 pub use tainter::Tainter;
 
 #[cfg(multi_threading)]
-pub use event::{EventStreamSyncer, MultiStream, ResolvedStreams};
+pub use event::{EventStreamInner, EventStreamSyncer, MultiStream, ResolvedStreams};
 
 use creator::StreamCreator;
 use pool::StreamPool;
