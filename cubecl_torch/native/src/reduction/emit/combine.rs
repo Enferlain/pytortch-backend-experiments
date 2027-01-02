@@ -163,8 +163,13 @@ impl<'a> Kernel<'a> {
         // array, offset by the cooperation width along the reduction axis.
         let correction_ptr = |c: &Scope, r: IrValue| {
             let delta = constant(c, &json!(cooperation), "int64").unwrap();
-            let shifted = c.register_with_result(&IAddOp::new(c.ctx_mut(), r, delta));
-            pointer(c, shared[0].1, self.shared_index(c, shifted))
+            let index = c.register_with_result(&IAddOp::new(c.ctx_mut(), r, delta));
+            let index = if self.column {
+                self.shared_index(c, index)
+            } else {
+                index
+            };
+            pointer(c, shared[0].1, index)
         };
         if let Some(c) = correction {
             let low = s.register_with_result(&LoadOp::new(s.ctx_mut(), c));

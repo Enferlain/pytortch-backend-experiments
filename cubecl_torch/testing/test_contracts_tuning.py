@@ -890,6 +890,8 @@ def test_column_coalesced_legality_and_gpu_parity(tmp_path):
 
     # 2. GPU correctness, accuracy, non-multiple-of-32 outer tails, and zero-tuning selection.
     code = r"""
+import math
+import struct
 import torch
 from cubecl_torch.inductor import kernels, tuning
 
@@ -897,8 +899,44 @@ dev = torch.device("cuda:0")
 torch.cuda.set_device(dev)
 g = torch.Generator(dev).manual_seed(7)
 
+
+def max_ulp_f32(got: torch.Tensor, ref_f64: torch.Tensor) -> int:
+    ref = ref_f64.to(torch.float32)
+    a = got.cpu().view(torch.int32).to(torch.int64)
+    b = ref.cpu().view(torch.int32).to(torch.int64)
+    a = torch.where(a < 0, -0x80000000 - a, a)
+    b = torch.where(b < 0, -0x80000000 - b, b)
+    return int((a - b).abs().max().item())
+
+
+def max_ulp_f64(got: torch.Tensor, ref_f64: torch.Tensor) -> int:
+    worst = 0
+    for gv, rv in zip(got.cpu().tolist(), ref_f64.cpu().tolist()):
+        ga = struct.unpack("<q", struct.pack("<d", gv))[0]
+        rb = struct.unpack("<q", struct.pack("<d", rv))[0]
+        if ga < 0:
+            ga = -(1 << 63) - ga
+        if rb < 0:
+            rb = -(1 << 63) - rb
+        worst = max(worst, abs(ga - rb))
+    return worst
+
+
+def classify_specials(vals):
+    out = []
+    for v in vals:
+        if math.isnan(v):
+            out.append("nan")
+        elif math.isinf(v):
+            out.append("+inf" if v > 0 else "-inf")
+        else:
+            out.append(f"finite:{v}")
+    return out
+
+
 # (a) Direct schema-3 fused bf16 column sum + reduction-scope store (outer=67 tail, red=4096):
-# exercises coalesced_columns [32, 16, 1] + pre_store single-pass fusion + valid tail guard.
+# exercises coalesced_columns [32, 16, 1] + pre_store single-pass fusion + valid tail guard
+# + bf16 NaN/Inf/overflow behavior.
 col_idx = {
     "op": "add",
     "args": [
@@ -947,8 +985,22 @@ geglu_db_err = (db_out.float() - prod_f32.double().sum(dim=0).to(torch.bfloat16)
 geglu_strat = ak_pre.last.plan.strategy
 geglu_wg = list(ak_pre.last.plan.workgroup)
 
+# Non-finite + overflow check on the same bf16 coalesced_columns kernel (including tail cols 64, 65).
+x_bf16_sp = torch.ones((4096, 67), device=dev, dtype=torch.bfloat16)
+y_bf16_sp = torch.ones((4096, 67), device=dev, dtype=torch.bfloat16)
+x_bf16_sp[5, 0] = float("inf")
+x_bf16_sp[7, 1] = float("-inf")
+x_bf16_sp[3, 2] = float("inf")
+x_bf16_sp[19, 2] = float("-inf")
+x_bf16_sp[11, 3] = float("nan")
+x_bf16_sp[:, 64] = 1e37
+x_bf16_sp[:, 65] = -1e37
+ak_pre((), x_bf16_sp, y_bf16_sp, dx_out, db_out)
+bf16_specials = classify_specials([db_out[j].item() for j in (0, 1, 2, 3, 64, 65)])
+bf16_tail_finite = db_out[66].item()
+
 # (b) End-to-end torch.compile multi-output fp32 column reduction (4 independent sums,
-# red=4352, outer=2048) -> 1 fused kernel using coalesced_columns_compensated [32, 16, 1].
+# red=4352, outer=2048): Stage 0 coalesced_columns_compensated + Stage 1 cubek_fused_reduce.
 x_f32 = torch.randn((4352, 2048), generator=g, device=dev, dtype=torch.float32) + 0.5
 y_f32 = torch.randn((4352, 2048), generator=g, device=dev, dtype=torch.float32)
 
@@ -971,6 +1023,7 @@ m4_rels = [
     for o, r in zip(outs, refs)
 ]
 m4_max_rel = max(m4_rels)
+m4_well_ulps = [max_ulp_f32(outs[i], refs[i]) for i in (0, 1, 3)]
 m4_strats = [ak.last.plan.strategy for ak in list(tuning.CACHE.values())[cache_before:]]
 
 # (c) Split-K column reduction via torch.compile (Inductor splits dim=0 when outer=128 is small,
@@ -989,18 +1042,195 @@ sk_rel = max(
     ((sk0.double() - sk_ref0).norm() / sk_ref0.norm().clamp_min(1e-30)).item(),
     ((sk1.double() - sk_ref1).norm() / sk_ref1.norm().clamp_min(1e-30)).item(),
 )
+sk_max_ulp = max(max_ulp_f32(sk0, sk_ref0), max_ulp_f32(sk1, sk_ref1))
 sk_strats = [ak.last.plan.strategy for ak in list(tuning.CACHE.values())[sk_cache_before:]]
 
-# (d) Dependent 2-layer fp32 column reduction (centered variance over dim=0, red=2048, outer=96).
-x_v = torch.randn((2048, 96), generator=g, device=dev, dtype=torch.float32) + 1.0
-c_var = torch.compile(
-    lambda a: ((a - a.mean(dim=0, keepdim=True)) ** 2).sum(dim=0),
-    backend=ci.compile_backend,
-    fullgraph=True,
+# (d) Direct schema-3 FP32 & FP64 coalesced_columns_compensated multi-output GPU qualification
+# (F01): per-element ULP bounds, same-thread & cross-thread severe cancellation, NaN, +/-Inf,
+# +Inf + -Inf -> NaN, and finite-sum overflow -> +/-Inf (never NaN), including outer=67 tail.
+def make_col_sum2_desc(name, dtype, red, outer):
+    idx = {
+        "op": "add",
+        "args": [
+            {"op": "linear"},
+            {"op": "mul", "args": [{"op": "constant", "value": outer}, {"op": "reduction"}]},
+        ],
+    }
+    return {
+        "schema": 3,
+        "entrypoint": name,
+        "index_dtype": "int64",
+        "outer": {"op": "constant", "value": outer},
+        "numel": {"op": "constant", "value": outer},
+        "reduction_extent": {"op": "constant", "value": red},
+        "scalars": [],
+        "buffers": [
+            {"dtype": dtype, "access": "read", "size": [{"op": "constant", "value": red}, {"op": "constant", "value": outer}], "stride": [{"op": "constant", "value": outer}, {"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
+            {"dtype": dtype, "access": "write", "size": [{"op": "constant", "value": outer}], "stride": [{"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
+            {"dtype": dtype, "access": "write", "size": [{"op": "constant", "value": outer}], "stride": [{"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
+        ],
+        "ops": [
+            {"id": "t0", "op": "load", "args": [], "buffer": 0, "dtype": dtype, "semantic_dtype": dtype, "index": idx},
+            {"id": "t1", "op": "mul", "dtype": dtype, "semantic_dtype": dtype, "args": ["t0", "t0"]},
+            {"id": "r0", "op": "reduction", "reduction_type": "sum", "accumulator_dtype": dtype, "source_dtype": dtype, "dtype": dtype, "semantic_dtype": dtype, "args": ["t0"]},
+            {"id": "r1", "op": "reduction", "reduction_type": "sum", "accumulator_dtype": dtype, "source_dtype": dtype, "dtype": dtype, "semantic_dtype": dtype, "args": ["t1"]},
+            {"op": "store", "buffer": 1, "dtype": dtype, "semantic_dtype": dtype, "iteration_scope": "outer", "index": {"op": "linear"}, "args": ["r0"]},
+            {"op": "store", "buffer": 2, "dtype": dtype, "semantic_dtype": dtype, "iteration_scope": "outer", "index": {"op": "linear"}, "args": ["r1"]},
+        ],
+    }
+
+special_cols = (2, 3, 4, 5, 64, 65)
+cancel_cols = (0, 1, 66)
+well_cols = [j for j in range(67) if j not in special_cols and j not in cancel_cols]
+
+# FP32 compensated (red=1024, outer=67)
+before_f32c = kernels.COMPILER_INVOCATIONS
+ak32 = tuning.compile_kernel(make_col_sum2_desc("cubecl5_test_f32_col2_comp", "float32", 1024, 67), 0)
+x32 = torch.randn((1024, 67), generator=g, device=dev, dtype=torch.float32) + 0.5
+x32[:, 0] = 0.3; x32[0, 0] = 1e7; x32[16, 0] = -1e7       # same-thread cancellation (y=0)
+x32[:, 1] = 0.3; x32[0, 1] = 1e7; x32[1, 1] = -1e7        # cross-thread cancellation (y=0 vs y=1)
+x32[7, 2] = float("inf")
+x32[9, 3] = float("-inf")
+x32[3, 4] = float("inf"); x32[19, 4] = float("-inf")
+x32[11, 5] = float("nan")
+x32[:, 64] = 1e37                                         # tail finite overflow -> +inf
+x32[:, 65] = -1e37                                        # tail finite overflow -> -inf
+x32[:, 66] = 0.25; x32[0, 66] = 1e7; x32[1, 66] = -1e7    # tail cross-thread cancellation
+o32_0 = torch.empty(67, device=dev, dtype=torch.float32)
+o32_1 = torch.empty(67, device=dev, dtype=torch.float32)
+ak32((), x32, o32_0, o32_1)
+f32c_compiles = kernels.COMPILER_INVOCATIONS - before_f32c
+ref32_sum = x32.double().sum(dim=0)
+ref32_sq = (x32.double() * x32.double()).sum(dim=0)
+f32c_well_ulp = max(
+    max_ulp_f32(o32_0[well_cols], ref32_sum[well_cols]),
+    max_ulp_f32(o32_1[well_cols], ref32_sq[well_cols]),
 )
-v_out = c_var(x_v)
-v_ref = ((x_v.double() - x_v.double().mean(dim=0, keepdim=True)) ** 2).sum(dim=0)
-v_rel = ((v_out.double() - v_ref).norm() / v_ref.norm().clamp_min(1e-30)).item()
+f32c_cancel_ulp = max(
+    max_ulp_f32(o32_0[j:j + 1], ref32_sum[j:j + 1]) for j in cancel_cols
+)
+f32c_specials_sum = classify_specials([o32_0[j].item() for j in special_cols])
+f32c_specials_sq = classify_specials([o32_1[j].item() for j in special_cols])
+
+# FP64 compensated (red=512, outer=67)
+before_f64c = kernels.COMPILER_INVOCATIONS
+ak64 = tuning.compile_kernel(make_col_sum2_desc("cubecl5_test_f64_col2_comp", "float64", 512, 67), 0)
+x64 = torch.randn((512, 67), generator=g, device=dev, dtype=torch.float64) + 0.5
+x64[:, 0] = 0.3; x64[0, 0] = 1e15; x64[16, 0] = -1e15      # same-thread cancellation (y=0)
+x64[:, 1] = 0.3; x64[0, 1] = 1e15; x64[1, 1] = -1e15       # cross-thread cancellation (y=0 vs y=1)
+x64[7, 2] = float("inf")
+x64[9, 3] = float("-inf")
+x64[3, 4] = float("inf"); x64[19, 4] = float("-inf")
+x64[11, 5] = float("nan")
+x64[:, 64] = 1e307                                         # tail finite overflow -> +inf
+x64[:, 65] = -1e307                                        # tail finite overflow -> -inf
+x64[:, 66] = 0.25; x64[0, 66] = 1e15; x64[1, 66] = -1e15   # tail cross-thread cancellation
+o64_0 = torch.empty(67, device=dev, dtype=torch.float64)
+o64_1 = torch.empty(67, device=dev, dtype=torch.float64)
+ak64((), x64, o64_0, o64_1)
+f64c_compiles = kernels.COMPILER_INVOCATIONS - before_f64c
+x64_cpu = x64.cpu()
+exact64_well_sum = torch.tensor([math.fsum(x64_cpu[:, j].tolist()) for j in well_cols], dtype=torch.float64)
+exact64_well_sq = torch.tensor([math.fsum((x64_cpu[:, j] * x64_cpu[:, j]).tolist()) for j in well_cols], dtype=torch.float64)
+f64c_well_ulp = max(
+    max_ulp_f64(o64_0[well_cols], exact64_well_sum),
+    max_ulp_f64(o64_1[well_cols], exact64_well_sq),
+)
+f64c_cancel_ulp = max(
+    max_ulp_f64(
+        o64_0[j:j + 1],
+        torch.tensor([math.fsum(x64_cpu[:, j].tolist())], dtype=torch.float64),
+    )
+    for j in cancel_cols
+)
+f64c_specials_sum = classify_specials([o64_0[j].item() for j in special_cols])
+f64c_specials_sq = classify_specials([o64_1[j].item() for j in special_cols])
+
+# (e) F02 — Direct schema-3 dependent 2-layer column reductions inside ONE kernel (red=512, outer=67):
+# both 1->1 (single-reduction layers) and 2->2 (fused_column_layer across both dependency layers).
+red_d, outer_d = 512, 67
+dep_idx = {
+    "op": "add",
+    "args": [
+        {"op": "linear"},
+        {"op": "mul", "args": [{"op": "constant", "value": outer_d}, {"op": "reduction"}]},
+    ],
+}
+dep11_desc = {
+    "schema": 3,
+    "entrypoint": "cubecl5_test_dep11_col",
+    "index_dtype": "int64",
+    "outer": {"op": "constant", "value": outer_d},
+    "numel": {"op": "constant", "value": outer_d},
+    "reduction_extent": {"op": "constant", "value": red_d},
+    "scalars": [],
+    "buffers": [
+        {"dtype": "float32", "access": "read", "size": [{"op": "constant", "value": red_d}, {"op": "constant", "value": outer_d}], "stride": [{"op": "constant", "value": outer_d}, {"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
+        {"dtype": "float32", "access": "write", "size": [{"op": "constant", "value": outer_d}], "stride": [{"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
+    ],
+    "ops": [
+        {"id": "x", "op": "load", "args": [], "buffer": 0, "dtype": "float32", "semantic_dtype": "float32", "index": dep_idx},
+        {"id": "sx", "op": "reduction", "reduction_type": "sum", "accumulator_dtype": "float32", "source_dtype": "float32", "dtype": "float32", "semantic_dtype": "float32", "args": ["x"]},
+        {"id": "inv_n", "op": "constant", "args": [], "value": 1.0 / red_d, "dtype": "float32", "semantic_dtype": "float32"},
+        {"id": "mx", "op": "mul", "dtype": "float32", "semantic_dtype": "float32", "args": ["sx", "inv_n"]},
+        {"id": "dx", "op": "sub", "dtype": "float32", "semantic_dtype": "float32", "args": ["x", "mx"]},
+        {"id": "dx2", "op": "mul", "dtype": "float32", "semantic_dtype": "float32", "args": ["dx", "dx"]},
+        {"id": "vxx", "op": "reduction", "reduction_type": "sum", "accumulator_dtype": "float32", "source_dtype": "float32", "dtype": "float32", "semantic_dtype": "float32", "args": ["dx2"]},
+        {"op": "store", "buffer": 1, "dtype": "float32", "semantic_dtype": "float32", "iteration_scope": "outer", "index": {"op": "linear"}, "args": ["vxx"]},
+    ],
+}
+dep22_desc = {
+    "schema": 3,
+    "entrypoint": "cubecl5_test_dep22_col",
+    "index_dtype": "int64",
+    "outer": {"op": "constant", "value": outer_d},
+    "numel": {"op": "constant", "value": outer_d},
+    "reduction_extent": {"op": "constant", "value": red_d},
+    "scalars": [],
+    "buffers": [
+        {"dtype": "float32", "access": "read", "size": [{"op": "constant", "value": red_d}, {"op": "constant", "value": outer_d}], "stride": [{"op": "constant", "value": outer_d}, {"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
+        {"dtype": "float32", "access": "read", "size": [{"op": "constant", "value": red_d}, {"op": "constant", "value": outer_d}], "stride": [{"op": "constant", "value": outer_d}, {"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
+        {"dtype": "float32", "access": "write", "size": [{"op": "constant", "value": outer_d}], "stride": [{"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
+        {"dtype": "float32", "access": "write", "size": [{"op": "constant", "value": outer_d}], "stride": [{"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
+    ],
+    "ops": [
+        {"id": "x", "op": "load", "args": [], "buffer": 0, "dtype": "float32", "semantic_dtype": "float32", "index": dep_idx},
+        {"id": "y", "op": "load", "args": [], "buffer": 1, "dtype": "float32", "semantic_dtype": "float32", "index": dep_idx},
+        {"id": "sx", "op": "reduction", "reduction_type": "sum", "accumulator_dtype": "float32", "source_dtype": "float32", "dtype": "float32", "semantic_dtype": "float32", "args": ["x"]},
+        {"id": "sy", "op": "reduction", "reduction_type": "sum", "accumulator_dtype": "float32", "source_dtype": "float32", "dtype": "float32", "semantic_dtype": "float32", "args": ["y"]},
+        {"id": "inv_n", "op": "constant", "args": [], "value": 1.0 / red_d, "dtype": "float32", "semantic_dtype": "float32"},
+        {"id": "mx", "op": "mul", "dtype": "float32", "semantic_dtype": "float32", "args": ["sx", "inv_n"]},
+        {"id": "my", "op": "mul", "dtype": "float32", "semantic_dtype": "float32", "args": ["sy", "inv_n"]},
+        {"id": "dx", "op": "sub", "dtype": "float32", "semantic_dtype": "float32", "args": ["x", "mx"]},
+        {"id": "dy", "op": "sub", "dtype": "float32", "semantic_dtype": "float32", "args": ["y", "my"]},
+        {"id": "dx2", "op": "mul", "dtype": "float32", "semantic_dtype": "float32", "args": ["dx", "dx"]},
+        {"id": "dxdy", "op": "mul", "dtype": "float32", "semantic_dtype": "float32", "args": ["dx", "dy"]},
+        {"id": "vxx", "op": "reduction", "reduction_type": "sum", "accumulator_dtype": "float32", "source_dtype": "float32", "dtype": "float32", "semantic_dtype": "float32", "args": ["dx2"]},
+        {"id": "vxy", "op": "reduction", "reduction_type": "sum", "accumulator_dtype": "float32", "source_dtype": "float32", "dtype": "float32", "semantic_dtype": "float32", "args": ["dxdy"]},
+        {"op": "store", "buffer": 2, "dtype": "float32", "semantic_dtype": "float32", "iteration_scope": "outer", "index": {"op": "linear"}, "args": ["vxx"]},
+        {"op": "store", "buffer": 3, "dtype": "float32", "semantic_dtype": "float32", "iteration_scope": "outer", "index": {"op": "linear"}, "args": ["vxy"]},
+    ],
+}
+xd = torch.randn((red_d, outer_d), generator=g, device=dev, dtype=torch.float32) + 2.0
+yd = xd + 0.5 * torch.randn((red_d, outer_d), generator=g, device=dev, dtype=torch.float32) - 1.5
+before_d11 = kernels.COMPILER_INVOCATIONS
+ak_d11 = tuning.compile_kernel(dep11_desc, 0)
+ov11 = torch.empty(outer_d, device=dev, dtype=torch.float32)
+ak_d11((), xd, ov11)
+d11_compiles = kernels.COMPILER_INVOCATIONS - before_d11
+
+before_d22 = kernels.COMPILER_INVOCATIONS
+ak_d22 = tuning.compile_kernel(dep22_desc, 0)
+ovxx = torch.empty(outer_d, device=dev, dtype=torch.float32)
+ovxy = torch.empty(outer_d, device=dev, dtype=torch.float32)
+ak_d22((), xd, yd, ovxx, ovxy)
+d22_compiles = kernels.COMPILER_INVOCATIONS - before_d22
+
+xd64, yd64 = xd.double(), yd.double()
+ref_vxx = ((xd64 - xd64.mean(dim=0, keepdim=True)) ** 2).sum(dim=0)
+ref_vxy = ((xd64 - xd64.mean(dim=0, keepdim=True)) * (yd64 - yd64.mean(dim=0, keepdim=True))).sum(dim=0)
+d11_max_ulp = max_ulp_f32(ov11, ref_vxx)
+d22_max_ulp = max(max_ulp_f32(ovxx, ref_vxx), max_ulp_f32(ovxy, ref_vxy))
 
 print(json.dumps({
     "geglu_compiles": geglu_compiles,
@@ -1008,12 +1238,39 @@ print(json.dumps({
     "geglu_wg": geglu_wg,
     "geglu_dx_err": geglu_dx_err,
     "geglu_db_err": geglu_db_err,
+    "bf16_specials": bf16_specials,
+    "bf16_tail_finite": bf16_tail_finite,
     "m4_compiles": m4_compiles,
     "m4_strats": m4_strats,
     "m4_max_rel": m4_max_rel,
+    "m4_well_ulps": m4_well_ulps,
     "sk_rel": sk_rel,
+    "sk_max_ulp": sk_max_ulp,
     "sk_strats": sk_strats,
-    "v_rel": v_rel,
+    "f32c_compiles": f32c_compiles,
+    "f32c_strat": ak32.last.plan.strategy,
+    "f32c_wg": list(ak32.last.plan.workgroup),
+    "f32c_well_ulp": f32c_well_ulp,
+    "f32c_cancel_ulp": f32c_cancel_ulp,
+    "f32c_specials_sum": f32c_specials_sum,
+    "f32c_specials_sq": f32c_specials_sq,
+    "f64c_compiles": f64c_compiles,
+    "f64c_strat": ak64.last.plan.strategy,
+    "f64c_wg": list(ak64.last.plan.workgroup),
+    "f64c_well_ulp": f64c_well_ulp,
+    "f64c_cancel_ulp": f64c_cancel_ulp,
+    "f64c_specials_sum": f64c_specials_sum,
+    "f64c_specials_sq": f64c_specials_sq,
+    "d11_compiles": d11_compiles,
+    "d11_strat": ak_d11.last.plan.strategy,
+    "d11_wg": list(ak_d11.last.plan.workgroup),
+    "d11_n_reds": sum(1 for op in ak_d11.semantic["ops"] if op["op"] == "reduction"),
+    "d11_max_ulp": d11_max_ulp,
+    "d22_compiles": d22_compiles,
+    "d22_strat": ak_d22.last.plan.strategy,
+    "d22_wg": list(ak_d22.last.plan.workgroup),
+    "d22_n_reds": sum(1 for op in ak_d22.semantic["ops"] if op["op"] == "reduction"),
+    "d22_max_ulp": d22_max_ulp,
 }))
 """
     res = run_python(code, tmp_path)
@@ -1022,14 +1279,54 @@ print(json.dumps({
     assert res["geglu_wg"] == [32, 16, 1], res
     assert res["geglu_dx_err"] == 0.0, res
     assert res["geglu_db_err"] <= 0.5, res
+    assert res["bf16_specials"] == ["+inf", "-inf", "nan", "nan", "+inf", "-inf"], res
+    assert res["bf16_tail_finite"] == 4096.0, res
     assert res["m4_compiles"] == 1, res
     assert "coalesced_columns_compensated" in res["m4_strats"], res
     assert set(res["m4_strats"]) <= {
         "coalesced_columns_compensated",
         "cubek_fused_reduce",
     }, res
-    # TwoSum compensated fp32 outputs stay within ~1-2 ULPs (<= 5e-7 relative error).
+    # Split-K multi4_col: Stage 0 uses TwoSum coalesced_columns_compensated;
+    # well-conditioned outputs stay within <= 2 ULP per element and all 4 within 5e-7 L2.
     assert res["m4_max_rel"] < 5e-7, res
+    assert max(res["m4_well_ulps"]) <= 2, res
     assert any("coalesced_columns" in s for s in res["sk_strats"]), res
     assert res["sk_rel"] < 5e-7, res
-    assert res["v_rel"] < 5e-7, res
+    assert res["sk_max_ulp"] <= 2, res
+    # F01: Direct FP32 & FP64 coalesced_columns_compensated per-element ULP, cancellation,
+    # NaN/Inf, and finite-sum overflow qualification across normal and tail columns.
+    assert res["f32c_compiles"] == 1, res
+    assert res["f32c_strat"] == "coalesced_columns_compensated", res
+    assert res["f32c_wg"] == [32, 16, 1], res
+    assert res["f32c_well_ulp"] <= 2, res
+    assert res["f32c_cancel_ulp"] <= 1, res
+    assert res["f32c_specials_sum"] == ["+inf", "-inf", "nan", "nan", "+inf", "-inf"], (
+        res
+    )
+    assert res["f32c_specials_sq"] == ["+inf", "+inf", "+inf", "nan", "+inf", "+inf"], (
+        res
+    )
+    assert res["f64c_compiles"] == 1, res
+    assert res["f64c_strat"] == "coalesced_columns_compensated", res
+    assert res["f64c_wg"] == [32, 16, 1], res
+    assert res["f64c_well_ulp"] <= 2, res
+    assert res["f64c_cancel_ulp"] <= 1, res
+    assert res["f64c_specials_sum"] == ["+inf", "-inf", "nan", "nan", "+inf", "-inf"], (
+        res
+    )
+    assert res["f64c_specials_sq"] == ["+inf", "+inf", "+inf", "nan", "+inf", "+inf"], (
+        res
+    )
+    # F02: Dependent 2-layer column reductions execute both layers inside ONE
+    # coalesced_columns_compensated kernel (both 1->1 and 2->2 fused layers).
+    assert res["d11_compiles"] == 1, res
+    assert res["d11_strat"] == "coalesced_columns_compensated", res
+    assert res["d11_wg"] == [32, 16, 1], res
+    assert res["d11_n_reds"] == 2, res
+    assert res["d11_max_ulp"] <= 2, res
+    assert res["d22_compiles"] == 1, res
+    assert res["d22_strat"] == "coalesced_columns_compensated", res
+    assert res["d22_wg"] == [32, 16, 1], res
+    assert res["d22_n_reds"] == 4, res
+    assert res["d22_max_ulp"] <= 2, res
