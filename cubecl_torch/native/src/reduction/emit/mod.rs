@@ -8,16 +8,16 @@ mod tests;
 use super::analysis::{
     bind_coordinate, dependencies, index_value_ids, operand_ids, validate_description,
 };
-use super::combiner::{AccType, Combiner};
+use super::combiner::{AccType, Combiner, compensated_add};
 use super::vector::reduction_coefficient;
 use crate::ir::{branch, constant, elem};
 use crate::semantic::index;
 use cubecl_core::{
     compute::KernelBuilder,
     ir::{
-        AddressType, Builtin, Scope,
+        AddressType, Builtin, OpInserter, Scope,
         dialect::{
-            branch::ReturnOp,
+            branch::{RangeLoopOp, ReturnOp},
             cmp::SLessThanOp,
             general::{CastOp, ReadBuiltinOp, ReadScalarOp},
             math::{IAddOp, IMulOp},
@@ -89,6 +89,15 @@ fn ops_have_indirect(ops: &[Value]) -> bool {
             || op["body"]
                 .as_array()
                 .is_some_and(|body| ops_have_indirect(body))
+    })
+}
+
+fn ops_have_atomic(ops: &[Value]) -> bool {
+    ops.iter().any(|op| {
+        op["op"] == "atomic_add"
+            || op["body"]
+                .as_array()
+                .is_some_and(|body| ops_have_atomic(body))
     })
 }
 
@@ -412,7 +421,10 @@ pub(crate) fn build_physical_codegen(
     };
     let cube = builtin(Builtin::CubePosX);
     let lane = builtin(Builtin::UnitPosX);
-    let column = strategy == "coalesced_columns";
+    let column = matches!(
+        strategy,
+        "coalesced_columns" | "coalesced_columns_compensated"
+    );
     let planes = strategy == "independent_planes";
     // Vector chains: Welford independent planes with several whole-vector
     // accumulators per lane (plan.rs admits them only there).
@@ -447,7 +459,10 @@ pub(crate) fn build_physical_codegen(
     let reference512 = strategy == "plane_shared_reference512";
     let batched_loads = strategy == "plane_shared_load_batch" || reference512;
     let plane_shared = strategy == "plane_shared" || batched_loads;
-    let compensated = strategy == "shared_tree_compensated";
+    let compensated = matches!(
+        strategy,
+        "shared_tree_compensated" | "coalesced_columns_compensated"
+    );
     let shared_size = if plane_shared {
         workgroup[0] / 32
     } else {
@@ -537,6 +552,9 @@ pub(crate) fn build_physical_codegen(
         reduction_extent,
         valid,
     };
+    let has_read_write = buffers.iter().any(|b| b["access"] == "read_write");
+    let can_fuse_pre_stores =
+        column && !has_indirect && !has_read_write && !ops_have_atomic(&kernel.ops);
     branch(&b, collective_guard, |s| {
         let mut ready = HashMap::new();
         let reductions: Vec<_> = kernel
@@ -544,50 +562,174 @@ pub(crate) fn build_physical_codegen(
             .iter()
             .filter(|op| op["op"] == "reduction")
             .collect();
-        for (reduction_index, op) in reductions.iter().enumerate() {
-            let combiner = Combiner::from_descriptor(op)?;
-            let acc_ty = kernel.acc_ty(combiner.acc);
-            let correction = compensated.then(|| s.create_local_mut(acc_ty, None));
-            if let Some(c) = correction {
-                s.register(&StoreOp::new(
-                    s.ctx_mut(),
-                    c,
-                    constant(s, &json!(0.0), combiner.acc.name())?,
-                ));
-            }
-            let partial = if private_accumulators > 1 && vector_width == 1 {
-                kernel.private_chains(s, combiner, op, &ready)?
+        let mut fused_store_indices: HashSet<usize> = HashSet::new();
+        if column {
+            // Identify reduction-independent reduction-scope stores (e.g. GEGLU/activation
+            // backward gradients written alongside a column bias sum) so they fuse into
+            // Layer 0's single coalesced DRAM pass instead of triggering a second pass.
+            let pre_stores: Vec<usize> = if can_fuse_pre_stores {
+                let red_and_comp_ids: HashSet<&str> = kernel
+                    .ops
+                    .iter()
+                    .filter(|op| {
+                        matches!(op["op"].as_str(), Some("reduction" | "reduction_component"))
+                    })
+                    .filter_map(|op| op["id"].as_str())
+                    .collect();
+                let empty_ready = HashSet::new();
+                kernel
+                    .ops
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, op)| op["op"] == "store" && op["iteration_scope"] == "reduction")
+                    .filter(|(_, op)| {
+                        let mut needed = HashSet::new();
+                        for a in operand_ids(op)
+                            .into_iter()
+                            .chain(index_value_ids(&op["index"]))
+                        {
+                            dependencies(a, &kernel.ops, &empty_ready, &mut needed);
+                        }
+                        !needed
+                            .iter()
+                            .any(|id| red_and_comp_ids.contains(id.as_str()))
+                    })
+                    .map(|(idx, _)| idx)
+                    .collect()
             } else {
-                kernel.strided_chains(s, combiner, op, &ready, correction)?
+                Vec::new()
             };
-            let sum = kernel.cross_unit(s, combiner, partial, correction)?;
-            let id = op["id"].as_str().unwrap();
-            for component in kernel
-                .ops
-                .iter()
-                .filter(|c| c["op"] == "reduction_component" && c["args"][0].as_str() == Some(id))
-            {
-                let index = component["index"].as_u64().unwrap() as usize;
-                ready.insert(component["id"].as_str().unwrap().into(), sum[index]);
+            // Group independent reductions into dependency layers so multi-output column
+            // reductions (e.g. 2-10 norm/modulation weight & bias grads) share ONE
+            // coalesced pass over DRAM per barrier layer.
+            let mut remaining: Vec<&Value> = reductions.clone();
+            let mut resolved_ids: HashSet<String> = HashSet::new();
+            let mut layers: Vec<Vec<&Value>> = Vec::new();
+            while !remaining.is_empty() {
+                let mut unresolved_ids: HashSet<&str> = HashSet::new();
+                for &op in &remaining {
+                    let id = op["id"].as_str().unwrap();
+                    unresolved_ids.insert(id);
+                    for comp in kernel.ops.iter().filter(|c| {
+                        c["op"] == "reduction_component" && c["args"][0].as_str() == Some(id)
+                    }) {
+                        unresolved_ids.insert(comp["id"].as_str().unwrap());
+                    }
+                }
+                let mut layer = Vec::new();
+                let mut next_remaining = Vec::new();
+                for &op in &remaining {
+                    let mut needed = HashSet::new();
+                    for a in operand_ids(op) {
+                        dependencies(a, &kernel.ops, &resolved_ids, &mut needed);
+                    }
+                    if needed.iter().any(|id| unresolved_ids.contains(id.as_str())) {
+                        next_remaining.push(op);
+                    } else {
+                        layer.push(op);
+                    }
+                }
+                if layer.is_empty() {
+                    return Err("cyclic reduction dependencies".into());
+                }
+                for &op in &layer {
+                    let id = op["id"].as_str().unwrap();
+                    resolved_ids.insert(id.to_string());
+                    for comp in kernel.ops.iter().filter(|c| {
+                        c["op"] == "reduction_component" && c["args"][0].as_str() == Some(id)
+                    }) {
+                        resolved_ids.insert(comp["id"].as_str().unwrap().to_string());
+                    }
+                }
+                layers.push(layer);
+                remaining = next_remaining;
             }
-            ready.insert(id.into(), combiner.output(&sum));
-            // All units must finish reading before a later reduction overwrites
-            // scratch. The last reduction has no subsequent scratch writer:
-            // epilogues only read the reduced SSA values and store to globals.
-            if !planes && reduction_index + 1 < reductions.len() {
-                sync(s);
+            let total_reductions = reductions.len();
+            let mut emitted_reductions = 0usize;
+            for (layer_idx, layer) in layers.iter().enumerate() {
+                let layer_stores: &[usize] = if layer_idx == 0 { &pre_stores } else { &[] };
+                if layer.len() == 1 && layer_stores.is_empty() {
+                    let op = layer[0];
+                    let combiner = Combiner::from_descriptor(op)?;
+                    let acc_ty = kernel.acc_ty(combiner.acc);
+                    let correction = compensated.then(|| s.create_local_mut(acc_ty, None));
+                    if let Some(c) = correction {
+                        s.register(&StoreOp::new(
+                            s.ctx_mut(),
+                            c,
+                            constant(s, &json!(0.0), combiner.acc.name())?,
+                        ));
+                    }
+                    let partial = kernel.strided_chains(s, combiner, op, &ready, correction)?;
+                    let sum = kernel.cross_unit(s, combiner, partial, correction)?;
+                    let id = op["id"].as_str().unwrap();
+                    for component in kernel.ops.iter().filter(|c| {
+                        c["op"] == "reduction_component" && c["args"][0].as_str() == Some(id)
+                    }) {
+                        let index = component["index"].as_u64().unwrap() as usize;
+                        ready.insert(component["id"].as_str().unwrap().into(), sum[index]);
+                    }
+                    ready.insert(id.into(), combiner.output(&sum));
+                    emitted_reductions += 1;
+                    if emitted_reductions < total_reductions {
+                        sync(s);
+                    }
+                } else {
+                    kernel.fused_column_layer(
+                        s,
+                        layer,
+                        layer_stores,
+                        &mut ready,
+                        &mut emitted_reductions,
+                        total_reductions,
+                    )?;
+                    fused_store_indices.extend(layer_stores.iter().copied());
+                }
+            }
+        } else {
+            for (reduction_index, op) in reductions.iter().enumerate() {
+                let combiner = Combiner::from_descriptor(op)?;
+                let acc_ty = kernel.acc_ty(combiner.acc);
+                let correction = compensated.then(|| s.create_local_mut(acc_ty, None));
+                if let Some(c) = correction {
+                    s.register(&StoreOp::new(
+                        s.ctx_mut(),
+                        c,
+                        constant(s, &json!(0.0), combiner.acc.name())?,
+                    ));
+                }
+                let partial = if private_accumulators > 1 && vector_width == 1 {
+                    kernel.private_chains(s, combiner, op, &ready)?
+                } else {
+                    kernel.strided_chains(s, combiner, op, &ready, correction)?
+                };
+                let sum = kernel.cross_unit(s, combiner, partial, correction)?;
+                let id = op["id"].as_str().unwrap();
+                for component in kernel.ops.iter().filter(|c| {
+                    c["op"] == "reduction_component" && c["args"][0].as_str() == Some(id)
+                }) {
+                    let index = component["index"].as_u64().unwrap() as usize;
+                    ready.insert(component["id"].as_str().unwrap().into(), sum[index]);
+                }
+                ready.insert(id.into(), combiner.output(&sum));
+                // All units must finish reading before a later reduction overwrites
+                // scratch. The last reduction has no subsequent scratch writer:
+                // epilogues only read the reduced SSA values and store to globals.
+                if !planes && reduction_index + 1 < reductions.len() {
+                    sync(s);
+                }
             }
         }
         // Ensure all reduction-pass loads of any read_write buffer complete
         // before epilogue stores mutate that buffer (zero diff on pure kernels).
-        if buffers.iter().any(|b| b["access"] == "read_write") {
+        if has_read_write {
             if planes {
                 sync_plane(s);
             } else {
                 sync(s);
             }
         }
-        kernel.stores(s, &ready)
+        kernel.stores(s, &ready, &fused_store_indices)
     })?;
     b.register(&ReturnOp::new(b.ctx_mut()));
     Ok(b.build())
@@ -715,5 +857,109 @@ impl Kernel<'_> {
         let stride = constant(s, &json!(self.outputs), "int64").unwrap();
         let scaled = s.register_with_result(&IMulOp::new(s.ctx_mut(), r, stride));
         s.register_with_result(&IAddOp::new(s.ctx_mut(), scaled, self.lane_outer))
+    }
+
+    /// Single-pass coalesced-column reduction for a dependency layer of one or more
+    /// independent reductions plus optional reduction-independent `reduction`-scope stores.
+    fn fused_column_layer(
+        &self,
+        s: &Scope,
+        layer: &[&Value],
+        layer_stores: &[usize],
+        ready: &mut HashMap<String, IrValue>,
+        emitted_reductions: &mut usize,
+        total_reductions: usize,
+    ) -> Result<(), Error> {
+        let mut states = Vec::with_capacity(layer.len());
+        for &op in layer {
+            let combiner = Combiner::from_descriptor(op)?;
+            let (accumulator, _) = combiner.identity_locals(s, &self.acc_types)?;
+            let acc_ty = self.acc_ty(combiner.acc);
+            let correction = self.compensated.then(|| s.create_local_mut(acc_ty, None));
+            if let Some(c) = correction {
+                s.register(&StoreOp::new(
+                    s.ctx_mut(),
+                    c,
+                    constant(s, &json!(0.0), combiner.acc.name())?,
+                ));
+            }
+            states.push((op, combiner, accumulator, correction));
+        }
+
+        let store_set: HashSet<usize> = layer_stores.iter().copied().collect();
+        let ready_keys: HashSet<String> = ready.keys().cloned().collect();
+        let mut needed: HashSet<String> = HashSet::new();
+        for &op in layer {
+            for a in operand_ids(op) {
+                dependencies(a, &self.ops, &ready_keys, &mut needed);
+            }
+        }
+        for &idx in layer_stores {
+            let op = &self.ops[idx];
+            for a in operand_ids(op)
+                .into_iter()
+                .chain(index_value_ids(&op["index"]))
+            {
+                dependencies(a, &self.ops, &ready_keys, &mut needed);
+            }
+        }
+        let body: Vec<Value> = self
+            .ops
+            .iter()
+            .enumerate()
+            .filter(|(idx, op)| {
+                store_set.contains(idx)
+                    || (!matches!(
+                        op["op"].as_str(),
+                        Some("reduction" | "reduction_component" | "store")
+                    ) && op["id"].as_str().is_some_and(|id| needed.contains(id)))
+            })
+            .map(|(_, op)| op.clone())
+            .collect();
+
+        let loop_op = RangeLoopOp::new(s.ctx_mut(), self.unit, self.reduction_extent, self.step);
+        let coordinate = loop_op.iter_var(s.ctx());
+        let child = s.branch_child(OpInserter::new_at_block_end(loop_op.loop_body(s.ctx())));
+        let args = self.args(coordinate);
+        branch(&child, self.valid, |c| {
+            let mut local = ready.clone();
+            self.emit_ops(c, &body, &args, &mut local)?;
+            for (op, combiner, accumulator, correction) in &states {
+                let value: Vec<IrValue> = operand_ids(op).iter().map(|id| local[*id]).collect();
+                let old = load_all(c, accumulator);
+                let new = if let Some(ptr) = *correction {
+                    let low = c.register_with_result(&LoadOp::new(c.ctx_mut(), ptr));
+                    let (sum, low) = compensated_add(c, combiner.acc, old[0], low, value[0])?;
+                    c.register(&StoreOp::new(c.ctx_mut(), ptr, low));
+                    vec![sum]
+                } else {
+                    combiner.accumulate(c, &old, &value, Some(coordinate))?
+                };
+                store_all(c, accumulator, &new);
+            }
+            Ok(())
+        })?;
+        child.terminate_yield();
+        s.register(&loop_op);
+
+        for (op, combiner, accumulator, correction) in states {
+            let partial = load_all(s, &accumulator);
+            let sum = self.cross_unit(s, combiner, partial, correction)?;
+            let id = op["id"].as_str().unwrap();
+            for component in self
+                .ops
+                .iter()
+                .filter(|c| c["op"] == "reduction_component" && c["args"][0].as_str() == Some(id))
+            {
+                let index = component["index"].as_u64().unwrap() as usize;
+                ready.insert(component["id"].as_str().unwrap().into(), sum[index]);
+            }
+            ready.insert(id.into(), combiner.output(&sum));
+            *emitted_reductions += 1;
+            if *emitted_reductions < total_reductions {
+                sync(s);
+            }
+        }
+        Ok(())
     }
 }

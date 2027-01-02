@@ -716,3 +716,320 @@ print(json.dumps({
         "spy_calls": 1,
         "cross_dev_ok": True,
     }, res
+
+
+def test_column_coalesced_legality_and_gpu_parity(tmp_path):
+    """Bead 4z8.41: warp-coalesced column legality (direct, masked, split-K
+    mod/div), numerical qualification (16-bit vs TwoSum compensated fp32),
+    deterministic zero-tuning column selection, and GPU correctness/accuracy
+    across multi-output, pre-store fusion, non-multiple-of-32 tails, and
+    dependent 2-layer column reductions."""
+    from cubecl_torch.compiler.plan import PhysicalCandidate
+    from cubecl_torch.inductor import legality
+    from cubecl_torch.inductor.reduction_predicates import (
+        column_coalesced_access,
+        warp_linear_step,
+    )
+
+    # 1. Warp linear-step algebra: direct, split-K (C % 32 == 0), negative controls.
+    direct_idx = {
+        "op": "add",
+        "args": [
+            {"op": "linear"},
+            {
+                "op": "mul",
+                "args": [{"op": "constant", "value": 5120}, {"op": "reduction"}],
+            },
+        ],
+    }
+    splitk_idx = {
+        "op": "add",
+        "args": [
+            {
+                "op": "mul",
+                "args": [{"op": "constant", "value": 3072}, {"op": "reduction"}],
+            },
+            {
+                "op": "mul",
+                "args": [
+                    {"op": "constant", "value": 777216},
+                    {
+                        "op": "floor_div",
+                        "args": [{"op": "linear"}, {"op": "constant", "value": 3072}],
+                    },
+                ],
+            },
+            {
+                "op": "mod",
+                "args": [{"op": "linear"}, {"op": "constant", "value": 3072}],
+            },
+        ],
+    }
+    odd_splitk_idx = {
+        "op": "add",
+        "args": [
+            {
+                "op": "mul",
+                "args": [{"op": "constant", "value": 17}, {"op": "reduction"}],
+            },
+            {"op": "mod", "args": [{"op": "linear"}, {"op": "constant", "value": 17}]},
+        ],
+    }
+    row_idx = {
+        "op": "add",
+        "args": [
+            {
+                "op": "mul",
+                "args": [{"op": "constant", "value": 5120}, {"op": "linear"}],
+            },
+            {"op": "reduction"},
+        ],
+    }
+    assert warp_linear_step(direct_idx, ()) == 1
+    assert warp_linear_step(splitk_idx, ()) == 1
+    assert warp_linear_step(odd_splitk_idx, ()) is None
+    assert warp_linear_step(row_idx, ()) == 5120
+
+    def _col_sem(idx, dtype="bfloat16", extent=4096, masked=False):
+        load_op = {"id": "t0", "op": "load", "buffer": 0, "dtype": dtype, "index": idx}
+        ops = (
+            [
+                {
+                    "id": "t0",
+                    "op": "masked",
+                    "body": [load_op],
+                    "result": "t0",
+                }
+            ]
+            if masked
+            else [load_op]
+        )
+        ops += [
+            {
+                "id": "r0",
+                "op": "reduction",
+                "reduction_type": "sum",
+                "accumulator_dtype": "float32",
+                "dtype": "float32",
+                "args": ["t0"],
+            },
+            {
+                "op": "store",
+                "buffer": 1,
+                "dtype": dtype,
+                "iteration_scope": "outer",
+                "index": {"op": "linear"},
+                "args": ["r0"],
+            },
+        ]
+        return {
+            "schema": 3,
+            "outer": {"op": "constant", "value": 5120},
+            "reduction_extent": {"op": "constant", "value": extent},
+            "scalars": [],
+            "buffers": [
+                {"dtype": dtype, "access": "read"},
+                {"dtype": dtype, "access": "write"},
+            ],
+            "ops": ops,
+        }
+
+    assert column_coalesced_access(_col_sem(direct_idx, masked=True), ())
+    assert column_coalesced_access(_col_sem(splitk_idx, masked=True), ())
+    assert not column_coalesced_access(_col_sem(odd_splitk_idx), ())
+    assert not column_coalesced_access(_col_sem(row_idx), ())
+    # Negative controls (Helium review): outer <= 1 and unit-stride reduction must not match.
+    single_col = _col_sem(direct_idx)
+    single_col["outer"] = {"op": "constant", "value": 1}
+    assert not column_coalesced_access(single_col, ())
+    unit_red_idx = {
+        "op": "add",
+        "args": [
+            {"op": "reduction"},
+            {"op": "mod", "args": [{"op": "linear"}, {"op": "constant", "value": 32}]},
+        ],
+    }
+    assert not column_coalesced_access(_col_sem(unit_red_idx), ())
+
+    # Numerical policy: bf16 long column admits coalesced_columns (not compensated);
+    # fp32 long column admits coalesced_columns_compensated (not uncompensated).
+    bf16_sem = _col_sem(direct_idx, dtype="bfloat16", extent=4096)
+    fp32_sem = _col_sem(direct_idx, dtype="float32", extent=4352)
+    p_plain16 = PhysicalCandidate(
+        "coalesced_columns", (32, 16, 1), outputs_per_workgroup=32
+    )
+    p_comp16 = PhysicalCandidate(
+        "coalesced_columns_compensated", (32, 16, 1), outputs_per_workgroup=32
+    )
+    assert legality.numerical_reason(p_plain16, bf16_sem, ()) is None
+    assert legality.numerical_reason(p_comp16, bf16_sem, ()) is not None
+    assert legality.numerical_reason(p_plain16, fp32_sem, ()) is not None
+    assert legality.numerical_reason(p_comp16, fp32_sem, ()) is None
+
+    # Dynamic signature() boundaries match column_reduction_deterministic_plan (255/256, 511/512)
+    # and _policy_fallback_plan never overrides Welford with coalesced_columns.
+    from cubecl_torch.inductor import tuning as _tuning
+
+    dyn_sem = _col_sem(direct_idx, dtype="bfloat16", extent=4096)
+    dyn_sem["outer"] = {"op": "constant", "value": 1024}
+    dyn_sem["reduction_extent"] = {"op": "scalar", "slot": 0}
+    dummy_t = (torch.empty(1), torch.empty(1))
+    assert legality.signature(dyn_sem, (255,), dummy_t) != legality.signature(
+        dyn_sem, (256,), dummy_t
+    )
+    assert legality.signature(dyn_sem, (511,), dummy_t) != legality.signature(
+        dyn_sem, (512,), dummy_t
+    )
+    welford_col = _col_sem(direct_idx, dtype="float32", extent=256)
+    welford_col["ops"][1]["reduction_type"] = "welford_reduce"
+    welford_plane = PhysicalCandidate(
+        "plane_shared", (256, 1, 1), plane_width=32, private_accumulators=4
+    )
+    welford_plans = [p_plain16, welford_plane]
+    assert _tuning._policy_fallback_plan(welford_col, welford_plans) == welford_plane
+
+    # 2. GPU correctness, accuracy, non-multiple-of-32 outer tails, and zero-tuning selection.
+    code = r"""
+import torch
+from cubecl_torch.inductor import kernels, tuning
+
+dev = torch.device("cuda:0")
+torch.cuda.set_device(dev)
+g = torch.Generator(dev).manual_seed(7)
+
+# (a) Direct schema-3 fused bf16 column sum + reduction-scope store (outer=67 tail, red=4096):
+# exercises coalesced_columns [32, 16, 1] + pre_store single-pass fusion + valid tail guard.
+col_idx = {
+    "op": "add",
+    "args": [
+        {"op": "linear"},
+        {"op": "mul", "args": [{"op": "constant", "value": 67}, {"op": "reduction"}]},
+    ],
+}
+fused_col_sem = {
+    "schema": 3,
+    "entrypoint": "cubecl5_test_col_prestore",
+    "index_dtype": "int64",
+    "outer": {"op": "constant", "value": 67},
+    "numel": {"op": "constant", "value": 67},
+    "reduction_extent": {"op": "constant", "value": 4096},
+    "scalars": [],
+    "buffers": [
+        {"dtype": "bfloat16", "access": "read", "size": [{"op": "constant", "value": 4096}, {"op": "constant", "value": 67}], "stride": [{"op": "constant", "value": 67}, {"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
+        {"dtype": "bfloat16", "access": "read", "size": [{"op": "constant", "value": 4096}, {"op": "constant", "value": 67}], "stride": [{"op": "constant", "value": 67}, {"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
+        {"dtype": "bfloat16", "access": "write", "size": [{"op": "constant", "value": 4096}, {"op": "constant", "value": 67}], "stride": [{"op": "constant", "value": 67}, {"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
+        {"dtype": "bfloat16", "access": "write", "size": [{"op": "constant", "value": 67}], "stride": [{"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
+    ],
+    "ops": [
+        {"id": "t0", "op": "load", "args": [], "buffer": 0, "dtype": "bfloat16", "semantic_dtype": "bfloat16", "index": col_idx},
+        {"id": "t1", "op": "cast", "dtype": "float32", "semantic_dtype": "float32", "args": ["t0"]},
+        {"id": "t2", "op": "load", "args": [], "buffer": 1, "dtype": "bfloat16", "semantic_dtype": "bfloat16", "index": col_idx},
+        {"id": "t3", "op": "cast", "dtype": "float32", "semantic_dtype": "float32", "args": ["t2"]},
+        {"id": "t4", "op": "mul", "dtype": "float32", "semantic_dtype": "float32", "args": ["t1", "t3"]},
+        {"id": "t5", "op": "cast", "dtype": "bfloat16", "semantic_dtype": "bfloat16", "args": ["t4"]},
+        {"op": "store", "buffer": 2, "dtype": "bfloat16", "semantic_dtype": "bfloat16", "iteration_scope": "reduction", "index": col_idx, "args": ["t5"]},
+        {"id": "r0", "op": "reduction", "reduction_type": "sum", "accumulator_dtype": "float32", "source_dtype": "float32", "dtype": "float32", "semantic_dtype": "float32", "args": ["t4"]},
+        {"id": "r1", "op": "cast", "dtype": "bfloat16", "semantic_dtype": "bfloat16", "args": ["r0"]},
+        {"op": "store", "buffer": 3, "dtype": "bfloat16", "semantic_dtype": "bfloat16", "iteration_scope": "outer", "index": {"op": "linear"}, "args": ["r1"]},
+    ],
+}
+x_bf16 = torch.randn((4096, 67), generator=g, device=dev, dtype=torch.bfloat16)
+y_bf16 = torch.randn((4096, 67), generator=g, device=dev, dtype=torch.bfloat16)
+dx_out = torch.empty_like(x_bf16)
+db_out = torch.empty(67, device=dev, dtype=torch.bfloat16)
+before = kernels.COMPILER_INVOCATIONS
+ak_pre = tuning.compile_kernel(fused_col_sem, 0)
+ak_pre((), x_bf16, y_bf16, dx_out, db_out)
+geglu_compiles = kernels.COMPILER_INVOCATIONS - before
+prod_f32 = x_bf16.float() * y_bf16.float()
+geglu_dx_err = (dx_out.float() - prod_f32.to(torch.bfloat16).float()).abs().max().item()
+geglu_db_err = (db_out.float() - prod_f32.double().sum(dim=0).to(torch.bfloat16).float()).abs().max().item()
+geglu_strat = ak_pre.last.plan.strategy
+geglu_wg = list(ak_pre.last.plan.workgroup)
+
+# (b) End-to-end torch.compile multi-output fp32 column reduction (4 independent sums,
+# red=4352, outer=2048) -> 1 fused kernel using coalesced_columns_compensated [32, 16, 1].
+x_f32 = torch.randn((4352, 2048), generator=g, device=dev, dtype=torch.float32) + 0.5
+y_f32 = torch.randn((4352, 2048), generator=g, device=dev, dtype=torch.float32)
+
+def multi4_col(a, b):
+    return a.sum(dim=0), (a + b).sum(dim=0), (a * b).sum(dim=0), (a * a).sum(dim=0)
+
+cache_before = len(tuning.CACHE)
+before_m4 = kernels.COMPILER_INVOCATIONS
+c_m4 = torch.compile(multi4_col, backend=ci.compile_backend, fullgraph=True)
+outs = c_m4(x_f32, y_f32)
+m4_compiles = kernels.COMPILER_INVOCATIONS - before_m4
+refs = (
+    x_f32.double().sum(dim=0),
+    (x_f32 + y_f32).double().sum(dim=0),
+    (x_f32 * y_f32).double().sum(dim=0),
+    (x_f32 * x_f32).double().sum(dim=0),
+)
+m4_rels = [
+    ((o.double() - r).norm() / r.norm().clamp_min(1e-30)).item()
+    for o, r in zip(outs, refs)
+]
+m4_max_rel = max(m4_rels)
+m4_strats = [ak.last.plan.strategy for ak in list(tuning.CACHE.values())[cache_before:]]
+
+# (c) Split-K column reduction via torch.compile (Inductor splits dim=0 when outer=128 is small,
+# emitting (linear % 128) + masked -> Stage 0 coalesced_columns_compensated + Stage 1 final sum).
+x_sk = torch.randn((2048, 128), generator=g, device=dev, dtype=torch.float32) + 0.25
+sk_cache_before = len(tuning.CACHE)
+c_sk = torch.compile(
+    lambda a: (a.sum(dim=0), (a * a).sum(dim=0)),
+    backend=ci.compile_backend,
+    fullgraph=True,
+)
+sk0, sk1 = c_sk(x_sk)
+sk_ref0 = x_sk.double().sum(dim=0)
+sk_ref1 = (x_sk * x_sk).double().sum(dim=0)
+sk_rel = max(
+    ((sk0.double() - sk_ref0).norm() / sk_ref0.norm().clamp_min(1e-30)).item(),
+    ((sk1.double() - sk_ref1).norm() / sk_ref1.norm().clamp_min(1e-30)).item(),
+)
+sk_strats = [ak.last.plan.strategy for ak in list(tuning.CACHE.values())[sk_cache_before:]]
+
+# (d) Dependent 2-layer fp32 column reduction (centered variance over dim=0, red=2048, outer=96).
+x_v = torch.randn((2048, 96), generator=g, device=dev, dtype=torch.float32) + 1.0
+c_var = torch.compile(
+    lambda a: ((a - a.mean(dim=0, keepdim=True)) ** 2).sum(dim=0),
+    backend=ci.compile_backend,
+    fullgraph=True,
+)
+v_out = c_var(x_v)
+v_ref = ((x_v.double() - x_v.double().mean(dim=0, keepdim=True)) ** 2).sum(dim=0)
+v_rel = ((v_out.double() - v_ref).norm() / v_ref.norm().clamp_min(1e-30)).item()
+
+print(json.dumps({
+    "geglu_compiles": geglu_compiles,
+    "geglu_strat": geglu_strat,
+    "geglu_wg": geglu_wg,
+    "geglu_dx_err": geglu_dx_err,
+    "geglu_db_err": geglu_db_err,
+    "m4_compiles": m4_compiles,
+    "m4_strats": m4_strats,
+    "m4_max_rel": m4_max_rel,
+    "sk_rel": sk_rel,
+    "sk_strats": sk_strats,
+    "v_rel": v_rel,
+}))
+"""
+    res = run_python(code, tmp_path)
+    assert res["geglu_compiles"] == 1, res
+    assert res["geglu_strat"] == "coalesced_columns", res
+    assert res["geglu_wg"] == [32, 16, 1], res
+    assert res["geglu_dx_err"] == 0.0, res
+    assert res["geglu_db_err"] <= 0.5, res
+    assert res["m4_compiles"] == 1, res
+    assert "coalesced_columns_compensated" in res["m4_strats"], res
+    assert set(res["m4_strats"]) <= {
+        "coalesced_columns_compensated",
+        "cubek_fused_reduce",
+    }, res
+    # TwoSum compensated fp32 outputs stay within ~1-2 ULPs (<= 5e-7 relative error).
+    assert res["m4_max_rel"] < 5e-7, res
+    assert any("coalesced_columns" in s for s in res["sk_strats"]), res
+    assert res["sk_rel"] < 5e-7, res
+    assert res["v_rel"] < 5e-7, res

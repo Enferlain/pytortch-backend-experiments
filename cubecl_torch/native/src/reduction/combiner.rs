@@ -443,13 +443,16 @@ impl Combiner {
 
     /// Plans whose arithmetic is specific to one combiner or accumulator dtype.
     /// `final_plane` (`independent_planes_final9`) and `plane_shared_reference512`
-    /// remain frozen float32-sum-only templates; `shared_tree_compensated` is
-    /// float-sum-only across float32 and float64.
+    /// remain frozen float32-sum-only templates; `shared_tree_compensated` and
+    /// `coalesced_columns_compensated` are float-sum-only across float32 and float64.
     pub(crate) fn supports(self, strategy: &str, final_plane: bool) -> bool {
         if final_plane || strategy == "plane_shared_reference512" {
             return self.kind == CombinerKind::Sum && self.acc == AccType::F32;
         }
-        if strategy == "shared_tree_compensated" {
+        if matches!(
+            strategy,
+            "shared_tree_compensated" | "coalesced_columns_compensated"
+        ) {
             return self.kind == CombinerKind::Sum && self.acc.is_float();
         }
         true
@@ -1220,6 +1223,7 @@ mod tests {
             "plane_shared_reference512",
             "independent_planes",
             "coalesced_columns",
+            "coalesced_columns_compensated",
         ];
         let f32_sum = Combiner {
             kind: CombinerKind::Sum,
@@ -1238,7 +1242,9 @@ mod tests {
             );
             let non_sum_allowed = !matches!(
                 strategy,
-                "shared_tree_compensated" | "plane_shared_reference512"
+                "shared_tree_compensated"
+                    | "coalesced_columns_compensated"
+                    | "plane_shared_reference512"
             );
             for acc in [
                 AccType::I8,

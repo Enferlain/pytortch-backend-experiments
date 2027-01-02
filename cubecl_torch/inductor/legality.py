@@ -53,6 +53,7 @@ from cubecl_torch.inductor.reduction_predicates import (  # noqa: F401
     _direct_stored_reductions,
     _iter_ops,
     affine,
+    column_coalesced_access,
     combiner_is_exact,
     direct_arg_value_output,
     direct_exact_reduction_output,
@@ -143,19 +144,14 @@ def structural_reason(plan, semantic, scalars, tensors, target):
         return "fused reduce structural check requires operand layouts"
     if plan.strategy == COMPOSED_REDUCE:
         return "composed reduce structural check requires operand layouts"
-    if reduction and plan.strategy == "coalesced_columns":
+    if reduction and plan.strategy in (
+        "coalesced_columns",
+        "coalesced_columns_compensated",
+    ):
         if has_indirect:
-            return "column candidate requires direct affine loads"
-        try:
-            loads = [
-                affine(op["index"], scalars)
-                for op in semantic["ops"]
-                if op["op"] == "load"
-            ]
-            if not loads or any(x[1] not in (0, 1) for x in loads):
-                return "column candidate requires neighboring outer addresses"
-        except ValueError:
-            return "column access not proven affine"
+            return "column candidate requires direct loads"
+        if not column_coalesced_access(semantic, scalars):
+            return "column candidate requires warp-coalesced outer addresses"
     if plan.vector_width == 1:
         return None
     width = plan.vector_width
@@ -259,7 +255,9 @@ def numerical_reason(plan, semantic, scalars):
     ):
         return "combined candidate failed per-element matched qualification; diagnostic only"
     cooperation = (
-        plan.workgroup[1] if plan.strategy == "coalesced_columns" else plan.workgroup[0]
+        plan.workgroup[1]
+        if plan.strategy in ("coalesced_columns", "coalesced_columns_compensated")
+        else plan.workgroup[0]
     )
     extent = evaluate(semantic["reduction_extent"], scalars)
     if not welford and plan.strategy == "shared_tree_multi_accumulator":
@@ -272,6 +270,32 @@ def numerical_reason(plan, semantic, scalars):
         for op in semantic["ops"]
         if op["op"] == "reduction"
     )
+    if plan.strategy in ("coalesced_columns", "coalesced_columns_compensated"):
+        if not column_coalesced_access(semantic, scalars):
+            return "column candidate requires warp-coalesced outer addresses"
+        if plan.strategy == "coalesced_columns_compensated":
+            if not compensable:
+                return "strategy coalesced_columns_compensated does not support non-sum reduction"
+            if sixteen_bit_rows(semantic):
+                return "16-bit column sums are in Triton's band without compensation"
+            if extent <= 128:
+                return "short reduction retains existing physical candidates"
+            return None
+        if compensable:
+            if sixteen_bit_rows(semantic):
+                if extent <= 8192 and (
+                    cooperation >= 16
+                    or (extent <= 4352 and cooperation >= 8)
+                    or extent <= 1024
+                ):
+                    return None
+                return "long 16-bit column sum exceeds coalesced_columns qualification"
+            if extent <= 128:
+                return None
+            return "long float column sum requires coalesced_columns_compensated"
+        if (extent + cooperation - 1) // cooperation > 256:
+            return "bounded private FP32 chain exceeds executed qualification"
+        return None
     loads = [op["dtype"] for op in memory_ops(semantic["ops"], "load")]
     float32_rows = bool(loads) and all(dtype == "float32" for dtype in loads)
     if extent > LONG_REDUCTION_THRESHOLD and compensable and sixteen_bit_rows(semantic):
@@ -314,8 +338,12 @@ assert LEGACY_FLOAT32_SUM_MIN == WIDE_MIN_EXTENT
 
 
 def wide(plan):
-    """A 512-unit plan of the general catalog (not the reference512 probe)."""
-    return plan.units == 512 and plan.strategy != "plane_shared_reference512"
+    """A 512-unit row plan of the general catalog (not reference512 or column plans)."""
+    return plan.units == 512 and plan.strategy not in (
+        "plane_shared_reference512",
+        "coalesced_columns",
+        "coalesced_columns_compensated",
+    )
 
 
 def wide_plan_reason(plan, semantic, scalars):
@@ -352,7 +380,10 @@ def welford_plan_reason(plan, semantic, scalars, admitted):
     only: Triton gives the fused sum the Welford kernel's lanes, but a vector
     plan adds a sum's lanes into one chain (bead 4z8.32).
     """
-    if not welford_reduction(semantic) or plan.strategy == "coalesced_columns":
+    if not welford_reduction(semantic) or plan.strategy in (
+        "coalesced_columns",
+        "coalesced_columns_compensated",
+    ):
         return None
     if set(stored_components(semantic)) == {2}:
         return None
@@ -552,9 +583,10 @@ def signature(semantic, scalars, tensors, *, column_template=None, layouts=None)
             access.append(None)
     extent = evaluate(semantic["reduction_extent"], scalars)
     bounded = tuple(
-        (extent + width - 1) // width <= 256 for width in (4, 8, 32, 64, 128)
+        (extent + width - 1) // width <= 256 for width in (4, 8, 16, 32, 64, 128)
     )
     outer = evaluate(semantic["outer"], scalars)
+    col_access = column_coalesced_access(semantic, scalars)
     facts = (
         alignment,
         tuple(access),
@@ -562,6 +594,18 @@ def signature(semantic, scalars, tensors, *, column_template=None, layouts=None)
         outer <= 1,
         extent > LONG_REDUCTION_THRESHOLD,
         extent >= WIDE_MIN_EXTENT,
+        col_access,
+        (
+            extent <= 128,
+            extent >= 256,
+            extent >= 512,
+            extent <= 1024,
+            extent <= 4352,
+            extent <= 8192,
+            outer <= 4096,
+        )
+        if col_access
+        else (),
         # Bridged plans: contiguous non-empty rows from the tensors' addresses.
         bridged_rows(semantic, scalars),
     )

@@ -160,11 +160,11 @@ impl<'a> Kernel<'a> {
             self.shared_store(s, comp_ty, target, *value);
         }
         // Compensation is sum-only: its residuals share component 0's
-        // array, offset by the cooperation width.
+        // array, offset by the cooperation width along the reduction axis.
         let correction_ptr = |c: &Scope, r: IrValue| {
             let delta = constant(c, &json!(cooperation), "int64").unwrap();
-            let index = c.register_with_result(&IAddOp::new(c.ctx_mut(), r, delta));
-            pointer(c, shared[0].1, index)
+            let shifted = c.register_with_result(&IAddOp::new(c.ctx_mut(), r, delta));
+            pointer(c, shared[0].1, self.shared_index(c, shifted))
         };
         if let Some(c) = correction {
             let low = s.register_with_result(&LoadOp::new(s.ctx_mut(), c));
@@ -241,7 +241,12 @@ impl<'a> Kernel<'a> {
     /// the extent; each group replays the union of its stores' dependency
     /// closures once (Triton's single second loop; CubeK's paired writers).
     /// A group of one store emits exactly that store's former body.
-    pub(super) fn stores(&self, s: &Scope, ready: &HashMap<String, IrValue>) -> Result<(), Error> {
+    pub(super) fn stores(
+        &self,
+        s: &Scope,
+        ready: &HashMap<String, IrValue>,
+        fused_store_indices: &HashSet<usize>,
+    ) -> Result<(), Error> {
         let &Kernel {
             column,
             unit,
@@ -255,7 +260,13 @@ impl<'a> Kernel<'a> {
             let stores: Vec<&Value> = self
                 .ops
                 .iter()
-                .filter(|op| op["op"] == "store" && (op["iteration_scope"] == "outer") == per_row)
+                .enumerate()
+                .filter(|(idx, op)| {
+                    !fused_store_indices.contains(idx)
+                        && op["op"] == "store"
+                        && (op["iteration_scope"] == "outer") == per_row
+                })
+                .map(|(_, op)| op)
                 .collect();
             if stores.is_empty() {
                 return None;

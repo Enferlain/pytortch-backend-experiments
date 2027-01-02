@@ -127,6 +127,7 @@ pub fn build(d: &Value) -> Result<cubecl_runtime::kernel::KernelDefinition, Erro
                 | "independent_planes"
                 | "independent_planes_final9"
                 | "coalesced_columns"
+                | "coalesced_columns_compensated"
         ) {
             return Err("reduction physical strategy".into());
         }
@@ -167,7 +168,12 @@ pub fn build(d: &Value) -> Result<cubecl_runtime::kernel::KernelDefinition, Erro
             }
             "independent_planes_final9" => workgroup == [32, 4, 1] && outputs == 4 && width == 1,
             "coalesced_columns" => {
-                matches!(workgroup, [32, 4, 1] | [32, 8, 1]) && outputs == 32 && width == 1
+                matches!(workgroup, [32, 4, 1] | [32, 8, 1] | [32, 16, 1])
+                    && outputs == 32
+                    && width == 1
+            }
+            "coalesced_columns_compensated" => {
+                matches!(workgroup, [32, 8, 1] | [32, 16, 1]) && outputs == 32 && width == 1
             }
             _ => false,
         };

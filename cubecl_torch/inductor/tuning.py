@@ -66,6 +66,7 @@ from cubecl_torch.inductor.diagnostics import tracing
 from cubecl_torch.inductor.legality import (
     LONG_REDUCTION_THRESHOLD,
     candidates,
+    prod_reduction,
     signature,
     welford_only,
     welford_reduction,
@@ -73,6 +74,7 @@ from cubecl_torch.inductor.legality import (
 from cubecl_torch.inductor.reduction_policy import (
     VERSION as NUMERICAL_POLICY,
 )
+from cubecl_torch.inductor.reduction_predicates import online_softmax_reduction
 from cubecl_torch.inductor.timing import KernelBenchmarker
 from cubecl_torch.runtime import cache as artifact_cache
 from cubecl_torch.runtime import fast_dispatch, validation
@@ -111,6 +113,11 @@ INJECTED_TIMINGS = None
 # benchmarking 10-12 native candidates on every pointwise kernel (bead zah.11).
 # Set False in tests that specifically exercise empirical select() on pointwise.
 POINTWISE_DETERMINISTIC = True
+# Deterministic 2D X-coalesced column-reduction selection (4z8.41): skip
+# multi-candidate empirical CUPTI tuning on warp-coalesced column reductions
+# by picking the qualified ``coalesced_columns`` / ``coalesced_columns_compensated``
+# plan directly by (outer, reduction_extent).
+COLUMN_REDUCTION_DETERMINISTIC = True
 CACHE = {}
 LOCK = threading.RLock()
 MAX_DISPATCH_CACHE = 256
@@ -134,6 +141,28 @@ def _device_resources(device_index: int) -> dict:
     """Return a fresh device-level topology dict for legality.candidates without
     compiling PTX."""
     return dict(_device_resources_cached(device_index))
+
+
+def column_reduction_deterministic_plan(semantic, scalars, plans):
+    """Zero-tuning deterministic plan for warp-coalesced column reductions.
+
+    Returns a ``coalesced_columns`` / ``coalesced_columns_compensated`` plan
+    from ``plans`` sized by ``(outer, reduction_extent)``, or ``None`` if no
+    column plan is admitted.
+    """
+    comp = [p for p in plans if p.strategy == "coalesced_columns_compensated"]
+    plain = [p for p in plans if p.strategy == "coalesced_columns"]
+    pool = comp or plain
+    if not pool:
+        return None
+    extent = evaluate(semantic["reduction_extent"], scalars)
+    outer = evaluate(semantic["outer"], scalars)
+    target_y = 16 if (extent >= 512 or (outer <= 4096 and extent >= 256)) else 8
+    by_y = {p.workgroup[1]: p for p in pool}
+    for y in (target_y, 8, 16, 4):
+        if y in by_y:
+            return by_y[y]
+    return max(pool, key=lambda p: p.workgroup[1])
 
 
 def pointwise_deterministic_plan(plans):
@@ -339,6 +368,11 @@ def _policy_fallback_plan(semantic, plans):
     uncompensated plans are excluded).
     """
     compensated = PhysicalCandidate("shared_tree_compensated")
+    if not welford_reduction(semantic):
+        for strat in ("coalesced_columns_compensated", "coalesced_columns"):
+            col_plans = [p for p in plans if p.strategy == strat]
+            if col_plans:
+                return max(col_plans, key=lambda p: p.workgroup[1])
     fallback = (
         compensated
         if any(p.strategy == "plane_shared_reference512" for p in plans)
@@ -1179,6 +1213,30 @@ class AutotunedKernel(fast_dispatch.FastDispatchBase):
                                             "event": "tuning_bypass",
                                             "key": key,
                                             "reason": "cuda_graph_capture_without_warmup",
+                                            "winner": winner.to_dict(),
+                                        }
+                                    )
+                                elif (
+                                    self.semantic["schema"] == 3
+                                    and COLUMN_REDUCTION_DETERMINISTIC
+                                    and INJECTED_TIMINGS is None
+                                    and not welford_reduction(self.semantic)
+                                    and not prod_reduction(self.semantic)
+                                    and not online_softmax_reduction(self.semantic)
+                                    and (
+                                        col_winner
+                                        := column_reduction_deterministic_plan(
+                                            self.semantic, norm_scalars, plans
+                                        )
+                                    )
+                                    is not None
+                                ):
+                                    winner = col_winner
+                                    EVENTS.append(
+                                        {
+                                            "event": "tuning_bypass",
+                                            "key": key,
+                                            "reason": "column reduction deterministic coalesced_columns plan",
                                             "winner": winner.to_dict(),
                                         }
                                     )

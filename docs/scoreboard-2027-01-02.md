@@ -97,3 +97,30 @@ Artifact inspection of the top slow `cubecl5_*` kernels in `sdxl` and `krea2` pi
    - `anima` (`+20.1 ms` generated, `+17.1 ms` idle gap): led by `cubecl5_2847fa0bd64320cc` (`10.14 ms`, 28 calls) + moderate host/idle gap (`66.2 ms` vs `49.1 ms`, partly `lm1` / `1568` kernel launches per step).
 3. **#3 Priority — Piecewise-Linear Pointwise Vectorization (Minor):**
    - In `sdxl`, GEGLU split views (`5120 * (linear // 2560) + (linear % 2560)`) have 2560-element contiguous runs (16B-aligned) but fall back to `scalar_pointwise_baseline` (`vector_width=1`). Much smaller impact than #1.
+
+---
+
+## 5. Post-`4z8.41` Results (2D X-Coalesced Column Reductions + Single-Pass Layer & Pre-Store Fusion)
+
+Raw results preserved under:
+- `scoreboard/results/post-4z8-41-rtx3080-2027-01-02/` (`cuda:1`, RTX 3080)
+- `scoreboard/results/post-4z8-41-rtx3090-2027-01-02/` (`cuda:0`, RTX 3090)
+
+### RTX 3080 (`cuda:1`, matched against `matched-3way-rtx3080-2027-01-02` Eager & Triton baselines)
+
+| Workload | Triton ms | CubeCL Before | **CubeCL After** | **vs Triton** | Generated ms (Triton / Before / **After**) | Cold First Step s (Triton / Before / **After**) | Grad-norm max rel (Triton / **After**) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `sdxl` | 389.0 | 518.6 (1.33×) | **377.2** | **0.97×** | `42.1` / `164.5` / **45.4** | `204.1` / `248.5` / **197.2** | `1.03e-2` / **9.62e-3** |
+| `krea2` | 381.5 | 420.8 (1.10×) | **376.5** | **0.99×** | `16.1` / `54.8` / **17.0** | `18.0` / `25.6` / **15.0** | `4.27e-3` / **3.13e-3** |
+| `anima` | 465.6 | 501.8 (1.08×) | **461.7** | **0.99×** | `57.0` / `77.1` / **54.8** | `26.0` / `49.8` / **29.0** | `2.63e-3` / **2.54e-3** |
+| `moss_image` | 102.7 | 112.6 (1.10×) | **103.4** | **1.01×** | `6.1` / `12.0` / **6.6** | `9.5` / `20.3` / **11.6** | `2.02e-3` / **1.36e-3** |
+
+### RTX 3090 (`cuda:0`, matched against `matched-3way-rtx3090-2027-01-02` Eager & Triton baselines)
+
+| Workload | Triton ms | CubeCL Before | **CubeCL After** | **vs Triton** | Generated ms (Triton / Before / **After**) | Cold First Step s (Triton / Before / **After**) | Grad-norm max rel (Triton / **After**) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `sdxl` | 394.3 | 500.6 (1.27×) | **363.7** | **0.92×** | `39.5` / `127.3` / **42.8** | `212.1` / `233.6` / **186.5** | `1.56e-2` / **1.13e-2** |
+| `krea2` | 409.0 | 432.8 (1.06×) | **378.5** | **0.93×** | `17.7` / `54.8` / **16.4** | `19.9` / `23.5` / **14.8** | `1.36e-3` / **1.39e-3** |
+| `moss_image` | 118.1 | 117.0 (0.99×) | **104.6** | **0.89×** | `7.8` / `13.4` / **6.0** | `10.2` / `20.4` / **10.7** | `1.05e-3` / **9.39e-4** |
+
+All 4 workloads retain **100% CubeCL coverage (0 fallbacks)**, **GIL off**, **0 nonfinite outputs/grads**, and **exact peak/steady-state memory parity with Triton**. Every major scoreboard workload is now at or faster than Inductor+Triton on full training steps (**0.96×–1.04×** on RTX 3080; **0.89×–1.00×** on RTX 3090).

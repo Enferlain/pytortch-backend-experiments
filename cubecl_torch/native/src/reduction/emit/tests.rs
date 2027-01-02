@@ -733,6 +733,17 @@ fn fmax_and_online_softmax_build_and_compile_to_cuda() {
             assert!(
                 build_physical(
                     &os_desc,
+                    [32, 8, 1],
+                    "coalesced_columns_compensated",
+                    1,
+                    1,
+                    "halving"
+                )
+                .is_err()
+            );
+            assert!(
+                build_physical(
+                    &os_desc,
                     [512, 1, 1],
                     "plane_shared_reference512",
                     1,
@@ -743,4 +754,204 @@ fn fmax_and_online_softmax_build_and_compile_to_cuda() {
             );
         }
     }
+}
+
+#[test]
+fn coalesced_columns_single_pass_fusion_and_compensated_build_to_cuda() {
+    use cubecl_cpp::{
+        shared::{CompilationOptions, CppCompiler},
+        target::Cuda,
+    };
+    use cubecl_runtime::compiler::Compiler;
+
+    let mut compiler = CppCompiler::<Cuda>::default();
+    let opts = CompilationOptions::default();
+    let col_idx = json!({
+        "op": "add",
+        "args": [
+            {"op": "linear"},
+            {"op": "mul", "args": [{"op": "constant", "value": 64}, {"op": "reduction"}]}
+        ]
+    });
+    // Multi-output column sum (2 independent sums) + reduction-independent
+    // reduction-scope store -> fuses into ONE RangeLoopOp in coalesced_columns.
+    let multi_and_store = json!({
+        "schema": 3,
+        "entrypoint": "cubecl5_col_fused_test",
+        "index_dtype": "int64",
+        "outer": {"op": "constant", "value": 64},
+        "numel": {"op": "constant", "value": 64},
+        "reduction_extent": {"op": "constant", "value": 256},
+        "scalars": [],
+        "buffers": [
+            {"dtype": "float32", "access": "read", "size": [{"op": "constant", "value": 256}, {"op": "constant", "value": 64}], "stride": [{"op": "constant", "value": 64}, {"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
+            {"dtype": "float32", "access": "write", "size": [{"op": "constant", "value": 256}, {"op": "constant", "value": 64}], "stride": [{"op": "constant", "value": 64}, {"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
+            {"dtype": "float32", "access": "write", "size": [{"op": "constant", "value": 64}], "stride": [{"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
+            {"dtype": "float32", "access": "write", "size": [{"op": "constant", "value": 64}], "stride": [{"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}}
+        ],
+        "ops": [
+            {"id": "t0", "op": "load", "args": [], "buffer": 0, "dtype": "float32", "semantic_dtype": "float32", "index": col_idx},
+            {"id": "t1", "op": "mul", "dtype": "float32", "semantic_dtype": "float32", "args": ["t0", "t0"]},
+            {"op": "store", "buffer": 1, "dtype": "float32", "semantic_dtype": "float32", "iteration_scope": "reduction", "index": col_idx, "args": ["t1"]},
+            {"id": "r0", "op": "reduction", "reduction_type": "sum", "accumulator_dtype": "float32", "source_dtype": "float32", "dtype": "float32", "semantic_dtype": "float32", "args": ["t0"]},
+            {"id": "r1", "op": "reduction", "reduction_type": "sum", "accumulator_dtype": "float32", "source_dtype": "float32", "dtype": "float32", "semantic_dtype": "float32", "args": ["t1"]},
+            {"op": "store", "buffer": 2, "dtype": "float32", "semantic_dtype": "float32", "iteration_scope": "outer", "index": {"op": "linear"}, "args": ["r0"]},
+            {"op": "store", "buffer": 3, "dtype": "float32", "semantic_dtype": "float32", "iteration_scope": "outer", "index": {"op": "linear"}, "args": ["r1"]}
+        ]
+    });
+    for (strat, wg) in [
+        ("coalesced_columns", [32, 16, 1]),
+        ("coalesced_columns_compensated", [32, 8, 1]),
+        ("coalesced_columns_compensated", [32, 16, 1]),
+    ] {
+        let mut plan_desc = multi_and_store.clone();
+        plan_desc["semantic_schema"] = json!(3);
+        plan_desc["physical_plan"] = json!({
+            "version": 2, "strategy": strat, "workgroup": wg,
+            "vector_width": 1, "elements_per_unit": 1,
+            "outputs_per_workgroup": 32, "plane_width": 0
+        });
+        let def = crate::plan::build(&plan_desc)
+            .unwrap_or_else(|e| panic!("plan::build {strat} {wg:?}: {e}"));
+        let src = compiler
+            .compile(def, &opts)
+            .unwrap_or_else(|e| panic!("compile {strat} {wg:?}: {e}"))
+            .to_string();
+        // Exactly one `for (` loop over the reduction extent (all 2 sums + pre-store fused).
+        assert_eq!(
+            src.matches("for(").count(),
+            1,
+            "{strat} {wg:?} should emit a single fused reduction loop, got:\n{src}"
+        );
+        if strat == "coalesced_columns_compensated" {
+            // Residual scratch doubles shared array size (`32 * y * 2`) and uses
+            // column-strided `shared_index` (`* 32 + lane_outer`) for residuals.
+            let expected_elems = 32 * wg[1] * 2;
+            assert!(
+                src.contains(&format!("array<float, {expected_elems}>")),
+                "{strat} {wg:?} must size compensated column shared array to {expected_elems}, got:\n{src}"
+            );
+        }
+    }
+
+    // Float64 compensated column reduction builds and compiles cleanly.
+    let f64_col = json!({
+        "schema": 3,
+        "entrypoint": "cubecl5_col_f64_comp_test",
+        "index_dtype": "int64",
+        "outer": {"op": "constant", "value": 64},
+        "numel": {"op": "constant", "value": 64},
+        "reduction_extent": {"op": "constant", "value": 256},
+        "scalars": [],
+        "buffers": [
+            {"dtype": "float64", "access": "read", "size": [{"op": "constant", "value": 256}, {"op": "constant", "value": 64}], "stride": [{"op": "constant", "value": 64}, {"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
+            {"dtype": "float64", "access": "write", "size": [{"op": "constant", "value": 64}], "stride": [{"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}}
+        ],
+        "ops": [
+            {"id": "t0", "op": "load", "args": [], "buffer": 0, "dtype": "float64", "semantic_dtype": "float64", "index": col_idx},
+            {"id": "r0", "op": "reduction", "reduction_type": "sum", "accumulator_dtype": "float64", "source_dtype": "float64", "dtype": "float64", "semantic_dtype": "float64", "args": ["t0"]},
+            {"op": "store", "buffer": 1, "dtype": "float64", "semantic_dtype": "float64", "iteration_scope": "outer", "index": {"op": "linear"}, "args": ["r0"]}
+        ]
+    });
+    let f64_def = build_physical(
+        &f64_col,
+        [32, 8, 1],
+        "coalesced_columns_compensated",
+        1,
+        1,
+        "halving",
+    )
+    .unwrap();
+    let f64_src = compiler.compile(f64_def, &opts).unwrap().to_string();
+    assert!(f64_src.contains("array<double, 512>"), "{f64_src}");
+
+    // Hazard guard: read_write buffer disables pre-store fusion (must emit 2 loops: reduction + store).
+    let mut rw_col = multi_and_store.clone();
+    rw_col["buffers"][0]["access"] = json!("read_write");
+    rw_col["ops"] = json!([
+        {"id": "t0", "op": "load", "args": [], "buffer": 0, "dtype": "float32", "semantic_dtype": "float32", "index": col_idx},
+        {"id": "t1", "op": "mul", "dtype": "float32", "semantic_dtype": "float32", "args": ["t0", "t0"]},
+        {"op": "store", "buffer": 0, "dtype": "float32", "semantic_dtype": "float32", "iteration_scope": "reduction", "index": col_idx, "args": ["t1"]},
+        {"id": "r0", "op": "reduction", "reduction_type": "sum", "accumulator_dtype": "float32", "source_dtype": "float32", "dtype": "float32", "semantic_dtype": "float32", "args": ["t0"]},
+        {"op": "store", "buffer": 2, "dtype": "float32", "semantic_dtype": "float32", "iteration_scope": "outer", "index": {"op": "linear"}, "args": ["r0"]}
+    ]);
+    rw_col["buffers"] = json!([
+        {"dtype": "float32", "access": "read_write", "size": [{"op": "constant", "value": 256}, {"op": "constant", "value": 64}], "stride": [{"op": "constant", "value": 64}, {"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
+        {"dtype": "float32", "access": "write", "size": [{"op": "constant", "value": 64}], "stride": [{"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}}
+    ]);
+    rw_col["ops"][4]["buffer"] = json!(1);
+    let rw_def = build_physical(&rw_col, [32, 8, 1], "coalesced_columns", 1, 1, "halving").unwrap();
+    let rw_src = compiler.compile(rw_def, &opts).unwrap().to_string();
+    assert_eq!(
+        rw_src.matches("for(").count(),
+        2,
+        "read_write column reduction must not fuse pre-store into reduction pass:\n{rw_src}"
+    );
+
+    // Reduction-dependent reduction-scope store must stay in post-reduction store pass (2 loops).
+    let dep_store = json!({
+        "schema": 3,
+        "entrypoint": "cubecl5_col_dep_store_test",
+        "index_dtype": "int64",
+        "outer": {"op": "constant", "value": 64},
+        "numel": {"op": "constant", "value": 64},
+        "reduction_extent": {"op": "constant", "value": 256},
+        "scalars": [],
+        "buffers": [
+            {"dtype": "float32", "access": "read", "size": [{"op": "constant", "value": 256}, {"op": "constant", "value": 64}], "stride": [{"op": "constant", "value": 64}, {"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
+            {"dtype": "float32", "access": "write", "size": [{"op": "constant", "value": 256}, {"op": "constant", "value": 64}], "stride": [{"op": "constant", "value": 64}, {"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}}
+        ],
+        "ops": [
+            {"id": "t0", "op": "load", "args": [], "buffer": 0, "dtype": "float32", "semantic_dtype": "float32", "index": col_idx},
+            {"id": "r0", "op": "reduction", "reduction_type": "sum", "accumulator_dtype": "float32", "source_dtype": "float32", "dtype": "float32", "semantic_dtype": "float32", "args": ["t0"]},
+            {"id": "t1", "op": "sub", "dtype": "float32", "semantic_dtype": "float32", "args": ["t0", "r0"]},
+            {"op": "store", "buffer": 1, "dtype": "float32", "semantic_dtype": "float32", "iteration_scope": "reduction", "index": col_idx, "args": ["t1"]}
+        ]
+    });
+    let dep_def =
+        build_physical(&dep_store, [32, 8, 1], "coalesced_columns", 1, 1, "halving").unwrap();
+    let dep_src = compiler.compile(dep_def, &opts).unwrap().to_string();
+    assert_eq!(
+        dep_src.matches("for(").count(),
+        2,
+        "reduction-dependent store must stay in second loop:\n{dep_src}"
+    );
+
+    // Dependent 2-layer column reduction (r1 depends on r0) must emit 2 separate loops.
+    let two_layer = json!({
+        "schema": 3,
+        "entrypoint": "cubecl5_col_two_layer_test",
+        "index_dtype": "int64",
+        "outer": {"op": "constant", "value": 64},
+        "numel": {"op": "constant", "value": 64},
+        "reduction_extent": {"op": "constant", "value": 256},
+        "scalars": [],
+        "buffers": [
+            {"dtype": "float32", "access": "read", "size": [{"op": "constant", "value": 256}, {"op": "constant", "value": 64}], "stride": [{"op": "constant", "value": 64}, {"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}},
+            {"dtype": "float32", "access": "write", "size": [{"op": "constant", "value": 64}], "stride": [{"op": "constant", "value": 1}], "offset": {"op": "constant", "value": 0}}
+        ],
+        "ops": [
+            {"id": "t0", "op": "load", "args": [], "buffer": 0, "dtype": "float32", "semantic_dtype": "float32", "index": col_idx},
+            {"id": "r0", "op": "reduction", "reduction_type": "sum", "accumulator_dtype": "float32", "source_dtype": "float32", "dtype": "float32", "semantic_dtype": "float32", "args": ["t0"]},
+            {"id": "t1", "op": "sub", "dtype": "float32", "semantic_dtype": "float32", "args": ["t0", "r0"]},
+            {"id": "t2", "op": "mul", "dtype": "float32", "semantic_dtype": "float32", "args": ["t1", "t1"]},
+            {"id": "r1", "op": "reduction", "reduction_type": "sum", "accumulator_dtype": "float32", "source_dtype": "float32", "dtype": "float32", "semantic_dtype": "float32", "args": ["t2"]},
+            {"op": "store", "buffer": 1, "dtype": "float32", "semantic_dtype": "float32", "iteration_scope": "outer", "index": {"op": "linear"}, "args": ["r1"]}
+        ]
+    });
+    let def2 = build_physical(
+        &two_layer,
+        [32, 16, 1],
+        "coalesced_columns_compensated",
+        1,
+        1,
+        "halving",
+    )
+    .unwrap();
+    let src2 = compiler.compile(def2, &opts).unwrap().to_string();
+    assert_eq!(
+        src2.matches("for(").count(),
+        2,
+        "dependent 2-layer column reduction must emit 2 loops, got:\n{src2}"
+    );
 }

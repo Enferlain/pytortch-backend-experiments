@@ -257,6 +257,15 @@ def catalog():
                 "coalesced_columns", (32, size // 32, 1), outputs_per_workgroup=32
             )
         )
+    result.append(
+        PhysicalCandidate("coalesced_columns", (32, 16, 1), outputs_per_workgroup=32)
+    )
+    for y in (8, 16):
+        result.append(
+            PhysicalCandidate(
+                "coalesced_columns_compensated", (32, y, 1), outputs_per_workgroup=32
+            )
+        )
     return tuple(result)
 
 

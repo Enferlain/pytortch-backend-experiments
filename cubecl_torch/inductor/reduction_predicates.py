@@ -55,6 +55,7 @@ EXACT_REDUCTION_TYPES = frozenset(
 SUM_ONLY_STRATEGIES = frozenset(
     {
         "shared_tree_compensated",
+        "coalesced_columns_compensated",
         "plane_shared_reference512",
         FINAL9,
         CUBEK_REDUCE,
@@ -428,6 +429,174 @@ def memory_ops(node, kind):
     elif isinstance(node, list):
         for value in node:
             yield from memory_ops(value, kind)
+
+
+def _uses_reduction(node):
+    if isinstance(node, dict):
+        if node.get("op") == "reduction":
+            return True
+        return any(_uses_reduction(v) for v in node.values())
+    if isinstance(node, list):
+        return any(_uses_reduction(v) for v in node)
+    return False
+
+
+def _reduction_stride(tree, scalars):
+    """Exact index delta when ``reduction`` advances by +1, or ``None`` if
+    non-affine/non-uniform along ``reduction``."""
+    if not isinstance(tree, dict):
+        return None
+    op = tree.get("op")
+    if op in ("constant", "scalar", "linear"):
+        return 0
+    if op == "reduction":
+        return 1
+    args = tree.get("args", ())
+    if op == "add":
+        total = 0
+        for a in args:
+            s = _reduction_stride(a, scalars)
+            if s is None:
+                return None
+            total += s
+        return total
+    if op == "sub" and len(args) == 2:
+        s0 = _reduction_stride(args[0], scalars)
+        s1 = _reduction_stride(args[1], scalars)
+        return None if (s0 is None or s1 is None) else s0 - s1
+    if op == "mul":
+        steps = [_reduction_stride(a, scalars) for a in args]
+        if any(s is None for s in steps):
+            return None
+        nonzero = [i for i, s in enumerate(steps) if s != 0]
+        if not nonzero:
+            return 0
+        if len(nonzero) > 1:
+            return None
+        idx = nonzero[0]
+        factor = steps[idx]
+        for i, a in enumerate(args):
+            if i == idx:
+                continue
+            try:
+                factor *= evaluate(a, scalars)
+            except (ValueError, KeyError, IndexError, TypeError, ZeroDivisionError):
+                return None
+        return factor
+    if args and all(_reduction_stride(a, scalars) == 0 for a in args):
+        return 0
+    return None
+
+
+def warp_linear_step(tree, scalars, warp=32):
+    """Exact index delta when ``linear`` advances by +1 within a 32-lane warp
+    (``linear = warp * q + lane``, ``lane in 0..warp``), or ``None`` if not
+    provably uniform across the warp.
+
+    Handles direct column addresses (``linear + C * reduction``) as well as
+    Inductor split-K column reductions (``(linear % C) + ... + (linear // C)``)
+    whenever the modulus/divisor ``C`` is a positive multiple of ``warp``.
+    """
+    if not isinstance(tree, dict):
+        return None
+    op = tree.get("op")
+    if op in ("constant", "scalar", "reduction"):
+        return 0
+    if op == "linear":
+        return 1
+    args = tree.get("args", ())
+    if op == "add":
+        total = 0
+        for a in args:
+            s = warp_linear_step(a, scalars, warp)
+            if s is None:
+                return None
+            total += s
+        return total
+    if op == "sub" and len(args) == 2:
+        s0 = warp_linear_step(args[0], scalars, warp)
+        s1 = warp_linear_step(args[1], scalars, warp)
+        return None if (s0 is None or s1 is None) else s0 - s1
+    if op == "mul":
+        steps = [warp_linear_step(a, scalars, warp) for a in args]
+        if any(s is None for s in steps):
+            return None
+        nonzero = [i for i, s in enumerate(steps) if s != 0]
+        if not nonzero:
+            return 0
+        if len(nonzero) > 1:
+            return None
+        idx = nonzero[0]
+        factor = steps[idx]
+        for i, a in enumerate(args):
+            if i == idx:
+                continue
+            try:
+                factor *= evaluate(a, scalars)
+            except (ValueError, KeyError, IndexError, TypeError, ZeroDivisionError):
+                return None
+        return factor
+    if op in ("floor_div", "mod") and len(args) == 2:
+        a, b = args
+        if a.get("op") == "linear":
+            try:
+                d = evaluate(b, scalars)
+            except (ValueError, KeyError, IndexError, TypeError, ZeroDivisionError):
+                return None
+            if type(d) is int and d > 0 and d % warp == 0:
+                return 0 if op == "floor_div" else 1
+            return None
+        sa = warp_linear_step(a, scalars, warp)
+        sb = warp_linear_step(b, scalars, warp)
+        if sa == 0 and sb == 0:
+            return 0
+        return None
+    if args and all(warp_linear_step(a, scalars, warp) == 0 for a in args):
+        return 0
+    return None
+
+
+def column_coalesced_access(semantic, scalars):
+    """True when a schema-3 reduction has ``outer > 1`` and its
+    reduction-varying loads (including masked bodies) and reduction-scope
+    stores advance by 0 or 1 across a 32-lane warp along ``linear`` (with at
+    least one unit-stride column load whose reduction axis is not unit-stride)."""
+    try:
+        if evaluate(semantic["outer"], scalars) <= 1:
+            return False
+    except (KeyError, ValueError, TypeError, IndexError, ZeroDivisionError):
+        return False
+    loads = [
+        op
+        for op in memory_ops(semantic["ops"], "load")
+        if op.get("index") is not None and _uses_reduction(op["index"])
+    ]
+    if not loads:
+        return False
+    has_unit_column_load = False
+    for op in loads:
+        idx = op["index"]
+        r_stride = _reduction_stride(idx, scalars)
+        if r_stride == 0:
+            continue
+        step = warp_linear_step(idx, scalars)
+        if step not in (0, 1):
+            return False
+        if step == 1:
+            if r_stride == 1 or reduction_coefficient(idx) == 1:
+                return False
+            has_unit_column_load = True
+    if not has_unit_column_load:
+        return False
+    for op in memory_ops(semantic["ops"], "store"):
+        if op.get("iteration_scope") == "reduction":
+            idx = op.get("index")
+            if idx is None:
+                return False
+            step = warp_linear_step(idx, scalars)
+            if step not in (0, 1):
+                return False
+    return True
 
 
 def sixteen_bit_rows(semantic):
